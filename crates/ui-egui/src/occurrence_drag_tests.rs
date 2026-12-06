@@ -81,6 +81,40 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
 }
 
+/// Only the primary button drags a part (owner, 12-04): a right drag and a middle drag on the
+/// free part leave it where it was, start no part drag and add no undo step; the middle one pans
+/// the view instead. A left drag after them still moves it.
+#[test]
+fn only_the_primary_button_drags_a_part() {
+    let (mut h, _, free) = two_parts();
+    let undo = h.app.session.undo.len();
+    let view = h.app.cam;
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let cam = h.app.cam;
+        let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: Default::default() });
+        h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
+        play(&mut h);
+        assert!(h.app.viewport.occurrence_drag.is_none(), "{button:?}: no part drag");
+        h.app.synthetic.push(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers: Default::default() });
+        play(&mut h);
+        h.app.viewport.context_menu = None;
+        assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{button:?} moved the part: {:?}", origin(&h, &[free]));
+        assert_eq!(h.app.session.undo.len(), undo, "{button:?}: no undo step");
+        if button == egui::PointerButton::Middle {
+            assert_ne!(h.app.cam, cam, "the middle drag pans the view");
+        }
+    }
+    // Back to the top view the right and middle drags turned and panned.
+    h.app.cam = view;
+    h.frames(2);
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "a left drag still moves it: {:?}", origin(&h, &[free]));
+}
+
 /// A drag on the grounded part, from empty space, or with Shift, Ctrl or Alt held on a free part
 /// draws a selection box and moves nothing.
 #[test]
@@ -336,4 +370,68 @@ fn r_still_starts_rectangle_with_a_free_part_in_the_design() {
     key(&mut h, egui::Key::R, false);
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Sketch)), "R starts Rectangle through Create Sketch");
     assert_eq!(h.app.dialog.as_ref().and_then(|d| d.then_start), Some("sketch.rectangle.two_point"));
+}
+
+/// A drag that began on the canvas keeps following the pointer over a floating panel (the Bill
+/// of Materials) and the release there puts the part under the pointer (#25872).
+#[test]
+fn a_drag_keeps_following_the_pointer_over_a_floating_panel() {
+    let (mut h, _, free) = two_parts();
+    h.call("ui.start", json!({"command": "assembly.bom"}));
+    h.frames(3);
+    let grab = Vec3::new(25.0, 5.0, 10.0);
+    let a = screen(&mut h, grab);
+    let px_per_mm = screen(&mut h, grab + Vec3::new(1.0, 0.0, 0.0)).x - a.x;
+    let panel = crate::shell::covered_rects(&h.app)
+        .into_iter()
+        .filter(|r| r.contains(egui::pos2(r.center().x, a.y)) && r.min.x > a.x)
+        .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
+        .expect("the Bill of Materials floats beside the part on its row");
+    let b = egui::pos2(panel.min.x + 40.0, a.y);
+    assert!(crate::shell::covered(&h.app, b), "the drag ends over the panel");
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_some());
+    release(&mut h, b);
+    let want = Vec3::new((b.x - a.x) as f64 / px_per_mm as f64, 0.0, 0.0);
+    assert!(origin(&h, &[free]).dist(want) < 0.5, "moved {:?}, want {want:?}", origin(&h, &[free]));
+}
+
+/// A selection box drawn from the canvas into a floating panel (the Bill of Materials) reaches
+/// the pointer there, and the release over the panel selects what the box holds (#25872).
+#[test]
+fn a_selection_box_reaches_into_a_floating_panel_and_applies_there() {
+    let (mut h, _, _) = two_parts();
+    h.call("ui.start", json!({"command": "assembly.bom"}));
+    h.frames(3);
+    run(&mut h, "select.clear", json!({}));
+    // From below left of both parts up into the panel: the box holds them both.
+    let a = screen(&mut h, Vec3::new(-40.0, -20.0, 0.0));
+    let panel = crate::shell::covered_rects(&h.app)
+        .into_iter()
+        .filter(|r| r.min.x > a.x && r.min.y < a.y)
+        .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
+        .expect("the Bill of Materials floats up and right of the parts");
+    let b = egui::pos2(panel.min.x + 40.0, panel.min.y + 10.0);
+    assert!(crate::shell::covered(&h.app, b), "the drag ends over the panel");
+    press_and_move(&mut h, a, b, Default::default());
+    let rect = h.app.viewport.boxsel.as_ref().map(|bx| bx.rect).expect("a selection box");
+    assert!(rect.right_top().distance(b) < 1.0, "the box reaches the pointer: {rect:?}, pointer {b:?}");
+    release(&mut h, b);
+    assert!(h.app.viewport.boxsel.is_none());
+    assert!(!h.app.session.selection.is_empty(), "the release over the panel applies the box");
+}
+
+/// A selection box let go over the axis view (not a panel) is dropped and selects nothing.
+#[test]
+fn a_selection_box_released_over_the_axis_view_selects_nothing() {
+    let (mut h, _, _) = two_parts();
+    run(&mut h, "select.clear", json!({}));
+    let a = screen(&mut h, Vec3::new(-40.0, -20.0, 0.0));
+    let b = h.app.viewport.layout.as_ref().map(|l| l.axis_view.center()).expect("the axis view");
+    assert!(!crate::shell::over_panel(&h.app, b), "the axis view is not a panel");
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.boxsel.is_some(), "the box reached the axis view");
+    release(&mut h, b);
+    assert!(h.app.viewport.boxsel.is_none());
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
 }

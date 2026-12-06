@@ -1103,6 +1103,57 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     }
 }
 
+/// What an export stamp records of a design, and what a check of a stamped export compares it with
+/// ([`design_stamp_facts`]). Digests are SHA-256 in lowercase hex.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesignStampFacts {
+    /// The design's content fingerprint ([`design_content_sha256`]).
+    pub content: String,
+    /// The verified provenance, for a container that carries a provenance entry.
+    pub provenance: Option<ProvenanceReport>,
+    /// The SHA-256 of the newest provenance record's exact bytes: the head of the chain, which
+    /// names the whole signed history. None without a readable chain.
+    pub head: Option<String>,
+    /// The content fingerprint each verified record signed, oldest first.
+    pub signed_contents: Vec<String>,
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        // Writing to a `String` cannot fail.
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// A design's stamp facts from its file's bytes: its content fingerprint and, for a container with
+/// a provenance entry, what that entry says. A plain JSON design has no provenance.
+pub fn design_stamp_facts(bytes: &[u8]) -> Result<DesignStampFacts> {
+    let content = design_content_sha256(bytes)?;
+    let verified = if is_design_container(bytes) {
+        let mut reader = PackageReader::new(Cursor::new(bytes))?;
+        provenance::verify_with_contents(&mut reader)
+    } else {
+        None
+    };
+    let (provenance, contents) = match verified {
+        Some((report, contents)) => (Some(report), contents),
+        None => (None, Vec::new()),
+    };
+    let head = provenance.as_ref().and_then(|report| report.chain.records.last()).map(|record| hex_digest(&provenance::sha256(record)));
+    Ok(DesignStampFacts { content, provenance, head, signed_contents: contents.iter().map(|digest| hex_digest(digest)).collect() })
+}
+
+/// [`design_stamp_facts`] for a design file on disk (or the browser's storage).
+pub fn design_stamp_facts_file(path: &str) -> Result<DesignStampFacts> {
+    let source = open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
+    design_stamp_facts(&bytes)
+}
+
 /// Fingerprint the authored design. A container contributes its document and every other
 /// authoritative part, by name and uncompressed content. Model/display caches, signatures,
 /// container packaging metadata, compression and entry order do not contribute.
@@ -3611,10 +3662,12 @@ mod tests {
             sheet: false,
             copy_of: None,
             mesh: None,
+            unchecked_faces: Vec::new(),
         };
         let tree = vec![solidcraft_kernel::StepNode {
             name: "block".into(),
             transform: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
+            metadata: Default::default(),
             bodies: vec![0],
             items: Vec::new(),
             left_out: Vec::new(),
@@ -4961,6 +5014,7 @@ mod tests {
             sheet: false,
             copy_of: None,
             mesh: None,
+            unchecked_faces: Vec::new(),
         };
         let records = Arc::new(solidcraft_kernel::ImportRecords::new(vec![body], Vec::new(), Vec::new(), String::new()));
         let mut doc = document();
@@ -5082,6 +5136,7 @@ mod tests {
             mesh: None,
             copy_of: None,
             sheet: false,
+            unchecked_faces: Vec::new(),
         };
         solidcraft_kernel::ImportRecords::new(vec![tiny; count], Vec::new(), Vec::new(), system.into())
     }
@@ -6076,6 +6131,50 @@ mod tests {
                 .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn a_route_is_saved_without_joints_or_other_assembly_records() {
+        use solidcraft_doc::routes::{CableRoute, RouteAnchor};
+        use solidcraft_kernel::api::record::Vec3;
+
+        let mut doc = Document::new("Static cable");
+        let id = doc.allocate_id().unwrap();
+        let anchor = |point| RouteAnchor { occurrence: vec![], component: 0, point, radius: None, round: false, sources: vec![] };
+        doc.cable_routes.push(CableRoute {
+            id,
+            name: "Cable".into(),
+            anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
+            od: Some(3.0),
+        });
+        let plain = crate::write_design(&doc).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert!(raw.get("assembly").is_none(), "routes do not need a joint record");
+        assert!(raw["cable_routes"].is_array(), "older readers keep the independent field");
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            assert_eq!(reopened.cable_routes, doc.cable_routes);
+        }
+
+        // The older reader knows no routes and writes no `assembly` until the first origin
+        // is added. If it had to keep the whole unknown `assembly` object, its edit would
+        // replace that object and lose the routes.
+        let mut old = serde_json::to_value(Document::new("Static cable")).unwrap();
+        let format = solidcraft_doc::format::FORMAT;
+        let mut keep = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
+            format,
+            reads_up_to: format - 1,
+            unknown_changes: vec!["assembly-routes".into()],
+        });
+        keep.compare(&raw, &old, "newer_file_feature", &[]);
+        old["assembly"] = serde_json::json!({"origins": [{"name": "First origin", "origin": {
+            "occurrence": 0, "snap": {"type": "point", "point": [0, 0, 5], "z": [0, 0, 1]}
+        }}]});
+        assert!(keep.restore_into(&mut old).is_empty());
+        assert_eq!(old["cable_routes"], raw["cable_routes"]);
+        let edited = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(edited.cable_routes, doc.cable_routes);
+        assert_eq!(edited.assembly.origins[0].name, "First origin");
     }
 
     #[test]

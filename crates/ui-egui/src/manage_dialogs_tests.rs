@@ -1521,3 +1521,65 @@ fn configuration_duplicate_folder_headers_include_ids() {
     assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f1})")).is_some());
     assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f2})")).is_some());
 }
+
+#[test]
+fn personal_materials_survive_preferences_and_seed_new_designs() {
+    let mut source = Harness::new();
+    source.app.run("material.create", json!({"name":"Workshop wood","density_g_cm3":0.7,"color":"#c8a573"})).unwrap();
+    let original = source.app.session.doc.user_material("Workshop wood").unwrap().clone();
+    source.app.run("file.new", json!({})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+    source.app.run("file.new", json!({"new_tab":true})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&source.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    assert!(restarted.app.session.doc.material_names().contains(&"Workshop wood".to_string()));
+    // A local edit stays local; applying startup defaults never overwrites a design's copy.
+    restarted.app.session.doc_mut().user_materials[0].density = 0.9;
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood").unwrap().density, 0.9);
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    // A failed creation must not add a material to the personal library.
+    assert!(restarted.app.run("material.create", json!({"name":"Invalid","density_g_cm3":-1})).is_err());
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert!(restarted.app.session.doc.user_material("Invalid").is_none());
+}
+
+#[test]
+fn personal_materials_full_library_reports_design_only_and_allows_replacement() {
+    let mut h = Harness::new();
+    h.app.run("material.create", json!({"name":"Saved 0","density_g_cm3":0.7})).unwrap();
+    let template = h.app.session.doc.user_material("Saved 0").unwrap().clone();
+    h.app.session.doc_mut().user_materials.clear();
+    h.app.personal_materials = (0..solidcraft_engine::doc::MAX_USER_MATERIALS)
+        .map(|i| {
+            let mut material = template.clone();
+            material.name = format!("Saved {i}");
+            material
+        })
+        .collect();
+    // This older design still has room even though the personal library is full.
+    h.app.run("material.create", json!({"name":"Design only","density_g_cm3":0.8})).unwrap();
+    assert!(h.app.session.doc.user_material("Design only").is_some());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    assert!(!h.app.personal_materials.iter().any(|m| m.name == "Design only"));
+    let (message, _, error) = h.app.status.as_ref().unwrap();
+    assert_eq!(message, "Saved in this design only: your personal library is full (1000 materials).");
+    assert!(!error);
+
+    h.app.status = None;
+    h.app.run("material.create", json!({"name":"sAVED 0","density_g_cm3":1.2})).unwrap();
+    assert!(h.app.status.is_none());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    let saved = h.app.personal_materials.iter().find(|m| m.name.eq_ignore_ascii_case("Saved 0")).unwrap();
+    assert_eq!(saved.density, 1.2);
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&h.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert!(restarted.app.session.doc.user_material("Design only").is_none());
+    assert_eq!(restarted.app.session.doc.user_material("sAVED 0").unwrap().density, 1.2);
+}

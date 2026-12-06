@@ -426,11 +426,12 @@ mod tests {
                 vec![]
             };
             solidcraft_ui_registry::clear_handles();
-            let frame = ctx
+            let mut frame = ctx
                 .run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(index as f64 / 60.), events, ..Default::default() }, |ui| {
                     dialogs::show(&mut app, ui.ctx())
                 });
             ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+            frame.textures_delta.clear();
             if index != 11 && index != 27 {
                 continue;
             }

@@ -11,6 +11,31 @@ const MAX_COLUMNS: usize = 1024;
 /// Plain cell labels yield clicks to the opt-in selection layer. Explicit controls keep them.
 pub(super) const CELL_SELECTION: &str = "sc_table_cell_selection";
 
+/// Tag placed on compact table cells so inline cell controls match the tighter row height and inset.
+pub(super) const COMPACT_TABLE: &str = "sc_table_compact";
+
+pub(super) fn is_compact_cell(ui: &Ui) -> bool {
+    ui.stack().iter().any(|node| node.tags().contains(COMPACT_TABLE))
+}
+
+/// Control height inside a compact table row: `control_height - space_4`, leaving `space_2` above
+/// and below so editors and dropdowns stay unclipped and clear of adjacent row rules.
+pub(super) fn compact_cell_control_height() -> f32 {
+    let t = Tokens::get();
+    (t.control_height - t.space_4).max(t.font_label + t.space_8).min(t.control_height)
+}
+
+/// Control height inside a table cell: `row_height` in regular tables, [`compact_cell_control_height`] in compact ones.
+pub(super) fn cell_control_height(ui: &Ui) -> f32 {
+    if is_compact_cell(ui) { compact_cell_control_height() } else { row_height() }
+}
+
+/// Horizontal text inset inside a table cell: `form_inset` in regular tables, `space_6` in compact ones.
+pub(super) fn cell_inset(ui: &Ui) -> f32 {
+    let t = Tokens::get();
+    if is_compact_cell(ui) { t.space_6.min(t.form_inset) } else { t.form_inset }
+}
+
 /// Caller-owned cell coordinates. Row indices count data rows, excluding section bands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CellSelection {
@@ -171,6 +196,7 @@ pub struct Table<'a> {
     cell_paint: Option<CellPaint>,
     cell_rules: Vec<(egui::Painter, egui::layers::ShapeIdx, egui::Rect)>,
     cell_background: CellBackground,
+    density: TableDensity,
 }
 
 /// One reserved background slot for an entire contiguous selection, below all its cells.
@@ -244,6 +270,7 @@ fn table_sized<'a, R>(
                             slot: ui.painter().add(egui::Shape::Noop),
                             shapes: Vec::new(),
                         },
+                        density: TableDensity::Regular,
                     };
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if fitted {
@@ -377,6 +404,27 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// Enable before adding rows for denser long lists: drops the extra `space_8` from row height
+    /// and matches cell padding. Regular tables keep [`TableDensity::Regular`] unless opted in.
+    pub fn compact(&mut self) {
+        self.density = TableDensity::Compact;
+    }
+
+    /// Set the table's row density (`Regular` or `Compact`). Call before adding rows.
+    pub fn density(&mut self, density: TableDensity) {
+        self.density = density;
+    }
+
+    /// Height of one data row in this table ([`table_row_height`] or [`compact_table_row_height`]).
+    pub fn row_height(&self) -> f32 {
+        self.density.row_height()
+    }
+
+    /// Whether this table uses compact rows.
+    pub fn is_compact(&self) -> bool {
+        self.density == TableDensity::Compact
+    }
+
     /// Enable before adding rows. Background cell targets are registered before their content,
     /// so buttons, editors and dropdowns win clicks. Opt in to editable tables only where this
     /// interaction is appropriate; selecting a cell does not start its editor. Plain cell text
@@ -457,9 +505,10 @@ impl<'a> Table<'a> {
         solidcraft_ui_registry::publish_count(&format!("dialog:table:{}:selection:cells", self.id), count as f64);
         let t = Tokens::get();
         if block.is_positive() {
-            // The visual cell box includes four points around the content. The stroke stays
+            // The visual cell box includes padding around the content. The stroke stays
             // inside that box, leaving the text in place and clear of the focus ring.
-            block = block.expand(t.space_4);
+            let pad = if self.is_compact() { vec2(t.space_4, t.space_2) } else { vec2(t.space_4, t.space_4) };
+            block = block.expand2(pad);
             let ppp = ui.ctx().pixels_per_point().max(0.5);
             block.min = (block.min.to_vec2() * ppp).round().to_pos2() / ppp;
             block.max = (block.max.to_vec2() * ppp).round().to_pos2() / ppp;
@@ -610,7 +659,8 @@ impl<'a> Table<'a> {
         self.previous_row = None;
         self.group_has_rows |= count > 0;
         let t = Tokens::get();
-        let (rect, _) = ui.allocate_exact_size(vec2(self.width(), row_height() - t.space_2), egui::Sense::hover());
+        let group_height = if self.is_compact() { (row_height() - t.space_6).max(t.space_16 + t.space_4) } else { row_height() - t.space_2 };
+        let (rect, _) = ui.allocate_exact_size(vec2(self.width(), group_height), egui::Sense::hover());
         let mut response = ui.interact(rect, ui.scope_id().with((&self.id, "group", key)), egui::Sense::click());
         if response.clicked() {
             *open = !*open;
@@ -703,7 +753,7 @@ impl<'a> Table<'a> {
         if count > 0 {
             self.finish_selection();
             self.previous_row = None;
-            ui.allocate_space(vec2(0.0, super::table_row_height() * count as f32));
+            ui.allocate_space(vec2(0.0, self.row_height() * count as f32));
             self.rows = self.rows.saturating_add(count);
         }
     }
@@ -718,7 +768,8 @@ impl<'a> Table<'a> {
             super::text(ui, &self.empty, super::Text::Note(&self.id));
             self.empty_shown = true;
         }
-        let size = vec2(self.width(), row_height() - t.space_4);
+        let prompt_height = if self.is_compact() { (row_height() - t.space_6).max(t.font_label + t.space_8) } else { row_height() - t.space_4 };
+        let size = vec2(self.width(), prompt_height);
         let (rect, response) = if self.frozen_count() == 0 {
             ui.allocate_exact_size(size, egui::Sense::click())
         } else {
@@ -737,7 +788,7 @@ impl<'a> Table<'a> {
 
     fn row_content(&mut self, ui: &mut Ui, key: &str, selected: bool, force: bool, add: impl FnOnce(&mut TableRow<'_>)) -> Response {
         let t = Tokens::get();
-        let (allocation, _) = ui.allocate_exact_size(vec2(self.width(), super::table_row_height()), egui::Sense::hover());
+        let (allocation, _) = ui.allocate_exact_size(vec2(self.width(), self.row_height()), egui::Sense::hover());
         let rect = allocation.shrink2(vec2(t.space_4, 0.0));
         let response = ui.interact(rect, ui.scope_id().with((&self.id, key)), egui::Sense::click());
         let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
@@ -815,6 +866,7 @@ impl<'a> Table<'a> {
         }
         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, key));
         solidcraft_ui_registry::publish_rect(&format!("dialog:table:{}:{key}", self.id), rect);
+        let compact = self.is_compact();
         ui.push_id((&self.id, key), |ui| {
             add(&mut TableRow {
                 ui,
@@ -826,6 +878,7 @@ impl<'a> Table<'a> {
                 left,
                 id: format!("dialog:table:{}:{key}", self.id),
                 selectable: self.cell_selection.is_some(),
+                compact,
             });
         });
         ui.advance_cursor_after_rect(allocation);
@@ -846,11 +899,16 @@ pub struct TableRow<'a> {
     left: f32,
     id: String,
     selectable: bool,
+    compact: bool,
 }
 
 impl TableRow<'_> {
     /// Place an inline field, text, choice or row actions in the next clipped cell.
     pub fn cell<R>(&mut self, add: impl FnOnce(&mut Ui) -> R) -> R {
+        self.cell_with_info(egui::UiStackInfo::default(), add)
+    }
+
+    pub(super) fn cell_with_info<R>(&mut self, info: egui::UiStackInfo, add: impl FnOnce(&mut Ui) -> R) -> R {
         let width = self.widths.get(self.column).copied().unwrap_or(0.0);
         let label = self.columns.get(self.column).map_or("", |c| c.label);
         let at = egui::Rect::from_min_size(egui::pos2(self.left, self.rect.top()), vec2(width, self.rect.height()));
@@ -858,10 +916,14 @@ impl TableRow<'_> {
         solidcraft_ui_registry::publish_rect(&format!("{}:cell:{label}", self.id), rect);
         self.column += 1;
         self.left += width + Tokens::get().space_8;
-        let mut stack = egui::UiStackInfo::default().with_tag_value(super::layout::LABEL, label.to_owned());
+        let mut stack = info.with_tag_value(super::layout::LABEL, label.to_owned());
         if self.selectable {
             stack = stack.with_tag(CELL_SELECTION);
         }
+        if self.compact {
+            stack = stack.with_tag(COMPACT_TABLE);
+        }
+        let compact = self.compact;
         self.ui
             .scope_builder(
                 egui::UiBuilder::new()
@@ -889,6 +951,10 @@ impl TableRow<'_> {
                         state.expansion = 0.0;
                     }
                     ui.spacing_mut().text_edit_width = width;
+                    if compact {
+                        ui.spacing_mut().interact_size.y = compact_cell_control_height();
+                        ui.spacing_mut().button_padding = vec2(t.space_6, t.space_2);
+                    }
                     add(ui)
                 },
             )
@@ -899,7 +965,7 @@ impl TableRow<'_> {
 /// Clipped row name beside compact actions. Tokens: control_height and scope font/spacing.
 pub fn label_actions(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui)) {
     let width = dimension(ui.available_width());
-    ui.allocate_ui_with_layout(vec2(width * LABEL_ACTIONS_SHARE, row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(width * LABEL_ACTIONS_SHARE, cell_control_height(ui)), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         super::text(ui, text, super::Text::Cell);
     });
     add(ui);
@@ -1034,7 +1100,8 @@ pub fn removable_header(ui: &mut Ui, label: &str) -> bool {
 /// Icon-only row delete. The old Actions handles remain aliases for the bin target.
 pub fn bin_button(ui: &mut Ui, tooltip: &str) -> Response {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), egui::Sense::hover());
+    let size = cell_control_height(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
     let response = super::actions::icon_button_colored(ui, rect, "delete", tooltip, Some(t.form_error));
     for (row, label) in
         [("Actions", "Delete"), ("Actions", "×"), (super::layout::label(ui), solidcraft_ui_text::tr_label("Delete")), (super::layout::label(ui), "×")]

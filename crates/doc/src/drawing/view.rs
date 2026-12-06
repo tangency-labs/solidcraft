@@ -50,7 +50,7 @@ use solidcraft_render::VisualStyle;
 
 use super::cutting_line::CuttingLine;
 use super::dimension::{ModelEdge, check_edge};
-use super::fold::{Axonometry, auxiliary_basis, pictorial_basis};
+use super::fold::{Axonometry, auxiliary_basis, looking_basis, pictorial_basis};
 use super::{Drawing, add_by_id, in_id_order, require};
 use crate::drawing_view::{
     Exploded, HiddenBodies, HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, MAX_POSE_VALUE, MAX_REFERENCE_SHOWN_PERCENT, OccurrencePaths, Pose, Shows,
@@ -258,6 +258,17 @@ pub enum ViewKind {
         parent: u64,
         toward: [f64; 2],
     },
+    /// A view of `parent` that looks along `look` (a unit in the design's frame: an edge's direction,
+    /// or into a face, against its outward normal, read exactly from the model), its paper x
+    /// horizontal in the parent, at its scale and settings, placed apart on the side `toward` of it
+    /// ([`looking_basis`]). An edge along `look` is seen end-on and a face square to it at its true
+    /// shape.
+    Looking {
+        #[serde(with = "crate::ids")]
+        parent: u64,
+        toward: [f64; 2],
+        look: [f64; 3],
+    },
     /// A region of `parent` inside `boundary`, drawn again at its own scale and placed apart: the
     /// parent shows the boundary and the detail's letter, the detail what lies inside it.
     Detail {
@@ -282,7 +293,7 @@ impl ViewKind {
             ViewKind::Projected { .. } => "projected",
             ViewKind::Section { .. } => "section",
             ViewKind::Pictorial { .. } => "pictorial",
-            ViewKind::Auxiliary { .. } => "auxiliary",
+            ViewKind::Auxiliary { .. } | ViewKind::Looking { .. } => "auxiliary",
             ViewKind::Detail { .. } => "detail",
             ViewKind::Flat { .. } => "flat",
         }
@@ -298,6 +309,7 @@ impl ViewKind {
             | ViewKind::Section { parent, .. }
             | ViewKind::Pictorial { parent, .. }
             | ViewKind::Auxiliary { parent, .. }
+            | ViewKind::Looking { parent, .. }
             | ViewKind::Detail { parent, .. } => Some(*parent),
         }
     }
@@ -307,7 +319,12 @@ impl ViewKind {
     /// command puts it.
     pub fn beside(&self) -> Option<Beside> {
         match self {
-            ViewKind::Base { .. } | ViewKind::Flat { .. } | ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Detail { .. } => None,
+            ViewKind::Base { .. }
+            | ViewKind::Flat { .. }
+            | ViewKind::Section { .. }
+            | ViewKind::Auxiliary { .. }
+            | ViewKind::Looking { .. }
+            | ViewKind::Detail { .. } => None,
             ViewKind::Projected { side, .. } => Some(Beside::Side(*side)),
             ViewKind::Pictorial { diagonal, .. } => Some(Beside::Diagonal(*diagonal)),
         }
@@ -322,6 +339,7 @@ impl ViewKind {
             | ViewKind::Section { .. }
             | ViewKind::Pictorial { .. }
             | ViewKind::Auxiliary { .. }
+            | ViewKind::Looking { .. }
             | ViewKind::Detail { .. } => None,
         }
     }
@@ -514,6 +532,7 @@ pub struct ResolvedView {
     pub visual_style: Setting<VisualStyle>,
     pub reference_style: Setting<VisualStyle>,
     pub reference_hides_model: Setting<bool>,
+    /// Whether it draws tangent edges: the chain's, else the drawing's, else the default (hide).
     pub tangent_edges: Setting<TangentEdges>,
     /// The subtrees it draws: every body when None.
     pub occurrences: Setting<Option<OccurrencePaths>>,
@@ -614,7 +633,8 @@ impl View {
         self.shows_turn()
             || matches!(
                 (&self.kind, self.place),
-                (ViewKind::Projected { .. }, ViewPlace::At(_)) | (ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Detail { .. }, _)
+                (ViewKind::Projected { .. }, ViewPlace::At(_))
+                    | (ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Looking { .. } | ViewKind::Detail { .. }, _)
             )
     }
 
@@ -854,6 +874,20 @@ impl Drawing {
                 })?;
                 require(matches!(view.place, ViewPlace::At(_)), || "an auxiliary view is placed at a point: it isn't lined up with its parent".into())
             }
+            ViewKind::Looking { parent, toward, look } => {
+                self.chain_of(view.id)?;
+                self.can_project_from(*parent)?;
+                self.drawn_on_unturned(*parent)?;
+                let unit = |v: &[f64]| v.iter().all(|c| c.is_finite() && c.abs() <= 1.0) && v.iter().any(|c| c.abs() >= 0.5);
+                require(unit(toward) && unit(look), || {
+                    "a view looking along a reference has a toward and a look of about unit length: each number at most 1 either way, one at least 0.5".into()
+                })?;
+                // The rule the view resolves with: a look the parent's frame can't hold up is refused here.
+                looking_basis(&NamedView::Front.basis(), *look)?;
+                require(matches!(view.place, ViewPlace::At(_)), || {
+                    "a view looking along a reference is placed at a point: it isn't lined up with its parent".into()
+                })
+            }
             ViewKind::Detail { parent, boundary } => {
                 self.chain_of(view.id)?;
                 self.can_detail(*parent)?;
@@ -890,12 +924,12 @@ impl Drawing {
         require(!section, || "not supported yet: a detail of a section view".into())
     }
 
-    /// Whether a section, auxiliary or detail view can be made from view `parent`: its cutting line,
+    /// Whether a section, auxiliary, looking or detail view can be made from view `parent`: its cutting line,
     /// its side or its region is drawn on the parent's paper, which a turned parent turns, so not from a
     /// turned view yet.
     fn drawn_on_unturned(&self, parent: u64) -> Result<()> {
         let turned = self.view(parent).is_some_and(|p| p.rotation != 0.0);
-        require(!turned, || "not supported yet: a section, auxiliary or detail view of a turned view".into())
+        require(!turned, || "not supported yet: a section, auxiliary, looking or detail view of a turned view".into())
     }
 
     /// The rules of a view that ends a chain, a base or flat pattern view: it draws one of the
@@ -938,6 +972,7 @@ impl Drawing {
                     cut = (view.id == id).then(|| Cut { line: line.clone(), parent });
                 }
                 ViewKind::Auxiliary { toward: [x, y], .. } => basis = auxiliary_basis(&basis, Vec2::new(*x, *y), self.projection)?,
+                ViewKind::Looking { look, .. } => basis = looking_basis(&basis, *look)?,
             }
         }
         let scale = inherited(&chain, |s| s.scale).ok_or_else(|| DocError::Invalid(format!("view {} has no scale", ids::encode(id))))?;
@@ -955,7 +990,10 @@ impl Drawing {
             visual_style: or_default(&chain, |s| s.visual_style, defaults.visual_style),
             reference_style: or_default(&chain, |s| s.reference_style, defaults.reference_style),
             reference_hides_model: or_default(&chain, |s| s.reference_hides_model, defaults.reference_hides_model),
-            tangent_edges: or_default(&chain, |s| s.tangent_edges, defaults.tangent_edges),
+            tangent_edges: inherited(&chain, |s| s.tangent_edges).unwrap_or(match self.tangent_edges {
+                Some(value) => Setting { value, set_by: SetBy::Drawing },
+                None => Setting { value: defaults.tangent_edges, set_by: SetBy::Default },
+            }),
             occurrences: or_default(&chain, |s| s.occurrences.clone().map(Some), None),
             hide: or_default(&chain, |s| s.hide.clone().map(Some), None),
             hide_bodies: or_default(&chain, |s| s.hide_bodies.clone().map(Some), None),
@@ -990,6 +1028,7 @@ impl Drawing {
                     | ViewKind::Section { .. }
                     | ViewKind::Pictorial { .. }
                     | ViewKind::Auxiliary { .. }
+                    | ViewKind::Looking { .. }
                     | ViewKind::Detail { .. },
                 ) => {
                     return Err(DocError::Invalid(format!("{} view {} isn't placed at a point", view.kind.name(), ids::encode(view.id))));
@@ -1075,15 +1114,20 @@ impl Drawing {
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
     /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name, then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
-    /// it (`SCALE 2:1`). None when it draws no label: it has none, doesn't need one, is hidden, or
-    /// shows no part.
+    /// it (`SCALE 2:1`). A section is named by its cutting line, so its letter reads twice about a
+    /// dash (`B-B`, #26386): the words a made label carries are not its name and print as none, and
+    /// words of its own print before it. None when it draws no label: it has none, doesn't need one,
+    /// is hidden, or shows no part.
     pub fn label_text(&self, id: u64) -> Option<String> {
         let view = self.view(id).filter(|view| view.needs_letter())?;
         let label = view.label.as_ref().filter(|label| label.shown)?;
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
-        let letter = label.show_letter.then(|| after(&label.words, label.letter.clone()));
+        let section = matches!(view.kind, ViewKind::Section { .. });
+        let words = if section && label.words == VIEW_WORDS { "" } else { label.words.as_str() };
+        let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
+        let letter = label.show_letter.then(|| after(words, named));
         let lines: Vec<String> = [
             match (letter, turn) {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),

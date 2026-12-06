@@ -44,7 +44,20 @@
 //! faces are given their surface turned about its axis into the middle of the widest gap they
 //! leave round it and joined across the split ([`join_across_seam`]), as the shell joins them
 //! before its offset ([`seam_split`], a cone or cylinder): the face is one again, and the
-//! pieces of each edge the seam split are one edge again.
+//! pieces of each edge the seam split are one edge again. A sphere's split is read the same way
+//! ([`sphere_seam_split`]): a half sphere's cap left as two faces split along its seam meridian
+//! from its rim to its pole (solidcraft#20980).
+//!
+//! **A seam between two faces beside the chain.** Such a split can also run beside the chain:
+//! a tube that is two faces of one cylinder, split along a generator 0.224 from the rim the
+//! round runs along, leaves the face the round rolls on a strip narrower than the round reaches,
+//! and the side edge at the rim's end (the tube's circle onto its cap) cut 0.224 long by the
+//! split's vertex, so the round's rail runs on past the side edge it must end on
+//! (solidcraft#20980). At each vertex where the chain runs on from one of its edges into another
+//! (a corner of the chain; at an end of the chain the round ends on, or rolls over, the faces
+//! past it, solidcraft#17345), a side edge not of the chain, proved no longer than the blend
+//! reaches there, that ends on a seam split of the face the blend rolls on, is joined as above
+//! ([`splits_beside`]).
 //!
 //! The Roll-over's second pass does the same for its cylinders
 //! ([`crate::blend::blend_corner::rollover::chain_off_seams`], #19505). The seam is not put back
@@ -92,7 +105,9 @@ use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::seam_turn::{join_across_seam, seam_split, turn_seam, SeamSplit};
+use crate::topology::brep::seam_turn::{
+    join_across_seam, seam_split, sphere_seam_split, turn_seam, SeamSplit,
+};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -159,7 +174,7 @@ pub fn chain_off_short_seam_pieces(
         if b.edge(found.edge).is_err() {
             continue;
         }
-        let split = match seam_split(k, b, found.edge, &[]) {
+        let split = match split_of(k, b, found.edge) {
             Ok(Some(split)) => split,
             Err(c) if c.is_cancelled() => return Err(c),
             Ok(None) | Err(_) => continue,
@@ -382,6 +397,13 @@ fn pieces(
         };
         let (start, end) = edge::start_end_vertices(b, e)?;
         for at in [start, end].into_iter().flatten() {
+            if let Some(r) = reach_of(i) {
+                for split in splits_beside(k, b, e, at, edges, r)? {
+                    if !out.splits.iter().any(|s| s.edge == split.edge) {
+                        out.splits.push(split);
+                    }
+                }
+            }
             let (n, split, touch) = match side_edgeuse_across_seam_vertex(k, b, eu, at, tol_deg)? {
                 Some(next) => match eu1::edge(b, next)? {
                     Some(n) => (n, None, None),
@@ -538,16 +560,12 @@ fn across_seam_split(
         let Some(&n) = at_edges.iter().find(|&&y| y != e && y != x) else {
             continue;
         };
-        // a seam split lies between two faces on cones ([`seam_split`] reads the rest)
-        let mut on_cones = true;
-        for f in edge::faces(b, x, None)? {
-            let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
-            on_cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
-        }
-        if !on_cones {
+        // a seam split lies between two faces on cones or on spheres ([`split_of`] reads the
+        // rest)
+        if !on_cones_or_spheres(b, x)? {
             continue;
         }
-        let split = match seam_split(k, b, x, &[]) {
+        let split = match split_of(k, b, x) {
             Ok(Some(split)) => split,
             Err(c) if c.is_cancelled() => return Err(c),
             Ok(None) | Err(_) => continue,
@@ -582,6 +600,102 @@ fn across_seam_split(
         }
     }
     Ok(None)
+}
+
+/// Edge `x` as a seam split on a cone or cylinder ([`seam_split`]) or on a sphere
+/// ([`sphere_seam_split`]), by its faces' surface; `None` for any other edge, and where the
+/// split cannot be read (a seam is only the surface's parameterisation: the chain is then
+/// blended across it as it is).
+///
+/// # Errors
+/// A cancellation of reading the split.
+fn split_of(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
+    let sphere = match edge::faces(b, x, None)?.first() {
+        Some(&f) => matches!(
+            b.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Sphere(_))
+        ),
+        None => return Ok(None),
+    };
+    let read = if sphere {
+        sphere_seam_split(k, b, x, &[])
+    } else {
+        seam_split(k, b, x, &[])
+    };
+    match read {
+        Ok(split) => Ok(split),
+        Err(c) if c.is_cancelled() => Err(c),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Whether edge `x` lies between two faces on cones, or two on spheres.
+///
+/// # Errors
+/// Those of reading the faces.
+fn on_cones_or_spheres(b: &Brep, x: EdgeId) -> Result<bool> {
+    let (mut cones, mut spheres) = (true, true);
+    for f in edge::faces(b, x, None)? {
+        let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+        cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
+        spheres &= matches!(kind, Some(SurfaceKind::Sphere(_)));
+    }
+    Ok(cones || spheres)
+}
+
+/// Not upstream (solidcraft#20980): the seam splits beside chain edge `e` at its end `at`, where
+/// the chain runs on through `at` into another of its edges (a corner of the chain): for each
+/// other edge S at `at` not of the chain `edges`, proved no longer than `reach`, each seam split
+/// X ([`split_of`]) at S's other end whose faces include a face of both `e` and S, the face the
+/// blend rolls on, which X narrows to a strip as wide as S. Joined, the strip is the face again
+/// and S runs on to the next edge, so the corner's rails end on it. (At an end of the chain the
+/// round ends on, or rolls over, the faces past it, solidcraft#17345: none is taken there.)
+///
+/// # Errors
+/// Those of the topology walks, the length enclosure and of reading a split.
+fn splits_beside(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    at: VertexId,
+    edges: &[EdgeId],
+    reach: f64,
+) -> Result<Vec<SeamSplit>> {
+    let mut found = Vec::new();
+    let through = vertex::edges(b, at, None)?;
+    if !through.iter().any(|&x| x != e && edges.contains(&x)) {
+        return Ok(found);
+    }
+    let on_e = edge::faces(b, e, None)?;
+    for side in through {
+        if edges.contains(&side) || edge::is_closed(b, side)? {
+            continue;
+        }
+        let (Some(s), Some(z)) = edge::start_end_vertices(b, side)? else {
+            continue;
+        };
+        let far = if s == at { z } else { s };
+        let on_side = edge::faces(b, side, None)?;
+        let mut beside = Vec::new();
+        for x in vertex::edges(b, far, None)? {
+            if x == side || edges.contains(&x) || !on_cones_or_spheres(b, x)? {
+                continue;
+            }
+            let narrows = edge::faces(b, x, None)?
+                .iter()
+                .any(|f| on_e.contains(f) && on_side.contains(f));
+            if !narrows {
+                continue;
+            }
+            if let Some(split) = split_of(k, b, x)? {
+                beside.push(split);
+            }
+        }
+        if !beside.is_empty() && no_longer_than(k, b, side, reach)? {
+            found.extend(beside);
+        }
+    }
+    Ok(found)
 }
 
 /// The chain edge `e` continued across its end `at` where the seam of a face F on a cone or
