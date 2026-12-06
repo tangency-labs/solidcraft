@@ -36,6 +36,21 @@ fn sub(s: &mut Session, id: &str, p: Value) -> Result<Value> {
     Ok(r)
 }
 
+/// `component.delete` of each of `components` inside this command, as [`sub`] would run it for
+/// each, but with the model evaluated once, after the last: each evaluation can rebuild most of a
+/// large design, and the components' removals read the model only for what they remove, which
+/// [`super::component::delete_components`] reads once for all of them. A parent deleted first
+/// takes its subcomponents with it.
+fn delete_components(s: &mut Session, components: &[u64]) -> Result<()> {
+    let spec = super::find_command("component.delete").ok_or_else(|| EngineError::UnknownCommand("component.delete".into()))?;
+    for c in components {
+        s.check_command(spec, &json!({ "component": c }))?;
+    }
+    super::component::delete_components(s, components, spec.id)?;
+    s.refresh();
+    Ok(())
+}
+
 fn keys(p: &Value, k: &str) -> Vec<String> {
     match p.get(k) {
         Some(Value::Array(a)) => {
@@ -490,12 +505,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         components.push(id);
     }
     components.dedup();
-    for c in components {
-        // A parent deleted first takes its subcomponents with it.
-        if s.doc.components.iter().any(|x| x.id == c) {
-            sub(s, "component.delete", json!({ "component": c }))?;
-            done = true;
-        }
+    if !components.is_empty() {
+        delete_components(s, &components)?;
+        done = true;
     }
     for k in keys(p, "canvases") {
         // A locked canvas stays (#12310), as a locked body does.
@@ -1350,6 +1362,53 @@ mod tests {
         let id = s.model.state().sketch(sk).unwrap().sketch.curves[0].id.clone();
         run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": id}]}));
         assert!(s.model.state().sketch(sk).unwrap().sketch.curves.is_empty());
+    }
+
+    /// Components deleted together go with one evaluation of the model, as one does, not one each
+    /// (on a large design each evaluation can rebuild most of it), and leave the design as
+    /// deleting them one at a time does: a subcomponent picked with its parent goes with it, a
+    /// deleted body's material goes, and one undo brings them all back.
+    #[test]
+    fn components_deleted_together_evaluate_the_model_once() {
+        // Four parts with a box each, the last one inside the third, and the first box steel.
+        let design = || {
+            let mut s = Session::default();
+            let mut parts = Vec::new();
+            for i in 0..4 {
+                if i < 3 {
+                    run(&mut s, "component.activate", json!({"component": 0}));
+                }
+                parts.push(run(&mut s, "component.create", json!({"name": format!("Part {i}")}))["component"].as_u64().unwrap());
+                run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [i * 10, 0, 0]}));
+            }
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let steel = s.model.state().bodies[0].name.clone();
+            run(&mut s, "material.assign", json!({"bodies": [steel], "material": "Steel"}));
+            (s, parts)
+        };
+        let evaluations = |s: &mut Session, components: &[u64]| {
+            let before = s.evaluation_count();
+            run(s, "selection.delete", json!({"components": components}));
+            s.evaluation_count() - before
+        };
+        let (mut one, parts) = design();
+        let for_one = evaluations(&mut one, &parts[..1]);
+        let (mut together, parts) = design();
+        assert_eq!(evaluations(&mut together, &[parts[0], parts[2], parts[3]]), for_one, "three components, one evaluation");
+        assert_eq!(together.doc.components.len(), 1);
+        assert_eq!(bodies(&together), 1);
+        assert!(together.doc.materials.is_empty(), "the steel box went: {:?}", together.doc.materials);
+
+        let (mut apart, parts) = design();
+        for c in [parts[0], parts[2]] {
+            run(&mut apart, "component.delete", json!({"component": c}));
+        }
+        assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
+        let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&together), names(&apart));
+
+        run(&mut together, "edit.undo", json!({}));
+        assert_eq!((together.doc.components.len(), bodies(&together)), (4, 4));
     }
 
     /// A rectangle picked by clicking inside it (a profile) goes with Delete while sketching

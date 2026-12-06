@@ -1241,6 +1241,85 @@ fn deleting_a_component_of_an_imported_assembly_deletes_its_bodies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Parts of an imported assembly deleted together (`selection.delete` of their components) go
+/// with one evaluation of the model, as one part does, not one each, and leave the design as
+/// deleting them one at a time does: the Import skips both, and the parts left keep their bodies'
+/// names and places, also rebuilt.
+#[test]
+fn deleting_components_of_an_imported_assembly_together_evaluates_the_model_once() {
+    let dir = temp_dir("delete-subcomponents-together");
+    // Four parts in a row, each with a body named "Part".
+    let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    let pin = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
+    let peg = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 8.0)).unwrap();
+    let cap = box_solid(Vec3::ZERO, Vec3::new(6.0, 6.0, 5.0)).unwrap();
+    let part = |name: &str, body| ExportProduct {
+        name: name.into(),
+        bodies: vec![ExportBody { name: "Part".into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let products = vec![
+        ExportProduct {
+            name: "FourParts".into(),
+            bodies: Vec::new(),
+            children: vec![
+                (1, at(0.0, 0.0, 0.0), "Plate-1".into()),
+                (2, at(40.0, 0.0, 0.0), "Pin-1".into()),
+                (3, at(80.0, 0.0, 0.0), "Peg-1".into()),
+                (4, at(120.0, 0.0, 0.0), "Cap-1".into()),
+            ],
+        },
+        part("Plate", &plate),
+        part("Pin", &pin),
+        part("Peg", &peg),
+        part("Cap", &cap),
+    ];
+    let path = dir.join("four_parts.step").to_string_lossy().to_string();
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    let inserted = || {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        // The import's check of its parts runs beside the session, and settling what it found
+        // evaluates the design again: settled here, so each delete below counts its own
+        // evaluations alone, however long the check takes.
+        for (_, checks) in s.model.running_import_checks() {
+            checks.wait();
+        }
+        s.settle_import_checks();
+        s
+    };
+    let holding = |s: &mut Session| -> Vec<(String, Vec<String>)> { bodies_by_component(s).into_iter().filter(|(_, b)| !b.is_empty()).collect() };
+    let deleting = |s: &mut Session, components: Value| {
+        let before = s.evaluation_count();
+        run(s, "selection.delete", json!({"components": components}));
+        s.evaluation_count() - before
+    };
+
+    // What is left: the plate and the peg, with the names and places they had.
+    let mut all = inserted();
+    let kept = |name: &str| !matches!(name, "Pin" | "Cap");
+    let expected: Vec<(String, Vec<String>)> = holding(&mut all).into_iter().filter(|(c, _)| kept(c)).collect();
+    assert_eq!(expected.len(), 2, "{expected:?}");
+    let boxes: Vec<[i64; 6]> = shown_boxes(&all).into_iter().filter(|b| b[0] == 0 || b[0] == 80_000).collect();
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+
+    let for_one = deleting(&mut inserted(), json!(["Pin"]));
+    let mut together = inserted();
+    assert_eq!(deleting(&mut together, json!(["Pin", "Cap"])), for_one, "two parts, one evaluation");
+    let mut apart = inserted();
+    run(&mut apart, "component.delete", json!({"component": "Pin"}));
+    run(&mut apart, "component.delete", json!({"component": "Cap"}));
+    assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
+    for s in [&mut together, &mut apart] {
+        assert_eq!(holding(s), expected);
+        assert_eq!(shown_boxes(s), boxes);
+        run(s, "timeline.compute_all", json!({}));
+        assert_eq!(holding(s), expected, "rebuilt");
+        assert_eq!(shown_boxes(s), boxes, "rebuilt");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Inspection must inventory the STEP's six placements, not its three definitions (#21797).
 /// The expected boxes/volumes come from rig_file's dimensions and the second arm's Z quarter-turn.
 #[test]
