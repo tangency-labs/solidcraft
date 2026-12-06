@@ -20,10 +20,15 @@ use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_weld};
+use crate::weld_fillet_apart::FilletRefusal as ApartRefusal;
 use crate::weld_fusion::FusionRefusal;
+use crate::weld_groove::GrooveRefusal;
+use crate::weld_groove_bent::BentRefusal;
+use crate::weld_groove_revolved::RevolvedRefusal;
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
 use crate::weld_stake::StakeRefusal;
+use crate::weld_surfacing::SurfacingRefusal;
 
 /// Where a weld stands with its parts after they changed.
 #[derive(Debug, Clone, PartialEq)]
@@ -207,6 +212,13 @@ fn size_that_fits(refusal: &WeldBuildRefusal) -> Option<(&'static str, f64)> {
         WeldBuildRefusal::Seam(r) | WeldBuildRefusal::Stake(StakeRefusal::Path(r)) => seam(r),
         WeldBuildRefusal::Fusion(r) | WeldBuildRefusal::Stake(StakeRefusal::Fusion(r)) => fusion(r),
         WeldBuildRefusal::Stake(StakeRefusal::PastFaceEdge { fits, .. }) => Some(("w", *fits)),
+        // a groove's or a fillet's face the fill cannot take: the face's height or depth that builds
+        WeldBuildRefusal::Groove(GrooveRefusal::Fill { fit, .. })
+        | WeldBuildRefusal::Bent(BentRefusal::Groove(GrooveRefusal::Fill { fit, .. }))
+        | WeldBuildRefusal::Revolved(RevolvedRefusal::Groove(GrooveRefusal::Fill { fit, .. }))
+        | WeldBuildRefusal::FilletApart(ApartRefusal::Fill { fit, .. }) => fit.map(|f| ("h", f)),
+        // the weld is built as one layer, so the thickness of all the layers is its thickness
+        WeldBuildRefusal::Surfacing(SurfacingRefusal::TooThick { fits }) => Some(("t", *fits)),
         _ => None,
     }
 }
