@@ -628,6 +628,14 @@ fn one_connectors_ends_on_both_flanges_of_a_column_cut_both() {
     let lost = before - volume_of(&state_of(&doc, fid), "C");
     let want = 2.0 * 4.0 * std::f64::consts::PI * 11.0 * 11.0 * 12.0;
     assert!(near(lost, want), "{lost} vs {want}");
+    // Both ends scan the one column, side by side on copies of it; read one after another (a
+    // model of its own, so nothing is given again) they give the very same report and cut.
+    SERIAL_SCANS.set(true);
+    let (serial, _) = report_of(&doc, fid);
+    let serial_lost = before - volume_of(&state_of(&doc, fid), "C");
+    SERIAL_SCANS.set(false);
+    assert_eq!((&serial.kinds, &serial.lines), (&kinds, &lines));
+    assert!((serial_lost - lost).abs() < 1e-9 * lost, "{serial_lost} vs {lost}");
 }
 
 #[test]

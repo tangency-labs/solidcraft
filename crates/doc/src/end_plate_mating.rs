@@ -490,7 +490,7 @@ impl MatingReport {
         }
         let flip = |q: [f64; 2]| [q[0] * src.hand, q[1]];
         let q = WallQuery { points: Vec::new(), lines: lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect(), ..src.query.clone() };
-        let (_, scan) = scan_wall(&src.body, &q)?;
+        let (_, scan) = scan_wall(&src.body, &q, false)?;
         let lines: Vec<(([f64; 2], [f64; 2]), Vec<WallRun>)> = lines.into_iter().zip(scan.lines).collect();
         let rough = non_flat(&lines);
         let holes = kind
@@ -652,9 +652,16 @@ fn report(
     };
     let mut reads: Vec<Read> = Vec::new();
     let (mut nothing, mut refused): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
-    for (number, fr) in ends {
+    // The ends side by side, each scanning its own copy of its mating body (a probe holds the
+    // body it reads, so ends on one body would wait for each other); in order after.
+    let threads = scan_threads().min(ends.len());
+    let read = |(number, fr): &(u32, EndFrame)| {
         let max_gap = gap_of(*number).unwrap_or(0.0).min(MAX_GAP);
-        match read_end(doc, vals, f, st, fr, &ep, &ask, outer_z, max_gap) {
+        read_end(doc, vals, f, st, fr, &ep, &ask, outer_z, max_gap, threads > 1)
+    };
+    for ((number, _), outcome) in ends.iter().zip(kernel::map_on_threads(ends, threads, read)) {
+        // An end whose reading panicked is one the kernel wouldn't scan.
+        match outcome.unwrap_or(Outcome::Refused) {
             Outcome::Read(r) => reads.push(Read { number: *number, ..*r }),
             Outcome::Nothing => nothing.push(*number),
             Outcome::Refused => refused.push(*number),
@@ -902,7 +909,8 @@ fn hole_tool(p: &PlateNums, holes: &[HoleAt]) -> crate::Result<kernel::Body> {
 
 /// One end's mating face and its scan: [`Outcome::Nothing`] when no face lies behind its plate,
 /// [`Outcome::Refused`] when the kernel won't read the faces it searches, or one lies there but
-/// the kernel won't scan it (or the points asked pass its cap).
+/// the kernel won't scan it (or the points asked pass its cap). `copy`: scan a copy of the
+/// mating body ([`scan_wall`]), for ends read side by side.
 #[allow(clippy::too_many_arguments)]
 fn read_end(
     doc: &Document,
@@ -914,6 +922,7 @@ fn read_end(
     ask: &Asked,
     outer_z: f64,
     max_gap: f64,
+    copy: bool,
 ) -> Outcome {
     let h = f64::from(fr.hand);
     let n = fr.plane.normal() * h;
@@ -954,7 +963,7 @@ fn read_end(
         points: ask.points.iter().map(|&p| flip(p)).collect(),
         lines: ask.lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect(),
     };
-    let Some((tol, scan)) = scan_wall(&b.body, &q) else {
+    let Some((tol, scan)) = scan_wall(&b.body, &q, copy) else {
         return Outcome::Refused;
     };
     let outline = loops(&regions);
@@ -989,16 +998,37 @@ thread_local! {
     static WALL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The most threads one connector's ends, or the editor's scan lines, are scanned on.
+const SCAN_THREADS: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Scan one after another on this thread, to compare with side by side.
+    static SERIAL_SCANS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How many threads scans run on side by side: the cores, at most [`SCAN_THREADS`] (one where
+/// there are no threads, as on the web).
+fn scan_threads() -> usize {
+    #[cfg(test)]
+    if SERIAL_SCANS.get() {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(1, usize::from).clamp(1, SCAN_THREADS)
+}
+
 /// `body`'s wall scan for `q` and the body's zone tolerance; `None` when the kernel refuses it.
 /// A scan of the very same body for the very same query is given again ([`SCANS_KEPT`]): an
 /// edit evaluates the connector again with its mating body unchanged, and the editor asks for
-/// the same scan lines with every preview.
-fn scan_wall(body: &kernel::Body, q: &WallQuery) -> Option<(f64, WallScan)> {
+/// the same scan lines with every preview. `copy`: scan a copy of the body (the same record),
+/// which no other scan holds, so scans of one body run side by side.
+fn scan_wall(body: &kernel::Body, q: &WallQuery, copy: bool) -> Option<(f64, WallScan)> {
     let kept = |k: &(kernel::Body, WallQuery)| k.0.same_shape(body) && k.1 == *q;
     if let Some(found) = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(kept) {
         return Some(found);
     }
-    let Ok((tol, Some(scan))) = kernel::probe::probe(body, "wall scan", |p| (p.zone_tolerance(), p.wall_scan(q))) else {
+    let own = if copy { kernel::Body::from_record(body.record().clone()).ok() } else { None };
+    let Ok((tol, Some(scan))) = kernel::probe::probe(own.as_ref().unwrap_or(body), "wall scan", |p| (p.zone_tolerance(), p.wall_scan(q))) else {
         return None;
     };
     #[cfg(test)]
