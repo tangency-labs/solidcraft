@@ -38,7 +38,13 @@ pub struct Runtime<Cx> {
 
 impl<Cx> Default for Runtime<Cx> {
     fn default() -> Self {
-        Self { modules: BTreeMap::new(), fetched: RefCell::default(), queue: IntentQueue::new(), last_frame: Frame::default(), visible: BTreeSet::new() }
+        Self {
+            modules: BTreeMap::new(),
+            fetched: RefCell::default(),
+            queue: IntentQueue::new(),
+            last_frame: Frame::default(),
+            visible: BTreeSet::new(),
+        }
     }
 }
 
