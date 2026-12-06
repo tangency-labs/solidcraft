@@ -4,8 +4,21 @@ use crate::SolveApp;
 use serde_json::{Value, json};
 use solidcraft_engine::render_preparation::Kind;
 
+fn opt_in(flag: &str) -> bool {
+    std::env::var_os(flag).as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub(super) fn enabled() -> bool {
-    std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA").as_deref() == Some(std::ffi::OsStr::new("1"))
+    opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA")
+}
+
+fn make_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
+    let host = if opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA_TILED_FINAL") {
+        solidcraft_gpu::wavefront::tiled_final_host()
+    } else {
+        solidcraft_gpu::wavefront::host()
+    };
+    host.map_err(|e| e.to_string())
 }
 
 fn ready(app: &SolveApp) -> bool {
@@ -25,7 +38,8 @@ fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     // camera, lighting, bindings and job options. Other launches retain the
     // existing transient draft path rather than silently discarding edits.
     use solidcraft_engine::doc::render_settings::RenderJob;
-    if !manual
+    if opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA_SAVED_SHOT")
+        && !manual
         && !v.dirty
         && v.clean_persisted
         && app.session.doc.render.setups.get(&v.name).is_some_and(|s| matches!(s.job, Some(RenderJob::GpuPath { .. })))
@@ -63,7 +77,7 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         match &app.render_workspace.penumbra_host {
             PathHost::NotStarted => {
                 if button(ui, tr!(app, "render.penumbra.start_device"), Button::Normal).clicked() {
-                    app.render_workspace.penumbra_host.start(|| solidcraft_gpu::wavefront::host().map_err(|e| e.to_string()));
+                    app.render_workspace.penumbra_host.start(make_host);
                     ui.ctx().request_repaint();
                 }
                 return;
