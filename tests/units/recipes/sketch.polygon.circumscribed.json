@@ -1,0 +1,149 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.polygon.circumscribed",
+      "params": {
+        "center": [
+          0,
+          0
+        ],
+        "diameter": "$V",
+        "sides": 4
+      }
+    },
+    "field": ".diameter",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.5,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.5
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.polygon.circumscribed",
+      "params": {
+        "center": [
+          0,
+          0
+        ],
+        "radius": "$V",
+        "sides": 4
+      }
+    },
+    "field": ".radius",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.5,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.polygon.circumscribed",
+      "params": {
+        "center": [
+          0,
+          0
+        ],
+        "radius": "0.5 in",
+        "sides": "$V"
+      }
+    },
+    "field": ".sides",
+    "note": "sides is a count, published as LengthExpr",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 43.994091,
+        "text": 43.994091,
+        "unit": "refused"
+      },
+      "text": "taken",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.polygon.circumscribed): invalid parameters for `sketch.polygon.circumscribed`: sides: expression: expected a unit-less number, got a length (a count needs a unit-less value: divide by a length, e.g. `floor(L / (210 mm))`)"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 3
+  }
+]

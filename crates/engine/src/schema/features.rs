@@ -113,12 +113,12 @@ pub struct ExtrudeParams {
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     /// The sketch to extrude, by id or name. Default: the active sketch, else the last one.
-    /// Ignored when `face` is given.
+    /// Must be omitted when `face` is given.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to extrude. Default: all of them. Ignored when `face` is
-    /// given; not allowed with `thin`.
+    /// Which of the sketch's profiles to extrude. Default: all of them.
+    /// Must be omitted when `face` is given. Not allowed with `thin`.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -127,7 +127,8 @@ pub struct ExtrudeParams {
     /// whole drawn profile. The dialogs send `true`: they highlight the regions they pick.
     #[serde(default)]
     pub exact_regions: Option<bool>,
-    /// A point on a planar body face to extrude instead of a sketch profile.
+    /// A point on a planar body face to extrude instead of a sketch profile. When `face` is given,
+    /// omit `sketch` and `profiles`.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Point3")]
     pub face: Option<Point3>,
@@ -231,6 +232,13 @@ pub struct ExtrudeParams {
     /// How the extrusion combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<ExtrudeOperation>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default for a join from a body's face:
     /// that body, and the body a Join To Object runs to.
     #[serde(default)]
@@ -2442,6 +2450,9 @@ pub struct FeatureResult {
     /// A warning from the evaluation (a Boolean that needed a retry, a reference found again
     /// elsewhere), or `null`.
     pub warning: Option<String>,
+    /// The component an extrude made with `operation: new_component`. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<u64>,
     /// A join that split pieces into bodies of their own because they touch the others only along
     /// an edge or at a point (its `touching: separate`): what to tell the user, and the edit that
     /// makes them one body instead. Left out otherwise, also when the join kept pieces that touch

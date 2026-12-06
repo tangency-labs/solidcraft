@@ -56,6 +56,7 @@ pub(super) fn face_miss(m: Miss) -> Error {
 /// kinds of their own as those kinds, a kernel status as the kernel's words for it, a result
 /// that is not a solid as [`Error::NotSolid`] (with the kernel's words where the kernel said
 /// why), and the rest as [`refused`] words them.
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     if e.not_solid_test().is_some() && detail.is_none() {
@@ -190,6 +191,18 @@ pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Bo
     const CALL: &str = "smlib_thicken";
     let w = working_copy(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken(&w, thickness, symmetric))?;
+    Ok(w)
+}
+
+/// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
+/// faces' normals (negative: against them), or half each way when `symmetric`.
+pub(crate) fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_closed";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_closed(&w, thickness, symmetric))?;
     Ok(w)
 }
 

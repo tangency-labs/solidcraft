@@ -3662,6 +3662,7 @@ mod tests {
             sheet: false,
             copy_of: None,
             mesh: None,
+            unchecked_faces: Vec::new(),
         };
         let tree = vec![solidcraft_kernel::StepNode {
             name: "block".into(),
@@ -4441,6 +4442,80 @@ mod tests {
     }
 
     #[test]
+    fn import_cache_preserves_body_mass_properties_and_bounds_and_rejects_corrupt_measures() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-import-measures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let body = native_geometry().bodies.remove(0);
+        let text = solidcraft_kernel::step_export_bodies(
+            &[solidcraft_kernel::ExportBody { body: &body, name: "Box".into(), color: None }],
+            &solidcraft_kernel::StepHeader::default(),
+        )
+        .unwrap();
+        let mut doc = Document::new("Box");
+        doc.add_feature(crate::step_import_feature(text.as_bytes(), "box.step").unwrap().kind, None).unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        let mut saved = model.saved(&doc).unwrap();
+        // Reset `saved.bodies[0]` to a fresh unmeasured decode so `write_after` must warm it itself.
+        let raw_native = solidcraft_kernel::encode_native_body(&saved.bodies[0]).unwrap();
+        saved.bodies[0] = solidcraft_kernel::decode_native_body(&raw_native).unwrap();
+        let uncached_copy = solidcraft_kernel::decode_native_body(&raw_native).unwrap();
+        let want_mass = solidcraft_kernel::measure_mass(&uncached_copy).unwrap();
+        let want_bounds = uncached_copy.exact_bounds().unwrap();
+        assert!(!saved.bodies[0].has_cached_mass(), "body starts unmeasured before write_after");
+        assert!(!saved.bodies[0].has_cached_exact_bounds(), "body starts without exact bounds before write_after");
+        let key = ImportCache::key(text.as_bytes(), "box.step", &json!({}));
+        let reply = json!({"content_sha256": digest(text.as_bytes())});
+        cache.write_after(key.clone(), doc, saved, reply.clone(), |_| true);
+        let (_, loaded, loaded_reply) = cache.read(&key).expect("cached import must load");
+        assert_eq!(loaded_reply, reply);
+        assert!(!loaded.bodies.is_empty());
+        for b in &loaded.bodies {
+            assert!(b.has_cached_mass(), "cached import body must restore mass properties");
+            assert!(b.has_cached_exact_bounds(), "cached import body must restore exact bounds");
+        }
+        let got_mass = solidcraft_kernel::measure_mass(&loaded.bodies[0]).unwrap();
+        let got_bounds = loaded.bodies[0].exact_bounds().unwrap();
+        assert_eq!(got_mass.volume.to_bits(), want_mass.volume.to_bits());
+        assert_eq!(got_mass.area.to_bits(), want_mass.area.to_bits());
+        assert_eq!(
+            (got_mass.centroid.x.to_bits(), got_mass.centroid.y.to_bits(), got_mass.centroid.z.to_bits()),
+            (want_mass.centroid.x.to_bits(), want_mass.centroid.y.to_bits(), want_mass.centroid.z.to_bits())
+        );
+        assert_eq!(
+            (got_bounds.min.x.to_bits(), got_bounds.min.y.to_bits(), got_bounds.min.z.to_bits()),
+            (want_bounds.min.x.to_bits(), want_bounds.min.y.to_bits(), want_bounds.min.z.to_bits())
+        );
+        assert_eq!(
+            (got_bounds.max.x.to_bits(), got_bounds.max.y.to_bits(), got_bounds.max.z.to_bits()),
+            (want_bounds.max.x.to_bits(), want_bounds.max.y.to_bits(), want_bounds.max.z.to_bits())
+        );
+
+        // Tampering with `measures` in cache/import.json causes a clean cache miss.
+        let path = dir.join(format!("{key}.sc"));
+        let raw = std::fs::read(&path).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&raw)).unwrap();
+        let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..archive.len() {
+            let mut part = archive.by_index(i).unwrap();
+            let name = part.name().unwrap().into_owned();
+            let mut data = Vec::new();
+            part.read_to_end(&mut data).unwrap();
+            if name == "cache/import.json" {
+                let mut binding: Value = serde_json::from_slice(&data).unwrap();
+                binding["measures"][0]["mass_bits"] = json!([f64::INFINITY.to_bits(), 0u64, 0u64, 0u64, 0u64]);
+                data = serde_json::to_vec(&binding).unwrap();
+            }
+            out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            out.write_all(&data).unwrap();
+        }
+        std::fs::write(&path, out.finish().unwrap().into_inner()).unwrap();
+        assert!(cache.read(&key).is_none(), "corrupt measures in cache/import.json must be a miss");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn import_cache_uses_native_trust_checks_and_evicts_oldest_first() {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5013,6 +5088,7 @@ mod tests {
             sheet: false,
             copy_of: None,
             mesh: None,
+            unchecked_faces: Vec::new(),
         };
         let records = Arc::new(solidcraft_kernel::ImportRecords::new(vec![body], Vec::new(), Vec::new(), String::new()));
         let mut doc = document();
@@ -5134,6 +5210,7 @@ mod tests {
             mesh: None,
             copy_of: None,
             sheet: false,
+            unchecked_faces: Vec::new(),
         };
         solidcraft_kernel::ImportRecords::new(vec![tiny; count], Vec::new(), Vec::new(), system.into())
     }
@@ -6128,6 +6205,50 @@ mod tests {
                 .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn a_route_is_saved_without_joints_or_other_assembly_records() {
+        use solidcraft_doc::routes::{CableRoute, RouteAnchor};
+        use solidcraft_kernel::api::record::Vec3;
+
+        let mut doc = Document::new("Static cable");
+        let id = doc.allocate_id().unwrap();
+        let anchor = |point| RouteAnchor { occurrence: vec![], component: 0, point, radius: None, round: false, sources: vec![] };
+        doc.cable_routes.push(CableRoute {
+            id,
+            name: "Cable".into(),
+            anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
+            od: Some(3.0),
+        });
+        let plain = crate::write_design(&doc).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert!(raw.get("assembly").is_none(), "routes do not need a joint record");
+        assert!(raw["cable_routes"].is_array(), "older readers keep the independent field");
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            assert_eq!(reopened.cable_routes, doc.cable_routes);
+        }
+
+        // The older reader knows no routes and writes no `assembly` until the first origin
+        // is added. If it had to keep the whole unknown `assembly` object, its edit would
+        // replace that object and lose the routes.
+        let mut old = serde_json::to_value(Document::new("Static cable")).unwrap();
+        let format = solidcraft_doc::format::FORMAT;
+        let mut keep = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
+            format,
+            reads_up_to: format - 1,
+            unknown_changes: vec!["assembly-routes".into()],
+        });
+        keep.compare(&raw, &old, "newer_file_feature", &[]);
+        old["assembly"] = serde_json::json!({"origins": [{"name": "First origin", "origin": {
+            "occurrence": 0, "snap": {"type": "point", "point": [0, 0, 5], "z": [0, 0, 1]}
+        }}]});
+        assert!(keep.restore_into(&mut old).is_empty());
+        assert_eq!(old["cable_routes"], raw["cable_routes"]);
+        let edited = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(edited.cable_routes, doc.cable_routes);
+        assert_eq!(edited.assembly.origins[0].name, "First origin");
     }
 
     #[test]

@@ -381,7 +381,8 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
-    /// The distance between two flat, parallel faces, on a view that sees both edge-on.
+    /// The distance between two flat, parallel faces seen edge-on, or to the tangent of an outside
+    /// cylinder or sphere.
     Faces {
         a: FaceParam,
         b: FaceParam,
@@ -390,9 +391,9 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
-    /// A body's overall width or height in the view, rounded corners included: between the two
-    /// flat faces that bound it along the view's horizontal or vertical (saved as a `faces`
-    /// dimension).
+    /// A body's full width or height in the view, saved as a `faces` dimension between the flat
+    /// faces or cylinder or sphere tangents that bound it. If one whole cylinder or circle bounds
+    /// both sides, its diameter gives the overall size.
     Overall {
         /// The body's name.
         body: String,

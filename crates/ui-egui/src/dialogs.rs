@@ -101,7 +101,8 @@ pub(crate) const OPS: [&str; 4] = ["new", "join", "cut", "intersect"];
 pub(crate) const OP_LABELS: [&str; 4] = ["New Body", "Join", "Cut", "Intersect"];
 
 /// Whether `kind` is a feature whose command takes `body_name`, and if so whether its operation is
-/// New Body: only then does the feature name a body of its own (#20776).
+/// New Body (or Extrude's New Component, which has no entry in [`OPS`]): only then does the
+/// feature name a body of its own (#20776).
 pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
     let operation = match kind {
         Kind::Extrude { operation, .. }
@@ -642,6 +643,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             InsertDrawing(crate::dialogs_insert_drawing::Place),
             /// Insert Airfoil: how the picked section goes in (`dialogs_insert_airfoil`).
             InsertAirfoil(crate::dialogs_insert_airfoil::Airfoil),
+            /// Insert Gear and Edit Gear (`dialogs_gear`).
+            Gear(crate::dialogs_gear::Gear),
             /// Shaft Spline: a splined shaft, its hub or both (`dialogs_shaft_spline`).
             ShaftSpline(Box<crate::dialogs_shaft_spline::Spline>),
             /// Insert Design: how the picked design comes in (`dialogs_insert_design`).
@@ -681,6 +684,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Pulley(crate::dialogs_pulley::Pulley),
             /// Insert from an ordering code: a data-only generator package (`dialogs_generator`).
             Generator(crate::dialogs_generator::Gen),
+            /// Add Note: a note at a point of the model, its text typed at the callout (`model_notes`).
+            Note(crate::model_notes::Draft),
             /// Edit Text: a sketch text's content and placement (`sketch_text`).
             Text(Box<crate::sketch_text::Tx>),
             TextMove(crate::sketch_text_move::TextMove),
@@ -1755,8 +1760,10 @@ impl Dialog {
                     .or_else(|| crate::dialogs_motion::start(app, id))
                     .or_else(|| crate::dialogs_parts::start(app, id))
                     .or_else(|| crate::dialogs_part_size::start(app, id))
+                    .or_else(|| crate::dialogs_gear::start(app, id))
                     .or_else(|| crate::dialogs_pulley::start(app, id))
                     .or_else(|| crate::dialogs_generator::start(app, id))
+                    .or_else(|| crate::model_notes::start(app, id))
                     .or_else(|| crate::sketch_text::start(app, id))
                     .or_else(|| crate::sketch_text_move::start(app, id))
                     .or_else(|| crate::sketch_modify_ui::start(app, id))?;
@@ -2146,6 +2153,8 @@ impl Dialog {
             Kind::Surface(_) => return true,
             Kind::SketchModify(k) => return k.previews(),
             Kind::Plastic(k) => return k.previews(),
+            // Web previews run on the window thread: a helical gear's sweep can outlast a frame.
+            Kind::Gear(g) => return !(cfg!(target_arch = "wasm32") && g.helix_angle != 0.0),
             Kind::Frame(_)
             | Kind::EndCap(_)
             | Kind::EndPlate(_)
@@ -4197,6 +4206,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::ViewNavigator(_) => "CUSTOM VIEW NAVIGATOR",
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::title(p),
         Kind::InsertAirfoil(_) => crate::dialogs_insert_airfoil::title(),
+        Kind::Gear(g) => crate::dialogs_gear::title(g),
         Kind::ShaftSpline(_) => crate::dialogs_shaft_spline::title(),
         Kind::InsertDesign(_) => crate::dialogs_insert_design::title(),
         Kind::Plastic(k) => k.title(),
@@ -4217,6 +4227,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Part(_) => "INSERT PART",
         Kind::PartSize(_) => "Change Part Size",
         Kind::Pulley(_) => "ui.pulley.title",
+        Kind::Note(_) => "ui.note_title",
         Kind::Generator(_) => "ui.generator.title",
         Kind::Text(_) => "EDIT TEXT",
         Kind::TextMove(_) => "MOVE/COPY TEXT",
@@ -7318,6 +7329,34 @@ pub(crate) fn confirm(app: &mut SolveApp) {
     }
 }
 
+/// Empty pen and finger taps use the same validation and application as OK.
+/// Keep this list explicit: drawing tools and tools that place points keep their clicks.
+pub(crate) fn finish_on_empty_tap(app: &mut SolveApp) -> bool {
+    use crate::sketch_modify_ui::Mod;
+    let supported = app.dialog.as_ref().is_some_and(|d| {
+        if d.awaiting_pick || (matches!(d.kind, Kind::SketchModify(Mod::PatternCirc { .. })) && d.active == 1) {
+            return false;
+        }
+        matches!(
+            d.kind,
+            Kind::Move { .. }
+                | Kind::Scale { .. }
+                | Kind::TransformFace { .. }
+                | Kind::PatternRect { .. }
+                | Kind::PatternCirc { .. }
+                | Kind::PathPattern { .. }
+                | Kind::SketchModify(
+                    Mod::Move { .. } | Mod::Transform { .. } | Mod::Scale { .. } | Mod::PatternRect { .. } | Mod::PatternCirc { .. }
+                )
+        )
+    });
+    if !supported || app.applying.is_some() || app.tool.is_some() {
+        return false;
+    }
+    confirm(app);
+    true
+}
+
 /// A right-click in the viewport with a dialog open confirms its active input (#6159): it goes
 /// on to the next input that is still empty, and when there is none, runs OK as Enter does.
 /// An empty input the dialog can't make its feature without stays active, and the status line
@@ -8704,6 +8743,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
     let mut cmds = dialog_commands(app, &normalized)?;
     apply_body_name(d, &mut cmds);
+    crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
         crate::sketch_tools::projection_policy(app, command, params);
     }
@@ -9105,8 +9145,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 if let (Value::Object(m), Value::Object(e)) = (&mut p, extra) {
                     m.extend(e);
                     for (k, v) in &d.extra {
-                        // The edited targets are in Target Bodies, emptied or not.
-                        if k == "targets" && extrude_targets.is_some() {
+                        // The edited targets are in Target Bodies, emptied or not; the Component
+                        // Name goes with New Component only (`dialogs_new_component::apply`).
+                        if k == "targets" && extrude_targets.is_some() || k == crate::dialogs_new_component::NAME {
                             continue;
                         }
                         m.entry(k.clone()).or_insert_with(|| v.clone());
@@ -10494,6 +10535,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::UrdfExport(_) | Kind::Package(_) | Kind::ViewDxf { .. } | Kind::ViewNavigator(_) | Kind::InsertDesign(_) => return Ok(Vec::new()),
         Kind::InsertDrawing(p) => return crate::dialogs_insert_drawing::commands(p),
         Kind::InsertAirfoil(a) => return crate::dialogs_insert_airfoil::commands(a),
+        Kind::Gear(g) => return crate::dialogs_gear::commands(g),
         Kind::ShaftSpline(k) => return crate::dialogs_shaft_spline::commands_with(app, k, &d.inputs),
         Kind::Plastic(k) => return crate::dialogs_plastic::commands(app, k, &d.inputs, &d.extra),
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
@@ -10516,6 +10558,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::Generator(k) => return crate::dialogs_generator::commands(app, k),
         Kind::Text(k) => return crate::sketch_text::commands(app, k),
         Kind::TextMove(k) => return crate::sketch_text_move::commands(app, k),
+        Kind::Note(k) => return crate::model_notes::commands(app, k, &d.inputs),
     };
     let mut params = params;
     d.kind.fill_simple_params(&mut params);
@@ -13276,6 +13319,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     };
     // Join, Cut and Intersect show their stored target bodies so the picks can be edited.
     targets::seed_edit(&mut d, &f);
+    crate::dialogs_new_component::seed_edit(app, &mut d, id);
     if crate::length_input::unit(&s.doc) != "mm" {
         for value in crate::length_input::fields(&s.doc, &mut d.kind) {
             *value = crate::length_input::stored(&s.doc, value);
