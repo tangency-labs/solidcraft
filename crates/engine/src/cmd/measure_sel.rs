@@ -201,6 +201,16 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
             let (a, b) = (at(a)?, at(b)?);
             (Shape::Line { a, b }, densify(&[a, b]))
         }
+        // An ellipse measures its exact length, not its drawn polyline's (#21129).
+        CurveKind::Ellipse { c, m, r } => {
+            let (center, major) = (at(c)?, at(m)?);
+            let x = (major - center).normalized()?;
+            let (y, radii) = (normal.cross(x), [center.dist(major), r]);
+            let length = solidcraft_kernel::curves::ellipse_length(center.into(), x.into(), y.into(), radii).ok()?;
+            let pts: Vec<Vec3> = sk.polyline(index).into_iter().map(|p| ss.plane.to_world(p)).collect();
+            let json = json!({"type": "sketch_curve", "id": id, "length_mm": length});
+            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact: None });
+        }
         _ => return None,
     };
     let mut json = json!({"type": "sketch_curve", "id": id});
