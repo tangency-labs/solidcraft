@@ -6,11 +6,12 @@
 //! the sizes the weld refuses; the weld from the picks: as the site's weld on flat sheets, round
 //! projections on lapped cylinder shells as spots at their own sites (following the shells turned,
 //! moved and read back), and rings and ovals there following the faces, as much as the flat weld's
-//! (also following the shells turned, moved and read back), with a dimple refused as not built yet.
+//! (also following the shells turned, moved and read back), with a dimple refused as not built yet,
+//! and an edge zone held to a hair past the band left out.
 
 use std::f64::consts::PI;
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{SmlibCheck, validity};
 
 use super::*;
@@ -439,6 +440,23 @@ fn rings_and_ovals_on_curved_sheets_follow_the_faces() {
     }
     let got = projection_weld_on(both, 1, face, &picked, Some(SpotSide::Lower));
     assert!(matches!(got, Err(ProjectionRefusal::DimpleNotBuilt { projection: 0 })), "{:?}", got.err());
+}
+
+/// An oval (4 wide, 10 long, along the shells' axis) whose end lies a hair (1e-10) inside the
+/// shells' edge at z = 15: the room past its centre line's end is half its width and that hair, so
+/// its edge zone would be the hair wide. It is left out, the core and the band drawn on both faces.
+#[test]
+fn an_edge_zone_held_to_a_hair_past_the_band_on_curved_sheets_is_left_out() {
+    let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
+    let both: &[&Body] = &[&inner, &outer];
+    let oval = Projection { at: on_shell(52.5, 10.0 - 1e-10), shape: ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [0.0, 0.0, 1.0] } };
+    let got = projection_weld_on(both, 1, outer_face(&outer), &[oval], None).unwrap().remove(0);
+    // per face: the core's strip and two ends, the band's two strips and two ends
+    assert_eq!(got.len(), 14);
+    for a in &got {
+        assert_ne!(a.zone, SpotZone::Edge);
+        check(&a.body, "a mark beside the shells' edge");
+    }
 }
 
 /// T216: a ring and an oval on the curved shells follow both shells turned 37° about (1, 2, 3),

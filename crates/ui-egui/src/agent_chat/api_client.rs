@@ -1797,11 +1797,11 @@ impl Worker {
         let (tx, rx) = channel();
         let http = self.cfg.http.clone();
         let started = std::time::Instant::now();
-        // No thread for the request: the sender is dropped, and the loop below reports the
-        // closed channel as a request that ended without an answer.
-        let _ = std::thread::Builder::new().name("agent request".into()).spawn(move || {
+        // No thread for the request: it fails with the operating system's reason.
+        crate::worker::spawn("agent request", move || {
             let _ = tx.send(http(&req));
-        });
+        })
+        .map_err(|e| e.to_string())?;
         // The host ends the request at the limit; a few seconds more is the backstop for one
         // that does not.
         let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
@@ -1830,8 +1830,8 @@ impl Worker {
         let req_cancel = Arc::new(AtomicBool::new(false));
         let stop = req_cancel.clone();
         let started = std::time::Instant::now();
-        // No thread for the stream: as in `send`, the closed channel ends the request with an error.
-        let _ = std::thread::Builder::new().name("agent stream".into()).spawn(move || {
+        // No thread for the stream: as in `send`, it fails with the operating system's reason.
+        crate::worker::spawn("agent stream", move || {
             let cancelled = || stop.load(Ordering::Relaxed) || turn_cancel.load(Ordering::Relaxed);
             let mut framer = SseFramer::default();
             let mut parser = SseParser::new(kind);
@@ -1867,7 +1867,8 @@ impl Worker {
                 }
             });
             let _ = tx.send(outcome);
-        });
+        })
+        .map_err(|e| e.to_string())?;
         let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
         loop {
             if self.cancel.load(Ordering::Relaxed) {
@@ -4629,6 +4630,20 @@ mod tests {
             service_tier: ServiceTier::Default,
         };
         (w, seen)
+    }
+
+    /// #26214: a model request the operating system has no thread for fails with that reason, plain
+    /// and streamed, and reaches no endpoint. Started with `std::thread::spawn`, it ended the app.
+    #[test]
+    fn a_request_without_a_thread_fails_with_why() {
+        let (worker, seen) = scripted_worker(vec![(200, json!({}))]);
+        let request = || HttpRequest { method: "POST", url: "http://localhost:1/v1".into(), headers: Vec::new(), body: None, timeout_s: 30 };
+        let plain = crate::worker::refused(|| worker.send(request()));
+        assert!(plain.is_err_and(|e| e.contains("failed to spawn thread")));
+        let stream = super::super::backend::http_stream_fallback(worker.cfg.http.clone());
+        let streamed = crate::worker::refused(|| worker.send_stream(&stream, StreamKind::OpenAiChat, request()));
+        assert!(streamed.is_err_and(|e| e.contains("failed to spawn thread")));
+        assert!(seen.lock().unwrap().is_empty(), "no request was sent");
     }
 
     #[test]

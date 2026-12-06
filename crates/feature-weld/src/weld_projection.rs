@@ -41,8 +41,8 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::Curve as RecordCurve;
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, affine, box_solid, transform_matrix};
@@ -630,8 +630,9 @@ fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, tol: f64)
             Err(e) => return Err(at(fold_fit(e, &face_sheet, on, out, size, extent + r[3], h, reach, sheet, face).map_err(at)?)),
         };
         for (k, zone) in ZONES.into_iter().enumerate() {
-            // an edge zone held to the band's width (no room past it) is not drawn
-            if r[k + 1] <= r[k] {
+            // a zone no wider than the zone tolerance is not drawn: an edge zone held to the band's
+            // width (no room past it, or a hair more)
+            if r[k + 1] - r[k] <= tol {
                 continue;
             }
             let columns = match p.shape {

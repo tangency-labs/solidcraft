@@ -739,3 +739,61 @@ fn a_revolve_from_a_bodys_face_shows_that_body_in_target_bodies() {
     assert!(targets.is_empty() && f.participants.is_empty(), "All: {targets:?}, {:?}", f.participants);
     assert!(crate::open_meshing::session_world(&h.app.session).body("Under").is_none(), "All joins Under too");
 }
+
+fn choose_operation(h: &mut Harness, chosen: usize) {
+    let Some(Kind::Revolve { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("Revolve") };
+    *operation = chosen;
+    h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+    h.frames(4);
+}
+
+fn operation_shown(h: &Harness) -> usize {
+    let Some(Kind::Revolve { operation, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Revolve") };
+    *operation
+}
+
+fn shows_component_name(h: &Harness) -> bool {
+    let label = tr!("ui.component_name");
+    h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some(label))
+}
+
+fn component_of(h: &Harness, body: &str) -> u64 {
+    let state = h.app.session.model.state();
+    h.app.session.doc.model_body_component(state.body(body).unwrap())
+}
+
+#[test]
+fn editing_a_revolve_moves_it_into_a_new_component_and_back() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = make(Harness::new(), json!("Y"));
+    open(&mut h);
+    assert_eq!(operation_shown(&h), 0);
+    assert!(!shows_component_name(&h));
+    choose_operation(&mut h, NEW_COMPONENT);
+    assert!(shows_component_name(&h));
+    h.app.dialog.as_mut().unwrap().extra.insert("component_name".into(), json!(" Washer "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let component = h.app.session.doc.find_component("Washer").unwrap();
+    assert_eq!(component_of(&h, "Main"), component);
+    assert_eq!(h.app.session.active_component, 0);
+
+    // Edited again, the window opens on New Component with the component's name.
+    open(&mut h);
+    assert_eq!(operation_shown(&h), NEW_COMPONENT);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("component_name").and_then(Value::as_str), Some("Washer"));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(component_of(&h, "Main"), component, "OK without a change keeps the component");
+    assert!(h.app.dialog.is_none(), "unchanged OK left the window open");
+    open(&mut h);
+    choose_operation(&mut h, 0);
+    assert!(!shows_component_name(&h));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(component_of(&h, "Main"), 0);
+    assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
+}
