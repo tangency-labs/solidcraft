@@ -65,7 +65,7 @@ fn lattice(s: &mut Session, p: &Value) -> Result<Value> {
     result["deviation"] = mesh.deviation.into();
     result["volume_min"] = mesh.volume[0].into();
     result["volume_max"] = mesh.volume[1].into();
-    result["triangles"] = mesh.triangles.len().into();
+    result["triangles"] = mesh.triangle_count().into();
     result["pieces"] = mesh.pieces.into();
     Ok(result)
 }

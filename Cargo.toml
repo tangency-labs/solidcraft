@@ -338,6 +338,8 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-mesh-fit]
 opt-level = 3
+[profile.web-release.package.solidcraft-feature-lattice]
+opt-level = 3
 [profile.web-release.package.solidcraft-geom]
 opt-level = 3
 [profile.web-release.package.solidcraft-math]

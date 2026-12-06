@@ -27736,8 +27736,7 @@ fn eval_feature_kind(
         FeatureKind::Lattice { spec } => {
             let mesh = solidcraft_feature_lattice::build_cached(spec, &solidcraft_feature_lattice::Limits::default())
                 .map_err(|e| DocError::Invalid(e.to_string()))?;
-            let positions: Vec<Vec3> = mesh.positions.iter().map(|p| Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))).collect();
-            let body = kernel::mesh_body(&positions, &mesh.triangles)?;
+            let body = kernel::mesh_body(&mesh.points(), mesh.indices())?;
             let name = BodyNames::new(st).import_copy(&f.body_names, 0, "Lattice");
             st.bodies.push(ModelBody::new(name, body, f.id));
             Ok(())

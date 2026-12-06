@@ -124,6 +124,26 @@ pub struct LatticeMesh {
     pub cells: usize,
 }
 
+impl LatticeMesh {
+    /// The number of triangles.
+    #[must_use]
+    pub fn triangle_count(&self) -> usize {
+        self.triangles.len()
+    }
+
+    /// The vertex positions as points in millimetres, each the float it was exactly.
+    #[must_use]
+    pub fn points(&self) -> Vec<Vec3> {
+        self.positions.iter().map(|p| Vec3 { x: f64::from(p[0]), y: f64::from(p[1]), z: f64::from(p[2]) }).collect()
+    }
+
+    /// The triangles' vertex indices, wound counter-clockwise seen from outside.
+    #[must_use]
+    pub fn indices(&self) -> &[[u32; 3]] {
+        &self.triangles
+    }
+}
+
 impl LatticeSpec {
     fn validate(&self) -> Result<(), LatticeError> {
         let corners = [self.min.x, self.min.y, self.min.z, self.max.x, self.max.y, self.max.z];
