@@ -7,7 +7,7 @@
 //!
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled
 //! in; [`which`], the kernel that runs each operation; and the families whose dispatch moved up
-//! ([`affine`], [`developables`], [`dxf`], [`hatch`], [`nets`], [`planar`], [`probe`], [`runtime`],
+//! ([`affine`], [`developables`], [`dxf`], [`hatch`], [`nets`], [`planar`], [`probe`], [`profiles`], [`runtime`],
 //! [`sections`], [`tessellate`], [`threads`]), each calling a kernel's adapter through the kernel
 //! interface. Every other item is still the adapter's, re-exported under the path it always had
 //! (§12, step 10: the split moved the code and changed no caller); an item defined here shadows
@@ -25,6 +25,7 @@ pub mod held_kernel;
 pub mod nets;
 pub mod planar;
 pub mod probe;
+pub mod profiles;
 pub mod runtime;
 pub mod sections;
 pub mod tessellate;

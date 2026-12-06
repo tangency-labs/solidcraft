@@ -553,7 +553,6 @@ pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
 pub use route::offset_faces;
 pub use route::points;
-pub use route::profiles;
 pub use route::projection;
 pub use route::query;
 pub use route::revolve;
