@@ -369,6 +369,7 @@ fn toolkit_free_check(root: &std::path::Path) -> Result<std::collections::BTreeS
         "--edges",
         "normal,build",
         "--all-features",
+        "--no-dedupe",
         "--target",
         "all",
         "--prefix",
@@ -1003,8 +1004,18 @@ mod tests {
     #[test]
     fn toolkit_free_follows_resolved_normal_and_build_edges_only() {
         use std::fs;
-        let root = std::env::temp_dir().join(format!("toolkit-free-{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
+        /// Removes the scratch workspace however the test ends.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let scratch = Scratch(std::env::temp_dir().join(format!("toolkit-free-{}-{nanos}", std::process::id())));
+        let root = &scratch.0;
+        // `create_dir` fails if the directory exists, so no stale members from an earlier run are read.
+        fs::create_dir(root).unwrap();
         fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = ['crates/*']\nexclude = ['external/*']\nresolver = '3'\n").unwrap();
         let package = |dir: &str, name: &str, deps: &str| {
             let path = root.join(dir);
@@ -1034,8 +1045,8 @@ mod tests {
         for name in ["bevy_ecs", "egui", "rfd", "wgpu"] {
             package(&format!("external/{name}"), name, "");
         }
-        let result = toolkit_free_check(&root);
-        fs::remove_dir_all(root).unwrap();
+        let result = toolkit_free_check(root);
+        drop(scratch);
         let found = result.unwrap();
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().any(|e| e.contains("solidcraft-ui-intent") && e.contains("`bevy_ecs`")));
