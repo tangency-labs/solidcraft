@@ -262,19 +262,23 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
     let title = tr!(app, "render.quick_setup").to_string();
     ui_kit::section(ui, "render_quick_setup", &title, true, |ui| {
         let scene_disabled = (app.render_workspace.view.method == ImageMethod::Raster).then(|| tr!(app, "render.method_limit_raster").to_string());
-        ui.horizontal_wrapped(|ui| {
-            for &(key, label, id) in QUICK_ENVIRONMENTS {
-                let button = ui_kit::button(ui, app.tr_by_id(label), ui_kit::Button::Enabled(scene_disabled.is_none()));
-                if let Some(reason) = &scene_disabled {
-                    button.clone().backing_on_disabled_hover_text(reason);
+        ui_kit::catalog_scope(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for &(key, label, id) in QUICK_ENVIRONMENTS {
+                    let target = format!("render:quick:environment:{key}");
+                    let response = ui
+                        .add_enabled(scene_disabled.is_none(), |ui: &mut egui::Ui| ui_kit::choice_chip(ui, &target, app.tr_by_id(label), false));
+                    if let Some(reason) = &scene_disabled {
+                        response.clone().backing_on_disabled_hover_text(reason);
+                    }
+                    crate::scenario::publish_target(&target, response.rect);
+                    if response.clicked()
+                        && let Err(error) = review_scene(app, id)
+                    {
+                        app.set_status(error, true);
+                    }
                 }
-                crate::scenario::publish_target(&format!("render:quick:environment:{key}"), button.rect);
-                if button.clicked()
-                    && let Err(error) = review_scene(app, id)
-                {
-                    app.set_status(error, true);
-                }
-            }
+            });
         });
         if let Some(reason) = &scene_disabled {
             ui_kit::text(ui, reason, ui_kit::Text::Note("render:quick:environment:unavailable"));
