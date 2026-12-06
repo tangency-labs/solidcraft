@@ -614,6 +614,10 @@ pub struct Snapshot {
     /// The part of the design the step changed: a drawing (by id), or the model and the list of
     /// drawings (`None`). Undo and redo go through one part's steps (`edit.undo`).
     pub part: Option<u64>,
+    /// A drawing's step: the bill of materials views whose saved item numbers it changed
+    /// ([`solidcraft_doc::bom::renumbered_views`]). Item numbers are the design's, not the
+    /// drawing's, so undo and redo put these views back with the drawing (#3874).
+    pub numbers: Vec<(u64, solidcraft_doc::bom::View)>,
     /// The Section Analysis before a step that changed it (none: the step left it alone).
     pub section: Option<SectionState>,
     /// The model's evaluation at this step, for the newest steps only
@@ -642,6 +646,7 @@ impl Snapshot {
             last_capture_state: s.last_capture_state.clone(),
             visibility: s.visibility.clone(),
             part: None,
+            numbers: Vec::new(),
             section: None,
             evaluated: None,
         }
@@ -663,6 +668,7 @@ impl Snapshot {
             last_capture_state: None,
             visibility: Default::default(),
             part: None,
+            numbers: Vec::new(),
             section: None,
             evaluated: None,
         }
@@ -899,9 +905,16 @@ impl ComputedCommands {
             return;
         }
         let part = self.computed.undo[0].part;
+        // Every view a step of the batch renumbered, which its one step puts back.
+        let mut numbers = Vec::new();
+        for view in self.computed.undo.iter().flat_map(|step| &step.numbers) {
+            if !numbers.contains(view) {
+                numbers.push(*view);
+            }
+        }
         self.computed.undo.truncate(1);
         if let Some(first) = self.computed.undo.first_mut() {
-            *first = Snapshot { part, ..Snapshot::of(&self.source, label) };
+            *first = Snapshot { part, numbers, ..Snapshot::of(&self.source, label) };
         }
     }
 
@@ -4417,6 +4430,7 @@ impl Session {
                         }
                         false
                     };
+                    let drawing_step = saves && before.part.is_some();
                     if saves {
                         // An operation for usage statistics: the action that made this undo step
                         // (`usage`). A drag's frames make none until it ends; replays make none.
@@ -4453,6 +4467,11 @@ impl Session {
                         if cmd::record_item_numbers(self) {
                             self.refresh_render(&numbered);
                         }
+                    }
+                    // A drawing's step keeps the views whose saved numbers it changed, the new
+                    // rows' just saved included, so its undo puts them back with the drawing.
+                    if drawing_step && let Some(step) = self.undo.last_mut() {
+                        step.numbers = solidcraft_doc::bom::renumbered_views(&step.doc, &self.doc);
                     }
                     if pin {
                         if !display_only

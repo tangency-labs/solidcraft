@@ -95,6 +95,42 @@ pub(super) fn saved(doc: &Document, source: u64, view: View) -> Option<&ItemNumb
     doc.assembly.item_numbers.iter().find(|n| n.source == source && n.view == view)
 }
 
+/// The views whose saved numbers differ from `before` to `after`, each numbered in both: those a
+/// step renumbered, which its undo puts back ([`put_back`]). A view numbered for the first time is
+/// not one: it saved the numbers it showed, and they stay when the step is undone.
+pub fn renumbered_views(before: &Document, after: &Document) -> Vec<(u64, View)> {
+    let mut views = Vec::new();
+    for now in &after.assembly.item_numbers {
+        let view = (now.source, now.view);
+        let changed = saved(before, now.source, now.view).is_some_and(|then| saved(after, now.source, now.view) != Some(then));
+        if changed && !views.contains(&view) {
+            views.push(view);
+        }
+    }
+    views
+}
+
+/// `doc` with each of `views` numbered as `from` numbers it, or not numbered when `from` isn't:
+/// what undoing or redoing a step that renumbered them puts back ([`renumbered_views`]).
+pub fn put_back(doc: &mut Document, from: &Document, views: &[(u64, View)]) {
+    for &(source, view) in views {
+        let numbers = &mut doc.assembly.item_numbers;
+        let at = numbers.iter().position(|n| n.source == source && n.view == view);
+        match (at, saved(from, source, view)) {
+            (Some(at), Some(then)) => {
+                if let Some(now) = numbers.get_mut(at) {
+                    *now = then.clone();
+                }
+            }
+            (None, Some(then)) => numbers.push(then.clone()),
+            (Some(at), None) => {
+                numbers.remove(at);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
 /// `rows`, as their view lists them, numbered as `saved` says: each its saved number, else the next
 /// at its level (provisional); then each level by item number, with duplicates marked. With no
 /// numbering they stay as listed, every number provisional. Whether the view is numbered.
