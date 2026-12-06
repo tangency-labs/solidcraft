@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.history_row_eyes": "Eyes on History rows",
+    "prefs.history_row_eyes_note": "Show or hide a feature or folder from its row in the vertical History."
+  },
+  "es": {
+    "prefs.history_row_eyes": "Ojos en las filas del historial",
+    "prefs.history_row_eyes_note": "Mostrar u ocultar una operación o carpeta desde su fila en el historial vertical."
+  },
+  "eu": {
+    "prefs.history_row_eyes": "Begiak historiako errenkadetan",
+    "prefs.history_row_eyes_note": "Erakutsi edo ezkutatu eragiketa edo karpeta bat historia bertikaleko bere errenkadatik."
+  },
+  "ar": {
+    "prefs.history_row_eyes": "أيقونات العين في صفوف السجل",
+    "prefs.history_row_eyes_note": "إظهار ميزة أو مجلد أو إخفاؤه من صفه في السجل الرأسي."
+  },
+  "he": {
+    "prefs.history_row_eyes": "עיניים בשורות ההיסטוריה",
+    "prefs.history_row_eyes_note": "הצגה או הסתרה של פעולה או תיקייה מהשורה שלה בהיסטוריה האנכית."
+  },
+  "ja": {
+    "prefs.history_row_eyes": "履歴の行に目のアイコンを表示",
+    "prefs.history_row_eyes_note": "縦の履歴の行から、フィーチャやフォルダーの表示と非表示を切り替えます。"
+  },
+  "vi": {
+    "prefs.history_row_eyes": "Biểu tượng mắt trên các hàng lịch sử",
+    "prefs.history_row_eyes_note": "Hiện hoặc ẩn một tính năng hoặc thư mục từ hàng của nó trong lịch sử dọc."
+  },
+  "zh": {
+    "prefs.history_row_eyes": "历史记录行上的眼睛图标",
+    "prefs.history_row_eyes_note": "在竖直历史记录中，从特征或文件夹所在的行显示或隐藏它。"
+  }
+}
