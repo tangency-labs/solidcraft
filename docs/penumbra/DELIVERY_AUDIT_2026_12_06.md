@@ -73,3 +73,23 @@ also remains separate from the allocation improvement.
 | 8 · Animation | Saved the two-box fixture and named shot, reopened cold, and reproduced both PNG and raw EXR masters byte for byte per adapter. | Track persistence and desktop execution are not proved by the synthetic test; use a short real sequence before Opus export. |
 | 9 · Materials | Existing native subsets and reference tests are unchanged. | Live editing/reopen and independent PBR, HDR background, and aging-mask qualification remain. |
 | 10 · Migration | Changes are independently reviewable commits on the umbrella draft. | Do not enqueue outdated/conflicting review heads or change the default. |
+
+## Third follow-up: output durability, endpoint precision, and integration
+
+| Order | Workstream | Result and remaining acceptance check |
+| --- | --- | --- |
+| 1 | Optical rectangle endpoints | Delta continuations use both origin words and compare the panel hit in ray-parameter units. The aperture test operates in panel-local coordinates. The original no-low path stays in place. The independent edge/occluder oracle distinguishes legacy false positives; the mixed-light capture is a separate host regression, not a native replay of those exact oracle rays. |
+| 2 | Optical contacts and caustics | Six independent fold tests pass. With 524,288 ray samples, the integrated reference deposits 1.0; selecting only the centre root deposits 0.651296555. The next acceptance case is a finite-area source illuminating a polygonal refractive fold with partly occluded branches. Retain refusals for undeclared crossings and authored transmission not supported by the host. |
+| 3 | Authored Opus V | No new intact Final frame. The retained Radeon refusal at the real contact, and the absence of a consistent authored immersed material model, are still the release blockers. An intact low-resolution frame precedes 4K or 8K. |
+| 4 | Geometry capacity | The adapter packs 144 bytes per triangle in one binding. The complete shot needs 173,403,504 bytes; software Vulkan offers 134,217,728. Tiling the film cannot fix this. A lossless partition must test cross-page nearest hits, material/face identity and unchanged unpaged references. |
+| 5 | EXR publication | The tiled host and high-resolution qualification examples use one publisher. It refuses to overwrite a final file or discard another run's stage. Cancellation/encoding failure before the link and directory sync failures after the link are covered. Fourteen example unit-test executions passed, with six shared cases run twice. Resume is still separate. |
+| 6 | Desktop request quality | Manual drafts use the sampling already supplied by the editor bridge. A clean saved manual request changes only sampling, not EXR, seed or transparency; Auto policy remains unchanged. The production-function harness passed and the cached desktop crate compiled its test targets. No GUI run or Tiled Final registration. |
+| 7 | Animation Workspace | 19 Node checks passed. The native synthetic fixture cold-reopens the saved shot but its animation tracks are still external test inputs. Persist and validate a named clip, then sample at least three native frame times; do not reimplement joints outside SolidCraft. |
+| 8 | Denoising | 24 temporal-gate unit checks passed, not a moving render validation. OIDN remains off by default. Still need at least three truly moving frames with independently seeded high-sample references, comparable elapsed time and retained CAD edges. |
+| 9 | Review stack | All 12 pinned review PRs remain drafts. Root #26449 and umbrella #26356 are not mergeable. On observed main `fd83670f53a8`, #26449's one-commit, 34-file change is 5,238 commits behind; forward-port only that delta first. A local main fetch was blocked by the machine's disk quota, so there is no verified conflict file list. |
+| 10 | Default migration | #26451's automated check rejects the bare default declaration. Its opt-in workspace Auto behavior really changes; do not relabel it as unchanged. Preserve existing behavior with a supported preference or obtain maintainer approval, then require exact-candidate CI and cold reopening of saved projects. Do not select Penumbra by default or retire the legacy engines yet. |
+
+The mixed point/rect control ran at 273×167, 4 spp: 13,749 positive
+colour channels per backend, byte-identical EXR under mesh-order reversal
+on each backend. This is coverage, not an image-quality score. New
+changes stay on the umbrella draft, not on the pinned review branches.
