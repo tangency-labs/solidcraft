@@ -2797,6 +2797,16 @@ impl SolveApp {
     /// What follows a command's run, whether it ran here or on a worker (a save): its echo,
     /// the status line when it failed, what opening and saving update, and the toolbar tab.
     pub(crate) fn finish_command(&mut self, id: &str, r: &Result<Value, String>) {
+        self.finish_command_inner(id, r, true);
+    }
+
+    /// Host-save variant of [`finish_command`]: `save_job::finish_host` already reported the
+    /// exact saved snapshot to `edit_in_place`, so do not overwrite it with the live document.
+    pub(crate) fn finish_host_command(&mut self, id: &str, r: &Result<Value, String>) {
+        self.finish_command_inner(id, r, false);
+    }
+
+    fn finish_command_inner(&mut self, id: &str, r: &Result<Value, String>, notify_live_save: bool) {
         let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
         issue_report::ticket::record_step(self, id, r);
         match r {
@@ -2887,7 +2897,7 @@ impl SolveApp {
                 {
                     self.home.add_recent(&p);
                     if matches!(id, "file.save" | "file.save_as") {
-                        if id == "file.save" {
+                        if id == "file.save" && notify_live_save {
                             edit_in_place::on_file_saved(self, &p, &self.session.doc.clone());
                         }
                         home::remember_session(&mut self.home, &self.session);
