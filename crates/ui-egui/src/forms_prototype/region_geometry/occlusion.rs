@@ -9,6 +9,22 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// A borrowed hull can come from an edited surface or an application curve.
+/// Read one coefficient at a time without allocating a converted control net.
+pub(super) trait HullControl: Copy {
+    fn homogeneous(self) -> [[f64; 2]; 4];
+}
+impl HullControl for HPoint {
+    fn homogeneous(self) -> [[f64; 2]; 4] {
+        [self.x, self.y, self.z, self.w].map(|x| [x, x])
+    }
+}
+impl HullControl for [[f64; 2]; 4] {
+    fn homogeneous(self) -> [[f64; 2]; 4] {
+        self
+    }
+}
+
 const MAX_TRIANGLES: usize = 2_000_000;
 const MAX_SOURCES: usize = 256;
 const MAX_CONTROLS: usize = 1089;
@@ -621,6 +637,42 @@ impl Snapshot {
             Err(_) => "own ray memo unavailable".to_owned(),
         }
     }
+    /// Prove visibility of every point in a narrow world enclosure on one
+    /// retained screen ray. Context rays depend on the exact world point.
+    pub(super) fn box_visible(&self, world: [[f64; 2]; 3], budget: &mut usize) -> Result<bool, String> {
+        charge(budget, 128)?;
+        if self.sources.len() != 1 || self.chart.perspective {
+            return Ok(false);
+        }
+        // Each section half-space is monotone in each Cartesian coordinate.
+        // If every box corner is kept, so is the complete crossing enclosure.
+        if !self.section.is_empty() {
+            charge(budget, 8 * self.section.len())?;
+            for i in 0..8 {
+                let p = Vec3::new(world[0][i & 1], world[1][(i >> 1) & 1], world[2][(i >> 2) & 1]);
+                if !crate::view_pick::section_keeps(&self.section, p) {
+                    return Ok(false);
+                }
+            }
+        }
+        let world = world.map(|[lo, hi]| I { lo, hi });
+        let Some([[x, xmax], [y, ymax]]) = self.screen_keys(world) else { return Ok(false) };
+        if x != xmax || y != ymax {
+            return Ok(false);
+        }
+        let screen = egui::pos2(x, y);
+        let (origin, direction) = self.proj.ray(screen);
+        let (near, _) = self.proj.ray(screen + egui::vec2(2.0, 0.0));
+        if !origin.is_finite() || !direction.is_finite() || !near.is_finite() {
+            return Ok(false);
+        }
+        let bias = (near - origin).len().max(3.0 * self.fit.max(0.05));
+        let threshold = dot(sub(world, v(origin)), v(direction)).sub(I::at(bias));
+        if !bias.is_finite() || !threshold.finite() {
+            return Ok(false);
+        }
+        Ok(self.own_hit(screen, budget)?.is_none_or(|hit| hit.is_finite() && hit >= threshold.hi))
+    }
     /// Same rays, biases and retained-context filter as surface::visible.
     pub(super) fn visible(&self, point: Vec3, budget: &mut usize) -> Result<bool, String> {
         if !point.is_finite() || !crate::view_pick::section_keeps(&self.section, point) {
@@ -702,8 +754,14 @@ struct Hull {
     scale: f64,
 }
 impl Snapshot {
-    fn hull(&self, controls: &[HPoint], budget: &mut usize) -> Result<Option<Hull>, String> {
-        if controls.is_empty() || controls.len() > MAX_CONTROLS || controls.iter().any(|p| !p.is_finite() || p.w < f64::MIN_POSITIVE) {
+    fn hull(&self, controls: &[impl HullControl], budget: &mut usize) -> Result<Option<Hull>, String> {
+        if controls.is_empty()
+            || controls.len() > MAX_CONTROLS
+            || controls
+                .iter()
+                .map(|p| p.homogeneous())
+                .any(|p| p.iter().any(|&[lo, hi]| !lo.is_finite() || !hi.is_finite() || lo > hi) || p[3][0] < f64::MIN_POSITIVE)
+        {
             return Err("invalid positive-weight Form occlusion hull".into());
         }
         // Point-weight quotients need one division each, and screen bounds
@@ -714,12 +772,16 @@ impl Snapshot {
         let mut world = [I { lo: f64::INFINITY, hi: f64::NEG_INFINITY }; 3];
         let mut weights = [f64::INFINITY, 0.0_f64];
         let mut world_scale = magnitude(v(self.chart.eye)).max(magnitude(v(self.chart.target))).max(self.proj.cam.distance);
-        for p in controls {
-            weights[0] = weights[0].min(p.w);
-            weights[1] = weights[1].max(p.w);
-            let q = [p.x, p.y, p.z].map(|coordinate| {
-                let quotient = coordinate / p.w;
-                I { lo: quotient.next_down(), hi: quotient.next_up() }
+        for [x, y, z, [lo, hi]] in controls.iter().map(|p| p.homogeneous()) {
+            weights[0] = weights[0].min(lo);
+            weights[1] = weights[1].max(hi);
+            let q = [x, y, z].map(|[a, b]| {
+                if a == b && lo == hi {
+                    let quotient = a / lo;
+                    I { lo: quotient.next_down(), hi: quotient.next_up() }
+                } else {
+                    I { lo: a, hi: b }.div(I { lo, hi })
+                }
             });
             if q.iter().any(|q| !q.finite()) {
                 return Err("Form occlusion hull overflowed".into());
@@ -861,7 +923,7 @@ impl Snapshot {
         let pixel = if self.chart.perspective { 0.0 } else { (2.0 + rounding) * 2.0 * hh / height * norm(v(self.chart.r)).hi };
         Some(Rays { origin, end, direction, depth, bounds: Bounds::empty(), bias: pixel.max(3.0 * self.fit.max(0.05)) })
     }
-    pub(super) fn occludes_hull(&self, controls: &[HPoint], budget: &mut usize) -> Result<bool, String> {
+    pub(super) fn occludes_hull(&self, controls: &[impl HullControl], budget: &mut usize) -> Result<bool, String> {
         self.occludes_with_depth(controls, true, budget)
     }
     pub(super) fn occludes_curve_hull(&self, controls: &[HPoint], budget: &mut usize) -> Result<bool, String> {
@@ -869,18 +931,18 @@ impl Snapshot {
         // for additional endpoint bounds and larger triangle unions.
         self.occludes_with_depth(controls, false, budget)
     }
-    fn occludes_with_depth(&self, controls: &[HPoint], tight_endpoint: bool, budget: &mut usize) -> Result<bool, String> {
+    fn occludes_with_depth(&self, controls: &[impl HullControl], tight_endpoint: bool, budget: &mut usize) -> Result<bool, String> {
         if self.tree.is_none() {
             return Err("prepare Form occlusion on the region worker before querying it".into());
         }
         if !self.section.is_empty() && !controls.is_empty() && controls.len() <= MAX_CONTROLS {
             for plane in &self.section {
                 charge(budget, controls.len())?;
-                if solidcraft_kernel::services::forms_view_queries::section_excludes_hull(
+                if solidcraft_kernel::services::forms_view_queries::section_excludes_enclosed_hull(
                     plane.origin,
                     plane.normal,
                     crate::view_pick::SECTION_EPS,
-                    controls.iter().map(|p| [p.x, p.y, p.z, p.w]),
+                    controls.iter().map(|p| p.homogeneous()),
                 ) {
                     return Ok(true);
                 }
@@ -1905,6 +1967,9 @@ mod tests {
         scene.prepare(&mut 10_000).unwrap();
         assert!(scene.visible(Vec3::ZERO, &mut 10_000).unwrap());
         assert!(!scene.visible(-Vec3::Y * 2.0, &mut 10_000).unwrap());
+        assert!(scene.box_visible([[0.; 2]; 3], &mut 10_000).unwrap());
+        assert!(!scene.box_visible([[0.; 2], [-2.; 2], [0.; 2]], &mut 10_000).unwrap());
+        assert!(!scene.box_visible([[0.; 2], [-2., 0.], [0.; 2]], &mut 10_000).unwrap());
         assert!(scene.occludes_hull(&hull(-2.0), &mut 10_000).unwrap());
         assert!(!scene.occludes_hull(&hull(0.0), &mut 10_000).unwrap());
     }
@@ -1936,6 +2001,20 @@ mod tests {
         assert!(!s.visible(Vec3::ZERO, &mut 100_000).unwrap());
         assert!(!s.continuous_occlusion(&hull, false, &mut 100_000).unwrap(), "the original endpoint box does not certify this hull");
         assert!(s.continuous_occlusion(&hull, true, &mut 100_000).unwrap(), "the tight endpoint proves both triangles and their shared diagonal");
+
+        // A rounded tensor restriction encloses each coefficient separately.
+        // Those small boxes retain the inclined plane that the world AABB loses.
+        let enclosed = controls
+            .iter()
+            .map(|p| {
+                let mut h = p.homogeneous();
+                for component in &mut h[..3] {
+                    *component = [component[0].next_down(), component[1].next_up()];
+                }
+                h
+            })
+            .collect::<Vec<_>>();
+        assert!(s.occludes_hull(&enclosed, &mut 100_000).unwrap());
 
         let (within_bias, controls) = tilted_hull(false, 0.1);
         assert!(within_bias.visible(Vec3::ZERO, &mut 100_000).unwrap());

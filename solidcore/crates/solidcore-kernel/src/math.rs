@@ -1007,6 +1007,83 @@ pub fn parallelogram_point(corner: Point3, u: Vec3, v: Vec3, s: f64, t: f64) -> 
     corner + u * s + v * t
 }
 
+/// Not upstream: the most turns [`nearest_in_plane`] takes, both to slide a surface's point back
+/// onto the plane and to take each surface's point nearest the other's: two settle two flat
+/// faces; the rest are for curved ones.
+pub const NEAREST_IN_PLANE_TURNS: usize = 8;
+
+/// Not upstream: the nearest points of two surfaces held to a plane, and their distance. The
+/// plane runs through `origin` square to `along`. Surface `k` (0 or 1) is read through
+/// `nearest(k, p)`, its point nearest `p`, and `normal(k, p)`, its unit normal at its point `p`;
+/// either answers `None` where it has none.
+///
+/// A surface's point nearest `p` in the plane is its nearest point, slid along the surface (to
+/// first order: `along` laid in the surface's tangent plane) back onto the plane until it lies
+/// within `tol` of it; on a flat face that is the nearest point of the face's line in the plane.
+/// A surface square to the plane meets it only on its edge: its point stays where it is. From
+/// `origin`, each surface's point is taken so, then by turns surface 1's point nearest surface
+/// 0's and 0's nearest 1's, until their distance stops shrinking by more than `tol`, at most
+/// [`NEAREST_IN_PLANE_TURNS`] turns of each. `None` where `nearest` or `normal` has no answer.
+///
+/// # Errors
+/// The first error `nearest` or `normal` gives.
+pub fn nearest_in_plane<E>(
+    origin: Point3,
+    along: Vec3,
+    tol: f64,
+    mut nearest: impl FnMut(usize, Point3) -> Result<Option<Point3>, E>,
+    mut normal: impl FnMut(usize, Point3) -> Result<Option<Vec3>, E>,
+) -> Result<Option<([Point3; 2], f64)>, E> {
+    let mut in_plane = |k: usize, p: Point3| -> Result<Option<Point3>, E> {
+        let Some(mut foot) = nearest(k, p)? else {
+            return Ok(None);
+        };
+        for _ in 0..NEAREST_IN_PLANE_TURNS {
+            let off = foot.distance_along(origin, along);
+            if off.abs() <= tol {
+                break;
+            }
+            let Some(n) = normal(k, foot)? else {
+                return Ok(None);
+            };
+            let laid = along - n * along.dot(n);
+            let rate = along.dot(laid);
+            if rate <= tol {
+                break;
+            }
+            let Some(next) = nearest(k, foot - laid * (off / rate))? else {
+                return Ok(None);
+            };
+            foot = next;
+        }
+        Ok(Some(foot))
+    };
+    let Some(mut a) = in_plane(0, origin)? else {
+        return Ok(None);
+    };
+    let Some(mut b) = in_plane(1, origin)? else {
+        return Ok(None);
+    };
+    let mut gap = f64::INFINITY;
+    for _ in 0..NEAREST_IN_PLANE_TURNS {
+        let Some(next) = in_plane(1, a)? else {
+            return Ok(None);
+        };
+        b = next;
+        let Some(next) = in_plane(0, b)? else {
+            return Ok(None);
+        };
+        a = next;
+        let d = a.distance(b);
+        let shrunk = gap - d;
+        gap = d;
+        if shrunk <= tol {
+            break;
+        }
+    }
+    Ok(Some(([a, b], gap)))
+}
+
 /// Why [`box_extent_along`], [`axis_along_own_axes`] and [`plane_offset_square_to`] refuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AxisRefusal {
@@ -1666,6 +1743,37 @@ mod tests {
         assert_eq!(points, [to.to_array()]);
         assert!(
             Transform::translation_between(Vec3::ZERO, Vec3::new(f64::INFINITY, 0.0, 0.0)).is_err()
+        );
+    }
+
+    #[test]
+    fn nearest_points_held_to_a_plane_stay_in_it_where_a_face_slopes() {
+        // surface 0: the plane z = 0; surface 1: the plane z = 8 + x / 4, sloping along X; held
+        // to the plane x = 0, their nearest points are (0, 0, 0) and (0, 0, 8), not the
+        // unconstrained pair that drifts to negative x
+        let m = Vec3::new(-0.25, 0.0, 1.0) * (1.0 / 1.0625_f64.sqrt());
+        let on_one = Point3::new(0.0, 0.0, 8.0);
+        let nearest = |k: usize, p: Point3| -> Result<Option<Point3>, ()> {
+            Ok(Some(match k {
+                0 => Point3::new(p.x, p.y, 0.0),
+                _ => p - m * p.distance_along(on_one, m),
+            }))
+        };
+        let normal = |k: usize, _: Point3| -> Result<Option<Vec3>, ()> {
+            Ok(Some(if k == 0 { Vec3::Z } else { m }))
+        };
+        let origin = Point3::new(0.0, 0.0, 4.0);
+        let ([a, b], gap) = nearest_in_plane(origin, Vec3::X, 1e-9, nearest, normal)
+            .unwrap()
+            .unwrap();
+        assert!((a - Point3::ZERO).length() < 1e-9, "{a:?}");
+        assert!((b - on_one).length() < 1e-9, "{b:?}");
+        assert!((gap - 8.0).abs() < 1e-9, "{gap}");
+        // a surface with no normal where one is needed gives no answer
+        let none = |_: usize, _: Point3| -> Result<Option<Vec3>, ()> { Ok(None) };
+        assert_eq!(
+            nearest_in_plane(origin, Vec3::X, 1e-9, nearest, none),
+            Ok(None)
         );
     }
 

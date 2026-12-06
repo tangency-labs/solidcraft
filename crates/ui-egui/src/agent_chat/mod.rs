@@ -738,6 +738,8 @@ pub struct AgentChat {
     typed_model: Option<String>,
     pub config_options: Option<Vec<acp::ConfigOption>>,
     pub config_pending: bool,
+    /// Config `(option_id, value)` pairs already sent from saved Preferences for the active session.
+    applied_saved_configs: std::collections::BTreeSet<(String, String)>,
     /// An endpoint's tier override for this conversation.
     #[cfg(not(target_arch = "wasm32"))]
     api_service_tier: Option<ServiceTierChoice>,
@@ -747,7 +749,7 @@ pub struct AgentChat {
     running_endpoint: String,
     /// What kind of agent the running backend is (`None`: not known, judged as an endpoint).
     running_kind: Option<agents::Kind>,
-    backend: Option<Box<dyn ChatBackend>>,
+    pub(crate) backend: Option<Box<dyn ChatBackend>>,
     turn: Option<Turn>,
     /// The design as the agent last saw it: at the end of its last turn that it answered or worked
     /// in. The next message tells it when the design is no longer that one (#10854).
@@ -781,13 +783,28 @@ pub struct AgentChat {
     /// This launch connects the agent started last once the installed agents are known ([`begin`]).
     connect_at_start: bool,
     #[cfg(not(target_arch = "wasm32"))]
-    detection: Option<discover::Detection>,
+    pub(crate) detection: Option<discover::Detection>,
     #[cfg(not(target_arch = "wasm32"))]
     detecting: Option<Receiver<discover::Detection>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_model_probes: Vec<agents::Entry>,
+    #[cfg(not(target_arch = "wasm32"))]
+    active_model_probe: Option<ModelProbe>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ModelProbe {
+    agent_id: String,
+    is_acp: bool,
+    backend: Box<dyn ChatBackend>,
+    started: std::time::Instant,
+    models_cached_at: Option<std::time::Instant>,
+    configs_cached: bool,
 }
 
 impl Drop for AgentChat {
     fn drop(&mut self) {
+        self.clear_model_probes(true);
         self.stop_backend(true);
     }
 }
@@ -833,7 +850,7 @@ impl AgentChat {
             return false;
         }
         match self.config_options.as_ref() {
-            Some(options) => options.iter().any(|o| o.category == "model"),
+            Some(options) => options.iter().any(is_model_option),
             None => !self.running_endpoint.is_empty() || !self.models.is_empty(),
         }
     }
@@ -890,6 +907,8 @@ impl AgentChat {
         {
             std::mem::swap(&mut self.detection, &mut other.detection);
             std::mem::swap(&mut self.detecting, &mut other.detecting);
+            std::mem::swap(&mut self.pending_model_probes, &mut other.pending_model_probes);
+            std::mem::swap(&mut self.active_model_probe, &mut other.active_model_probe);
         }
         // Hit regions must be measured again for the incoming conversation.
         self.panel_rect = None;
@@ -916,6 +935,18 @@ impl AgentChat {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disconnect_document_async(&mut self, session: &mut solidcraft_engine::Session) -> Option<std::thread::JoinHandle<()>> {
+        finish_turn(self, session);
+        self.clear_config();
+        self.usage = None;
+        let handle = self.stop_backend_async();
+        if self.state.is_some() {
+            self.state = Some(State::Off);
+        }
+        handle
+    }
+
     pub(crate) fn clear_model_changes(&mut self) {
         self.model_changes_shown = None;
     }
@@ -931,6 +962,19 @@ impl AgentChat {
         }
     }
 
+    fn clear_model_probes(&mut self, wait: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_model_probes.clear();
+            if let Some(mut probe) = self.active_model_probe.take() {
+                probe.backend.cancel();
+                probe.backend.shutdown(wait);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = wait;
+    }
+
     fn clear_config(&mut self) {
         if self.config_options.take().is_some() {
             self.models.clear();
@@ -941,11 +985,12 @@ impl AgentChat {
         }
         self.config_pending = false;
         self.typed_model = None;
+        self.applied_saved_configs.clear();
     }
 
     fn apply_config_snapshot(&mut self, options: Vec<acp::ConfigOption>) {
         self.config_options = Some(options.clone());
-        let model = options.iter().find(|o| o.category == "model");
+        let model = options.iter().find(|o| is_model_option(o));
         self.models = model
             .map(|o| {
                 o.options.iter().map(|x| acp::ModelInfo { id: x.value.clone(), name: x.name.clone(), description: x.description.clone() }).collect()
@@ -1065,6 +1110,14 @@ impl AgentChat {
     pub(crate) fn set_state(&mut self, state: State) {
         self.state = Some(state);
     }
+    #[cfg(test)]
+    pub(crate) fn start_test_turn(&mut self, session: &solidcraft_engine::Session, target_tab: Option<u64>) {
+        start_turn_with_on(self, session, target_tab, "task".into(), false, None, Vec::new(), None, None);
+    }
+    #[cfg(test)]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped
+    }
     fn push(&mut self, item: Item) {
         if self.items.len() >= MAX_ITEMS {
             let drop = MAX_ITEMS / 10;
@@ -1145,7 +1198,7 @@ impl AgentChat {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
     }
 
-    fn stop_backend(&mut self, wait: bool) {
+    fn prepare_stop_backend(&mut self) -> Option<Box<dyn ChatBackend>> {
         if let Some(turn) = &self.turn {
             turn.active.store(false, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1155,9 +1208,9 @@ impl AgentChat {
         // The next agent starts without this one's memory of the design.
         self.seen = None;
         self.seen_design = None;
-        if let Some(mut b) = self.backend.take() {
+        let mut backend = self.backend.take();
+        if let Some(b) = backend.as_mut() {
             b.cancel();
-            b.shutdown(wait);
         }
         for h in self.held.drain(..) {
             let _ = h.req.reply.send(json!({"ok": false, "error": "the agent chat stopped"}));
@@ -1170,6 +1223,18 @@ impl AgentChat {
                 *a = Some(tr!("ui.agent_chat_cancel").to_string());
             }
         }
+        backend
+    }
+
+    fn stop_backend(&mut self, wait: bool) {
+        if let Some(mut b) = self.prepare_stop_backend() {
+            b.shutdown(wait);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_backend_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.prepare_stop_backend().and_then(|mut b| b.shutdown_async())
     }
 
     /// Answer the agent's own permission question at `index` (`None`: cancelled).
@@ -1727,10 +1792,24 @@ pub(crate) fn connect_on(
     match started {
         Ok(mut b) => {
             b.set_instructions(&preferences.agent_instructions);
-            let tier = chat.service_tier(&entry);
+            let tier = if chat.api_service_tier.as_ref().is_some_and(|c| c.agent_id == entry.id && c.endpoint == entry.base_url) {
+                chat.service_tier(&entry)
+            } else {
+                preferences
+                    .agent_service_tiers
+                    .get(&entry.id)
+                    .copied()
+                    .filter(|t| entry.service_tiers().contains(t))
+                    .unwrap_or(agents::ServiceTier::Default)
+            };
             if tier != agents::ServiceTier::Default {
                 b.set_service_tier(tier);
             }
+            chat.api_service_tier = (tier != agents::ServiceTier::Default).then_some(ServiceTierChoice {
+                agent_id: entry.id.clone(),
+                endpoint: entry.base_url.clone(),
+                tier,
+            });
             preferences.agent_last = entry.id.clone();
             chat.backend = Some(b);
             chat.argv = entry.argv.clone();
@@ -1802,26 +1881,184 @@ fn connect_at_start(app: &mut SolveApp, ctx: &egui::Context) {
         app.agent_chat.agent_id = Some(last);
     }
     connect(app, ctx);
+    let primary_id = if matches!(app.agent_chat.state(), State::Starting | State::Ready | State::Busy) {
+        if app.agent_chat.running_id.is_empty() { app.agent_chat.agent_id.clone().unwrap_or_default() } else { app.agent_chat.running_id.clone() }
+    } else {
+        String::new()
+    };
+    app.agent_chat.pending_model_probes = startup_probe_targets(&agents::entries(app), &primary_id, &app.preferences);
+}
+
+/// Queue background probes for configured agents whose models or ACP config options are not yet cached.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_missing_agents(app: &mut SolveApp) {
+    if app.agent_chat.active_model_probe.is_some() || !app.agent_chat.pending_model_probes.is_empty() {
+        return;
+    }
+    let running_id = if matches!(app.agent_chat.state(), State::Starting | State::Ready | State::Busy) && !app.agent_chat.models.is_empty() {
+        app.agent_chat.running_id.as_str()
+    } else {
+        ""
+    };
+    app.agent_chat.pending_model_probes = agents::entries(app)
+        .into_iter()
+        .filter(|e| {
+            let needs_models = app.preferences.agent_model_cache.get(&e.id).is_none_or(|c| c.is_empty());
+            let needs_configs = !e.kind.is_api() && app.preferences.agent_config_cache.get(&e.id).is_none_or(|c| c.is_empty());
+            e.id != running_id && (needs_models || needs_configs) && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
+        })
+        .collect();
+}
+
+/// Return additional configured harnesses whose models or options should be preloaded at startup because
+/// `agent_connect_at_start` is enabled and cached metadata is still missing.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn startup_probe_targets(entries: &[agents::Entry], primary_id: &str, preferences: &crate::prefs::Prefs) -> Vec<agents::Entry> {
+    if !preferences.agent_connect_at_start {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .filter(|e| {
+            let needs_models = preferences.agent_model_cache.get(&e.id).is_none_or(|c| c.is_empty());
+            let needs_configs = !e.kind.is_api() && preferences.agent_config_cache.get(&e.id).is_none_or(|c| c.is_empty());
+            e.id != primary_id && (needs_models || needs_configs) && if e.kind.is_api() { !e.base_url.trim().is_empty() } else { !e.argv.is_empty() }
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &egui::Context) -> Option<Box<dyn ChatBackend>> {
+    let key = if entry.kind.is_api() && entry.key { services.secrets.as_ref()?.get(&entry.id).ok()? } else { None };
+    let wake = ctx.clone();
+    let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: Box::new(move || wake.request_repaint()) };
+    match entry.kind {
+        agents::Kind::Acp if !entry.argv.is_empty() => {
+            acp_client::AcpBackend::start(&entry.argv, start).ok().map(|b| Box::new(b) as Box<dyn ChatBackend>)
+        }
+        kind @ (agents::Kind::Api | agents::Kind::Anthropic) => {
+            let http = services.agent_http.clone()?;
+            let protocol = if kind == agents::Kind::Anthropic { agents::Protocol::Anthropic } else { agents::Protocol::OpenAi };
+            api_client::ApiBackend::start(
+                api_client::ApiConfig {
+                    name: entry.name.clone(),
+                    protocol,
+                    base_url: entry.base_url.clone(),
+                    model: entry.model.clone(),
+                    key,
+                    allow_insecure_http: entry.allow_insecure_http,
+                    http,
+                    http_stream: services.agent_http_stream.clone(),
+                    request_timeout_s: entry.request_timeout_s,
+                    reasoning_effort: entry.reasoning_effort.clone(),
+                    openai_responses: entry.openai_responses,
+                },
+                start,
+            )
+            .ok()
+            .map(|b| Box::new(b) as Box<dyn ChatBackend>)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_model_probes(app: &mut SolveApp, ctx: &egui::Context) {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+    const CONFIG_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
+    if app.agent_chat.active_model_probe.is_none() && app.agent_chat.pending_model_probes.is_empty() {
+        return;
+    }
+    if let Some(mut probe) = app.agent_chat.active_model_probe.take() {
+        let mut done = probe.started.elapsed() >= PROBE_TIMEOUT;
+        for event in probe.backend.poll() {
+            match event {
+                Event::Models { available, .. } if !available.is_empty() => {
+                    cache_models_for(&mut app.preferences, &probe.agent_id, &available);
+                    probe.models_cached_at.get_or_insert_with(std::time::Instant::now);
+                    if !probe.is_acp {
+                        done = true;
+                    }
+                }
+                Event::Modes { current, available } if !available.is_empty() => {
+                    cache_legacy_modes_for(&mut app.preferences, &probe.agent_id, &available, &current);
+                    probe.configs_cached = true;
+                }
+                Event::ConfigOptions(options) => {
+                    cache_config_options_for(&mut app.preferences, &probe.agent_id, &options);
+                    if app.preferences.agent_config_cache.get(&probe.agent_id).is_some_and(|c| !c.is_empty()) {
+                        probe.configs_cached = true;
+                    }
+                    if let Some(model_opt) = options.iter().find(|o| is_model_option(o))
+                        && !model_opt.options.is_empty()
+                    {
+                        let models: Vec<acp::ModelInfo> = model_opt
+                            .options
+                            .iter()
+                            .map(|o| acp::ModelInfo { id: o.value.clone(), name: o.name.clone(), description: o.description.clone() })
+                            .collect();
+                        cache_models_for(&mut app.preferences, &probe.agent_id, &models);
+                        probe.models_cached_at.get_or_insert_with(std::time::Instant::now);
+                    }
+                }
+                Event::AuthRequired { .. } | Event::Error(_) | Event::Exited { .. } => {
+                    done = true;
+                }
+                _ => {}
+            }
+        }
+        if probe.models_cached_at.is_some_and(|t| !probe.is_acp || probe.configs_cached || t.elapsed() >= CONFIG_GRACE) {
+            done = true;
+        }
+        if done {
+            probe.backend.cancel();
+            probe.backend.shutdown(false);
+            ctx.request_repaint();
+        } else {
+            app.agent_chat.active_model_probe = Some(probe);
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+    }
+    while app.agent_chat.active_model_probe.is_none() && !app.agent_chat.pending_model_probes.is_empty() {
+        let entry = app.agent_chat.pending_model_probes.remove(0);
+        let has_models = app.preferences.agent_model_cache.get(&entry.id).is_some_and(|c| !c.is_empty());
+        let has_configs = entry.kind.is_api() || app.preferences.agent_config_cache.get(&entry.id).is_some_and(|c| !c.is_empty());
+        if has_models && has_configs {
+            continue;
+        }
+        if let Some(backend) = start_model_probe(&entry, &app.services, ctx) {
+            app.agent_chat.active_model_probe = Some(ModelProbe {
+                agent_id: entry.id,
+                is_acp: !entry.kind.is_api(),
+                backend,
+                started: std::time::Instant::now(),
+                models_cached_at: None,
+                configs_cached: has_configs,
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            break;
+        }
+    }
 }
 
 /// Stop the agent (and everything it started); the conversation stays.
 pub fn disconnect(app: &mut SolveApp) {
     crate::edit_in_place::forget_after_turn(app);
-    if app.preferences.agent_shared_session {
-        if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
-            && let Some(slot) = app.docs.slot_for_tab_mut(tab)
-        {
-            app.agent_chat.disconnect_document(&mut slot.session, false);
-        } else {
-            app.agent_chat.disconnect_document(&mut app.session, false);
-        }
-        app.chat_jobs.cancel_all();
-        for slot in app.docs.background_mut() {
-            slot.jobs.chat_jobs.cancel_all();
-        }
+    if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+        && let Some(slot) = app.docs.slot_for_tab_mut(tab)
+    {
+        app.agent_chat.disconnect_document(&mut slot.session, false);
+        slot.jobs.chat_jobs.cancel_chat();
     } else {
         app.agent_chat.disconnect_document(&mut app.session, false);
-        app.chat_jobs.cancel_all();
+    }
+    app.chat_jobs.cancel_chat();
+    if app.preferences.agent_shared_session {
+        for slot in app.docs.background_mut() {
+            slot.jobs.chat_jobs.cancel_chat();
+        }
     }
 }
 
@@ -1835,11 +2072,32 @@ pub(super) fn disconnect_endpoint(app: &mut SolveApp, id: &str) {
     crate::documents::disconnect_background_endpoint(app, id);
 }
 
-/// The app is quitting: end the agent and its helpers before the window goes.
-pub fn shutdown(app: &mut SolveApp) {
+/// Begin shutting down every active agent across all tabs and return join handles to wait on
+/// concurrently while other exit cleanup runs (#25422).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
     end_turn(app);
-    app.agent_chat.disconnect_document(&mut app.session, true);
-    crate::documents::disconnect_background_chats(app, true);
+    let mut handles = Vec::new();
+    if let Some(handle) = app.agent_chat.disconnect_document_async(&mut app.session) {
+        handles.push(handle);
+    }
+    handles.extend(crate::documents::disconnect_background_chats_async(app));
+    handles
+}
+
+/// The app is quitting: end the agent and its helpers before the window goes, waiting in parallel
+/// across all tabs (#25422).
+pub fn shutdown(app: &mut SolveApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    for handle in begin_shutdown(app) {
+        let _ = handle.join();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        end_turn(app);
+        app.agent_chat.disconnect_document(&mut app.session, true);
+        crate::documents::disconnect_background_chats(app, true);
+    }
 }
 
 /// Mark the origin only for this synchronous dispatch on a specific conversation and session
@@ -1918,12 +2176,15 @@ pub(crate) fn with_tool_request<T>(
 /// The agent's replacement succeeded. Keep its backend, transcript, queue, limits and validity
 /// flag; subsequent edits undo in this design and picked geometry belongs to the old one.
 pub(crate) fn continue_in_document(app: &mut SolveApp) {
-    app.agent_chat.model_changes_shown = None;
-    if let Some(turn) = app.agent_chat.turn.as_mut() {
-        turn.start = Revision::of(&app.session.doc);
-        turn.start_undo = UndoMark::revision(&app.session.undo);
+    continue_in_session(&mut app.agent_chat, &app.session);
+}
+
+fn continue_in_session(chat: &mut AgentChat, session: &solidcraft_engine::Session) {
+    chat.model_changes_shown = None;
+    if let Some(turn) = chat.turn.as_mut() {
+        turn.start = Revision::of(&session.doc);
+        turn.start_undo = UndoMark::revision(&session.undo);
     }
-    let chat = &mut app.agent_chat;
     // The pills stand for the old design's geometry: take them and their marks out of the box.
     for span in pills::spans(&chat.input).into_iter().rev() {
         if chat.pills.iter().any(|p| p.id == span.id) {
@@ -2010,12 +2271,70 @@ pub(crate) fn switch_shared_turn_to_active_tab(app: &mut SolveApp) {
     rebind_and_continue_in_document(app);
 }
 
-/// When `agent_shared_session` is enabled and a turn is busy on another tab, return that working
-/// tab's `(index, localized_name)`. While `Some`, the composer locks on other tabs.
-pub(crate) fn busy_other_tab(app: &SolveApp) -> Option<(usize, String)> {
-    if !app.preferences.agent_shared_session {
-        return None;
+/// Bind the active turn to `target_tab` (kept in background without switching tabs) and reset
+/// undo/context boundaries against that tab's session. Works in both shared-session and per-tab modes.
+pub(crate) fn rebind_turn_to_background_tab(app: &mut SolveApp, target_tab: u64) {
+    let Some(turn) = app.agent_chat.active_turn() else { return };
+    rebind_turn_to_background_tab_for(app, &turn, target_tab);
+}
+
+/// Variant of [`rebind_turn_to_background_tab`] matching a specific active `turn` (on the active
+/// chat or parked in a background tab if the user switched away while a background open ran).
+pub(crate) fn rebind_turn_to_background_tab_for(app: &mut SolveApp, turn: &std::sync::Arc<std::sync::atomic::AtomicBool>, target_tab: u64) {
+    if app.agent_chat.active_turn().is_some_and(|active| std::sync::Arc::ptr_eq(&active, turn)) {
+        match app.agent_chat.target_tab() {
+            Some(old_tab) if old_tab != app.docs.current_tab() => {
+                if let Some(slot) = app.docs.slot_for_tab_mut(old_tab) {
+                    merge_active_turn_on_session(&mut app.agent_chat, &mut slot.session);
+                }
+            }
+            _ => merge_active_turn_for_switch(app),
+        }
+        if let Some(t) = app.agent_chat.turn.as_mut() {
+            t.target_tab = Some(target_tab);
+        }
+        if target_tab == app.docs.current_tab() {
+            continue_in_document(app);
+        } else {
+            let SolveApp { agent_chat, docs, .. } = app;
+            if let Some(slot) = docs.slot_for_tab(target_tab) {
+                continue_in_session(agent_chat, &slot.session);
+            }
+        }
+        return;
     }
+    let Some(owner_idx) = (0..app.docs.count())
+        .find(|&idx| app.docs.slot(idx).is_some_and(|s| s.agent_chat.active_turn().is_some_and(|active| std::sync::Arc::ptr_eq(&active, turn))))
+    else {
+        return;
+    };
+    let Some(mut chat) = app.docs.slot_mut(owner_idx).map(|s| std::mem::take(&mut s.agent_chat)) else {
+        return;
+    };
+    let owner_tab = app.docs.slot(owner_idx).map(|s| s.tab).unwrap_or(0);
+    let old_tab = chat.target_tab().unwrap_or(owner_tab);
+    if old_tab == app.docs.current_tab() {
+        merge_active_turn_on_session(&mut chat, &mut app.session);
+    } else if let Some(slot) = app.docs.slot_for_tab_mut(old_tab) {
+        merge_active_turn_on_session(&mut chat, &mut slot.session);
+    }
+    if let Some(t) = chat.turn.as_mut() {
+        t.target_tab = Some(target_tab);
+    }
+    if target_tab == app.docs.current_tab() {
+        continue_in_session(&mut chat, &app.session);
+    } else if let Some(slot) = app.docs.slot_for_tab(target_tab) {
+        continue_in_session(&mut chat, &slot.session);
+    }
+    if let Some(slot) = app.docs.slot_mut(owner_idx) {
+        slot.agent_chat = chat;
+    }
+}
+
+/// When an active turn (in shared-session mode, or after opening a background tab without switching
+/// away from the current tab) is working on another tab, return that tab's `(index, name)`.
+/// While `Some`, the composer locks on the active tab so edits don't collide.
+pub(crate) fn busy_other_tab(app: &SolveApp) -> Option<(usize, String)> {
     let target = app.agent_chat.target_tab()?;
     if target == app.docs.current_tab() {
         return None;
@@ -2028,17 +2347,14 @@ pub(crate) fn is_turn_on_active_tab(app: &SolveApp) -> bool {
     app.agent_chat.target_tab().is_none_or(|tab| tab == app.docs.current_tab())
 }
 
-/// Whether a shared turn has pending/running background work on its `target_tab` while another tab
+/// Whether the active turn has pending/running background work on its `target_tab` while another tab
 /// is shown.
 pub(crate) fn is_busy_in_background(app: &SolveApp) -> bool {
-    if !app.preferences.agent_shared_session {
-        return false;
-    }
     let Some(target) = app.agent_chat.target_tab() else { return false };
     if target == app.docs.current_tab() {
         return false;
     }
-    app.docs.slot_for_tab(target).is_some_and(|slot| slot.jobs.chat_jobs.is_busy())
+    app.docs.slot_for_tab(target).is_some_and(|slot| slot.jobs.chat_jobs.has_chat_work())
 }
 
 /// A newly opened tab has no conversation to displace. Move the initiating chat into it,
@@ -2053,14 +2369,21 @@ pub(crate) fn follow_new_tab(app: &mut SolveApp, switch: impl FnOnce(&mut SolveA
         return;
     }
     leave_hole_review(app);
-    merge_active_turn_for_switch(app);
+    match app.agent_chat.target_tab() {
+        Some(old_tab) if old_tab != app.docs.current_tab() => {
+            if let Some(slot) = app.docs.slot_for_tab_mut(old_tab) {
+                merge_active_turn_on_session(&mut app.agent_chat, &mut slot.session);
+            }
+        }
+        _ => merge_active_turn_for_switch(app),
+    }
     let mut chat = AgentChat::default();
     app.agent_chat.swap_document(&mut chat);
     let chat_jobs = std::mem::take(&mut app.chat_jobs);
     switch(app);
     app.agent_chat.swap_document(&mut chat);
     app.chat_jobs = chat_jobs;
-    continue_in_document(app);
+    rebind_and_continue_in_document(app);
 }
 
 /// A tab switch stops this turn before its session leaves the app. Keep the backend's own
@@ -2815,6 +3138,12 @@ pub fn new_chat(app: &mut SolveApp) {
             slot.jobs.chat_jobs.cancel_all();
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let saved_tier_choice =
+        agents::current(app).filter(|e| e.id == app.agent_chat.running_id && e.base_url == app.agent_chat.running_endpoint).and_then(|e| {
+            let tier = app.preferences.agent_service_tiers.get(&e.id).copied().filter(|t| e.service_tiers().contains(t))?;
+            (tier != agents::ServiceTier::Default).then_some(ServiceTierChoice { agent_id: e.id, endpoint: e.base_url, tier })
+        });
     let chat = &mut app.agent_chat;
     chat.confirm_new = false;
     #[cfg(not(target_arch = "wasm32"))]
@@ -2848,10 +3177,10 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.model_revert = None;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // The running endpoint can still hold a tier after its saved URL changes.
-        chat.api_service_tier = None;
+        let tier = saved_tier_choice.as_ref().map_or(agents::ServiceTier::Default, |c| c.tier);
+        chat.api_service_tier = saved_tier_choice;
         if let Some(b) = chat.backend.as_mut() {
-            b.set_service_tier(agents::ServiceTier::Default);
+            b.set_service_tier(tier);
         }
     }
     if matches!(chat.state(), State::Ready | State::Busy) {
@@ -3378,9 +3707,7 @@ fn requires_foreground_in_shared_session(req: &ControlRequest) -> bool {
 }
 
 fn approve_with(app: &mut SolveApp, id: u64, allow: bool, why: &str) {
-    if app.preferences.agent_shared_session
-        && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
-    {
+    if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
         let fg = app.agent_chat.held.iter().find(|h| h.id == id).is_some_and(|h| requires_foreground_in_shared_session(&h.req));
         let SolveApp { agent_chat, docs, control_held, .. } = app;
         if fg {
@@ -3432,8 +3759,7 @@ fn requests_edit(text: &str) -> bool {
 
 /// The message is answered: its changes become one undo step, and what still waits is declined.
 fn end_turn(app: &mut SolveApp) {
-    if app.preferences.agent_shared_session
-        && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+    if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
         && let Some(slot) = app.docs.slot_for_tab_mut(tab)
     {
         end_turn_on(&mut app.agent_chat, &mut slot.session);
@@ -3736,9 +4062,7 @@ fn toggle_model_changes(app: &mut SolveApp, index: usize) {
 
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
-    if app.preferences.agent_shared_session
-        && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
-    {
+    if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
         let SolveApp { agent_chat, docs, preferences, policy, control_held, .. } = app;
         if let Some(slot) = docs.slot_for_tab_mut(tab) {
             pump_tools_for(agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, Some(control_held), false);
@@ -3975,10 +4299,13 @@ fn poll_background_events(
     let events = chat.backend.as_mut().map(|b| b.poll()).unwrap_or_default();
     for e in events {
         let ready = matches!(e, Event::Ready { .. });
+        let config_arrived = matches!(e, Event::ConfigOptions(_));
+        let modes_arrived = matches!(e, Event::Modes { ref available, .. } if !available.is_empty());
+        let models_arrived = matches!(e, Event::Models { ref available, .. } if !available.is_empty());
         let configured = matches!(e, Event::ConfigOptionFinished { .. });
         let confirmed_model = match &e {
             Event::ConfigOptionFinished { id, result: Ok(options) } => {
-                options.iter().find(|o| o.category == "model").filter(|o| o.id == *id).map(|o| o.current_value.clone())
+                options.iter().find(|o| is_model_option(o)).filter(|o| o.id == *id).map(|o| o.current_value.clone())
             }
             _ => None,
         };
@@ -4006,6 +4333,17 @@ fn poll_background_events(
             }
             None => {}
         }
+        if config_arrived || confirmed_model.is_some() || (models_arrived && chat.config_options.is_none()) {
+            cache_models_for(preferences, &chat.running_id, &chat.models);
+        }
+        if (config_arrived || configured)
+            && let Some(options) = &chat.config_options
+        {
+            cache_config_options_for(preferences, &chat.running_id, options);
+        }
+        if modes_arrived && chat.config_options.is_none() {
+            cache_legacy_modes_for(preferences, &chat.running_id, &chat.modes, &chat.mode);
+        }
         if let Some(model) = confirmed_model {
             preferences.agent_models.insert(chat.running_id.clone(), model.clone());
             if let Some(a) = preferences.agents.iter_mut().find(|a| a.id == chat.running_id && a.kind.is_api()) {
@@ -4021,23 +4359,27 @@ fn poll_background_events(
             }
             None => {}
         }
-        if ready {
+        if ready || (config_arrived && chat.state() == State::Ready) {
             apply_saved_model_on(chat, preferences);
         }
-        if (ready || configured) && !chat.config_pending {
-            if chat.config_options.is_some()
-                && let Some(mode) = chat.restore_mode.take()
-                && mode != chat.mode
-            {
-                set_mode_on(chat, &mode);
-            }
-            if !chat.config_pending
-                && let Some((text, image, at, files)) = chat.queued.take()
-            {
-                let view_png =
-                    image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-                start_turn_with_on(chat, session, None, text, image, at, files, None, view_png);
-            }
+        if (ready || configured)
+            && !chat.config_pending
+            && chat.config_options.is_some()
+            && let Some(mode) = chat.restore_mode.take()
+            && mode != chat.mode
+        {
+            set_mode_on(chat, &mode);
+        }
+        if (ready || config_arrived || configured || modes_arrived) && !chat.config_pending {
+            apply_saved_config_options_on(chat, preferences);
+        }
+        if (ready || configured)
+            && !chat.config_pending
+            && let Some((text, image, at, files)) = chat.queued.take()
+        {
+            let view_png =
+                image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
+            start_turn_with_on(chat, session, None, text, image, at, files, None, view_png);
         }
     }
 }
@@ -4121,8 +4463,75 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
     let viewport_dark = app.viewport_dark();
     let show_grid = app.ui.show_grid;
     let entries = agents::entries(app);
-    let SolveApp { docs, preferences, policy, agent_chat, .. } = app;
-    for slot in docs.background_mut() {
+    let current_tab = app.docs.current_tab();
+    let slot_count = app.docs.count();
+    for idx in 0..slot_count {
+        if idx == app.docs.active {
+            continue;
+        }
+        let Some(slot) = app.docs.slot_mut(idx) else { continue };
+        let slot_tab = slot.tab;
+        let redirected = slot.agent_chat.target_tab().filter(|&t| t != slot_tab);
+        if let Some(target) = redirected {
+            let mut chat = std::mem::take(&mut slot.agent_chat);
+            let cam_copy = slot.cam;
+            let SolveApp { session, chat_jobs, control_held, docs, preferences, policy, agent_chat, .. } = app;
+            take_loaded_on(&mut chat, ctx);
+            if target == current_tab {
+                poll_background_events(&mut chat, session, &cam_copy, preferences, policy, &entries, viewport_dark, show_grid);
+                for (id, signed_in) in chat.login_results.drain() {
+                    agent_chat.login_results.insert(id.clone(), signed_in);
+                    agent_chat.settings.tests.remove(&id);
+                }
+                for (endpoint, models) in chat.models_cache.drain() {
+                    agent_chat.models_cache.insert(endpoint, models);
+                }
+                pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), false);
+            } else if let Some(target_slot) = docs.slot_for_tab_mut(target) {
+                poll_background_events(
+                    &mut chat,
+                    &mut target_slot.session,
+                    &target_slot.cam,
+                    preferences,
+                    policy,
+                    &entries,
+                    viewport_dark,
+                    show_grid,
+                );
+                for (id, signed_in) in chat.login_results.drain() {
+                    agent_chat.login_results.insert(id.clone(), signed_in);
+                    agent_chat.settings.tests.remove(&id);
+                }
+                for (endpoint, models) in chat.models_cache.drain() {
+                    agent_chat.models_cache.insert(endpoint, models);
+                }
+                pump_tools_for(
+                    &mut chat,
+                    &mut target_slot.session,
+                    preferences,
+                    policy,
+                    &mut target_slot.jobs.chat_jobs.held,
+                    Some(control_held),
+                    false,
+                );
+            }
+            let target_busy = if target == current_tab {
+                app.chat_jobs.has_chat_work()
+            } else {
+                app.docs.slot_for_tab(target).is_some_and(|s| s.jobs.chat_jobs.has_chat_work())
+            };
+            if let Some(slot) = app.docs.slot_mut(idx) {
+                if target_busy {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                } else if matches!(chat.state(), State::Busy | State::Starting) || !chat.held.is_empty() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                }
+                slot.agent_chat = chat;
+            }
+            continue;
+        }
+        let SolveApp { docs, preferences, policy, agent_chat, .. } = app;
+        let Some(slot) = docs.slot_mut(idx) else { continue };
         take_loaded_on(&mut slot.agent_chat, ctx);
         poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid);
         for (id, signed_in) in slot.agent_chat.login_results.drain() {
@@ -4133,7 +4542,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             agent_chat.models_cache.insert(endpoint, models);
         }
         pump_tools_for(&mut slot.agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None, false);
-        if slot.jobs.chat_jobs.is_busy() {
+        if slot.jobs.chat_jobs.has_chat_work() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -4158,6 +4567,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     if !shown(app) {
         // Turned back on later, AI features don't connect as if SolidCraft were starting.
         app.agent_chat.connect_at_start = false;
+        app.agent_chat.clear_model_probes(false);
         crate::documents::disconnect_background_chats(app, false);
         if app.agent_chat.backend.is_some() || app.agent_chat.open {
             disconnect(app);
@@ -4170,10 +4580,13 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     let events = app.agent_chat.backend.as_mut().map(|b| b.poll()).unwrap_or_default();
     for e in events {
         let ready = matches!(e, Event::Ready { .. });
+        let config_arrived = matches!(e, Event::ConfigOptions(_));
+        let modes_arrived = matches!(e, Event::Modes { ref available, .. } if !available.is_empty());
+        let models_arrived = matches!(e, Event::Models { ref available, .. } if !available.is_empty());
         let configured = matches!(e, Event::ConfigOptionFinished { .. });
         let confirmed_model = match &e {
             Event::ConfigOptionFinished { id, result: Ok(options) } => {
-                options.iter().find(|o| o.category == "model").filter(|o| o.id == *id).map(|o| o.current_value.clone())
+                options.iter().find(|o| is_model_option(o)).filter(|o| o.id == *id).map(|o| o.current_value.clone())
             }
             _ => None,
         };
@@ -4201,6 +4614,17 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             }
             None => {}
         }
+        if config_arrived || confirmed_model.is_some() || (models_arrived && app.agent_chat.config_options.is_none()) {
+            cache_models_for(&mut app.preferences, &app.agent_chat.running_id, &app.agent_chat.models);
+        }
+        if (config_arrived || configured)
+            && let Some(options) = &app.agent_chat.config_options
+        {
+            cache_config_options_for(&mut app.preferences, &app.agent_chat.running_id, options);
+        }
+        if modes_arrived && app.agent_chat.config_options.is_none() {
+            cache_legacy_modes_for(&mut app.preferences, &app.agent_chat.running_id, &app.agent_chat.modes, &app.agent_chat.mode);
+        }
         if let Some(model) = confirmed_model {
             app.preferences.agent_models.insert(app.agent_chat.running_id.clone(), model.clone());
             if let Some(a) = app.preferences.agents.iter_mut().find(|a| a.id == app.agent_chat.running_id && a.kind.is_api()) {
@@ -4216,21 +4640,25 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             }
             None => {}
         }
-        if ready {
+        if ready || (config_arrived && app.agent_chat.state() == State::Ready) {
             apply_saved_model(app);
         }
-        if (ready || configured) && !app.agent_chat.config_pending {
-            if app.agent_chat.config_options.is_some()
-                && let Some(mode) = app.agent_chat.restore_mode.take()
-                && mode != app.agent_chat.mode
-            {
-                set_mode(app, &mode);
-            }
-            if !app.agent_chat.config_pending
-                && let Some((text, image, at, files)) = app.agent_chat.queued.take()
-            {
-                start_turn(app, text, image, at, files);
-            }
+        if (ready || configured)
+            && !app.agent_chat.config_pending
+            && app.agent_chat.config_options.is_some()
+            && let Some(mode) = app.agent_chat.restore_mode.take()
+            && mode != app.agent_chat.mode
+        {
+            set_mode(app, &mode);
+        }
+        if (ready || config_arrived || configured || modes_arrived) && !app.agent_chat.config_pending {
+            apply_saved_config_options_on(&mut app.agent_chat, &app.preferences);
+        }
+        if (ready || configured)
+            && !app.agent_chat.config_pending
+            && let Some((text, image, at, files)) = app.agent_chat.queued.take()
+        {
+            start_turn(app, text, image, at, files);
         }
     }
     // Looking at the panel is seeing a turn's end, however long ago it came (or just now).
@@ -4242,6 +4670,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         settings::poll_capabilities(app, ctx);
         settings::poll_listing(app, ctx);
         connect_at_start(app, ctx);
+        poll_model_probes(app, ctx);
     }
     pump_tools(app);
     if !app.preferences.agent_shared_session {
@@ -4277,9 +4706,13 @@ pub fn set_model(app: &mut SolveApp, model: &str) {
     set_model_on(&mut app.agent_chat, &mut app.preferences, model);
 }
 
+fn is_model_option(option: &acp::ConfigOption) -> bool {
+    option.category == "model" || option.id == "model"
+}
+
 fn set_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, model: &str) {
     if let Some(options) = chat.config_options.as_ref() {
-        let Some(option) = options.iter().find(|x| x.category == "model") else {
+        let Some(option) = options.iter().find(|x| is_model_option(x)) else {
             return;
         };
         let id = option.id.clone();
@@ -4310,7 +4743,7 @@ pub fn set_custom_model(app: &mut SolveApp, text: &str) -> bool {
     if !model_id_valid(model) || !custom_models_accepted(app) {
         return false;
     }
-    let option = app.agent_chat.config_options.as_ref().and_then(|options| options.iter().find(|o| o.category == "model"));
+    let option = app.agent_chat.config_options.as_ref().and_then(|options| options.iter().find(|o| is_model_option(o)));
     if let Some(id) = option.map(|o| o.id.clone()) {
         let sent = set_config_option_checked(app, &id, model, false);
         if sent {
@@ -4351,7 +4784,198 @@ fn send_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, mo
     if let Some(a) = preferences.agents.iter_mut().find(|a| a.id == agent && a.kind.is_api()) {
         a.model = model.to_string();
     }
-    preferences.agent_models.insert(agent, model.to_string());
+    preferences.agent_models.insert(agent.clone(), model.to_string());
+    cache_models_for(preferences, &agent, &chat.models);
+}
+
+/// Synthetic config option ID representing legacy ACP `session/set_mode` options.
+pub(super) const LEGACY_MODE_OPTION_ID: &str = "__legacy_mode__";
+
+/// Persist the discovered model list for `agent_id` in preferences so Preferences remembers each
+/// harness's models across restarts.
+pub(crate) fn cache_models_for(preferences: &mut crate::prefs::Prefs, agent_id: &str, models: &[acp::ModelInfo]) {
+    if agent_id.is_empty() || models.is_empty() {
+        return;
+    }
+    let cached: Vec<agents::CachedAgentModel> = models
+        .iter()
+        .take(MODEL_LIST_CAP)
+        .map(|m| agents::CachedAgentModel {
+            id: m.id.clone(),
+            name: if m.name.trim().is_empty() { m.id.clone() } else { m.name.clone() },
+            description: m.description.clone(),
+        })
+        .collect();
+    preferences.agent_model_cache.insert(agent_id.to_string(), cached);
+}
+
+/// Persist non-model ACP configuration options for `agent_id` so Preferences -> Assistant shows
+/// harness-specific controls (Session mode, Fast mode, Ultra, Effort, etc.) even while offline.
+pub(crate) fn cache_config_options_for(preferences: &mut crate::prefs::Prefs, agent_id: &str, options: &[acp::ConfigOption]) {
+    if agent_id.is_empty() {
+        return;
+    }
+    let filtered: Vec<acp::ConfigOption> = options.iter().filter(|o| !is_model_option(o) && !o.options.is_empty()).cloned().collect();
+    if !filtered.is_empty() {
+        preferences.agent_config_cache.insert(agent_id.to_string(), filtered);
+    }
+}
+
+/// Persist legacy ACP `session/set_mode` options as a single `Session mode` config option unless
+/// richer `ConfigOptions` are already cached for `agent_id`.
+pub(crate) fn cache_legacy_modes_for(preferences: &mut crate::prefs::Prefs, agent_id: &str, modes: &[(String, String)], current: &str) {
+    if agent_id.is_empty() || modes.is_empty() {
+        return;
+    }
+    let replace = preferences
+        .agent_config_cache
+        .get(agent_id)
+        .is_none_or(|existing| existing.is_empty() || (existing.len() == 1 && existing[0].id == LEGACY_MODE_OPTION_ID));
+    if !replace {
+        return;
+    }
+    preferences.agent_config_cache.insert(agent_id.to_string(), vec![legacy_mode_config_option(modes, current)]);
+}
+
+fn legacy_mode_config_option(modes: &[(String, String)], current: &str) -> acp::ConfigOption {
+    acp::ConfigOption {
+        id: LEGACY_MODE_OPTION_ID.to_string(),
+        name: "Session mode".to_string(),
+        description: String::new(),
+        category: "mode".to_string(),
+        current_value: current.to_string(),
+        options: modes
+            .iter()
+            .map(|(id, name)| acp::ConfigChoice {
+                value: id.clone(),
+                name: if name.trim().is_empty() { id.clone() } else { name.clone() },
+                description: String::new(),
+                group: None,
+            })
+            .collect(),
+    }
+}
+
+/// Live (when `agent_id` is running) or cached non-model harness configuration options for `agent_id`,
+/// with any saved override in `agent_config_values` reflected as `current_value`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn effective_config_options(app: &SolveApp, agent_id: &str) -> Vec<acp::ConfigOption> {
+    let mut options: Vec<acp::ConfigOption> = if app.agent_chat.state().running() && app.agent_chat.running_id == agent_id {
+        if let Some(live) = &app.agent_chat.config_options {
+            live.iter().filter(|o| !is_model_option(o) && !o.options.is_empty()).cloned().collect()
+        } else if !app.agent_chat.modes.is_empty() {
+            vec![legacy_mode_config_option(&app.agent_chat.modes, &app.agent_chat.mode)]
+        } else {
+            Vec::new()
+        }
+    } else {
+        app.preferences.agent_config_cache.get(agent_id).cloned().unwrap_or_default()
+    };
+    if let Some(saved) = app.preferences.agent_config_values.get(agent_id) {
+        for option in &mut options {
+            if let Some(val) = saved.get(&option.id)
+                && option.options.iter().any(|c| &c.value == val)
+            {
+                option.current_value = val.clone();
+            }
+        }
+    }
+    options
+}
+
+fn record_saved_config_value(preferences: &mut crate::prefs::Prefs, agent_id: &str, option_id: &str, value: &str) {
+    if agent_id.is_empty() || option_id.is_empty() {
+        return;
+    }
+    preferences.agent_config_values.entry(agent_id.to_string()).or_default().insert(option_id.to_string(), value.to_string());
+    if let Some(cached) = preferences.agent_config_cache.get_mut(agent_id)
+        && let Some(opt) = cached.iter_mut().find(|o| o.id == option_id)
+    {
+        opt.current_value = value.to_string();
+    }
+}
+
+/// Apply one unapplied saved harness configuration option on a ready/busy session without looping
+/// if an agent declines or coerces a value.
+fn apply_saved_config_options_on(chat: &mut AgentChat, preferences: &crate::prefs::Prefs) {
+    if chat.config_pending || !matches!(chat.state(), State::Ready | State::Busy) || chat.running_id.is_empty() {
+        return;
+    }
+    let Some(saved) = preferences.agent_config_values.get(&chat.running_id) else {
+        return;
+    };
+    if let Some(options) = &chat.config_options {
+        for option in options {
+            if is_model_option(option) {
+                continue;
+            }
+            let Some(want) = saved.get(&option.id) else {
+                continue;
+            };
+            let key = (option.id.clone(), want.clone());
+            if want == &option.current_value || !option.options.iter().any(|c| &c.value == want) || chat.applied_saved_configs.contains(&key) {
+                continue;
+            }
+            chat.applied_saved_configs.insert(key);
+            let id = option.id.clone();
+            let val = want.clone();
+            if id == options.iter().find(|o| o.category == "mode").map_or("", |o| o.id.as_str()) {
+                set_mode_on(chat, &val);
+            } else {
+                set_config_option_checked_on(chat, &id, &val, true);
+            }
+            return;
+        }
+    } else if !chat.modes.is_empty()
+        && let Some(want) = saved.get(LEGACY_MODE_OPTION_ID)
+    {
+        let key = (LEGACY_MODE_OPTION_ID.to_string(), want.clone());
+        if want != &chat.mode && chat.modes.iter().any(|(id, _)| id == want) && !chat.applied_saved_configs.contains(&key) {
+            chat.applied_saved_configs.insert(key);
+            set_mode_on(chat, want);
+        }
+    }
+}
+
+/// Persist and (when active) send a harness configuration option chosen in Preferences -> Assistant.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn set_agent_config_option(app: &mut SolveApp, agent_id: &str, option_id: &str, value: &str) {
+    record_saved_config_value(&mut app.preferences, agent_id, option_id, value);
+    if app.agent_chat.state().running() && app.agent_chat.running_id == agent_id {
+        if option_id == LEGACY_MODE_OPTION_ID {
+            set_mode(app, value);
+        } else {
+            set_config_option(app, option_id, value);
+        }
+    }
+}
+
+/// Persist and (when active) send an API endpoint's service tier chosen in Preferences -> Assistant.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn set_agent_service_tier(app: &mut SolveApp, entry: &agents::Entry, tier: agents::ServiceTier) {
+    if !entry.service_tiers().contains(&tier) {
+        return;
+    }
+    if tier == agents::ServiceTier::Default {
+        app.preferences.agent_service_tiers.remove(&entry.id);
+    } else {
+        app.preferences.agent_service_tiers.insert(entry.id.clone(), tier);
+    }
+    let is_current = agents::current(app).is_some_and(|cur| cur.id == entry.id);
+    let chat = &mut app.agent_chat;
+    if chat.running_id == entry.id
+        && chat.running_endpoint == entry.base_url
+        && let Some(b) = chat.backend.as_mut()
+    {
+        b.set_service_tier(tier);
+    }
+    if chat.running_id == entry.id || is_current {
+        chat.api_service_tier = (tier != agents::ServiceTier::Default).then_some(ServiceTierChoice {
+            agent_id: entry.id.clone(),
+            endpoint: entry.base_url.clone(),
+            tier,
+        });
+    }
 }
 
 /// A new session is ready: put back the model last chosen for this agent, when it offers it.
@@ -4507,6 +5131,19 @@ pub fn set_model_provider(app: &mut SolveApp, provider: &str) {
 
 /// Switch the agent to one of its own modes (the header's mode picker).
 pub fn set_mode(app: &mut SolveApp, mode: &str) {
+    let option_id = if let Some(options) = app.agent_chat.config_options.as_ref() {
+        options.iter().find(|x| x.category == "mode" && x.options.iter().any(|c| c.value == mode)).map(|x| x.id.clone())
+    } else if app.agent_chat.modes.iter().any(|(id, _)| id == mode) {
+        Some(LEGACY_MODE_OPTION_ID.to_string())
+    } else {
+        None
+    };
+    if let Some(id) = option_id
+        && !app.agent_chat.running_id.is_empty()
+    {
+        let agent_id = app.agent_chat.running_id.clone();
+        record_saved_config_value(&mut app.preferences, &agent_id, &id, mode);
+    }
     set_mode_on(&mut app.agent_chat, mode);
 }
 
@@ -4533,15 +5170,32 @@ fn set_mode_on(chat: &mut AgentChat, mode: &str) {
 
 /// Change a reported modern ACP configuration option; only acknowledged snapshots change state.
 pub fn set_config_option(app: &mut SolveApp, id: &str, value: &str) {
+    if !app.agent_chat.running_id.is_empty()
+        && app
+            .agent_chat
+            .config_options
+            .as_ref()
+            .and_then(|xs| xs.iter().find(|x| x.id == id))
+            .is_some_and(|opt| !is_model_option(opt) && opt.options.iter().any(|c| c.value == value))
+    {
+        let agent_id = app.agent_chat.running_id.clone();
+        record_saved_config_value(&mut app.preferences, &agent_id, id, value);
+    }
     set_config_option_checked(app, id, value, true);
 }
 
 /// Set the tier for the selected endpoint's next turn. A disconnected chat applies it on connect.
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
 fn set_service_tier(app: &mut SolveApp, tier: agents::ServiceTier) {
     let Some(entry) = agents::current(app) else { return };
     if !entry.service_tiers().contains(&tier) {
         return;
+    }
+    if tier == agents::ServiceTier::Default {
+        app.preferences.agent_service_tiers.remove(&entry.id);
+    } else {
+        app.preferences.agent_service_tiers.insert(entry.id.clone(), tier);
     }
     let chat = &mut app.agent_chat;
     if chat.running_id == entry.id

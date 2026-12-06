@@ -1,5 +1,8 @@
 //! Record-facing viewport queries for the Form editor.
 
+/// Raw topology and stored trims for native face selection.
+pub mod native_face;
+
 use solidcore::eval::forms_view_queries as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
@@ -46,6 +49,16 @@ pub fn section_excludes_hull(
     kernel::section_excludes_hull(vec3(origin), vec3(normal), slack, controls)
 }
 
+/// Whether every point of the enclosed rational control hull is on the discarded side.
+pub fn section_excludes_enclosed_hull(
+    origin: Vec3,
+    normal: Vec3,
+    slack: f64,
+    controls: impl ExactSizeIterator<Item = [[f64; 2]; 4]>,
+) -> bool {
+    kernel::section_excludes_enclosed_hull(vec3(origin), vec3(normal), slack, controls)
+}
+
 /// Wound polygon left by sectioning one display triangle. Each plane is an
 /// origin and a normal pointing towards the side to remove.
 pub fn section_triangle(
@@ -61,6 +74,49 @@ pub fn section_triangle(
     .into_iter()
     .map(record_vec3)
     .collect()
+}
+
+/// Native UV Bernstein restrictions retaining the source coefficient enclosures.
+pub use kernel::native_face::TrimPiece;
+
+/// Restrict the original UV trim over its stored edge interval for native selection.
+pub fn pcurve_pieces(
+    curve: &solidcore_record::brep::Curve2,
+    range: [f64; 2],
+    remaining: &mut usize,
+) -> Result<Vec<TrimPiece>, native_face::QueryError> {
+    use solidcore::eval::{form_guide_curves, ray_spline::clamp_trim_range};
+    use solidcore_record::brep::Curve2;
+    let (knots, count) = match curve {
+        Curve2::Spline { knots, points } => (knots, points.len()),
+        Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
+    };
+    if count > form_guide_curves::MAX_CONTROLS || knots.len() > form_guide_curves::MAX_CONTROLS {
+        return Err("raw Form pcurve exceeds its borrowed-size budget".into());
+    }
+    let degree = knots
+        .len()
+        .checked_sub(count + 1)
+        .ok_or("invalid raw Form pcurve degree")?;
+    if degree == 0 || degree > form_guide_curves::MAX_DEGREE || count <= degree {
+        return Err("invalid raw Form pcurve coefficient shape".into());
+    }
+    *remaining = remaining
+        .checked_sub(4 * count + knots.len())
+        .ok_or(native_face::QueryError::Budget)?;
+    let domain = [
+        *knots.get(degree).ok_or("missing pcurve start knot")?,
+        *knots.get(count).ok_or("missing pcurve end knot")?,
+    ];
+    let range = clamp_trim_range(range, domain).ok_or("invalid raw Form pcurve domain")?;
+    let controls: Vec<_> = match curve {
+        Curve2::Spline { points, .. } => points.iter().map(|&[u, v]| [u, v, 0.0, 1.0]).collect(),
+        Curve2::RationalSpline { homogeneous, .. } => homogeneous
+            .iter()
+            .map(|&[u, v, w]| [u, v, 0.0, w])
+            .collect(),
+    };
+    kernel::native_face::restrict_trim(knots, &controls, range, remaining)
 }
 
 /// Angle around an oriented manipulation ring.
