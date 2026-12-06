@@ -53,7 +53,8 @@
 //!   it does not apply to is traced as upstream.
 //! - **A start where an open surface's ends meet.** Not upstream (#26782): a start point
 //!   on an end of a direction the surface is not closed in, where the opposite end is the
-//!   same 3D point (a round whose radius law has a corner on its rim's seam), starts on the
+//!   same 3D point but the point halfway between them is not (a round whose radius law has
+//!   a corner on its rim's seam; not a pole, where a whole edge is one point), starts on the
 //!   end the curve runs into the domain from ([`meeting_end_entered`]), as a start on a
 //!   closed seam does. Upstream keeps the end the point solve gave, and a trace from the
 //!   end the curve leaves from opens with a span across the whole domain.
@@ -1343,7 +1344,8 @@ fn add_copy<O: SolutionObject>(sols: &mut SolutionArray<O>, i: usize) -> Result<
 /// Not upstream (#26782): where `start`'s drop point is on an end of a direction
 /// `surface` is not closed in (`closed` as the drop found it for u and v) and the opposite
 /// end of `nat`, the natural domain, is the same 3D point within `tol_3d` and in the drop
-/// domain `uv_domain`, and the curve tangent leaves the domain across `start`'s end
+/// domain `uv_domain`, the point halfway between them is not (the ends meet at the start,
+/// not along an edge collapsed to a pole), and the curve tangent leaves the domain across `start`'s end
 /// ([`DropPt::is_moving_along_boundary`]), the direction (0 for u, 1 for v) and the
 /// opposite end's parameter: the start the trace runs into the domain from. Otherwise
 /// `None`.
@@ -1396,6 +1398,17 @@ fn meeting_end_entered(
         };
         if here.distance(there) > tol_3d {
             continue;
+        }
+        // the ends meet at the start, not along a collapsed edge (a pole), where every
+        // point of the edge is the start and the end the solve gave is as good as the other
+        let halfway = if axis == 0 {
+            Point2::new(0.5 * (lo + hi), uv.y)
+        } else {
+            Point2::new(uv.x, 0.5 * (lo + hi))
+        };
+        match ignored(surface.evaluate_point(k, halfway))? {
+            Some(mid) if here.distance(mid) > tol_3d => {}
+            _ => continue,
         }
         let leaves = start.is_moving_along_boundary(k, surface, nat, uv_tol_x, uv_tol_y, 5.0, test);
         if ignored(leaves)? == Some(PointContainment::Outside) {
