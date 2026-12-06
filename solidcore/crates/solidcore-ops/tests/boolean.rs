@@ -9147,3 +9147,106 @@ fn a_ring_joined_on_a_disc_overlapping_it_by_a_hair_is_one_body() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A cone of revolution (base radius 100, top radius 50, height 100) cut flat at `y = 50`:
+/// the flat touches the top rim at one point and meets the cone along a hyperbola, a spline
+/// edge.
+fn cone_cut_flat_through_its_rim() -> Body {
+    let l = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let profile = [
+        l([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]),
+        l([100.0, 0.0, 0.0], [50.0, 0.0, 100.0]),
+        l([50.0, 0.0, 100.0], [0.0, 0.0, 100.0]),
+        l([0.0, 0.0, 100.0], [0.0, 0.0, 0.0]),
+    ];
+    let cone = revolve(&profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap();
+    let block = [
+        l([-150.0, 50.0, -10.0], [150.0, 50.0, -10.0]),
+        l([150.0, 50.0, -10.0], [150.0, 250.0, -10.0]),
+        l([150.0, 250.0, -10.0], [-150.0, 250.0, -10.0]),
+        l([-150.0, 250.0, -10.0], [-150.0, 50.0, -10.0]),
+    ];
+    let block = extrude(
+        &block,
+        [0.0, 0.0, 1.0],
+        120.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    boolean(cone, block, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The material outside a round of radius `r` in the corner between the planes `y = 50` and
+/// `z = 100`, as a bar along x: its cylinder is tangent to both planes.
+fn corner_round_bar(r: f64) -> Body {
+    let half = 7500.0_f64.sqrt() + r;
+    let section = [
+        Curve::Line {
+            start: [-half, 50.0, 100.0],
+            end: [-half, 50.0, 100.0 - r],
+        },
+        Curve::Arc {
+            center: [-half, 50.0 - r, 100.0 - r],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: PI / 2.0,
+        },
+        Curve::Line {
+            start: [-half, 50.0 - r, 100.0],
+            end: [-half, 50.0, 100.0],
+        },
+    ];
+    extrude(
+        &section,
+        [1.0, 0.0, 0.0],
+        2.0 * half,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcraft#26813: the bar's cylinder is tangent to the body's flat along a line that
+/// crosses the flat's hyperbola outline, so the curve the cylinder cuts in the cone arrives
+/// at that crossing tangent to the hyperbola and ends there. The intersector put the touch
+/// 3.9e-5 before the curve's end at radius 4 and 2.6e-4 before it at 3.75, the hyperbola
+/// was split at both points, and the cut left a face of no area on the cylinder at radius
+/// 4 and was refused at 3.75; at 5 the touch was found at the end. The removed volumes are
+/// the integral over the bar's section of the cone's chord, in closed form along z and by
+/// Simpson's rule across y.
+#[test]
+fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_there() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (r, removed) in [
+        (3.75, 65.565_344_066_228),
+        (4.0, 77.030_701_699_097),
+        (5.0, 134.464_871_349_726),
+    ] {
+        let body = cone_cut_flat_through_its_rim();
+        let before = volume(&body);
+        let cut = match boolean(body, corner_round_bar(r), BooleanOp::Subtract) {
+            Ok(Some(cut)) => cut,
+            other => {
+                wrong.push(format!(
+                    "radius {r}: {:?} ({:?})",
+                    other.err(),
+                    session::take_failure_detail()
+                ));
+                continue;
+            }
+        };
+        let check = cut.check(CheckLevel::All).unwrap();
+        let counts = cut.counts().unwrap();
+        let got = before - volume(&cut);
+        if !check.is_valid() || counts != [6, 12, 8] || (got - removed).abs() >= 1e-5 {
+            wrong.push(format!("radius {r}: {counts:?}, removed {got}, {check:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
