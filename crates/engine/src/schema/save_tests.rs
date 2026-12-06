@@ -233,8 +233,6 @@ fn a_newer_files_reply_matches_the_output_schema() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A script or agent never produces a signature, but its save is not refused for asking: the file
-/// is written unsigned and the warning says signing is only available from the app's Save (#18686).
 /// Save As to a new file whose link check stops at its limit: the reply names it in
 /// `link_warning` and matches the output schema.
 #[test]
@@ -253,6 +251,8 @@ fn an_incomplete_link_check_reply_matches_the_output_schema() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A script or agent never produces a signature, but its save is not refused for asking: the file
+/// is written unsigned and the warning says signing is only available from the app's Save (#18686).
 #[test]
 fn a_script_or_agent_cannot_sign_a_save() {
     let mut s = Session::default();
