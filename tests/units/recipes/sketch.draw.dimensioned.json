@@ -1,0 +1,440 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.draw.dimensioned",
+      "params": {
+        "command": "sketch.circle.center",
+        "dimensions": {
+          "diameter": "$V"
+        },
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.1 in"
+        }
+      }
+    },
+    "field": ".dimensions<DimensionValues>.diameter",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.5
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.draw.dimensioned",
+      "params": {
+        "command": "sketch.rectangle.two_point",
+        "dimensions": {
+          "height": "$V"
+        },
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "0.9 in",
+            "0.9 in"
+          ]
+        }
+      }
+    },
+    "field": ".dimensions<DimensionValues>.height",
+    "read": {
+      "bbox": "y",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.draw.dimensioned",
+      "params": {
+        "command": "sketch.line",
+        "dimensions": {
+          "length": "$V"
+        },
+        "params": {
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "0.9 in",
+              0
+            ]
+          ]
+        }
+      }
+    },
+    "field": ".dimensions<DimensionValues>.length",
+    "read": {
+      "path": "curves.0.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.draw.dimensioned",
+      "params": {
+        "command": "sketch.ellipse",
+        "dimensions": {
+          "major_radius": "$V"
+        },
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "major": [
+            "0.9 in",
+            0
+          ],
+          "minor_radius": "0.2 in"
+        }
+      }
+    },
+    "field": ".dimensions<DimensionValues>.major_radius",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.draw.dimensioned",
+      "params": {
+        "command": "sketch.ellipse",
+        "dimensions": {
+          "minor_radius": "$V"
+        },
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "major": [
+            "0.9 in",
+            0
+          ],
+          "minor_radius": "0.2 in"
+        }
+      }
+    },
+    "field": ".dimensions<DimensionValues>.minor_radius",
+    "read": {
+      "bbox": "y",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.draw.dimensioned",
+      "params": {
+        "command": "sketch.circle.center",
+        "dimensions": {
+          "radius": "$V"
+        },
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.1 in"
+        }
+      }
+    },
+    "field": ".dimensions<DimensionValues>.radius",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.draw.dimensioned",
+      "params": {
+        "command": "sketch.rectangle.two_point",
+        "dimensions": {
+          "width": "$V"
+        },
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "0.9 in",
+            "0.9 in"
+          ]
+        }
+      }
+    },
+    "field": ".dimensions<DimensionValues>.width",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.draw.dimensioned",
+      "params": {
+        "command": "sketch.circle.center",
+        "dimensions": {
+          "radius": [
+            "$V"
+          ]
+        },
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "0.1 in"
+        }
+      }
+    },
+    "field": ".dimensions<DimensionValues>[]",
+    "note": "DimensionValues is a map of role to value (additionalProperties); no list item exists. Tried a one-item list as the radius value to see what it does.",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.draw.dimensioned): invalid parameters for `sketch.draw.dimensioned`: dimension values must be bounded expressions or finite numbers"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]
