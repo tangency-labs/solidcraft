@@ -166,17 +166,17 @@ impl Refused {
 }
 
 /// A tooth function's answer.
-pub type Result<T> = std::result::Result<T, Refused>;
+pub type Result<T, E = Refused> = std::result::Result<T, E>;
 
 /// `value` if it is finite, above `above` and at most `up_to`; otherwise
 /// [`TeethFailure::OutOfRange`] naming `what`.
-pub(crate) fn in_range(what: &'static str, value: f64, above: f64, up_to: f64) -> std::result::Result<f64, TeethFailure> {
+pub fn in_range(what: &'static str, value: f64, above: f64, up_to: f64) -> std::result::Result<f64, TeethFailure> {
     if value.is_finite() && value > above && value <= up_to { Ok(value) } else { Err(TeethFailure::OutOfRange { what, value, above, up_to }) }
 }
 
 /// `value` if it is finite, at least zero and at most `up_to`; otherwise
 /// [`TeethFailure::OutOfRange`] naming `what` (above 0).
-pub(crate) fn zero_up_to(what: &'static str, value: f64, up_to: f64) -> std::result::Result<f64, TeethFailure> {
+pub fn zero_up_to(what: &'static str, value: f64, up_to: f64) -> std::result::Result<f64, TeethFailure> {
     if value.is_finite() && value >= 0.0 && value <= up_to { Ok(value) } else { Err(TeethFailure::OutOfRange { what, value, above: 0.0, up_to }) }
 }
 

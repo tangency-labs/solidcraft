@@ -74,6 +74,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-holes", Class::Layer(1)),
     ("feature-route", Class::Layer(1)),
     ("feature-shaft-spline", Class::Layer(1)),
+    // gear geometry: tooth profiles, meshing, strength and the planning of a gear set, on the shaft-spline crate's teeth
+    ("gear", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes
@@ -174,6 +176,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-sheet-metal"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
+    &["feature-shaft-spline", "gear"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
