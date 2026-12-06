@@ -6,10 +6,14 @@
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
 //! A design whose rebuild matches is left exactly as it opened.
 //!
-//! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts
-//! and every vertex's place, then points along every edge and every face's surface. An edge or a
-//! face held another way is the same, so those count only when the volume or the area changed
-//! too. Rounding that differs between builds and operating systems stays far inside it.
+//! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts,
+//! every vertex's place, the volume and the area (cheap early signs of a change), then every
+//! edge and face. One held the same way in the same place is the same; any other is sampled
+//! (points along the edge, points inside the face) and each point must lie on the other body's
+//! edges or faces by the kernel's exact closest-point solve, both ways round, so a face or edge
+//! held another way (a plane by another of its points) still matches while a moved hole, a
+//! mirrored feature or a body turned in place does not. Rounding that differs between builds and
+//! operating systems stays far inside it.
 
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
@@ -19,8 +23,6 @@ use crate::{Session, Snapshot};
 
 /// The undo step's label: Undo gives the rebuilt bodies back.
 const LABEL: &str = "Keep Saved Model";
-/// Above this many faces a body's faces are matched by their place in the body only.
-const MAX_FACE_SCAN: usize = 4000;
 /// The least distance two vertices may be apart and still be one (mm), whatever their tolerances.
 const BASE_TOL: f64 = 1e-6;
 
@@ -46,61 +48,124 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     if let Some(moved) = moved_vertex(a, b) {
         return Some(with_volume(moved, saved, rebuilt));
     }
-    // An edge or a face held another way (a plane by another of its points, a circle from
-    // another start) is the same; one that really changed shape between the same corners (a
-    // straight edge become an arc, a face bulging another way) changes the volume or the area.
-    if let Some(what) = moved_edge(a, b).or_else(|| changed_face(a, b))
-        && !same_measure(a, b)
-    {
+    // A changed volume or area says so at once.
+    if !same_measure(a, b) {
+        return Some(with_volume("its volume or area changed".into(), saved, rebuilt));
+    }
+    // Then every edge and face: one held the same way in the same place is the same; any other
+    // must lie on the other body's edges or faces, both ways round, within tolerance.
+    let tol = body_tolerance(a).max(body_tolerance(b));
+    if let Some(what) = moved_edge(a, b, tol).or_else(|| changed_face(a, b, tol)) {
         return Some(with_volume(what, saved, rebuilt));
     }
     None
 }
 
 /// The same volume and area, to a ten-millionth of their size (what integrating the same
-/// faces again gives).
+/// faces again gives). A body that cannot be measured cannot tell: the same.
 fn same_measure(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    let (Ok(x), Ok(y)) = (solidcraft_kernel::measure(a), solidcraft_kernel::measure(b)) else { return false };
+    let (Ok(x), Ok(y)) = (solidcraft_kernel::measure(a), solidcraft_kernel::measure(b)) else { return true };
     let close = |p: f64, q: f64| (p - q).abs() <= 1e-7 * p.abs().max(q.abs()).max(1.0);
     close(x.volume, y.volume) && close(x.area, y.area)
 }
 
-/// An edge of `a` with points (at a quarter, half and three quarters of it) on no edge of `b`
-/// within tolerance, said in plain words: a straight edge that became an arc between the same
-/// corners.
-fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Option<String> {
-    let tol = body_tolerance(a).max(body_tolerance(b));
-    let theirs: Vec<_> = (0..b.edge_count()).map(|j| b.edge_exact(j)).collect();
-    let on = |j: usize, p: [f64; 3]| {
-        theirs
-            .get(j)
-            .and_then(Option::as_ref)
-            .is_some_and(|e| matches!(solidcraft_kernel::curves::closest_point(e.parameters(), p, tol), Ok(Some(c)) if c.distance <= tol + BASE_TOL))
+/// Points of edge `edge` of `body`, exactly: at a quarter, half and three quarters of it.
+fn edge_points(body: &solidcraft_kernel::Body, edge: usize) -> Vec<[f64; 3]> {
+    let Some(curve) = body.edge_curve(edge) else { return Vec::new() };
+    let [t0, t1] = curve.interval();
+    [0.25, 0.5, 0.75].into_iter().filter_map(|f| curve.point(t0 + f * (t1 - t0))).filter(|p| p.is_finite()).map(|p| [p.x, p.y, p.z]).collect()
+}
+
+/// Whether `p` lies within `tol` of `body`'s `faces` (as trimmed) or `edges` (over their
+/// intervals), by the kernel's exact closest-point solve. A solve that finds nothing or fails
+/// cannot tell, and is taken as lying on it: only a measured distance says a shape changed.
+fn lies_on(body: &solidcraft_kernel::Body, faces: &[usize], edges: &[usize], p: [f64; 3], tol: f64) -> bool {
+    match body.closest_to_point(faces, edges, p) {
+        Ok(Some(c)) => !(c.distance > tol + BASE_TOL),
+        _ => true,
+    }
+}
+
+/// An edge of either body held otherwise than the other's in its place, with a point off all the
+/// other's edges, said in plain words: a straight edge that became an arc between the same
+/// corners, a hole edge moved along its face.
+fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
+    let same_place = |i: usize| {
+        let (pa, pb) = (edge_points(a, i), edge_points(b, i));
+        !pa.is_empty() && pa.len() == pb.len() && pa.iter().zip(&pb).all(|(p, q)| dist(*p, *q) <= tol + BASE_TOL)
     };
+    let (all_a, all_b): (Vec<usize>, Vec<usize>) = ((0..a.edge_count()).collect(), (0..b.edge_count()).collect());
     for i in 0..a.edge_count() {
-        let Some(curve) = a.edge_curve(i) else { continue };
-        let same_place = b.edge_curve(i);
-        let [t0, t1] = curve.interval();
-        for f in [0.25, 0.5, 0.75] {
-            let Some(q) = curve.point(t0 + f * (t1 - t0)).filter(|p| p.is_finite()) else { continue };
-            // The edge in the same place, held the same way, has the same point there.
-            let there = same_place.as_ref().and_then(|c| {
-                let [u0, u1] = c.interval();
-                c.point(u0 + f * (u1 - u0))
-            });
-            if there.is_some_and(|r| r.dist(q) <= tol + BASE_TOL) {
-                continue;
-            }
-            let p = [q.x, q.y, q.z];
-            if on(i, p) {
-                continue;
-            }
-            if theirs.len() > MAX_FACE_SCAN || !(0..theirs.len()).any(|j| on(j, p)) {
+        if same_place(i) {
+            continue;
+        }
+        for (from, to, edges) in [(a, b, &all_b), (b, a, &all_a)] {
+            if let Some(p) = edge_points(from, i).into_iter().find(|p| !lies_on(to, &[], edges, *p, tol)) {
                 return Some(format!("its edge through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
             }
         }
     }
     None
+}
+
+/// Points inside face `face` of `body`, exactly: points between the middles of its edges, put on
+/// its surface and kept when they lie on the face itself; the middles of its edges when none does.
+fn face_points(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> Vec<[f64; 3]> {
+    let middles: Vec<[f64; 3]> = edges_of.get(face).into_iter().flatten().filter_map(|e| edge_points(body, *e).get(1).copied()).collect();
+    if middles.is_empty() {
+        return Vec::new();
+    }
+    let n = middles.len();
+    let mean = |ps: &[[f64; 3]]| {
+        let k = ps.len().max(1) as f64;
+        let s = ps.iter().fold([0.0; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]);
+        [s[0] / k, s[1] / k, s[2] / k]
+    };
+    let mut guesses = vec![mean(&middles)];
+    for k in 0..n.min(3) {
+        if let (Some(p), Some(q)) = (middles.get(k), middles.get((k + n / 2) % n)) {
+            guesses.push(mean(&[*p, *q]));
+        }
+    }
+    let query = solidcraft_kernel::query::Query::of(body);
+    let inside: Vec<[f64; 3]> = solidcraft_kernel::query::FaceSurface::of(query.record(), face)
+        .ok()
+        .map(|surface| {
+            let [[u0, u1], [v0, v1]] = surface.domain();
+            let centre = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
+            guesses
+                .iter()
+                .filter_map(|g| surface.closest_point(*g, centre).ok())
+                .filter_map(|on| {
+                    body.point_lies_on_face(face, solidcraft_kernel::api::record::Vec3::new(on.point[0], on.point[1], on.point[2]), tol)
+                        .ok()
+                        .flatten()
+                })
+                .map(|p| [p.x, p.y, p.z])
+                .collect()
+        })
+        .unwrap_or_default();
+    if inside.is_empty() { middles } else { inside }
+}
+
+/// For each face of `body`, its edges.
+fn face_edges(body: &solidcraft_kernel::Body) -> Vec<Vec<usize>> {
+    let query = solidcraft_kernel::query::Query::of(body);
+    let mut out = vec![Vec::new(); body.face_count()];
+    for e in 0..body.edge_count() {
+        for f in query.edge_faces(e) {
+            if let Some(list) = out.get_mut(f)
+                && !list.contains(&e)
+            {
+                list.push(e);
+            }
+        }
+    }
+    out
+}
+
+fn dist(p: [f64; 3], q: [f64; 3]) -> f64 {
+    ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
 }
 
 /// The largest of `body`'s vertex tolerances, and never under [`BASE_TOL`].
@@ -163,20 +228,22 @@ fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Opt
     unmatched(&pb, &pa).map(|p| format!("it has a new corner at {}", at(p)))
 }
 
-/// A face of `a` whose surface no face of `b` has, within tolerance, said in plain words.
-fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Option<String> {
-    let n = a.face_count();
-    let tol = body_tolerance(a);
-    let theirs: Vec<_> = (0..b.face_count()).map(|j| b.face_exact(j)).collect();
-    for i in 0..n {
-        let Some(mine) = a.face_exact(i) else { continue };
-        let same_place = theirs.get(i).and_then(Option::as_ref).is_some_and(|f| solidcraft_kernel::same_exact_surface(&mine, f, tol));
+/// A face of either body held otherwise than the other's in its place, with a point inside it
+/// off all the other's faces, said in plain words: a face moved or bulging another way.
+fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
+    let surface_tol = body_tolerance(a);
+    let mut edges: Option<(Vec<Vec<usize>>, Vec<Vec<usize>>)> = None;
+    let (all_a, all_b): (Vec<usize>, Vec<usize>) = ((0..a.face_count()).collect(), (0..b.face_count()).collect());
+    for i in 0..a.face_count() {
+        let same_place = a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
         if same_place {
             continue;
         }
-        let anywhere = n <= MAX_FACE_SCAN && theirs.iter().flatten().any(|f| solidcraft_kernel::same_exact_surface(&mine, f, tol));
-        if !anywhere {
-            return Some(format!("its face {} has another shape", i + 1));
+        let (edges_a, edges_b) = edges.get_or_insert_with(|| (face_edges(a), face_edges(b)));
+        for (from, from_edges, to, faces) in [(a, &*edges_a, b, &all_b), (b, &*edges_b, a, &all_a)] {
+            if let Some(p) = face_points(from, i, from_edges, tol).into_iter().find(|p| !lies_on(to, faces, &[], *p, tol)) {
+                return Some(format!("its face through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
+            }
         }
     }
     None
