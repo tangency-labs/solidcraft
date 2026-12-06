@@ -1990,7 +1990,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
-            crate::op_auto::op_row(host, "pr_op", operation, &mut d.op_auto);
+            if crate::dialogs_new_component::primitive_offers(cmd) {
+                crate::op_auto::component_op_row(host, "pr_op", operation, &mut d.op_auto);
+                enter |= crate::dialogs_new_component::name_row(d, host);
+            } else {
+                crate::op_auto::op_row(host, "pr_op", operation, &mut d.op_auto);
+            }
         }
         Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
             let mut op = operation.saturating_sub(1);

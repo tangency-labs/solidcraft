@@ -3871,6 +3871,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | ("solid.revolve", FeatureKind::Revolve { .. })
             | ("solid.sweep", FeatureKind::Sweep { .. })
             | ("solid.loft", FeatureKind::Loft { .. })
+            | ("solid.box", FeatureKind::Box { .. })
+            | ("solid.cylinder", FeatureKind::Cylinder { .. })
+            | ("solid.sphere", FeatureKind::Sphere { .. })
+            | ("solid.torus", FeatureKind::Torus { .. })
+            | ("solid.cone", FeatureKind::Cone { .. })
+            | ("solid.wedge", FeatureKind::Wedge { .. })
     ) {
         super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
     } else {
