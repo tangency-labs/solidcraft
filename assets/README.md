@@ -8,7 +8,7 @@ Keep one editable master per resource and place shipped derivatives in `exports/
 assets/
   icons/
     app/
-      shared/source/                 # original Rust mark and executable ICO encoder
+      shared/source/                 # original executable ICO encoder
       macos/source/SolidCraft.icon/   # approved Composer project and linked SVGs
       macos/exports/                 # paired Assets.car and icon.icns
       windows/exports/               # executable DIB ICO and installer PNG ICO
@@ -21,7 +21,7 @@ assets/
   styles/web/loading.css             # web loading/canvas styles
   appearances/library.rs             # built-in visual presets
   materials/library.rs               # physical defaults and colours
-  fonts/biz-udp-gothic/              # unmodified font and OFL licence
+  fonts/<family>/                    # unmodified fonts and OFL licences
   locales/{en,de,ja,ko}.json          # shared offline catalogs
   platforms/{macos,linux,windows}/    # bundle, freedesktop and WiX templates
   platforms/macos/dmg/                # disk image window: layout, dmgbuild settings, background art
@@ -67,18 +67,22 @@ Review and commit source changes and required exports together. Temporary render
 tool caches and package staging belong under ignored `target/` or `dist/`.
 Normal builds use the committed exports and require no design applications.
 The CLI still supports arbitrary PNG/ICO exports with `solidcraft-cli icon`.
+The Rust mark has one owner, `crates/viewport/src/app_icon.rs`, exposed as
+`solidcraft_viewport::app_icon` to both apps; the unpublished xtask includes that
+source directly for its ICO encoder.
 
 ## Platform bindings
 
 | Platform | Resources and output paths |
 | --- | --- |
 | macOS | Composer master and paired exports; bundle installs `Assets.car` and `SolidCraft.icns` |
+| File types (Part, Assembly, Drawing, Drawing Template) | `icons/documents/`: SVG masters and their hicolor PNG, ICO and ICNS exports (`cargo xtask document-icons`), installed by every desktop package |
 | Windows executable | `solidcraft-executable.ico`: original DIB/mask representations at 16/24/32/48/64/128/256 px |
 | Windows installer | `solidcraft.ico`: PNG representations at 16/20/24/32/40/48/64/128/256 px; `SOLIDCRAFT_ICONS` override retained |
 | Linux, Nix, deb/rpm, tar, Flatpak, Snap | Copy canonical hicolor images; icon name stays `io.tangencylabs.solidcraft` |
 | AppImage | Uses the Linux 256 px image and `.DirIcon` alias |
 | FreeBSD | Shares Linux hicolor images and freedesktop metadata |
-| Web | HTML/Trunk and `manifest.webmanifest` stay in `apps/solidcraft-web/`; copies Japanese font/licence to `fonts/`, uses the collected CSS, and copies the Linux 32/256/512 px images to `icons/` for the favicon and installed app |
+| Web | HTML/Trunk and `manifest.webmanifest` stay in `apps/solidcraft-web/`; copies the Japanese font/licence to `fonts/` and the Noto Sans Arabic, KR, SC and TC fonts with their licences to `fonts/<family>/` (fetched when a drawing's text needs them), uses the collected CSS, and copies the Linux 32/256/512 px images to `icons/` for the favicon and installed app |
 | Docs and link previews | `xtask book` copies the shared card to the existing `/solidcraft/og.png` public path |
 
 ## Code and provenance

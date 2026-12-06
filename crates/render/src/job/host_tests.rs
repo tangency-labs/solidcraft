@@ -421,6 +421,23 @@ fn queue_is_bounded_and_cancelled_entries_release_their_reservations() {
 }
 
 #[test]
+fn prepared_replacement_reaps_cancelled_cooperative_queue() {
+    let host = CpuHost::cooperative();
+    let a = host.submit(id(1, 1), 100, empty(), request()).unwrap();
+    let b = host.submit(id(1, 2), 200, empty(), request()).unwrap();
+    let prepared = host.prepare_submission(empty(), request(), JobOptions::default(), None, CancelToken::default()).unwrap();
+    // The replacement is captured before the old jobs are cancelled.
+    assert_eq!(a.cancel().unwrap().progress.phase, Phase::Cancelled);
+    assert_eq!(b.cancel().unwrap().progress.phase, Phase::Cancelled);
+    let c = host.submit_prepared(id(1, 3), 300, prepared).unwrap();
+    assert!(a.work_released());
+    assert!(b.work_released());
+    drain(&host);
+    assert_eq!(c.status().unwrap().progress.phase, Phase::Completed);
+    assert!(c.frame().unwrap().is_some());
+}
+
+#[test]
 fn cancellation_while_encoding_cannot_publish_a_late_frame() {
     let host = CpuHost::cooperative();
     let job = host.submit(id(1, 1), 8, empty(), request()).unwrap();
@@ -772,6 +789,7 @@ impl ImageExecutor for DropProbe {
             triangles: 0,
             face_appearances: 0,
             projected_pixel_tests: None,
+            estimated_work_units: None,
             caustic_work: None,
             cpu_workers: None,
             host_memory: None,
@@ -811,7 +829,7 @@ fn unqualified_executors_refuse_glass_models_and_caustics_before_acquiring_a_lea
         opacity: 1.0,
         surface: None,
         transmission: Some(
-            crate::transmission::Transmission::new(solidcore_record::Vec3::ZERO, None)
+            crate::transmission::Transmission::new(solidcraft_kernel_api::record::Vec3::ZERO, None)
                 .unwrap()
                 .with_model(crate::glass_model::GlassModel { roughness: 0.3, ..Default::default() })
                 .unwrap(),
@@ -1048,6 +1066,7 @@ fn registered_large_pool_is_explicit_finite_and_accounted() {
                 triangles: 0,
                 face_appearances: 0,
                 projected_pixel_tests: None,
+                estimated_work_units: None,
                 caustic_work: None,
                 cpu_workers: None,
                 host_memory: None,
@@ -1415,8 +1434,8 @@ impl ImageExecutor for FailingBeginExecutor {
 fn failed_begin_releases_captured_scene_and_reservation_before_signalling() {
     let host = ImageHost::cooperative_with(Arc::new(FailingBeginExecutor));
     let mesh = Arc::new(Mesh {
-        positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-        normals: vec![solidcore_record::Vec3::Z; 3],
+        positions: vec![solidcraft_kernel_api::record::Vec3::ZERO, solidcraft_kernel_api::record::Vec3::X, solidcraft_kernel_api::record::Vec3::Y],
+        normals: vec![solidcraft_kernel_api::record::Vec3::Z; 3],
         triangles: vec![[0, 1, 2]],
         ..Default::default()
     });
@@ -1769,7 +1788,7 @@ fn celestial_cancelled_capture_retains_only_exact_boxes_and_fixed_header_until_l
 mod prepared_optical_submission {
     use super::*;
     use crate::job::{DielectricBoundary, DielectricOptions, RaytraceOptions};
-    use solidcore_record::Vec3;
+    use solidcraft_kernel_api::record::Vec3;
 
     fn host(limit: u64) -> CpuHost {
         ImageHost(Arc::new(Owner {
@@ -2277,12 +2296,12 @@ mod capture_credit {
         let maps = Arc::new(RuntimeTextures::new(vec![binding]).unwrap());
         let mesh = Mesh {
             positions: vec![
-                solidcore_record::Vec3::new(-10., -10., 0.),
-                solidcore_record::Vec3::new(10., -10., 0.),
-                solidcore_record::Vec3::new(10., 10., 0.),
-                solidcore_record::Vec3::new(-10., 10., 0.),
+                solidcraft_kernel_api::record::Vec3::new(-10., -10., 0.),
+                solidcraft_kernel_api::record::Vec3::new(10., -10., 0.),
+                solidcraft_kernel_api::record::Vec3::new(10., 10., 0.),
+                solidcraft_kernel_api::record::Vec3::new(-10., 10., 0.),
             ],
-            normals: vec![solidcore_record::Vec3::Z; 4],
+            normals: vec![solidcraft_kernel_api::record::Vec3::Z; 4],
             triangles: vec![[0, 1, 2], [0, 2, 3]],
             tri_face: vec![0, 0],
             ..Default::default()
@@ -2294,7 +2313,7 @@ mod capture_credit {
                 mesh: Arc::new(mesh),
                 color: [255; 3],
                 opacity: 1.0,
-                surface: Some(OpaqueSurface::new(solidcore_record::Vec3::new(1., 1., 1.), 0., 0.5, 1.).unwrap()),
+                surface: Some(OpaqueSurface::new(solidcraft_kernel_api::record::Vec3::new(1., 1., 1.), 0., 0.5, 1.).unwrap()),
                 transmission: None,
                 faces: Vec::new(),
             }],
@@ -2574,7 +2593,11 @@ fn actual_cpu_texture_worker_releases_sources_after_completion_or_cancel_while_s
         );
         let weak = Arc::downgrade(&resources);
         let mesh = Mesh {
-            positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
+            positions: vec![
+                solidcraft_kernel_api::record::Vec3::ZERO,
+                solidcraft_kernel_api::record::Vec3::X,
+                solidcraft_kernel_api::record::Vec3::Y,
+            ],
             triangles: vec![[0, 1, 2]],
             ..Default::default()
         };
@@ -2661,6 +2684,259 @@ fn a_stop_sent_while_the_worker_is_about_to_wait_still_wakes_it() {
     };
     assert!(worker.join().unwrap(), "the worker missed the stop and waited until its timeout");
     stopper.join().unwrap();
+}
+
+/// A host closed for a process exit waits until its worker has dropped the work it held: a
+/// cancelled job reports `Cancelled` first, and its work (a GPU job, with its device) goes after
+/// (#26384). The work here cannot be dropped until the test lets it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_closed_host_waits_until_its_worker_has_dropped_the_cancelled_work() {
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::time::Duration;
+    struct Held {
+        cancel: CancelToken,
+        release: Receiver<()>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl ImageWork for Held {
+        fn step(&mut self, _: usize) -> Result<TaskPoll> {
+            self.cancel.check()?;
+            Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: 0, total: 1 }))
+        }
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = self.release.recv_timeout(Duration::from_secs(60));
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+    struct Executor {
+        began: SyncSender<()>,
+        release: Mutex<Option<Receiver<()>>>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl ImageExecutor for Executor {
+        fn descriptor(&self) -> Result<ExecutorDescriptor> {
+            CpuExecutor.descriptor()
+        }
+        fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+            admit(scene, request)
+        }
+        fn begin(&self, _: ProductScene, _: ImageRequest, _: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+            let release = self.release.lock().unwrap().take().unwrap();
+            self.began.send(()).unwrap();
+            Ok(Box::new(Held { cancel, release, dropped: self.dropped.clone() }))
+        }
+    }
+    let (began, on_began) = sync_channel(1);
+    let (release, on_release) = sync_channel(1);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let host = ImageHost::with_executor(Arc::new(Executor { began, release: Mutex::new(Some(on_release)), dropped: dropped.clone() })).unwrap();
+    let job = host.submit_with_options(id(26384, 1), 1, empty(), request(), JobOptions::default()).unwrap();
+    on_began.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    // The job is cancelled, and says so, while the worker still holds its work.
+    assert!(!host.close(Duration::from_millis(20)), "the worker cannot have exited: its work is not dropped yet");
+    assert_eq!(job.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
+    assert!(!dropped.load(Ordering::Acquire));
+    assert!(!host.is_available());
+
+    release.send(()).unwrap();
+    assert!(host.close(Duration::from_secs(60)), "the worker exits once its work is dropped");
+    assert!(dropped.load(Ordering::Acquire), "close returned before the worker dropped its work");
+    // A host closed before, and one with no worker, close again at once.
+    assert!(host.close(Duration::from_secs(60)));
+    assert!(ImageHost::cooperative().close(Duration::from_secs(60)));
+}
+
+/// Closing never waits for the running job's status lock: the worker holds it while it releases a
+/// finished job's work, and a GPU driver call there may never return (#26384). Here another thread
+/// holds the lock; the close still keeps to its limit, and the job ends cancelled once the lock is
+/// free.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_closed_host_keeps_to_its_limit_while_the_running_jobs_status_is_locked() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::Duration;
+    struct Pending(CancelToken);
+    impl ImageWork for Pending {
+        fn step(&mut self, _: usize) -> Result<TaskPoll> {
+            self.0.check()?;
+            Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: 0, total: 1 }))
+        }
+    }
+    struct Executor(SyncSender<()>);
+    impl ImageExecutor for Executor {
+        fn descriptor(&self) -> Result<ExecutorDescriptor> {
+            CpuExecutor.descriptor()
+        }
+        fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+            admit(scene, request)
+        }
+        fn begin(&self, _: ProductScene, _: ImageRequest, _: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+            let _ = self.0.try_send(());
+            Ok(Box::new(Pending(cancel)))
+        }
+    }
+    let (began, on_began) = sync_channel(1);
+    let host = ImageHost::with_executor(Arc::new(Executor(began))).unwrap();
+    let job = host.submit_with_options(id(26384, 2), 1, empty(), request(), JobOptions::default()).unwrap();
+    on_began.recv_timeout(Duration::from_secs(60)).unwrap();
+
+    let (locked, on_locked) = sync_channel(0);
+    let (release, on_release) = sync_channel::<()>(0);
+    let holder = {
+        let job = job.clone();
+        std::thread::spawn(move || {
+            let _data = job.0.data.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = on_release.recv_timeout(Duration::from_secs(60));
+        })
+    };
+    on_locked.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(!host.close(Duration::from_millis(20)), "the worker waits for the lock, so it cannot have exited");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !job.0.cancel.is_cancelled() {
+        assert!(std::time::Instant::now() < deadline, "the job is cancelled without its status lock");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(host.close(Duration::from_secs(60)));
+    assert_eq!(job.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
+}
+
+/// The limit covers the whole close: a queued job's status lock, held by any other thread, doesn't
+/// hold the close past it. Once the lock is free, the queued job ends cancelled too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_closed_host_keeps_to_its_limit_while_a_queued_jobs_status_is_locked() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::Duration;
+    struct Pending(CancelToken);
+    impl ImageWork for Pending {
+        fn step(&mut self, _: usize) -> Result<TaskPoll> {
+            self.0.check()?;
+            Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: 0, total: 1 }))
+        }
+    }
+    struct Executor(SyncSender<()>);
+    impl ImageExecutor for Executor {
+        fn descriptor(&self) -> Result<ExecutorDescriptor> {
+            CpuExecutor.descriptor()
+        }
+        fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+            admit(scene, request)
+        }
+        fn begin(&self, _: ProductScene, _: ImageRequest, _: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+            let _ = self.0.try_send(());
+            Ok(Box::new(Pending(cancel)))
+        }
+    }
+    let (began, on_began) = sync_channel(1);
+    let host = ImageHost::with_executor(Arc::new(Executor(began))).unwrap();
+    let running = host.submit_with_options(id(26384, 3), 1, empty(), request(), JobOptions::default()).unwrap();
+    on_began.recv_timeout(Duration::from_secs(60)).unwrap();
+    let queued = host.submit_with_options(id(26384, 4), 2, empty(), request(), JobOptions::default()).unwrap();
+    assert_eq!(queued.status().unwrap().progress.phase, Phase::Queued);
+
+    let (locked, on_locked) = sync_channel(0);
+    let (release, on_release) = sync_channel::<()>(0);
+    let holder = {
+        let queued = queued.clone();
+        std::thread::spawn(move || {
+            let _data = queued.0.data.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = on_release.recv_timeout(Duration::from_secs(60));
+        })
+    };
+    on_locked.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(!host.close(Duration::from_millis(20)), "cancelling the queued job waits for its lock");
+    // The worker stops all the same: the queued job was taken out of the queue before its
+    // cancel waited for the lock. So a second close, with the worker gone and the queue empty,
+    // has nothing left to wait for.
+    let worker = host.0._worker.as_ref().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !worker.is_finished() {
+        assert!(std::time::Instant::now() < deadline, "the worker stops while a queued job is locked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(host.close(Duration::from_secs(60)), "a second close finds nothing to wait for");
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(host.close(Duration::from_secs(60)));
+    for job in [&running, &queued] {
+        assert_eq!(job.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
+    }
+}
+
+/// A host with no worker (the browser's, pumped by its caller) keeps to the limit as well, with a
+/// queued job's status locked; the job ends cancelled once the lock is free.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_closed_host_without_a_worker_keeps_to_its_limit_while_a_queued_jobs_status_is_locked() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+    let host = ImageHost::cooperative_with(Arc::new(CpuExecutor));
+    let queued = host.submit_with_options(id(26384, 5), 1, empty(), request(), JobOptions::default()).unwrap();
+    let (locked, on_locked) = sync_channel(0);
+    let (release, on_release) = sync_channel::<()>(0);
+    let holder = {
+        let queued = queued.clone();
+        std::thread::spawn(move || {
+            let _data = queued.0.data.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = on_release.recv_timeout(Duration::from_secs(60));
+        })
+    };
+    on_locked.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(!host.close(Duration::from_millis(20)), "cancelling the queued job waits for its lock");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(host.close(Duration::from_secs(60)));
+    assert_eq!(queued.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
+}
+
+/// When the cancelling thread can't start, the close still stops the worker, waiting for no
+/// lock: the running job ends cancelled, and a locked queued job is left as it is.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_close_whose_thread_cannot_start_still_stops_the_worker_without_waiting_for_a_lock() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::Duration;
+    struct Pending(CancelToken);
+    impl ImageWork for Pending {
+        fn step(&mut self, _: usize) -> Result<TaskPoll> {
+            self.0.check()?;
+            Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: 0, total: 1 }))
+        }
+    }
+    struct Executor(SyncSender<()>);
+    impl ImageExecutor for Executor {
+        fn descriptor(&self) -> Result<ExecutorDescriptor> {
+            CpuExecutor.descriptor()
+        }
+        fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+            admit(scene, request)
+        }
+        fn begin(&self, _: ProductScene, _: ImageRequest, _: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+            let _ = self.0.try_send(());
+            Ok(Box::new(Pending(cancel)))
+        }
+    }
+    let (began, on_began) = sync_channel(1);
+    let host = ImageHost::with_executor(Arc::new(Executor(began))).unwrap();
+    let running = host.submit_with_options(id(26384, 6), 1, empty(), request(), JobOptions::default()).unwrap();
+    on_began.recv_timeout(Duration::from_secs(60)).unwrap();
+    let queued = host.submit_with_options(id(26384, 7), 2, empty(), request(), JobOptions::default()).unwrap();
+    let _data = queued.0.data.lock().unwrap();
+    let no_thread = |_: Box<dyn FnOnce() + Send>| Err(std::io::Error::other("no thread for the test"));
+    assert!(host.close_with(Duration::from_secs(60), no_thread), "the worker stops");
+    assert!(!host.is_available());
+    assert_eq!(running.wait_timeout(Duration::from_secs(60)).unwrap().progress.phase, Phase::Cancelled);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

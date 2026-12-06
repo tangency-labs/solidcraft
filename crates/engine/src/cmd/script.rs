@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExportScriptResult>)
         .params(
         "path?: write the script to this file → script: {commands: [...]} that rebuilds the design (solidcraft-cli eval/run), \
-         steps, omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments); components and assemblies \
+         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments); components and assemblies \
          are not supported yet",
     ),
 ];
@@ -51,22 +51,17 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         .get("feature")
         .and_then(Value::as_object)
         .ok_or_else(|| bad(cmd, "`feature` must be a feature object, as a design file or timeline.inspect has it"))?;
-    let mut raw = raw.clone();
-    if let Some(Value::Object(def)) = raw.remove("definition") {
-        for (k, v) in def {
-            raw.entry(k).or_insert(v);
-        }
-    }
-    for meta in ["omitted", "inputs", "error", "warning", "boolean_diagnostics", "rolled_back", "type_name"] {
-        raw.remove(meta);
-    }
-    if let Some(kind_str) = raw.get("type").and_then(Value::as_str)
-        && let Some(canonical) = FeatureKind::type_name_to_kind_key(kind_str)
-    {
-        raw.insert("type".into(), json!(canonical));
-    }
-    resolve_legacy_names(&mut raw, &s.doc);
-    let feature = recorded_feature(cmd, &raw)?;
+    // A `timeline.inspect` result holds the feature's fields under `definition`. A Form holds its
+    // cage in a field of its own named `definition`, beside its other fields, as the design file and
+    // the exported script have it (#24962). Unwrapping that field loses the cage, so a feature that
+    // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
+    let feature = match recorded_feature(cmd, &step_feature(raw, true, &s.doc)) {
+        Ok(f) => f,
+        Err(e) => match recorded_feature(cmd, &step_feature(raw, false, &s.doc)) {
+            Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => f,
+            _ => return Err(e),
+        },
+    };
     let params = step_params(cmd, p.get("params"))?;
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
@@ -80,6 +75,28 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// A `timeline.add` step's feature, with what `timeline.inspect` reports beside it dropped, its type
+/// as the design file names it, and legacy name references resolved. With `unwrap`, the fields of
+/// a `definition` object join the feature's own; a field the feature already has keeps its value.
+fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document) -> Map<String, Value> {
+    let mut raw = raw.clone();
+    if unwrap && let Some(Value::Object(def)) = raw.remove("definition") {
+        for (k, v) in def {
+            raw.entry(k).or_insert(v);
+        }
+    }
+    for meta in ["omitted", "inputs", "error", "warning", "boolean_diagnostics", "rolled_back", "type_name"] {
+        raw.remove(meta);
+    }
+    if let Some(kind_str) = raw.get("type").and_then(Value::as_str)
+        && let Some(canonical) = FeatureKind::type_name_to_kind_key(kind_str)
+    {
+        raw.insert("type".into(), json!(canonical));
+    }
+    resolve_legacy_names(&mut raw, doc);
+    raw
 }
 
 /// timeline.add keeps accepting legacy name-keyed pattern and mirror seeds and construction
@@ -187,7 +204,7 @@ pub(crate) fn step_params(cmd: &str, v: Option<&Value>) -> Result<Vec<Param>> {
 fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.export_script";
     let state = s.model.state();
-    let (commands, omitted) = script_steps(&s.doc, &|body| state.body(body).is_some())?;
+    let (commands, omitted) = script_steps(&s.doc, &|body| state.body(body).is_some(), s.path.as_deref())?;
     let steps = commands.len();
     let script = Script {
         about: ScriptAbout {
@@ -199,14 +216,24 @@ fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
         commands,
     };
     let path = str_(p, "path");
+    let mut bytes = None;
     if let Some(path) = path {
         let text = serde_json::to_string_pretty(&script).map_err(|e| EngineError::Other(e.to_string()))?;
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        bytes = Some(text.len());
     } else if p.get("path").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`path` must be a file path"));
     }
+    // `path` echoes the call, as it did before #18838 (#19248). `absolute_path` names the file in full:
+    // a relative path resolves against this process's folder, which an agent talking to the
+    // app over MCP can't see. It is left out where it can't be worked out: with no such folder
+    // (browser storage), or when the folder's name isn't valid UTF-8. On Linux and macOS a ".."
+    // stays in it: taking it out by the text alone names another file when the folder before it
+    // is a link. Windows removes it, and resolves the path the same way when opening it.
+    let absolute_path = path.and_then(|p| std::path::absolute(p).ok()).and_then(|a| a.to_str().map(str::to_string));
     let path = path.map(str::to_string);
-    serde_json::to_value(ExportScriptResult { omitted, path, script, steps, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    serde_json::to_value(ExportScriptResult { omitted, path, absolute_path, bytes, script, steps, param_warnings: Vec::new() })
+        .map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn step(command: &str, params: Value) -> Value {
@@ -218,8 +245,9 @@ fn not_supported(what: &str) -> EngineError {
 }
 
 /// The steps that rebuild `doc` on an empty design, and what they leave out. `has_body` says
-/// whether the design has a body of that name now, for the columns of the configuration table.
-pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool) -> Result<(Vec<Value>, Vec<String>)> {
+/// whether the design has a body of that name now, for the columns of the configuration table,
+/// and `own` is the design's own file, for the paths of linked designs.
+pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own: Option<&str>) -> Result<(Vec<Value>, Vec<String>)> {
     if doc.components.iter().any(|c| c.parent != 0) {
         return Err(not_supported("nested components"));
     }
@@ -236,9 +264,11 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool) -> R
         (doc.point_clouds.is_empty(), "point clouds"),
         (doc.print_faces.is_empty(), "print-face assignments (body.print_face)"),
         (doc.named_views.is_empty(), "named views"),
+        (doc.home_view.is_none(), "the Home view"),
+        (doc.saved_sections.is_empty(), "saved section analyses"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
-        (doc.visibility.is_empty(), "hidden items"),
+        (doc.visibility.is_empty(), "hidden items and display opacity"),
     ] {
         if !empty {
             omitted.push(what.to_string());
@@ -248,6 +278,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool) -> R
     let mut out = Vec::new();
     if doc.units != "mm" {
         out.push(step("document.units", json!({"units": doc.units})));
+    }
+    if doc.certify_geometry {
+        out.push(step("document.certify_geometry", json!({"on": true})));
     }
     // Design properties, in one step. Keys `document.metadata.set` would refuse (a well-known
     // key holding something other than text, a key another tool wrote outside the rules) are
@@ -340,12 +373,15 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool) -> R
 
     // A linked design rebuilds its Import feature from the file at its step.
     for (comp, link) in &doc.links {
+        let name = doc.components.iter().find(|c| c.id == *comp).map(|c| c.name.clone()).unwrap_or_default();
         match doc.features.iter().find(|f| f.id == link.feature) {
-            Some(f) if f.component == *comp && matches!(f.kind, FeatureKind::Import { .. }) => {
+            Some(f) if f.component == *comp && matches!(f.kind, FeatureKind::Import { .. }) && !f.suppressed => {
                 skipped.insert(link.feature);
             }
+            Some(f) if f.suppressed => {
+                return Err(not_supported(&format!("a linked design whose import feature is suppressed (`{name}`)")));
+            }
             _ => {
-                let name = doc.components.iter().find(|c| c.id == *comp).map(|c| c.name.clone()).unwrap_or_default();
                 return Err(not_supported(&format!("a linked design whose import feature is missing or changed (`{name}`)")));
             }
         }
@@ -357,9 +393,14 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool) -> R
         Feature(&'e Feature),
     }
     let mut events: Vec<(u64, Event<'_>)> = Vec::new();
+    // A stream that interleaves features with component, occurrence and
+    // constructor steps is walked in id order, so a timeline reordered
+    // relative to creation order breaks the interleaving and is refused. A
+    // features-only stream keeps the timeline's own order.
+    let interleaved = !doc.components.is_empty() || !doc.occurrences.is_empty();
     let mut last_feature_id = 0u64;
     for f in &doc.features {
-        if f.id < last_feature_id {
+        if interleaved && f.id < last_feature_id {
             return Err(not_supported("a timeline reordered relative to creation order"));
         }
         last_feature_id = f.id;
@@ -375,7 +416,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool) -> R
             events.push((o.id, Event::Copy(o)));
         }
     }
-    events.sort_by_key(|(id, _)| *id);
+    if interleaved {
+        events.sort_by_key(|(id, _)| *id);
+    }
     let mut sim_occ: Vec<(u64, String)> = Vec::new();
 
     // User parameters go in as soon as everything they refer to exists, so each step sees the
@@ -475,21 +518,32 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool) -> R
                     comp_map.insert(c.id, c.id);
                     occ_map.insert(c.id.saturating_add(1), c.id.saturating_add(1));
                     sim_next = c.id.saturating_add(2 + built as u64);
+                    // The builder names its inputs again at replay: a user
+                    // parameter that refers to one flushes after the part.
+                    for f in doc.features.iter().filter(|f| f.id > c.id.saturating_add(1) && f.id <= c.id.saturating_add(1 + built as u64)) {
+                        known.extend(f.param_names.iter().filter(|n| !n.is_empty()).cloned());
+                    }
                 } else if let Some(link) = doc.links.get(&c.id) {
                     // A linked design comes in through its own constructor,
                     // which reads the file again and rebuilds the Import
-                    // feature at the id its steps allocate.
+                    // feature at the id its steps allocate. The file is named
+                    // as the replay resolves it: against its own folder, not
+                    // wherever the replay happens to run.
                     if sim_next != c.id || link.feature != c.id.saturating_add(2) {
                         return Err(not_supported(&format!("a linked design whose rebuilt feature would not keep its id (`{}`)", c.name)));
                     }
+                    let file = super::design_link::absolute(&super::design_link::resolve(own, &link.path));
                     let mut o = Map::new();
-                    o.insert("path".into(), json!(link.path));
+                    o.insert("path".into(), json!(file.to_string_lossy()));
                     o.insert("name".into(), json!(c.name));
                     out.push(step("component.insert_design", Value::Object(o)));
                     comp_map.insert(c.id, c.id);
                     occ_map.insert(c.id.saturating_add(1), c.id.saturating_add(1));
                     sim_next = c.id.saturating_add(3);
-                    omitted.push(format!("linked design `{}`: the file `{}` must be present at replay", c.name, link.path));
+                    omitted.push(format!("linked design `{}`: the file `{}` must be present at replay", c.name, file.to_string_lossy()));
+                    if let Some(f) = doc.features.iter().find(|f| f.id == link.feature) {
+                        known.extend(f.param_names.iter().filter(|n| !n.is_empty()).cloned());
+                    }
                 } else {
                     let mut params = json!({"name": c.name, "grounded": false, "activate": false});
                     if let Some(o) = params.as_object_mut()
@@ -594,6 +648,24 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool) -> R
         // The offset and the rest angle travel as they are stored, zero
         // included: a value left out would be re-inferred at creation from
         // wherever the parts sit (`least_turn_angle`), not restored.
+        match (&j.exprs.offset_x, j.offset_xy[0]) {
+            (Some(e), _) => {
+                o.insert("offset_x".into(), json!(e));
+            }
+            (None, v) if v.abs() > 1e-12 => {
+                o.insert("offset_x".into(), json!(v));
+            }
+            _ => {}
+        }
+        match (&j.exprs.offset_y, j.offset_xy[1]) {
+            (Some(e), _) => {
+                o.insert("offset_y".into(), json!(e));
+            }
+            (None, v) if v.abs() > 1e-12 => {
+                o.insert("offset_y".into(), json!(v));
+            }
+            _ => {}
+        }
         match (&j.exprs.offset, j.offset) {
             (Some(e), _) => {
                 o.insert("offset".into(), json!(e));
@@ -762,6 +834,15 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
                 let name = doc.feature(*id).map(|f| f.name.as_str()).filter(|n| doc.find_feature(n).is_some_and(|f| f.id == *id));
                 json!({"feature": name.ok_or("a suppression column whose feature a name does not pick out")?})
             }
+            Column::SuppressJoint(id) => {
+                let name = doc.joint(*id).map(|j| j.name.as_str()).filter(|n| {
+                    !n.is_empty() && n.parse::<u64>().is_err() && {
+                        let mut matches = doc.assembly.joints.iter().filter(|j| j.id.to_string() == *n || j.name == *n);
+                        matches.next().is_some_and(|j| j.id == *id) && matches.next().is_none()
+                    }
+                });
+                json!({"joint": name.ok_or("a joint suppression column whose joint a name does not pick out")?})
+            }
             // `config.column` finds the body in the design as the replay has built it by then. A
             // body that is not there now (its feature is suppressed) is not there then either.
             Column::Material(body) | Column::Appearance(body) if !has_body(body) => {
@@ -771,6 +852,7 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
             Column::Material(body) => json!({"material": body}),
             Column::Appearance(body) => json!({"appearance": body}),
             Column::ComponentAppearance(_) | Column::FaceAppearance(_) => return Err("component or face appearance columns".into()),
+            Column::SuppressFolder(_) => return Err("timeline folder suppression columns".into()),
         };
         out.push(step("config.column", params));
     }
@@ -909,20 +991,12 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
         [0.0, 0.0, 0.0, 1.0],
     ]);
     let world = |p: solidcore_record::Vec3| -> [f64; 3] {
-        let p = [p.x, p.y, p.z];
-        [
-            m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
-            m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
-            m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
-        ]
+        let p = solidcraft_doc::apply_point(&m, p);
+        [p.x, p.y, p.z]
     };
     let dir = |d: solidcore_record::Vec3| -> [f64; 3] {
-        let d = [d.x, d.y, d.z];
-        [
-            m[0][0] * d[0] + m[1][0] * d[1] + m[2][0] * d[2],
-            m[0][1] * d[0] + m[1][1] * d[1] + m[2][1] * d[2],
-            m[0][2] * d[0] + m[1][2] * d[1] + m[2][2] * d[2],
-        ]
+        let d = solidcraft_doc::apply_vector(&m, d);
+        [d.x, d.y, d.z]
     };
     let mut arg = Map::new();
     arg.insert("occurrence".into(), json!(occ));
@@ -936,6 +1010,8 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
             XRef::Dir(d) => json!(dir(*d)),
             XRef::Face { face, pick: None } => json!(face),
             XRef::Face { pick: Some(p), .. } => json!({"face": world(*p)}),
+            XRef::Reference { reference, reverse } => json!({"reference":reference,"reverse":reverse}),
+            XRef::Planar { planar_face, reverse } => json!({"planar_face":planar_face,"reverse":reverse}),
         }
     };
     match &origin.snap {
@@ -970,6 +1046,26 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
             arg.insert("face".into(), json!(world(*pick)));
             if let Some(x) = x {
                 arg.insert("x".into(), xref(x));
+            }
+        }
+        Snap::SketchPoint { sketch, point, x } => {
+            arg.insert("sketch".into(), json!(sketch));
+            arg.insert("point".into(), json!(point));
+            if let Some(x) = x {
+                arg.insert("x".into(), xref(x));
+            }
+        }
+        Snap::BetweenFaces { a, b, snap } => {
+            arg.insert("faces".into(), json!([world(a.pick), world(b.pick)]));
+            if let Some(inner) = snap {
+                let inner_origin = solidcraft_doc::joints::JointOrigin::new(origin.occurrence, inner.as_ref().clone());
+                let Some(mut inner_arg) = joint_origin_arg(&inner_origin, doc)? else {
+                    return Ok(None);
+                };
+                if let Some(m) = inner_arg.as_object_mut() {
+                    m.remove("occurrence");
+                }
+                arg.insert("snap".into(), inner_arg);
             }
         }
         _ => return Ok(None),
@@ -1054,7 +1150,7 @@ fn rebuilt_part(doc: &Document, comp: u64, part: &solidcraft_doc::StandardPart, 
     Ok(fresh)
 }
 
-/// A component's part properties and free-text properties as one
+/// A component's part properties, free-text properties and name split rule as one
 /// `component.metadata.set` step (the constructors seed defaults the design
 /// may have edited), with the keys the command would refuse listed out. The
 /// well-known keys the constructors seed and the design dropped are cleared.
@@ -1075,7 +1171,7 @@ fn component_metadata_step(c: &solidcraft_doc::Component) -> Result<(Option<Valu
             values.insert((*key).to_string(), Value::Null);
         }
     }
-    if values.is_empty() && c.properties.is_empty() {
+    if values.is_empty() && c.properties.is_empty() && c.name_split.is_none() {
         return Ok((None, odd));
     }
     let mut params = Map::new();
@@ -1083,6 +1179,9 @@ fn component_metadata_step(c: &solidcraft_doc::Component) -> Result<(Option<Valu
     params.insert("values".into(), Value::Object(values));
     if !c.properties.is_empty() {
         params.insert("properties".into(), json!(c.properties));
+    }
+    if let Some(rule) = &c.name_split {
+        params.insert("name_split".into(), json!(rule));
     }
     Ok((Some(step("component.metadata.set", Value::Object(params))), odd))
 }

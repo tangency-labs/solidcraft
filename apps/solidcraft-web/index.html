@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
   <title>SolidCraft</title>
   <meta name="description" content="Open-source parametric CAD built in Rust. Desktop, browser, and MCP for AI agents.">
+  <meta name="robots" content="noindex">
+  <link rel="canonical" href="https://solidcraft.io/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="SolidCraft">
   <meta property="og:title" content="SolidCraft: try it in your browser">
@@ -19,7 +21,9 @@
   <meta name="twitter:description" content="Open-source parametric CAD built in Rust. Desktop, browser, and MCP for AI agents.">
   <meta name="twitter:image" content="https://docs.solidcraft.io/og.png">
   <meta name="twitter:image:alt" content="SolidCraft: open-source parametric CAD built in Rust">
-  <link data-trunk rel="rust" data-bin="solidcraft-web" data-wasm-opt="z" data-weak-refs />
+  <link data-trunk rel="rust" data-bin="solidcraft-web" data-cargo-profile-release="web-release" data-wasm-opt="z" data-weak-refs />
+  <!-- The Forms compute worker runs the app's own wasm (src/compute_worker.rs). -->
+  <link data-trunk rel="copy-file" href="compute-worker.js" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf" data-target-path="fonts" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/biz-udp-gothic/OFL.txt" data-target-path="fonts" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/craft-ui-sc/CraftUI-SC.otf" data-target-path="fonts" />
@@ -28,6 +32,15 @@
   <link data-trunk rel="copy-file" href="../../assets/fonts/craft-ui-tc/OFL.txt" data-target-path="fonts/craft-ui-tc" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/craft-ui-kr/CraftUI-KR.otf" data-target-path="fonts" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/craft-ui-kr/OFL.txt" data-target-path="fonts/craft-ui-kr" />
+  <!-- A drawing's Arabic, Korean and Chinese text: each fetched once, when a drawing needs it. -->
+  <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf" data-target-path="fonts/noto-sans-arabic" />
+  <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-arabic/OFL.txt" data-target-path="fonts/noto-sans-arabic" />
+  <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-kr/NotoSansKR-Regular.otf" data-target-path="fonts/noto-sans-kr" />
+  <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-kr/OFL.txt" data-target-path="fonts/noto-sans-kr" />
+  <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-sc/NotoSansSC-Regular.otf" data-target-path="fonts/noto-sans-sc" />
+  <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-sc/OFL.txt" data-target-path="fonts/noto-sans-sc" />
+  <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/NotoSansTC-Regular.otf" data-target-path="fonts/noto-sans-tc" />
+  <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/OFL.txt" data-target-path="fonts/noto-sans-tc" />
   <link data-trunk rel="css" href="../../assets/styles/web/loading.css" />
   <link data-trunk rel="copy-file" href="../../assets/styles/web/loading-logo.svg" />
   <!-- Installable as an app (manifest.webmanifest); the icons are the Linux exports of the app mark. -->
@@ -47,7 +60,31 @@
   <script>
     // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
     if ("serviceWorker" in navigator) {
-      addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+      // A first visit keeps its own download of the app's wasm for the worker, which keeps what its
+      // build's cache already holds (sw.js `keep()`), so the app isn't downloaded twice when the
+      // browser's HTTP cache can't hold it. Only bytes with the SHA-256 that build.json lists go into
+      // that build's cache; on any error the worker downloads them itself.
+      const fetchFirst = window.fetch, keeping = [];
+      const keepForWorker = async (response) => {
+        const base = new URL("./", location.href), file = response.url.slice(base.href.length);
+        const [build, body] = await Promise.all([fetchFirst("build.json", { cache: "no-store" }).then((r) => r.json()), response.arrayBuffer()]);
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
+        const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+        if (!response.url.startsWith(base.href) || !build.files.some((f) => f.file === file && f.sha256 === sha256)) return;
+        const cache = await caches.open(`solidcraft-app ${base.pathname} ${build.version}`);
+        await cache.put(response.url, new Response(body, { headers: response.headers }));
+      };
+      if (!navigator.serviceWorker.controller) {
+        window.fetch = (...args) => {
+          const response = fetchFirst(...args);
+          keeping.push(response.then((r) => r.ok && r.url.endsWith(".wasm") && keepForWorker(r.clone())).catch(() => {}));
+          return response;
+        };
+      }
+      addEventListener("load", () => {
+        window.fetch = fetchFirst;
+        Promise.all(keeping).then(() => navigator.serviceWorker.register("sw.js")).catch(() => {});
+      });
     }
     // Install as an app: the browser's offer can come before the app runs, so it is kept here for
     // the app's File ▸ Install app… item (src/install.rs). Installed, the browser makes no more offers.

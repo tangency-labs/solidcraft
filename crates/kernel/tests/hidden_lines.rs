@@ -5,7 +5,7 @@ use std::f64::consts::{FRAC_PI_3, PI};
 
 use solidcore_record::brep;
 use solidcore_record::{Seg2, Vec2, Vec3};
-use solidcraft_geom::hlr::{Line, Options, Placement, Source, View, Visibility, hidden_lines, prepare};
+use solidcraft_kernel::hlr::{Line, Options, Placement, Source, View, Visibility, hidden_lines, prepare};
 use solidcraft_kernel::*;
 
 const TOLERANCE: f64 = 1e-3;
@@ -157,4 +157,25 @@ fn a_holes_far_rim_shows_only_through_its_near_rim() {
     assert!((near_rim - ellipse).abs() <= 0.01, "near rim {near_rim} against {ellipse}");
     assert!((far_shown + far_hidden - ellipse).abs() <= 0.01, "far rim {far_shown} + {far_hidden} against {ellipse}");
     assert!(far_shown > 1. && far_hidden > 1., "{far_shown} {far_hidden}");
+}
+
+#[test]
+fn silhouettes_are_deterministic_across_thread_counts() {
+    use solidcraft_kernel::hlr::silhouettes;
+    let cyl = cylinder(Vec3::ZERO, Vec3::new(0., 0., 1.), 10., 20.).unwrap();
+    let ball = sphere(Vec3::new(15., 0., 10.), 6.).unwrap();
+    let body = boolean(&cyl, &ball, BoolOp::Union).unwrap().unwrap();
+    let record = brep_record(&body).unwrap();
+    let def = prepare(&record, &Options::default()).unwrap();
+    let placed = Placement { body: 0, rotation: [Vec3::new(1., 0., 0.), Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)], translation: Vec3::ZERO };
+    let view = View::new(Vec3::new(-1., -0.7, -0.5), Vec3::new(0., 0., 1.)).unwrap();
+    let run = |threads: usize| {
+        let opts = Options { threads, ..Options::default() };
+        format!("{:?}", silhouettes(&def, &placed, &view, &opts).unwrap())
+    };
+    let serial = run(1);
+    assert_ne!(serial, "[]");
+    for threads in [0, 2, 4] {
+        assert_eq!(run(threads), serial, "{threads} threads differed from serial");
+    }
 }

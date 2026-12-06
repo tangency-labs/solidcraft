@@ -201,6 +201,52 @@ fn ray_crossings_count_a_shared_edge_once() {
 }
 
 #[test]
+fn ray_crossings_reject_far_away_almost_point_triangles() {
+    // These two nonzero-area triangles occupy a few ULPs near (18, 14, 2). Subtracting the
+    // distant origin made their signed-volume tests invent crossings far outside their boxes.
+    let positions = vec![
+        Vec3::new(18.348227819811164, 13.69446717007305, 1.7670068594611839),
+        Vec3::new(18.34822781981117, 13.694467170073052, 1.767006859461184),
+        Vec3::new(18.348227819811168, 13.694467170073052, 1.7670068594611847),
+        Vec3::new(18.348227819811164, 13.694467170073052, 1.767006859461187),
+        Vec3::new(18.34822781981116, 13.694467170073056, 1.7670068594611938),
+    ];
+    let mesh = Mesh { positions, triangles: vec![[0, 1, 2], [3, 4, 0]], ..Default::default() };
+    let origin = Vec3::new(35.80305180979418, 17.04098651525905, 1.0);
+    for direction in [Vec3::new(0.5773, 0.5774, 0.5776), Vec3::new(-0.6123, 0.3141, 0.7254), Vec3::new(0.2718, -0.8414, 0.4673)] {
+        assert_eq!(mesh.ray_crossings(origin, direction), 0, "{direction:?}");
+    }
+    assert!(!mesh.contains(origin));
+    assert!(!mesh.inside_index().contains(origin));
+}
+
+#[test]
+fn ray_crossings_keep_small_triangles_and_shared_vertices_under_scale_and_translation() {
+    // Four triangles meet at the square's centre. Interior, shared-edge and shared-vertex
+    // crossings each count once, even when the triangles are much smaller than a model epsilon.
+    for (scale, offset) in [
+        (2.0_f64.powi(-40), Vec3::ZERO),
+        (2.0_f64.powi(-30), Vec3::new(1024.0, -2048.0, 4096.0)),
+        (1.0, Vec3::ZERO),
+        (2.0_f64.powi(20), Vec3::new(-1073741824.0, 2147483648.0, 4294967296.0)),
+    ] {
+        let point = |x, y, z| offset + Vec3::new(x, y, z) * scale;
+        let mesh = Mesh {
+            positions: vec![point(-2.0, -2.0, 0.0), point(2.0, -2.0, 0.0), point(2.0, 2.0, 0.0), point(-2.0, 2.0, 0.0), point(0.0, 0.0, 0.0)],
+            triangles: vec![[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]],
+            ..Default::default()
+        };
+        for direction in [Vec3::Z, Vec3::new(0.5, 0.25, 1.0), Vec3::new(-0.5, 0.25, -1.0)] {
+            for (x, y) in [(0.0, 0.0), (1.0, 1.0), (0.0, -1.0)] {
+                let target = point(x, y, 0.0);
+                assert_eq!(mesh.ray_crossings(target - direction * scale * 4.0, direction), 1, "scale {scale}, {offset:?}, {x}, {y}, {direction:?}");
+                assert_eq!(mesh.ray_crossings(target + direction * scale * 4.0, direction), 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn planes() {
     assert_eq!(Plane::XY.normal(), Vec3::Z);
     assert_eq!(Plane::XZ.normal(), Vec3::Y);
@@ -333,6 +379,223 @@ fn a_long_helical_tangent_chain_is_found_quickly() {
 }
 
 #[test]
+fn tangent_chain_indexed_fallback_matches_unindexed_seam_queries() {
+    // Reference walk using the unindexed `MeshGeom::tangent_join` scan on every candidate edge.
+    fn reference_tangent_chain(mesh: &Mesh, e: usize, max_angle: f64) -> Vec<usize> {
+        let end_dir = |p0: Vec3, p1: Vec3, p2: Option<Vec3>| -> Option<Vec3> {
+            let u1 = (p0 - p1).normalized()?;
+            match p2.and_then(|p2| (p1 - p2).normalized()) {
+                Some(u2) => (u1 * 1.5 - u2 * 0.5).normalized(),
+                None => Some(u1),
+            }
+        };
+        let ends = |i: usize| -> Option<[(Vec3, Vec3); 2]> {
+            let p = mesh.edges.get(i)?;
+            let n = p.len();
+            let (a, a1, a2) = (*p.first()?, *p.get(1)?, p.get(2).copied().filter(|_| n > 2));
+            let (b, b1) = (*p.last()?, *p.get(n.checked_sub(2)?)?);
+            let b2 = n.checked_sub(3).and_then(|k| p.get(k)).copied();
+            Some([(a, end_dir(a, a1, a2)?), (b, end_dir(b, b1, b2)?)])
+        };
+        let size = mesh.bounds().diagonal().max(1e-9);
+        let tol = size * 1e-7;
+        let cos = max_angle.cos();
+        let mut chain = vec![e];
+        if mesh.tangent_join(e, max_angle) {
+            return chain;
+        }
+        let mut in_chain: std::collections::HashSet<usize> = chain.iter().copied().collect();
+        let mut todo = vec![e];
+        while let Some(cur) = todo.pop() {
+            let Some(ce) = ends(cur) else { continue };
+            for i in 0..mesh.edges.len() {
+                if in_chain.contains(&i) || !mesh.edge_pickable(i) || mesh.tangent_join(i, max_angle) {
+                    continue;
+                }
+                let Some(ne) = ends(i) else { continue };
+                let smooth = ce.iter().any(|(p, d)| ne.iter().any(|(q, dn)| p.dist(*q) < tol && d.dot(-*dn) > cos));
+                if smooth && chain.len() < 10_000 {
+                    chain.push(i);
+                    in_chain.insert(i);
+                    todo.push(i);
+                }
+            }
+        }
+        chain
+    }
+
+    let push_tri = |m: &mut Mesh, face: u32, p: [Vec3; 3], n: [Vec3; 3]| {
+        let base = m.positions.len() as u32;
+        m.positions.extend_from_slice(&p);
+        m.normals.extend_from_slice(&n);
+        m.triangles.push([base, base + 1, base + 2]);
+        m.tri_face.push(face);
+    };
+
+    // Dense-face mesh mixing sharp creases, boundary, non-manifold, same-face, 2-point half-sharp,
+    // equal-distance tie-breaking, G1 fillet smooth seams, and a multi-edge vertex for memoization.
+    let mut m = Mesh::default();
+    let tilt_1deg = Vec3::new(0.0, 1f64.to_radians().sin(), 1f64.to_radians().cos());
+    // Face 0 (+Z) and Face 1 (+Y): sharp 90° crease.
+    push_tri(&mut m, 0, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 1.0, 0.0), Vec3::new(5.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 1, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 1.0), Vec3::new(5.0, 0.0, 1.0)], [Vec3::Y; 3]);
+    push_tri(&mut m, 1, [Vec3::new(75.0, 0.0, 0.0), Vec3::new(76.0, 0.0, 1.0), Vec3::new(75.0, 0.0, 1.0)], [Vec3::Y; 3]);
+    push_tri(&mut m, 1, [Vec3::new(20.0, 5.0, 0.0), Vec3::new(21.0, 5.0, 1.0), Vec3::new(20.0, 5.0, 1.0)], [Vec3::Y; 3]);
+    // Face 2 (+Z) and Face 3 (+Z at x=40, +Y at x=50): 2-point edge smooth at start, sharp at end.
+    push_tri(&mut m, 2, [Vec3::new(40.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 0.0), Vec3::new(45.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 3, [Vec3::new(40.0, 0.0, 0.0), Vec3::new(41.0, 1.0, 0.0), Vec3::new(40.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 3, [Vec3::new(50.0, 0.0, 0.0), Vec3::new(51.0, 1.0, 0.0), Vec3::new(50.0, 1.0, 0.0)], [Vec3::Y; 3]);
+    // Face 4 (equal-distance tie at x=55: earlier triangle has +Z, later has +Y) vs Face 5 (+Y).
+    push_tri(&mut m, 4, [Vec3::new(55.0, 0.0, 0.0), Vec3::new(56.0, 1.0, 0.0), Vec3::new(55.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 4, [Vec3::new(55.0, 0.0, 0.0), Vec3::new(56.0, -1.0, 0.0), Vec3::new(55.0, -1.0, 0.0)], [Vec3::Y; 3]);
+    push_tri(&mut m, 5, [Vec3::new(55.0, 0.0, 0.0), Vec3::new(56.0, 1.0, 0.0), Vec3::new(55.0, 1.0, 0.0)], [Vec3::Y; 3]);
+    // Face 6 (+Z) and Face 7 (1° from +Z at x=65, +Z at (25, 0.02, 0)): unflagged G1 smooth seams.
+    push_tri(&mut m, 6, [Vec3::new(65.0, 0.0, 0.0), Vec3::new(66.0, 1.0, 0.0), Vec3::new(65.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 7, [Vec3::new(65.0, 0.0, 0.0), Vec3::new(66.0, 1.0, 0.0), Vec3::new(65.0, 1.0, 0.0)], [tilt_1deg; 3]);
+    push_tri(&mut m, 6, [Vec3::new(25.0, 0.02, 0.0), Vec3::new(26.0, 1.0, 0.0), Vec3::new(25.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 7, [Vec3::new(25.0, 0.02, 0.0), Vec3::new(26.0, 1.0, 0.0), Vec3::new(25.0, 1.0, 0.0)], [Vec3::Z; 3]);
+
+    m.edges = vec![
+        vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)],
+        vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(15.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(25.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)],
+        vec![Vec3::new(30.0, 0.0, 0.0), Vec3::new(35.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 0.0)],
+        vec![Vec3::new(40.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 0.0)],
+        vec![Vec3::new(50.0, 0.0, 0.0), Vec3::new(55.0, 0.0, 0.0), Vec3::new(60.0, 0.0, 0.0)],
+        vec![Vec3::new(60.0, 0.0, 0.0), Vec3::new(65.0, 0.0, 0.0), Vec3::new(70.0, 0.0, 0.0)],
+        vec![Vec3::new(70.0, 0.0, 0.0), Vec3::new(75.0, 0.0, 0.0), Vec3::new(80.0, 0.0, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(25.0, 0.02, 0.0), Vec3::new(30.0, 0.04, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 5.0, 0.0), Vec3::new(20.0, 10.0, 0.0)],
+    ];
+    m.edge_faces = vec![vec![0, 1], vec![0], vec![0, 1, 2], vec![0, 0], vec![2, 3], vec![4, 5], vec![6, 7], vec![0, 1], vec![6, 7], vec![0, 1]];
+
+    // Unflagged (empty smooth_edges / sharp_edges): exact match with reference for every edge.
+    assert_eq!(m.tangent_chain(0, TANGENT_CHAIN), vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(m.tangent_chain(6, TANGENT_CHAIN), vec![6]);
+    assert_eq!(m.tangent_chain(7, TANGENT_CHAIN), vec![7]);
+    assert_eq!(m.tangent_chain(8, TANGENT_CHAIN), vec![8]);
+    assert_eq!(m.tangent_chain(9, TANGENT_CHAIN), vec![9]);
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "unflagged edge {e}");
+    }
+
+    // Explicit all-false flag vectors must yield bit-identical chains.
+    m.smooth_edges = vec![false; m.edges.len()];
+    m.sharp_edges = vec![false; m.edges.len()];
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "all-false flags edge {e}");
+    }
+
+    // Flag overrides: sharp_edges[6] overrides G1 smooth seam; smooth_edges[4] stops the chain.
+    m.sharp_edges[6] = true;
+    assert_eq!(m.tangent_chain(0, TANGENT_CHAIN), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "sharp override edge {e}");
+    }
+    m.smooth_edges[4] = true;
+    assert_eq!(m.tangent_chain(0, TANGENT_CHAIN), vec![0, 1, 2, 3]);
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "smooth override edge {e}");
+    }
+
+    // Sparse face-id fallback (`u32::MAX`) plus mismatched `tri_face.len() > triangles.len()`.
+    let (fa, fb, fc) = (u32::MAX - 2, u32::MAX - 1, u32::MAX);
+    let mut sparse = Mesh::default();
+    push_tri(&mut sparse, fa, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 1.0, 0.0), Vec3::new(5.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut sparse, fb, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 1.0), Vec3::new(5.0, 0.0, 1.0)], [Vec3::Y; 3]);
+    push_tri(&mut sparse, fc, [Vec3::new(25.0, 0.0, 0.0), Vec3::new(26.0, 1.0, 0.0), Vec3::new(25.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    sparse.tri_face.push(fc);
+    sparse.edges = vec![
+        vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)],
+        vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(15.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(25.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)],
+    ];
+    sparse.edge_faces = vec![vec![fa, fb], vec![fa, fb], vec![fa, fc]];
+    assert_eq!(sparse.tangent_chain(0, TANGENT_CHAIN), vec![0, 1]);
+    assert_eq!(sparse.tangent_chain(2, TANGENT_CHAIN), vec![2]);
+    for e in 0..sparse.edges.len() {
+        assert_eq!(sparse.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&sparse, e, TANGENT_CHAIN), "sparse edge {e}");
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+fn bench_tangent_chain_g1_unflagged_scaling() {
+    const FACES: usize = 500;
+    const TRIS_PER_FACE: usize = 100;
+    const CHAIN_EDGES: usize = 300;
+    const SEAM_BRANCHES: usize = 100;
+    const ITERS: usize = 10;
+
+    let radius = 100.0;
+    let total_angle = std::f64::consts::FRAC_PI_2;
+    let at = |t: f64| Vec3::new(radius * t.cos(), radius * t.sin(), 0.0);
+
+    let mut m = Mesh::default();
+    let total_tris = FACES * TRIS_PER_FACE;
+    m.positions.reserve(FACES * (TRIS_PER_FACE + 2));
+    m.normals.reserve(FACES * (TRIS_PER_FACE + 2));
+    m.triangles.reserve(total_tris);
+    m.tri_face.reserve(total_tris);
+
+    for f in 0..FACES {
+        let normal = if f < FACES / 2 { Vec3::Z } else { Vec3::Y };
+        let base_t = total_angle * (f % (FACES / 2)) as f64 / (FACES / 2) as f64;
+        let p0 = at(base_t);
+        let base_v = m.positions.len() as u32;
+        for k in 0..=TRIS_PER_FACE {
+            let off = k as f64 * 0.01;
+            m.positions.push(p0 + Vec3::new(off, 0.0, if f < FACES / 2 { 0.0 } else { off }));
+            m.normals.push(normal);
+        }
+        m.positions.push(p0 + Vec3::new(0.0, 0.5, 0.0));
+        m.normals.push(normal);
+        let apex = base_v + TRIS_PER_FACE as u32 + 1;
+        for k in 0..TRIS_PER_FACE as u32 {
+            m.triangles.push([base_v + k, base_v + k + 1, apex]);
+            m.tri_face.push(f as u32);
+        }
+    }
+
+    let half_faces = (FACES / 2) as u32;
+    for k in 0..CHAIN_EDGES {
+        let t0 = total_angle * k as f64 / CHAIN_EDGES as f64;
+        let t1 = total_angle * (k + 1) as f64 / CHAIN_EDGES as f64;
+        let tm = 0.5 * (t0 + t1);
+        m.edges.push(vec![at(t0), at(tm), at(t1)]);
+        let fa = (k as u32) % half_faces;
+        let fb = half_faces + fa;
+        m.edge_faces.push(vec![fa, fb]);
+    }
+    for j in 0..SEAM_BRANCHES {
+        let k = (j * 3 + 1).min(CHAIN_EDGES - 1);
+        let t0 = total_angle * k as f64 / CHAIN_EDGES as f64;
+        let p0 = at(t0);
+        let dir = Vec3::new(-t0.sin(), t0.cos(), 0.0);
+        m.edges.push(vec![p0, p0 + dir * 0.15, p0 + dir * 0.3]);
+        let fa = (j as u32) % half_faces;
+        let fb = (fa + 1) % half_faces;
+        m.edge_faces.push(vec![fa, fb]);
+    }
+
+    assert_eq!(m.triangles.len(), FACES * TRIS_PER_FACE);
+
+    let start = std::time::Instant::now();
+    let mut checksum = 0usize;
+    for _ in 0..ITERS {
+        let chain = m.tangent_chain(std::hint::black_box(CHAIN_EDGES / 2), TANGENT_CHAIN);
+        checksum += std::hint::black_box(chain.len());
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(checksum, ITERS * CHAIN_EDGES);
+    println!(
+        "bench_tangent_chain_g1_unflagged_scaling: faces={FACES} tris={} chain_edges={CHAIN_EDGES} iters={ITERS} elapsed_ms={:.3} checksum={checksum}",
+        m.triangles.len(),
+        elapsed.as_secs_f64() * 1e3,
+    );
+}
+
+#[test]
 fn circular_rims_group_only_closed_cocircular_edges() {
     let arc = |start: f64, sweep: f64, yscale: f64| -> Vec<Vec3> {
         (0..=32)
@@ -360,6 +623,38 @@ fn circular_rims_group_only_closed_cocircular_edges() {
     m.edges = vec![arc(0.0, pi, 0.7), arc(pi, pi, 0.7)];
     assert_eq!(m.circular_rim(0), vec![0]);
     assert_eq!(m.circular_rim(99), vec![99]);
+}
+
+#[test]
+fn circular_rims_keep_pieces_between_different_faces_apart() {
+    // #20049: two stacked discs of one radius, off axis. Their shared circle is three edges:
+    // edge 0 between the lower disc's top (face 0) and the upper disc's side, edges 1 and 2
+    // between that side and the upper disc's bottom (face 3), split at the side's seam
+    // (faces 1 and 2, joined across hidden seam edge 3).
+    let arc = |start: f64, sweep: f64| -> Vec<Vec3> {
+        (0..=32)
+            .map(|i| {
+                let a = start + sweep * i as f64 / 32.0;
+                Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+            })
+            .collect()
+    };
+    let pi = std::f64::consts::PI;
+    let mut m = Mesh {
+        positions: vec![Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0)],
+        edges: vec![arc(0.0, pi), arc(pi, pi / 2.0), arc(1.5 * pi, pi / 2.0)],
+        edge_faces: vec![vec![1, 3], vec![1, 3], vec![2, 3], vec![1, 2]],
+        seams: vec![false, false, false, true],
+        ..Default::default()
+    };
+    // The pieces of one rim split only at the side's seam still go together.
+    assert_eq!(m.circular_rim(0), vec![0, 1, 2]);
+    assert_eq!(m.circular_rim(2), vec![0, 1, 2]);
+    // Edge 0 separates other faces: each piece is picked on its own.
+    m.edge_faces[0] = vec![0, 1];
+    for e in 0..3 {
+        assert_eq!(m.circular_rim(e), vec![e]);
+    }
 }
 
 #[test]
@@ -446,6 +741,17 @@ fn split_at_and_closest_param() {
     let (l, r) = c.split_at(0.37);
     assert!(l.end().dist(q) < 1e-12 && r.start().dist(q) < 1e-12);
     assert!((quarter.closest_param(Vec2::new(20.0, 20.0)) - 0.5).abs() < 1e-9);
+    // A part between two parameters ends where the whole is there, for every kind; a conic's too,
+    // though its tail after the first cut is re-normalised.
+    let skew = Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(-4.0, -2.0), b: Vec2::new(1.0, 2.0), w: 1.19 };
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 3.0, start: 0.5, sweep: -2.0 };
+    for seg in [quarter, skew, c, arc, Seg2::Line { a: Vec2::ZERO, b: Vec2::new(3.0, 1.0) }] {
+        for (t0, t1) in [(0.0, 0.4), (0.3, 0.7), (0.6, 1.0), (0.1, 0.1 + 1e-6)] {
+            let piece = seg.part(t0, t1);
+            assert!(piece.start().dist(seg.point_at(t0)) < 1e-12 && piece.end().dist(seg.point_at(t1)) < 1e-12, "{seg:?} {t0} {t1}");
+            assert_eq!(std::mem::discriminant(&piece), std::mem::discriminant(&seg));
+        }
+    }
 }
 
 /// An axis-aligned box as a closed mesh, with `n` x `n` quads on each side.
@@ -1019,22 +1325,77 @@ fn a_box_from_points_holds_them_and_grows() {
     assert!(b.intersection(&far).is_empty());
 }
 
-/// A similarity moves every kind of segment exactly: the moved segment's points are the original's
-/// points moved, its length scales, and an arc stays an arc turning the same way.
-#[test]
-fn a_similarity_moves_each_kind_of_segment_exactly() {
-    let m = Similarity2::new(2.5, 0.7, Vec2::new(-3.0, 11.0)).unwrap();
+/// One segment of each kind: a line, an arc, a cubic, a conic and a quintic Bézier.
+fn every_kind_of_segment() -> [Seg2; 5] {
     let mut p = [Vec2::ZERO; MAX_BEZIER_CTRL];
     for (i, q) in p.iter_mut().take(6).enumerate() {
         *q = Vec2::new(i as f64, (i * i) as f64 * 0.3);
     }
-    let segments = [
+    [
         Seg2::Line { a: Vec2::new(1.0, 2.0), b: Vec2::new(4.0, -1.0) },
         Seg2::Arc { center: Vec2::new(2.0, 1.0), radius: 3.0, start: 0.4, sweep: -2.1 },
         Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1.0, 2.0), p2: Vec2::new(3.0, 2.0), p3: Vec2::new(4.0, 0.0) },
         Seg2::Conic { a: Vec2::new(10.0, 0.0), apex: Vec2::new(10.0, 10.0), b: Vec2::new(0.0, 10.0), w: std::f64::consts::FRAC_1_SQRT_2 },
         Seg2::Bezier { n: 5, p },
-    ];
+    ]
+}
+
+/// A mirrored map moves every kind of segment exactly too: after a mirror in the x axis, a turn of
+/// 0.7, a scale of 2.5 and a shift, each segment's points are the original's mapped, its length
+/// scales and an arc's sweep reverses. And the arc numbers the sheet-metal flat and the sketch
+/// mirror wrote out by hand come out bit for bit.
+#[test]
+fn a_mirrored_map_moves_each_kind_of_segment_exactly() {
+    let (angle, scale, shift) = (0.7, 2.5, Vec2::new(-3.0, 11.0));
+    let (sin, cos) = f64::sin_cos(angle);
+    let f = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, sin * p.x - cos * p.y) * scale + shift;
+    for seg in every_kind_of_segment() {
+        let moved = seg.mapped(f, ArcMap { angle, mirrored: true, scale });
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            assert!((moved.point_at(t) - f(seg.point_at(t))).len() < 1e-9, "{seg:?} at {t}");
+        }
+        assert!((moved.length() - seg.length() * scale).abs() < 1e-9 * seg.length().max(1.0), "{seg:?}");
+        if let (Seg2::Arc { sweep: s, .. }, Seg2::Arc { sweep: m, .. }) = (seg, moved) {
+            assert_eq!(m, -s);
+        }
+    }
+    // The sketch mirror's -start (a +0.0 start to -0.0), the mirrored flat's π - start, and the
+    // flat's rot - start mirrored or rot + start not.
+    let start_of = |s: Seg2| if let Seg2::Arc { start, .. } = s { start } else { f64::NAN };
+    let arc = |start: f64| Seg2::Arc { center: Vec2::ZERO, radius: 1.0, start, sweep: 1.0 };
+    let same = |p: Vec2| p;
+    for (start, angle, mirrored, want) in [
+        (0.4, -0.0, true, -0.4),
+        (0.0, -0.0, true, -0.0),
+        (0.4, std::f64::consts::PI, true, std::f64::consts::PI - 0.4),
+        (0.4, 1.1, true, 1.1 - 0.4),
+        (0.4, 1.1, false, 1.1 + 0.4),
+    ] {
+        assert_eq!(start_of(arc(start).mapped(same, ArcMap::turn(angle, mirrored))).to_bits(), f64::to_bits(want), "{start} {angle} {mirrored}");
+    }
+}
+
+/// A rigid map's arc map comes from where it puts the origin and the unit axes: the x axis's turn,
+/// whether the axes come out reversed, and a scale of exactly 1, whatever the shift.
+#[test]
+fn a_rigid_maps_arc_map_is_its_turn_and_its_mirror() {
+    let (sin, cos) = f64::sin_cos(0.7);
+    let shift = Vec2::new(-3.0, 11.0);
+    let mirrored = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, sin * p.x - cos * p.y) + shift;
+    let turned = |p: Vec2| Vec2::new(cos * p.x - sin * p.y, sin * p.x + cos * p.y) + shift;
+    for (arc, mirror) in [(ArcMap::rigid(mirrored), true), (ArcMap::rigid(turned), false)] {
+        assert!((arc.angle - 0.7).abs() < 1e-12 && arc.mirrored == mirror && arc.scale == 1.0, "{arc:?}");
+    }
+    assert_eq!(ArcMap::rigid(|p| p), ArcMap::turn(0.0, false));
+}
+
+/// A similarity moves every kind of segment exactly: the moved segment's points are the original's
+/// points moved, its length scales, and an arc stays an arc turning the same way.
+#[test]
+fn a_similarity_moves_each_kind_of_segment_exactly() {
+    let m = Similarity2::new(2.5, 0.7, Vec2::new(-3.0, 11.0)).unwrap();
+    let segments = every_kind_of_segment();
     for seg in segments {
         let moved = seg.similar(&m);
         for i in 0..=8 {

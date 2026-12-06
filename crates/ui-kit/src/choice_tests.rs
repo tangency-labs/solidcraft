@@ -5,6 +5,175 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn form_checkbox_hit_target_fits_an_overwide_scroll_body() {
+    frame(&context(), vec![], |ui| {
+        ui.set_width(502.0);
+        let mut visible = ui.available_rect_before_wrap();
+        visible.set_width(305.0);
+        ui.set_clip_rect(visible);
+        let response = form_checkbox_with_help(ui, "Flip vertical", false, None);
+        assert!(visible.contains_rect(response.rect), "{visible:?} excludes {:?}", response.rect);
+        assert!((response.rect.width() - 305.0).abs() < 0.1);
+    });
+}
+
+#[test]
+fn suggestion_popup_uses_the_screen_width_for_long_names() {
+    use crate::choice::suggestion_width;
+
+    assert_eq!(suggestion_width(120.0, 230.0, 810.0, 1200.0, 12.0), 810.0);
+    assert_eq!(suggestion_width(120.0, 230.0, 810.0, 400.0, 12.0), 388.0);
+    assert_eq!(suggestion_width(120.0, 230.0, 80.0, 1200.0, 12.0), 230.0);
+
+    let ctx = context();
+    let name = format!("Mount_{}_Left", "long_parameter_".repeat(7));
+    let t = solidcraft_theme::Tokens::get();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 400.0));
+    let anchor = egui::Rect::from_min_size(egui::pos2(1040.0, 50.0), egui::vec2(120.0, 28.0));
+    let id = egui::Id::unique("long_parameter_popup");
+    for _ in 0..3 {
+        raw_frame(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            popup_list(
+                ui.ctx(),
+                id,
+                anchor,
+                Some(0),
+                &[PopupOption { text: &name, detail: "10 mm", kind: "Parameter", color: t.form_ink }],
+                "Choose",
+            );
+        });
+    }
+    let rect = registry::rect_of("dialog:suggestions").unwrap();
+    assert!(rect.width() > t.form_card_width * 2.5, "long name should outgrow the old fixed cap: {rect:?}");
+    assert!(rect.left() >= screen.left() && rect.right() <= screen.right() + 1.0, "popup remains on screen: {rect:?}");
+}
+
+#[test]
+fn swatch_picker_filters_titles_and_selects_original_option_indices() {
+    let ctx = context();
+    let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(137, 61, 23)), Default::default());
+    let titles = vec!["Oak".into(), "Walnut".into(), "White oak".into()];
+    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); 3];
+    let mut chosen = None;
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Finish", |ui| {
+            swatch_picker(
+                ui,
+                "finish",
+                &mut chosen,
+                SwatchPicker { titles: &titles, textures: &textures, choose: "Choose…", search_hint: "Search finishes", preview: false },
+            )
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    let trigger = registry::handle_at("dialog:Finish").unwrap();
+    frame(&ctx, pointer(trigger, true), &mut draw);
+    frame(&ctx, pointer(trigger, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    let search = registry::handle_at("swatch:finish:search").unwrap();
+    frame(&ctx, pointer(search, true), &mut draw);
+    frame(&ctx, pointer(search, false), &mut draw);
+    frame(&ctx, vec![egui::Event::Text("OaK".into())], &mut draw);
+    registry::clear_handles();
+    frame(&ctx, vec![], &mut draw);
+    assert!(registry::handle_at("swatch:finish:option:0").is_some());
+    assert!(registry::handle_at("swatch:finish:option:1").is_none());
+    let oak = registry::handle_at("swatch:finish:option:2").unwrap();
+    frame(&ctx, pointer(oak, true), &mut draw);
+    frame(&ctx, pointer(oak, false), &mut draw);
+    assert_eq!(chosen, Some(2));
+}
+
+/// The preview area is reserved from the first frame: highlighting an option, with nothing chosen,
+/// must not move the tiles away from under the pointer.
+#[test]
+fn swatch_picker_preview_keeps_the_tiles_in_place_when_an_option_is_highlighted() {
+    let ctx = context();
+    let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(20, 90, 160)), Default::default());
+    let titles = vec!["Elbow".into(), "Tee".into(), "Cap".into()];
+    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); 3];
+    let mut chosen = None;
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Part", |ui| {
+            swatch_picker(
+                ui,
+                "part",
+                &mut chosen,
+                SwatchPicker { titles: &titles, textures: &textures, choose: "Choose…", search_hint: "Search parts", preview: true },
+            )
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    let trigger = registry::handle_at("dialog:Part").unwrap();
+    frame(&ctx, pointer(trigger, true), &mut draw);
+    frame(&ctx, pointer(trigger, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    let tile = || registry::rect_of("swatch:part:tile:0").unwrap();
+    let before = tile();
+    let preview = registry::rect_of("swatch:part:preview").expect("the preview area is reserved with nothing highlighted");
+    let over = registry::handle_at("swatch:part:option:2").unwrap();
+    for _ in 0..4 {
+        frame(&ctx, vec![egui::Event::PointerMoved(over)], &mut draw);
+        assert_eq!(tile(), before, "tiles stay put as the highlighted option's picture appears");
+        assert_eq!(registry::rect_of("swatch:part:preview"), Some(preview));
+    }
+    frame(&ctx, vec![egui::Event::PointerMoved(egui::pos2(-50.0, -50.0))], &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    assert_eq!(tile(), before, "tiles stay put when the highlight goes away");
+}
+
+/// #23596: a search hides the large picture, so the matching tiles sit right under the search
+/// box instead of below the popup's fold; and labels that differ only at their end (a size)
+/// keep that end visible.
+#[test]
+fn swatch_picker_search_shows_results_under_the_search_box_and_label_ends() {
+    let ctx = context();
+    let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(90, 90, 90)), Default::default());
+    let titles: Vec<String> = ["Coude 90° à coller d25", "Vanne à bille FIP VEEIV d25", "Vanne à bille FIP VEEIV d32", "Vanne à bille FIP VEEIV d40"]
+        .map(String::from)
+        .to_vec();
+    let textures = vec![Some(egui::load::SizedTexture::new(texture.id(), texture.size_vec2())); titles.len()];
+    let mut chosen = None;
+    let mut draw = |ui: &mut Ui| {
+        row(ui, "Piece", |ui| {
+            swatch_picker(
+                ui,
+                "piece",
+                &mut chosen,
+                SwatchPicker { titles: &titles, textures: &textures, choose: "Choose…", search_hint: "Search", preview: true },
+            )
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    let trigger = registry::handle_at("dialog:Piece").unwrap();
+    frame(&ctx, pointer(trigger, true), &mut draw);
+    frame(&ctx, pointer(trigger, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    assert!(registry::rect_of("swatch:piece:preview").is_some(), "the large picture shows before a search");
+    let search = registry::rect_of("swatch:piece:search").unwrap();
+    frame(&ctx, pointer(search.center(), true), &mut draw);
+    frame(&ctx, pointer(search.center(), false), &mut draw);
+    frame(&ctx, vec![egui::Event::Text("Vanne".into())], &mut draw);
+    let output = frame_output(&ctx, vec![], &mut draw);
+    assert!(registry::rect_of("swatch:piece:preview").is_none(), "the large picture gives way while searching");
+    let first = registry::rect_of("swatch:piece:tile:1").expect("the first match is drawn");
+    let t = solidcraft_theme::Tokens::get();
+    assert!(first.top() - search.bottom() < t.control_height, "the first match {first:?} sits right under the search box {search:?}");
+    assert!(registry::rect_of("swatch:piece:tile:0").is_none(), "the elbow does not match");
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    for size in ["d25", "d32", "d40"] {
+        assert!(texts.iter().any(|text| text.trim_end().ends_with(size)), "a label ends with {size}: {texts:?}");
+    }
+}
+
+#[test]
 fn segmented_allocates_only_its_reserved_row() {
     for layout in [egui::Layout::top_down(egui::Align::Min), egui::Layout::left_to_right(egui::Align::Center)] {
         for width in [160.0, 320.0, 640.0] {

@@ -12,9 +12,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::{srgb8_to_linear, unit_direction};
+use std::sync::{Arc, OnceLock};
 
 pub const MAX_TEXTURE_BINDINGS: usize = 128;
 /// Capture is not residency: each producer still prepays its complete working set.
@@ -24,6 +25,7 @@ pub const MAX_TEXTURE_PIXELS_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(any(target_arch = "wasm32", not(target_pointer_width = "64")))]
 pub const MAX_TEXTURE_PIXELS_BYTES: u64 = 96 * 1024 * 1024;
 pub const MAX_TEXTURE_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_CACHED_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PLANAR_REPEAT: f64 = 128.0;
 
 fn invalid(message: impl Into<String>) -> JobError {
@@ -117,6 +119,7 @@ pub struct TextureMap {
     retained_bytes: usize,
     digest: [u8; 32],
     gpu_mip_filtering: bool,
+    decoded_linear: Arc<OnceLock<Arc<Vec<f32>>>>,
 }
 impl std::fmt::Debug for TextureMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -144,7 +147,7 @@ impl TextureMap {
         if source.info().width > 1024 || source.info().height > 1024 {
             return Err(invalid("runtime texture maps are limited to 1024x1024"));
         }
-        Ok(Self { source, retained_bytes, digest, gpu_mip_filtering })
+        Ok(Self { source, retained_bytes, digest, gpu_mip_filtering, decoded_linear: Arc::new(OnceLock::new()) })
     }
     /// Content, role and GPU filtering policy identify immutable maps within one request.
     /// No file is reopened after its first capture.
@@ -176,15 +179,26 @@ impl TextureMap {
         self.source.info().role
     }
     pub fn decode(&self, cancel: &CancelToken) -> Result<Vec<f32>> {
+        cancel.check()?;
+        if let Some(linear) = self.decoded_linear.get() {
+            return Ok(linear.as_ref().clone());
+        }
         self.decode_with_source(cancel).map(|(_, linear)| linear)
     }
     /// Decode once and retain exact source bytes for compact GPU upload alongside
     /// normalized linear pixels for mip generation.
     pub fn decode_with_source(&self, cancel: &CancelToken) -> Result<(crate::texture_input::DecodedTexture, Vec<f32>)> {
+        self.decode_with_source_cap(cancel, MAX_CACHED_TEXTURE_BYTES)
+    }
+
+    fn decode_with_source_cap(&self, cancel: &CancelToken, max_cached_bytes: usize) -> Result<(crate::texture_input::DecodedTexture, Vec<f32>)> {
         cancel.check()?;
         let decoded = self.source.decode(|| cancel.is_cancelled()).map_err(|e| {
             if cancel.is_cancelled() { JobError::new(ErrorCode::Cancelled, "texture decoding cancelled") } else { invalid(e.to_string()) }
         })?;
+        if let Some(linear) = self.decoded_linear.get() {
+            return Ok((decoded, linear.as_ref().clone()));
+        }
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(decoded.rgba().len()).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "texture pixel allocation failed"))?;
         for (index, pixel) in decoded.rgba().as_chunks::<4>().0.iter().enumerate() {
@@ -196,7 +210,13 @@ impl TextureMap {
                 rgba.push(linear as f32);
             }
         }
-        Ok((decoded, rgba))
+        if rgba.len().saturating_mul(std::mem::size_of::<f32>()) <= max_cached_bytes {
+            let out = rgba.clone();
+            let _ = self.decoded_linear.set(Arc::new(rgba));
+            Ok((decoded, out))
+        } else {
+            Ok((decoded, rgba))
+        }
     }
 }
 
@@ -238,6 +258,39 @@ pub struct RuntimeTextures {
     mip_pixel_bytes: u64,
     portable_tail_bytes: u64,
     filtering: bool,
+    content_digest: [u8; 32],
+}
+
+fn compute_content_digest(bindings: &[TextureBinding], filtering: bool) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"solidcraft.runtime-textures/1");
+    hash.update([u8::from(filtering)]);
+    hash.update((bindings.len() as u64).to_le_bytes());
+    for binding in bindings {
+        hash.update((binding.body_index as u64).to_le_bytes());
+        hash.update((binding.body_name.len() as u64).to_le_bytes());
+        hash.update(binding.body_name.as_bytes());
+        for c in binding.frame.origin.into_iter().chain(binding.frame.u).chain(binding.frame.v) {
+            hash.update(c.to_bits().to_le_bytes());
+        }
+        hash.update(binding.normal_strength.to_bits().to_le_bytes());
+        hash.update([match binding.base_color_mode {
+            BaseColorMode::Modulate => 0,
+            BaseColorMode::Replace => 1,
+        }]);
+        hash.update([u8::from(binding.flip_v)]);
+        for slot in [&binding.base_color, &binding.normal, &binding.roughness, &binding.metallic] {
+            match slot {
+                Some(map) => {
+                    let (digest, flags) = map.identity();
+                    hash.update([1, flags]);
+                    hash.update(digest);
+                }
+                None => hash.update([0]),
+            }
+        }
+    }
+    hash.finalize().into()
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct TextureSummary {
@@ -321,16 +374,21 @@ impl RuntimeTextures {
         if source_bytes > MAX_TEXTURE_SOURCE_BYTES || pixel_bytes > MAX_TEXTURE_PIXELS_BYTES {
             return Err(invalid("unique texture sources exceed this host capture budget"));
         }
-        Ok(Self { bindings, source_bytes, pixel_bytes, mip_pixel_bytes, portable_tail_bytes, filtering: false })
+        let content_digest = compute_content_digest(&bindings, false);
+        Ok(Self { bindings, source_bytes, pixel_bytes, mip_pixel_bytes, portable_tail_bytes, filtering: false, content_digest })
     }
     /// Opt in to anisotropic filtering and compact GPU storage. Otherwise the
     /// producer preserves its existing sampling policy, including portable mips.
     pub fn with_filtering(mut self, enabled: bool) -> Self {
         self.filtering = enabled;
+        self.content_digest = compute_content_digest(&self.bindings, enabled);
         self
     }
     pub fn filtering(&self) -> bool {
         self.filtering
+    }
+    pub fn content_digest(&self) -> [u8; 32] {
+        self.content_digest
     }
     pub fn bindings(&self) -> &[TextureBinding] {
         &self.bindings
@@ -807,10 +865,10 @@ mod tests {
     #[cfg(feature = "raytrace-cpu")]
     fn cpu_map_core_prepares_existing_rgb_and_gray_builtin_resources_without_a_second_loader() {
         let resources: [(MapRole, &[u8]); 4] = [
-            (MapRole::BaseColor, include_bytes!("../../../../assets/render/starter/materials/exports/SURF-001/base_color.png")),
-            (MapRole::NormalOpenGl, include_bytes!("../../../../assets/render/starter/materials/exports/SURF-001/normal_open_gl.png")),
-            (MapRole::Roughness, include_bytes!("../../../../assets/render/starter/materials/exports/SURF-001/roughness.png")),
-            (MapRole::Metallic, include_bytes!("../../../../assets/render/starter/materials/exports/SURF-001/metallic.png")),
+            (MapRole::BaseColor, crate::SURF_001_BASE_COLOR),
+            (MapRole::NormalOpenGl, crate::SURF_001_NORMAL_OPEN_GL),
+            (MapRole::Roughness, crate::SURF_001_ROUGHNESS),
+            (MapRole::Metallic, crate::SURF_001_METALLIC),
         ];
         for (role, encoded) in resources {
             let map = TextureMap::new(encoded.to_vec(), role).unwrap();
@@ -1289,5 +1347,90 @@ mod tests {
         assert!(error.message.contains("CRC"));
         assert_eq!(task.completed_rows(), 0);
         assert!(task.finish().is_err());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod cache_tests {
+    use super::*;
+    use image::ImageEncoder;
+
+    fn png(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes).write_image(pixels, width, height, image::ExtendedColorType::Rgba8).unwrap();
+        bytes
+    }
+
+    fn base_binding(bytes: Vec<u8>) -> TextureBinding {
+        TextureBinding {
+            body_index: 0,
+            body_name: "Body".into(),
+            frame: PlanarFrame { origin: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.0, 1.0, 0.0] },
+            normal_strength: 1.0,
+            base_color: Some(TextureMap::new(bytes, MapRole::BaseColor).unwrap()),
+            normal: None,
+            roughness: None,
+            metallic: None,
+            base_color_mode: BaseColorMode::Modulate,
+            flip_v: false,
+        }
+    }
+
+    #[test]
+    fn texture_map_memoizes_decoded_linear_pixels_and_honors_cancel() {
+        let map = TextureMap::new(png(2, 2, &[128, 64, 32, 255].repeat(4)), MapRole::BaseColor).unwrap();
+        assert!(map.decoded_linear.get().is_none());
+
+        let cloned = map.clone();
+        let first = map.decode(&CancelToken::default()).unwrap();
+        assert!(map.decoded_linear.get().is_some());
+        assert!(cloned.decoded_linear.get().is_some());
+        assert_eq!(cloned.decode(&CancelToken::default()).unwrap(), first);
+
+        let cancelled = CancelToken::default();
+        cancelled.cancel();
+        assert_eq!(map.decode(&cancelled).unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn texture_map_skips_memoization_above_cached_byte_cap() {
+        assert_eq!(MAX_CACHED_TEXTURE_BYTES, 64 * 1024 * 1024);
+        let map = TextureMap::new(png(2, 2, &[128, 64, 32, 255].repeat(4)), MapRole::BaseColor).unwrap();
+        let expected_bytes = 2 * 2 * 4 * std::mem::size_of::<f32>();
+
+        let (_, over_cap) = map.decode_with_source_cap(&CancelToken::default(), expected_bytes - 1).unwrap();
+        assert_eq!(over_cap.len(), 2 * 2 * 4);
+        assert!(map.decoded_linear.get().is_none(), "linear pixels above the byte cap must not be retained");
+
+        let (_, at_cap) = map.decode_with_source_cap(&CancelToken::default(), expected_bytes).unwrap();
+        assert_eq!(at_cap, over_cap);
+        assert!(map.decoded_linear.get().is_some(), "linear pixels fitting the byte cap are memoized");
+    }
+
+    #[test]
+    fn runtime_textures_content_digest_tracks_bindings_policy_and_content() {
+        let bytes_a = png(1, 1, &[100, 150, 200, 255]);
+        let bytes_b = png(1, 1, &[101, 150, 200, 255]);
+        let a1 = RuntimeTextures::new(vec![base_binding(bytes_a.clone())]).unwrap();
+        let a2 = RuntimeTextures::new(vec![base_binding(bytes_a.clone())]).unwrap();
+        assert_eq!(a1.content_digest(), a2.content_digest());
+
+        let filtered = a1.clone().with_filtering(true);
+        assert_ne!(filtered.content_digest(), a1.content_digest());
+
+        let mut flipped = base_binding(bytes_a.clone());
+        flipped.flip_v = true;
+        assert_ne!(RuntimeTextures::new(vec![flipped]).unwrap().content_digest(), a1.content_digest());
+
+        let mut replaced = base_binding(bytes_a.clone());
+        replaced.base_color_mode = BaseColorMode::Replace;
+        assert_ne!(RuntimeTextures::new(vec![replaced]).unwrap().content_digest(), a1.content_digest());
+
+        let mut shifted = base_binding(bytes_a);
+        shifted.frame.origin[0] = 0.25;
+        assert_ne!(RuntimeTextures::new(vec![shifted]).unwrap().content_digest(), a1.content_digest());
+
+        assert_ne!(RuntimeTextures::new(vec![base_binding(bytes_b)]).unwrap().content_digest(), a1.content_digest());
     }
 }

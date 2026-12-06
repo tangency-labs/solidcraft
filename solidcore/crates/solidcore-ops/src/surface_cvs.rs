@@ -10,7 +10,7 @@ use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::crv_fit::p1::approx_knots;
 use solidcore::nurbs::geom::Rectangle;
-use solidcore::nurbs::knots::{clamped_uniform, KnotVector, Side};
+use solidcore::nurbs::knots::{clamped_uniform, is_periodic, KnotVector, Side};
 use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore::nurbs::srf_basic::{
     falloff_weight as kernel_falloff, Direction, FalloffShape, Surface as NurbSurface,
@@ -18,13 +18,18 @@ use solidcore::nurbs::srf_basic::{
 use solidcore::nurbs::srf_deviation::certified_distance;
 use solidcore::nurbs::srf_match::{match_boundary, match_plane as kernel_match_plane};
 pub use solidcore::nurbs::srf_match::{MatchOrder, MatchRows, SeamBounds};
+pub use solidcore::nurbs::srf_seam::SeamMismatch;
+use solidcore::nurbs::srf_seam::{seam_twins, Seam};
 use solidcore::SolidError;
 use solidcore::Vec3;
 use solidcore_record::brep::{
-    knot_domain, Brep, Curve2, Face, Loop, Natural, OrientedEdge, Surface, MAX_SPLINE_DEGREE,
+    knot_domain, Brep, Curve, Curve2, Face, Loop, Natural, OrientedEdge, Shell, Surface,
+    MAX_SPLINE_DEGREE,
 };
 
 use std::borrow::Cow;
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 
 use solidcore::topology::brep::sheet::editable_sheet;
 use solidcore::topology::face::p1::calculate_uv_domain_from_uv_trim_curves;
@@ -42,7 +47,8 @@ use solidcore::surface::side::BoxSide;
 pub const REBUILD_MAX_SAMPLES: usize = 1 << 20;
 
 /// A sheet's control net: `rows` points along u by `cols` along v, `points[i * cols + j]` the
-/// point of the i-th u index and the j-th v index.
+/// point of the i-th u index and the j-th v index; with the knots and degrees that place the
+/// surface on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Net {
     /// Control points along u.
@@ -58,6 +64,19 @@ pub struct Net {
     /// `net_ties`): a closed surface's seam twins, a pole's row. An edit of any member moves
     /// all of its group.
     pub ties: Vec<Vec<(usize, usize)>>,
+    /// The degrees along u and v.
+    pub degree: [usize; 2],
+    /// The knot vectors along u and v, each `count + degree + 1` long.
+    pub knots: [Vec<f64>; 2],
+    /// Whether each knot vector is clamped: its first and last `degree + 1` knots each one
+    /// value, so the net's first and last lines that way are the surface's boundary curves.
+    pub clamped: [bool; 2],
+    /// Whether each knot vector is a periodic one (the kernel's `is_periodic`: unclamped, its
+    /// knots one period apart at both ends).
+    pub periodic: [bool; 2],
+    /// The surface's natural parameter box, `[[u0, u1], [v0, v1]]`: `[knots[degree],
+    /// knots[count]]` each way.
+    pub domain: [[f64; 2]; 2],
 }
 
 /// `sheet` ready for a control-net edit: a one-face sheet on a spline surface as it is,
@@ -134,12 +153,191 @@ fn net_of(surface: &NurbSurface, tol: f64) -> Result<Net> {
     if net.u_count == 0 || net.v_count == 0 {
         return Err(Error::Argument);
     }
+    let (p, q) = surface.degrees();
+    let (u, v) = (surface.u_knots(), surface.v_knots());
+    let range = |knots: &[f64], count: usize| match knot_domain(knots, count) {
+        Natural::Range(a, b) => Ok([a, b]),
+        Natural::Periodic => Err(Error::Argument),
+    };
     Ok(Net {
         rows: net.u_count,
         cols: net.v_count,
         points: net.points.iter().map(|p| [p.x, p.y, p.z]).collect(),
         weights: net.weights,
         ties,
+        degree: [p, q],
+        knots: [u.to_vec(), v.to_vec()],
+        clamped: [clamped(u, p), clamped(v, q)],
+        periodic: [is_periodic(u, p), is_periodic(v, q)],
+        domain: [range(u, net.u_count)?, range(v, net.v_count)?],
+    })
+}
+
+/// A face's control net as it is read for display ([`face_surface_net`]): the net of the
+/// B-spline surface the face lies on, whole, however the face is trimmed on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceNet {
+    /// The surface's net, knots and degrees, its ties within the record's tolerance.
+    pub net: Net,
+    /// Whether the surface is rational (`Surface::RationalSpline`): then [`Net::weights`]
+    /// holds a weight for each point.
+    pub rational: bool,
+    /// Whether the face is less than its surface's whole natural box (another domain, holes,
+    /// or a boundary off the box's sides, as [`untrimmed`] decides): a net edit
+    /// ([`move_face_cvs`]) refuses it, though its net reads.
+    pub trimmed: bool,
+    /// Whether the face's normal in its shell is its surface's natural normal (`∂S/∂u ×
+    /// ∂S/∂v`): the first shell use's `forward`; `None` for a face no shell uses.
+    pub same_sense: Option<bool>,
+}
+
+/// Why a face's control net is not read ([`face_surface_net`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetRefusal {
+    /// The face is past the record's list of `faces`.
+    NoFace {
+        /// The face asked for.
+        face: usize,
+        /// How many faces the record has.
+        faces: usize,
+    },
+    /// The face's geometry is not a B-spline surface of its own: a plane, an analytic surface
+    /// (with its NURBS form or without), a blend or sweep by its definition. `kind` names the
+    /// surface as the record does (`plane`, `cylinder`, `blend`, ...).
+    NotSpline {
+        /// The record's kind of surface.
+        kind: &'static str,
+    },
+    /// The net has more points than the caller takes.
+    TooLarge {
+        /// The net's points, rows times columns.
+        count: usize,
+        /// The most the caller takes.
+        max: usize,
+    },
+    /// The record's knots or points do not make a surface the kernel reads (knots that do not
+    /// fit the net, an empty net, a tolerance it refuses).
+    Unreadable,
+    /// The face is trimmed on its surface ([`FaceNet::trimmed`]): a net edit takes untrimmed
+    /// faces only ([`FaceNet::edit_refusal`]).
+    Trimmed,
+    /// A knot vector is periodic ([`Net::periodic`]): a net edit takes clamped nets only.
+    Periodic,
+    /// A knot vector is not clamped ([`Net::clamped`]), so the net's outer lines are not the
+    /// surface's boundary curves: a net edit takes clamped nets only.
+    Unclamped,
+}
+
+impl FaceNet {
+    /// Why a net edit ([`move_face_cvs`], [`move_face_net`]) does not take this face as it is,
+    /// or `None` when it does: a trimmed face, then periodic knots, then unclamped ones.
+    #[must_use]
+    pub fn edit_refusal(&self) -> Option<NetRefusal> {
+        if self.trimmed {
+            Some(NetRefusal::Trimmed)
+        } else if self.net.periodic.contains(&true) {
+            Some(NetRefusal::Periodic)
+        } else if self.net.clamped.contains(&false) {
+            Some(NetRefusal::Unclamped)
+        } else {
+            None
+        }
+    }
+}
+
+/// The name a record gives `surface`'s kind, for [`NetRefusal::NotSpline`].
+fn surface_kind(surface: &Surface) -> &'static str {
+    match surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } => "plane",
+        Surface::Cylinder { .. } => "cylinder",
+        Surface::Cone { .. } => "cone",
+        Surface::Sphere { .. } => "sphere",
+        Surface::Torus { .. } => "torus",
+        Surface::BallPatch { .. } => "ball_patch",
+        Surface::Spline { .. } => "spline",
+        Surface::RationalSpline { .. } => "rational_spline",
+        Surface::PlacedRevolution { .. } => "revolution",
+        Surface::Blend { .. } => "blend",
+        Surface::Sweep { .. } => "sweep",
+    }
+}
+
+/// The control net of the B-spline surface face `face` of the body record `body` lies on, for a
+/// client to draw: its points, weights, knots, degrees and own ties ([`Net`]), whether the face
+/// is trimmed on it and which way the face faces. A trimmed face reads too: the net is its
+/// whole surface's (an edit of it is [`move_face_cvs`]'s, which takes untrimmed faces only). A
+/// face on another surface is refused by its kind, not converted as [`face_net`] converts it:
+/// its exact NURBS form is the kernel's working form, not a net the face was modelled with. At
+/// most `max_points` points are read.
+///
+/// # Errors
+/// [`NetRefusal`]: a face past the list, one not on a B-spline surface of its own, a net of more
+/// than `max_points` points, or a surface the kernel does not read.
+pub fn face_surface_net(
+    body: &Brep,
+    face: usize,
+    max_points: usize,
+) -> std::result::Result<FaceNet, NetRefusal> {
+    let f = body.faces.get(face).ok_or(NetRefusal::NoFace {
+        face,
+        faces: body.faces.len(),
+    })?;
+    let (u, v, net) = match (&f.surface, &f.nurbs) {
+        (
+            Surface::Spline {
+                u_knots,
+                v_knots,
+                points,
+            },
+            None,
+        ) => (u_knots, v_knots, RecordNet::Plain(points)),
+        (
+            Surface::RationalSpline {
+                u_knots,
+                v_knots,
+                homogeneous,
+            },
+            None,
+        ) => (u_knots, v_knots, RecordNet::Rational(homogeneous)),
+        (s, _) => {
+            return Err(NetRefusal::NotSpline {
+                kind: surface_kind(s),
+            })
+        }
+    };
+    let count = net
+        .rows()
+        .checked_mul(net.cols())
+        .ok_or(NetRefusal::TooLarge {
+            count: usize::MAX,
+            max: max_points,
+        })?;
+    if count > max_points {
+        return Err(NetRefusal::TooLarge {
+            count,
+            max: max_points,
+        });
+    }
+    let rational = net.is_rational();
+    let surface = kernel_surface(u, v, net).map_err(|_| NetRefusal::Unreadable)?;
+    let read = net_of(&surface, body.tolerance).map_err(|_| NetRefusal::Unreadable)?;
+    let trimmed = match untrimmed_face(f) {
+        Ok(_) => false,
+        Err(Error::Unsupported(_)) => true,
+        Err(_) => return Err(NetRefusal::Unreadable),
+    };
+    let same_sense = body.shells.iter().find_map(|s| match s {
+        Shell::Faces { faces, .. } => faces
+            .iter()
+            .find(|u| usize::try_from(u.face).is_ok_and(|i| i == face))
+            .map(|u| u.forward),
+        _ => None,
+    });
+    Ok(FaceNet {
+        net: read,
+        rational,
+        trimmed,
+        same_sense,
     })
 }
 
@@ -203,11 +401,7 @@ fn face_sheet(body: &Brep, face: usize) -> Result<Brep> {
         return Ok(Body::new(s).to_record()?.0);
     }
     // a face on a B-spline surface: the sheet on its surface, when the face is its whole box
-    let alone = Brep {
-        faces: vec![rf.clone()],
-        ..body.clone()
-    };
-    let ((u, v), net) = untrimmed(&alone)?;
+    let ((u, v), net) = untrimmed_face(rf)?;
     let surface = kernel_surface(u, v, net)?;
     record(run("surface_cvs::face_sheet", |k| {
         sheet_starting(k, BSplineSurface::from_gw_nurb(&surface), None)
@@ -263,6 +457,36 @@ fn sided_loop(face: &Face) -> Result<Vec<(&OrientedEdge, Boundary)>> {
         .collect()
 }
 
+/// The one edge loop of `face` with each use's side of the box of `sheet`, the face's one-face
+/// sheet ([`face_sheet`], or that sheet moved: it lists its edges in the same order). A planar
+/// face's sheet is the Coons spline of its edges, on parameters of its own, and lists its edges in
+/// the face's order (the kernel's `editable_sheet`): each use takes the side of the sheet's use at
+/// its place in the loop. Any other face's sheet is on the face's own surface's parameters
+/// (its exact NURBS form, or the spline itself), so each use keeps its own side ([`sided_loop`]).
+///
+/// # Errors
+/// As [`sided_loop`]; [`Error::Unsupported`] for a planar face whose loop and its sheet's differ
+/// in length.
+fn sheet_sided_loop<'a>(face: &'a Face, sheet: &Face) -> Result<Vec<(&'a OrientedEdge, Boundary)>> {
+    if !planar(face) {
+        return sided_loop(face);
+    }
+    let [Loop::Edges { edges }] = face.loops.as_slice() else {
+        return Err(Error::Unsupported("a face with holes"));
+    };
+    let on_sheet = sided_loop(sheet)?;
+    if on_sheet.len() != edges.len() {
+        return Err(Error::Unsupported(
+            "the moved face's sides differ from the face's",
+        ));
+    }
+    Ok(edges
+        .iter()
+        .zip(on_sheet)
+        .map(|(e, (_, s))| (e, s))
+        .collect())
+}
+
 /// Whether control point `(i, j)` of a `rows` by `cols` net lies on the box side `side`'s
 /// boundary row (the row its side's edge is the curve of).
 fn on_side(side: Boundary, (i, j): (usize, usize), rows: usize, cols: usize) -> bool {
@@ -274,21 +498,308 @@ fn on_side(side: Boundary, (i, j): (usize, usize), rows: usize, cols: usize) -> 
     }
 }
 
+/// One control point of a body: its face's record index and its `(row, column)` (u index, v
+/// index) in that face's net ([`face_net`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FacePoint {
+    /// The face's record index.
+    pub face: usize,
+    /// The point's u index.
+    pub row: usize,
+    /// The point's v index.
+    pub column: usize,
+}
+
+/// An edge two faces on B-spline surfaces share ([`tied_points`]), with the control points along
+/// it that are one point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TiedEdge {
+    /// The edge's record index.
+    pub edge: usize,
+    /// Its two faces' record indices, in the order of the edge's uses.
+    pub faces: [usize; 2],
+    /// Each point of the first face's row along the edge with its twin on the second face's, in
+    /// the order of the first face's row; or why the two rows are not one curve's control
+    /// polygon (the kernel's [`SeamMismatch`]), so an edit of a point on the edge is refused.
+    pub ties: std::result::Result<Vec<[FacePoint; 2]>, SeamMismatch>,
+}
+
+/// A face of a body as a net edit reads it: its surface (its net's) and the side of its box each
+/// edge it uses runs along, by record edge index.
+struct NetFace {
+    surface: NurbSurface,
+    sides: Vec<(usize, Boundary)>,
+}
+
+impl NetFace {
+    /// The net's rows (u indices) and columns (v indices).
+    fn dims(&self) -> (usize, usize) {
+        (
+            self.surface.n().saturating_add(1),
+            self.surface.m().saturating_add(1),
+        )
+    }
+
+    /// The side of the face's box edge `edge` runs along.
+    fn side(&self, edge: usize) -> Option<Boundary> {
+        self.sides
+            .iter()
+            .find(|&&(e, _)| e == edge)
+            .map(|&(_, s)| s)
+    }
+}
+
+/// The record edge index of each use of a loop with the side of its box it runs along
+/// ([`sided_loop`], [`sheet_sided_loop`]).
+///
+/// # Errors
+/// [`Error::Argument`] for an edge index past `usize`.
+fn edge_sides(sided: Vec<(&OrientedEdge, Boundary)>) -> Result<Vec<(usize, Boundary)>> {
+    sided
+        .into_iter()
+        .map(|(u, s)| Ok((usize::try_from(u.edge).map_err(|_| Error::Argument)?, s)))
+        .collect()
+}
+
+/// Face `face` of `body` as a [`NetFace`] when it is on a B-spline surface and untrimmed (as
+/// [`untrimmed`] decides: its surface's whole box); `None` for a face on another surface or a
+/// trimmed one, which has no net to tie.
+///
+/// # Errors
+/// [`Error::Argument`] for a face past the record's list or knots that do not fit its net.
+fn spline_face(body: &Brep, face: usize) -> Result<Option<NetFace>> {
+    let f = body.faces.get(face).ok_or(Error::Argument)?;
+    let spline = matches!(
+        f.surface,
+        Surface::Spline { .. } | Surface::RationalSpline { .. }
+    ) && f.nurbs.is_none();
+    if !spline {
+        return Ok(None);
+    }
+    let ((u, v), net) = match untrimmed_face(f) {
+        Ok(found) => found,
+        Err(Error::Unsupported(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(NetFace {
+        surface: kernel_surface(u, v, net)?,
+        sides: edge_sides(sided_loop(f)?)?,
+    }))
+}
+
+/// Every face of `body` that is a [`NetFace`], by record index.
+///
+/// # Errors
+/// As [`spline_face`].
+fn net_faces(body: &Brep) -> Result<BTreeMap<usize, NetFace>> {
+    let mut faces = BTreeMap::new();
+    for face in 0..body.faces.len() {
+        if let Some(f) = spline_face(body, face)? {
+            faces.insert(face, f);
+        }
+    }
+    Ok(faces)
+}
+
+/// An edge two net faces share: its record index, its faces (in the order of its uses) and the
+/// kernel's twins of their rows along it.
+struct SeamEdge {
+    edge: usize,
+    faces: [usize; 2],
+    seam: Seam,
+}
+
+/// The edges of `body` used once each by two different faces of `faces`, with the kernel's
+/// twins of the two faces' rows along each ([`seam_twins`]) within the edge's tolerance (the
+/// body's, or the larger one the sewing gave the edge).
+///
+/// # Errors
+/// [`Error::Argument`] for a face index past `usize`; the kernel's status.
+fn seam_edges(body: &Brep, faces: &BTreeMap<usize, NetFace>) -> Result<Vec<SeamEdge>> {
+    let mut seams = Vec::new();
+    for (edge, e) in body.edges.iter().enumerate() {
+        let [a, b] = e.uses.as_slice() else {
+            continue;
+        };
+        let fa = usize::try_from(a.face).map_err(|_| Error::Argument)?;
+        let fb = usize::try_from(b.face).map_err(|_| Error::Argument)?;
+        if fa == fb {
+            continue;
+        }
+        let (Some(na), Some(nb)) = (faces.get(&fa), faces.get(&fb)) else {
+            continue;
+        };
+        let (Some(sa), Some(sb)) = (na.side(edge), nb.side(edge)) else {
+            continue;
+        };
+        let tol = body.tolerance.max(e.tolerance);
+        let seam = seam_twins(&na.surface, sa, &nb.surface, sb, tol).map_err(status)?;
+        seams.push(SeamEdge {
+            edge,
+            faces: [fa, fb],
+            seam,
+        });
+    }
+    Ok(seams)
+}
+
+/// The control points of the body record `body` that are one point across its edges: for each
+/// edge two untrimmed faces on B-spline surfaces share, each point of the first face's boundary
+/// row along it with its twin on the second's ([`TiedEdge`]), as the kernel pairs them
+/// ([`seam_twins`]: the rows of one degree, on one knot vector up to the map between their
+/// parameters, their points within the edge's tolerance). An edge whose rows are not one curve's
+/// is listed with why. A client draws and picks each pair as one point; [`move_face_cvs`] and
+/// [`move_face_net`] move them together. A face's own ties (a closed surface's seam, a pole) are
+/// its [`Net::ties`].
+///
+/// # Errors
+/// [`Error::Argument`] for knots that do not fit a face's net; the kernel's status.
+pub fn tied_points(body: &Brep) -> Result<Vec<TiedEdge>> {
+    let faces = net_faces(body)?;
+    Ok(seam_edges(body, &faces)?
+        .into_iter()
+        .map(|s| {
+            let [fa, fb] = s.faces;
+            let at = |face: usize, (row, column): (usize, usize)| FacePoint { face, row, column };
+            TiedEdge {
+                edge: s.edge,
+                faces: s.faces,
+                ties: match s.seam {
+                    Seam::Tied(pairs) => Ok(pairs
+                        .into_iter()
+                        .map(|(a, b)| [at(fa, a), at(fb, b)])
+                        .collect()),
+                    Seam::Mismatched(why) => Err(why),
+                },
+            }
+        })
+        .collect())
+}
+
+/// Where control points move, by face (record index), then point (`(row, column)`).
+type Moves = BTreeMap<usize, BTreeMap<(usize, usize), [f64; 3]>>;
+
+/// Every control point of `body` tied to one of `seeds` (points of its faces, each with where it
+/// moves to), with where it moves: its seed's position. Ties are a face's own ([`Net::ties`])
+/// and the twins across each edge two of `faces` share ([`seam_edges`]), followed point to point
+/// until none is left. By face, then point.
+///
+/// # Errors
+/// [`Error::SeamMismatch`] naming the edge for a moving point on an edge whose two faces' rows
+/// are not one curve's (decided before anything moves); the kernel's status.
+fn follow(
+    body: &Brep,
+    faces: &BTreeMap<usize, NetFace>,
+    seeds: Vec<(FacePoint, [f64; 3])>,
+) -> Result<Moves> {
+    let seams = seam_edges(body, faces)?;
+    let mut own: BTreeMap<usize, Vec<Vec<(usize, usize)>>> = BTreeMap::new();
+    let mut moved: BTreeMap<FacePoint, [f64; 3]> = BTreeMap::new();
+    let mut todo = seeds;
+    while let Some((p, to)) = todo.pop() {
+        if moved.contains_key(&p) {
+            continue;
+        }
+        moved.insert(p, to);
+        let Some(nf) = faces.get(&p.face) else {
+            continue;
+        };
+        let here = (p.row, p.column);
+        let group = match own.entry(p.face) {
+            Entry::Occupied(t) => tied(t.get(), here),
+            Entry::Vacant(slot) => {
+                tied(slot.insert(net_of(&nf.surface, body.tolerance)?.ties), here)
+            }
+        };
+        for (row, column) in group {
+            todo.push((
+                FacePoint {
+                    face: p.face,
+                    row,
+                    column,
+                },
+                to,
+            ));
+        }
+        let (rows, cols) = nf.dims();
+        for s in &seams {
+            let [fa, fb] = s.faces;
+            let first = fa == p.face;
+            if !first && fb != p.face {
+                continue;
+            }
+            if !nf
+                .side(s.edge)
+                .is_some_and(|side| on_side(side, here, rows, cols))
+            {
+                continue;
+            }
+            let pairs = match &s.seam {
+                Seam::Tied(pairs) => pairs,
+                Seam::Mismatched(why) => {
+                    return Err(Error::SeamMismatch {
+                        edge: s.edge,
+                        why: *why,
+                    })
+                }
+            };
+            for &(a, b) in pairs {
+                let (mine, (row, column), face) = if first { (a, b, fb) } else { (b, a, fa) };
+                if mine == here {
+                    todo.push((FacePoint { face, row, column }, to));
+                }
+            }
+        }
+    }
+    let mut by_face = Moves::new();
+    for (p, to) in moved {
+        by_face
+            .entry(p.face)
+            .or_default()
+            .insert((p.row, p.column), to);
+    }
+    Ok(by_face)
+}
+
+/// The sides of a `rows` by `cols` net's box whose boundary rows hold one of `points`.
+fn sides_holding(points: &[(usize, usize)], rows: usize, cols: usize) -> Vec<Boundary> {
+    [
+        Boundary::Left,
+        Boundary::Right,
+        Boundary::Bottom,
+        Boundary::Top,
+    ]
+    .into_iter()
+    .filter(|&side| points.iter().any(|&p| on_side(side, p, rows, cols)))
+    .collect()
+}
+
 /// The body record `body` with face `face`'s control points `moves` moved as [`move_cvs`] moves
 /// a sheet's (`((i, j), to)`, the points tied to each moving with it): the face's surface the
 /// moved one, every edge on a side whose boundary row moved the moved surface's edge there, and
 /// each other face using such an edge given its pcurves again on its own surface. The record's
 /// faces, edges and vertices stay where they are and each face's loops keep their uses, so a
-/// client's face and edge indices stay valid. The kernel makes the moved surface, its edges and
-/// every pcurve; ops only puts them into the record.
+/// client's face and edge indices stay valid. The kernel makes the moved surfaces, their edges
+/// and every pcurve; ops only puts them into the record.
 ///
-/// A neighbour of a moved edge is kept on its surface: a planar one takes the edge while it stays
-/// in its plane (within the body's tolerance); one on a curved surface is not rebuilt yet.
+/// A neighbour of a moved edge follows it by its kind:
+/// - **On a B-spline surface** (untrimmed, its whole box): the points of its row along the edge
+///   that are one with the moved points ([`tied_points`]) move to the same places, and so on
+///   across its other edges, so every seam stays shut: the two faces' rows are one curve's
+///   before and after, and the edge stays one edge of both. Where the rows are not one curve's
+///   (another degree, other knots), the edit is refused naming the edge
+///   ([`Error::SeamMismatch`]); nothing is rebuilt to make them so.
+/// - **Planar:** it takes the edge while the edge stays in its plane (within the body's
+///   tolerance). A line between two planar faces that a moved vertex ends (a box's edge at a
+///   corner moved along it) runs on to the vertex.
+/// - **On another curved surface:** not rebuilt yet.
 ///
 /// # Errors
-/// As [`face_sheet`] and [`move_cvs`]; [`Error::Unsupported`] for a moved edge that leaves the
-/// plane of a face it bounds, a moved edge on a face that is not planar, or a face with holes;
-/// [`Error::Record`] for a result the kernel refuses; the kernel's status.
+/// As [`face_sheet`] and [`move_cvs`]; [`Error::SeamMismatch`] for a moved point on a seam whose
+/// rows are not one curve's; [`Error::Unsupported`] for a moved edge that leaves the plane of a
+/// face it bounds, a moved edge on a face that is not planar or a spline face with a net, or a
+/// face with holes; [`Error::EdgeLeftBehind`] for an edge a moved vertex ends that cannot follow
+/// it; [`Error::Record`] for a result the kernel refuses; the kernel's status.
 pub fn move_face_cvs(
     body: &Brep,
     face: usize,
@@ -301,15 +812,18 @@ pub fn move_face_cvs(
     for &(p, _) in moves {
         picked.extend(tied(&net.ties, p));
     }
-    splice(body, face, &moved, |side| {
-        picked.iter().any(|&p| on_side(side, p, net.rows, net.cols))
-    })
+    follow_and_splice(body, face, &sheet, moved, &picked)
 }
 
 /// The body record `body` with face `face`'s picked control points moved by `delta` (and with a
 /// `falloff` the points around them by their weight of it), as [`move_net`] moves a sheet's, and
 /// the edges and faces about it rebuilt as [`move_face_cvs`] rebuilds them: an edge moves where a
-/// point of its boundary row moves by any weight.
+/// point of its boundary row moves by any weight, and a spline neighbour's tied points move with
+/// their twins.
+///
+/// The falloff does not cross a seam yet: a spline neighbour's seam row follows its twins, but
+/// its inner rows take no weight of the falloff, so the seam stays shut but its tangency is not
+/// kept (a smooth edit up to a seam creases there on the neighbour's side).
 ///
 /// # Errors
 /// As [`move_face_cvs`] and [`move_net`].
@@ -336,77 +850,190 @@ pub fn move_face_net(
             }
         }
     }
-    splice(body, face, &moved, |side| {
-        picked.iter().any(|&p| on_side(side, p, net.rows, net.cols))
-    })
+    follow_and_splice(body, face, &sheet, moved, &picked)
 }
 
-/// [`move_face_cvs`]'s record: face `face` of `body` on the surface of the one-face sheet
-/// `moved` (its sheet, its edges on the same sides of the box), the edges on the sides
-/// `changed` says moved taken from `moved`, the faces they bound given their pcurves again.
-fn splice(
+/// One face's part of an edit: the face, its one-face sheet moved, the points of its net that
+/// moved and the net's rows and columns.
+struct Edit {
+    face: usize,
+    moved: Brep,
+    points: Vec<(usize, usize)>,
+    dims: (usize, usize),
+}
+
+impl Edit {
+    /// The sides of the face's box whose boundary rows moved.
+    fn changed(&self) -> Vec<Boundary> {
+        let (rows, cols) = self.dims;
+        sides_holding(&self.points, rows, cols)
+    }
+
+    /// Whether the corner of the face's box where sides `a` and `b` meet moved (its net's corner
+    /// point did); `false` for two sides that do not meet.
+    fn corner_moved(&self, a: Boundary, b: Boundary) -> bool {
+        let (rows, cols) = self.dims;
+        let (last_i, last_j) = (rows.saturating_sub(1), cols.saturating_sub(1));
+        let i = |s: Boundary| match s {
+            Boundary::Left => Some(0),
+            Boundary::Right => Some(last_i),
+            Boundary::Bottom | Boundary::Top => None,
+        };
+        let j = |s: Boundary| match s {
+            Boundary::Bottom => Some(0),
+            Boundary::Top => Some(last_j),
+            Boundary::Left | Boundary::Right => None,
+        };
+        let corner = i(a).or_else(|| i(b)).zip(j(a).or_else(|| j(b)));
+        corner.is_some_and(|c| self.points.contains(&c))
+    }
+}
+
+/// [`move_face_cvs`]'s and [`move_face_net`]'s record: face `face` of `body` (whose one-face
+/// sheet is `sheet`) on the surface of `moved` (that sheet with the points `picked` moved), its
+/// spline neighbours' tied points moved with them ([`follow`]), and every moved face spliced in.
+fn follow_and_splice(
     body: &Brep,
     face: usize,
-    moved: &Brep,
-    changed: impl Fn(Boundary) -> bool,
+    sheet: &Brep,
+    moved: Brep,
+    picked: &[(usize, usize)],
 ) -> Result<Brep> {
-    let tol = body.tolerance;
-    let [new_face] = moved.faces.as_slice() else {
+    let after = control_net(&moved)?;
+    let mut seeds = Vec::new();
+    for &(row, column) in picked {
+        let to = row
+            .checked_mul(after.cols)
+            .and_then(|r| r.checked_add(column))
+            .and_then(|n| after.points.get(n))
+            .ok_or(Error::Argument)?;
+        seeds.push((FacePoint { face, row, column }, *to));
+    }
+    let mut faces = net_faces(body)?;
+    let ((u, v), net) = untrimmed(sheet)?;
+    let old_face = body.faces.get(face).ok_or(Error::Argument)?;
+    let [sheet_face] = sheet.faces.as_slice() else {
         return Err(Error::Argument);
     };
-    let old_face = body.faces.get(face).ok_or(Error::Argument)?;
-    let old_loop = sided_loop(old_face)?;
-    let new_loop = sided_loop(new_face)?;
+    faces.insert(
+        face,
+        NetFace {
+            surface: kernel_surface(u, v, net)?,
+            sides: edge_sides(sheet_sided_loop(old_face, sheet_face)?)?,
+        },
+    );
+    let mut moves = follow(body, &faces, seeds)?;
+    let mut edits = Vec::new();
+    // the edited face first; moved again where a seam ties more of its points to the moved ones
+    let mine = moves.remove(&face).unwrap_or_default();
+    let more: Vec<((usize, usize), [f64; 3])> = mine
+        .iter()
+        .filter(|(p, _)| !picked.contains(p))
+        .map(|(&p, &to)| (p, to))
+        .collect();
+    let moved = if more.is_empty() {
+        moved
+    } else {
+        move_cvs(&moved, &more)?
+    };
+    edits.push(Edit {
+        face,
+        moved,
+        points: mine.keys().copied().collect(),
+        dims: (after.rows, after.cols),
+    });
+    for (g, points) in moves {
+        let Some(dims) = faces.get(&g).map(NetFace::dims) else {
+            continue;
+        };
+        let list: Vec<((usize, usize), [f64; 3])> =
+            points.iter().map(|(&p, &to)| (p, to)).collect();
+        edits.push(Edit {
+            face: g,
+            moved: move_cvs(&face_sheet(body, g)?, &list)?,
+            points: points.into_keys().collect(),
+            dims,
+        });
+    }
+    splice(body, &edits)
+}
+
+/// Whether `f` lies on a plane as the record holds it (no separate NURBS form).
+fn planar(f: &Face) -> bool {
+    matches!(
+        f.surface,
+        Surface::Plane { .. } | Surface::PlaneThrough { .. }
+    ) && f.nurbs.is_none()
+}
+
+/// [`follow_and_splice`]'s record: each edit's face of `body` on the surface of its moved
+/// one-face sheet (its edges on the same sides of the box), the edges on the sides `changed` says
+/// moved taken from the first edit's sheet that has them, each line between planar faces that a
+/// moved vertex ends run on to it, and every face such an edge bounds given its pcurves again.
+fn splice(body: &Brep, edits: &[Edit]) -> Result<Brep> {
+    let tol = body.tolerance;
     let mut out = body.clone();
-    // the moved edges, by their record index, with whether their direction turns over
-    let mut moved_edges: Vec<(usize, bool)> = Vec::new();
-    for (old_use, side) in &old_loop {
-        if !changed(*side) {
-            continue;
-        }
-        let (new_use, _) = new_loop
-            .iter()
-            .find(|(_, s)| s == side)
-            .ok_or(Error::Unsupported(
-                "the moved face's sides differ from the face's",
-            ))?;
-        let e = usize::try_from(old_use.edge).map_err(|_| Error::Argument)?;
-        if moved_edges.iter().any(|&(m, _)| m == e) {
-            continue;
-        }
-        let ne = usize::try_from(new_use.edge).map_err(|_| Error::Argument)?;
-        let src = moved.edges.get(ne).ok_or(Error::Argument)?;
-        // the loop runs round the face the same way on both surfaces, so the edge turns over
-        // where the two uses on one side run opposite ways
-        let turned = new_use.forward != old_use.forward;
-        let dst = out.edges.get_mut(e).ok_or(Error::Argument)?;
-        dst.curve = src.curve.clone();
-        dst.nurbs.clone_from(&src.nurbs);
-        dst.interval = src.interval;
-        dst.tolerance = dst.tolerance.max(src.tolerance);
-        if turned {
-            dst.vertices.swap(0, 1);
-        }
-        // the vertices where the moved edge has them
-        let [a, b] = dst.vertices;
-        let [sa, sb] = src.vertices;
-        for (v, sv) in [(a, sa), (b, sb)] {
-            let point = moved
-                .vertices
-                .get(usize::try_from(sv).map_err(|_| Error::Argument)?)
-                .ok_or(Error::Argument)?
-                .point;
-            if let Some(x) = usize::try_from(v)
-                .ok()
-                .and_then(|v| out.vertices.get_mut(v))
-            {
-                x.point = point;
+    // the moved edges, by their record index, with whether their direction turns over and the
+    // edit whose sheet gives them
+    let mut moved_edges: Vec<(usize, bool, usize)> = Vec::new();
+    for (x, edit) in edits.iter().enumerate() {
+        let [new_face] = edit.moved.faces.as_slice() else {
+            return Err(Error::Argument);
+        };
+        let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
+        let old_loop = sheet_sided_loop(old_face, new_face)?;
+        let new_loop = sided_loop(new_face)?;
+        let changed = edit.changed();
+        for (old_use, side) in &old_loop {
+            if !changed.contains(side) {
+                continue;
             }
+            let (new_use, _) =
+                new_loop
+                    .iter()
+                    .find(|(_, s)| s == side)
+                    .ok_or(Error::Unsupported(
+                        "the moved face's sides differ from the face's",
+                    ))?;
+            let e = usize::try_from(old_use.edge).map_err(|_| Error::Argument)?;
+            if moved_edges.iter().any(|&(m, _, _)| m == e) {
+                continue;
+            }
+            let ne = usize::try_from(new_use.edge).map_err(|_| Error::Argument)?;
+            let src = edit.moved.edges.get(ne).ok_or(Error::Argument)?;
+            // the loop runs round the face the same way on both surfaces, so the edge turns over
+            // where the two uses on one side run opposite ways
+            let turned = new_use.forward != old_use.forward;
+            let dst = out.edges.get_mut(e).ok_or(Error::Argument)?;
+            dst.curve = src.curve.clone();
+            dst.nurbs.clone_from(&src.nurbs);
+            dst.interval = src.interval;
+            dst.tolerance = dst.tolerance.max(src.tolerance);
+            if turned {
+                dst.vertices.swap(0, 1);
+            }
+            // the vertices where the moved edge has them
+            let [a, b] = dst.vertices;
+            let [sa, sb] = src.vertices;
+            for (v, sv) in [(a, sa), (b, sb)] {
+                let point = edit
+                    .moved
+                    .vertices
+                    .get(usize::try_from(sv).map_err(|_| Error::Argument)?)
+                    .ok_or(Error::Argument)?
+                    .point;
+                if let Some(x) = usize::try_from(v)
+                    .ok()
+                    .and_then(|v| out.vertices.get_mut(v))
+                {
+                    x.point = point;
+                }
+            }
+            moved_edges.push((e, turned, x));
         }
-        moved_edges.push((e, turned));
     }
     // every use of a turned edge runs the other way along it
-    for &(e, turned) in &moved_edges {
+    for &(e, turned, _) in &moved_edges {
         if !turned {
             continue;
         }
@@ -422,42 +1049,108 @@ fn splice(
             }
         }
     }
-    // the edited face on the moved surface: the use of each moved edge the moved sheet's pcurve
-    // on its side (exact: the edge is the sheet's, and runs the same way now), every other made
-    // again on the surface (a kept edge has its own parameter, not the sheet's)
-    let mut exact = Vec::new();
-    {
-        let f = out.faces.get_mut(face).ok_or(Error::Argument)?;
+    // each edited face on its moved surface: the use of each edge its own sheet gave the sheet's
+    // pcurve on its side (exact: the edge is the sheet's, and runs the same way now), every other
+    // made again on the surface (a kept edge, or one another face's sheet gave, has its own
+    // parameter, not this sheet's)
+    let mut exact: Vec<Vec<usize>> = Vec::new();
+    for (x, edit) in edits.iter().enumerate() {
+        let [new_face] = edit.moved.faces.as_slice() else {
+            return Err(Error::Argument);
+        };
+        let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
+        let old_loop = sheet_sided_loop(old_face, new_face)?;
+        let new_loop = sided_loop(new_face)?;
+        let mut kept = Vec::new();
+        let f = out.faces.get_mut(edit.face).ok_or(Error::Argument)?;
         f.surface = new_face.surface.clone();
         f.nurbs.clone_from(&new_face.nurbs);
         f.domain = new_face.domain;
         if let Some(Loop::Edges { edges }) = f.loops.first_mut() {
             for (p, (u, (_, side))) in edges.iter_mut().zip(&old_loop).enumerate() {
-                let moved_here = moved_edges
+                let given_here = moved_edges
                     .iter()
-                    .any(|&(e, _)| usize::try_from(u.edge).is_ok_and(|x| x == e));
+                    .any(|&(e, _, by)| by == x && usize::try_from(u.edge).is_ok_and(|i| i == e));
                 let same = new_loop
                     .iter()
-                    .find(|(n, s)| moved_here && s == side && n.forward == u.forward);
+                    .find(|(n, s)| given_here && s == side && n.forward == u.forward);
                 if let Some((n, _)) = same {
                     u.pcurve = n.pcurve.clone();
-                    exact.push(p);
+                    kept.push(p);
                 }
             }
         }
+        exact.push(kept);
     }
-    let mut refit = vec![face];
-    for &(e, _) in &moved_edges {
+    let edited: Vec<usize> = edits.iter().map(|e| e.face).collect();
+    let mut moved_set: Vec<usize> = moved_edges.iter().map(|&(e, _, _)| e).collect();
+    // the vertices that moved: each where two sides of an edited face's box meet at a corner
+    // point of its net that moved (decided from the net, not from the vertices' coordinates,
+    // which the moved sheets give again to rounding)
+    let mut shifted: Vec<u32> = Vec::new();
+    for edit in edits {
+        let [new_face] = edit.moved.faces.as_slice() else {
+            return Err(Error::Argument);
+        };
+        let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
+        let old_loop = sheet_sided_loop(old_face, new_face)?;
+        for ((u, a), (_, b)) in old_loop.iter().zip(old_loop.iter().cycle().skip(1)) {
+            if a == b || !edit.corner_moved(*a, *b) {
+                continue;
+            }
+            let e = usize::try_from(u.edge)
+                .ok()
+                .and_then(|e| body.edges.get(e))
+                .ok_or(Error::Argument)?;
+            let [start, end] = e.vertices;
+            shifted.push(if u.forward { end } else { start });
+        }
+    }
+    // each other edge a moved vertex ends: a line between planar faces runs on to it (the planes
+    // hold both its ends, so they hold the line between them); any other is left behind
+    let mut followed = Vec::new();
+    for (i, (was, e)) in body.edges.iter().zip(&out.edges).enumerate() {
+        if moved_set.contains(&i) {
+            continue;
+        }
+        if !was.vertices.iter().any(|v| shifted.contains(v)) {
+            continue;
+        }
+        let between_planes = e.uses.iter().all(|u| {
+            usize::try_from(u.face)
+                .is_ok_and(|n| !edited.contains(&n) && out.faces.get(n).is_some_and(planar))
+        });
+        if !(between_planes && e.nurbs.is_none() && matches!(e.curve, Curve::Line { .. })) {
+            return Err(Error::EdgeLeftBehind { edge: i });
+        }
+        followed.push(i);
+    }
+    for &i in &followed {
+        let ends = out
+            .edges
+            .get(i)
+            .map(|e| e.vertices)
+            .ok_or(Error::Argument)?;
+        let [start, end] = ends.map(|v| {
+            usize::try_from(v)
+                .ok()
+                .and_then(|v| out.vertices.get(v))
+                .map(|x| x.point)
+        });
+        let (Some(start), Some(end)) = (start, end) else {
+            return Err(Error::Argument);
+        };
+        let e = out.edges.get_mut(i).ok_or(Error::Argument)?;
+        e.curve = Curve::Line { start, end };
+        e.interval = [0.0, 1.0];
+    }
+    moved_set.extend(followed);
+    let mut refit = edited.clone();
+    for &e in &moved_set {
         for r in out.edges.get(e).map(|x| x.uses.clone()).unwrap_or_default() {
             let n = usize::try_from(r.face).map_err(|_| Error::Argument)?;
             if !refit.contains(&n) {
-                let planar = out.faces.get(n).is_some_and(|f| {
-                    matches!(
-                        f.surface,
-                        Surface::Plane { .. } | Surface::PlaneThrough { .. }
-                    ) && f.nurbs.is_none()
-                });
-                if !planar {
+                if !out.faces.get(n).is_some_and(planar) {
                     return Err(Error::Unsupported(
                         "a moved edge bounds a face that is not planar, which is not rebuilt yet",
                     ));
@@ -466,10 +1159,10 @@ fn splice(
             }
         }
     }
-    let moved_set: Vec<usize> = moved_edges.iter().map(|&(e, _)| e).collect();
     for &n in &refit {
-        let kept = if n == face { exact.as_slice() } else { &[] };
-        let pcurves = face_pcurves(&out, n, &moved_set, tol, n == face, kept)?;
+        let at = edited.iter().position(|&f| f == n);
+        let kept = at.and_then(|x| exact.get(x)).map_or(&[][..], Vec::as_slice);
+        let pcurves = face_pcurves(&out, n, &moved_set, tol, at.is_some(), kept)?;
         let f = out.faces.get_mut(n).ok_or(Error::Argument)?;
         for (l, ps) in f.loops.iter_mut().zip(pcurves) {
             if let Loop::Edges { edges } = l {
@@ -480,7 +1173,11 @@ fn splice(
         }
     }
     // each rebuilt neighbour's box around its new loops, the kernel's
-    let neighbours: Vec<usize> = refit.iter().copied().filter(|&n| n != face).collect();
+    let neighbours: Vec<usize> = refit
+        .iter()
+        .copied()
+        .filter(|n| !edited.contains(n))
+        .collect();
     if !neighbours.is_empty() {
         let (kb, order) = Body::from_record(&out, true)?;
         for n in neighbours {
@@ -1106,6 +1803,16 @@ pub(crate) fn untrimmed(sheet: &Brep) -> Result<((&[f64], &[f64]), RecordNet<'_>
     let [face] = sheet.faces.as_slice() else {
         return Err(Error::Argument);
     };
+    untrimmed_face(face)
+}
+
+/// The knots `(u, v)` and net of `face`, when it is untrimmed, as [`untrimmed`] decides it for
+/// a one-face sheet.
+///
+/// # Errors
+/// As [`untrimmed`].
+#[allow(clippy::type_complexity)]
+fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
     let (u_knots, v_knots, net) = match (&face.surface, &face.nurbs) {
         (
             Surface::Spline {
@@ -1524,6 +2231,89 @@ mod tests {
         assert_eq!(
             control_net(&smaller),
             Err(Error::Unsupported("a trimmed face"))
+        );
+    }
+
+    /// A ruled sheet between two cubic Béziers reads as a 4 by 2 net (or 2 by 4: the kernel
+    /// picks which way u runs): degree 3 along the curves on the knots 0, 0, 0, 0, 1, 1, 1, 1
+    /// and degree 1 across them on 0, 0, 1, 1, both clamped, neither periodic, on the box
+    /// [0, 1] x [0, 1]; one face, untrimmed, polynomial, used by its shell.
+    #[test]
+    fn a_ruled_sheets_face_net_reports_its_knots_and_degrees() {
+        let s = sheet();
+        let read = face_surface_net(&s, 0, 1000).unwrap();
+        let net = &read.net;
+        let along_u = net.rows == 4;
+        assert_eq!(
+            (net.rows, net.cols),
+            if along_u { (4, 2) } else { (2, 4) },
+            "{net:?}"
+        );
+        let (cubic, linear) = (
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        if along_u {
+            assert_eq!(net.degree, [3, 1]);
+            assert_eq!(net.knots, [cubic, linear]);
+        } else {
+            assert_eq!(net.degree, [1, 3]);
+            assert_eq!(net.knots, [linear, cubic]);
+        }
+        assert_eq!(net.clamped, [true, true]);
+        assert_eq!(net.periodic, [false, false]);
+        assert_eq!(net.domain, [[0.0, 1.0], [0.0, 1.0]]);
+        assert!(net.weights.is_empty() && net.ties.is_empty(), "{net:?}");
+        assert!(!read.rational && !read.trimmed, "{read:?}");
+        assert!(read.same_sense.is_some(), "its shell uses it");
+        // the same net the edits read
+        let edit = control_net(&s).unwrap();
+        assert_eq!(*net, edit);
+    }
+
+    /// A trimmed face's net reads (its whole surface's), flagged trimmed; a face on a plane is
+    /// refused by its kind, a net past the cap by its size, a face past the list by its index;
+    /// a surface on periodic knots says so.
+    #[test]
+    fn a_face_net_reads_trimmed_faces_and_refuses_by_kind_and_size() {
+        let mut smaller = sheet();
+        smaller.faces[0].domain[0][1] *= 0.5;
+        let read = face_surface_net(&smaller, 0, 1000).unwrap();
+        assert!(read.trimmed);
+        assert_eq!(read.edit_refusal(), Some(NetRefusal::Trimmed));
+        assert_eq!(
+            face_surface_net(&sheet(), 0, 1000).unwrap().edit_refusal(),
+            None
+        );
+        assert_eq!(read.net, face_surface_net(&sheet(), 0, 1000).unwrap().net);
+        assert_eq!(
+            face_surface_net(&sheet(), 0, 7),
+            Err(NetRefusal::TooLarge { count: 8, max: 7 })
+        );
+        assert_eq!(
+            face_surface_net(&sheet(), 1, 1000),
+            Err(NetRefusal::NoFace { face: 1, faces: 1 })
+        );
+        let cube = crate::make_box([0.0; 3], [1.0, 2.0, 3.0])
+            .unwrap()
+            .to_record()
+            .unwrap()
+            .0;
+        assert_eq!(
+            face_surface_net(&cube, 0, 1000),
+            Err(NetRefusal::NotSpline { kind: "plane" })
+        );
+        let mut unclamped = bicubic();
+        let Surface::Spline { u_knots, .. } = &mut unclamped.faces[0].surface else {
+            panic!("a spline sheet")
+        };
+        *u_knots = vec![-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0];
+        let read = face_surface_net(&unclamped, 0, 1000).unwrap();
+        assert_eq!(read.edit_refusal(), Some(NetRefusal::Periodic));
+        let net = read.net;
+        assert_eq!(
+            (net.clamped, net.periodic, net.domain),
+            ([false, true], [true, false], [[0.0, 1.0], [0.0, 1.0]])
         );
     }
 }
