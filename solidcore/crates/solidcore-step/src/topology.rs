@@ -839,9 +839,10 @@ impl<'b, 'a> Builder<'b, 'a> {
         let tol = self.asm.tol;
         let reach = self.asm.stated.max(tol).max(self.vertex_tolerance(vs)?).max(self.vertex_tolerance(ve)?);
         let across = |why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})");
-        let (curve, interval) = match self.conic_left_by_loops(id, [*fa, *fb], [sa, sb], [ps, pe], reach).map_err(across)? {
-            Some(arc) => arc,
-            None => {
+        let (curve, interval) = match self.conic_left_by_loops(id, [*fa, *fb], [sa, sb], [ps, pe], reach) {
+            Ok(Some(arc)) => arc,
+            // Not proved: the kernel trace decides, as before.
+            Ok(None) | Err(_) => {
                 crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?.map_err(across)?
             }
         };
