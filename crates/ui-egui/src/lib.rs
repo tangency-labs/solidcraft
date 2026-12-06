@@ -2181,7 +2181,7 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
-        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() {
+        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
@@ -2888,6 +2888,9 @@ impl SolveApp {
                 {
                     self.home.add_recent(&p);
                     if matches!(id, "file.save" | "file.save_as") {
+                        if id == "file.save" {
+                            edit_in_place::on_file_saved(self, &p, &self.session.doc.clone());
+                        }
                         home::remember_session(&mut self.home, &self.session);
                         // Say where it went, as an export does (#8693), who signed it, and when
                         // an earlier signature is in the file but does not cover this save.
