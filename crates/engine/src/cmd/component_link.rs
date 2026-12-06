@@ -1448,9 +1448,14 @@ struct SelectedConfiguration {
 }
 
 fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
-    // A link that works its values out selects a row alone: its `parameters` are what it last
-    // gave, set by its drive (`parameters::link_bodies`), not values to open the design with.
-    let parameters = if parameters::drives(link) { None } else { LinkParameters::intern(&link.parameters) };
+    // The plain values alone: one the link works out is what it last gave, worked out again by
+    // its drive (`parameters::link_bodies`), not a value to open the design with.
+    let parameters = if parameters::drives(link) {
+        let plain = link.parameters.iter().filter(|(name, _)| parameters::works_out(link, name).is_none()).map(|(n, v)| (n.clone(), v.clone())).collect();
+        LinkParameters::intern(&plain)
+    } else {
+        LinkParameters::intern(&link.parameters)
+    };
     (link.configuration.is_some() || parameters.is_some()).then_some(SelectedConfiguration {
         row: link.configuration,
         identity: link.configuration_identity,
@@ -2222,6 +2227,8 @@ fn evaluate_parsed_design(
         Some((doc, model, _)) => (doc, Some(model)),
         None => (doc, saved),
     };
+    // Whether a link that works its values out is reading the design: its own links then follow.
+    let following = parameters::following();
     // A design a link built with values before is still open: the new values go on the design as
     // it was before the old ones, and only the features they change are built.
     let outside_before = READING.with(|reading| reading.borrow().outside);
@@ -2236,6 +2243,9 @@ fn evaluate_parsed_design(
         kept.session.refresh();
         if let Some(failed) = kept.session.model.results.iter().find_map(|r| r.error.clone()) {
             return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
+        }
+        if following {
+            parameters::follow_inside(&mut kept.session, &shown)?;
         }
         let read = read_part(source, bytes, configuration, &kept.session, &shown, structure, joints, kept.load_warnings.clone());
         keep_part(kept);
@@ -2305,8 +2315,16 @@ fn evaluate_parsed_design(
             }
         }
     }
+    if following {
+        parameters::follow_inside(&mut part, &shown)?;
+    }
     let read = read_part(source, bytes, configuration, &part, &shown, structure, joints, load_warnings.clone());
+    // A design in a configuration whose own links work their values out is not kept open:
+    // activating the row drove those links, reading their files as they were then, and the next
+    // values must meet those files as a new read activating the row would.
+    let activated_links = configuration.is_some_and(|c| c.row.is_some()) && part.doc.links.values().any(parameters::drives);
     if read.is_ok()
+        && !activated_links
         && let Some((file, selected)) = keeping
         && let Some(base) = base.take()
     {

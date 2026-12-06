@@ -48,7 +48,8 @@ pub enum Target {
 pub struct Row {
     pub name: String,
     pub unit: String,
-    /// Its value in the linked design, in its own unit, for showing.
+    /// Its value in the linked design, in its own unit, for showing: the plain value the link
+    /// gives it (`component.set_link_parameters`) when it gives one.
     pub design: String,
     /// The value this design would give it by name, for showing; `None` when it has no user
     /// parameter of that name and kind.
@@ -96,9 +97,11 @@ impl Form {
                     .filter_map(|p| {
                         let name = p["name"].as_str()?.to_string();
                         let unit = p["unit"].as_str().unwrap_or_default().to_string();
-                        let design = match p["display_value"].as_f64() {
-                            Some(v) => crate::dialogs_assembly::num(v, &unit).trim_end().to_string(),
-                            None => p["expression"].as_str().unwrap_or_default().to_string(),
+                        // A plain value the link gives it is the value its design has here.
+                        let design = match (p["given"].as_str(), p["display_value"].as_f64()) {
+                            (Some(given), _) => given.to_string(),
+                            (None, Some(v)) => crate::dialogs_assembly::num(v, &unit).trim_end().to_string(),
+                            (None, None) => p["expression"].as_str().unwrap_or_default().to_string(),
                         };
                         let here = p["here"].as_f64().map(|v| crate::dialogs_assembly::num(v, reported_unit(&unit)).trim_end().to_string());
                         let expression = set.and_then(|s| s.get(&name)).and_then(Value::as_str).unwrap_or_default().to_string();

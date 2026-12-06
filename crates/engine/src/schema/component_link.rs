@@ -835,6 +835,10 @@ pub struct DesignParameter {
     /// this design has no user parameter of that name and kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub here: Option<f64>,
+    /// The plain value the link gives it (`component.set_link_parameters`), as stored: absent
+    /// when the link gives none, or works its value out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<String>,
 }
 
 /// What `component.design_parameters` returns.

@@ -38,14 +38,10 @@ use serde_json::{Value, json};
 use solidcraft_doc::DesignLink;
 use solidcraft_doc::expr::{self, Kind};
 
-use super::{Linked, SelectedConfiguration, component_key, digest, inherit_properties, read_linked, reply, selected_configuration, session_bodies};
+use super::{Linked, SelectedConfiguration, component_key, digest, inherit_properties, read_linked, reply, selected_configuration};
 use crate::params::bad;
 use crate::schema::component_link::{DesignParameter, DesignParametersResult, LinkParametersResult, LinkedParameter};
 use crate::{EngineError, Result, Session};
-
-/// Linked designs kept open, each as last evaluated, oldest first out.
-static SOURCES: Mutex<Vec<Source>> = Mutex::new(Vec::new());
-const SOURCES_SIZE: usize = 6;
 
 /// How deep linked designs may drive the designs they link in turn: each level is a design
 /// evaluated inside the one above it, on this thread's stack.
@@ -80,24 +76,6 @@ thread_local! {
     static LINK_READS: RefCell<Option<solidcraft_io::vfs::PathScope>> = const { RefCell::new(None) };
 }
 
-/// A linked design kept open.
-struct Source {
-    file: PathBuf,
-    /// [`digest`] of the file's bytes it was opened from.
-    bytes: u64,
-    configuration: Option<SelectedConfiguration>,
-    validation: solidcraft_kernel::Validation,
-    session: Session,
-    /// The design's own expression of each parameter a link has set in this session.
-    original: BTreeMap<String, String>,
-    /// The design as its file holds it (before its configuration is activated), for a design
-    /// whose rules switch features' suppression ([`switches_suppression`]) or whose own links are
-    /// driven: each drive after the first starts from it ([`reset_source`]).
-    saved: Option<std::sync::Arc<solidcraft_doc::Document>>,
-    /// Whether a drive has used it since it was opened.
-    driven: bool,
-}
-
 /// What driving a linked design gave.
 enum Drove {
     /// Its bodies with the values given, the value each parameter was given, and the design's
@@ -109,11 +87,14 @@ enum Drove {
 }
 
 thread_local! {
-    /// The next drive on this thread also gives the design's images as it leaves them
-    /// ([`link_bodies_with_images`]); the drive takes the flag, so a design inside does not.
-    static WANT_IMAGES: Cell<bool> = const { Cell::new(false) };
-    /// Those images, from the evaluation that made the bodies.
-    static DRIVEN_IMAGES: RefCell<Option<super::LinkedImages>> = const { RefCell::new(None) };
+    /// The design the next read on this thread opens is driven by a link: once it has its
+    /// values, its own links follow them ([`follow_inside`]). The read takes the flag, so a
+    /// design it reads inside for a link that passes nothing does not.
+    static FOLLOWING: Cell<bool> = const { Cell::new(false) };
+    /// The links inside that design that kept their bodies, when that failed the read.
+    static INSIDE_KEPT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// What else the links inside that design said as they followed.
+    static INSIDE_SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The components the value edits on this thread drove since the last call, and the warnings
@@ -303,21 +284,6 @@ impl Drop for Nested {
     }
 }
 
-fn take_source(file: &Path, bytes: u64, configuration: Option<SelectedConfiguration>, validation: solidcraft_kernel::Validation) -> Option<Source> {
-    let mut sources = SOURCES.lock().ok()?;
-    let at = sources.iter().position(|x| x.file == file && x.bytes == bytes && x.configuration == configuration && x.validation == validation)?;
-    Some(sources.remove(at))
-}
-
-fn put_source(source: Source) {
-    let Ok(mut sources) = SOURCES.lock() else { return };
-    sources.retain(|x| !(x.file == source.file && x.configuration == source.configuration && x.validation == source.validation));
-    if sources.len() >= SOURCES_SIZE {
-        sources.remove(0);
-    }
-    sources.push(source);
-}
-
 /// The design in `bytes` (the file at `file`), and with `geometry` the geometry it was saved
 /// with (left unread otherwise).
 fn read_document(file: &Path, bytes: &[u8], geometry: bool) -> Result<(solidcraft_doc::Document, Option<solidcraft_doc::SavedModel>)> {
@@ -332,28 +298,17 @@ fn read_document(file: &Path, bytes: &[u8], geometry: bool) -> Result<(solidcraf
     }
 }
 
-fn open_source(file: &Path, bytes: &[u8], configuration: Option<SelectedConfiguration>, validation: solidcraft_kernel::Validation) -> Result<Source> {
-    let shown = file.display().to_string();
-    let (doc, saved) = read_document(file, bytes, true)?;
-    if let Some(selected) = configuration
-        && let Some(row) = selected.row
-        && doc.configs.row_identity(row) != selected.identity
-    {
-        return Err(EngineError::Other(format!("{shown}: configuration `{row}` was replaced; select a configuration again")));
-    }
-    let mut session = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), validation);
-    // The design as its file holds it, before a configuration is activated: activating one
-    // drives the links inside, with their files as they are now ([`reset_source`]).
-    let saved = (switches_suppression(&session.doc) || session.doc.links.values().any(drives)).then(|| session.doc.clone());
-    if let Some(row) = configuration.and_then(|selected| selected.row) {
-        session.execute("config.activate", &json!({"row": row})).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
-    }
-    Ok(Source { file: file.to_path_buf(), bytes: digest(bytes), configuration, validation, session, original: BTreeMap::new(), saved, driven: false })
+/// Whether `param` is one a link can set: a number user parameter.
+fn settable(doc: &solidcraft_doc::Document, param: &solidcraft_doc::Param) -> bool {
+    !param.model && !solidcraft_doc::text_params::is_text_unit(&param.unit) && doc.text_param(&param.name).is_none()
 }
 
-/// The bodies of the design in `bytes` (the file at `file`) with the user parameters `link` sets
-/// worked out in `host`, and the value each was given. `strict` (the link's settings are being
-/// set): a kept parameter must be one the link could set.
+/// The linked design at `file` (`bytes`) with the values `link` gives it in `host`'s design:
+/// the values are worked out against the design's parameters, and the design is built with them
+/// as any link's values are (`design_bodies`: within the limits the design declares, on the
+/// design kept open from the last values when there is one). With them the design's own links
+/// follow ([`follow_inside`]). `strict` (the link's settings are being set): a kept parameter
+/// must be one the link could set.
 fn driven_bodies(
     file: &Path,
     bytes: &[u8],
@@ -362,102 +317,45 @@ fn driven_bodies(
     strict: bool,
     host: &Host,
     validation: solidcraft_kernel::Validation,
-) -> Result<Drove> {
-    // The row alone: the values a link works out are set below, from its expressions, and the
-    // values it last gave (the selection's `parameters`) are not what the design is opened with.
-    let configuration = configuration.filter(|c| c.row.is_some()).map(|c| SelectedConfiguration { parameters: None, ..c });
-    let images = WANT_IMAGES.with(|w| w.replace(false));
+) -> Result<(Drove, super::LinkedImages)> {
     let _nested = Nested::enter()?;
     let file = super::absolute(file);
     let shown = file.display().to_string();
-    let mut source = match take_source(&file, digest(bytes), configuration, validation) {
-        Some(source) => source,
-        None => open_source(&file, bytes, configuration, validation)?,
-    };
-    let reset = reset_source(&mut source, &shown)?;
-    let result = drive_source(&mut source, &shown, link, strict, host, reset);
-    // A design whose links could not follow its values is left half driven: it is not kept, so
-    // the next drive starts again from the file (and finds whether the links can follow now).
-    if matches!(result, Ok(Drove::Bodies(..))) {
-        // The images of this evaluation, before the design goes back where another drive of the
-        // same file can take it and give it other values.
-        if images {
-            DRIVEN_IMAGES.with(|i| *i.borrow_mut() = Some(super::design_images(&source.session, &shown)));
+    // The design's parameters, in its configuration: its geometry stays unread here.
+    let (mut doc, _) = read_document(&file, bytes, false)?;
+    let row = configuration.and_then(|c| c.row.map(|row| (row, c.identity)));
+    if let Some((row, identity)) = row {
+        if doc.configs.row_identity(row) != identity {
+            return Err(EngineError::Other(format!("{shown}: configuration `{row}` was replaced; select a configuration again")));
         }
-        put_source(source);
+        doc.apply_configuration(row).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     }
-    result
-}
-
-/// Put a kept design back to the design its file holds (`Source::saved`) before a drive, when
-/// what a drive gives would otherwise depend on the drives before it:
-/// - its rules switch features' suppression: a rule switches a feature only when the value it
-///   reads changes, and in one direction;
-/// - it drives links of its own: the open copy holds what they gave another placement's values,
-///   read when their files were as they were then, so a drive asking those values again would
-///   reuse them without meeting a file now gone or changed.
-///
-/// The drive then sets its values on the file's design, as a new read of it does: the rules see
-/// the same changes, and the links inside are driven from the file's values, reading their files
-/// as they are now. The rebuild still redoes only the features that differ from the last one,
-/// and the bodies are still handed over as records. A configured design takes its configuration
-/// again (`config.activate`, which drives its links inside as on a new read). Returns whether
-/// the design was put back and is not evaluated for it yet.
-fn reset_source(source: &mut Source, shown: &str) -> Result<bool> {
-    let first = !std::mem::replace(&mut source.driven, true);
-    let Some(saved) = &source.saved else { return Ok(false) };
-    if first {
-        return Ok(false);
-    }
-    source.session.share_doc(saved.clone());
-    let Some(row) = source.configuration.and_then(|selected| selected.row) else { return Ok(true) };
-    // Its configuration again, as a new read activates it. What its links inside keep is found
-    // by the drive ([`stale_links`]), as after a new read.
-    let (activated, _kept) = collect_kept(|| with_own_report(|| source.session.execute("config.activate", &json!({"row": row}))));
-    activated.map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
-    Ok(false)
-}
-
-/// Whether `doc` has a configuration rule that switches a feature's suppression when a value
-/// changes (`Document::apply_suppression_rules`).
-fn switches_suppression(doc: &solidcraft_doc::Document) -> bool {
-    doc.configs.rules.iter().any(|r| r.enabled && matches!(r.effect, solidcraft_doc::config::RuleEffect::DriveSuppression { .. }))
-}
-
-/// Whether `param` is one a link can set: a number user parameter.
-fn settable(doc: &solidcraft_doc::Document, param: &solidcraft_doc::Param) -> bool {
-    !param.model && !solidcraft_doc::text_params::is_text_unit(&param.unit) && doc.text_param(&param.name).is_none()
-}
-
-/// `reset`: the design was just put back to its file's ([`reset_source`]) and is not evaluated
-/// for it yet.
-fn drive_source(source: &mut Source, shown: &str, link: &DesignLink, strict: bool, host: &Host, reset: bool) -> Result<Drove> {
     let parameters = &link.parameter_expressions;
     let kept = &link.parameters_kept;
-    if strict {
-        let doc = &source.session.doc;
-        if let Some(name) = kept.iter().find(|name| !doc.param(name).is_some_and(|p| settable(doc, p))) {
-            return Err(EngineError::Other(format!("{shown} has no number user parameter `{name}` to keep")));
-        }
+    if strict && let Some(name) = kept.iter().find(|name| !doc.param(name).is_some_and(|p| settable(&doc, p))) {
+        return Err(EngineError::Other(format!("{shown} has no number user parameter `{name}` to keep")));
     }
     // Each parameter to set: its name, its expression, and whether it is set by its name.
     let mut wanted: Vec<(String, String, bool)> = parameters.iter().map(|(n, e)| (n.clone(), e.clone(), false)).collect();
     if link.parameters_by_name {
-        let doc = &source.session.doc;
         wanted.extend(
             doc.params
                 .iter()
-                .filter(|p| settable(doc, p) && !parameters.contains_key(&p.name) && !kept.contains(&p.name) && host.user.contains(&p.name))
+                .filter(|p| settable(&doc, p) && !parameters.contains_key(&p.name) && !kept.contains(&p.name) && host.user.contains(&p.name))
                 .map(|p| (p.name.clone(), p.name.clone(), true)),
         );
     }
-    let mut applied = BTreeMap::new();
+    // The plain values the link gives (`component.set_link_parameters`) stay as given; the ones
+    // it works out go over those of the same names.
+    let mut applied: BTreeMap<String, String> = super::link_parameters::parameters_map(configuration);
+    if let Some(why) = applied.keys().find_map(|name| works_out(link, name)) {
+        return Err(EngineError::Other(why));
+    }
     // What the drive has to say: a parameter that keeps its own value, and what the linked
-    // design's own links kept. It goes to the reply of the command that set the link going
+    // design's own links said. It goes to the reply of the command that set the link going
     // (with the link's bodies) and to this thread's report, for a value edit's `link_warnings`.
     let mut said = Vec::new();
     for (name, e, named) in wanted {
-        let doc = &source.session.doc;
         let param = doc.param(&name).ok_or_else(|| EngineError::Other(format!("{shown} has no user parameter `{name}`")))?;
         if param.model {
             return Err(EngineError::Other(format!("`{name}` in {shown} belongs to a dimension or feature input: a link sets user parameters only")));
@@ -466,68 +364,69 @@ fn drive_source(source: &mut Source, shown: &str, link: &DesignLink, strict: boo
             return Err(EngineError::Other(format!("`{name}` in {shown} is a text parameter: a link sets number parameters only")));
         }
         let value = if named { host.named(&e, param.kind(), &param.unit) } else { host.value(&e, param.kind(), &param.unit) };
-        let text = match value {
-            Ok(text) => text,
+        match value {
+            Ok(text) => {
+                applied.insert(name, text);
+            }
             // A parameter that only shares a name keeps its own value when the two don't agree
             // (an angle here, a length there).
-            Err(why) if named => {
-                said.push(format!("`{name}` in {shown} keeps its own value: {why}"));
-                continue;
-            }
+            Err(why) if named => said.push(format!("`{name}` in {shown} keeps its own value: {why}")),
             Err(why) => return Err(EngineError::Other(format!("`{name}` = `{e}`: {why}"))),
-        };
-        source.original.entry(name.clone()).or_insert_with(|| param.expr.clone());
-        applied.insert(name, text);
-    }
-    // Every parameter a link set here before and this one doesn't goes back to its own value.
-    let mut changes = serde_json::Map::new();
-    for (name, original) in &source.original {
-        let target = applied.get(name).unwrap_or(original);
-        if source.session.doc.param(name).is_some_and(|p| p.expr != *target) {
-            changes.insert(name.clone(), Value::String(target.clone()));
         }
     }
-    if !changes.is_empty() {
-        let (changed, kept) = collect_kept(|| with_own_report(|| source.session.execute("parameters.change", &json!({"changes": changes}))));
-        let changed = changed.map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    let selected = super::link_parameters::with_parameters(configuration.filter(|c| c.row.is_some()).map(|c| SelectedConfiguration { parameters: None, ..c }), &applied);
+    INSIDE_KEPT.with(|k| k.borrow_mut().clear());
+    INSIDE_SAID.with(|k| k.borrow_mut().clear());
+    FOLLOWING.with(|f| f.set(true));
+    let read = super::design_bodies(&super::Source::File(file.clone()), bytes, selected, validation, false, false);
+    FOLLOWING.with(|f| f.set(false));
+    let inside_kept = INSIDE_KEPT.with(|k| std::mem::take(&mut *k.borrow_mut()));
+    let (mut linked, _, images) = match read {
+        Ok(read) => read,
         // A link inside that kept its bodies leaves this design's bodies without these values.
-        if !kept.is_empty() {
-            return Ok(Drove::Kept(kept));
-        }
-        // What else the linked design's own driven links said, said by this design.
-        for warning in changed.get("link_warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-            said.push(format!("{shown}: {warning}"));
-        }
-    } else if reset {
-        source.session.refresh();
-    }
-    // A link inside that kept its bodies before (when its configuration was set, or when the
-    // design was saved), and still gives other values than it was made with, leaves this design's
-    // bodies without these values too, even when nothing here changed. Its design may follow now
-    // (its file is back), so it is driven once more first, as a value edit would drive it.
-    let mut stale = stale_links(&source.session);
-    if !stale.is_empty() {
-        let (followed, _) = collect_kept(|| with_own_report(|| follow_stale(&mut source.session)));
-        followed.map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
-        stale = stale_links(&source.session);
-    }
-    if !stale.is_empty() {
-        return Ok(Drove::Kept(stale));
-    }
-    let mut linked = live_bodies(source, shown)?;
+        Err(_) if !inside_kept.is_empty() => return Ok((Drove::Kept(inside_kept), super::LinkedImages::default())),
+        Err(e) => return Err(e),
+    };
+    said.extend(INSIDE_SAID.with(|k| std::mem::take(&mut *k.borrow_mut())).into_iter().map(|warning| format!("{shown}: {warning}")));
     for warning in said {
         note_warning(warning.clone());
         linked.1.warnings.push(warning);
     }
-    let doc = &source.session.doc;
-    let units = doc.params.iter().filter(|p| settable(doc, p)).map(|p| (p.name.clone(), p.unit.clone())).collect();
-    Ok(Drove::Bodies(Box::new((linked, applied, units))))
+    let units = doc.params.iter().filter(|p| settable(&doc, p)).map(|p| (p.name.clone(), p.unit.clone())).collect();
+    Ok((Drove::Bodies(Box::new((linked, applied, units))), images))
 }
 
-/// The linked bodies of `source`'s design as it stands, in one component: its evaluated bodies
-/// handed over as records, with no STEP text written or read (`session_bodies`).
-fn live_bodies(source: &Source, shown: &str) -> Result<Linked> {
-    session_bodies(&source.session, shown, false, false).map(|(linked, _)| linked)
+/// Whether the design being read on this thread is one a link gives values ([`driven_bodies`]);
+/// the read asks once, before it opens the design.
+pub(super) fn following() -> bool {
+    FOLLOWING.with(|f| f.replace(false))
+}
+
+/// `part`, a linked design just built with the values a link gives it: its own links that work
+/// their values out follow them, reading their files as they are now, and the design is built
+/// with their bodies. A link inside that keeps its bodies (its file gone or changed, a loop, a
+/// link inside it in turn) leaves the design's bodies without the values it was given: that
+/// fails the read, and the link driving it keeps its own bodies ([`Drove::Kept`]).
+pub(super) fn follow_inside(part: &mut Session, shown: &str) -> Result<()> {
+    if !part.doc.links.values().any(drives) {
+        return Ok(());
+    }
+    let ((followed, said), kept) = collect_kept(|| {
+        with_own_report(|| {
+            let followed = follow_stale(part);
+            (followed, take_drive_report().1)
+        })
+    });
+    followed.map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    // A link that kept its bodies before (as the design was saved, or when its configuration was
+    // set) and still gives other values than it was made with counts too.
+    let stale = if kept.is_empty() { stale_links(part) } else { kept };
+    if !stale.is_empty() {
+        INSIDE_KEPT.with(|k| *k.borrow_mut() = stale);
+        return Err(EngineError::Other(format!("{shown}: a link inside it keeps its bodies")));
+    }
+    INSIDE_SAID.with(|k| k.borrow_mut().extend(said.into_iter().filter(|warning| !warning.contains(" keeps its bodies: "))));
+    Ok(())
 }
 
 /// Whether `link` sets any of its design's parameters.
@@ -572,23 +471,19 @@ pub(super) fn link_bodies_with_images(
 ) -> Result<(Linked, super::LinkedImages, BTreeMap<String, String>, BTreeMap<String, String>)> {
     if !drives(link) && !(strict && !link.parameters_kept.is_empty()) {
         return super::design_bodies(&super::Source::File(file.to_path_buf()), bytes, configuration, s.validation(), false, false)
-            .map(|(l, _, images)| (l, images, BTreeMap::new(), BTreeMap::new()));
+            .map(|(l, _, images)| (l, images, link.parameters.clone(), BTreeMap::new()));
     }
     // The command that called this reports the drive's warnings with the bodies (each in its
     // `warnings`), so this thread's report, which is for value edits, is left as it was.
     let host = Host::of(s);
     // A command that sets the values refuses them when a design inside can't follow: the
     // bodies it would take don't have them.
-    WANT_IMAGES.with(|w| w.set(true));
-    let drove = with_own_report(|| driven_bodies(file, bytes, configuration, link, strict, &host, s.validation()));
-    WANT_IMAGES.with(|w| w.set(false));
-    let images = DRIVEN_IMAGES.with(|i| i.borrow_mut().take()).unwrap_or_default();
-    match drove? {
-        Drove::Bodies(driven) => {
+    match with_own_report(|| driven_bodies(file, bytes, configuration, link, strict, &host, s.validation()))? {
+        (Drove::Bodies(driven), images) => {
             let (linked, applied, units) = *driven;
             Ok((linked, images, applied, units))
         }
-        Drove::Kept(kept) => Err(EngineError::Other(format!("{} can't take these values: {}", file.display(), kept.join("; ")))),
+        (Drove::Kept(kept), _) => Err(EngineError::Other(format!("{} can't take these values: {}", file.display(), kept.join("; ")))),
     }
 }
 
@@ -874,7 +769,7 @@ fn drive_links_here(s: &mut Session) -> Result<HeldReads> {
             note_kept(format!("{cname} keeps its bodies: {why}"));
             continue;
         }
-        let drove = driven_bodies(&file, &bytes, selected_configuration(&link), &link, false, &host, s.validation())
+        let (drove, _) = driven_bodies(&file, &bytes, selected_configuration(&link), &link, false, &host, s.validation())
             .map_err(|e| EngineError::Other(format!("{cname}: {e}")))?;
         let (linked, applied, units) = match drove {
             Drove::Bodies(driven) => *driven,
@@ -891,9 +786,7 @@ fn drive_links_here(s: &mut Session) -> Result<HeldReads> {
         held.reads.push(take_bodies(s, comp, &cname, &file, &link, linked)?.1);
         held.properties.push((comp, properties));
         if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-            if drives(&link) || drives(kept) {
-                kept.parameters = applied;
-            }
+            kept.parameters = applied;
             kept.parameter_units = units;
         }
         note_driven(cname);
@@ -1115,8 +1008,16 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
-    let next = DesignLink { parameter_expressions: parameters, parameters_by_name: by_name.unwrap_or(link.parameters_by_name), parameters_kept: kept, ..link.clone() };
-    let (linked, applied, units) = link_bodies(s, &next, &file, &bytes, selected_configuration(&link), true).map_err(|e| bad(cmd, e.to_string()))?;
+    // The plain values the link gives stay; a value it worked out so far and no longer does goes.
+    let plain = link.parameters.iter().filter(|(name, _)| works_out(&link, name).is_none()).map(|(name, value)| (name.clone(), value.clone())).collect();
+    let next = DesignLink {
+        parameter_expressions: parameters,
+        parameters_by_name: by_name.unwrap_or(link.parameters_by_name),
+        parameters_kept: kept,
+        parameters: plain,
+        ..link.clone()
+    };
+    let (linked, applied, units) = link_bodies(s, &next, &file, &bytes, selected_configuration(&next), true).map_err(|e| bad(cmd, e.to_string()))?;
     if changed {
         // The settings work with the file as it is now: Update Links takes it in with them, as
         // it takes in any change to the file (the drive it makes again is the one just made,
@@ -1125,9 +1026,7 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
             kept.parameter_expressions = next.parameter_expressions;
             kept.parameters_by_name = next.parameters_by_name;
             kept.parameters_kept = next.parameters_kept;
-            if drives(&link) || drives(kept) {
-                kept.parameters = applied;
-            }
+            kept.parameters = applied;
             kept.parameter_units = units;
         }
         let updated = super::update_links(s, &json!({"component": comp})).map_err(|e| bad(cmd, format!("{cname}: {e}")))?;
@@ -1156,9 +1055,7 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         kept.parameter_expressions = next.parameter_expressions;
         kept.parameters_by_name = next.parameters_by_name;
         kept.parameters_kept = next.parameters_kept;
-        if drives(&link) || drives(kept) {
-            kept.parameters = applied;
-        }
+        kept.parameters = applied;
         kept.parameter_units = units;
         // The bytes these bodies came from: a link made before links kept them (none recorded)
         // knows from now on when its file changes, so no later edit takes in a change unasked.
@@ -1228,7 +1125,9 @@ pub(super) fn design_parameters(s: &mut Session, p: &Value) -> Result<Value> {
             // What taking it by name would give: this design's parameter of that name, as a
             // value of this one's kind.
             let here = host.user.contains(&r.name).then(|| host.named(&r.name, Kind::from_unit(&r.unit), &r.unit).ok()).flatten();
+            let given = link.as_ref().filter(|l| works_out(l, &r.name).is_none()).and_then(|l| l.parameters.get(&r.name).cloned());
             DesignParameter {
+                given,
                 here: here.as_deref().and_then(reported),
                 name: r.name,
                 expression: r.expression,

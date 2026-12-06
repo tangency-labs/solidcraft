@@ -456,6 +456,19 @@ fn a_plain_value_is_refused_for_a_parameter_the_link_works_out() {
     assert!(merged.contains("the link works `h` out from `lift`"), "{merged}");
     assert_eq!(*s.doc, *before, "a refusal changes nothing");
 
+    // A plain value for a parameter the link does not work out is given, and listed as given.
+    run(&mut s, "component.set_link_parameters", json!({"component": "Block", "parameters": {"w": "25 mm"}}));
+    let link = s.doc.links.values().next().unwrap().clone();
+    assert_eq!(link.parameters.get("h").map(String::as_str), Some("12 mm"), "the value worked out stays");
+    assert_eq!(link.parameters.get("w").map(String::as_str), Some("25 mm"));
+    let listed = run(&mut s, "component.design_parameters", json!({"component": "Block"}));
+    let row = |name: &str| listed["parameters"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap().clone();
+    assert_eq!(row("w")["given"], "25 mm", "{listed}");
+    assert!(row("h").get("given").is_none(), "worked out, not given: {listed}");
+    assert!((volume(&mut s) - 10.0 * 25.0 * 12.0).abs() < 1e-6, "built with both: {}", volume(&mut s));
+    run(&mut s, "component.set_link_parameters", json!({"component": "Block", "parameters": null}));
+    assert!((volume(&mut s) - 10.0 * 20.0 * 12.0).abs() < 1e-6, "the plain value goes, the one worked out stays");
+
     run(&mut s, "component.link_parameters", json!({"component": "Block", "by_name": true}));
     let named = fails(&mut s, "component.set_link_parameters", json!({"component": "Block", "parameters": {"w": "40 mm"}}));
     assert!(named.contains("sets its design's parameters by name: keep `w`"), "{named}");
