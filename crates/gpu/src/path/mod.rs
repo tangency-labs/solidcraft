@@ -258,7 +258,7 @@ struct Context {
 
 /// Retained GPU film storage is bounded: a job whose buffers exceed this many bytes in total
 /// leaves nothing behind, so a one-off large image never pins its working set.
-const FILM_POOL_LIMIT_BYTES: u64 = 2 << 30;
+const FILM_POOL_LIMIT_BYTES: u64 = 1 << 30;
 
 /// What a job's film buffers depend on besides their byte sizes: a different shape frees the pool.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
