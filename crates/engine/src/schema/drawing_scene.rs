@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 
+use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Seg2};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use solidcore_record::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Seg2};
 use solidcraft_doc::ids;
 use solidcraft_geom::paper::ObjectKind;
 

@@ -1,7 +1,7 @@
 //! Plastic (enclosure) features: Boss, Lip / Groove, Snap Fit and Rest, and plastic rules.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::BodyName;
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::Kind;
@@ -338,7 +338,7 @@ fn snap_fit(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_geom::prelude::*;
     use std::f64::consts::PI;
 
@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn groove_on_bottom_rim_of_rounded_shell() {
         let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane": solidcore_record::Plane::XY, "name": "Outline"}));
+        run(&mut s, "sketch.create", json!({"plane": cad_values::Plane::XY, "name": "Outline"}));
         run(
             &mut s,
             "sketch.rectangle.rounded",
@@ -484,9 +484,9 @@ mod tests {
                 for groove in [false, true] {
                     let mut s = Session::default();
                     let plane = if tilted {
-                        solidcore_record::Plane::new(Vec3::new(7., -3., 5.), Vec3::new(1., -1., 0.), Vec3::new(1., 1., -2.)).unwrap()
+                        cad_values::Plane::new(Vec3::new(7., -3., 5.), Vec3::new(1., -1., 0.), Vec3::new(1., 1., -2.)).unwrap()
                     } else {
-                        solidcore_record::Plane::XY
+                        cad_values::Plane::XY
                     };
                     if obround {
                         run(&mut s, "sketch.create", json!({"plane": plane, "name": "Rim"}));
