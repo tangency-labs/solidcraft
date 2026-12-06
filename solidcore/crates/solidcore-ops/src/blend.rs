@@ -3261,7 +3261,7 @@ fn touching_faces_first(
     };
     // past the plan, the cylinder is cut or the corner is refused where it stands
     let not_cut = |round: &TouchingRound| {
-        let at = round.corner + round.axis * (0.5 * round.length);
+        let at = round.corner + round.axis * middle(0.0, round.length);
         Error::CornerUnsupported {
             why: Some(
                 "two flat faces only touch at this corner, and the round between them, which \
