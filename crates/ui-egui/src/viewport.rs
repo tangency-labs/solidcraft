@@ -5600,6 +5600,13 @@ pub fn model_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     for point in crate::sketch_attachment_ui::guide_lines(app).into_iter().flatten() {
         b.add(point);
     }
+    // The routes the frame draws share the scene's depth range, so the projection's clip
+    // planes do not cut a route that reaches past the bodies. Product views draw none.
+    for (_, points) in shown_route_lines(app).iter() {
+        for p in points {
+            b.add(*p);
+        }
+    }
     b
 }
 
@@ -14351,6 +14358,25 @@ mod tests {
         assert_eq!(rows(&h.app), [ids[2].clone(), ids[1].clone()]);
         h.app.preferences.select_other_hidden = true;
         assert_eq!(rows(&h.app), [ids[2].clone(), ids[1].clone(), ids[0].clone()]);
+    }
+
+    /// The scene's depth range reaches the routes the frame draws: a healthy route far from
+    /// the bodies is inside the projection's clip planes, not cut off at the bodies' own far
+    /// plane.
+    #[test]
+    fn the_projection_reaches_a_route_far_from_the_bodies() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app
+            .run("route.create", json!({"anchors": [{"occurrence": [], "point": [-10, 0, -10000]}, {"occurrence": [], "point": [10, 0, -10000]}]}))
+            .unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.camera", json!({"target": [0, 0, 0], "distance": 200}));
+        h.frames(3);
+        let bounds = scene_bounds(&h.app);
+        assert!(bounds.min.z <= -10000.0, "the scene's depth range reaches the route: {bounds:?}");
+        let (_, far) = h.app.cam.clip_bounds(&solidcraft_engine::render::view_bounds(&bounds));
+        assert!(far > 10200.0, "the far plane lies beyond the route: {far}");
     }
 
     #[test]
