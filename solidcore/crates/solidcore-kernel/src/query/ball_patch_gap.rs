@@ -35,6 +35,19 @@
 //! (which changes no difference). A piece whose bound is above the target is halved, down to
 //! [`MAX_DEPTH`], within [`MAX_PIECES`]: the witness' error falls as `h^(r + 1)`, not `h^2`.
 //!
+//! A corner patch is a triangle made as a quadrilateral with one side collapsed to its pole: at
+//! the pole the nearest-point search returns any value of the parameter along the collapsed
+//! side, and a witness through such values would swing, so those nodes take the value of the
+//! closest node off the side ([`free_collapsed_parameter`]). That changes only how soon the
+//! bound shows the gap, never what it proves: any witness in the box is one.
+//!
+//! What it proves about the patch (not the whole sphere): the witness `psi` has its
+//! coefficients clamped into the patch's parameter box, so each point of it is a point of the
+//! patch. The points of the patch nearest to the curve need not be found, or shown to lie in the
+//! patch as a closest point of the sphere would have to be (an edge tangent to the patch,
+//! along its side, has its nearest points on the boundary, where that is hardest to prove): the
+//! distance to the patch is at most the distance to any of its points.
+//!
 //! Where the structure is not met (not one Bezier patch, a curve that is not a chain of Bezier
 //! segments, a weight not positive, a degree past [`MAX_COMPOSED_DEGREE`]) or the target is
 //! not reached, there is no answer and the caller bisects as before.
