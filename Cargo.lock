@@ -5979,9 +5979,9 @@ dependencies = [
 
 [[package]]
 name = "smed-client"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ef216dcf6e2ab7d25902a43d617796dfeedc685b8a96bfb2fc413a6e18cc6e7"
+checksum = "48d484882aa2419e465510f51911e41782d1a4e0420e2173282a41e80b3ee770"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -6119,10 +6119,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-failure"
+version = "0.1.0"
+
+[[package]]
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
  "serde",
+ "solidcore-failure",
  "spade",
  "thiserror 2.0.21",
 ]
@@ -6410,6 +6415,7 @@ dependencies = [
  "solidcraft-dynamics",
  "solidcraft-feature-cam",
  "solidcraft-feature-cell-grid",
+ "solidcraft-feature-contact",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
  "solidcraft-feature-frames",
@@ -6475,6 +6481,15 @@ dependencies = [
  "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-contact"
+version = "0.57.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-kernel",
+ "solidcraft-math",
 ]
 
 [[package]]
@@ -6602,6 +6617,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcraft-geom",
+ "solidcraft-kernel",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]
