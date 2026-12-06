@@ -192,48 +192,65 @@ pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<
 }
 
 /// Whether `bodies` are rings: there is a face shell, and each has a hole through it (genus 1 or
-/// more). Read from the topology alone by Euler–Poincaré: one closed shell of genus `g` has
-/// `V − E + F − (L − F) = 2 − 2g`, `L` its faces' loops (an annular face has two), so `g ≥ 1` where
-/// `V + 2F ≤ E + L`.
+/// more). Read from the topology alone ([`Body::topology`]) by Euler–Poincaré: one closed shell of
+/// genus `g` has `V − E + F − (L − F) = 2 − 2g`, `L` its faces' loops (an annular face has two), so
+/// `g ≥ 1` where `V + 2F ≤ E + L`. A shell is the faces joined through the edges they share.
 fn rings(bodies: &[Body]) -> bool {
-    use solidcore_record::brep::{Loop, Shell};
-    use std::collections::BTreeSet;
+    use solidcraft_kernel::topology::TopoLoop;
+    use std::collections::{BTreeMap, BTreeSet};
     let mut any = false;
     for body in bodies {
-        let record = body.record();
-        for shell in &record.shells {
-            let Shell::Faces { faces, .. } = shell else {
-                continue;
-            };
-            let (mut edges, mut vertices, mut loops) = (BTreeSet::new(), BTreeSet::new(), 0);
-            for used in faces {
-                let Some(face) = record.faces.get(used.face as usize) else {
+        let t = body.topology();
+        let mut shell: Vec<usize> = (0..t.face_count()).collect();
+        for e in 0..t.edge_count() {
+            for pair in t.edge_faces(e).windows(2) {
+                if pair.iter().any(|&f| f >= shell.len()) {
                     return false;
-                };
-                loops += face.loops.len();
-                for l in &face.loops {
-                    match l {
-                        Loop::Edges { edges: run } => {
-                            for e in run {
-                                edges.insert(e.edge);
-                                if let Some(edge) = record.edges.get(e.edge as usize) {
-                                    vertices.extend(edge.vertices);
-                                }
-                            }
+                }
+                let (a, b) = (root(&mut shell, pair[0]), root(&mut shell, pair[1]));
+                shell[a] = b;
+            }
+        }
+        // per shell: its vertices, its edges, how many faces and how many loops
+        let mut counts: BTreeMap<usize, (BTreeSet<u32>, BTreeSet<u32>, usize, usize)> = BTreeMap::new();
+        for f in 0..shell.len() {
+            let Some(loops) = t.face_loops(f) else {
+                return false;
+            };
+            let (vertices, edges, faces, loop_count) = counts.entry(root(&mut shell, f)).or_default();
+            *faces += 1;
+            *loop_count += loops.len();
+            for l in loops {
+                match l {
+                    TopoLoop::Edges(run) => {
+                        for (e, _) in run {
+                            edges.insert(e);
+                            vertices.extend(t.edge_vertices(e as usize).into_iter().flatten());
                         }
-                        Loop::Vertex { vertex } => {
-                            vertices.insert(*vertex);
-                        }
+                    }
+                    TopoLoop::Vertex(v) => {
+                        vertices.insert(v);
                     }
                 }
             }
-            if vertices.len() + 2 * faces.len() > edges.len() + loops {
+        }
+        for (vertices, edges, faces, loop_count) in counts.values() {
+            if vertices.len() + 2 * faces > edges.len() + loop_count {
                 return false;
             }
             any = true;
         }
     }
     any
+}
+
+/// The face `f`'s shell in `shell` (each face pointing on to one of its shell, a root to itself).
+fn root(shell: &mut [usize], mut f: usize) -> usize {
+    while shell[f] != f {
+        shell[f] = shell[shell[f]];
+        f = shell[f];
+    }
+    f
 }
 
 /// One edge or face pick, read: the part (its place in `parts`), its record index, the point
