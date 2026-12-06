@@ -46,11 +46,18 @@
 //! - **Near-knot rail trims (not upstream).** As the fork does (WR-664,
 //!   tangency-labs/smlib@7d79866), `TrimRailCurves` trims a rail at its knot next to a
 //!   vertex's drop when the rail between the two is no longer than the target B-rep's zone
-//!   tolerance (`snap_rail_end_to_knot`). The fork reads that tolerance through the solver's
+//!   tolerance (`snap_rail_end_to_knot`), and past every further knot within it of the
+//!   drop (not the fork's: the fork's nearest knot can leave the span to the next one as
+//!   the rail's end span, shorter than the tolerance). The fork reads that tolerance through the solver's
 //!   first edge use; it is read from `target`, where those edge uses live, so a solver
 //!   without edge uses trims too. Where the snap moves a rail end, the geometry's end
 //!   curves at that vertex follow it (`end_curves_follow_rail_end`); upstream's end curves
 //!   stay where the vertex is.
+//! - **Exact rail lines (not upstream, solidcraft#10850).** The rail's UV line on the
+//!   fillet surface that `TrimRailCurves` and `TrimCliffRails` make ends exactly on its
+//!   interval (`iso_v_line`), and after its trim with the rail its ends are put back on the
+//!   interval the trim kept (`trim_iso_v_line`). Upstream's `CreateLineSegment` and the
+//!   trim's knot insertion leave the ends an ulp or so off that interval.
 //! - **Object model.** As in `blend.fillet_geom_p1` / `_p4`, a fillet vertex, edge or
 //!   geometry is an id of the [`FilletBrep`] (`self`, upstream's pseudo B-rep
 //!   `pPseudoBrep`). `GetFilletSolver()` is an opaque [`FilletSolverId`] resolved in
@@ -148,6 +155,7 @@ use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
@@ -498,6 +506,53 @@ const fn p3(uv: Point2) -> Point3 {
     Point3::new(uv.x, uv.y, 0.0)
 }
 
+/// A rail's UV curve on the fillet surface, the iso-v line `v = iso_v` over `ivl`
+/// (`CreateLineSegment` from `(ivl.min(), iso_v)` to `(ivl.max(), iso_v)`, then
+/// `EditParameterization(ivl)`), with its ends and knots exactly `ivl`'s ends. Not
+/// upstream (solidcraft#10850): `CreateLineSegment` puts the far end at
+/// `start + (end - start)`, which can round off `end` (`1.1 + (7.3 - 1.1)` is
+/// 7.299999999999999), and `EditParameterization` leaves the knots as they are when the
+/// interval is within its scaled zero of them. Here the far end is moved onto `end`
+/// (`EditEndPoint`) and the knots set to `ivl` itself (`ScaleKnotVector`).
+///
+/// # Errors
+///
+/// Those of `CreateLineSegment` (ends closer than `SM_EFF_ZERO`).
+fn iso_v_line(ivl: &Extent1d, iso_v: f64) -> Result<Curve> {
+    let end = Point3::new(ivl.max(), iso_v, 0.0);
+    let mut line = BSplineCurve::create_line_segment(2, Point3::new(ivl.min(), iso_v, 0.0), end)?;
+    line.edit_end_point(end, false, None)?;
+    line.scale_knot_vector(ivl.min(), ivl.max())?;
+    Ok(Curve::from(line))
+}
+
+/// Trims `uv_curve`, an [`iso_v_line`] at `iso_v`, to `trim_ivl` as any curve is trimmed
+/// (`Trim`: its ends may snap, and `trim_ivl` takes the snapped values), then puts the
+/// line's ends exactly at `(min, iso_v)` and `(max, iso_v)` of the interval the trim kept
+/// (its knots). Not upstream (solidcraft#10850): knot insertion puts each new end at an
+/// affine combination of the old ends, whose `u` can round an ulp off the kept interval
+/// (a line on [0, 30] cut to [2, 20] ended at 20.000000000000004); its `v` stays, as both
+/// old ends have it. Upstream keeps those ends.
+///
+/// # Errors
+///
+/// Those of the trim and of `EditEndPoint`.
+fn trim_iso_v_line(
+    k: &Kernel,
+    uv_curve: &mut Curve,
+    trim_ivl: &mut Extent1d,
+    zone_tol: f64,
+    iso_v: f64,
+) -> Result<()> {
+    uv_curve.trim_with_zone_tol(k, trim_ivl, TrimMode::Notify, zone_tol)?;
+    let kept = uv_curve.natural_interval();
+    if let CurveKind::BSpline(line) = uv_curve.kind_mut() {
+        line.edit_end_point(Point3::new(kept.min(), iso_v, 0.0), true, None)?;
+        line.edit_end_point(Point3::new(kept.max(), iso_v, 0.0), false, None)?;
+    }
+    Ok(())
+}
+
 /// `SM_CAST_PTR(SmBSplineCurve, pCurve) != NULL`: the kinds derived from
 /// `SmBSplineCurve` (`SmLine`, `SmEllipse`/`SmCircle`, `SmHyperbola`, `SmParabola`).
 const fn is_b_spline(c: &Curve) -> bool {
@@ -738,9 +793,10 @@ fn fillet_edge_update_split_face(
     new_face: Option<FaceId>,
     target: &mut Brep,
     corners: &[FilletCorner],
+    new_face_box: Option<&Extent3d>,
 ) -> Result<()> {
     // fork 9b7cd48 passes this on (SER)
-    fb.update_edge_split_face(k, e, orig_face, new_face, target, corners)
+    fb.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, new_face_box)
 }
 
 /// Actual solver records and extended surfaces used by a corner edge calculation.
@@ -3130,18 +3186,14 @@ impl FilletBrep {
                 }
             }
 
-            // set rail->PrimaryEdgeuse->UVTrimCurve endPoint values
-            let start_uv = Point2::new(trim_ivl.min(), test_uv.y);
-            let end_uv = Point2::new(trim_ivl.max(), test_uv.y);
-
             // clean out existing primaryEdgeuse->UVTrimCurve; create the filletSurface
-            // UV-Min/Max Line for this rail->PrimaryEdgeuse->UVTrimCurve
+            // UV-Min/Max Line for this rail->PrimaryEdgeuse->UVTrimCurve, from
+            // (trim_ivl.min(), v) to (trim_ivl.max(), v), exact (#10850)
             self.set_edgeuse_uv_curve(prim, None, true, true)?;
-            let mut uv_curve = BSplineCurve::create_line_segment(2, p3(start_uv), p3(end_uv))?;
-            uv_curve.edit_parameterization(&trim_ivl)?;
+            let uv_curve = iso_v_line(&trim_ivl, test_uv.y)?;
 
             // Save UV curve in rail->PrimaryEdgeuse->UVTrimCurve
-            self.set_uv(prim, Some(Curve::from(uv_curve)))?;
+            self.set_uv(prim, Some(uv_curve))?;
 
             // when the two trim points differ by more than tolerance
             let mut param1 = trim_ivl.min();
@@ -3279,12 +3331,24 @@ impl FilletBrep {
                     }
                 }
 
+                // (not upstream, solidcraft#25137) the corners at the rail's two ends cut it
+                // back past each other: the end lies before the start along the rail, where
+                // upstream's interval would be negative. Named, with how far they pass.
+                if v0_processed && v1_processed && param2 < param1 {
+                    let mut passed = Extent1d::default();
+                    passed.set_min_max(param2, param1)?;
+                    let overlap = rail_curve.length(k, &passed, EFF_ZERO)?;
+                    return Err(SolidError::blend(
+                        OP_TRIM,
+                        BlendFailure::RailEndsCross { overlap },
+                    ));
+                }
                 // clip the interval to drop points; fork 9b7cd48 passes this on (SER)
                 trim_ivl.set_min_max(param1, param2)?;
 
                 // Trim 3D curve and both UVTrimCurves (each may snap sIvl by tol to
                 // existing knots)
-                self.trim_rail_and_uv_curves(k, rail, prim, mate, &mut trim_ivl)?;
+                self.trim_rail_and_uv_curves(k, rail, prim, mate, &mut trim_ivl, iso_v)?;
             } else {
                 // Rail could be either closed, degenerate or self-intersected
                 // No further processing if closed or degenerate
@@ -3316,7 +3380,7 @@ impl FilletBrep {
                     trim_ivl.add_value(param2);
 
                     // trim curve and UVTrimCurves to interval
-                    self.trim_rail_and_uv_curves(k, rail, prim, mate, &mut trim_ivl)?;
+                    self.trim_rail_and_uv_curves(k, rail, prim, mate, &mut trim_ivl, iso_v)?;
                 }
                 // else: more than 1 self intersection found on rail curve - case not
                 // handled yet
@@ -3409,6 +3473,8 @@ impl FilletBrep {
     /// curve (the original face's, when it has one), then its primary use's UV curve,
     /// each with the (possibly snapped) interval. Each trim reads
     /// `SmTol::GetZoneTol3d(curve)` of the curve's holder ([`held_curve_zone_tol_3d`]).
+    /// The primary use's UV curve is the iso-v line `v = iso_v` `TrimRailCurves` made; it
+    /// is built again on the interval its trim kept ([`trim_iso_v_line`]).
     fn trim_rail_and_uv_curves(
         &mut self,
         k: &Kernel,
@@ -3416,6 +3482,7 @@ impl FilletBrep {
         prim: EdgeuseId,
         mate: EdgeuseId,
         trim_ivl: &mut Extent1d,
+        iso_v: f64,
     ) -> Result<()> {
         let rail_tol = held_curve_zone_tol_3d(k, self.brep(), Some(rail))?;
         let mate_edge = self.brep().edgeuse(mate)?.edge;
@@ -3437,13 +3504,13 @@ impl FilletBrep {
         {
             c.trim_with_zone_tol(k, trim_ivl, TrimMode::Notify, mate_tol)?;
         }
-        self.brep_mut()
+        let prim_uv = self
+            .brep_mut()
             .edgeuse_mut(prim)?
             .uv_trim_curve
             .as_mut()
-            .ok_or_else(|| broken_link(OP_TRIM, PRIM_NO_UV))?
-            .trim_with_zone_tol(k, trim_ivl, TrimMode::Notify, prim_tol)?;
-        Ok(())
+            .ok_or_else(|| broken_link(OP_TRIM, PRIM_NO_UV))?;
+        trim_iso_v_line(k, prim_uv, trim_ivl, prim_tol, iso_v)
     }
 
     /// `SmFilletGeom::TrimCliffRails`: the rails of a cliff-rollover geometry `g`: for
@@ -3517,7 +3584,7 @@ impl FilletBrep {
             set_edge_curve(self.brep_mut(), main_rail, None)?;
 
             // build pFilletUVCurve = IsoLineTrimCurve for pRailEU
-            let fillet_uv_curve = {
+            let (fillet_uv_curve, iso_v) = {
                 let t = orig_rail_ivl.evaluate(0.34567);
                 let mut iso_v = fil_srf_domain.min().y;
                 let mut test_uv = Point2::new(t, iso_v);
@@ -3531,11 +3598,8 @@ impl FilletBrep {
                         return Err(defect(OP_CLIFF, RAIL_NOT_ISO));
                     }
                 }
-                let start_uv = Point2::new(orig_rail_ivl.min(), iso_v);
-                let end_uv = Point2::new(orig_rail_ivl.max(), iso_v);
-                let mut c = BSplineCurve::create_line_segment(2, p3(start_uv), p3(end_uv))?;
-                c.edit_parameterization(&orig_rail_ivl)?;
-                Curve::from(c)
+                // from (min, v) to (max, v) of the rail's interval, exact (#10850)
+                (iso_v_line(&orig_rail_ivl, iso_v)?, iso_v)
             };
 
             let mut all_curves_this_rail = vec![main_rail];
@@ -3696,7 +3760,11 @@ impl FilletBrep {
                     edge::set_interval(self.brep_mut(), rail, &trim_ivl)?;
 
                     let mut copy_fillet_uv = fillet_uv_curve.copy(k)?;
-                    copy_fillet_uv.trim(k, &mut trim_ivl, TrimMode::Notify)?;
+                    let zone_tol = crate::geom::tol::zone_tol_3d(
+                        k,
+                        crate::geom::tol::SmallTopoType::NormalSize,
+                    );
+                    trim_iso_v_line(k, &mut copy_fillet_uv, &mut trim_ivl, zone_tol, iso_v)?;
                     self.set_uv(prim, Some(copy_fillet_uv))?;
                     if let Some(base) = &base_uv_trim_curve {
                         let mut copy_base = base.copy(k)?;
@@ -3728,6 +3796,22 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<()> {
+        self.update_geom_split_face_apart_from(k, g, orig_face, new_face, target, corners, None)
+    }
+
+    /// [`Self::update_geom_split_face`] with a proved box holding the split-off face: a
+    /// rail apart from it stays on its original face without classifying a point (a
+    /// saving only, #2811; [`FilletBrep::should_swap_faces`]).
+    pub(crate) fn update_geom_split_face_apart_from(
+        &mut self,
+        k: &Kernel,
+        g: FilletGeomId,
+        orig_face: Option<FaceId>,
+        new_face: Option<FaceId>,
+        target: &mut Brep,
+        corners: &[FilletCorner],
+        new_face_box: Option<&Extent3d>,
+    ) -> Result<()> {
         // For both rails:
         for ii in 0..2 {
             // Collect all extra rails for this rail.
@@ -3741,7 +3825,16 @@ impl FilletBrep {
                 &geom.other_rails2
             });
             for rail in all_rails {
-                fillet_edge_update_split_face(self, k, rail, orig_face, new_face, target, corners)?;
+                fillet_edge_update_split_face(
+                    self,
+                    k,
+                    rail,
+                    orig_face,
+                    new_face,
+                    target,
+                    corners,
+                    new_face_box,
+                )?;
             }
         }
 
@@ -3750,7 +3843,14 @@ impl FilletBrep {
             if let Some(fe) = self.brep().edgeuse(feu)?.edge {
                 if self.fillet_edge(fe).is_ok() {
                     fillet_edge_update_split_face(
-                        self, k, fe, orig_face, new_face, target, corners,
+                        self,
+                        k,
+                        fe,
+                        orig_face,
+                        new_face,
+                        target,
+                        corners,
+                        new_face_box,
                     )?;
                 }
             }
@@ -3837,16 +3937,22 @@ fn user_surface(
 /// to find degenerate end spans to remove.
 /// The fork's `sm_SnapRailEndToKnot` (tangency-labs/smlib@7d79866, WR-664), not
 /// upstream: where a rail is trimmed
-/// at an end vertex, the parameter `param` found for the vertex, or the rail's knot next
-/// to it inside `trim_ivl` (above it for the trim's start, below it for its end) when the
-/// rail between the two is no longer than `zone_tol`. A trim there would leave an end span
-/// shorter than the zone tolerance with coincident control points: an internal point
-/// singularity of the rail and of the face curves trimmed with it. `rail_tol` is the rail
-/// edge's zone tolerance, read by the length (`SmTol::GetZoneTol3d` of the curve).
+/// at an end vertex, the parameter `param` found for the vertex, or the farthest of the
+/// rail's knots inside `trim_ivl` past it (above it for the trim's start, below it for its
+/// end) that the rail reaches from `param` within `zone_tol`. A trim at `param` would leave
+/// an end span shorter than the zone tolerance with coincident control points: an internal
+/// point singularity of the rail and of the face curves trimmed with it. The fork takes the
+/// nearest such knot only; where a second one lies within the zone tolerance (two knots
+/// 2^-20 apart on `sphere_diff_3cylinders`' rails), that left the span between them as the
+/// end span (#19075). A knot past the zone tolerance from `param` can still lie closer
+/// than it to the one taken: the end moves at most `zone_tol` along the rail, as in the
+/// fork. `rail_tol` is the rail edge's zone tolerance, read by the length
+/// (`SmTol::GetZoneTol3d` of the curve).
 ///
 /// # Errors
 ///
-/// Those of the rail's knots (`GetKnots`), the interval and the length.
+/// Those of the rail's knots (`GetKnots`), its points, the interval and the length, and
+/// a cancellation.
 #[allow(clippy::too_many_arguments)]
 fn snap_rail_end_to_knot(
     k: &Kernel,
@@ -3858,37 +3964,52 @@ fn snap_rail_end_to_knot(
     param: f64,
 ) -> Result<f64> {
     let (knots, _) = rail.knots(k, None)?;
-    // the rail's knot next to param inside the trim
-    let mut knot = param;
-    let mut found = false;
-    for &kn in &knots {
-        let next = if start {
-            kn > param && kn < trim_ivl.max() && (!found || kn < knot)
-        } else {
-            kn < param && kn > trim_ivl.min() && (!found || kn > knot)
-        };
-        if next {
-            knot = kn;
-            found = true;
+    // the rail's knots inside the trim past param, nearest first
+    let mut inward: Vec<f64> = knots
+        .iter()
+        .copied()
+        .filter(|&kn| {
+            if start {
+                kn > param && kn < trim_ivl.max()
+            } else {
+                kn < param && kn > trim_ivl.min()
+            }
+        })
+        .collect();
+    inward.sort_by(|a, b| (a - param).abs().total_cmp(&(b - param).abs()));
+    inward.dedup();
+    if inward.is_empty() {
+        return Ok(param);
+    }
+    // (not the fork's, #19075) the farthest of them the rail reaches from param within the
+    // zone tolerance: a knot within it of the one the fork takes would leave the span
+    // between the two, shorter than the zone tolerance, as the rail's end span. Every
+    // length is measured from param, so the end moves no farther than the fork's bound;
+    // the length grows with the distance from param, so the first knot past the tolerance
+    // ends the walk. The chord is never longer than the rail between its ends, so a chord
+    // past the tolerance ends it without the length.
+    let start_pnt = rail.evaluate_point(k, param)?;
+    let mut snapped = param;
+    for kn in inward {
+        k.check_cancelled(OP_TRIM)?;
+        // (written to accept: a NaN chord goes on to the length)
+        let chord_past = start_pnt.distance(rail.evaluate_point(k, kn)?) > zone_tol;
+        if chord_past {
+            break;
         }
+        let mut between = Extent1d::default();
+        // smos_Min / smos_Max
+        let (lo, hi) = if param < kn { (param, kn) } else { (kn, param) };
+        between.set_min_max(lo, hi)?;
+        let length = rail.length_with_zone_tol(k, &between, 0.01 * zone_tol, Some(rail_tol))?;
+        // (written to accept: a NaN length takes no knot)
+        let within = length <= zone_tol;
+        if !within {
+            break;
+        }
+        snapped = kn;
     }
-    if !found {
-        return Ok(param);
-    }
-    // the rail between them, as long as the zone tolerance at most
-    let mut between = Extent1d::default();
-    // smos_Min / smos_Max
-    let (lo, hi) = if param < knot {
-        (param, knot)
-    } else {
-        (knot, param)
-    };
-    between.set_min_max(lo, hi)?;
-    let length = rail.length_with_zone_tol(k, &between, 0.01 * zone_tol, Some(rail_tol))?;
-    if length > zone_tol {
-        return Ok(param);
-    }
-    Ok(knot)
+    Ok(snapped)
 }
 
 pub(super) fn held_curve_zone_tol_3d(k: &Kernel, b: &Brep, holder: Option<EdgeId>) -> Result<f64> {
@@ -4203,6 +4324,74 @@ mod tests {
             );
         }
         assert!(p[4..].iter().all(|q| q.y == 0.0), "{p:?}");
+    }
+
+    /// A degree-1 UV line's two control points and its knot interval.
+    fn line_ends(c: &Curve) -> (Point3, Point3, [f64; 2]) {
+        let CurveKind::BSpline(b) = c.kind() else {
+            panic!("not a B-spline: {c:?}")
+        };
+        assert_eq!(b.degree().unwrap(), 1);
+        let (p, _) = b.control_polygon().unwrap();
+        assert_eq!(p.len(), 2, "{p:?}");
+        let ivl = c.natural_interval();
+        (p[0], p[1], [ivl.min(), ivl.max()])
+    }
+
+    fn interval(lo: f64, hi: f64) -> Extent1d {
+        let mut ivl = Extent1d::default();
+        ivl.set_min_max(lo, hi).unwrap();
+        ivl
+    }
+
+    /// solidcraft#10850 item 3: a rail's UV line `v = 0.25` on the fillet surface, made on
+    /// the rail's interval [0, 30] and cut with the rail to [2, 20]. Knot insertion puts the
+    /// cut line's far end at `alf * 30 + (1 - alf) * 2` with `alf = 18 / 28`, which rounds
+    /// to 20.000000000000004 (`v` stays exact: both old ends have it). The line is built
+    /// again on the interval the trim kept: its ends are exactly (2, 0.25) and (20, 0.25),
+    /// on knots 2 and 20.
+    #[test]
+    fn a_trimmed_rail_line_ends_exactly_on_its_interval() {
+        let k = kernel();
+        let zone = crate::geom::tol::zone_tol_3d(&k, crate::geom::tol::SmallTopoType::NormalSize);
+        let line = iso_v_line(&interval(0.0, 30.0), 0.25).unwrap();
+        // the trim alone (upstream's line)
+        let mut cut = interval(2.0, 20.0);
+        let mut knot_inserted = line.clone();
+        knot_inserted
+            .trim_with_zone_tol(&k, &mut cut, TrimMode::Notify, zone)
+            .unwrap();
+        let (_, end, ivl) = line_ends(&knot_inserted);
+        assert_eq!(
+            (end.x, end.y, ivl),
+            (20.000_000_000_000_004, 0.25, [2.0, 20.0])
+        );
+        // the line built again on the kept interval
+        let mut cut = interval(2.0, 20.0);
+        let mut exact = line;
+        trim_iso_v_line(&k, &mut exact, &mut cut, zone, 0.25).unwrap();
+        let (start, end, ivl) = line_ends(&exact);
+        assert_eq!(
+            (start.x, start.y, end.x, end.y, ivl),
+            (2.0, 0.25, 20.0, 0.25, [2.0, 20.0])
+        );
+        assert_eq!((cut.min(), cut.max()), (2.0, 20.0));
+    }
+
+    /// solidcraft#10850 item 3: the line itself is made exact. On the rail interval
+    /// [1.1, 7.3], `CreateLineSegment`'s far end `1.1 + (7.3 - 1.1)` rounds to
+    /// 7.299999999999999; [`iso_v_line`] ends at 7.3 exactly, on knots 1.1 and 7.3.
+    #[test]
+    fn a_rail_line_is_made_exactly_on_its_interval() {
+        let far = Point3::new(7.3, 0.75, 0.0);
+        let plain = BSplineCurve::create_line_segment(2, Point3::new(1.1, 0.75, 0.0), far).unwrap();
+        let (_, end, _) = line_ends(&Curve::from(plain));
+        assert_eq!((end.x, end.y), (7.299_999_999_999_999, 0.75));
+        let (start, end, ivl) = line_ends(&iso_v_line(&interval(1.1, 7.3), 0.75).unwrap());
+        assert_eq!(
+            (start.x, start.y, end.x, end.y, ivl),
+            (1.1, 0.75, 7.3, 0.75, [1.1, 7.3])
+        );
     }
 
     /// The copies stand for upstream's pointers (`pFace->GetSurface()`,
@@ -4629,6 +4818,73 @@ mod tests {
         assert_eq!(snap(&to_knot, true, 1.0 - 1e-8), 1.0 - 1e-8);
         let from_knot = Extent1d::from_min_max(1.0, 2.0);
         assert_eq!(snap(&from_knot, false, 1.0 + 1e-8), 1.0 + 1e-8);
+    }
+
+    /// The degree-1 rail along x with knots at 0, `inner` and 2, at x = `speed` times each:
+    /// its arc length is `speed` times its parameter.
+    fn knot_rail(inner: &[f64], speed: f64) -> Curve {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let mut ts = vec![0.0];
+        ts.extend_from_slice(inner);
+        ts.push(2.0);
+        let control: Vec<Point3> = ts
+            .iter()
+            .map(|&t| Point3::new(speed * t, 0.0, 0.0))
+            .collect();
+        let mut multiplicities = vec![1; ts.len()];
+        multiplicities[0] = 2;
+        multiplicities[ts.len() - 1] = 2;
+        Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &control,
+                form: BSplineCurveForm::default(),
+                knot_multiplicities: &multiplicities,
+                knots: &ts,
+                knot_type: KnotType::default(),
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// #19075: where two knots lie within the zone tolerance of the drop (2^-20 apart, as
+    /// on `sphere_diff_3cylinders`' rails), the trim goes to the farther one; snapping to
+    /// the nearer one left the 2^-20 span between them as the rail's end span. A drop
+    /// 2.2e-8 past the second knot trims at x = 1 for an end, and one 2.2e-8 before the
+    /// first knot at x = 1 + 2^-20 for a start: the rail from the drop to either knot is at
+    /// most 9.8e-7 long, below the zone tolerance 1e-5. Where the farther knot is past the
+    /// zone tolerance (2e-5 away) the trim stays on the nearer one, as before.
+    ///
+    /// Every length is the rail's from the drop, not the parameter's and not the step from
+    /// the last knot taken: on a rail of speed 2 with knots 0.3 z apart in parameter
+    /// (0.6 z along the rail), an end dropped 1e-9 past the third knot goes to the second
+    /// (0.6 z + 2e-9 along the rail from the drop) and not to the first (1.2 z + 2e-9),
+    /// where a parameter distance (0.6 z) or a step from the second (0.6 z) would take it;
+    /// a start dropped before the first goes to the second too. A NaN drop takes no knot.
+    #[test]
+    fn rail_end_snaps_past_every_knot_within_the_zone_tolerance() {
+        let k = kernel();
+        let gap = 1.0 / 1_048_576.0; // 2^-20
+        let close = knot_rail(&[1.0, 1.0 + gap], 1.0);
+        let whole = Extent1d::from_min_max(0.0, 2.0);
+        let zone = 1e-5;
+        let snap = |rail: &Curve, start: bool, t: f64| {
+            snap_rail_end_to_knot(&k, rail, 0.0, &whole, zone, start, t).unwrap()
+        };
+        assert_eq!(snap(&close, false, 1.0 + gap + 2.2e-8), 1.0);
+        assert_eq!(snap(&close, true, 1.0 - 2.2e-8), 1.0 + gap);
+        let apart = knot_rail(&[1.0, 1.0 + 2e-5], 1.0);
+        assert_eq!(snap(&apart, false, 1.0 + 2e-5 + 2.2e-8), 1.0 + 2e-5);
+        assert_eq!(snap(&apart, true, 1.0 - 2.2e-8), 1.0);
+
+        let (first, second, third) = (1.0, 1.0 + 0.3 * zone, 1.0 + 0.6 * zone);
+        let fast = knot_rail(&[first, second, third], 2.0);
+        assert_eq!(snap(&fast, false, third + 1e-9), second);
+        assert_eq!(snap(&fast, true, first - 1e-9), second);
+        assert!(snap(&fast, false, f64::NAN).is_nan());
     }
 
     /// The read-only pre-filter of the tangent-seam check on an extended edge: a box's

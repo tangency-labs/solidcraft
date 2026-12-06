@@ -1136,6 +1136,177 @@ mod tests {
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
 
+    /// Regression (#25969): two features created unsuppressed with the same `body_name` can be
+    /// switched by configuration rows even when the auto-created `Default` row keeps both active,
+    /// including after saving/reopening, previewing, switching back through `Default`, and driving
+    /// suppression by rules.
+    #[test]
+    fn configuration_rows_switch_between_coexisting_default_alternatives() {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": "20 mm", "width": "10 mm", "height": "2 mm", "corner": [0, 0, 0], "operation": "new", "body_name": "plate", "name": "plate"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "3 mm", "corner": [4, 4, 2], "operation": "new", "body_name": "peg", "name": "peg_A"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "8 mm", "corner": [4, 4, 2], "operation": "new", "body_name": "peg", "name": "peg_B"}),
+        );
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": "5 mm", "body_name_template": "peg_{i}", "body_name_start": 2}),
+        );
+        run(&mut s, "appearance.assign", json!({"bodies": ["peg"], "color": "#ff8000"}));
+        let orange = s.doc.appearances.bodies.get("peg").cloned().expect("peg is orange");
+        // Both peg_A and peg_B are unsuppressed when configuring, so Default has both active.
+        run(&mut s, "config.configure", json!({"features": ["peg_A", "peg_B"]}));
+        run(&mut s, "config.row", json!({"name": "A", "values": {"suppress:peg_A": false, "suppress:peg_B": true}}));
+        run(&mut s, "config.row", json!({"name": "B", "values": {"suppress:peg_A": true, "suppress:peg_B": false}}));
+        run(&mut s, "config.activate", json!({"row": "A"}));
+
+        // Save and reopen before activating row B, matching #25969's workflow.
+        let saved = s.doc.to_json();
+        let mut s = Session::new(solidcraft_doc::format::read(&saved).unwrap());
+        let before_preview = s.doc.clone();
+        run(&mut s, "config.preview", json!({"row": "B"}));
+        assert_eq!(s.doc, before_preview, "previewing row B must not mutate the document");
+
+        // Row B activates peg_B under its requested name `peg`, so downstream pattern & look work.
+        run(&mut s, "config.activate", json!({"row": "B"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names, vec!["peg"]);
+        let st = s.model.state();
+        for name in ["plate", "peg", "peg_2", "peg_3"] {
+            assert!(st.body(name).is_some(), "missing body `{name}` in row B");
+        }
+        assert_eq!(s.doc.model_body_look(st.body("peg").unwrap()), Some(orange.clone()));
+        // plate (400) + 3 tall pegs (3 * 2 * 2 * 8 = 96) = 496 mm^3.
+        assert!((volume(&mut s) - 496.0).abs() < 1e-4, "row B volume={}", volume(&mut s));
+
+        // Switching through Default (both active) and back to B and A keeps working cleanly.
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let default_b_names = s.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names.clone();
+        assert_eq!(default_b_names.len(), 1);
+        assert_ne!(default_b_names[0], "peg", "coexisting Default row must disambiguate peg_B");
+        assert!(s.model.state().body(&default_b_names[0]).is_some());
+        run(&mut s, "config.activate", json!({"row": "B"}));
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names, vec!["peg"]);
+        assert!((volume(&mut s) - 496.0).abs() < 1e-4, "row B after Default volume={}", volume(&mut s));
+        run(&mut s, "config.activate", json!({"row": "A"}));
+        // plate (400) + 3 short pegs (3 * 2 * 2 * 3 = 36) = 436 mm^3.
+        assert!((volume(&mut s) - 436.0).abs() < 1e-4, "row A volume={}", volume(&mut s));
+
+        // Unconfigured active feature holding `peg` prevents a configured alternative from taking it.
+        let mut guarded = Session::default();
+        run(
+            &mut guarded,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "2 mm", "corner": [0, 0, 0], "operation": "new", "body_name": "peg", "name": "Fixed"}),
+        );
+        run(
+            &mut guarded,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "3 mm", "corner": [10, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_A"}),
+        );
+        run(
+            &mut guarded,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "8 mm", "corner": [20, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_B"}),
+        );
+        run(&mut guarded, "config.configure", json!({"features": ["peg_A", "peg_B"]}));
+        run(&mut guarded, "config.row", json!({"name": "B", "values": {"suppress:peg_A": true, "suppress:peg_B": false}}));
+        run(&mut guarded, "config.activate", json!({"row": "B"}));
+        assert_eq!(guarded.doc.features.iter().find(|f| f.name == "Fixed").unwrap().body_names, vec!["peg"]);
+        assert_ne!(guarded.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names, vec!["peg"]);
+
+        // Rule-driven suppression via parameters.change also restores the active alternative's name.
+        let mut ruled = Session::default();
+        run(&mut ruled, "parameters.add", json!({"name": "tall", "expression": "0", "unit": ""}));
+        let peg_a = run(
+            &mut ruled,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "3 mm", "corner": [0, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_A"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let peg_b = run(
+            &mut ruled,
+            "solid.box",
+            json!({"length": "2 mm", "width": "2 mm", "height": "8 mm", "corner": [0, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_B"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        run(&mut ruled, "solid.pattern.rectangular", json!({"bodies": ["peg"], "dir1": [1, 0, 0], "count1": 2, "spacing1": "5 mm"}));
+        run(&mut ruled, "config.configure", json!({"params": ["tall"]}));
+        run(
+            &mut ruled,
+            "config.rule",
+            json!({"rules": [
+                {"id": "off_a", "name": "Suppress A when tall", "enabled": true,
+                 "condition": {"type": "parameter", "parameter": "tall", "operator": "ge", "expression": "1"},
+                 "effect": {"type": "drive_suppression", "feature": peg_a, "value": true}},
+                {"id": "on_b", "name": "Keep B when tall", "enabled": true,
+                 "condition": {"type": "parameter", "parameter": "tall", "operator": "ge", "expression": "1"},
+                 "effect": {"type": "drive_suppression", "feature": peg_b, "value": false}}
+            ]}),
+        );
+        run(&mut ruled, "parameters.change", json!({"name": "tall", "expression": "1"}));
+        assert!(ruled.model.results.iter().all(|r| r.error.is_none()), "{:?}", ruled.model.results);
+        assert!(ruled.model.state().body("peg").is_some());
+        assert!((volume(&mut ruled) - 64.0).abs() < 1e-4, "rule-switched volume={}", volume(&mut ruled));
+
+        // An unrelated rule switch must not rename a coexisting feature whose peer was plainly suppressed.
+        let mut isolated = Session::default();
+        run(&mut isolated, "parameters.add", json!({"name": "hide_c", "expression": "0", "unit": ""}));
+        run(
+            &mut isolated,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_A"}),
+        );
+        run(
+            &mut isolated,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "peg", "name": "peg_B"}),
+        );
+        let extra = run(
+            &mut isolated,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "operation": "new", "body_name": "Extra", "name": "Extra"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        run(
+            &mut isolated,
+            "solid.cylinder",
+            json!({"name": "Bore", "diameter": 2, "height": 12, "base": [25, 5, -1], "axis": "Z", "operation": "cut", "targets": ["Body1"]}),
+        );
+        run(&mut isolated, "config.configure", json!({"params": ["hide_c"], "features": ["peg_A", "peg_B", "Extra"]}));
+        run(
+            &mut isolated,
+            "config.rule",
+            json!({"rule": {"id": "hide_extra", "name": "Hide Extra", "enabled": true,
+                "condition": {"type": "parameter", "parameter": "hide_c", "operator": "ge", "expression": "1"},
+                "effect": {"type": "drive_suppression", "feature": extra, "value": true}}}),
+        );
+        run(&mut isolated, "timeline.suppress", json!({"feature": "peg_A", "suppressed": true}));
+        assert_eq!(isolated.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names, vec!["Body1"]);
+        run(&mut isolated, "parameters.change", json!({"name": "hide_c", "expression": "1"}));
+        assert_eq!(
+            isolated.doc.features.iter().find(|f| f.name == "peg_B").unwrap().body_names,
+            vec!["Body1"],
+            "unrelated rule switch must preserve Body1 pin for downstream Bore"
+        );
+        assert!(isolated.model.results.iter().all(|r| r.error.is_none()), "{:?}", isolated.model.results);
+    }
+
     #[test]
     fn explicit_body_name_changes_update_a_recorded_request() {
         for (command, params) in [

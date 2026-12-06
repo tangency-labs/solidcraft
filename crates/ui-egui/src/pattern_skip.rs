@@ -196,19 +196,20 @@ pub(crate) fn busy(app: &SolveApp) -> bool {
             .is_some_and(|key| app.viewport.pattern_skip_cache.as_ref().is_none_or(|cache| cache.key != key))
 }
 
-pub(crate) fn show_status(app: &SolveApp, dialog: &Dialog, ui: &mut egui::Ui) {
+pub(crate) fn show_status(app: &SolveApp, dialog: &Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody) {
+    use crate::tool_form::{Content, Field};
     if let Some(cache) = cache_for_dialog(app, dialog) {
         if let Some(error) = &cache.error {
             let message = solidcraft_ui_text::format("ui.pattern_skip_failed", &[("error", error)]);
-            crate::ui_kit::text(ui, &message, crate::ui_kit::Text::Error("pattern_markers"));
+            host.show([Field::content("pattern_markers", Content::Error(&message))]);
         } else if cache.unavailable_members > 0 {
-            crate::ui_kit::text(ui, tr!(app, "ui.pattern_skip_unavailable"), crate::ui_kit::Text::Hint("pattern_markers"));
+            host.show([Field::hint("pattern_markers", tr!(app, "ui.pattern_skip_unavailable"))]);
             if cache.groups.iter().any(|group| dialog.pattern_skipped().0.binary_search(&group.address).is_ok()) {
-                crate::ui_kit::text(ui, tr!(app, "ui.pattern_skip_restore_whole_note"), crate::ui_kit::Text::Hint("pattern_group_restore"));
+                host.show([Field::hint("pattern_group_restore", tr!(app, "ui.pattern_skip_restore_whole_note"))]);
             }
         }
     } else if key_for_dialog(app, dialog).is_some() {
-        crate::ui_kit::text(ui, tr!(app, "ui.pattern_skip_computing"), crate::ui_kit::Text::Hint("pattern_markers"));
+        host.show([Field::hint("pattern_markers", tr!(app, "ui.pattern_skip_computing"))]);
     }
 }
 

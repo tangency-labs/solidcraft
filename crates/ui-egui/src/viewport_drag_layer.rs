@@ -24,8 +24,8 @@ const SAME_MOVE: f64 = 1e-7;
 /// display refinement ([`super::base_scene_key`]: a layer keeps the refinement it began with).
 #[derive(Clone)]
 pub(crate) struct SceneWorld {
-    world: Arc<ModelState>,
-    doc: Arc<Document>,
+    pub(super) world: Arc<ModelState>,
+    pub(super) doc: Arc<Document>,
     base: u64,
 }
 
