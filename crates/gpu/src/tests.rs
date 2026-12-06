@@ -71,7 +71,15 @@ fn fresh_headless_devices_finish_and_their_process_exits() {
                 made
             };
             let first = scope.spawn(create);
-            let second = scope.spawn(create);
+            // A second worker that can't start would leave the first waiting for it: wait in
+            // its place, so the first ends and the failure shows at once.
+            let second = match std::thread::Builder::new().spawn_scoped(scope, create) {
+                Ok(second) => second,
+                Err(e) => {
+                    barrier.wait();
+                    panic!("the second GPU worker could not start: {e}");
+                }
+            };
             [ok(first.join()), ok(second.join())]
         });
         if made == [0, 0] && std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() {

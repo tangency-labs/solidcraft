@@ -1123,7 +1123,7 @@
 {"case":"gen0003","input_hash":"c7a7a74ea001b01a","values":{"out":[0.0,1.0,0.0]}}
 {"case":"gen0004","input_hash":"045f4a2804f7b165","values":{"out":{"m":[-1.99998,6.00002,-0.99998059,143.32966,-1.0,1.0],"n":17}}}
 {"case":"gen0005","input_hash":"fd7a4fd95effd43d","values":{"out":[0.0,0.0]}}
-{"case":"gen0006","input_hash":"b46235a16612de93","values":{"out":[0.0,-1.0,-1.0,3.0,3.0,3.0,1.0]}}
+{"case":"gen0006","input_hash":"b46235a16612de93","values":{"out":[0.0,-1.0,-1.0,2.0,3.0,1.0]}}
 {"case":"gen0007","input_hash":"efba52b23259d6c9","values":{"out":[1.0]}}
 {"case":"gen0008","input_hash":"b31666fa64e4686f","values":{"out":[2.0,-1.0,0.0,2.0,1.0,3.0,0.0]}}
 {"case":"gen0009","input_hash":"cc45c43684ecec8c","values":{"out":{"m":[0.0,32.0,-8.0,356.27765,-1.0,16.0],"n":17}}}

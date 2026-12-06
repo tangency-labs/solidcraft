@@ -303,7 +303,12 @@ make the UV trim curves (and adjust edge and vertex tolerances to the gaps they 
 4. Every edge whose tolerance differs from the one its gaps call for (`bad_small_zone_tol_3d` or
    `bad_large_zone_tol_3d`, either direction past `EFF_ZERO`) is re-measured with the formula of
    §5.2, its faces' largest tolerance as the floor, and set without the only-grow guard: a stored
-   tolerance larger than its gaps need shrinks. Where the formula's gain on the sampled gap would
+   tolerance larger than its gaps need shrinks. Its `g_ee` is the larger of the gap between the
+   edges' 3D curves and the gap the loop test measures (Loop 0, invariant 6): between the face's
+   images of the two UV trims that meet at the corner, on the loop use the test walks, where both
+   uses have a trim and both images meet the corner's vertex within their edge's and the vertex's
+   tolerances. So a trim that ends short of its edge's end inside the read tolerance keeps a
+   tolerance that covers the corner. The recorded gaps stay the 3D curves'. Where the formula's gain on the sampled gap would
    take the edge to the size class's limit (1000 times the size class's tolerance, §5.1, which a
    raise in step 2 does not move), the edge takes the certified bound of its edge/face gap
    instead (`curve_face_gap_bound`) when that bound is under the pointer check's limit (1000
