@@ -251,7 +251,13 @@ fn bytes(scene: &Scene) -> String {
 fn labels(record: &Sheet) -> Set {
     block_text(
         record,
-        &Lettering { units: String::new(), length_format: Default::default(), language: String::new(), font: String::new() },
+        &Lettering {
+            units: String::new(),
+            length_format: Default::default(),
+            language: String::new(),
+            font: String::new(),
+            text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
+        },
         &[],
         true,
     )
@@ -3721,9 +3727,17 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
             };
-            let paper =
-                crate::drawing_dimension_paper::paper_group(&dimension, &resolved, &frame, 0.0, LineGroup::DEFAULT, &lettering, Default::default())
-                    .unwrap();
+            let paper = crate::drawing_dimension_paper::paper_group(
+                &dimension,
+                &resolved,
+                &frame,
+                0.0,
+                LineGroup::DEFAULT,
+                crate::drawing_dimension_paper::TextDirection::of(drawing),
+                &lettering,
+                Default::default(),
+            )
+            .unwrap();
             DrawnDimension {
                 dimension: id,
                 view: top,
@@ -10247,7 +10261,8 @@ fn ordinate_search_builds_one_leader_per_member() {
         let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
 
         LEADERS.with(|count| count.set(0));
-        let laid = paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, on.line_group, &fonts, local).unwrap();
+        let laid =
+            paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, on.line_group, paper::TextDirection::of(d), &fonts, local).unwrap();
         let built = LEADERS.with(std::cell::Cell::get);
         assert_eq!(laid.layout.lines.len(), target_count + 1);
         assert_eq!(built, target_count + 1, "the paper-edge search rebuilt leaders for {target_count} targets");
