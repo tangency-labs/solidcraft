@@ -6507,7 +6507,6 @@
   "ui.coincident": "Coincidente",
   "ui.collapse": "Recolher",
   "ui.collinear": "Colinear",
-  "ui.colour_vision_bends": "Curvas",
   "ui.colour_vision_deutan_tip": "Para percepção do verde fraca ou ausente",
   "ui.colour_vision_note": "Muda as cores que carregam significado: estados do esboço, eixos, dobras, análises e ícones. Se você usa filtros de cor do Windows, deixe isto desativado.",
   "ui.colour_vision_off_tip": "As cores do próprio tema",
