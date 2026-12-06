@@ -1120,6 +1120,12 @@ pub(crate) fn update(s: &mut Session) {
     s.drawing_scenes.updated = s.world_state().ok();
 }
 
+/// A number that changes each time a view of the drawing open is drawn again, or its dimensions are
+/// read again: what was picked on the sheet before it changed may no longer be what it shows.
+pub fn drawn_serial(s: &Session) -> u64 {
+    s.drawing_scenes.serial
+}
+
 /// `d`, the drawing open, is deferred and the model has moved on from its last [`update`].
 pub(crate) fn held(s: &Session, d: &Drawing) -> bool {
     s.world_state().is_ok_and(|state| s.drawing_scenes.holds(d, &state))

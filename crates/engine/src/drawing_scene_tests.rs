@@ -1216,6 +1216,12 @@ fn a_line_picked_under_the_pointer_draws_no_view() {
     assert!(super::held(&s, &d), "the test needs a held drawing");
     assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "held: the line it shows, under the pointer");
     assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "held: the line it shows, for a click");
+    // Updating the held drawing draws its views again: the sheet's drawn serial moves, so a line
+    // picked before it is picked again.
+    let before = drawn_serial(&s);
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    assert_ne!(drawn_serial(&s), before, "a view drawn again moves the serial");
 }
 
 /// The window's sheet never waits for the search for a font to fall back to: a title block text in
