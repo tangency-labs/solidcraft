@@ -970,7 +970,7 @@ mod tests {
             match seg {
                 Seg2::Cubic { p1, p2, p3, .. } => ob.cubic(p1, p2, p3),
                 Seg2::Line { b, .. } => ob.line(b),
-                _ => unreachable!(),
+                other => panic!("the test outline has only lines and cubics, not {other:?}"),
             }
         }
         let region =
