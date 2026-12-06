@@ -2,6 +2,7 @@
 //! surfaces: each call converts its records through `solidcore-convert`, calls the kernel, and
 //! converts what it returns back. The reader holds records; the kernel computes.
 
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::eval as k;
 use solidcore_convert as c;
 use solidcore_record::Vec3;
@@ -57,6 +58,68 @@ pub(crate) fn curves_within(a: &Curve, a_on: [f64; 2], b: &Curve, b_on: [f64; 2]
         return Ok(None);
     };
     a.curve.proved_together(&kernel, &a.interval, &b.curve, &b.interval, tol, &[]).map(Some).map_err(|e| e.to_string())
+}
+
+/// The range of an edge projected onto an axis. Project the kernel's certified control hull
+/// with each point's coordinate error, or project its certified box if it has no piece hull.
+pub(crate) fn curve_axis_range(curve: &Curve, interval: [f64; 2], origin: Vec3, axis: Vec3) -> Option<Ivl> {
+    let kernel = solidcore::kernel::Kernel::default();
+    let made = solidcore::curve::from_parameters::from_parameters(&kernel, &c::curve(curve).ok()?, interval).ok()?;
+    let project = |[x, y, z]: [Ivl; 3]| {
+        (x - Ivl::from(origin.x)) * Ivl::from(axis.x) + (y - Ivl::from(origin.y)) * Ivl::from(axis.y) + (z - Ivl::from(origin.z)) * Ivl::from(axis.z)
+    };
+    let range = if let Some(points) = made.curve.piece_hull_points(&made.interval) {
+        points
+            .into_iter()
+            .map(|(point, error)| {
+                let slack = Ivl::new(-error, error);
+                project([Ivl::from(point.x) + slack, Ivl::from(point.y) + slack, Ivl::from(point.z) + slack])
+            })
+            .reduce(Ivl::hull)?
+    } else {
+        let bounds = made.curve.certified_bounding_box(&kernel, &made.interval).ok()??;
+        let (lo, hi) = (bounds.min(), bounds.max());
+        project([Ivl::new(lo.x, hi.x), Ivl::new(lo.y, hi.y), Ivl::new(lo.z, hi.z)])
+    };
+    range.is_finite().then_some(range)
+}
+
+/// A record curve over an interval of its parameter, made the kernel's once to drop points onto
+/// ([`Self::nearest`]).
+pub(crate) struct CurveNearest {
+    kernel: solidcore::kernel::Kernel,
+    record: k::Curve,
+    interval: [f64; 2],
+    made: solidcore::curve::from_parameters::EdgeCurve,
+}
+
+impl CurveNearest {
+    /// `curve` over `interval` as the kernel's ([`solidcore::curve::from_parameters::from_parameters`]):
+    /// `None` where it does not convert or the kernel cannot make it.
+    pub(crate) fn new(curve: &Curve, interval: [f64; 2]) -> Option<Self> {
+        let kernel = solidcore::kernel::Kernel::default();
+        let record = c::curve(curve).ok()?;
+        let made = solidcore::curve::from_parameters::from_parameters(&kernel, &record, interval).ok()?;
+        Some(CurveNearest { kernel, record, interval, made })
+    }
+
+    /// The record parameter in the interval of the point nearest `p`, and how far it lies: the
+    /// kernel's global minimising drop of `p` onto the curve
+    /// ([`solidcore::curve::curve::Curve::drop_point`], no guess, no end snapping, `tol` its
+    /// distance tolerance) and its parameter as the record's
+    /// ([`solidcore::curve::from_parameters::record_parameter`]: radians on a circle or ellipse).
+    /// `None` where the drop fails or finds no point.
+    pub(crate) fn nearest(&self, p: Vec3, tol: f64) -> Option<(f64, f64)> {
+        use solidcore::geom::global_solver::SolverOperation;
+        let (k, curve) = (&self.kernel, &self.made.curve);
+        let dropped = curve.drop_point(k, &self.made.interval, c::vec3(p), None, tol, None, SolverOperation::Minimize).ok()?;
+        if !dropped.success {
+            return None;
+        }
+        let at = curve.evaluate_point(k, dropped.parameter).ok()?;
+        let s = solidcore::curve::from_parameters::record_parameter(&self.record, self.interval, dropped.parameter, at);
+        Some((s, dropped.distance))
+    }
 }
 
 /// A curve record ready to evaluate.
@@ -163,6 +226,10 @@ impl SurfaceEval {
     pub(crate) fn iso_within(&self, uv: [f64; 2], d: usize, range: (f64, f64), centre: Vec3, reach: f64) -> Result<bool, String> {
         self.0.iso_within(uv, d, range, c::vec3(centre), reach).map_err(|e| e.to_string())
     }
+    /// Like [`Self::iso_within`], distinguishing a proved excursion from an open decision.
+    pub(crate) fn iso_reach(&self, uv: [f64; 2], d: usize, range: (f64, f64), centre: Vec3, reach: f64) -> Result<Option<bool>, k::EvalError> {
+        self.0.iso_reach(uv, d, range, c::vec3(centre), reach)
+    }
     /// A certified bound on how far the surface moves when a point of the strip `along` x `across`
     /// moves along `d` by at most `o` within it ([`k::SurfaceEval::strip_shift_bound`]), rounded up;
     /// refused for a surface that is not a spline and where no bound is decided.
@@ -176,6 +243,81 @@ impl SurfaceEval {
         let moved = self.0.pcurve_onto_knots(&c::curve2(pc), tolerance).map_err(|e| e.to_string())?;
         Ok(moved.map(|m| (c::record_curve2(m.pcurve), m.displacement)))
     }
+}
+
+/// Most control points in one direction of a net the orientation check takes without a bound
+/// on its work: the largest a record held before the cap rose to
+/// [`solidcore_record::brep::MAX_SPLINE_CONTROLS`]. A shell with a bigger net (a face's
+/// surface, an edge's curve or a pcurve) is checked within [`BIG_NET_SIGN_CELLS`].
+const SMALL_NET: usize = 4_096;
+
+/// Most enclosure cells the volume sign of a shell with a net past [`SMALL_NET`] may evaluate.
+///
+/// The enclosure takes one starting cell for each polynomial piece of each pcurve (cut where it
+/// crosses a knot line of its surface), and one for each piece of the gap along each edge, and
+/// evaluates every one before it refines any. A block whose top is one B-spline of 4,400 x 2
+/// control points starts with 27,000 cells, some 55 µs each (a `ci` build): 1.5 s, the
+/// import's other work taking as long again; one real assembly's four such faces took 1,300 s.
+/// A shell is decided within about a second, its estimate ([`sign_cells_estimate`]) past the
+/// cells refused before any is evaluated.
+const BIG_NET_SIGN_CELLS: usize = 1 << 14;
+
+/// Control points of a curve in one direction (0 for a curve that is not a spline).
+fn curve_controls(curve: &Curve) -> usize {
+    match curve {
+        Curve::Spline { points, .. } => points.len(),
+        Curve::RationalSpline { homogeneous, .. } => homogeneous.len(),
+        _ => 0,
+    }
+}
+
+/// Control points of a pcurve.
+fn pcurve_controls(curve: &Curve2) -> usize {
+    match curve {
+        Curve2::Spline { points, .. } => points.len(),
+        Curve2::RationalSpline { homogeneous, .. } => homogeneous.len(),
+    }
+}
+
+/// The most control points of a surface in either direction (0 for one that is not a spline).
+fn surface_controls(surface: &Surface) -> usize {
+    match surface {
+        Surface::Spline { points, .. } => points.len().max(points.first().map_or(0, Vec::len)),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.len().max(homogeneous.first().map_or(0, Vec::len)),
+        _ => 0,
+    }
+}
+
+/// Whether `shell` of `record` holds a net past [`SMALL_NET`] controls in one direction, and
+/// about the starting cells of its volume enclosure, which has one cell for each piece of each
+/// pcurve and one for each piece of each edge's gap: for each edge use, the controls of its
+/// pcurve or its edge's curve, whichever has more, and half its edge's (26,400 for the block of
+/// 4,400 x 2 whose enclosure starts with 27,371).
+pub(crate) fn sign_cells_estimate(record: &solidcore_record::brep::Brep, shell: usize) -> (bool, usize) {
+    use solidcore_record::brep::{Loop, Shell};
+    let Some(Shell::Faces { faces, .. }) = record.shells.get(shell) else {
+        return (false, 0);
+    };
+    let (mut big, mut cells) = (false, 0usize);
+    for side in faces {
+        let Some(face) = record.faces.get(side.face as usize) else { continue };
+        big |= surface_controls(&face.surface) > SMALL_NET || face.nurbs.as_ref().is_some_and(|n| surface_controls(n) > SMALL_NET);
+        for lp in &face.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for used in edges {
+                let n = pcurve_controls(&used.pcurve);
+                let curve = record
+                    .edges
+                    .get(used.edge as usize)
+                    .map_or(0, |edge| curve_controls(&edge.curve).max(edge.nurbs.as_ref().map_or(0, curve_controls)));
+                big |= n.max(curve) > SMALL_NET;
+                // the use's pieces (its pcurve as the kernel makes it has the edge's), and half
+                // the edge's gap: its two uses share it
+                cells = cells.saturating_add(n.max(curve)).saturating_add(curve / 2);
+            }
+        }
+    }
+    (big, cells)
 }
 
 /// The curve where surfaces `a` and `b` meet, from `from` to `to` (two points within `reach` of
@@ -338,10 +480,18 @@ fn trace_box(s: &Surface, eval: &k::SurfaceEval, uv_p: [f64; 2], uv_q: [f64; 2],
 
 /// The sign of one closed shell, certified by the kernel's volume enclosure.
 /// No numerical estimate decides a repaired shell's absolute direction.
+///
+/// A shell holding a net past [`SMALL_NET`] controls is decided within
+/// [`BIG_NET_SIGN_CELLS`] cells, and refused ("not certified within its work budget") when its
+/// estimate is past them or refinement spends them, as a sign not certified is.
 pub(crate) fn shell_volume_positive(record: &solidcore_record::brep::Brep, shell: usize) -> Result<bool, Error> {
-    use solidcore::mass::enclosure::{VolumeSign, volume_sign};
+    use solidcore::mass::enclosure::{VolumeSign, volume_sign, volume_sign_within_cells};
     use solidcore_record::brep::Region;
 
+    let (big, estimate) = sign_cells_estimate(record, shell);
+    if big && estimate > BIG_NET_SIGN_CELLS {
+        return Err(over_budget(estimate));
+    }
     let mut kernel = solidcore::kernel::Kernel::default();
     if let Some(token) = solidcore_ops::cancel::current() {
         token.check("STEP shell volume").map_err(|e| e.to_string())?;
@@ -352,11 +502,24 @@ pub(crate) fn shell_volume_positive(record: &solidcore_record::brep::Brep, shell
     single.regions = vec![Region { shells: vec![shell], void: false }, Region { shells: vec![shell], void: false }];
     let single = single.canonical().map_err(|e| e.to_string())?.brep;
     let mut body = c::brep::to_kernel_body(&mut kernel, &single, true).map_err(|e| e.to_string())?;
-    match volume_sign(&kernel, &mut body).map_err(|e| e.to_string())? {
+    let sign = if big {
+        volume_sign_within_cells(&kernel, &mut body, BIG_NET_SIGN_CELLS).map_err(|_| over_budget(estimate))?
+    } else {
+        volume_sign(&kernel, &mut body).map_err(|e| e.to_string())?
+    };
+    match sign {
         VolumeSign::Positive(_) => Ok(true),
         VolumeSign::Negative(_) => Ok(false),
+        VolumeSign::Undecided(e) if big && e.stop == solidcore::mass::enclosure::EnclosureStop::Budget => Err(over_budget(estimate)),
         VolumeSign::Undecided(_) => Err("the repaired shell's volume sign is not certified".into()),
     }
+}
+
+/// The refusal of a shell whose volume sign would cost more than [`BIG_NET_SIGN_CELLS`].
+fn over_budget(estimate: usize) -> Error {
+    format!(
+        "the shell's volume sign is not certified within its work budget (a net past {SMALL_NET} control points, some {estimate} enclosure cells)"
+    )
 }
 
 /// The exact NURBS forms of the analytic kinds ([`k::form`]), over records.

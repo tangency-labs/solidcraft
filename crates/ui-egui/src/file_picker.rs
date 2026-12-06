@@ -10,6 +10,40 @@ use serde_json::{Value, json};
 
 use crate::SolveApp;
 
+/// One group of the host's Open dialog: the label it shows for the group, and the extensions it
+/// offers (`*` for any file). A group with an empty label is the dialog's own first group, named
+/// after its extensions (the type the command reads).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenFilter {
+    pub label: String,
+    pub extensions: Vec<String>,
+}
+
+impl OpenFilter {
+    /// The group a command of `extensions` asks for: no label of its own, as its type names it.
+    pub(crate) fn unnamed(extensions: &[&str]) -> Self {
+        OpenFilter { label: String::new(), extensions: extensions.iter().map(|e| e.to_string()).collect() }
+    }
+
+    /// The group `label` asks for: the files a person picks by what they are, not by their type's
+    /// extensions.
+    pub(crate) fn named(label: &str, extensions: &[&str]) -> Self {
+        OpenFilter { label: label.to_string(), extensions: extensions.iter().map(|e| e.to_string()).collect() }
+    }
+
+    /// Every extension the groups offer, in order, each once: what a host whose dialog has one list
+    /// of types rather than a filter per kind of file offers (the browser).
+    pub fn every(filters: &[OpenFilter]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for extension in filters.iter().flat_map(|filter| filter.extensions.iter()) {
+            if !out.contains(extension) {
+                out.push(extension.clone());
+            }
+        }
+        out
+    }
+}
+
 /// A host picker answer: a selected path, or `None` when cancelled.
 pub type FilePickerFuture = Pin<Box<dyn Future<Output = Option<String>>>>;
 /// A host picker answer for several files: the selected paths, none when cancelled.
@@ -67,17 +101,25 @@ impl SolveApp {
     }
 
     pub(crate) fn pick_open(&mut self, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
-        self.pick_open_for(&[], complete);
+        self.pick_open_filters(&[], complete);
     }
 
     /// Open a file of this type: the picker offers these extensions first (#1801).
     pub(crate) fn pick_open_for(&mut self, extensions: &[&str], complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
+        let filters: Vec<OpenFilter> = (!extensions.is_empty()).then(|| OpenFilter::unnamed(extensions)).into_iter().collect();
+        self.pick_open_filters(&filters, complete);
+    }
+
+    /// Open a file, with the picker's groups named: the dialog opens on the first group, and the
+    /// host adds the kinds of file every Open offers after them (Insert PCB picks a board by what
+    /// it is, not by its files' extensions).
+    pub(crate) fn pick_open_filters(&mut self, filters: &[OpenFilter], complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
         if self.file_picker_busy() {
             return;
         }
         // The dialog offers the files installed importer plugins read too.
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
-        self.begin_picker(|services| services.pick_open.as_ref().map(|pick| pick(extensions)), Box::new(complete));
+        self.begin_picker(|services| services.pick_open.as_ref().map(|pick| pick(filters)), Box::new(complete));
     }
 
     /// Ask for one file of a kind (`label`, `extensions`), with the host's dialog for it, or the
@@ -91,7 +133,7 @@ impl SolveApp {
         self.begin_picker(
             |services| match services.pick_file.as_ref() {
                 Some(pick) => Some(pick(label, extensions)),
-                None => services.pick_open.as_ref().map(|pick| pick(extensions)),
+                None => services.pick_open.as_ref().map(|pick| pick(&[OpenFilter::named(label, extensions)])),
             },
             Box::new(complete),
         );
@@ -562,8 +604,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let asked: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
         let log = asked.clone();
-        h.app.services.pick_open = Some(Box::new(move |extensions| {
-            log.borrow_mut().push(extensions.iter().map(|e| e.to_string()).collect());
+        h.app.services.pick_open = Some(Box::new(move |filters: &[OpenFilter]| {
+            log.borrow_mut().push(filters.first().map(|filter| filter.extensions.clone()).unwrap_or_default());
             Box::pin(std::future::ready(None))
         }));
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -631,8 +673,8 @@ mod tests {
         h.app.home.open = false;
         let asked: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
         let log = asked.clone();
-        h.app.services.pick_open = Some(Box::new(move |types: &[&str]| {
-            log.borrow_mut().push(types.iter().map(|t| t.to_string()).collect());
+        h.app.services.pick_open = Some(Box::new(move |filters: &[OpenFilter]| {
+            log.borrow_mut().push(filters.first().map(|filter| filter.extensions.clone()).unwrap_or_default());
             Box::pin(std::future::ready(None))
         }));
         crate::params_dialog::open(&mut h.app);

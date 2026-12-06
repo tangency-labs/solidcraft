@@ -28,7 +28,7 @@ const READ_METHODS: &[&str] = &[
 
 /// Commands that write a file and leave the design as it is. `file.save` and `file.save_as`
 /// count: they mark the design saved, but change nothing in it.
-const FILE_COMMANDS: &[&str] = &["assembly.propagate", "file.export", "file.save", "file.save_as", "file.save_mesh"];
+const FILE_COMMANDS: &[&str] = &["assembly.propagate", "file.export", "file.save", "file.save_all", "file.save_as", "file.save_mesh"];
 
 /// Commands that write a file only when given an `output_path`.
 #[rustfmt::skip]

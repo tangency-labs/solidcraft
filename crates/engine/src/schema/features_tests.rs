@@ -40,14 +40,30 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<BoxParams>(),
-        &["body_name", "body_names", "center", "corner", "height", "length", "name", "operation", "participants", "targets", "touching", "width"],
+        &[
+            "all_bodies_touched",
+            "body_name",
+            "body_names",
+            "center",
+            "corner",
+            "height",
+            "length",
+            "name",
+            "operation",
+            "participants",
+            "targets",
+            "touching",
+            "width",
+        ],
     );
     assert_keys(
         input_schema_for::<ExtrudeParams>(),
         &[
+            "all_bodies_touched",
             "body",
             "body_name",
             "body_names",
+            "component_name",
             "convention",
             "curves",
             "direction",
@@ -62,6 +78,7 @@ fn schemas_and_the_key_check_agree() {
             "fixed",
             "from",
             "name",
+            "new_component",
             "operation",
             "participants",
             "profiles",
@@ -88,6 +105,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<RevolveParams>(),
         &[
+            "all_bodies_touched",
             "angle",
             "angle2",
             "axis",
@@ -114,19 +132,34 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<CylinderParams>(),
-        &["axis", "base", "body_name", "body_names", "diameter", "height", "name", "operation", "participants", "radius", "references", "targets"],
+        &[
+            "all_bodies_touched",
+            "axis",
+            "base",
+            "body_name",
+            "body_names",
+            "diameter",
+            "height",
+            "name",
+            "operation",
+            "participants",
+            "radius",
+            "references",
+            "targets",
+        ],
     );
     assert_keys(
         input_schema_for::<SphereParams>(),
-        &["body_name", "body_names", "center", "diameter", "name", "operation", "participants", "radius", "targets"],
+        &["all_bodies_touched", "body_name", "body_names", "center", "diameter", "name", "operation", "participants", "radius", "targets"],
     );
     assert_keys(
         input_schema_for::<TorusParams>(),
-        &["body_name", "body_names", "center", "major", "minor", "name", "operation", "participants", "targets"],
+        &["all_bodies_touched", "body_name", "body_names", "center", "major", "minor", "name", "operation", "participants", "targets"],
     );
     assert_keys(
         input_schema_for::<ConeParams>(),
         &[
+            "all_bodies_touched",
             "axis",
             "base",
             "body_name",
@@ -146,6 +179,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<PipeParams>(),
         &[
+            "all_bodies_touched",
             "body_name",
             "body_names",
             "diameter",
@@ -181,9 +215,13 @@ fn schemas_and_the_key_check_agree() {
             "body_name",
             "body_names",
             "corner",
+            "distance",
+            "distance2",
             "edge_radii",
             "edges",
+            "faces",
             "fit",
+            "flip",
             "knots",
             "mid",
             "name",
@@ -481,6 +519,33 @@ fn combine_check_takes_what_the_schema_allows() {
     }
 }
 
+/// #17274: Plane at Angle's contract takes a call with no `base` and one line (a straight edge or a
+/// sketch line), as well as the two-pick forms it took before: each call's check finds no issue
+/// exactly when the call matches the schema. Whether the line bounds a flat face, or a sketch
+/// reference names a line, is the handler's to check.
+#[test]
+fn plane_at_angle_check_takes_one_line_without_a_base() {
+    let schema = input_schema_for::<PlaneAtAngleParams>();
+    let schema = schema.as_value();
+    for (p, takes) in [
+        (json!({"axis": {"sketch": 1, "curve": "l1"}, "angle": 30}), true),
+        (json!({"base": null, "axis": {"sketch": "Sketch1", "curve": "l1"}, "angle": "30 deg", "name": "P"}), true),
+        (json!({"axis": {"type": "sketch_curve", "sketch": 1, "curve": "l1"}, "angle": 30}), true),
+        (json!({"axis": {"edge": [1, 2, 3]}, "angle": 30}), true),
+        (json!({"base": "XY", "axis": "X", "angle": 30}), true),
+        (json!({"base": "XY", "axis": {"sketch": 1, "curve": "l1"}, "angle": 30}), true),
+        (json!({"axis": {"sketch": 1}, "angle": 30}), false),
+        (json!({"axis": {"sketch": 1, "point": "p1"}, "angle": 30}), false),
+        (json!({"axis": {"sketch": true, "curve": "l1"}, "angle": 30}), false),
+        (json!({"axis": {"sketch": 1, "curve": "l1"}}), false),
+        (json!({"angle": 30}), false),
+    ] {
+        let issues = crate::schema::issues("construct.plane.at_angle", &p);
+        assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
+        assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    }
+}
+
 /// #12917: Combine replies with `CombineResult`, with the keys it gave before, in each of its
 /// forms: a join, a cut keeping its tool, an intersect, a join into one body, and a join into a
 /// new component (which adds the component's id). In Warn, without warnings, so its contract
@@ -521,6 +586,7 @@ fn combine_replies_with_combine_result() {
 fn sweep_schemas_and_the_key_check_agree() {
     let shape = ["orientation", "rail_fit", "rails", "scale", "twist"];
     let mut solid = vec![
+        "all_bodies_touched",
         "body",
         "body_name",
         "body_names",
@@ -944,6 +1010,7 @@ fn feature_result_serializes_like_the_old_reply() {
             warning: warning.clone(),
             ms,
             param_warnings: vec![],
+            component: None,
             notice: None,
             note: None,
         };
@@ -1011,6 +1078,7 @@ fn fillet_replies_match_its_output_schema() {
     let reduced = run(json!({"edges": [[20, 0, 10]], "radius": 15, "fit": "reduce"}));
     assert!(reduced.get("radius_applied").is_some_and(Value::is_number) && reduced.get("radii_applied").is_some_and(Value::is_array), "{reduced}");
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "chord"}));
+    run(json!({"edges": [[20, 0, 10]], "type": "two_distance", "distance": 1, "distance2": "2 mm", "flip": true}));
     run(json!({"edges": [{"body": "B", "index": 0}], "radius": 0.5, "tangent_chain": false}));
     run(json!({"edges": [[20, 0, 10], [20, 30, 10]], "radius": 1, "edge_radii": [1, "2 mm"], "tangent_chain": false}));
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "curvature"}));

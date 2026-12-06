@@ -170,14 +170,39 @@ mod tests {
             assert!(is_fxc(&crate::dx12_compiler_for(setting, None)), "{setting:?} without DXC beside the program: FXC");
             assert!(beside_program(&crate::dx12_compiler_for(setting, beside())), "{setting:?} with DXC beside the program: that one");
         }
-        // Named compilers stay as wgpu reads them; `dxc` keeps loading the DLL by name.
+        // FXC and static DXC retain their meaning. Dynamic DXC cannot search PATH on Windows.
         for setting in [Some("fxc"), Some("FXC")] {
             assert!(is_fxc(&crate::dx12_compiler_for(setting, beside())), "{setting:?} keeps FXC even with DXC beside the program");
         }
         for setting in [Some("dxc"), Some("DynamicDxc")] {
-            assert!(by_name(&crate::dx12_compiler_for(setting, None)), "{setting:?} loads dxcompiler.dll by name");
+            if cfg!(target_os = "windows") {
+                assert!(is_fxc(&crate::dx12_compiler_for(setting, None)));
+                assert!(beside_program(&crate::dx12_compiler_for(setting, beside())));
+            } else {
+                assert!(by_name(&crate::dx12_compiler_for(setting, None)));
+            }
         }
         assert!(matches!(crate::dx12_compiler_for(Some("staticdxc"), None), wgpu::Dx12Compiler::StaticDxc));
+    }
+
+    #[test]
+    fn d3d12_bundle_paths_require_both_windows_dlls() {
+        // Construct a host-absolute path so this pure Windows policy test also runs on Unix.
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/bundle"));
+        let compiler = dir.join("dxcompiler.dll");
+        let validator = dir.join("dxil.dll");
+        for files in [vec![], vec![compiler.clone()], vec![validator.clone()]] {
+            let chosen = crate::bundled_dxc(dir, |path| files.iter().any(|file| file == path), true);
+            assert!(chosen.is_none(), "partial bundles must use FXC");
+            assert!(matches!(crate::dx12_compiler_for(None, chosen), wgpu::Dx12Compiler::Fxc));
+        }
+        let chosen = crate::bundled_dxc(dir, |path| path == compiler || path == validator, true);
+        assert_eq!(chosen, Some(compiler.clone()));
+        assert!(
+            matches!(crate::dx12_compiler_for(None, chosen), wgpu::Dx12Compiler::DynamicDxc { dxc_path } if dxc_path == compiler.to_str().unwrap())
+        );
+        assert!(crate::bundled_dxc(std::path::Path::new("relative"), |_| true, true).is_none());
+        assert_eq!(crate::bundled_dxc(dir, |path| path == compiler, false), Some(compiler));
     }
 
     /// A buffer wgpu refuses: mapped for reading and for writing at once.

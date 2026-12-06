@@ -128,12 +128,12 @@ fn every_option_reaches_the_command() {
     choose(&mut h, "thread.interleaved_grooves", "2");
     choose(&mut h, "Extent", "Length");
     type_in(&mut h, "Length", "6 mm");
+    click(&mut h, &["dialog:Modeled"]);
     choose(&mut h, "End", "ui.fade");
     type_in(&mut h, "Fade Length", "1.5 mm");
     choose(&mut h, "Chamfer", "Start");
     type_in(&mut h, "Chamfer Angle", "30 deg");
     type_in(&mut h, "Chamfer Depth", "0.5 mm");
-    click(&mut h, &["dialog:Modeled"]);
     let mut p = params(&h);
     p.as_object_mut().unwrap().remove("faces");
     p.as_object_mut().unwrap().remove("single_face_selection");
@@ -163,10 +163,10 @@ fn every_option_reaches_the_command() {
 #[test]
 fn only_the_fields_that_apply_are_shown() {
     let mut h = shaft();
-    for row in ["thread.series", "Size", "Designation", "Hand", "thread.interleaved_grooves", "Extent", "Chamfer", "End"] {
+    for row in ["thread.series", "Size", "Designation", "Hand", "thread.interleaved_grooves", "Extent", "Chamfer"] {
         assert!(shown(row), "{row}");
     }
-    for row in ["Steep Flank", "Length", "Fade Length", "Chamfer Angle", "Chamfer Depth"] {
+    for row in ["Steep Flank", "Length", "End", "Fade Length", "Chamfer Angle", "Chamfer Depth"] {
         assert!(!shown(row), "{row}");
     }
     let inputs = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>();
@@ -191,6 +191,7 @@ fn only_the_fields_that_apply_are_shown() {
     assert!(shown("Length"));
     choose(&mut h, "Extent", "Full");
     assert_eq!(inputs(&h), ["Cylindrical face"]);
+    click(&mut h, &["dialog:Modeled"]);
     choose(&mut h, "End", "ui.fade");
     assert_eq!(inputs(&h), ["Cylindrical face", START_END], "a runout starts at an end");
     assert!(shown("Fade Length"));
@@ -198,6 +199,29 @@ fn only_the_fields_that_apply_are_shown() {
     assert!(shown("Chamfer Angle") && shown("Chamfer Depth"));
     let p = params(&h);
     assert!(p.get("chamfer_angle").is_none() && p.get("chamfer_depth").is_none(), "empty values take ISO 4753's: {p}");
+}
+
+#[test]
+fn cosmetic_thread_clears_fade_even_when_ends_are_collapsed() {
+    let mut h = shaft();
+    assert!(!shown("End"));
+    click(&mut h, &["dialog:Modeled"]);
+    choose(&mut h, "End", "ui.fade");
+    type_in(&mut h, "Fade Length", "1 mm");
+    assert_eq!(params(&h)["ease_out"], "1 mm");
+    click(&mut h, &["dialog:section:Ends"]);
+    click(&mut h, &["dialog:Modeled"]);
+    assert!(params(&h).get("ease_out").is_none());
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Cylindrical face"]);
+    click(&mut h, &["dialog:section:Ends"]);
+    assert!(!shown("End"));
+    assert!(!shown("Fade Length"));
+    click(&mut h, &["dialog:Modeled"]);
+    assert!(shown("End"));
+    assert!(!shown("Fade Length"));
+    assert!(params(&h).get("ease_out").is_none());
+    choose(&mut h, "End", "ui.fade");
+    assert_eq!(params(&h)["ease_out"], "standard", "the previous explicit fade length must not return");
 }
 
 /// The picks: the end the thread starts from, and a plane or a face to run up to.
@@ -239,6 +263,7 @@ fn a_form_change_keeps_what_still_applies() {
     choose(&mut h, "thread.interleaved_grooves", "3");
     choose(&mut h, "Extent", "Length");
     type_in(&mut h, "Length", "4 mm");
+    click(&mut h, &["dialog:Modeled"]);
     choose(&mut h, "End", "ui.fade");
     let kept = options(&h);
 

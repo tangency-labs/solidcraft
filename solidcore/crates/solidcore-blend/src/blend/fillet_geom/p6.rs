@@ -135,10 +135,12 @@ use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_E
 use crate::geom::context::{MarkLock, MarkType};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{SolutionArray, SolutionObject};
+use crate::geom::tol::zone_tol3d;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
@@ -1834,6 +1836,39 @@ impl FilletBrep {
         Ok(())
     }
 
+    /// Whether every point of rail `e`'s curve lies farther from `new_box` (a proved box
+    /// holding the split-off face) than the zone tolerance [`classify_face_point`] allows,
+    /// so that none of its points can be classified as on `new_face`. `false` when the
+    /// curve has no proved box, and then the point is classified as upstream.
+    fn rail_is_apart_from(
+        &self,
+        k: &Kernel,
+        e: EdgeId,
+        target: &Brep,
+        orig_face: FaceId,
+        new_box: &Extent3d,
+    ) -> Result<bool> {
+        // `should_swap_faces` classifies a point of the curve only when the edge has an
+        // interval or a curve classification; without either it classifies the fillet
+        // corner's vertex, which the rail's box says nothing about.
+        let interval = self.brep().edge(e)?.interval;
+        if !(interval.is_init() || interval.has_negative_length())
+            && self.fillet_edge(e)?.curve_class().is_none()
+        {
+            return Ok(false);
+        }
+        let Some(curve) = self.brep().edge(e)?.curve.as_ref() else {
+            return Ok(false);
+        };
+        let rail_box = match curve.certified_bounding_box(k, &curve.natural_interval()) {
+            Ok(Some(b)) => b,
+            Err(error) if error.is_unported_or_cancelled() => return Err(error),
+            Ok(None) | Err(_) => return Ok(false),
+        };
+        let zone = zone_tol3d(k, face2::tolerance(target, orig_face)?);
+        Ok(rail_box.min_distance(new_box) > zone)
+    }
+
     /// `SmFilletEdge::ShouldSwapFaces(pOrigFace, pNewFace)`: whether fillet edge `e`
     /// lies on `new_face` and not `orig_face` (both of `target`), by classifying a
     /// point of it (`sm_ClassifyFacePoint`): its curve at the middle of its interval
@@ -1857,6 +1892,28 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<bool> {
+        self.should_swap_faces_apart_from(k, e, orig_face, new_face, target, corners, None)
+    }
+
+    /// [`Self::should_swap_faces`] with a proved box holding `new_face` (grown by its
+    /// tolerances): a rail whose curve lies farther than the classification's zone
+    /// tolerance from it cannot be on `new_face`, so it stays on `orig_face` without
+    /// classifying a point. A saving only; not upstream (#2811).
+    pub(crate) fn should_swap_faces_apart_from(
+        &self,
+        k: &Kernel,
+        e: EdgeId,
+        orig_face: FaceId,
+        new_face: FaceId,
+        target: &mut Brep,
+        corners: &[FilletCorner],
+        new_face_box: Option<&Extent3d>,
+    ) -> Result<bool> {
+        if let Some(new_box) = new_face_box {
+            if self.rail_is_apart_from(k, e, target, orig_face, new_box)? {
+                return Ok(false);
+            }
+        }
         let fe = self.fillet_edge(e)?;
         let interval = self.brep().edge(e)?.interval;
 
@@ -2610,6 +2667,153 @@ impl FilletBrep {
         )
     }
 
+    /// The opposite-rail point at the same cross-section station as `at` (`uv` on `fb_face`'s
+    /// surface, rail `ii`, rail `tangent`), for [`fillet_side_at_rail`].
+    ///
+    /// Why at the same station and not by 3D closest point onto the other rail
+    /// ([`Self::other_rail_point`]): [`fillet_side_at_rail`]'s proof requires the station chord
+    /// `c = rho_j(s) - rho_i(s)`. On a tapering fillet whose two rails converge sharply to a
+    /// shared crest vertex (such as a round over an acute-angle mitre seam), an unconstrained 3D
+    /// closest-point drop onto the other rail can snap to the shared crest instead of the
+    /// opposite rail at the same station; when the rail curves toward the kept body, that
+    /// secant chord projects onto the kept side and deletes the rest of the body.
+    ///
+    /// Reading the opposite boundary at the fixed longitudinal parameter on `fb_face`'s surface
+    /// gives the exact same-station point for open strips (`BSplineSurface`, `ProceduralBlend`,
+    /// `Sphere` patches) and, via the opposite rail's cross-section parameter, for periodic or
+    /// trimmed strips (analytic cylinders including overhanging planar weld beads, and tori).
+    /// Returns `None` when `fb_face` has no surface or the rail does not follow a surface
+    /// iso-parameter, letting the caller use [`Self::other_rail_point`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the face, surface, curve and drop evaluations.
+    #[allow(clippy::too_many_arguments)]
+    fn same_station_other_rail_point(
+        &self,
+        k: &Kernel,
+        fillet_brep: &Brep,
+        fb_face: Option<FaceId>,
+        geom: &super::p1::FilletGeom,
+        ii: usize,
+        at: Point3,
+        uv: Point2,
+        tangent: Vec3,
+    ) -> Result<Option<Point3>> {
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::surface::surface::p5::DropPointOptions;
+
+        let Some(face_id) = fb_face else {
+            return Ok(None);
+        };
+        let Some(surf) = fillet_brep.face(face_id)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let derivs = surf.evaluate(k, uv, 1, 1, flags)?;
+        let Some(&su) = derivs.get(1).and_then(|row| row.first()) else {
+            return Ok(None);
+        };
+        let Some(&sv) = derivs.first().and_then(|row| row.get(1)) else {
+            return Ok(None);
+        };
+        let t_len = tangent.length();
+        let (su_len, sv_len) = (su.length(), sv.length());
+        if t_len <= EFF_ZERO || (su_len <= EFF_ZERO && sv_len <= EFF_ZERO) {
+            return Ok(None);
+        }
+        let cos_u = if su_len > EFF_ZERO {
+            (su.dot(tangent) / (su_len * t_len)).abs()
+        } else {
+            0.0
+        };
+        let cos_v = if sv_len > EFF_ZERO {
+            (sv.dot(tangent) / (sv_len * t_len)).abs()
+        } else {
+            0.0
+        };
+        // Only apply the iso-station correspondence when the rail runs along a surface
+        // coordinate direction (within ~25 deg of an iso-curve).
+        if cos_u.max(cos_v) < 0.9 {
+            return Ok(None);
+        }
+        let u_along = cos_u >= cos_v;
+        let domain = surf.natural_uv_domain_with_nurb(k)?;
+        let (w_axis, w_here, w_min, w_max) = if u_along {
+            (SurfParamType::V, uv.y, domain.min().y, domain.max().y)
+        } else {
+            (SurfParamType::U, uv.x, domain.min().x, domain.max().x)
+        };
+        let w_span = w_max - w_min;
+        let w_tol = 1e-4 * w_span.max(1.0);
+        let (closed_w, _) = surf.is_closed(k, &domain, w_axis, None, false)?;
+        let make_uv = |w: f64| {
+            if u_along {
+                Point2::new(uv.x, w)
+            } else {
+                Point2::new(w, uv.y)
+            }
+        };
+        let dist_tol = fillet_brep.tolerance().max(EFF_ZERO_SQRT);
+        if !closed_w && w_span > EFF_ZERO {
+            let w_other = if (w_here - w_min).abs() <= w_tol {
+                Some(w_max)
+            } else if (w_here - w_max).abs() <= w_tol {
+                Some(w_min)
+            } else {
+                None
+            };
+            if let Some(w_other) = w_other {
+                let p = surf.evaluate_point(k, make_uv(w_other))?;
+                if p.distance(at) > dist_tol {
+                    return Ok(Some(p));
+                }
+            }
+        }
+        // Periodic or trimmed cross-section (e.g. analytic cylinder or torus): read the opposite
+        // rail's cross-section parameter on `surf` and evaluate at this station's longitudinal
+        // parameter.
+        let other = 1 - ii;
+        let mut rails: Vec<EdgeId> = geom.rail(other).into_iter().collect();
+        rails.extend_from_slice(if other == 0 {
+            &geom.other_rails1
+        } else {
+            &geom.other_rails2
+        });
+        let pseudo = self.brep();
+        let mut best: Option<Point3> = None;
+        for rail in rails {
+            let Some(curve) = pseudo.edge(rail)?.curve.as_ref() else {
+                continue;
+            };
+            let ivl = curve.natural_interval();
+            let sample = curve.evaluate_point(k, ivl.evaluate(0.5))?;
+            let dropped =
+                surf.drop_point::<NoObject>(k, sample, &domain, &DropPointOptions::default())?;
+            if !dropped.success {
+                continue;
+            }
+            let w_other = if u_along {
+                dropped.result_uv.y
+            } else {
+                dropped.result_uv.x
+            };
+            let p = surf.evaluate_point(k, make_uv(w_other))?;
+            if p.distance(at) <= dist_tol {
+                continue;
+            }
+            if best.is_none_or(|q| p.distance(at) < q.distance(at)) {
+                best = Some(p);
+            }
+        }
+        Ok(best)
+    }
+
     /// The point nearest to `at` on the other side's rails of `geom` (the rail `1 - ii` and
     /// that side's other rails, as the pseudo B-rep holds their curves), for
     /// [`fillet_side_at_rail`], each searched over its curve's own range. The pseudo B-rep's
@@ -2883,9 +3087,44 @@ impl FilletBrep {
                 // this one ([`fillet_side_at_rail`]); where the chord has no side, the
                 // fillet face's binormal as before ([`chosen_piece`]).
                 let inside = chosen_piece(&pieces, fillet_eval.binormal, || {
-                    Ok(self
-                        .other_rail_point(k, geom, ii, mid_pnt)?
-                        .and_then(|o| fillet_side_at_rail(mid_pnt, fillet_eval.tangent, o)))
+                    // On an acute edge the chord may point into the retained face. Its
+                    // projection towards the piece to remove has the sign of the opposite
+                    // offset (see fillet_side_at_rail). The selected edge bounds that piece.
+                    if let Some(chamfer) = fs.chamfer {
+                        let [r0, r1] = chamfer.offsets()?;
+                        let opposite = if ii == 0 { r1 } else { r0 };
+                        if opposite <= 0.0 {
+                            let seed_use = fs.edgeuse(ii)?.ok_or_else(|| {
+                                invalid(OP_TRIM, "a chamfer rail has no selected edge use")
+                            })?;
+                            let seed = eu1::edge(target, seed_use)?.ok_or_else(|| {
+                                invalid(OP_TRIM, "the chamfer's selected edge use has no edge")
+                            })?;
+                            let nearest = crate::query::api_queries::edge_closest_point(
+                                k, target, seed, mid_pnt,
+                            )?;
+                            return Ok(fillet_side_at_rail(
+                                mid_pnt,
+                                fillet_eval.tangent,
+                                nearest.closest.point,
+                            ));
+                        }
+                    }
+                    let other = if let Some(p) = self.same_station_other_rail_point(
+                        k,
+                        fillet_brep,
+                        fb_face,
+                        geom,
+                        ii,
+                        mid_pnt,
+                        fillet_eval.uv,
+                        fillet_eval.tangent,
+                    )? {
+                        Some(p)
+                    } else {
+                        self.other_rail_point(k, geom, ii, mid_pnt)?
+                    };
+                    Ok(other.and_then(|o| fillet_side_at_rail(mid_pnt, fillet_eval.tangent, o)))
                 })?;
                 // (a loop, not a lookup, so the marking below keeps upstream's shape)
                 for (index, &eu) in edgeuses.iter().enumerate().step_by(2) {

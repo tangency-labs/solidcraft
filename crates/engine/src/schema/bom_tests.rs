@@ -28,6 +28,7 @@ fn schemas_and_the_key_check_agree() {
             "material",
             "name_split",
             "part_number",
+            "part_number_expression",
             "properties",
             "revision",
             "values",

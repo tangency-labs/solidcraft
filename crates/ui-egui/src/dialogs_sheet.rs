@@ -36,6 +36,10 @@ const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind:
 
 const FOLD_POSITIONS: [&str; 4] = ["centerline", "start", "end", "mould"];
 const FOLD_POSITION_LABELS: [&str; 4] = ["Centerline", "Start of Bend", "End of Bend", "Outside Mould Line"];
+const JOG_MEASURES: [&str; 3] = ["outside", "inside", "faces"];
+const JOG_MEASURE_LABELS: [&str; 3] = ["Outside", "Inside", "Faces"];
+const JOG_POSITIONS: [&str; 3] = ["start", "middle", "end"];
+const JOG_POSITION_LABELS: [&str; 3] = ["Start of Jog", "Middle of Jog", "End of Jog"];
 /// The flange types' messages, by the type's index (Base, Edge, Contour).
 const FLANGE_TYPES: [&str; 3] = ["sheet.flange_type_base", "sheet.flange_type_edge", "sheet.flange_type_contour"];
 const CONTOUR_ORIENTATIONS: [&str; 3] = ["ui.center", "sheet.flange.side_1", "sheet.flange.side_2"];
@@ -404,6 +408,27 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::SheetPath { radius, .. }) {
             radius: String = String::new() => radius.as_deref().map(str::to_string).unwrap_or_default(),
         } => json!({});
+        Jog("sheet.jog", "JOG", [("Jog Line", AXES, false), ("Stationary Side", PLANAR_FACES, false)],
+            FeatureKind::SheetJog { offset, measure, angle, radius, position, flip, stays, .. }) {
+            offset: String = "10 mm".into() => offset.to_string(),
+            measure: usize = 0 => JOG_MEASURES.iter().position(|x| x == measure).unwrap_or(0),
+            angle: String = "90 deg".into() => angle.to_string(),
+            radius: String = String::new() => radius.as_deref().map(str::to_string).unwrap_or_default(),
+            position: usize = 0 => JOG_POSITIONS.iter().position(|x| x == position).unwrap_or(0),
+            flip: bool = false => *flip,
+            // The side that stays, as Fold's: 0 decided as the jog is made, 1 left, 2 right.
+            stays: usize = 0 => match stays {
+                Some(FoldSide::Left) => 1,
+                Some(FoldSide::Right) => 2,
+                None => 0,
+            },
+        } => json!({
+            "offset": offset,
+            "measure": JOG_MEASURES.get(*measure).copied().unwrap_or("outside"),
+            "angle": angle,
+            "position": JOG_POSITIONS.get(*position).copied().unwrap_or("start"),
+            "flip": flip
+        });
         Tab("sheet.tab", "ui.sheet_tab_title", [("Profile", PROFILES, true)],
             FeatureKind::SheetTab { .. }) {
         } => json!({});
@@ -477,6 +502,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The body last looked at, and its own thickness where it is a solid that is
                 /// sheet metal already (a shell's, a plate's), for the hint to Recognize it.
                 thin: Option<(String, Option<f64>)>,
+                /// The body stays as it was and the sheet is a new body beside it.
+                keep_body: bool,
             },
             /// Recognize (#6748): a body that is sheet metal already becomes the rule's sheet;
             /// with a new rule's name, a rule made from the body first.
@@ -565,6 +592,7 @@ impl Sm {
             Sm::Flange { ty: 2, distance, .. } => ("Distance", ValueKind::Length, distance),
             Sm::Hem { length, .. } => ("Length", ValueKind::Length, length),
             Sm::Fold { angle, .. } => ("Angle", ValueKind::Angle, angle),
+            Sm::Jog { offset, .. } => ("Offset", ValueKind::Length, offset),
             _ => return None,
         })
     }
@@ -616,7 +644,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "sheet.corner_join" => (Sm::CornerJoin { kind: 0, overlap: String::new(), gap: String::new(), saved: None, flipped: false }, corner_inputs()),
         "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
         "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
-        "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None }, convert_inputs()),
+        "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None, keep_body: false }, convert_inputs()),
         "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), measured: None }, recognize_inputs()),
         "sheet.manage_rules" => {
             let active = app.session.doc.sheet.active.clone();
@@ -1458,26 +1486,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                     Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_fold_flip", "Flip", flip)]),
                 ],
             );
-            // Which side of the line as drawn stays, seen from the sheet's surface. A new fold
-            // decides it as it is made (the side of the face picked, else the side more of the
-            // sheet joins) and keeps it; an edit shows the fold's own side, and swaps it. A face
-            // picked decides it again.
-            let picked = inputs.get(1).is_some_and(|i| !i.items.is_empty());
-            let stationary_side = solidcraft_ui_text::tr_label(match *stays {
-                _ if picked => "Fixed Face",
-                1 => "Left",
-                2 => "Right",
-                _ => "Automatic",
-            });
-            let mut swapped = false;
-            render(
-                host,
-                std::iter::once(Field::value("sm_fold_stays", "Stationary Side", stationary_side))
-                    .chain((!picked && *stays > 0).then(|| Field::action("sm_fold_swap", solidcraft_ui_text::tr_label("Swap"), true, &mut swapped))),
-            );
-            if swapped {
-                *stays = 3 - *stays;
-            }
+            stays_row(host, inputs, stays, "sm_fold_stays", "sm_fold_swap");
         }
         Sm::Path { radius } => {
             path_chain(app, inputs);
@@ -1492,6 +1501,20 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             render(host, [Field::value("sm_path_flanges", "Flanges", &flanges)]);
             render(host, [Field::hint("sm_flange_path_hint", solidcraft_ui_text::tr_label("set by the sketch's lines"))]);
             enter |= render(host, [Field::expr("sm_path_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule"))]);
+        }
+        Sm::Jog { offset, measure, angle, radius, position, flip, stays } => {
+            enter |= render(
+                host,
+                [
+                    Field::expr("sm_jog_offset", "Offset", offset, ""),
+                    Field::choice("sm_jog_measure", "Measure", measure, &JOG_MEASURE_LABELS),
+                    Field::expr("sm_jog_angle", "Angle", angle, ""),
+                    Field::choice("sm_jog_pos", "Bend Line Position", position, &JOG_POSITION_LABELS),
+                    Field::expr("sm_jog_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule")),
+                    Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_jog_flip", "Flip", flip)]),
+                ],
+            );
+            stays_row(host, inputs, stays, "sm_jog_stays", "sm_jog_swap");
         }
         Sm::Hardware { kind, thread, length } => {
             render(host, [Field::choice("sm_hardware_kind", "Type", kind, &HARDWARE_LABELS)]);
@@ -1527,10 +1550,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             render(host, [Field::value("sm_tab_thickness", "Thickness", solidcraft_ui_text::tr_label("from the rule"))]);
         }
         Sm::Unfold { .. } => {}
-        Sm::Convert { rule, side, thin } => {
+        Sm::Convert { rule, side, thin, keep_body } => {
             rule_combo(app, host, "sm_conv_rule", rule);
             let labels = MATERIAL_SIDES.map(|(_, label)| label);
             render(host, [Field::choice("sm_conv_side", "Material", side, &labels)]);
+            render(host, [Field::toggle("sm_conv_keep_body", "sheet.convert.keep_body", keep_body).with_help(tr!("sheet.convert.keep_body_hint"))]);
             // A solid that is sheet metal already: Recognize keeps its own sides. Never shown
             // for a surface body, which is surfaces only.
             if let Some(name) = picked_body(inputs)
@@ -1894,6 +1918,32 @@ fn rule_value(app: &SolveApp, rule: usize) -> Option<String> {
 
 /// A path flange's path is a chain: a line picked into Path brings every line joined to it end
 /// to end, so one click takes the whole path.
+/// Which side of a fold's or jog's line as drawn stays, seen from the sheet's surface. A new one
+/// decides it as it is made (the side of the face picked, else the side more of the sheet joins)
+/// and keeps it; an edit shows its own side, and swaps it. A face picked decides it again.
+/// Which side of the line as drawn stays, seen from the sheet's surface. A new fold or jog
+/// decides it as it is made (the side of the face picked, else the side more of the sheet
+/// joins) and keeps it; an edit shows the feature's own side, and swaps it. A face picked
+/// decides it again.
+fn stays_row(host: &mut impl ToolBody, inputs: &[SelInput], stays: &mut usize, value_id: &str, swap_id: &str) {
+    let picked = inputs.get(1).is_some_and(|i| !i.items.is_empty());
+    let stationary_side = solidcraft_ui_text::tr_label(match *stays {
+        _ if picked => "Fixed Face",
+        1 => "Left",
+        2 => "Right",
+        _ => "Automatic",
+    });
+    let mut swapped = false;
+    render(
+        host,
+        std::iter::once(Field::value(value_id, "Stationary Side", stationary_side))
+            .chain((!picked && *stays > 0).then(|| Field::action(swap_id, solidcraft_ui_text::tr_label("Swap"), true, &mut swapped))),
+    );
+    if swapped {
+        *stays = 3 - *stays;
+    }
+}
+
 fn path_chain(app: &SolveApp, inputs: &mut [SelInput]) {
     let edge = inputs.first().and_then(|i| i.items.edge_points().first().copied());
     let Some(input) = inputs.get_mut(1) else { return };
@@ -2374,7 +2424,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             put(&mut p, &[("gap", gap)]);
             ("sheet.hem", p)
         }
-        Sm::Fold { radius, stays, .. } => {
+        Sm::Fold { radius, stays, .. } | Sm::Jog { radius, stays, .. } => {
             let mut p = json!({});
             match items(inputs, 0).first() {
                 Some(Sel::SketchCurve { id, sketch: named }) => {
@@ -2387,20 +2437,21 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 }
                 // An edited fold made from two points keeps them (in `extra`).
                 _ if extra.contains_key("points") => {}
+                _ if matches!(k, Sm::Jog { .. }) => return Err("select the jog line (a sketch line) first".into()),
                 _ => return Err("select the bend line (a sketch line) first".into()),
             }
             put(&mut p, &[("radius", radius)]);
             if let Some(Sel::Face { point, .. }) = items(inputs, 1).first() {
                 p["fixed"] = pt(*point);
             } else {
-                // No face picked: the fold's own side, where it has one.
+                // No face picked: the fold's or jog's own side, where it has one.
                 match *stays {
                     1 => p["stays"] = json!("left"),
                     2 => p["stays"] = json!("right"),
                     _ => {}
                 }
             }
-            ("sheet.fold", p)
+            (if matches!(k, Sm::Jog { .. }) { "sheet.jog" } else { "sheet.fold" }, p)
         }
         Sm::Path { radius } => {
             let edge = edge_points(inputs).into_iter().next().ok_or("select the sheet edge first")?;
@@ -2478,7 +2529,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             ("sheet.recognize", p)
         }
-        Sm::Convert { rule, side, .. } => {
+        Sm::Convert { rule, side, keep_body, .. } => {
             // No face is fixed: the body picked, or the one its bend edges or faces are on.
             let picks = items(inputs, 0).iter().chain(items(inputs, 1)).chain(items(inputs, 2)).chain(items(inputs, 3)).chain(items(inputs, 4));
             let Some(body) = picks
@@ -2520,6 +2571,10 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             if let Some(r) = rule_value(app, *rule) {
                 p["rule"] = json!(r);
             }
+            // Replacing the body is the default, and goes unsaid.
+            if *keep_body {
+                p["keep_body"] = json!(true);
+            }
             ("sheet.convert", p)
         }
         Sm::Rules { pick, name, values, relief, bend_relief, angles, unfold, active, material, .. } => {
@@ -2544,6 +2599,11 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
         for (k, v) in extra {
+            // A sketch line picked in an edited fold or jog replaces the two points it was made
+            // from: the engine reads `points` before `sketch` and `curve`.
+            if k == "points" && m.contains_key("curve") {
+                continue;
+            }
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
@@ -2814,10 +2874,40 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             return Some((Kind::Sheet(Sm::simple_restore(kind)?), ins, extra));
         }
         FeatureKind::SheetPerforate { body, .. } => (Sm::simple_restore(kind)?, body.iter().map(|n| Sel::Body { name: n.to_string() }).collect()),
+        FeatureKind::SheetJog { sketch, curve, a, b, fixed, stays, body, .. } => {
+            if let Some(bd) = body {
+                extra.insert("body".into(), json!(bd));
+            }
+            let k = Sm::simple_restore(kind)?;
+            let (_, mut ins) = start(app, "sheet.jog")?;
+            match curve {
+                // The curve with its sketch, as Fold restores it: an id alone could name a curve
+                // of a later sketch.
+                Some(c) => {
+                    if let Some(i) = ins.first_mut() {
+                        i.items = vec![match sketch {
+                            Some(k) => crate::selection::curve_pick(c, k.0, app.session.active_sketch),
+                            None => Sel::SketchCurve { id: c.clone(), sketch: None },
+                        }];
+                    }
+                }
+                // A jog given by two points keeps them.
+                None => {
+                    extra.insert("points".into(), json!([pt(a.0), pt(b.0)]));
+                }
+            }
+            // As for a fold: the side the face picked decided is the jog's own, kept.
+            if let Some(i) = ins.get_mut(1)
+                && stays.is_none()
+            {
+                i.items = fixed.and_then(|f| face_sel(s, f.0)).into_iter().collect();
+            }
+            return Some((Kind::Sheet(k), ins, extra));
+        }
         FeatureKind::SheetUnfold { body, refold, .. } => {
             (Sm::Unfold { refold: *refold }, body.iter().map(|n| Sel::Body { name: n.to_string() }).collect())
         }
-        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction } => {
+        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body } => {
             let mut ins = convert_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];
@@ -2832,7 +2922,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                 i.items = engrave.iter().filter_map(|p| face_sel(s, p.0)).collect();
             }
             let side = MATERIAL_SIDES.iter().position(|(key, _)| key == direction).unwrap_or(0);
-            return Some((Kind::Sheet(Sm::Convert { rule: rule_index(rule), side, thin: None }), ins, extra));
+            let k = Sm::Convert { rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
+            return Some((Kind::Sheet(k), ins, extra));
         }
         FeatureKind::SheetRecognize { body, face, skip, bends, rule } => {
             let mut ins = recognize_inputs();
@@ -2851,7 +2942,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), measured: None };
             return Some((Kind::Sheet(k), ins, extra));
         }
-        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction } => {
+        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
             let mut ins = convert_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];
@@ -2866,7 +2957,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                 i.items = engrave.iter().filter_map(|p| face_sel(s, p.0)).collect();
             }
             let side = MATERIAL_SIDES.iter().position(|(key, _)| key == direction).unwrap_or(0);
-            return Some((Kind::Sheet(Sm::Convert { rule: rule_index(rule), side, thin: None }), ins, extra));
+            let k = Sm::Convert { rule: rule_index(rule), side, thin: None, keep_body: *keep_body };
+            return Some((Kind::Sheet(k), ins, extra));
         }
         _ => return None,
     };
