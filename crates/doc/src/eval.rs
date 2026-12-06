@@ -70,11 +70,11 @@ pub struct ModelBody {
     /// Definition geometry coordinates to this computed body's frame: where a placement, a
     /// component frame or a transfer puts the body. It stays as it was through Move, Mirror and
     /// Pattern (frame_earlier.rs): a lineage sketch frame and saved face points are measured in it.
-    pub source_transform: crate::Mat,
+    pub source_transform: crate::SharedMat,
     /// [`Self::source_transform`] with the in-place Moves made since composed in, where a Form's
     /// support definition lies in this body's frame; `None` until a Move moves the body in place.
     /// Kept apart so a Move never shifts sketches already drawn on the body's faces (T-2073).
-    pub(crate) support_frame: Option<crate::Mat>,
+    pub(crate) support_frame: Option<std::sync::Arc<crate::Mat>>,
     pub body: Body,
     /// Feature that created it.
     pub feature: u64,
@@ -329,8 +329,8 @@ impl ModelBody {
         }
         let section = intersect()?.map(|body| ModelBody {
             source_name: self.source_name.clone(),
-            source_transform: self.source_transform,
-            support_frame: self.support_frame,
+            source_transform: self.source_transform.clone(),
+            support_frame: self.support_frame.clone(),
             component: self.component,
             transferred: self.transferred,
             imported: self.imported.clone(),
@@ -353,7 +353,7 @@ impl ModelBody {
             round_member: None,
             name,
             source_name: None,
-            source_transform: crate::IDENTITY,
+            source_transform: crate::SharedMat::IDENTITY,
             support_frame: None,
             body,
             feature,
@@ -549,7 +549,7 @@ impl ModelBody {
     /// Where a Form's support definition lies in this body's frame: [`Self::source_transform`]
     /// with the in-place Moves made since composed in.
     pub fn support_frame(&self) -> crate::Mat {
-        self.support_frame.unwrap_or(self.source_transform)
+        self.support_frame.as_deref().copied().unwrap_or(*self.source_transform)
     }
     pub fn definition_name(&self) -> &str {
         self.source_name.as_deref().unwrap_or(&self.name)
@@ -1881,11 +1881,11 @@ impl ModelState {
             {
                 b.transferred = true;
                 b.component = old.component;
-                b.source_transform = old.source_transform;
+                b.source_transform = old.source_transform.clone();
                 // Move has already composed the support frame in its result;
                 // retaining ownership must not replace it with the input frame.
                 if !matches!(f.kind, FeatureKind::Move { copy: false, .. }) {
-                    b.support_frame = old.support_frame;
+                    b.support_frame = old.support_frame.clone();
                 }
             }
             // An in-place operation can replace the solid while keeping its producer.
@@ -2504,6 +2504,19 @@ fn start_from(state: &ModelState, reserved: &std::collections::BTreeSet<String>,
         b.made = crate::lineage::Made::Before;
     }
     next
+}
+
+/// Gives a step's lists their exact sizes before the step is kept (#27041). [`start_from`] clones
+/// the state before at its exact length, so a feature that adds a body (or a sketch, a sheet...)
+/// grows a full list, and a growing Vec doubles: the kept state would hold room for up to twice its
+/// bodies for as long as the timeline keeps it. A timeline of 800 boxes kept about 280 MB of it.
+fn exact_size(state: &mut ModelState) {
+    state.bodies.shrink_to_fit();
+    state.sketches.shrink_to_fit();
+    state.threads.shrink_to_fit();
+    state.surface_sheets.shrink_to_fit();
+    state.construct.shrink_to_fit();
+    state.frame_members.shrink_to_fit();
 }
 
 /// Returns a cache-safe copy of `state` whose bodies detach `NamingOrigin` / `copy_of` chains
@@ -9567,6 +9580,7 @@ impl Model {
                                 };
                             }
                         }
+                        exact_size(&mut next);
                         state = Arc::new(next);
                         if let Some(s) = stepper.as_mut() {
                             s.advance(&mut resolved_joints, vals, f, &before, &state);
@@ -12738,8 +12752,8 @@ fn named_pieces_of(
         piece.component = mb.component;
         // Every piece is in the whole's frame. `lineage::order_lumps` may then hand the first
         // piece's body a later piece's name and mark, so the first carries the frame too.
-        piece.source_transform = mb.source_transform;
-        piece.support_frame = mb.support_frame;
+        piece.source_transform = mb.source_transform.clone();
+        piece.support_frame = mb.support_frame.clone();
         if k > 0 {
             piece.split_from = Some(mb.name.clone());
             // A piece stays with the body, in its component and its frame, as Split Body's pieces
@@ -27513,8 +27527,10 @@ fn eval_feature_kind(
                 *slot = mb.remade(first);
             }
             let offset = doc.model_body_offset(&mb).filter(|m| !crate::is_identity(m));
-            let source_transform = offset.map_or(mb.source_transform, |m| crate::mat_mul(m, &mb.source_transform));
-            let support_frame = mb.support_frame.map(|frame| offset.map_or(frame, |m| crate::mat_mul(m, &frame)));
+            let source_transform: crate::SharedMat =
+                offset.map_or_else(|| mb.source_transform.clone(), |m| crate::mat_mul(m, &mb.source_transform).into());
+            let support_frame =
+                mb.support_frame.as_ref().map(|frame| offset.map_or_else(|| frame.clone(), |m| std::sync::Arc::new(crate::mat_mul(m, frame))));
             for (k, b) in it.enumerate() {
                 // A piece renamed with `body.rename` keeps its own name (#3510).
                 let mut name = match f.body_names.get(k).filter(|n| !n.trim().is_empty() && st.body(n).is_none()) {
@@ -27535,8 +27551,8 @@ fn eval_feature_kind(
                 let mut piece = ModelBody::traced_new(name, b, f.id);
                 piece.component = mb.component;
                 piece.transferred = true;
-                piece.source_transform = source_transform;
-                piece.support_frame = support_frame;
+                piece.source_transform = source_transform.clone();
+                piece.support_frame = support_frame.clone();
                 st.bodies.push(piece);
             }
             Ok(())
@@ -28868,7 +28884,7 @@ fn eval_sketch(
 fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
     let mut out = body.remade(Traced::step(moved, &[&body.traced()]));
     out.source_name = body.source_name.clone();
-    out.support_frame = Some(crate::mat_mul(motion, &body.support_frame()));
+    out.support_frame = Some(std::sync::Arc::new(crate::mat_mul(motion, &body.support_frame())));
     out
 }
 
@@ -29832,8 +29848,8 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.component = b.component;
     moved.transferred = b.transferred;
     moved.source_name = b.source_name.clone();
-    moved.source_transform = crate::mat_mul(m, &b.source_transform);
-    moved.support_frame = b.support_frame.map(|s| crate::mat_mul(m, &s));
+    moved.source_transform = crate::mat_mul(m, &b.source_transform).into();
+    moved.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(m, s)));
     moved.imported = b.imported.clone();
     // Moving a body keeps its faces (and their order): it keeps their names, and each face's
     // sketch frame moves with it.
@@ -30004,8 +30020,8 @@ fn world_state_placed(
             // With the model body's own frame, so its place is told apart from the placement's.
             placed.source_key = b.geometry_key().unwrap_or(0);
             placed.source_name = Some(b.definition_name().to_string());
-            placed.source_transform = crate::mat_mul(&bm, &b.source_transform);
-            placed.support_frame = b.support_frame.map(|s| crate::mat_mul(&bm, &s));
+            placed.source_transform = crate::mat_mul(&bm, &b.source_transform).into();
+            placed.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&bm, s)));
             placed.component = comp;
             placed.transferred = b.transferred;
             placed.imported = b.imported.clone();
@@ -30326,7 +30342,7 @@ mod world_placement_cache_tests {
                 let body = &state.bodies[0];
                 assert_eq!(body.support_frame(), expected, "ordinary Move discarded its support source frame (transferred={transferred})");
                 // The source frame is the transfer's alone: sketches on the faces stay put (T-2073).
-                assert_eq!(body.source_transform, transfer, "an in-place Move changed the source frame (transferred={transferred})");
+                assert_eq!(*body.source_transform, transfer, "an in-place Move changed the source frame (transferred={transferred})");
                 assert_eq!(body.transferred, transferred);
                 assert_eq!(doc.model_body_component(body), component);
                 let physical = kernel::edge_geometry(&body.body, &[0]).unwrap()[0].at(0.25).unwrap().0;
@@ -30339,7 +30355,7 @@ mod world_placement_cache_tests {
             let world_body = &world.bodies[0];
             let world_frame = crate::mat_mul(&placement, &expected);
             assert_eq!(world_body.support_frame(), world_frame);
-            assert_eq!(world_body.source_transform, crate::mat_mul(&placement, &transfer));
+            assert_eq!(*world_body.source_transform, crate::mat_mul(&placement, &transfer));
             let physical = kernel::edge_geometry(&world_body.body, &[0]).unwrap()[0].at(0.25).unwrap().0;
             assert!(physical.dist(crate::apply_point(&world_frame, point)) < 1e-9);
             // Component-local support resolution also uses the real frame path.
@@ -30515,7 +30531,7 @@ mod world_placement_cache_tests {
         assert!(!Arc::ptr_eq(&source.mesh, &placed.mesh), "a transformed mesh cannot be reused without mapping coordinates");
         assert_eq!(first.source_name.as_deref(), Some("Block"));
         assert_eq!(placed.source_name.as_deref(), Some("Block"));
-        assert_eq!(placed.source_transform, matrix);
+        assert_eq!(*placed.source_transform, matrix);
         assert_eq!(doc.model_body_component(placed), component);
         let bounds = placed.mesh().bounds();
         assert!(bounds.min.dist(Vec3::new(7., 20., 0.)) < 1e-9);
@@ -31025,7 +31041,7 @@ mod body_name_tests {
         base.component = 5;
         base.transferred = true;
         base.source_name = Some("Def".into());
-        base.source_transform = crate::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.5);
+        base.source_transform = crate::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.5).into();
         base
     }
 
@@ -31050,7 +31066,7 @@ mod body_name_tests {
         let names: Vec<_> = pieces.iter().map(|p| (p.name.as_str(), p.feature, p.transferred)).collect();
         assert_eq!(names, [("Base", 3, false), ("Base (1)", 9, true)]);
         for p in &pieces {
-            assert_eq!((p.component, p.source_transform), (5, base.source_transform), "{}", p.name);
+            assert_eq!((p.component, &p.source_transform), (5, &base.source_transform), "{}", p.name);
         }
     }
 }

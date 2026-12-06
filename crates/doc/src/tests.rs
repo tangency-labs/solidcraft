@@ -3437,6 +3437,40 @@ fn empty_boolean_targets_without_overlap_keep_plain_message() {
     }
 }
 
+/// #27041: each step of a timeline keeps its own list of bodies for as long as the timeline is
+/// kept. A step that adds a body to the list it starts from (cloned at its exact length) grows
+/// it, and a growing list doubles, so 800 separate boxes kept room for up to twice their bodies
+/// at every step: about 280 MB. Every kept step's lists are exactly as long as they need to be.
+#[test]
+fn every_step_keeps_its_bodies_in_a_list_of_their_exact_size() {
+    let mut doc = Document::new("Boxes");
+    for i in 0..40 {
+        cube(&mut doc, Vec3::new(f64::from(i) * 30.0, 0.0, 0.0), [20.0; 3], Operation::NewBody);
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert_eq!(m.state().bodies.len(), 40);
+    for (i, r) in m.results.iter().enumerate() {
+        assert!(r.error.is_none(), "step {i}: {:?}", r.error);
+        assert_eq!(r.state.bodies.len(), i + 1);
+        assert_eq!(r.state.bodies.capacity(), r.state.bodies.len(), "step {i}");
+    }
+}
+
+/// #27041: every step keeps its own copy of every body, so a body's frame is kept behind one
+/// pointer, the identity behind none, not inline (two 4x4 matrices were 264 of its 888 bytes).
+/// It reads back as the matrix it was given, the identity as the identity.
+#[test]
+fn a_body_keeps_its_frame_behind_one_pointer() {
+    let turn = crate::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.5);
+    assert_eq!(*crate::SharedMat::new(turn), turn);
+    assert_eq!(*crate::SharedMat::from(crate::IDENTITY), crate::IDENTITY);
+    assert_eq!(crate::SharedMat::new(crate::IDENTITY), crate::SharedMat::IDENTITY);
+    assert_eq!(*crate::SharedMat::default(), crate::IDENTITY);
+    assert_eq!(std::mem::size_of::<crate::SharedMat>(), std::mem::size_of::<usize>());
+    assert!(std::mem::size_of::<ModelBody>() <= 640, "{} bytes", std::mem::size_of::<ModelBody>());
+}
+
 /// A box of `size` at `corner`, made with `operation`.
 fn cube(doc: &mut Document, corner: Vec3, size: [f64; 3], operation: Operation) -> u64 {
     let [length, width, height] = size.map(|x| Expr::new(x.to_string()));

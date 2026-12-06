@@ -1853,7 +1853,7 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
                 None => {
                     let share = std::sync::Arc::new(PartMesh::new(b.body.clone()));
                     let size = b.body.size();
-                    leaders.insert((name.clone(), key), (share.clone(), b.source_transform, size));
+                    leaders.insert((name.clone(), key), (share.clone(), *b.source_transform, size));
                     (b.body.clone(), size, Some((share, solidcraft_doc::IDENTITY)))
                 }
                 Some((share, first, size)) => {
