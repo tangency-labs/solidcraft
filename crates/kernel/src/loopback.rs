@@ -1205,17 +1205,25 @@ mod tests {
                 ("revolve_sheet", crate::revolve_sheet(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, 1.5).unwrap()),
                 (
                     "sweep_sheet",
-                    crate::sweep_sheet(&Plane::XY, std::slice::from_ref(&line), &[crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }])
-                        .unwrap(),
+                    crate::sweep_sheet(
+                        &Plane::XY,
+                        std::slice::from_ref(&line),
+                        &[crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }],
+                    )
+                    .unwrap(),
                 ),
                 (
                     "loft_sheet",
-                    crate::loft_sheet(&[(Plane::XY, line.clone()), (Plane::XY.offset(10.0), vec![Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 10.0) }])])
-                        .unwrap(),
+                    crate::loft_sheet(&[
+                        (Plane::XY, line.clone()),
+                        (Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY }, vec![Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 10.0) }]),
+                    ])
+                    .unwrap(),
                 ),
                 (
                     "revolve_sheet_legacy_sides",
-                    crate::revolve_sheet_legacy_sides(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU).unwrap(),
+                    crate::revolve_sheet_legacy_sides(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU)
+                        .unwrap(),
                 ),
             ]
         };
