@@ -919,9 +919,9 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
     if let Some(p) = seam {
         return line.stations(count, line.start_at_seam(p).0, backwards);
     }
-    // The best of starts four to a station spacing, narrowed down until the cost no longer tells
-    // its two thirds apart: the cost is smooth near its least, so that is about the square root
-    // of the rounding unit of a spacing. A thousandth of a spacing (4e-3 mm round a radius-25
+    // The best of starts four to a station spacing, narrowed down to the square root of the
+    // rounding unit of a spacing, where a cost smooth near its least stops telling nearby starts
+    // apart (a tie keeps the middle third). A thousandth of a spacing (4e-3 mm round a radius-25
     // rim at 41 stations) left the start beside a rim's own vertex where the two rims' seams
     // line up, and the stitch kept a second vertex there once the blend's boundary lay nearer
     // the rim than that (tangency-labs/solidcore#3458).
@@ -932,10 +932,14 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
     let (mut lo, mut hi) = (start - spacing / 4.0, start + spacing / 4.0);
     while hi - lo > spacing * f64::EPSILON.sqrt() {
         let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
-        if cost(m1, backwards)? <= cost(m2, backwards)? {
+        // (a tie keeps the middle third: the least lies between the two)
+        let (c1, c2) = (cost(m1, backwards)?, cost(m2, backwards)?);
+        if c1 < c2 {
             hi = m2;
-        } else {
+        } else if c1 > c2 {
             lo = m1;
+        } else {
+            (lo, hi) = (m1, m2);
         }
         start = 0.5 * (lo + hi);
     }
