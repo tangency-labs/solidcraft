@@ -6037,6 +6037,7 @@
   "render.quick_quality_help": "Choose a sampling preset. Output size and scene stay the same.",
   "render.quick_quality_quick": "Quick",
   "render.quick_quality_standard": "Standard",
+  "render.quick_resolution": "Resolution",
   "render.quick_setup": "Quick Setup",
   "render.queue_pending": "There is no automatic production queue or animation renderer in this UI. Completed still images remain separately exportable.",
   "render.radial_assign": "Assign Appearance",

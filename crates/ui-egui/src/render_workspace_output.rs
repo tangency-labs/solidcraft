@@ -309,6 +309,7 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some(reason) = quality_reason(app, 0) {
             ui_kit::text(ui, reason, ui_kit::Text::Note("render:quick:quality:unavailable"));
         }
+        quick_resolution(app, ui);
     });
 }
 
@@ -1217,6 +1218,39 @@ const SIZE_PRESETS: [(&str, &str, Option<(u32, u32)>); 6] = [
     ("square", "render.size_square", Some((2048, 2048))),
     ("custom", "render.size_custom", None),
 ];
+/// Keep the same sizes and backend admission checks as Output. Choosing a size
+/// never applies a sampling preset and Custom opens the existing editor.
+fn quick_resolution(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let draft = &app.render_workspace.view.draft;
+    let current = (draft.width, draft.height);
+    let custom = app.render_workspace.view.inspector.resolution.custom;
+    let selected = SIZE_PRESETS.iter().find(|(_, _, size)| !custom && *size == Some(current));
+    let label = selected.map_or("render.size_custom", |(_, label, _)| *label);
+    let dimensions = |(w, h)| format!("{w} × {h}");
+    let caption = format!("{} · {}", app.tr_by_id(label), dimensions(current));
+    ui_kit::section_heading(ui, tr!(app, "render.quick_resolution"));
+    let dropdown = ui_kit::dropdown_menu(ui, "render_quick_resolution", &caption, |ui| {
+        let limits = cpu::size_selection_limits(app);
+        for (key, label, size) in SIZE_PRESETS {
+            let caption = size.map_or_else(|| app.tr_by_id(label).to_owned(), |size| format!("{} · {}", app.tr_by_id(label), dimensions(size)));
+            let active = size.map_or(selected.is_none(), |size| !custom && size == current);
+            let enabled = size.is_none_or(|(w, h)| limits.fit(u64::from(w), u64::from(h), None) == Some((u64::from(w), u64::from(h))));
+            let row = ui.add_enabled_ui(enabled, |ui| ui_kit::list_picker(ui, key, &caption, active)).inner;
+            crate::scenario::publish_target(&format!("render:quick:resolution:{key}"), row.rect);
+            let row = if let Some((w, h)) = size.filter(|_| !enabled) {
+                row.backing_on_disabled_hover_text(size_selection_limit_reason(app, w, h))
+            } else {
+                row
+            };
+            if row.clicked() {
+                choose_size(app, size);
+                ui.close();
+            }
+        }
+    });
+    crate::scenario::publish_target("render:quick:resolution", dropdown.rect);
+}
+
 fn choose_size(app: &mut SolveApp, size: Option<(u32, u32)>) {
     let custom = size.is_none();
     let (width, height) = size.unwrap_or((app.render_workspace.view.draft.width, app.render_workspace.view.draft.height));
