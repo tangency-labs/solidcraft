@@ -1,0 +1,422 @@
+use serde_json::json;
+use solidcraft_ui_intent::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn id(path: &str) -> NodeId {
+    NodeId::new(path).unwrap()
+}
+
+fn label() -> Text {
+    Text::Msg { id: MessageId("test.label".into()), args: BTreeMap::from([("count".into(), Arg::Integer(3))]) }
+}
+
+fn node(path: &str, kind: NodeKind) -> Node {
+    Node { id: id(path), kind, hints: Hints::default() }
+}
+
+fn value(ty: ValueType, value: ValueData) -> NodeKind {
+    NodeKind::Value(ValueNode {
+        label: Some(label()),
+        ty,
+        value,
+        revision: 3,
+        availability: Availability::Enabled,
+        commit: CommitPolicy::OnSubmit,
+        help: None,
+    })
+}
+
+fn choice() -> ValueType {
+    let option = ChoiceOption { id: "one".into(), label: label(), icon: None, availability: Availability::Enabled };
+    ValueType::Choice { options: vec![option], cardinality: Cardinality::One }
+}
+
+fn action() -> Action {
+    Action {
+        label: label(),
+        icon: Some(IconRef("action".into())),
+        action: ActionRef::Command { id: "test.run".into(), params: Some(json!({"x": 1})) },
+        availability: Availability::Disabled(Text::User("reason".into())),
+        checked: Some(false),
+        pressed: true,
+        busy: false,
+        help: None,
+        shortcut: Some("Enter".into()),
+    }
+}
+
+fn row() -> Row {
+    Row {
+        id: id("list/row:1"),
+        depth: 0,
+        label: label(),
+        icon: None,
+        expanded: Some(true),
+        selected: false,
+        cells: vec![label()],
+        badges: vec![node("list/row:1/badge", NodeKind::Separator)],
+        actions: vec![node("list/row:1/inspect", NodeKind::Action(action()))],
+        availability: Availability::Enabled,
+    }
+}
+
+fn collection(start: u32, total_rows: u32, rows: Vec<Row>) -> NodeKind {
+    NodeKind::Collection(Collection {
+        shape: CollectionShape::Table,
+        columns: vec![Column { id: "name".into(), label: label() }],
+        total_rows,
+        window: RowWindow { start, rows },
+        selection_actions: vec![node("list/apply", NodeKind::Action(action()))],
+        reorder: Some(MoveRules { within: true, into: false }),
+        drag: Some(DragPayloadKind("feature".into())),
+    })
+}
+
+fn canvas(kind: CanvasKind, fallback: Node) -> NodeKind {
+    NodeKind::Canvas { kind, data: json!({"samples":[1,2]}), fallback: Box::new(fallback) }
+}
+
+fn tree() -> Node {
+    let children = vec![
+        node("scope", NodeKind::FocusScope { children: vec![] }),
+        node("modal", NodeKind::Modal { title: label(), children: vec![] }),
+        node("title", NodeKind::Text { role: TextRole::Heading, text: label() }),
+        node("readout", NodeKind::Readout { label: label(), value: Text::User("42".into()) }),
+        node("apply", NodeKind::Action(action())),
+        node(
+            "set",
+            NodeKind::ActionSet {
+                purpose: ActionSetPurpose::Split { default: id("set/action") },
+                label: None,
+                children: vec![node("set/action", NodeKind::Action(action()))],
+                reorder: None,
+            },
+        ),
+        node("menu", NodeKind::Menu { label: label(), icon: None, children: vec![] }),
+        node("line", NodeKind::Separator),
+        node("choice", value(choice(), ValueData::Choice(vec!["one".into()]))),
+        node("list", collection(1, 2, vec![row()])),
+        node("feed", NodeKind::Feed { entries: vec![] }),
+        node("notice", NodeKind::Notice { severity: Severity::Warning, text: label(), actions: vec![], lifetime: Lifetime::Timed { ms: 500 } }),
+        node("status", NodeKind::StatusItem { label: label(), value: label(), severity: Severity::Info }),
+        node("progress", NodeKind::Progress { label: label(), fraction: Some(0.5) }),
+        node("attention", NodeKind::Attention { target: id("apply"), kind: AttentionKind::Reveal }),
+        node("lazy", NodeKind::Deferred { key: "submenu".into(), placeholder: None }),
+        node("canvas", canvas(CanvasKind::Chart, node("canvas/fallback", NodeKind::Separator))),
+    ];
+    let mut root = node("root", NodeKind::Group { purpose: GroupPurpose::Section, label: None, children });
+    root.hints = Hints { density: Some(Density::Compact), continuous: Some(Continuous(true)), ..Hints::default() };
+    root
+}
+
+fn kind_name(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Group { .. } => "group",
+        NodeKind::FocusScope { .. } => "focus_scope",
+        NodeKind::Modal { .. } => "modal",
+        NodeKind::Text { .. } => "text",
+        NodeKind::Readout { .. } => "readout",
+        NodeKind::Action(_) => "action",
+        NodeKind::ActionSet { .. } => "action_set",
+        NodeKind::Menu { .. } => "menu",
+        NodeKind::Separator => "separator",
+        NodeKind::Value(_) => "value",
+        NodeKind::Collection(_) => "collection",
+        NodeKind::Feed { .. } => "feed",
+        NodeKind::Notice { .. } => "notice",
+        NodeKind::StatusItem { .. } => "status_item",
+        NodeKind::Progress { .. } => "progress",
+        NodeKind::Attention { .. } => "attention",
+        NodeKind::Deferred { .. } => "deferred",
+        NodeKind::Canvas { .. } => "canvas",
+    }
+}
+
+#[test]
+fn round_trip_every_node_kind() {
+    let root = tree();
+    assert_eq!(validate(&root), Ok(()));
+    let bytes = serde_json::to_string(&root).unwrap();
+    assert_eq!(serde_json::from_str::<Node>(&bytes).unwrap(), root);
+}
+
+#[test]
+fn d8_node_kind_count() {
+    let root = tree();
+    let NodeKind::Group { children, .. } = &root.kind else { panic!("expected the group fixture") };
+    let names: BTreeSet<_> = std::iter::once(&root).chain(children).map(|node| kind_name(&node.kind)).collect();
+    assert_eq!(NODE_KIND_COUNT, 18);
+    assert_eq!(names.len(), NODE_KIND_COUNT);
+    assert_eq!(schemars::schema_for!(NodeKind).get("oneOf").unwrap().as_array().unwrap().len(), NODE_KIND_COUNT);
+}
+
+#[test]
+fn duplicate_ids_among_siblings_and_across_nested_content() {
+    let duplicate = node("repeat", NodeKind::Separator);
+    let sibling = node("group", NodeKind::FocusScope { children: vec![duplicate.clone(), duplicate.clone()] });
+    assert_eq!(validate(&sibling), Err(vec![ValidationError::DuplicateId { id: id("repeat") }]));
+
+    // Feed -> notice -> canvas fallback -> collection -> row badge.
+    let mut r = row();
+    r.badges = vec![duplicate.clone()];
+    let list = node("list", collection(0, 1, vec![r]));
+    let chart = node("chart", canvas(CanvasKind::Chart, list));
+    let notice = node("notice", NodeKind::Notice { severity: Severity::Info, text: label(), actions: vec![chart], lifetime: Lifetime::Persistent });
+    let feed = node("feed", NodeKind::Feed { entries: vec![notice, duplicate, node("list/row:1", NodeKind::Separator)] });
+    assert_eq!(validate(&feed), Err(vec![ValidationError::DuplicateId { id: id("repeat") }, ValidationError::DuplicateId { id: id("list/row:1") }]));
+}
+
+#[test]
+fn split_names_an_immediate_child() {
+    let child = node("menu", NodeKind::Menu { label: label(), icon: None, children: vec![node("menu/nested", NodeKind::Action(action()))] });
+    let split = node(
+        "set",
+        NodeKind::ActionSet { purpose: ActionSetPurpose::Split { default: id("menu/nested") }, label: None, children: vec![child], reorder: None },
+    );
+    assert_eq!(validate(&split), Err(vec![ValidationError::MissingSplitDefault { node: id("set"), default: id("menu/nested") }]));
+}
+
+#[test]
+fn mismatched_data_unknown_choice_and_single_selection() {
+    let v = node("value", value(ValueType::Angle, ValueData::Number(1.0)));
+    assert_eq!(validate(&v), Err(vec![ValidationError::ValueTypeMismatch { node: id("value") }]));
+    let v = node("value", value(choice(), ValueData::Choice(vec!["one".into(), "missing".into()])));
+    assert_eq!(
+        validate(&v),
+        Err(vec![
+            ValidationError::MultipleSelections { node: id("value") },
+            ValidationError::UnknownChoice { node: id("value"), option: "missing".into() },
+        ])
+    );
+}
+
+#[test]
+fn fallback_canvas_must_have_a_different_kind() {
+    let chart = node("chart", canvas(CanvasKind::Chart, node("list", collection(0, 0, vec![]))));
+    assert!(validate(&node("outer", canvas(CanvasKind::MotionPlot, chart.clone()))).is_ok());
+    assert_eq!(validate(&node("outer", canvas(CanvasKind::Chart, chart))), Err(vec![ValidationError::SameCanvasFallback { node: id("outer") }]));
+}
+
+#[test]
+fn row_window_bounds_include_the_empty_window_at_the_end() {
+    assert!(validate(&node("list", collection(u32::MAX, u32::MAX, vec![]))).is_ok());
+    for kind in [collection(u32::MAX, u32::MAX, vec![row()]), collection(1, 0, vec![])] {
+        assert_eq!(validate(&node("list", kind)), Err(vec![ValidationError::RowWindowOutOfBounds { node: id("list") }]));
+    }
+}
+
+#[test]
+fn wire_schemas_cover_identity_intent_and_effect() {
+    let schema = serde_json::to_value(node_schema()).unwrap();
+    let node_id = &schema["$defs"]["NodeId"];
+    assert_eq!(node_id["type"], "string");
+    assert_eq!(node_id["maxLength"], MAX_ID_BYTES);
+    assert!(node_id["pattern"].is_string());
+    let intent = Intent {
+        node: id("root"),
+        instance: InstanceEpoch { module: "test".into(), instance: 1 },
+        act: Act::Gesture(GesturePhase::Update { dt_ms: 20 }),
+        phase: Phase::Live,
+    };
+    assert_eq!(serde_json::from_value::<Intent>(serde_json::to_value(&intent).unwrap()).unwrap(), intent);
+    let effect = Effect::OpenMenu { target: id("root"), context: json!({"pick":[1,2]}) };
+    assert_eq!(serde_json::from_value::<Effect>(serde_json::to_value(&effect).unwrap()).unwrap(), effect);
+    assert_eq!(intent_schema().get("title"), Some(&json!("Intent")));
+    assert_eq!(effect_schema().get("title"), Some(&json!("Effect")));
+}
+
+#[test]
+fn acts_round_trip() {
+    let target = DropTarget::Into(id("list/row"));
+    let payload = DragPayload { kind: DragPayloadKind("feature".into()), items: vec!["feature:42".into()] };
+    for act in [
+        Act::Activate,
+        Act::Set(ValueData::Bool(true)),
+        Act::Select { ids: vec![id("list/row")], mode: SelectMode::Toggle },
+        Act::Pick(vec!["face:1".into()]),
+        Act::Move { items: vec![id("list/other")], to: target.clone() },
+        Act::Drop { payload, to: target },
+        Act::Rename("Bracket".into()),
+        Act::Expand(true),
+        Act::Focus,
+        Act::Hover(true),
+        Act::Dismiss,
+        Act::Gesture(GesturePhase::Start),
+        Act::Canvas(json!({"tick": 10})),
+    ] {
+        assert_eq!(serde_json::from_value::<Act>(serde_json::to_value(&act).unwrap()).unwrap(), act);
+    }
+}
+
+#[test]
+fn outcome_reports_the_modules_undo_class() {
+    let outcome = Outcome { effects: vec![Effect::Close], undo: UndoClass::Document };
+    let wire = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(wire, json!({"effects": ["close"], "undo": "document"}));
+    assert_eq!(serde_json::from_value::<Outcome>(wire).unwrap(), outcome);
+
+    let legacy: Outcome = serde_json::from_value(json!({"effects": ["close"]})).unwrap();
+    assert_eq!(legacy, Outcome { effects: vec![Effect::Close], undo: UndoClass::None });
+    assert_eq!(Outcome::default().undo, UndoClass::None);
+}
+
+#[test]
+fn collection_actions_are_addressable_immediate_children() {
+    let NodeKind::Collection(mut list) = collection(0, 1, vec![row()]) else { panic!("collection fixture") };
+    for (owner, actions) in [("list", &mut list.selection_actions), ("list/row:1", &mut list.window.rows[0].actions)] {
+        let valid = id(owner).child("inspect").unwrap();
+        *actions = vec![
+            node(valid.as_str(), NodeKind::Separator),
+            node(&format!("{owner}0/inspect"), NodeKind::Action(action())),
+            node(&format!("{owner}/sub/inspect"), NodeKind::Action(action())),
+        ];
+    }
+    let errors = validate(&node("list", NodeKind::Collection(list))).unwrap_err();
+    assert_eq!(errors.len(), 6);
+    for owner in ["list", "list/row:1"] {
+        assert!(errors.contains(&ValidationError::ExpectedAction { node: id(&format!("{owner}/inspect")) }));
+        for path in [format!("{owner}0/inspect"), format!("{owner}/sub/inspect")] {
+            assert!(errors.contains(&ValidationError::InvalidActionId { owner: id(owner), node: id(&path) }));
+        }
+    }
+}
+
+#[test]
+fn action_ids_share_the_tree_namespace() {
+    let mut r = row();
+    r.actions.push(node("list/row:1/badge", NodeKind::Action(action())));
+    let list = node("list", collection(0, 1, vec![r]));
+    let root = node("root", NodeKind::FocusScope { children: vec![list, node("list/apply", NodeKind::Separator)] });
+    assert_eq!(
+        validate(&root),
+        Err(vec![ValidationError::DuplicateId { id: id("list/row:1/badge") }, ValidationError::DuplicateId { id: id("list/apply") },])
+    );
+}
+
+#[test]
+fn choice_ids_are_unique_within_their_own_option_list() {
+    let mut ty = choice();
+    let ValueType::Choice { options, .. } = &mut ty else { panic!("choice fixture") };
+    options.push(options[0].clone());
+    assert_eq!(
+        validate(&node("value", value(ty, ValueData::Choice(vec![])))),
+        Err(vec![ValidationError::DuplicateChoiceOption { node: id("value"), option: "one".into() }])
+    );
+    let make_choice = || value(choice(), ValueData::Choice(vec!["one".into()]));
+    let root = node("group", NodeKind::FocusScope { children: vec![node("a", make_choice()), node("b", make_choice())] });
+    assert!(validate(&root).is_ok());
+}
+
+#[test]
+fn numeric_values_and_constraints_must_be_finite() {
+    for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let numeric = ValueType::Number { unit: None, min: Some(number), max: Some(number), step: Some(number) };
+        let errors = validate(&node("field", value(numeric, ValueData::Number(number)))).unwrap_err();
+        assert_eq!(errors.len(), 4);
+        for field in ["value", "min", "max", "step"] {
+            assert!(errors.contains(&ValidationError::NonFiniteNumber { node: id("field"), field: field.into() }));
+        }
+        for kind in [value(ValueType::Length, ValueData::Length(number)), value(ValueType::Angle, ValueData::Angle(number))] {
+            assert_eq!(validate(&node("field", kind)), Err(vec![ValidationError::NonFiniteNumber { node: id("field"), field: "value".into() }]));
+        }
+    }
+}
+
+#[test]
+fn numeric_bounds_must_be_in_order_but_values_may_lie_outside_them() {
+    let integer = |min, max, v| validate(&node("field", value(ValueType::Integer { min: Some(min), max: Some(max) }, ValueData::Integer(v))));
+    assert_eq!(integer(10, 0, 5), Err(vec![ValidationError::ReversedBounds { node: id("field") }]));
+    assert!(integer(4, 4, 4).is_ok());
+    assert!(integer(0, 10, 20).is_ok());
+    let number = |min, max| {
+        validate(&node("field", value(ValueType::Number { unit: None, min: Some(min), max: Some(max), step: None }, ValueData::Number(5.0))))
+    };
+    assert_eq!(number(1.0, -1.0), Err(vec![ValidationError::ReversedBounds { node: id("field") }]));
+    assert!(number(-1.0, 1.0).is_ok());
+}
+
+#[test]
+fn message_arguments_must_be_finite_in_nested_content() {
+    let message = Text::Msg { id: MessageId("test".into()), args: BTreeMap::from([("amount".into(), Arg::Number(f64::NAN))]) };
+    let mut r = row();
+    r.cells = vec![message.clone()];
+    let NodeKind::Action(action) = &mut r.actions[0].kind else { panic!("row action fixture") };
+    action.availability = Availability::Disabled(message.clone());
+    let mut ty = choice();
+    let ValueType::Choice { options, .. } = &mut ty else { panic!("choice fixture") };
+    options[0].label = message;
+    let root = node(
+        "root",
+        NodeKind::FocusScope { children: vec![node("list", collection(0, 1, vec![r])), node("choice", value(ty, ValueData::Choice(vec![])))] },
+    );
+    let errors = validate(&root).unwrap_err();
+    assert_eq!(errors.len(), 3);
+    for path in ["list/row:1", "list/row:1/inspect", "choice"] {
+        assert!(errors.contains(&ValidationError::NonFiniteNumber { node: id(path), field: "args.amount".into() }));
+    }
+}
+
+#[test]
+fn progress_fractions_are_finite_and_in_the_closed_unit_interval() {
+    let check = |fraction| validate(&node("progress", NodeKind::Progress { label: label(), fraction }));
+    for fraction in [None, Some(0.0), Some(1.0)] {
+        assert!(check(fraction).is_ok());
+    }
+    for fraction in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+        assert_eq!(check(Some(fraction)), Err(vec![ValidationError::NonFiniteNumber { node: id("progress"), field: "fraction".into() }]));
+    }
+    for fraction in [-0.01, 1.01] {
+        assert_eq!(check(Some(fraction)), Err(vec![ValidationError::ProgressOutOfRange { node: id("progress") }]));
+    }
+}
+
+#[test]
+fn validation_bounds_node_depth_including_fallbacks() {
+    let mut tree = node("leaf", NodeKind::Separator);
+    assert_eq!(MAX_DEPTH, 64);
+    for level in 0..MAX_DEPTH {
+        let kind = if level % 2 == 0 { canvas(CanvasKind::Chart, tree) } else { NodeKind::FocusScope { children: vec![tree] } };
+        tree = node(&format!("level-{level}"), kind);
+    }
+    assert!(validate(&tree).is_ok());
+    let deeper = node("root", NodeKind::FocusScope { children: vec![tree] });
+    assert_eq!(validate(&deeper), Err(vec![ValidationError::MaxDepthExceeded { node: id("leaf") }]));
+}
+
+#[test]
+fn deeply_nested_node_json_is_rejected() {
+    let leaf = r#"{"id":"leaf","kind":"separator"}"#;
+    for (open, close) in [
+        (r#"{"id":"scope","kind":{"focus_scope":{"children":["#, "]}}}"),
+        (r#"{"id":"plot","kind":{"canvas":{"kind":"chart","data":{},"fallback":"#, "}}}"),
+    ] {
+        assert!(serde_json::from_str::<Node>(&format!("{open}{leaf}{close}")).is_ok());
+        let wire = format!("{}{leaf}{}", open.repeat(10_000), close.repeat(10_000));
+        let error = serde_json::from_str::<Node>(&wire).unwrap_err();
+        assert!(error.to_string().contains("recursion limit"), "{error}");
+    }
+}
+
+#[test]
+fn hostile_json_never_panics() {
+    let intent = r#"{"node":"a","instance":{"module":"tool","instance":1},"act":"focus","phase":"live"}"#;
+    let snapshot = r#"{"id":"a","kind":"separator"}"#;
+    let mut seed = 0x31a5_597du32;
+    for len in 0..256 {
+        let garbage: String = (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                char::from((seed >> 24) as u8)
+            })
+            .collect();
+        for input in [&garbage, &intent[..len.min(intent.len())], &snapshot[..len.min(snapshot.len())]] {
+            let _ = serde_json::from_str::<Node>(input);
+            let _ = serde_json::from_str::<Intent>(input);
+        }
+    }
+    let deep = format!("{}0{}", "[".repeat(512), "]".repeat(512));
+    assert!(serde_json::from_str::<Intent>(&intent.replace("\"focus\"", &format!("{{\"canvas\":{deep}}}"))).is_err());
+    assert!(serde_json::from_str::<Node>(&snapshot.replace("\"a\"", "\"invalid/id/\"")).is_err());
+    assert!(serde_json::from_str::<Intent>(&intent.replace("\"a\"", "\"INVALID\"")).is_err());
+    assert!(serde_json::from_str::<Node>(r#"{"id":"a","kind":{"focus_scope":{"children":[],"typo":1}}}"#).is_err());
+}
