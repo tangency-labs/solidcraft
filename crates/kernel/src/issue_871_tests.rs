@@ -156,3 +156,31 @@ fn a_small_round_on_a_large_thin_ring_is_not_refused_as_crossed() {
     let large = crate::measure(&notched_half_ring_rounded(500.0)).unwrap().volume;
     assert!((large - small - 400.0 * a).abs() < 1e-3, "{large} - {small} vs {}", 400.0 * a);
 }
+
+/// A planar face whose boundary is too long to check, even at the body's chord, counts as
+/// crossed instead of passing unchecked. A fillet is refused for such a face only when the
+/// fillet made or changed it: a face it carried over unchanged is at the same point before and
+/// after, the mean of its edges' ends.
+#[test]
+fn a_face_too_large_to_check_counts_as_crossed() {
+    use solidcraft_geom::Vec3Geom;
+    let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let pick = [Vec3::new(10.0, 5.0, 10.0)];
+    let rounded = crate::fillet(&b, &pick, 1.0).unwrap();
+    assert_eq!((b.crossed_face_loops().unwrap(), rounded.crossed_face_loops().unwrap()), (0, 0));
+    // Each face of the box has four boundary segments: past a cap of three, no face can be checked.
+    crate::body::CROSSED_SEGMENT_CAP.with(|c| c.set(Some(3)));
+    let before = b.crossed_faces().unwrap();
+    let after = rounded.crossed_faces().unwrap();
+    let refused = crate::fillet(&b, &pick, 1.0);
+    crate::body::CROSSED_SEGMENT_CAP.with(|c| c.set(None));
+    assert_eq!(before.len(), 6, "every face of the box counts as crossed: {before:?}");
+    let near = |p: Vec3, q: Vec3| p.dist(q) < 1e-9;
+    assert!(before.iter().any(|&p| near(p, Vec3::new(0.0, 5.0, 5.0))), "a square face is at its centre: {before:?}");
+    // The round leaves the faces at x = 0 and z = 0 as they were; the four others it trims or
+    // cuts an arc into, and the round itself is not planar.
+    assert_eq!(after.len(), 6, "{after:?}");
+    let kept: Vec<Vec3> = after.iter().copied().filter(|&p| before.iter().any(|&q| near(p, q))).collect();
+    assert_eq!(kept.len(), 2, "only the untouched faces are where they were: {kept:?}");
+    assert!(refused.is_err(), "a fillet that made faces too large to check was accepted");
+}
