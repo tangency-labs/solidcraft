@@ -27,7 +27,7 @@ pub(crate) struct Wheel {
     /// The opening button is still down: moving to a wedge and letting go picks it.
     pub flick: bool,
     levels: Vec<Vec<Item>>,
-    /// The next stroke segment starts at the last transition, while the drawing stays in place.
+    /// Fresh travel starts at the last transition; choices use the displayed ring's centre.
     anchor: Option<Pos2>,
 }
 
@@ -228,7 +228,19 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
     let pointer = ctx.input(|i| i.pointer.latest_pos());
     let offset = pointer.map(|p| p - center);
     let choice_offset = if wheel.flick {
-        wheel.anchor.map_or_else(|| flick_offset(pointer, at, center), |anchor| pointer.map(|p| p - anchor))
+        wheel.anchor.map_or_else(
+            || flick_offset(pointer, at, center),
+            |anchor| {
+                pointer
+                    .filter(|p| {
+                        // Turning into another visible wedge rearms sooner than continuing through
+                        // the same wedge, so reaching More's centre does not skip a category page.
+                        let same_sector = slot(*p - center) == slot(anchor - center);
+                        (*p - anchor).length() >= if same_sector { HOLE } else { DEAD_ZONE }
+                    })
+                    .map(|p| p - center)
+            },
+        )
     } else {
         offset.filter(|o| o.length() <= crate::ui_kit::RADIAL_RADIUS)
     };
@@ -250,7 +262,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
     Menu::record_open(ctx, id, area.response.rect, area.response.layer_id);
     let inner = !wheel.levels.is_empty();
     let transition = hot.and_then(|k| wedges.get(k)).is_some_and(|item| item.enabled && (item.id == MORE || !item.children.is_empty()));
-    let released_back = released && wheel.flick && wheel.anchor.is_some() && choice_offset.is_some_and(|o| o.length() >= HOLE);
+    let released_back = released && wheel.flick && wheel.anchor.is_some() && choice_offset.is_some();
     let step = if tapped && offset.is_none_or(|o| !o.is_finite() || o.length() > crate::ui_kit::RADIAL_RADIUS) {
         Step::Close
     } else if (tapped || released_back) && inner && offset.is_some_and(|o| o.length() < HOLE) {
@@ -379,19 +391,77 @@ mod tests {
         let list = rows(9);
         app.viewport.context_menu = Some(pos2(640.0, 360.0));
         app.menu.wheel = Some(Wheel { flick: true, ..Default::default() });
-        // More is northwest. The next upward segment enters the first separator group.
+        // More is northwest. Moving to the displayed top wedge enters the first group.
         let more = pos2(560.0, 280.0);
         assert!(frame(&mut app, &ctx, &list, more, false, false).is_none());
         assert_eq!(app.menu.wheel.as_ref().unwrap().levels.len(), 1);
         // Staying still must not accidentally open another level.
         frame(&mut app, &ctx, &list, more, false, false);
         assert_eq!(app.menu.wheel.as_ref().unwrap().levels.len(), 1);
-        let category = more - vec2(0.0, 80.0);
+        let category = pos2(640.0, 280.0);
         frame(&mut app, &ctx, &list, category, false, false);
         assert_eq!(app.menu.wheel.as_ref().unwrap().levels.len(), 2);
         let picked = frame(&mut app, &ctx, &list, category - vec2(0.0, 80.0), true, false).unwrap();
         assert_eq!(picked.id, "ui.row0");
         assert!(app.menu.wheel.is_none());
+    }
+
+    #[test]
+    fn releasing_at_more_after_entering_it_keeps_the_first_category_page_for_a_tap() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        let list: Vec<_> = rows(9).into_iter().flat_map(|row| [row, Item::sep()]).collect();
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        app.menu.wheel = Some(Wheel { flick: true, ..Default::default() });
+        // Enter More at the hole boundary, then continue to the same visible wedge's centre.
+        frame(&mut app, &ctx, &list, pos2(600.0, 320.0), false, false);
+        assert_eq!(app.menu.wheel.as_ref().unwrap().levels.len(), 1);
+        frame(&mut app, &ctx, &list, pos2(566.0, 286.0), false, false);
+        frame(&mut app, &ctx, &list, pos2(566.0, 286.0), true, false);
+        let wheel = app.menu.wheel.as_ref().unwrap();
+        assert_eq!(wheel.levels.len(), 1);
+        assert!(!wheel.flick);
+    }
+
+    #[test]
+    fn a_held_stroke_picks_the_displayed_wedges_after_turning_between_levels() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        let mut list = Vec::new();
+        for group in rows(9).chunks(3) {
+            list.extend_from_slice(group);
+            list.push(Item::sep());
+        }
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        app.menu.wheel = Some(Wheel { flick: true, ..Default::default() });
+        frame(&mut app, &ctx, &list, pos2(560.0, 280.0), false, false);
+        // The third category is displayed east of the centre, not east of the More wedge.
+        frame(&mut app, &ctx, &list, pos2(740.0, 360.0), false, false);
+        assert_eq!(app.menu.wheel.as_ref().unwrap().levels.len(), 2);
+        // The second command is the displayed northeast wedge.
+        let picked = frame(&mut app, &ctx, &list, pos2(720.0, 280.0), true, false).unwrap();
+        assert_eq!(picked.id, "ui.row7");
+        assert!(app.menu.wheel.is_none());
+    }
+
+    #[test]
+    fn an_adjacent_command_can_be_picked_after_entering_a_category_near_its_inner_edge() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        let mut list = Vec::new();
+        for group in rows(9).chunks(3) {
+            list.extend_from_slice(group);
+            list.push(Item::sep());
+        }
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        app.menu.wheel = Some(Wheel { flick: true, ..Default::default() });
+        frame(&mut app, &ctx, &list, pos2(560.0, 280.0), false, false);
+        // A sampled stroke enters the east category before reaching its label.
+        frame(&mut app, &ctx, &list, pos2(696.0, 337.0), false, false);
+        frame(&mut app, &ctx, &list, pos2(744.0, 360.0), false, false);
+        // Turning northeast must follow that displayed command even near the entry point.
+        let picked = frame(&mut app, &ctx, &list, pos2(714.0, 286.0), true, false).unwrap();
+        assert_eq!(picked.id, "ui.row7");
     }
 
     #[test]
