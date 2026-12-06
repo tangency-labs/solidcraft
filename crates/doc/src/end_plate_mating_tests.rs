@@ -489,13 +489,16 @@ fn beams_drawn_to_a_webs_middle_bolt_to_the_web_not_each_others_ends() {
 }
 
 /// The column's web at x 596..604 and beam `B1` drawn to its middle (x 600, not fitted), with
-/// `B2` drawn to `b2` from the other side when some; EP-1 on B1 (120 x 80, Ø18 holes at ±40, ±25).
-fn drawn_into_the_web(b2: Option<f64>) -> (Document, u64, f64) {
+/// `B2` drawn to `b2` from the other side and `stiffener` when some; EP-1 on B1 (120 x 80, Ø18 holes at ±40, ±25).
+fn drawn_into_the_web(b2: Option<f64>, stiffener: Option<FeatureKind>) -> (Document, u64, f64) {
     let mut doc = Document::new("mating");
     add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
     add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], tube(), "B1", turned());
     if let Some(x) = b2 {
         add_member(&mut doc, [[1200.0, 0.0], [x, 0.0]], tube(), "B2", turned());
+    }
+    if let Some(k) = stiffener {
+        doc.add_feature(k, None).unwrap();
     }
     let st = evaluated(&doc);
     let before = volume_of(&st, "C");
@@ -528,14 +531,36 @@ fn bolts_to_the_web(doc: &Document, fid: u64, before: f64) {
 
 #[test]
 fn a_beam_drawn_to_a_webs_middle_alone_bolts_to_the_web() {
-    let (doc, fid, before) = drawn_into_the_web(None);
+    let (doc, fid, before) = drawn_into_the_web(None, None);
     bolts_to_the_web(&doc, fid, before);
 }
 
 #[test]
 fn a_beam_drawn_to_a_webs_middle_past_another_beams_end_bolts_to_the_web() {
     // B2 ends 2 into the web, nearer the plate's outer face than the web face it runs through.
-    let (doc, fid, before) = drawn_into_the_web(Some(598.0));
+    let (doc, fid, before) = drawn_into_the_web(Some(598.0), None);
+    bolts_to_the_web(&doc, fid, before);
+}
+
+/// A box stiffener on the column's web, from x `x0` to 596 (the web's face towards B1), y 36..56,
+/// z ±100: under the plate's edge (y to 40), clear of its holes.
+fn stiffener(x0: f64) -> FeatureKind {
+    FeatureKind::Box {
+        corner: crate::point_expr(Vec3::new(x0, 36.0, -100.0)),
+        length: e(&(596.0 - x0).to_string()),
+        width: e("20"),
+        height: e("200"),
+        operation: crate::Operation::NewBody,
+        centred: false,
+        turn: None,
+    }
+}
+
+#[test]
+fn a_beam_drawn_to_a_webs_middle_past_another_beams_end_and_a_stiffener_bolts_to_the_web() {
+    // The plate meets the stiffener's face 9 behind its outer face, the web's 4 behind, and B2's
+    // end in it: the web it runs through, not the deeper stiffener, decides against B2's end.
+    let (doc, fid, before) = drawn_into_the_web(Some(600.0), Some(stiffener(591.0)));
     bolts_to_the_web(&doc, fid, before);
 }
 
@@ -547,16 +572,7 @@ fn a_fitted_plate_clipping_a_stiffener_still_bolts_to_the_web() {
     let mut doc = Document::new("mating");
     add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
     add_member(&mut doc, [[0.0, 0.0], [596.0, 0.0]], tube(), "B1", turned());
-    let stiffener = FeatureKind::Box {
-        corner: crate::point_expr(Vec3::new(590.0, 36.0, -100.0)),
-        length: e("6"),
-        width: e("20"),
-        height: e("200"),
-        operation: crate::Operation::NewBody,
-        centred: false,
-        turn: None,
-    };
-    doc.add_feature(stiffener, None).unwrap();
+    doc.add_feature(stiffener(590.0), None).unwrap();
     let st = evaluated(&doc);
     let stiff = st.bodies.iter().find(|b| b.name != "C" && b.name != "B1").map(|b| b.name.clone()).unwrap();
     assert!(has_face(&st, &stiff, |p| (p.origin.x - 590.0).abs() < 1e-6 && p.normal().x < -0.999));
