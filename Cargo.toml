@@ -38,6 +38,7 @@ solidcraft-feature-plastic = { path = "crates/feature-plastic" }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
 # Print bridges: the one-layer floors a hole needs, found on a record through the kernel interface
 solidcraft-feature-print-bridges = { path = "crates/feature-print-bridges" }
+solidcraft-feature-contact = { path = "crates/feature-contact" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
@@ -324,6 +325,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-cam]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cell-grid]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-contact]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-drawing]
 opt-level = 3
