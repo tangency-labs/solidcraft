@@ -826,7 +826,7 @@ impl Level {
                             .normalized()
                             .is_some_and(|u| u.dot(unit) >= CREASE_COS)
                     {
-                        sum = sum + other;
+                        sum += other;
                     }
                 }
                 out.positions.push(point);
