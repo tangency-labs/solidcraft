@@ -6388,6 +6388,7 @@ name = "solidcraft-engine"
 version = "0.57.0"
 dependencies = [
  "backtrace",
+ "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
  "craft-script",
