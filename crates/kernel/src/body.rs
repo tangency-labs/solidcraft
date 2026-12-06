@@ -3963,6 +3963,34 @@ impl Body {
         Ok(c.map(members_closest))
     }
 
+    /// The nearest points of face `face` of this body and face `other_face` of `other` held to
+    /// the plane through `origin` square to `along` (a section across a path at `origin`), and
+    /// their distance: each face's exact nearest point slid along the face back into that plane,
+    /// by turns until the distance stops shrinking by more than `tol`
+    /// ([`solidcore_ops::section_nearest::faces_nearest_in_section`]). A face sloping along
+    /// `along` does not draw the points out of the plane, as [`Body::closest_to_point`]'s would.
+    /// `None` where a face has no nearest point or no normal at one.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for an index past either body's faces or a point that is not
+    /// finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn nearest_in_section(
+        &self,
+        face: usize,
+        other: &Body,
+        other_face: usize,
+        origin: [f64; 3],
+        along: [f64; 3],
+        tol: f64,
+    ) -> Result<Option<([[f64; 3]; 2], f64)>> {
+        use solidcore_ops::section_nearest::{SectionFace, faces_nearest_in_section};
+        const WHAT: &str = "nearest points in a section";
+        let mine = self.exact_form(WHAT)?;
+        let theirs = other.exact_form(WHAT)?;
+        let faces = [SectionFace { body: &mine.0, order: &mine.1, face }, SectionFace { body: &theirs.0, order: &theirs.1, face: other_face }];
+        faces_nearest_in_section(faces, origin, along, tol).map_err(|e| ops_failure(WHAT, e))
+    }
+
     /// The closest points of edge `edge` of `other` (over its interval) and faces `faces` and
     /// edges `edges` of this body, as [`Body::closest_to_point`] measures them
     /// ([`solidcore_ops::Body::closest_to_curve`]).
