@@ -8442,12 +8442,19 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
                 "{degrees} degrees: vertex {p:?} is inside the bore"
             );
         }
-        // Faces: the rod's top and bottom; its five neck and end sides (two neck arcs, three
-        // lines); one R6 cylinder (the rod's end round and the ring's outside are the same
-        // surface); one 4 mm bore through both; the ring's bottom; and the two slivers of the
-        // ring's top that the narrowing neck leaves uncovered, one each side: 13. Loops: one
-        // per face, plus the bore's hole in the rod's top and in the ring's bottom: 15. One
-        // shell with one through hole (genus 1), so Euler–Poincaré gives
+        // Faces (13): planes for the rod's top and bottom, the ring's bottom and the three
+        // straight sides; cylinders for the two R6 neck arcs, the R6 end round above the ring,
+        // the ring's outside in two halves (split at x = 29 and x = 41), and the 4 mm bore,
+        // through rod and ring, in two halves (split at x = 31 and x = 39). Nothing of the
+        // ring's top is left: the ring is the end round's own circle, under the rod.
+        // Loops (15): one per face, plus the bore's hole in the rod's top and the ring's bottom.
+        // Vertices (20): the outline's six corners at z = 2.5 and at z = -2.5, the bore's two
+        // split points at z = 2.5 and z = -3.175, and the ring's two split points at z = -2.5 and
+        // z = -3.175. Edges (31): eight at the top (six outline, two bore halves); nine at
+        // z = -2.5 (three lines, two neck arcs, the end round's arc split at x = 41, the ring's
+        // circle under the neck split at x = 29); four at the bottom (two halves each of the
+        // ring's outside and the bore); and ten upright (six at the corners, two bore seams, two
+        // ring seams). One shell with one through hole (genus 1), so Euler-Poincare gives
         // V - E + F - (L - F) = 2 (shells - genus) = 0.
         let record = joined.to_record().unwrap().0;
         let loops: usize = record.faces.iter().map(|f| f.loops.len()).sum();
@@ -8459,6 +8466,51 @@ fn a_turned_concave_neck_rod_joins_its_bored_ring() {
             edges + loops,
             "{degrees} degrees: V - E + 2F - L must be 0"
         );
+        assert_eq!(
+            [edges, vertices],
+            [31, 20],
+            "{degrees} degrees: edges and vertices"
+        );
+        // Where the curved faces are: every cylinder is upright; the bore's two halves (r = 4),
+        // the end round and the ring's two halves (r = 6) are on the bore's axis; the two R6
+        // neck arcs touch the end round from outside, so their axes are 12 mm from it (the
+        // points are kept to 1e-6 mm, so the arcs are within 1e-5 of that).
+        let mut cylinders = Vec::new();
+        let mut planes = 0;
+        for face in &record.faces {
+            match &face.surface {
+                Surface::Cylinder { frame, radius } => {
+                    let [x, y] = [frame.x_axis, frame.y_axis];
+                    let axis_z = x[0] * y[1] - x[1] * y[0];
+                    assert!(
+                        (axis_z.abs() - 1.0).abs() < 1e-9,
+                        "{degrees} degrees: a cylinder is not vertical"
+                    );
+                    let from_bore = det::hypot(frame.origin[0] - 35.0, frame.origin[1]);
+                    cylinders.push([
+                        (radius * 1e4).round() / 1e4,
+                        (from_bore * 1e4).round() / 1e4,
+                    ]);
+                }
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => planes += 1,
+                other => panic!("{degrees} degrees: unexpected surface {other:?}"),
+            }
+        }
+        cylinders.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            cylinders,
+            [
+                [4.0, 0.0],
+                [4.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 12.0],
+                [6.0, 12.0],
+            ],
+            "{degrees} degrees: cylinders as [radius, distance of the axis from the bore's]"
+        );
+        assert_eq!(planes, 6, "{degrees} degrees: planes");
         counts.push([faces, edges, vertices]);
     }
     // Turning the outline about the bore's axis changes no face, edge or vertex.
