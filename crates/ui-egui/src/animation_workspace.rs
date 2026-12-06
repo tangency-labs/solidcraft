@@ -126,6 +126,8 @@ fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, keys: &[f64]) -> Option<f
     let (r, hit) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(40.0), 22.0), egui::Sense::click_and_drag());
     let left = r.left() + 8.0;
     let right = (r.right() - 8.0).max(left + 1.0);
+    crate::scenario::publish_handle("animation:lane:start", egui::pos2(left, r.center().y));
+    crate::scenario::publish_handle("animation:lane:end", egui::pos2(right, r.center().y));
     let at = |step: f64| egui::lerp(left..=right, (step / last).clamp(0.0, 1.0) as f32);
     let y = r.center().y;
     let ink = ui.visuals().widgets.inactive.fg_stroke;
@@ -150,6 +152,21 @@ fn key_lane(ui: &mut egui::Ui, last: f64, cursor: f64, keys: &[f64]) -> Option<f
 }
 
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // The full-domain viewport is painted below the app bar before the
+    // ribbon. Start the timeline beneath the measured ribbon, not under it.
+    let domain = ui.available_rect_before_wrap();
+    let top = app
+        .shell
+        .cards
+        .iter()
+        .filter(|card| {
+            card.left() < domain.right() && card.right() > domain.left() && card.top() <= domain.top() + 16.0 && card.bottom() > domain.top()
+        })
+        .map(|card| card.bottom())
+        .fold(domain.top(), f32::max);
+    if top > domain.top() {
+        ui.add_space((top - domain.top() + 8.0).min(domain.height() / 2.0));
+    }
     let sources = &app.session.doc.assembly;
     let clips: Vec<_> = sources
         .studies
@@ -173,15 +190,17 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         let selected_text =
             state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id)).map_or("No saved clip", |(_, name)| name.as_str());
         ui.add_enabled_ui(idle && !clips.is_empty(), |ui| {
-            egui::ComboBox::from_id_salt(id).selected_text(selected_text).show_ui(ui, |ui| {
+            let menu = egui::ComboBox::from_id_salt(id).selected_text(selected_text).show_ui(ui, |ui| {
                 for (clip, name) in &clips {
                     let group = match clip {
                         Clip::Study(_) => "Study",
                         Clip::Exploded(_) => "Exploded view",
                     };
-                    ui.selectable_value(&mut state.selected, Some(*clip), format!("{group} · {name}"));
+                    let item = ui.selectable_value(&mut state.selected, Some(*clip), format!("{group} · {name}"));
+                    crate::scenario::publish_handle(&format!("animation:clip:{name}"), item.rect.center());
                 }
             });
+            crate::scenario::publish_handle("animation:clips", menu.response.rect.center());
         });
         if crate::ui_kit::compact_icon_label_button(ui, "Edit joint keys", "motion_link", idle).clicked() {
             open_timeline(app, state.selected, if state.selected == prior { state.cursor.round() } else { 0.0 });
