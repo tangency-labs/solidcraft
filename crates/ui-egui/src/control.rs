@@ -88,6 +88,7 @@ pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
 fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
     let revision = app.session.design_revision();
     let id = &app.session.document_id;
+    let in_progress = app.session.live_drag_open();
     if watch.wants_features(id, revision) {
         let doc = &app.session.doc;
         let fingerprints = app.session.model.own_fingerprints(doc);
@@ -97,9 +98,9 @@ fn publish_revision(app: &mut SolveApp, watch: &DocumentWatch) -> u64 {
             .zip(fingerprints)
             .map(|(f, (id, fingerprint))| solidcraft_control::KeptFeature { id, component: f.component, fingerprint })
             .collect();
-        watch.publish_features(id, revision, features);
+        watch.publish_features_live(id, revision, features, in_progress);
     } else {
-        watch.publish(id, revision);
+        watch.publish_live(id, revision, in_progress);
     }
     revision
 }
@@ -969,7 +970,8 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         };
     }
     let in_chat_turn = req.chat_turn.is_some();
-    if scope.is_none() && level.is_none() {
+    let strip_document = !req.method.starts_with("assistant.") && req.params.get("document").is_some();
+    if scope.is_none() && level.is_none() && !strip_document {
         return dispatch(app, ctx, &req.method, &req.params, in_chat_turn);
     }
     let mut p = req.params.clone();
@@ -978,6 +980,9 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         o.remove("design_folders");
         o.remove("allow_open_design");
         o.remove("param_check");
+        if strip_document {
+            o.remove("document");
+        }
     }
     let run = |app: &mut SolveApp| match level {
         Some(level) => dispatch_checked(app, ctx, &req.method, &p, level, in_chat_turn),
@@ -1122,11 +1127,17 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "control.subscribe" => {
             let watch = app.design_watch;
             let revision = publish_revision(app, watch);
+            let in_progress = app.session.live_drag_open();
             // The open designs are taken here too, so a tab opened before the next frame is reported.
             if app.open_designs_seen.is_none() {
                 app.open_designs_seen = Some(open_designs(app));
             }
-            ok(json!({"document_id": app.session.document_id, "revision": revision}))
+            // Only while a sketch drag is open, as on `design.changed` (#25965).
+            let mut answer = json!({"document_id": app.session.document_id, "revision": revision});
+            if in_progress && let Some(fields) = answer.as_object_mut() {
+                fields.insert("in_progress".into(), Value::Bool(true));
+            }
+            ok(answer)
         }
         // The solved joint pose the preview shows: what a client follows a joint with (#19437).
         "control.joint_pose" => ok(crate::control_joint_pose::snapshot(app)),
@@ -2323,14 +2334,19 @@ pub(crate) fn handle_background_slot(
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
-    let chat = shared_chat.unwrap_or(agent_chat);
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
-    let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+    let reply = if req.chat_turn.is_some() {
+        let chat = shared_chat.unwrap_or(agent_chat);
+        let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+            handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
+        });
+        chat.clear_model_changes();
+        reply
+    } else {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
-    });
-    chat.clear_model_changes();
+    };
     session.set_background_checks(background);
     reply
 }
@@ -2352,7 +2368,8 @@ fn handle_background_request(
         Err(e) => return outcome_value(err(e)),
     };
     let p_owned;
-    let p = if scope.is_none() && level.is_none() {
+    let strip_document = !req.method.starts_with("assistant.") && req.params.get("document").is_some();
+    let p = if scope.is_none() && level.is_none() && !strip_document {
         &req.params
     } else {
         let mut p = req.params.clone();
@@ -2361,6 +2378,9 @@ fn handle_background_request(
             o.remove("design_folders");
             o.remove("allow_open_design");
             o.remove("param_check");
+            if strip_document {
+                o.remove("document");
+            }
         }
         p_owned = p;
         &p_owned
@@ -4329,6 +4349,53 @@ pub(crate) mod tests {
         assert!(now().is_some_and(|(other, _)| other != id), "{:?}", now());
         drop(counted);
         assert!(!WATCH.subscribed());
+    }
+
+    /// #25965: a sketch drag run as the window runs its own (live frames, then `sketch.drag_end`)
+    /// is published in progress from its first frame, also after a read. Its end publishes the
+    /// same revision without it, which a subscribed connection is sent as a line of its own. A
+    /// `control.subscribe` answered during the drag says so too.
+    #[test]
+    fn subscribed_frames_publish_a_drag_in_progress_and_its_end() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let stop = AtomicBool::new(false);
+        let now = || {
+            let n = WATCH.next_live(&(String::new(), 0), false, u64::MAX, &stop, Duration::ZERO);
+            (n.design.map(|(_, revision)| revision), n.in_progress)
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.design_watch = &WATCH;
+        let counted = WATCH.join();
+        let exec = |h: &mut crate::scenario::Harness, command: &str, params: Value| {
+            let r = h.call("engine.execute", json!({"command": command, "params": params}));
+            assert_eq!(r["ok"], true, "{command}: {r}");
+            r
+        };
+        exec(&mut h, "sketch.create", json!({"plane": "XY"}));
+        exec(&mut h, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(before), false) = now() else { panic!("{:?}", now()) };
+
+        exec(&mut h, "sketch.drag", json!({"entity": "l1.end", "from": [20, 0], "to": [22, 3], "live": true}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(first), true) = now() else { panic!("{:?}", now()) };
+        assert!(first > before, "{first} after {before}");
+        exec(&mut h, "sketch.drag", json!({"entity": "l1.end", "from": [22, 3], "to": [24, 6], "live": true}));
+        h.call("document.revision", json!({}));
+        publish_design(&mut h.app, &WATCH);
+        let (Some(second), true) = now() else { panic!("{:?}", now()) };
+        assert!(second > first, "{second} after {first}");
+        let subscribed = h.call("control.subscribe", json!({}));
+        assert_eq!(subscribed["result"]["in_progress"], true, "{subscribed}");
+
+        exec(&mut h, "sketch.drag_end", json!({}));
+        publish_design(&mut h.app, &WATCH);
+        assert_eq!(now(), (Some(second), false), "the end keeps the revision and ends the drag");
+        let subscribed = h.call("control.subscribe", json!({}));
+        assert!(subscribed["result"].get("in_progress").is_none(), "{subscribed}");
+        drop(counted);
     }
 
     /// #25222: while a connection asked for the features that changed, each published revision

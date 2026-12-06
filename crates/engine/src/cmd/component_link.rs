@@ -40,6 +40,7 @@ use crate::{EngineError, Result, Session};
 mod extract;
 #[path = "link_parameters.rs"]
 mod link_parameters;
+pub(super) use extract::extract as extract_component;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
@@ -3215,7 +3216,7 @@ fn free_properties(metadata: &solidcraft_doc::Metadata) -> std::collections::BTr
         .unwrap_or_default()
 }
 
-fn component_key(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<u64> {
+pub(super) fn component_key(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<u64> {
     let k = match p.get(key) {
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::String(x)) => x.clone(),

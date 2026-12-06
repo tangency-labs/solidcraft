@@ -8250,3 +8250,43 @@ fn side_call_and_remote_read_only_classification_stay_aligned() {
     assert!(crate::backend::remote::is_read_only_query("ui.documents", &json!({})));
     assert!(!crate::backend::remote::is_read_only_query("ui.documents", &json!({"action": "close"})));
 }
+
+#[test]
+fn document_argument_targets_remote_calls_and_guards_headless() {
+    for compact in [false, true] {
+        let defs = crate::tool_definitions_with(crate::Options { compact, ..Default::default() });
+        for name in ["execute", "batch", "inspect_design", "measure", "screenshot"] {
+            let def = defs.iter().find(|d| d["name"] == name).unwrap();
+            assert!(def["inputSchema"]["properties"].get("document").is_some(), "{name} missing document (compact={compact})");
+        }
+    }
+
+    let (addr, seen) = scripted_app(|req| match req["method"].as_str() {
+        Some("document.inspect") => json!({"ok": true, "result": {"document_id": "bg-1", "bodies": [], "sketches": [], "timeline": []}}),
+        Some("engine.execute") => json!({"ok": true, "result": {"feature": 1}}),
+        Some("document.selection") => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::new(&addr, None);
+    let r =
+        crate::tools::call_tool(&mut remote, "inspect_design", &json!({"document": "bg-1", "measure": false, "sketches": false, "joints": false}));
+    assert_ne!(r["isError"], true, "{r}");
+    let r = crate::tools::call_tool(
+        &mut remote,
+        "execute",
+        &json!({"document": "bg-1", "command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}),
+    );
+    assert_ne!(r["isError"], true, "{r}");
+    let _log = seen.lock().unwrap();
+
+    let mut headless = Server::new(Box::new(crate::Headless::default()));
+    let bad = raw_tool(&mut headless, "inspect_design", json!({"document": "other-tab", "measure": false}));
+    assert_eq!(bad["result"]["isError"], true, "{bad}");
+    let matching_id = {
+        let rev = raw_tool(&mut headless, "execute", json!({"command": "document.revision"}));
+        let parsed: Value = serde_json::from_str(rev["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        parsed["document_id"].as_str().unwrap().to_string()
+    };
+    let ok = raw_tool(&mut headless, "inspect_design", json!({"document": matching_id, "measure": false, "sketches": false}));
+    assert_ne!(ok["result"]["isError"], true, "{ok}");
+}
