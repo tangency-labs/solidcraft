@@ -2884,6 +2884,8 @@ fn by_nesting(
                     if let Reading::Number(w) = reading {
                         if (w - 0.5).abs() > 0.25 {
                             inside = Some(w > 0.5);
+                            #[cfg(test)]
+                            tests::DECIDED_BY.with(|d| d.borrow_mut().push(stage));
                             break 'probe;
                         }
                     }
@@ -2934,6 +2936,8 @@ fn by_nesting(
                 if let Reading::Number(w) = read_at(other, theirs, at, grids, work)? {
                     if (w - 0.5).abs() > 0.25 {
                         inside = Some(w > 0.5);
+                        #[cfg(test)]
+                        tests::DECIDED_BY.with(|d| d.borrow_mut().push(stage));
                         break 'probe;
                     }
                 }

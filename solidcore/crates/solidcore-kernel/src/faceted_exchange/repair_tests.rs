@@ -2,6 +2,13 @@ use super::*;
 use crate::faceted_exchange::mend::shown_closed;
 use crate::math::det;
 
+thread_local! {
+    /// The probe stage (0 centres, 1 corners, 2 nudged centres) that placed each shell
+    /// `by_nesting` placed on this thread, in order: a test reads which stage decided.
+    pub(super) static DECIDED_BY: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 const NEVER: &dyn Fn() -> bool = &|| false;
 
 /// A closed box from `low` to `high`, facing out.
@@ -2697,7 +2704,9 @@ fn a_shell_whose_centres_all_round_off_its_planes_is_still_placed() {
     // are such that no facet centre lies in its facet's plane exactly once rounded, so every
     // centre is passed over before the prism is read. Its corners, read exactly, place it
     // outside the prism, and it is turned out; given looking in inside the prism's material,
-    // it stays a cavity.
+    // it stays a cavity. A centre nudged into either tetrahedron would place it the same way,
+    // so the test also asserts (by `DECIDED_BY`) that a corner placed it: without the corner
+    // stage, the nudge does, and the test fails.
     let outline = [
         [0.0, 0.0],
         [10.0, 0.0],
@@ -2749,10 +2758,18 @@ fn a_shell_whose_centres_all_round_off_its_planes_is_still_placed() {
             expected.extend(&out);
         }
         let mut tris = given.clone();
+        DECIDED_BY.with(|d| d.borrow_mut().clear());
         by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
         assert!(
             tris == expected,
             "the tetrahedron at {o:?} was turned the wrong way"
+        );
+        // a review on #26759: the nudged centres would place it the same way, so the
+        // corners are asserted to be what placed it
+        assert_eq!(
+            DECIDED_BY.with(|d| d.borrow().clone()),
+            vec![1],
+            "the tetrahedron at {o:?} was not placed by a corner"
         );
     }
 }
@@ -4293,8 +4310,10 @@ fn parts_in_a_long_row_are_told_apart_cheaply() {
 fn many_separate_shells_are_told_apart_cheaply_and_can_be_cancelled() {
     // 20,000 separate tetrahedra, every one given inside out, so each is looked for among the
     // others: the grid keeps each to the few shells near it, so the work is about one unit a
-    // shell, not one a pair (400 million), and a cancel at the last poll (in that search) is
-    // seen.
+    // shell, not one a pair (400 million), and a cancel at the last poll, the one just before
+    // the turned mesh is returned, is seen. (A cancel inside the containment lookup itself is
+    // `the_tree_lookup_itself_sees_a_cancel`: it seeds the work one unit short of a poll in
+    // `Holding::next`, the lookup `by_nesting` runs for each shell.)
     let mut points = Vec::new();
     let mut triangles = Vec::new();
     for i in 0..20_000u32 {
