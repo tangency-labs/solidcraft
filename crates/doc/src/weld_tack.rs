@@ -54,7 +54,7 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore_record::Plane;
+use cad_values::Plane;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, SectionNearest, affine, half_space};
