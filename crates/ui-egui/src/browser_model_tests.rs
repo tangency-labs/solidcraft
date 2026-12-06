@@ -237,50 +237,11 @@ fn browser_rows_start_closed_closes_placements_even_with_components_start_open()
     assert!(h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.contains(&row), "off again, it is open again");
 }
 
-/// While `browser_follows_view` is off (Preferences › Layout), a pick in the 3D view opens,
-/// closes and scrolls nothing, and neither the pick nor a body under the pointer has its placement
-/// looked up to mark the rows above it: on a large assembly that lookup names every placement again
-/// after each edit. With the preference on again (the default), the rows above the hovered body
-/// are marked (#3009) and picks reveal even when `browser_rows_start_closed` is on (#25420).
-#[test]
-fn a_pick_in_the_viewport_leaves_the_browser_alone_when_not_following_view() {
-    let (mut h, _, occurrence) = fixture();
-    assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": true, "browser_follows_view": false}))["ok"], true);
-    let copy = h.app.run("occurrence.copy", json!({"occurrence":occurrence,"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
-    let second = super::model_placement(&mut h.app, &[copy]).unwrap().bodies[0].world.clone();
-    h.app.ui.show_browser = true;
-    // Both placements open by hand, their Bodies folders closed as they start.
-    h.app.tree.expanded.extend([super::occurrence_key(&[occurrence]), super::occurrence_key(&[copy])]);
-    h.frames(2);
-    let (collapsed, expanded, order) = (
-        h.app.tree.collapsed.clone(),
-        h.app.tree.expanded.clone(),
-        h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.clone(),
-    );
-    let point = solidcore_record::Vec3::new(55.0, 5.0, 10.0);
-    crate::viewport::select(&mut h.app, Some(Sel::Face { body: second.clone(), index: 0, point }), false, false);
-    assert!(h.app.tree.reveal.is_none(), "nothing to scroll to");
-    h.frames(3);
-    assert!(!h.app.session.selection.is_empty(), "the face is picked");
-    assert_eq!((&h.app.tree.collapsed, &h.app.tree.expanded), (&collapsed, &expanded), "every row stays open or closed as it was");
-    assert_eq!(h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order, order, "the same rows are drawn");
-    h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: second.clone(), index: 0, point });
-    let lit = super::Lit::of(&mut h.app);
-    assert!(lit.paths.is_empty(), "no row above the picked or hovered body is marked: {:?}", lit.paths);
-    assert!(!h.app.tree.model.as_ref().unwrap().body_paths_walked(), "the placements were not walked for the pick or the pointer");
-    assert_eq!(h.call("ui.prefs", json!({"browser_follows_view": true}))["ok"], true);
-    // The call's frames took the hover from the pointer, which is elsewhere.
-    h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: second.clone(), index: 0, point });
-    let lit = super::Lit::of(&mut h.app);
-    assert_eq!(lit.paths, [vec![copy]], "the placement above the hovered body, which also holds the picked face, once");
-}
-
 /// #25420: enabling "Browser rows start closed" keeps initial rows collapsed without disabling 3D
 /// viewport selection reveal (`reveal_pick`) or ancestor highlighting (`Lit::of`).
 #[test]
 fn a_pick_in_the_viewport_reveals_its_body_even_while_rows_start_closed() {
     let (mut h, _, occurrence) = fixture();
-    assert!(h.app.preferences.browser_follows_view, "on by default");
     assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": true}))["ok"], true);
     let copy = h.app.run("occurrence.copy", json!({"occurrence":occurrence,"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
     let first = super::model_placement(&mut h.app, &[occurrence]).unwrap().bodies[0].world.clone();
@@ -290,7 +251,7 @@ fn a_pick_in_the_viewport_reveals_its_body_even_while_rows_start_closed() {
     assert!(!super::is_open(&h.app, &super::occurrence_key(&[occurrence]), false), "first placement starts closed");
     assert!(!super::is_open(&h.app, &super::occurrence_key(&[copy]), false), "second placement starts closed");
 
-    let point = solidcore_record::Vec3::new(55.0, 5.0, 10.0);
+    let point = solidcraft_kernel::api::record::Vec3::new(55.0, 5.0, 10.0);
     crate::viewport::select(&mut h.app, Some(Sel::Face { body: second.clone(), index: 0, point }), false, false);
     assert_eq!(h.app.tree.reveal.as_deref(), Some(second.as_str()), "3D pick schedules reveal");
     h.frames(3);
@@ -1197,35 +1158,6 @@ fn reveal_pick_follows_shared_panel_open_state_over_show_browser_flag() {
     crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path }), false, false);
     assert!(h.app.tree.reveal_occurrence.is_none());
     assert!(!super::is_open(&h.app, &outer_key, true));
-}
-
-#[test]
-fn clicking_an_occurrence_leaves_the_browser_alone_when_not_following_view() {
-    let mut h = crate::scenario::Harness::new();
-    assert_eq!(h.call("ui.prefs", json!({"browser_rows_start_closed": true, "browser_follows_view": false}))["ok"], true);
-    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
-    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
-    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
-    h.app.run("component.activate", json!({"component": 0})).unwrap();
-    let path = vec![outer, inner];
-    let outer_key = super::occurrence_key(&[outer]);
-    let body = h.app.session.occurrence_bodies(&path, false).unwrap()[0].clone();
-    h.app.ui.show_browser = true;
-    h.frames(2);
-    let (collapsed, expanded) = (h.app.tree.collapsed.clone(), h.app.tree.expanded.clone());
-
-    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: path.clone() }), false, false);
-    assert!(h.app.tree.reveal_occurrence.is_none());
-    assert!(!super::is_open(&h.app, &outer_key, true));
-    assert_eq!((&h.app.tree.collapsed, &h.app.tree.expanded), (&collapsed, &expanded));
-    assert!(super::Lit::of(&mut h.app).paths.is_empty());
-
-    // Explicit Find in Browser still opens the path to the body and acknowledges it.
-    super::reveal_body(&mut h.app, &body);
-    h.frames(2);
-    assert!(h.app.tree.reveal.is_none());
-    assert!(super::is_open(&h.app, &outer_key, true));
-    assert!(super::is_open(&h.app, &super::occurrence_key(&path), true));
 }
 
 #[test]

@@ -43,10 +43,10 @@ pub(crate) fn rows_start_open(app: &SolveApp) -> bool {
 
 /// Whether the Browser follows the 3D view: a body or placement picked there opens the Browser
 /// down to its row (#3005), and the rows above what is selected or under the pointer are marked
-/// (#3009). Controlled independently of [`rows_start_open`] so starting rows closed does not
-/// silently disable 3D selection reveal (#25420).
-fn follows_view(app: &SolveApp) -> bool {
-    app.preferences.browser_follows_view
+/// (#3009). It always does: "Browser rows start closed" only decides how rows are first drawn,
+/// and no longer stops picks from revealing their row (#25420).
+fn follows_view(_app: &SolveApp) -> bool {
+    true
 }
 
 /// Whether the Browser tree panel is open now. The panel layout holds the effective state (a
