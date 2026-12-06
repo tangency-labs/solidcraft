@@ -15035,7 +15035,7 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
         if b.body.is_mesh() {
             return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
         }
-        let tol = b.body.record().tolerance.max(1e-9);
+        let tol = b.body.tolerance().max(1e-9);
         if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol).contains(p)) {
             return false;
         }
