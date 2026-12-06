@@ -100,6 +100,9 @@ pub struct Pt {
     /// The gallery picked the family (`crate::parts_gallery`): its Type and Unit system lists
     /// would be a second way to the same choice, so the dialog shows the size and the rest only.
     pub from_gallery: bool,
+    /// The diameter of the hole the size was taken from (none: not sized from a hole yet). Set
+    /// once, so a Length the person picks is not put back to the default frame after frame.
+    pub hole: Option<f64>,
 }
 
 /// The dialog for Insert Part. Started from the gallery (`crate::parts_gallery`) it opens on the
@@ -108,7 +111,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if !matches!(id, "parts.fastener" | "parts.insert" | "parts.library") {
         return None;
     }
-    let mut pt = Pt { family: 0, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: false, from_gallery: false };
+    let mut pt =
+        Pt { family: 0, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: false, from_gallery: false, hole: None };
     if let Some(pick) = &app.parts_pick {
         pt.from_gallery = true;
         // The gallery has read the library already: reading it again costs most of a second.
@@ -244,21 +248,27 @@ fn hole_diameter(s: &Session, sel: &Sel) -> Option<f64> {
 /// drill's own diameter, and this keeps a hole 0.05 mm off it its own size.
 const TAP_DRILL_TOL: f64 = 0.03;
 
-/// The size a hole was made for, out of the family's own table: the size whose tap drill (its
-/// diameter less its pitch) is the hole, else the largest size whose diameter is smaller than the
-/// hole. So a 2.5 mm hole sizes to M3, whose tap drill it is, while a 3.2 mm clearance hole and a
-/// 2.55 mm hole size to M3 and M2.5 by their diameters. A family without diameters (bearings) has
-/// no such answer.
+/// The size a hole was made for, out of the family's own table. A threaded size takes the size
+/// whose tap drill (its diameter less its pitch) is the hole, else the largest size whose diameter
+/// is smaller than the hole: a 2.5 mm hole sizes to M3, whose tap drill it is, and a 3.2 mm
+/// clearance hole to M3 by its diameter. A family with no thread is not tapped for its hole but
+/// fits inside it, so a size of that diameter or just under takes it (a Ø4 hole takes the Ø4 dowel,
+/// not the Ø3). A family without diameters (bearings) has no such answer.
 fn size_for_hole(f: &Family, hole: f64) -> Option<usize> {
     let number = |i: usize, key: &str| -> Option<f64> { f.sizes.get(i).and_then(|(_, row)| row.get(key)).and_then(Value::as_f64) };
     let tap_drill = |i: usize| -> Option<f64> { Some(number(i, "d")? - number(i, "pitch")?) };
-    let indices = 0..f.sizes.len();
-    if let Some(tapped) = indices.clone().find(|i| tap_drill(*i).is_some_and(|drill| (drill - hole).abs() <= TAP_DRILL_TOL)) {
+    let largest_fitting = |reach: f64| -> Option<usize> {
+        (0..f.sizes.len())
+            .filter(|i| number(*i, "d").is_some_and(|d| d <= reach))
+            .max_by(|a, b| number(*a, "d").unwrap_or(0.0).total_cmp(&number(*b, "d").unwrap_or(0.0)))
+    };
+    if (0..f.sizes.len()).all(|i| number(i, "pitch").is_none()) {
+        return largest_fitting(hole + TAP_DRILL_TOL);
+    }
+    if let Some(tapped) = (0..f.sizes.len()).find(|i| tap_drill(*i).is_some_and(|drill| (drill - hole).abs() <= TAP_DRILL_TOL)) {
         return Some(tapped);
     }
-    indices
-        .filter(|i| number(*i, "d").is_some_and(|d| d < hole - TAP_DRILL_TOL))
-        .max_by(|a, b| number(*a, "d").unwrap_or(0.0).total_cmp(&number(*b, "d").unwrap_or(0.0)))
+    largest_fitting(hole - TAP_DRILL_TOL)
 }
 
 /// The resource string of the picture a dialog's part has: what [`prepare_preview`] registers and
@@ -311,12 +321,15 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     };
     // The first hole picked sizes the part, while the size is still the family's own default: a
     // person who has picked a size keeps it, and a gallery card that named one is not overridden.
-    if k.size == default_size(f)
+    // It fires once, and then the hole is remembered: sizing again on every frame would keep
+    // putting the Length back to the default, so a length picked here could never be kept.
+    if k.hole.is_none()
+        && k.size == default_size(f)
         && let Some(hole) = inputs.first().and_then(|i| i.items.first()).and_then(|sel| hole_diameter(&app.session, sel))
         && let Some(size) = size_for_hole(f, hole)
     {
+        k.hole = Some(hole);
         k.size = size;
-        k.length = selected_length(f, size, None);
     }
     let current_system = SYSTEMS.iter().position(|s| s.0 == f.system).unwrap_or(0);
     let mut system = current_system;
@@ -639,12 +652,38 @@ mod tests {
         assert_eq!(default_size(&lib()[1]), 0, "a family that marks none opens on its first size");
     }
 
+    /// A hole picked before the dialog opens sizes the part: the size whose tap drill it is, else
+    /// the largest smaller one for a threaded part, and the part's own diameter for one that is not
+    /// threaded (#26373). A family the rule cannot answer for keeps its own size.
+    #[test]
+    fn a_hole_sizes_the_part() {
+        let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap_or_default());
+        let picked = |id: &str, hole: f64| -> Option<String> {
+            let f = l.iter().find(|f| f.id == id)?;
+            size_for_hole(f, hole).and_then(|i| f.sizes.get(i)).map(|s| s.0.clone())
+        };
+        // A tapped size: 2.5 is M3's tap drill, 3.2 is a clearance hole in M3, 4.5 in M4.
+        assert_eq!(picked("socket_head_cap_screw", 2.5).as_deref(), Some("M3"));
+        assert_eq!(picked("socket_head_cap_screw", 3.2).as_deref(), Some("M3"));
+        assert_eq!(picked("socket_head_cap_screw", 4.5).as_deref(), Some("M4"));
+        assert_eq!(picked("socket_head_cap_screw", 5.3).as_deref(), Some("M5"));
+        assert_eq!(picked("socket_head_cap_screw", 0.5), None, "no size is that small");
+        // A dowel goes into its own hole, not one size under: Ø4 takes the Ø4 pin.
+        assert_eq!(picked("dowel_pin", 4.0).as_deref(), Some("4"));
+        assert_eq!(picked("dowel_pin", 4.1).as_deref(), Some("4"));
+        assert_eq!(picked("dowel_pin", 3.0).as_deref(), Some("3"));
+        // A washer or a bearing has no diameter to go in a hole with.
+        assert_eq!(picked("washer", 3.2), None);
+        assert_eq!(picked("bearing", 8.0), None);
+    }
+
     /// A hole pick seats the part (`at`), several picks seat it in each hole (#9341); without one
     /// it goes to the origin along Z.
     #[test]
     fn insert_params_for_picks() {
         let l = lib();
-        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: false, modeled: false, from_gallery: false };
+        let k =
+            Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: false, modeled: false, from_gallery: false, hole: None };
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
         assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0]}));
@@ -652,7 +691,17 @@ mod tests {
         let p = insert_params(&l, &k, &[hole, rim]).unwrap();
         assert_eq!(p["at"], json!([[5.0, 0.0, 10.0], [25.0, 0.0, 10.0]]));
         assert!(p.get("point").is_none());
-        let k = Pt { family: 1, size: 0, length: None, name: "Front bearing".into(), lib: None, flip: false, modeled: false, from_gallery: false };
+        let k = Pt {
+            family: 1,
+            size: 0,
+            length: None,
+            name: "Front bearing".into(),
+            lib: None,
+            flip: false,
+            modeled: false,
+            from_gallery: false,
+            hole: None,
+        };
         let p = insert_params(&l, &k, &[]).unwrap();
         assert_eq!(p["point"], json!([0.0, 0.0, 0.0]));
         assert_eq!(p["name"], "Front bearing");
@@ -666,7 +715,8 @@ mod tests {
     fn flip_turns_the_part_over_where_it_sits() {
         let l = lib();
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
-        let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: true, modeled: false, from_gallery: false };
+        let k =
+            Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: true, modeled: false, from_gallery: false, hole: None };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
         assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0], "flip": true}));
         let p = insert_params(&l, &k, &[]).unwrap();
@@ -714,7 +764,8 @@ mod tests {
         // A washer has no thread: no checkbox, and nothing sent.
         let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap());
         let washer = l.iter().position(|f| f.id == "washer").unwrap();
-        let k = Pt { family: washer, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: true, from_gallery: false };
+        let k =
+            Pt { family: washer, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: true, from_gallery: false, hole: None };
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
     }
 

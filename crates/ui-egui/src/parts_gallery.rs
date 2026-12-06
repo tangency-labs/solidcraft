@@ -62,12 +62,17 @@ pub struct Gallery {
     /// The pictures the drawing thread sends as it finishes them.
     #[cfg(not(target_arch = "wasm32"))]
     drawing: Option<std::sync::mpsc::Receiver<(String, Option<ui_kit::PreviewImage>)>>,
+    /// The resource a card's picture was handed to the dialog under, while that dialog is open:
+    /// freed again once it closes (`show`), so a closed dialog holds no picture of its own.
+    handed: Option<String>,
 }
 
 /// Open the gallery, reading the library the first time it is asked for and starting the unit
 /// system filter on the design's own.
 pub fn open(app: &mut SolveApp) {
-    if app.parts_gallery.lib.is_none() {
+    // An empty reading is not a library: the engine may not have been ready for it, so it is read
+    // again rather than kept for the rest of the session.
+    if app.parts_gallery.lib.as_ref().is_none_or(Vec::is_empty) {
         app.parts_gallery.lib = Some(dialogs_parts::library_read(app));
     }
     let units = app.session.doc.units.clone();
@@ -280,6 +285,17 @@ struct GridWords<'a> {
 
 /// Per frame: draw the gallery while it is open, and start the dialog on the card that was clicked.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    // The card a dialog was started from closed itself before the dialog opened, so a card and a
+    // dialog together mean another command was picked: two cards would sit on one anchor.
+    if app.parts_gallery.open && app.dialog.is_some() {
+        app.parts_gallery.open = false;
+    }
+    // The picture a card handed over is the dialog's only while it is open.
+    if app.dialog.is_none()
+        && let Some(resource) = app.parts_gallery.handed.take()
+    {
+        ctx.data_mut(|d| d.remove::<std::sync::Arc<ui_kit::PreviewTextures>>(egui::Id::unique(resource.as_str())));
+    }
     if !app.parts_gallery.open {
         return;
     }
@@ -363,7 +379,7 @@ fn keep(
 
 /// Put the picture the card drew where the dialog's model view reads it, when the dialog opens on
 /// exactly that part: the card and the dialog then show one drawing, and only one is made.
-fn hand_over(app: &SolveApp, ctx: &egui::Context) {
+fn hand_over(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(dialog) = &app.dialog else { return };
     let crate::dialogs::Kind::Part(k) = &dialog.kind else { return };
     let Some(family) = app.parts_gallery.lib.as_ref().and_then(|lib| lib.get(k.family)) else { return };
@@ -372,7 +388,9 @@ fn hand_over(app: &SolveApp, ctx: &egui::Context) {
     }
     let Some(Some(picture)) = app.parts_gallery.pictures.get(&family.id) else { return };
     let picture = std::sync::Arc::clone(picture);
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(dialogs_parts::family_picture_resource(family)), picture));
+    let resource = dialogs_parts::family_picture_resource(family);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(resource.as_str()), picture));
+    app.parts_gallery.handed = Some(resource);
 }
 
 /// Take the pictures that are drawn: from the thread on the desktop, one a frame on the web.
