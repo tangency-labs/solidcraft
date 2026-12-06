@@ -170,9 +170,9 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 
         match app.warm_caches.jobs[i].rx.try_recv() {
             Ok(cached_paths) => {
-                let job = app.warm_caches.jobs.remove(i);
+                let mut job = app.warm_caches.jobs.remove(i);
                 if !cached_paths.is_empty() {
-                    completed.push((job.pre_disks, cached_paths));
+                    completed.push((std::mem::take(&mut job.pre_disks), cached_paths));
                 }
             }
             Err(TryRecvError::Empty) => {
