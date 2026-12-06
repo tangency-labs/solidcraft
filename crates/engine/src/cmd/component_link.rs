@@ -40,6 +40,7 @@ use crate::{EngineError, Result, Session};
 mod extract;
 #[path = "link_parameters.rs"]
 mod link_parameters;
+pub(super) use extract::extract as extract_component;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
@@ -165,8 +166,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExtractResult>)
         .params(
         "component: id or name of a component that is not linked; path: the .sc design to write → its history, subcomponents and their joints \
-         move to that design, and the component becomes linked to it (as component.insert_design makes it); returns path, file, feature, bodies, \
-         notices (what stays behind), warnings and copies (components that build the same bodies: see component.replace_with_link)",
+         move to that design, and the component becomes linked to it. A shared part linked to a file keeps its other placements here and \
+         links to the same file in the new design. It must contain only the link's imported solids, with no local modeling history, mesh \
+         bodies or subcomponents. Returns path, file, feature, bodies, notices, warnings and copies (see component.replace_with_link)",
     ),
     CommandSpec::new("component.copies", "Find Identical Copies", crate::checked!("component.copies", extract::copies))
         .icon("inspect")
@@ -3214,7 +3216,7 @@ fn free_properties(metadata: &solidcraft_doc::Metadata) -> std::collections::BTr
         .unwrap_or_default()
 }
 
-fn component_key(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<u64> {
+pub(super) fn component_key(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<u64> {
     let k = match p.get(key) {
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::String(x)) => x.clone(),
