@@ -2,11 +2,12 @@
 //! A mesh body (a relief's own among them) takes one on the patch of triangles round the image's
 //! centre (`on_mesh`).
 //!
-//! The image is first smoothed to what triangles of the resolution can follow ([`Grey::smoothed`]):
+//! The image's greys are read as asked ([`Tones`]: blur, levels, threshold), and the image is then
+//! smoothed to what triangles of the resolution can follow ([`Grey::smoothed`]):
 //! a step sharper than a triangle would otherwise come out as spikes wherever the triangles'
 //! corners fall. The body is meshed by the kernel's mesh path with a size field that asks for fine
-//! triangles only where the image has a slope ([`Grey::detail_distance`]), finer still on a wall
-//! steeper than it is wide, and coarser ones farther from it. Each point inside the face then
+//! triangles only where the image has a slope or its edge ([`Grey::detail_distance`]), finer still
+//! on a wall steeper than it is wide, and coarser ones farther from it. Each point inside the face then
 //! moves along the face's normal there by the image's level under it; the face's border points
 //! stay, so the face still meets its neighbours and the mesh stays closed. The face's sides are
 //! then turned to run along the walls rather than across them (`align`), and the points its
@@ -21,9 +22,11 @@ mod map;
 mod on_mesh;
 mod picture;
 mod thin;
+mod tones;
 
-pub use grey::{Grey, MAX_PIXELS, image_info};
+pub use grey::{Grey, MAX_PIXELS, Smoothed, image_info};
 pub use map::Mapping;
+pub use tones::Tones;
 
 use cad_values::Vec3;
 use solidcraft_kernel::body::Body;
@@ -66,14 +69,20 @@ pub enum ReliefError {
     #[error("the kernel: {0}")]
     Kernel(String),
     /// The relief would fold into itself on a concave face.
-    #[error("the relief would fold into itself on this face: at most {max_height:.3} mm fits")]
+    #[error("the relief would fold into itself on this face: at most {max_height:.3} mm fits{}", with_base(*.base))]
     Folds {
-        /// The tallest relief that does not fold (mm).
+        /// The tallest relief that does not fold (mm), with `base`.
         max_height: f64,
+        /// The base offset lowered as much as the height (mm); 0 for a relief with none.
+        base: f64,
     },
     /// The mesh would have more triangles than allowed.
     #[error("the relief needs {count} triangles, more than the {cap} allowed: choose a coarser resolution or a narrower image")]
     TooManyTriangles { count: usize, cap: usize },
+}
+
+fn with_base(base: f64) -> String {
+    if base == 0.0 { String::new() } else { format!(" with a base offset of {base:.3} mm") }
 }
 
 /// What to make.
@@ -92,6 +101,12 @@ pub struct Relief {
     pub angle: f64,
     /// How far white stands from black (mm).
     pub height: f64,
+    /// How far the whole image is moved first, its dark parts as well (mm): out of the face, or into
+    /// it when below 0, whichever way the image itself goes. Not for a tiled image, which covers
+    /// the whole face.
+    pub base: f64,
+    /// How the image's greys are read.
+    pub tones: Tones,
     /// Sunk into the face rather than raised from it.
     pub engrave: bool,
     /// Dark is high rather than light.
@@ -133,13 +148,15 @@ pub fn relief(body: &Body, image: &Grey, r: &Relief) -> Result<ReliefMesh, Relie
 
 impl Relief {
     /// The relief whose [`Laid`] this one is raised from: the same for a relief sunk rather than
-    /// raised, with dark high rather than light, or a little taller or lower. The height it is
-    /// laid for is the nearest of steps a factor √2 apart, so a wall's triangles are within a
-    /// factor 2^¼ (19 %) of the side its own height asks, and a relief never depends on the one
-    /// made before it.
+    /// raised, or a little taller or lower. One that stands at the image's edge whatever the
+    /// image's level there (dark high, or the whole image moved) is laid as one with dark high,
+    /// with fine triangles all along the edge. The height it is laid for (and the base offset) is
+    /// the nearest of steps a factor √2 apart, so a wall's triangles are within a factor 2^¼
+    /// (19 %) of the side its own height asks, and a relief never depends on the one made before
+    /// it.
     pub fn laid_for(&self) -> Relief {
-        let height = if positive(self.height) { ((self.height.log2() * 2.0).round() / 2.0).exp2() } else { self.height };
-        Relief { height, engrave: false, invert: false, ..*self }
+        let step = |v: f64| if positive(v) { ((v.log2() * 2.0).round() / 2.0).exp2() } else { v };
+        Relief { height: step(self.height), base: step(self.base.abs()), engrave: false, invert: self.invert || self.base != 0.0, ..*self }
     }
 }
 
@@ -195,6 +212,15 @@ fn check(r: &Relief) -> Result<(), ReliefError> {
     }
     if !(r.angle.is_finite() && r.anchor.x.is_finite() && r.anchor.y.is_finite() && r.anchor.z.is_finite()) {
         return Err(ReliefError::Input("the image's centre and angle must be numbers".into()));
+    }
+    if !r.base.is_finite() {
+        return Err(ReliefError::Input("the base offset must be a length".into()));
+    }
+    if r.tile && r.base != 0.0 {
+        return Err(ReliefError::Input("a tiled image covers the whole face: move the face itself instead of giving a base offset".into()));
+    }
+    if let Some(wrong) = r.tones.wrong() {
+        return Err(ReliefError::Input(wrong));
     }
     Ok(())
 }
@@ -299,9 +325,9 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
     let mut moved = 0usize;
     for (p, under) in positions.iter_mut().zip(&laid.under) {
         let Some(u) = under else { continue };
-        let level = u.level.raised(r.invert);
-        if level > 0.0 {
-            *p += u.way * (sign * r.height * level);
+        let by = sign * r.height * u.level.raised(r.invert) + r.base * u.level.covered();
+        if by != 0.0 {
+            *p += u.way * by;
             moved += 1;
         }
     }
@@ -323,7 +349,7 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
     };
     let fits = unfolded(&laid.triangles);
     if fits < 1.0 {
-        return Err(ReliefError::Folds { max_height: r.height * fits * 0.99 });
+        return Err(ReliefError::Folds { max_height: r.height * fits * 0.99, base: r.base * fits * 0.99 });
     }
     go_on()?;
     // Sides turned along the walls; kept only if no triangle turns over on the way up.

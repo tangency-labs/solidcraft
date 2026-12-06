@@ -1562,9 +1562,9 @@ fn coil_section_rows(host: &mut impl ToolBody, extra: &mut serde_json::Map<Strin
     enter
 }
 
-/// Image Relief's Choose Image: the picked PNG becomes the open Image Relief dialog's image.
+/// Image Relief's Choose Image: the picked PNG or JPEG becomes the open Image Relief dialog's image.
 fn choose_relief_image(app: &mut SolveApp) {
-    app.pick_open_for(&["png"], |app, path| {
+    app.pick_open_for(&["png", "jpg", "jpeg"], |app, path| {
         if let Some(path) = path
             && let Some(Dialog { kind: Kind::ImageRelief { image, .. }, .. }) = app.dialog.as_mut()
         {

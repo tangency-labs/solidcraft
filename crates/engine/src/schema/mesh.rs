@@ -186,7 +186,7 @@ pub struct MeshImageReliefParams {
     /// The face: a point [x, y, z] on it, where the image's centre goes, or a face name from
     /// `model.faces`.
     pub face: super::types::FaceRef,
-    /// A PNG file. It is kept in the design. Give it or `image_from`.
+    /// A PNG or JPEG file. It is kept in the design. Give it or `image_from`.
     #[serde(default)]
     pub path: Option<String>,
     /// An Image Relief feature (its name or id) whose image to take instead of a file.
@@ -205,6 +205,25 @@ pub struct MeshImageReliefParams {
     /// Default: 0.4 mm.
     #[serde(default)]
     pub resolution: Option<LengthExpr>,
+    /// Move the whole image first, its dark parts as well: out of the face, or into it when below
+    /// 0 (a picture rising from a recess). Not with `tile`. Default: 0.
+    #[serde(default)]
+    pub base: Option<LengthExpr>,
+    /// Blur the image first, by this radius on the model: takes away grain and specks about as
+    /// small. Default: 0.
+    #[serde(default)]
+    pub blur: Option<LengthExpr>,
+    /// The grey level, in percent from black (0) to white (100), that becomes black with all
+    /// darker ones; the levels between it and `white` are spread evenly. Default: 0.
+    #[serde(default)]
+    pub black: Option<super::types::NumberExpr>,
+    /// The grey level, in percent, that becomes white with all lighter ones. Default: 100.
+    #[serde(default)]
+    pub white: Option<super::types::NumberExpr>,
+    /// Cut the image in two at this grey level, in percent: white from it up, black below. Give it
+    /// or `black` and `white`. Default: none, the greys stay.
+    #[serde(default)]
+    pub threshold: Option<super::types::NumberExpr>,
     #[serde(default)]
     pub mapping: Option<super::types::ReliefMappingParam>,
     /// Sink the image into the face instead of raising it. Default: false.

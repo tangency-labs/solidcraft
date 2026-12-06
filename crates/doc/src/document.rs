@@ -914,9 +914,9 @@ impl ReliefMapping {
 /// the image does (the rebuild cache reads the record).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReliefImage {
-    /// `png`.
+    /// `png` or `jpeg`.
     pub format: String,
-    /// Pixel size.
+    /// Pixel size, as the image is meant to be seen.
     pub pixels: [u32; 2],
     /// FNV-1a 64 of the bytes, in hex.
     pub hash: String,
@@ -928,7 +928,7 @@ impl ReliefImage {
     /// The image file `bytes` kept for a relief.
     ///
     /// # Errors
-    /// Bytes that are not a PNG image, larger than a canvas may be, or of more pixels than a
+    /// Bytes that are not a PNG or JPEG image, larger than a canvas may be, or of more pixels than a
     /// relief reads.
     pub fn new(bytes: Vec<u8>) -> Result<ReliefImage> {
         if bytes.len() > crate::canvas::MAX_CANVAS_BYTES {
@@ -936,6 +936,11 @@ impl ReliefImage {
         }
         let (format, w, h) = solidcraft_feature_image_relief::image_info(&bytes).map_err(|e| DocError::Invalid(e.to_string()))?;
         Ok(ReliefImage { format: format.into(), pixels: [w, h], hash: relief_image_hash(&bytes), data: bytes.into() })
+    }
+
+    /// Whether a relief reads this image's format.
+    pub fn known_format(&self) -> bool {
+        matches!(self.format.as_str(), "png" | "jpeg")
     }
 
     /// Whether `bytes` are this image's.
@@ -3979,6 +3984,11 @@ pub enum FeatureKind {
     /// along the face's normal by the grey levels of `image`, light high: the image centred on
     /// the pick, `width` wide and turned by `angle`, laid on by `mapping`. Triangles are at most
     /// about `resolution` long where the image has a slope. The body itself is kept.
+    ///
+    /// The image is read blurred by `blur`, then its greys spread from the `black` level to the
+    /// `white` one, or cut in two at `threshold` (all three in percent, from black to white).
+    /// `base` moves the whole image first, out of the face or (below 0) into it. Each is left out
+    /// when it changes nothing.
     ImageRelief {
         body: BodyName,
         face: FacePick,
@@ -3991,6 +4001,21 @@ pub enum FeatureKind {
         height: Expr,
         #[walk(length = "Resolution")]
         resolution: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Base offset")]
+        base: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Blur")]
+        blur: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "Black level (%)")]
+        black: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "White level (%)")]
+        white: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "Threshold (%)")]
+        threshold: Option<Expr>,
         #[serde(default, skip_serializing_if = "ReliefMapping::is_wrap")]
         mapping: ReliefMapping,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

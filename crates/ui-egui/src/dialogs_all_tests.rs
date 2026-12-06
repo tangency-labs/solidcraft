@@ -5415,7 +5415,7 @@ fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
     assert!(!h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "no relief shown yet: the body shows");
     h.step(&json!({"click":{"handle":"dialog:action:image_choose"}})).unwrap();
     h.frames(3);
-    assert_eq!(*asked.borrow(), vec![vec!["png".to_string()]], "the picker asks for a PNG");
+    assert_eq!(*asked.borrow(), vec![["png", "jpg", "jpeg"].map(String::from).to_vec()], "the picker asks for a PNG or JPEG");
     let [(command, params)]: [(String, Value); 1] = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().try_into().unwrap();
     assert_eq!(command, "mesh.image_relief");
     assert_eq!((&params["path"], &params["mapping"], &params["width"]), (&json!(path), &json!("wrap"), &json!("30 mm")));
@@ -5449,10 +5449,30 @@ fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
     let Kind::ImageRelief { image, height, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     assert!(image.is_empty(), "an edit starts with the saved image");
     *height = "2 mm".into();
+    // Only the controls shown are sent: two levels or the threshold, and no base offset for tiles.
+    let sent = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone();
+    let p = sent(&h);
+    assert_eq!((&p["black"], &p["white"], &p["base"], p.get("threshold")), (&json!("0"), &json!("100"), &json!("0 mm"), None));
+    if let Kind::ImageRelief { two_tones, tile, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        (*two_tones, *tile) = (true, true);
+    }
+    let p = sent(&h);
+    assert_eq!((&p["threshold"], p.get("black"), p.get("white"), p.get("base")), (&json!("50"), None, None, None));
+    if let Kind::ImageRelief { tile, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *tile = false;
+    }
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     h.frames(10);
     assert!(h.app.dialog.is_none());
     assert_eq!(relief(&h), (id, hash, "2 mm".to_string()), "the edit keeps its image");
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert!(
+        matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::ImageRelief { two_tones: true, threshold, .. } if threshold == "50"),
+        "the threshold is shown again"
+    );
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
     // Cancel shows the body again: the relief made before hid it, and the edit leaves it so.
     h.app.run("browser.visibility", json!({"items":["Block"],"visible":true})).unwrap();
     h.app.edit_feature(id);

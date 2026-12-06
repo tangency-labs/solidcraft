@@ -12264,8 +12264,8 @@ fn an_image_relief_edited_through_the_history_is_raised_once() {
     assert_eq!(made.get(), 3, "other numbers, or an equal-looking body made apart, raise it again");
 }
 
-/// An Image Relief edited to be sunk, to have dark high or to be a little taller is raised from the
-/// image as it was laid before; another width, image or body lays it again. The coarse preview
+/// An Image Relief edited to be sunk or to be a little taller is raised from the image as it was
+/// laid before; another width, image or body lays it again. The coarse preview
 /// before the one asked leaves both kept.
 #[test]
 fn an_image_relief_edited_without_moving_its_image_is_laid_once() {
@@ -12278,6 +12278,8 @@ fn an_image_relief_edited_without_moving_its_image_is_laid_once() {
         width: 8.0,
         angle: 0.0,
         height: 1.5,
+        base: 0.0,
+        tones: Default::default(),
         engrave: false,
         invert: false,
         mapping: Mapping::Wrap,
@@ -12297,7 +12299,7 @@ fn an_image_relief_edited_without_moving_its_image_is_laid_once() {
     };
     let coarse = |r: Relief| Relief { resolution: 1.0, ..r };
     assert_eq!((lay(&block, "a", coarse(r)), lay(&block, "a", r)), (1, 2));
-    for edited in [Relief { engrave: true, ..r }, Relief { invert: true, ..r }, Relief { height: 1.6, ..r }] {
+    for edited in [Relief { engrave: true, ..r }, Relief { height: 1.6, ..r }] {
         assert_eq!((lay(&block, "a", coarse(edited)), lay(&block, "a", edited)), (2, 2), "{edited:?}");
     }
     assert_eq!(lay(&block, "a", Relief { width: 9.0, ..r }), 3);

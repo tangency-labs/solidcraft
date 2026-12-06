@@ -191,6 +191,9 @@ fn image_relief_schema_keys() {
         input_schema_for::<MeshImageReliefParams>(),
         &[
             "angle",
+            "base",
+            "black",
+            "blur",
             "body",
             "engrave",
             "face",
@@ -203,7 +206,9 @@ fn image_relief_schema_keys() {
             "participants",
             "path",
             "resolution",
+            "threshold",
             "tile",
+            "white",
             "width",
         ],
     );

@@ -7,7 +7,24 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     let editing = d.editing.is_some();
     Some(match &mut d.kind {
-        Kind::ImageRelief { image, choose, width, height, angle, project, tile, engrave, invert, resolution } => {
+        Kind::ImageRelief {
+            image,
+            choose,
+            width,
+            height,
+            angle,
+            project,
+            tile,
+            engrave,
+            invert,
+            resolution,
+            base,
+            blur,
+            two_tones,
+            black,
+            white,
+            threshold,
+        } => {
             let image: &String = image;
             // The file's name; an edit that picks none keeps the image saved in the feature.
             let file = match image.rsplit(['/', '\\']).next().filter(|name| !name.trim().is_empty()) {
@@ -15,6 +32,21 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 None if editing => tr!("ui.image_relief.saved_image"),
                 None => tr!("ui.image_relief.no_image"),
             };
+            let cut = *two_tones;
+            let mut adjust = vec![
+                Field::binary("tones", "ui.image_relief.tones", two_tones, ["ui.image_relief.grays", "ui.image_relief.two_tones"])
+                    .with_help(tr!("ui.image_relief.tones_help")),
+            ];
+            if cut {
+                adjust.push(Field::expr("threshold", "ui.image_relief.threshold", threshold, "").with_quantity(Quantity::Unitless));
+            } else {
+                adjust.push(Field::expr("black", "ui.image_relief.black", black, "").with_quantity(Quantity::Unitless));
+                adjust.push(Field::expr("white", "ui.image_relief.white", white, "").with_quantity(Quantity::Unitless));
+            }
+            adjust.push(
+                Field::expr("blur", "ui.image_relief.blur", blur, "").with_quantity(Quantity::Length).with_help(tr!("ui.image_relief.blur_help")),
+            );
+            let tiled = *tile;
             vec![
                 Field::value("image", "Image", file),
                 Field::action("image_choose", "ui.image_relief.choose", true, choose),
@@ -30,9 +62,14 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                     vec![
                         Field::toggle("engrave", "ui.image_relief.engrave", engrave),
                         Field::toggle("invert", "Invert", invert),
+                        Field::expr("base", "ui.image_relief.base", base, "")
+                            .with_quantity(Quantity::Length)
+                            .with_help(tr!("ui.image_relief.base_help"))
+                            .enabled(!tiled),
                         Field::positive("resolution", "ui.image_relief.resolution", resolution, "").with_quantity(Quantity::Length),
                     ],
                 ),
+                Field::section("image_adjust", "ui.image_relief.adjust", true, adjust),
                 Field::hint("image_relief_note", tr!("ui.image_relief.note")),
             ]
         }

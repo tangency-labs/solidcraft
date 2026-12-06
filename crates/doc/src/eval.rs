@@ -27442,9 +27442,44 @@ fn eval_feature_kind(
             st.bodies.push(ModelBody::new(name, result, f.id));
             Ok(())
         }
-        FeatureKind::ImageRelief { body, face, image, width, angle, height, resolution, mapping, engrave, invert, tile } => {
+        FeatureKind::ImageRelief {
+            body,
+            face,
+            image,
+            width,
+            angle,
+            height,
+            resolution,
+            base,
+            blur,
+            black,
+            white,
+            threshold,
+            mapping,
+            engrave,
+            invert,
+            tile,
+        } => {
             let (width, angle) = (val(vals, width, Kind::Length)?, val(vals, angle, Kind::Angle)?);
             let (height, resolution) = (val(vals, height, Kind::Length)?, val(vals, resolution, Kind::Length)?);
+            let length = |e: &Option<crate::Expr>| e.as_ref().map_or(Ok(0.0), |e| val(vals, e, Kind::Length));
+            let level = |e: &Option<crate::Expr>, or: f64| e.as_ref().map_or(Ok(or), |e| Ok::<f64, DocError>(val(vals, e, Kind::Unitless)? / 100.0));
+            let (black, white) = match threshold {
+                Some(_) => {
+                    let at = level(threshold, 0.5)?;
+                    (at, at)
+                }
+                None => {
+                    let (black, white) = (level(black, 0.0)?, level(white, 1.0)?);
+                    // Two equal levels would cut the image in two, as a threshold does.
+                    if black == white {
+                        return Err(DocError::Invalid("the image relief's black level must be below its white level".into()));
+                    }
+                    (black, white)
+                }
+            };
+            let tones = solidcraft_feature_image_relief::Tones { blur: length(blur)?, black, white };
+            let base = length(base)?;
             let source = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             if doc.model_body_component(source) != f.component {
                 return Err(DocError::Invalid("activate the body's component before adding an image relief to it".into()));
@@ -27470,6 +27505,8 @@ fn eval_feature_kind(
                 width,
                 angle,
                 height,
+                base,
+                tones,
                 engrave: *engrave,
                 invert: *invert,
                 mapping,
@@ -27477,21 +27514,7 @@ fn eval_feature_kind(
                 resolution,
                 max_triangles: solidcraft_feature_image_relief::DEFAULT_MAX_TRIANGLES,
             };
-            let key = format!(
-                "{index}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-                [face.0.x, face.0.y, face.0.z].map(f64::to_bits),
-                mapping,
-                width.to_bits(),
-                angle.to_bits(),
-                height.to_bits(),
-                resolution.to_bits(),
-                engrave,
-                invert,
-                tile,
-                image.data.len(),
-                image.hash
-            );
-            let result = KEPT_RELIEF.get(&source.body, key, || {
+            let result = KEPT_RELIEF.get(&source.body, (image.data.len(), image.hash.clone(), relief), || {
                 use solidcraft_feature_image_relief::{Grey, as_body, lay, raise};
                 let invalid = |e: solidcraft_feature_image_relief::ReliefError| DocError::Invalid(e.to_string());
                 let laid = KEPT_LAID.get(&source.body, (image.data.len(), image.hash.clone(), relief.laid_for()), || {
@@ -30802,15 +30825,16 @@ impl<K: PartialEq, V: Clone> MadeLast<K, V> {
     }
 }
 
+/// What a relief is made from besides its body: its image (the file's length and hash) and numbers.
+type ReliefKey = (usize, String, solidcraft_feature_image_relief::Relief);
+
 /// The reliefs made last. An edit through the History builds a feature twice with the same numbers
 /// (once to try them, once for real, under another feature id, so the evaluation cache does not
 /// find the first): the second time the very same body takes the very same relief, and it is not
 /// made again.
-static KEPT_RELIEF: MadeLast<String, kernel::Body> = MadeLast::new();
+static KEPT_RELIEF: MadeLast<ReliefKey, kernel::Body> = MadeLast::new();
 
-/// The images laid last, by the image (its file's length and hash) and the relief each was laid
-/// for ([`laid_for`](solidcraft_feature_image_relief::Relief::laid_for)): an edit that only turns
-/// a relief from raised to sunk, or from light high to dark high, or changes its height a little,
+/// The images laid last, by the image and the relief each was laid for ([`laid_for`](solidcraft_feature_image_relief::Relief::laid_for)): an edit that only turns
+/// a relief from raised to sunk, or changes its height a little,
 /// raises it from the one kept instead of meshing the body again.
-static KEPT_LAID: MadeLast<(usize, String, solidcraft_feature_image_relief::Relief), std::sync::Arc<solidcraft_feature_image_relief::Laid>> =
-    MadeLast::new();
+static KEPT_LAID: MadeLast<ReliefKey, std::sync::Arc<solidcraft_feature_image_relief::Laid>> = MadeLast::new();

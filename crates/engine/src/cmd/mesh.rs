@@ -579,6 +579,19 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     let (width, height, resolution) = (length("width", "30 mm")?, length("height", "1 mm")?, length("resolution", "0.4 mm")?);
     let angle = expr(p, "angle").unwrap_or_else(|| "0 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+    // What reads the image otherwise or moves all of it, left out where it changes nothing.
+    let optional = |key: &str, kind: Kind, nothing: f64| -> Result<Option<solidcraft_doc::expr::Expr>> {
+        let Some(e) = expr(p, key) else { return Ok(None) };
+        check_expr(s, &e, kind, cmd, key)?;
+        let same = solidcraft_doc::expr::is_literal(&e) && s.doc.eval(&e, kind).is_ok_and(|v| v == nothing);
+        Ok((!same).then_some(e))
+    };
+    let (base, blur) = (optional("base", Kind::Length, 0.0)?, optional("blur", Kind::Length, 0.0)?);
+    let (black, white) = (optional("black", Kind::Unitless, 0.0)?, optional("white", Kind::Unitless, 100.0)?);
+    let threshold = optional("threshold", Kind::Unitless, f64::NAN)?;
+    if threshold.is_some() && (black.is_some() || white.is_some()) {
+        return Err(bad(cmd, "give `threshold`, or `black` and `white`, not both"));
+    }
     let mapping = match str_(p, "mapping").map(str::to_ascii_lowercase).as_deref() {
         None | Some("wrap") => ReliefMapping::Wrap,
         Some("project") => ReliefMapping::Project,
@@ -594,6 +607,11 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         angle,
         height,
         resolution,
+        base,
+        blur,
+        black,
+        white,
+        threshold,
         mapping,
         engrave: bool_(p, "engrave").unwrap_or(false),
         invert: bool_(p, "invert").unwrap_or(false),
@@ -613,7 +631,7 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     result.map(|out| picked.warn(out))
 }
 
-/// The image an image relief is given: the PNG file at `path`, or the image of the Image Relief
+/// The image an image relief is given: the PNG or JPEG file at `path`, or the image of the Image Relief
 /// feature `image_from` names (an edit that picks no new file keeps the image it had).
 fn relief_image(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::ReliefImage> {
     let path = str_(p, "path").filter(|x| !x.trim().is_empty());

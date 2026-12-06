@@ -705,7 +705,12 @@ image_relief
     Angle = image_relief.angle (Angle)
     Height = image_relief.height (Length)
     Resolution = image_relief.resolution (Length)
-  expressions: image_relief.width, image_relief.angle, image_relief.height, image_relief.resolution
+    Base offset = image_relief.base (Length)
+    Blur = image_relief.blur (Length)
+    Black level (%) = image_relief.black (Unitless)
+    White level (%) = image_relief.white (Unitless)
+    Threshold (%) = image_relief.threshold (Unitless)
+  expressions: image_relief.width, image_relief.angle, image_relief.height, image_relief.resolution, image_relief.base, image_relief.blur, image_relief.black, image_relief.white, image_relief.threshold
 mesh_import
 repair
   inputs:

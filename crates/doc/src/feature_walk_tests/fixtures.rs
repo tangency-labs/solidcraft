@@ -423,6 +423,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "angle": "image_relief.angle",
                 "height": "image_relief.height",
                 "resolution": "image_relief.resolution",
+                "base": "image_relief.base",
+                "blur": "image_relief.blur",
+                "black": "image_relief.black",
+                "white": "image_relief.white",
+                "threshold": "image_relief.threshold",
                 "mapping": "project",
                 "engrave": true,
                 "invert": true

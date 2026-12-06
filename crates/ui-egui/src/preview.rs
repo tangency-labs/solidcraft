@@ -876,7 +876,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
             // The image moved, turned or sized: each shows, coarse at first, while the next
             // computes.
-            "mesh.image_relief" => &["face", "width", "angle", "height", "resolution"],
+            "mesh.image_relief" => &["face", "width", "angle", "height", "resolution", "base", "blur", "black", "white", "threshold"],
             _ => return None,
         };
         let params = params.as_object_mut()?;

@@ -219,7 +219,7 @@ crate::dialog_descriptor::dialog_descriptors! {
         // A grayscale image raised from a face of a solid as a mesh body (#26741). The image is a
         // file picked in the dialog; an edit that picks none keeps the one saved in the feature.
         ImageRelief("mesh.image_relief", "IMAGE RELIEF", [("Face", FACES, false)],
-            FeatureKind::ImageRelief { width, angle, height, resolution, mapping, engrave, invert, tile, .. }) {
+            FeatureKind::ImageRelief { width, angle, height, resolution, base, blur, black, white, threshold, mapping, engrave, invert, tile, .. }) {
             image: String = String::new() => String::new(),
             choose: bool = false => false,
             width: String = "30 mm".into() => shown_expr(width, ValueKind::Length),
@@ -230,7 +230,13 @@ crate::dialog_descriptor::dialog_descriptors! {
             engrave: bool = false => *engrave,
             invert: bool = false => *invert,
             resolution: String = "0.4 mm".into() => shown_expr(resolution, ValueKind::Length),
-        } => json!({"width": width, "height": height, "angle": angle, "resolution": resolution,
+            base: String = "0 mm".into() => base.as_deref().map_or("0 mm".into(), |e| shown_expr(e, ValueKind::Length)),
+            blur: String = "0 mm".into() => blur.as_deref().map_or("0 mm".into(), |e| shown_expr(e, ValueKind::Length)),
+            two_tones: bool = false => threshold.is_some(),
+            black: String = "0".into() => black.as_deref().unwrap_or("0").into(),
+            white: String = "100".into() => white.as_deref().unwrap_or("100").into(),
+            threshold: String = "50".into() => threshold.as_deref().unwrap_or("50").into(),
+        } => json!({"width": width, "height": height, "angle": angle, "resolution": resolution, "blur": blur,
             "mapping": if *project { "project" } else { "wrap" }, "tile": tile, "engrave": engrave, "invert": invert});
         Draft("solid.draft", "DRAFT", [("Faces", FACES, true), ("Neutral plane", PLANES | PLANAR_FACES, false)],
             FeatureKind::Draft { angle, .. }) {
@@ -9389,7 +9395,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one planar face".into()) };
             ("solid.dome", json!({"body": body, "face": point}))
         }
-        Kind::ImageRelief { image, .. } => {
+        Kind::ImageRelief { image, tile, base, two_tones, black, white, threshold, .. } => {
             need(0, "the face")?;
             let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one face of a solid or a mesh body".into()) };
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one face of a solid or a mesh body".into()) };
@@ -9397,6 +9403,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let mut p = json!({"body": body, "face": point});
             if d.editing.is_none() {
                 p["hide_body"] = json!(true);
+            }
+            // The controls shown: a tiled image has no base offset, and the greys are spread
+            // between two levels or cut at one.
+            if !*tile {
+                p["base"] = json!(base);
+            }
+            if *two_tones {
+                p["threshold"] = json!(threshold);
+            } else {
+                p["black"] = json!(black);
+                p["white"] = json!(white);
             }
             if !image.trim().is_empty() {
                 p["path"] = json!(image);

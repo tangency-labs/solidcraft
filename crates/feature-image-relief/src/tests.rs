@@ -58,6 +58,8 @@ fn top_relief() -> Relief {
         width: 30.0,
         angle: 0.0,
         height: 1.0,
+        base: 0.0,
+        tones: Tones::default(),
         engrave: false,
         invert: false,
         mapping: Mapping::Wrap,
@@ -149,6 +151,8 @@ fn a_wrapped_image_keeps_its_width_round_a_cylinder_and_a_projected_one_does_not
         width: 16.0,
         angle: 0.0,
         height: 0.5,
+        base: 0.0,
+        tones: Tones::default(),
         engrave: false,
         invert: false,
         mapping: Mapping::Wrap,
@@ -193,6 +197,8 @@ fn a_relief_taller_than_a_bore_is_refused_with_the_height_that_fits() {
         width: 10.0,
         angle: 0.0,
         height: 5.0,
+        base: 0.0,
+        tones: Tones::default(),
         engrave: false,
         invert: false,
         mapping: Mapping::Wrap,
@@ -200,7 +206,7 @@ fn a_relief_taller_than_a_bore_is_refused_with_the_height_that_fits() {
         resolution: 0.5,
         max_triangles: DEFAULT_MAX_TRIANGLES,
     };
-    let Err(ReliefError::Folds { max_height }) = relief(&body, &image, &r) else {
+    let Err(ReliefError::Folds { max_height, .. }) = relief(&body, &image, &r) else {
         panic!("a relief taller than the bore is refused");
     };
     assert!(max_height > 0.0 && max_height < 3.0, "{max_height}");
@@ -256,12 +262,12 @@ fn detail_distance_measures_from_the_slopes() {
         }
     }
     let g = Grey::new(20, 20, values).unwrap();
-    let d = g.detail_distance().unwrap();
+    let d = g.detail_distance(None).unwrap();
     assert_eq!(d[5 * 20 + 5], 0.0);
     assert_eq!(d[8 * 20 + 10], 3.0);
-    assert!(flat(5, 5, 0.0).detail_distance().is_none());
+    assert!(flat(5, 5, 0.0).detail_distance(None).is_none());
     // A light image's edge is a slope (dark past it).
-    assert_eq!(flat(5, 5, 1.0).detail_distance().unwrap()[0], 0.0);
+    assert_eq!(flat(5, 5, 1.0).detail_distance(None).unwrap()[0], 0.0);
 }
 
 /// Smoothed for triangles 8 pixels long, an image whose left half is light averages squares of 4
@@ -273,16 +279,25 @@ fn detail_distance_measures_from_the_slopes() {
 fn smoothing_turns_a_step_sharper_than_a_triangle_into_a_slope() {
     let values: Vec<f32> = (0..40 * 40).map(|i| if i % 40 < 20 { 1.0 } else { 0.0 }).collect();
     let g = Grey::new(40, 40, values).unwrap();
-    let (s, side) = g.smoothed(8.0, false);
-    assert_eq!((s.width(), s.height(), side), (10, 10, [4.0, 4.0]));
-    let row: Vec<f64> = (0..10).map(|x| s.at(x as f64 + 0.5, 5.5)).collect();
+    let Smoothed { image: s, step, margin, cover } = g.smoothed(8.0, false);
+    // Softened twice, so the edge fades into two pixels more on each side.
+    assert_eq!((s.width(), s.height(), step, margin), (14, 14, [4.0, 4.0], 2));
+    let row: Vec<f64> = (0..10).map(|x| s.at(x as f64 + 2.5, 7.5)).collect();
     assert!((row[2] - 1.0).abs() < 1e-6, "{row:?}");
     assert!(row.windows(2).skip(2).all(|p| p[0] >= p[1] - 1e-9), "falls from left to right: {row:?}");
     let between = row.iter().filter(|&&v| v > 0.05 && v < 0.95).count();
     assert!(between >= 4, "a slope over two pixels or more each way: {row:?}");
-    let (kept, side) = g.smoothed(0.8, false);
-    assert!(matches!(kept, std::borrow::Cow::Borrowed(_)) && side == [1.0, 1.0]);
-    assert_eq!(g.smoothed(f64::NAN, false).1, [1.0, 1.0]);
+    // The image's own edge is the same slope the other way, about the edge: half light on it. So
+    // is the share of each column the image covers.
+    let edge: Vec<f64> = (0..4).map(|x| s.at(x as f64 + 0.5, 7.5)).collect();
+    for (k, v) in edge.iter().enumerate() {
+        assert!((v - (1.0 - edge[3 - k])).abs() < 1e-6, "{edge:?}");
+        assert!((v - cover[0][k]).abs() < 1e-6, "{edge:?} {:?}", cover[0]);
+    }
+    assert!((s.at(2.0, 7.5) - 0.5).abs() < 1e-6);
+    let kept = g.smoothed(0.8, false);
+    assert!(matches!(kept.image, std::borrow::Cow::Borrowed(_)) && (kept.step, kept.margin) == ([1.0, 1.0], 0));
+    assert_eq!(g.smoothed(f64::NAN, false).step, [1.0, 1.0]);
 }
 
 /// A sphere has no flat that keeps lengths: Wrap lays its parameters out scaled at the centre,
@@ -300,6 +315,8 @@ fn a_wrapped_image_on_a_sphere_stands_round_its_centre() {
         width: 16.0,
         angle: 0.3,
         height: 0.5,
+        base: 0.0,
+        tones: Tones::default(),
         engrave: false,
         invert: false,
         mapping: Mapping::Wrap,
@@ -492,17 +509,17 @@ fn a_plane_maps_into_the_image_as_through_its_surface() {
 fn a_tiled_image_runs_on_round_its_edges() {
     let values: Vec<f32> = (0..20 * 10).map(|i| if i % 20 < 2 { 1.0 } else { 0.0 }).collect();
     let g = Grey::new(20, 10, values).unwrap();
-    let alone = g.detail_distance().unwrap();
+    let alone = g.detail_distance(None).unwrap();
     assert!(alone[5 * 20 + 19] >= 16.0, "{}", alone[5 * 20 + 19]);
-    let (tiled, scale) = g.smoothed(0.5, true);
+    let Smoothed { image: tiled, step: scale, .. } = g.smoothed(0.5, true);
     assert!(tiled.is_tiled() && scale == [1.0, 1.0]);
-    assert_eq!(tiled.detail_distance().unwrap()[5 * 20 + 19], 0.0);
+    assert_eq!(tiled.detail_distance(None).unwrap()[5 * 20 + 19], 0.0);
     for x in [0.3, 1.0, 7.7, 19.9] {
         assert!((tiled.at(x, 4.2) - tiled.at(x + 20.0, 4.2 - 10.0)).abs() < 1e-12, "{x}");
     }
     // Smoothed for triangles 6 pixels long: squares of 3, a whole number each way (20 / 3 rounds
     // to 7, so each is 20 / 7 pixels across and 10 / 3 down), and still a tile along.
-    let (smooth, scale) = g.smoothed(6.0, true);
+    let Smoothed { image: smooth, step: scale, .. } = g.smoothed(6.0, true);
     assert_eq!((smooth.width(), smooth.height()), (7, 3));
     assert!((scale[0] - 20.0 / 7.0).abs() < 1e-12 && (scale[1] - 10.0 / 3.0).abs() < 1e-12, "{scale:?}");
     assert!((smooth.at(0.2, 1.0) - smooth.at(7.2, 1.0)).abs() < 1e-12);
@@ -784,14 +801,23 @@ fn an_image_laid_once_gives_the_reliefs_made_on_their_own() {
     for body in [solid.clone(), as_mesh(&solid)] {
         for mapping in [Mapping::Wrap, Mapping::Project] {
             let r = Relief { mapping, ..r };
-            let laid = lay(&body, &image, &r).unwrap();
-            for other in [r, Relief { engrave: true, ..r }, Relief { invert: true, ..r }, Relief { engrave: true, invert: true, height: 1.6, ..r }] {
-                assert_eq!(other.laid_for(), r.laid_for());
-                assert!(raise(&laid, &other).unwrap() == relief(&body, &image, &other).unwrap(), "mesh body {}: {other:?}", body.is_mesh());
+            let lifted = Relief { base: 1.0, ..r };
+            for (r, others) in [
+                (r, [r, Relief { engrave: true, ..r }, Relief { engrave: true, height: 1.6, ..r }]),
+                (lifted, [Relief { base: -1.1, ..r }, Relief { engrave: true, ..lifted }, Relief { invert: true, ..lifted }]),
+            ] {
+                let laid = lay(&body, &image, &r).unwrap();
+                for other in others {
+                    assert_eq!(other.laid_for(), r.laid_for());
+                    assert!(raise(&laid, &other).unwrap() == relief(&body, &image, &other).unwrap(), "mesh body {}: {other:?}", body.is_mesh());
+                }
             }
         }
     }
-    // Another width or a much taller relief is laid anew.
+    // Another width, a much taller relief, one that stands at the image's edge or an image read
+    // otherwise is laid anew.
+    assert_ne!(Relief { invert: true, ..r }.laid_for(), r.laid_for());
+    assert_ne!(Relief { tones: Tones { blur: 0.1, ..r.tones }, ..r }.laid_for(), r.laid_for());
     assert_ne!(Relief { width: 21.0, ..r }.laid_for(), r.laid_for());
     assert_ne!(Relief { height: 3.0, ..r }.laid_for(), r.laid_for());
 }
@@ -831,5 +857,98 @@ fn a_relief_asked_to_stop_is_not_made() {
         for left in [0, 1, 2, 50] {
             assert!(stopped(left, &|| raise(&laid, &r).is_err()), "raising stopped after {left}");
         }
+    }
+}
+
+/// A light image well inside a face, with dark high: light is low and nothing lies past the edge,
+/// so nothing moves, its border least of all.
+#[test]
+fn an_inverted_light_image_has_no_rim() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let face = face_at(&body, v(10.0, 10.0, 10.0));
+    // Pixels of 0.1 mm, smoothed to triangles of 0.5 mm; and of 1 mm, taken as they are.
+    for n in [100, 10] {
+        let m = relief(&body, &flat(n, n, 1.0), &Relief { face, width: 10.0, invert: true, ..top_relief() }).unwrap();
+        let top = m.positions.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+        assert!((top - 10.0).abs() < 1e-6, "{n} pixels: a rim to {top}");
+    }
+}
+
+/// A photo stored on its side, with a note to turn it a quarter clockwise (EXIF orientation 6),
+/// reads as it is meant to be seen: stored 24 × 16 with its left half light, it stands 16 × 24
+/// with its top half light. Without the note it is read as stored. JPEG levels are within a few
+/// eight-bit steps of those saved.
+#[test]
+fn a_jpeg_reads_as_it_is_meant_to_be_seen() {
+    let stored = image::GrayImage::from_fn(24, 16, |x, _| image::Luma([if x < 12 { 255u8 } else { 0 }]));
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(stored).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+    let plain = jpeg.into_inner();
+    assert_eq!(image_info(&plain).unwrap(), ("jpeg", 24, 16));
+    let read = Grey::decode(&plain).unwrap();
+    assert!(read.at(4.5, 8.5) > 0.97 && read.at(19.5, 8.5) < 0.03);
+
+    // An APP1 segment after the start marker: "Exif", a big-endian TIFF header and one entry,
+    // orientation (0x0112), one short, 6.
+    let tiff: &[u8] = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let mut turned = plain[..2].to_vec();
+    turned.extend([0xff, 0xe1]);
+    turned.extend(u16::try_from(tiff.len() + 2).unwrap().to_be_bytes());
+    turned.extend(tiff);
+    turned.extend(&plain[2..]);
+    assert_eq!(image_info(&turned).unwrap(), ("jpeg", 16, 24));
+    let read = Grey::decode(&turned).unwrap();
+    assert_eq!((read.width(), read.height()), (16, 24));
+    assert!(read.at(8.5, 4.5) > 0.97 && read.at(8.5, 19.5) < 0.03);
+
+    assert!(matches!(image_info(b"GIF89a"), Err(ReliefError::Image(e)) if e.contains("PNG or JPEG")));
+    assert!(Grey::decode(&plain[..plain.len() / 4]).is_err(), "a JPEG cut short");
+}
+
+/// A 10 × 10 mm image in the middle of a 20 × 20 mm top, its left half light, its right half dark,
+/// with a base offset: the dark half stands (or is sunk) by the offset, the light half by the
+/// height more the way the image goes, and the face round it stays. Out of a recess as deep as it
+/// is high, the light half is level with the face. Checked away from the walls, to what thinning
+/// may move the surface: a twentieth of the resolution.
+#[test]
+fn a_base_offset_moves_the_whole_image() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let image = Grey::new(100, 100, (0..10_000).map(|k| if k % 100 < 50 { 1.0 } else { 0.0 }).collect()).unwrap();
+    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), width: 10.0, ..top_relief() };
+    for (base, engrave, invert, light, dark) in [
+        (0.5, false, false, 11.5, 10.5),
+        (0.5, true, false, 9.5, 10.5),
+        (-1.0, false, false, 10.0, 9.0),
+        (-0.5, true, false, 8.5, 9.5),
+        (0.5, false, true, 10.5, 11.5),
+    ] {
+        for body in [body.clone(), as_mesh(&body)] {
+            let m = relief(&body, &image, &Relief { base, engrave, invert, ..r }).unwrap();
+            assert!(closed(&m));
+            for (x, want) in [(7.5, light), (12.5, dark), (2.0, 10.0), (18.0, 10.0)] {
+                let got = top_at(&m, x, 10.0);
+                assert!((got - want).abs() <= 0.05 * r.resolution, "base {base}, engrave {engrave}, invert {invert}: {got} at {x}, not {want}");
+            }
+        }
+    }
+    let tiled = relief(&body, &image, &Relief { base: 0.5, tile: true, ..r });
+    assert!(matches!(&tiled, Err(ReliefError::Input(e)) if e.contains("base offset")), "{tiled:?}");
+}
+
+/// The wall round an image raised to its edge is as steep all round, whether its border is light,
+/// or dark and high (`invert`), or lifted by a base offset: each gives the same walls, so the
+/// volumes added agree, within what a triangle more or less at a corner holds.
+#[test]
+fn an_edge_raised_any_way_has_the_same_wall() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), width: 10.0, ..top_relief() };
+    let (light, dark) = (flat(100, 100, 1.0), flat(100, 100, 0.0));
+    let added = |image: &Grey, r: Relief| volume(&relief(&body, image, &r).unwrap()) - 4000.0;
+    let by_light = added(&light, r);
+    // Smoothed, the walls lean as far out of the edge as into it: 10 × 10 × 1 mm. The triangles
+    // cut the walls' curves, by less than half a triangle of 0.25 mm all round.
+    assert!((by_light - 100.0).abs() < 40.0 * 0.125, "{by_light}");
+    for (how, got) in [("dark high", added(&dark, Relief { invert: true, ..r })), ("lifted", added(&dark, Relief { height: 0.01, base: 1.0, ..r }))] {
+        assert!((got - by_light).abs() < 1.0, "{how}: {got}, not {by_light}");
     }
 }

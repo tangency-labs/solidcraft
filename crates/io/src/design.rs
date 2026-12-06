@@ -420,10 +420,10 @@ fn write_container(
             // format, size and hash.
             FeatureKind::ImageRelief { image, .. } => {
                 let bytes = image.data.as_bytes();
-                if image.format != "png" || bytes.is_empty() || bytes.len() > solidcraft_doc::canvas::MAX_CANVAS_BYTES || !image.holds(bytes) {
+                if !image.known_format() || bytes.is_empty() || bytes.len() > solidcraft_doc::canvas::MAX_CANVAS_BYTES || !image.holds(bytes) {
                     return Err(invalid("invalid image relief image"));
                 }
-                fields([("image_blob", writer.blob(bytes, "png", false)?)])
+                fields([("image_blob", writer.blob(bytes, &image.format, false)?)])
             }
             _ => Map::new(),
         };
@@ -1604,8 +1604,8 @@ fn hydrate_newer<R: Read + Seek>(
                     None => Ok(()),
                 }
             }),
-            FeatureKind::ImageRelief { image, .. } => reader.blob(value, "image_blob", "png").map_err(IoError::from).and_then(|bytes| {
-                if image.format == "png" && image.holds(bytes) { Ok(()) } else { Err(invalid("an image relief's image does not match its record")) }
+            FeatureKind::ImageRelief { image, .. } => reader.blob(value, "image_blob", &image.format).map_err(IoError::from).and_then(|bytes| {
+                if image.known_format() && image.holds(bytes) { Ok(()) } else { Err(invalid("an image relief's image does not match its record")) }
             }),
             FeatureKind::MeshImport { meshes, .. } => {
                 let mut check = meshes.clone();
@@ -1820,8 +1820,8 @@ fn read_known_document<R: Read + Seek>(
             }
             FeatureKind::ImageRelief { image, .. } => {
                 let name = fref.and_then(|r| r.image_blob.as_deref()).ok_or_else(|| invalid("missing `image_blob` reference"))?;
-                let bytes = reader.blob_named(name, "png")?;
-                if !image.data.is_empty() || image.format != "png" || !image.holds(bytes) {
+                let bytes = reader.blob_named(name, &image.format)?;
+                if !image.data.is_empty() || !image.known_format() || !image.holds(bytes) {
                     return Err(invalid("an image relief's image does not match its record"));
                 }
                 image.data = bytes.to_vec().into();
@@ -1935,8 +1935,8 @@ fn read_newer_document<R: Read + Seek>(
                 }
             }
             FeatureKind::ImageRelief { image, .. } => {
-                let bytes = reader.blob(value, "image_blob", "png")?;
-                if !image.data.is_empty() || image.format != "png" || !image.holds(bytes) {
+                let bytes = reader.blob(value, "image_blob", &image.format)?;
+                if !image.data.is_empty() || !image.known_format() || !image.holds(bytes) {
                     return Err(invalid("an image relief's image does not match its record"));
                 }
                 image.data = bytes.to_vec().into();
@@ -5404,6 +5404,11 @@ mod tests {
             angle: "0".into(),
             height: "1".into(),
             resolution: "0.5".into(),
+            base: None,
+            blur: None,
+            black: None,
+            white: None,
+            threshold: Some("40".into()),
             mapping: Default::default(),
             engrave: false,
             invert: false,

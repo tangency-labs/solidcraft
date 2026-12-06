@@ -2,6 +2,11 @@
 //! with everything past the image's edge dark, so a light image stands up from the face at its
 //! edge rather than spreading over the face; or, tiled, the image again past each edge.
 
+use std::borrow::Cow;
+
+use image::ImageDecoder;
+use image::metadata::Orientation;
+
 use crate::ReliefError;
 
 /// The most pixels an image may have: 4096 × 4096.
@@ -20,34 +25,66 @@ pub struct Grey {
     tiled: bool,
 }
 
-/// An image file's format (`png`) and pixel size, read from its header.
+/// An image as triangles can follow it ([`Grey::smoothed`]).
+pub struct Smoothed<'a> {
+    pub image: Cow<'a, Grey>,
+    /// The size of its pixels in the original's (across, down).
+    pub step: [f64; 2],
+    /// How many of its pixels at each edge lie past the original's, where that fades out.
+    pub margin: usize,
+    /// How much of each of its columns and of its rows the original covers: 1 inside, fading at the
+    /// edges as an image light all over does. A pixel's share is its column's times its row's.
+    pub cover: [Vec<f64>; 2],
+}
+
+/// An image file's format (`png` or `jpeg`) and pixel size as it is meant to be seen (a photo may
+/// be stored on its side, with a note to turn it), read from its header.
 ///
 /// # Errors
-/// [`ReliefError::Image`] for bytes that are not a PNG image, or an image of no pixels or more
+/// [`ReliefError::Image`] for bytes that are not a PNG or JPEG image, or an image of no pixels or more
 /// than [`MAX_PIXELS`].
 pub fn image_info(bytes: &[u8]) -> Result<(&'static str, u32, u32), ReliefError> {
+    let (format, decoder, turned) = open(bytes)?;
+    let (w, h) = decoder.dimensions();
+    Ok(if on_its_side(turned) { (format, h, w) } else { (format, w, h) })
+}
+
+/// The image in `bytes`, its header read: its format, its decoder and how it is to be turned.
+fn open(bytes: &[u8]) -> Result<(&'static str, impl ImageDecoder + '_, Orientation), ReliefError> {
+    let unread = |e: image::ImageError| ReliefError::Image(e.to_string());
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| ReliefError::Image(e.to_string()))?;
     let format = match reader.format() {
         Some(image::ImageFormat::Png) => "png",
-        _ => return Err(ReliefError::Image("not a PNG image".into())),
+        Some(image::ImageFormat::Jpeg) => "jpeg",
+        _ => return Err(ReliefError::Image("not a PNG or JPEG image".into())),
     };
-    let (w, h) = reader.into_dimensions().map_err(|e| ReliefError::Image(e.to_string()))?;
+    let mut decoder = reader.into_decoder().map_err(unread)?;
+    let (w, h) = decoder.dimensions();
     let pixels = u64::from(w) * u64::from(h);
     if pixels == 0 || pixels > MAX_PIXELS {
-        return Err(ReliefError::Image(format!("an image of {w} × {h} pixels; at most 4096 × 4096")));
+        return Err(ReliefError::Image(format!("an image of {w} × {h} pixels; at most 16.7 million in all (4096 × 4096)")));
     }
-    Ok((format, w, h))
+    // A note on turning it that cannot be read is no reason to refuse the image.
+    let turned = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Ok((format, decoder, turned))
+}
+
+fn on_its_side(turned: Orientation) -> bool {
+    matches!(turned, Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH)
 }
 
 impl Grey {
-    /// A PNG image read as grey levels: the luma of its colour, times its alpha.
+    /// A PNG or JPEG image read as grey levels, turned as it is meant to be seen: the luma of its
+    /// colour, times its alpha.
     ///
     /// # Errors
     /// As [`image_info`].
     pub fn decode(bytes: &[u8]) -> Result<Grey, ReliefError> {
-        let (_, w, h) = image_info(bytes)?;
-        let decoded = image::load_from_memory(bytes).map_err(|e| ReliefError::Image(e.to_string()))?;
+        let (_, decoder, turned) = open(bytes)?;
+        let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|e| ReliefError::Image(e.to_string()))?;
+        decoded.apply_orientation(turned);
         let la = decoded.to_luma_alpha32f();
+        let (w, h) = la.dimensions();
         let values = la.pixels().map(|p| p.0[0].clamp(0.0, 1.0) * p.0[1].clamp(0.0, 1.0)).collect();
         Grey::new(w as usize, h as usize, values).ok_or_else(|| ReliefError::Image("an image of no pixels".into()))
     }
@@ -63,6 +100,12 @@ impl Grey {
             values: values.into_iter().map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }).collect(),
             tiled: false,
         })
+    }
+
+    /// This image with the levels `make` gives from its own (given with its width and height).
+    pub(crate) fn map_values(&self, make: impl FnOnce(&[f32], usize, usize) -> Vec<f32>) -> Grey {
+        let made = Grey::new(self.width, self.height, make(&self.values, self.width, self.height));
+        made.map_or_else(|| self.clone(), |g| Grey { tiled: self.tiled, ..g })
     }
 
     /// Whether the image starts again past each edge ([`Grey::smoothed`] with `tiled`).
@@ -118,38 +161,42 @@ impl Grey {
     }
 
     /// The image as triangles about `cell` pixels long can follow: averaged over squares of about
-    /// half a cell, then softened by a [1 2 1] tent each way (dark past the edge) until a step is
-    /// spread over about a cell on each side of it. A step sharper than that is cut by the
+    /// half a cell, then softened by a [1 2 1] tent each way until a step is spread over about a
+    /// cell on each side of it; the image's own edge, dark past it, as well. A step sharper than that is cut by the
     /// triangles wherever their corners happen to fall, and comes out as spikes; spread over two
-    /// triangles, it is a slope they follow. With the size of its pixels in this image's pixels
-    /// (across, down); this image itself, size 1, when a triangle is shorter than a pixel.
+    /// triangles, it is a slope they follow. This image itself when a triangle is shorter than a
+    /// pixel.
     ///
     /// `tiled`: the image starts again past each edge, and the smoothing runs on round as the
     /// tiles do. Its pixels are then a whole number on each side, so a tile is a whole number of
     /// them and the tiles meet without a shift: each is a little narrower or wider than square,
     /// by at most half a pixel over the side.
     #[must_use]
-    pub fn smoothed(&self, cell: f64, tiled: bool) -> (std::borrow::Cow<'_, Grey>, [f64; 2]) {
-        if !(cell.is_finite() && cell >= 1.0) {
-            if tiled != self.tiled {
-                return (std::borrow::Cow::Owned(Grey { tiled, ..self.clone() }), [1.0, 1.0]);
-            }
-            return (std::borrow::Cow::Borrowed(self), [1.0, 1.0]);
-        }
+    pub fn smoothed(&self, cell: f64, tiled: bool) -> Smoothed<'_> {
         let (w, h) = (self.width, self.height);
+        let as_it_is = || {
+            let image = if tiled == self.tiled { Cow::Borrowed(self) } else { Cow::Owned(Grey { tiled, ..self.clone() }) };
+            Smoothed { image, step: [1.0, 1.0], margin: 0, cover: [vec![1.0; w], vec![1.0; h]] }
+        };
+        if !(cell.is_finite() && cell >= 1.0) {
+            return as_it_is();
+        }
         let side = ((cell / 2.0).floor() as usize).clamp(1, w.max(h));
-        // Each tent spreads a step by one pixel of the smoothed image each way.
+        // Each tent spreads a step by one pixel of the smoothed image each way: past the image's
+        // edge too, into a margin as wide.
         let passes = ((cell / side as f64).ceil() as usize).clamp(1, 8);
+        let margin = if tiled { 0 } else { passes };
         let whole = |n: usize| ((n as f64 / side as f64).round() as usize).max(1);
-        let (nw, nh) = if tiled { (whole(w), whole(h)) } else { (w.div_ceil(side), h.div_ceil(side)) };
+        let (iw, ih) = if tiled { (whole(w), whole(h)) } else { (w.div_ceil(side), h.div_ceil(side)) };
+        let (nw, nh) = (iw + 2 * margin, ih + 2 * margin);
         // The smoothed pixel a pixel falls in: squares of `side`, or (tiled) the whole number of
         // them each way, spread evenly.
-        let cell_of = |i: usize, n: usize, len: usize| if tiled { i * n / len } else { i / side };
+        let cell_of = |i: usize, n: usize, len: usize| if tiled { i * n / len } else { i / side + margin };
         let mut sums = vec![0.0f64; nw * nh];
         let mut counts = vec![0u32; nw * nh];
         for y in 0..h {
             for x in 0..w {
-                let k = cell_of(y, nh, h) * nw + cell_of(x, nw, w);
+                let k = cell_of(y, ih, h) * nw + cell_of(x, iw, w);
                 if let (Some(s), Some(c)) = (sums.get_mut(k), counts.get_mut(k)) {
                     *s += f64::from(self.values.get(y * w + x).copied().unwrap_or(0.0));
                     *c += 1;
@@ -170,19 +217,49 @@ impl Grey {
                 }
             }
         }
+        // An image light all over, smoothed alike, one way at a time.
+        let cover = [iw, ih].map(|n| {
+            let mut share = [vec![0.0; margin], vec![1.0; n], vec![0.0; margin]].concat();
+            for _ in 0..if tiled { 0 } else { passes } {
+                let before = share.clone();
+                let at = |i: Option<usize>| i.and_then(|i| before.get(i)).copied().unwrap_or(0.0);
+                for (i, s) in share.iter_mut().enumerate() {
+                    *s = (at(i.checked_sub(1)) + 2.0 * at(Some(i)) + at(Some(i + 1))) / 4.0;
+                }
+            }
+            share
+        });
         match Grey::new(nw, nh, values) {
-            Some(g) => (std::borrow::Cow::Owned(Grey { tiled, ..g }), [w as f64 / nw as f64, h as f64 / nh as f64]),
-            None => (std::borrow::Cow::Borrowed(self), [1.0, 1.0]),
+            Some(g) => Smoothed { image: Cow::Owned(Grey { tiled, ..g }), step: [w as f64 / iw as f64, h as f64 / ih as f64], margin, cover },
+            None => as_it_is(),
         }
     }
 
     /// Each pixel's distance (in pixels, row by row from the top) to the nearest pixel whose level
     /// differs from one of its four neighbours (dark past the edge): where the relief has a slope.
-    /// Tiled, the neighbours and the distances run on round into the next tile. `None` for an
-    /// image of one level everywhere, dark included.
+    /// With `cover` (a [`Smoothed`]'s), where the image's edge fades is one too: an image raised
+    /// there whatever its level has a wall all round. Tiled, the neighbours and the distances run
+    /// on round into the next tile. `None` for an image with no slope.
     #[must_use]
-    pub fn detail_distance(&self) -> Option<Vec<f32>> {
+    pub fn detail_distance(&self, cover: Option<&[Vec<f64>; 2]>) -> Option<Vec<f32>> {
         let (w, h) = (self.width, self.height);
+        // A pixel's cover is its column's times its row's: it changes from a neighbour's where
+        // theirs do.
+        let fades = |share: &[f64], i: usize| {
+            let at = |i: Option<usize>| i.and_then(|i| share.get(i)).copied().unwrap_or(0.0);
+            let here = at(Some(i));
+            [at(i.checked_sub(1)), at(Some(i + 1))].iter().any(|v| (v - here).abs() > f64::from(SAME))
+        };
+        let edges = cover.filter(|_| !self.tiled).map(|[across, down]| {
+            let of = |share: &Vec<f64>| (0..share.len()).map(|i| (share.get(i).copied().unwrap_or(0.0) > 0.0, fades(share, i))).collect::<Vec<_>>();
+            [of(across), of(down)]
+        });
+        let on_edge = |x: usize, y: usize| {
+            edges.as_ref().is_some_and(|[across, down]| match (across.get(x), down.get(y)) {
+                (Some(&(in_x, fades_x)), Some(&(in_y, fades_y))) => (fades_x && in_y) || (fades_y && in_x),
+                _ => false,
+            })
+        };
         let far = (w + h) as f32 * 2.0;
         let mut d = vec![far; w * h];
         let mut any = false;
@@ -190,7 +267,8 @@ impl Grey {
             for x in 0..w {
                 let (xi, yi) = (x as i64, y as i64);
                 let v = self.pixel(xi, yi);
-                let differs = [(xi - 1, yi), (xi + 1, yi), (xi, yi - 1), (xi, yi + 1)].iter().any(|&(a, b)| (self.pixel(a, b) - v).abs() > SAME);
+                let differs = on_edge(x, y)
+                    || [(xi - 1, yi), (xi + 1, yi), (xi, yi - 1), (xi, yi + 1)].iter().any(|&(a, b)| (self.pixel(a, b) - v).abs() > SAME);
                 if differs {
                     if let Some(c) = d.get_mut(y * w + x) {
                         *c = 0.0;

@@ -12,6 +12,6 @@ workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
-image = { workspace = true }
+image = { workspace = true, features = ["jpeg"] }
 cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }

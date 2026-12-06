@@ -1716,8 +1716,56 @@ fn an_image_relief_raises_a_face_follows_its_body_and_reopens() {
     assert!(s.model.state().body(&name).is_none());
 }
 
+/// A photo's controls: a JPEG of one mid grey, 8 mm wide on a 20 mm top, raised 1 mm. Cut below
+/// its level it is white all over and stands 1 mm, cut above it nothing rises; spread from 25 to
+/// 75 % it stays in the middle, 0.5 mm up (an eight-bit step is 0.4 %, spread twice as wide). A
+/// parameter moves the threshold. A base offset lifts all of it, dark or not. What changes nothing
+/// is not saved, and a saved design reopens with the rest.
+#[test]
+fn an_image_reliefs_controls_read_the_image_and_lift_it() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "parameters.add", json!({"name": "cut", "expression": "40", "unit": ""}));
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    let grey = image::GrayImage::from_pixel(40, 40, image::Luma([128u8]));
+    image::DynamicImage::ImageLuma8(grey).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+    let path = crate::tests::image_file(jpeg.get_ref());
+    let id =
+        run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": path, "width": 8, "resolution": 0.5}))["feature"].as_u64().unwrap();
+    let top = |s: &Session| {
+        let state = s.model.state();
+        let (p, _) = state.body("Block Relief").unwrap().body.triangle_mesh().unwrap();
+        p.iter().map(|p| p.z).fold(f64::MIN, f64::max) - 10.0
+    };
+    let saved = |s: &Session| serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+    for (given, want) in [
+        (json!({"threshold": "cut"}), 1.0),
+        (json!({"threshold": 60}), 0.0),
+        (json!({"black": 25, "white": 75}), 0.5),
+        (json!({"black": 60}), 0.0),
+        (json!({"threshold": 60, "base": "0.5 mm"}), 0.5),
+        (json!({"threshold": "cut", "base": 0.5, "blur": 0.3}), 1.5),
+        (json!({"threshold": "cut", "base": -1}), 0.0),
+        (json!({"base": 0, "blur": "0 mm", "black": 0, "white": 100}), 0.5),
+    ] {
+        let mut params = json!({"face": [10, 10, 10], "width": 8, "resolution": 0.5});
+        params.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "mesh.image_relief", "params": params}));
+        assert!((top(&s) - want).abs() < 0.01, "{given}: {} mm, not {want}", top(&s));
+    }
+    let plain = saved(&s);
+    assert!(["base", "blur", "black", "white", "threshold"].iter().all(|k| plain.get(k).is_none()), "{plain}");
+    let params = json!({"face": [10, 10, 10], "width": 8, "resolution": 0.5, "threshold": "cut"});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "mesh.image_relief", "params": params}));
+    let reopened = Session::new(crate::io::read_design(&crate::io::write_design_container(&s.doc).unwrap()).unwrap());
+    assert_eq!((saved(&reopened)["threshold"].as_str(), saved(&reopened)["image"]["format"].as_str()), (Some("cut"), Some("jpeg")));
+    assert!((top(&reopened) - 1.0).abs() < 0.01);
+    run(&mut s, "parameters.change", json!({"name": "cut", "expression": "60"}));
+    assert!(top(&s).abs() < 1e-6, "cut above its level, nothing rises");
+}
+
 /// What Image Relief refuses, leaving the design as it was: no image file, a file that is not a
-/// PNG, a face point on no body, a mapping it does not know, and a relief that would fold into a
+/// PNG or JPEG, levels out of order or range, a base offset under tiles, a face point on no body, a mapping it does not know, and a relief that would fold into a
 /// bore narrower than its height (naming the height that fits).
 #[test]
 fn an_image_relief_refuses_what_it_cannot_make() {
@@ -1735,6 +1783,14 @@ fn an_image_relief_refuses_what_it_cannot_make() {
         json!({"face": [0, 5, 20], "image_from": 1}),
         json!({"face": [0, 5, 20], "path": white, "image_from": 1}),
         json!({"face": [0, 5, 20], "image_from": "No Such Feature"}),
+        json!({"face": [0, 5, 20], "path": white, "width": 2, "threshold": 50, "black": 10}),
+        json!({"face": [0, 5, 20], "path": white, "width": 2, "threshold": 0}),
+        json!({"face": [0, 5, 20], "path": white, "width": 2, "threshold": "5 mm"}),
+        json!({"face": [0, 5, 20], "path": white, "width": 2, "black": 50, "white": 50}),
+        json!({"face": [0, 5, 20], "path": white, "width": 2, "black": 60, "white": 40}),
+        json!({"face": [0, 5, 20], "path": white, "width": 2, "white": 101}),
+        json!({"face": [0, 5, 20], "path": white, "width": 2, "blur": -1}),
+        json!({"face": [0, 5, 20], "path": white, "width": 2, "tile": true, "base": 1}),
     ] {
         assert!(s.execute("mesh.image_relief", &bad).is_err(), "{bad}");
     }
