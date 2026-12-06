@@ -560,7 +560,7 @@ mod tests {
             state: Arc::new(ModelState::default()),
             unchecked: None,
         };
-        CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
+        CacheEntry { key, feature: 0, whole, bytes: 1, display_bytes: 0, change: None }
     }
 
     fn checks() -> Checks {

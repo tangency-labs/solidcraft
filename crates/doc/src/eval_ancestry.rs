@@ -38,6 +38,8 @@ struct Block {
 struct Solids {
     blocks: Vec<Option<Arc<Block>>>,
     bytes: usize,
+    /// `Ancestry::weight_epoch` when `bytes` was exact; if behind, `sum_excluding` sums live weights.
+    epoch: u64,
 }
 
 impl Solids {
@@ -94,6 +96,25 @@ impl Solids {
             self.bytes = self.bytes.saturating_add(added);
         }
     }
+
+    /// Exact sum of `weights[n]` over every solid `n` in `self` not in `exclude`.
+    fn sum_excluding(&self, weights: &[usize], exclude: &HashSet<usize>) -> usize {
+        let mut total = 0usize;
+        for (k, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            for (w, &bits) in block.bits.iter().enumerate() {
+                let mut word = bits;
+                while word != 0 {
+                    let n = k * BLOCK + w * 64 + word.trailing_zeros() as usize;
+                    if !exclude.contains(&n) {
+                        total = total.saturating_add(weights.get(n).copied().unwrap_or(0));
+                    }
+                    word &= word - 1;
+                }
+            }
+        }
+        total
+    }
 }
 
 /// What a body reaches besides itself: the state its names were traced from, the body it copies.
@@ -123,8 +144,14 @@ impl Reached {
 pub(super) struct Ancestry {
     /// Each solid's number, by [`kernel::Body::solid_id`](solidcraft_kernel::Body::solid_id).
     numbers: HashMap<usize, usize>,
-    /// Each numbered solid's bytes.
+    /// Each numbered solid's current retained bytes (updated in place when display caches change).
     weights: Vec<usize>,
+    /// Weak liveness handles for each numbered solid, distinguishing a live solid whose display
+    /// cache grew from ABA reuse of a freed `solid_id`.
+    forms: Vec<solidcraft_kernel::KernelForms>,
+    /// Bumped whenever an existing live solid's weight changes so cached `Solids::bytes` sums
+    /// fall back to exact bitset summation against live `weights`.
+    weight_epoch: u64,
     states: HashMap<usize, (Weak<ModelState>, Arc<Solids>)>,
     copies: HashMap<usize, (Weak<ModelBody>, Arc<Solids>)>,
     /// Sets kept after the last time those of values gone were dropped.
@@ -161,34 +188,55 @@ impl Ancestry {
         let mut seen = HashSet::new();
         let reached: Vec<Reached> = state.bodies.iter().flat_map(Reached::of).filter(|r| seen.insert(r.address())).collect();
         let reach = self.union_of(&reached);
-        let own: HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
-        let mut bytes = reach.bytes;
-        for id in own {
+        let mut own_nums = HashSet::new();
+        for b in &state.bodies {
+            let id = b.body.solid_id();
             if let Some(&n) = self.numbers.get(&id)
-                && reach.contains(n)
+                && !self.forms[n].gone()
             {
-                bytes = bytes.saturating_sub(self.weights[n]);
+                let bytes = bytes_of(b);
+                if self.weights[n] != bytes {
+                    self.weights[n] = bytes;
+                    self.weight_epoch = self.weight_epoch.wrapping_add(1);
+                }
+                own_nums.insert(n);
             }
         }
+        let bytes = if reach.epoch == self.weight_epoch {
+            let mut total = reach.bytes;
+            for &n in &own_nums {
+                if reach.contains(n) {
+                    total = total.saturating_sub(self.weights[n]);
+                }
+            }
+            total
+        } else {
+            reach.sum_excluding(&self.weights, &own_nums)
+        };
         self.prune();
         bytes
     }
 
-    /// The number of a solid, given one of its bodies.
+    /// The number of a solid, given one of its bodies. Keeps solid identity keyed stably by
+    /// `solid_id` while the solid is still alive, updating its weight in place if its display
+    /// caches grew or were stripped; allocates a new number only when a freed `solid_id` is reused.
     fn number(&mut self, b: &ModelBody) -> usize {
         let id = b.body.solid_id();
         let bytes = bytes_of(b);
-        match self.numbers.get(&id) {
-            // An address freed and given to a new solid of another size: a new number. The old
-            // one is in no kept set any live state reaches (a live set's solids live).
-            Some(&n) if self.weights[n] == bytes => n,
-            _ => {
-                let n = self.weights.len();
-                self.weights.push(bytes);
-                self.numbers.insert(id, n);
-                n
+        if let Some(&n) = self.numbers.get(&id)
+            && !self.forms[n].gone()
+        {
+            if self.weights[n] != bytes {
+                self.weights[n] = bytes;
+                self.weight_epoch = self.weight_epoch.wrapping_add(1);
             }
+            return n;
         }
+        let n = self.weights.len();
+        self.weights.push(bytes);
+        self.forms.push(b.body.kernel_forms());
+        self.numbers.insert(id, n);
+        n
     }
 
     fn kept(&self, r: &Reached) -> Option<Arc<Solids>> {
@@ -202,11 +250,15 @@ impl Ancestry {
     fn union_of(&mut self, reached: &[Reached]) -> Solids {
         let mut sets: Vec<Arc<Solids>> = reached.iter().map(|r| self.set_of(r)).collect();
         // Start from the largest: the others mostly share its blocks.
-        let Some(largest) = (0..sets.len()).max_by_key(|&k| sets[k].bytes) else { return Solids::default() };
+        let Some(largest) = (0..sets.len()).max_by_key(|&k| sets[k].bytes) else {
+            return Solids { blocks: Vec::new(), bytes: 0, epoch: self.weight_epoch };
+        };
+        let all_exact = sets.iter().all(|s| s.epoch == self.weight_epoch);
         let mut out = (*sets.swap_remove(largest)).clone();
         for set in &sets {
             out.union(set, &self.weights);
         }
+        out.epoch = if all_exact { self.weight_epoch } else { self.weight_epoch.wrapping_sub(1) };
         out
     }
 
@@ -232,11 +284,14 @@ impl Ancestry {
                 stack.extend(needs.into_iter().filter(|n| self.kept(n).is_none()).map(|n| (n, false)));
                 continue;
             }
+            let epoch_before = self.weight_epoch;
             let mut set = self.union_of(&needs);
+            let exact = set.epoch == epoch_before;
             for b in bodies {
                 let n = self.number(b);
                 set.insert(n, self.weights[n]);
             }
+            set.epoch = if exact && self.weight_epoch == epoch_before { self.weight_epoch } else { self.weight_epoch.wrapping_sub(1) };
             let set = Arc::new(set);
             match &r {
                 Reached::State(s) => {

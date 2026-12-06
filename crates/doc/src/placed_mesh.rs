@@ -47,6 +47,13 @@ pub(super) struct OppositeHand {
     matrix: crate::Mat,
 }
 
+impl OppositeHand {
+    /// Retained bytes of the opposite-hand definition cached inside this cell.
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.definition.retained_bytes()
+    }
+}
+
 impl PlacedMesh {
     /// Where `copy` (`source` transformed by `matrix`) stands relative to `source`'s opposite
     /// hand. `None` shows it from its own mesh: a matrix that isn't a reflection of the first.
@@ -98,6 +105,14 @@ impl PlacedMesh {
     /// Identity of the definition's display cells, shared by every placement of it.
     pub(super) fn definition_id(&self) -> usize {
         Arc::as_ptr(&self.mesh) as usize
+    }
+
+    /// Whether the referenced definition currently holds any populated display caches.
+    pub(super) fn has_populated_display_cache(&self) -> bool {
+        self.mesh.get().is_some()
+            || self.plans.iter().any(|c| c.get().is_some_and(Option::is_some))
+            || self.plan_meshes.iter().any(|c| c.get().is_some_and(Option::is_some))
+            || self.opposite_hand.get().is_some()
     }
 
     /// Where this placement puts the definition.

@@ -5166,7 +5166,7 @@ pub fn mesh_retained_bytes(m: &Mesh) -> usize {
     size_of::<Mesh>()
         .saturating_add(size_of_val(m.positions.as_slice()))
         .saturating_add(size_of_val(m.normals.as_slice()))
-        .saturating_add(size_of_val(m.triangles.as_slice()))
+        .saturating_add(m.triangle_count().saturating_mul(size_of::<[u32; 3]>()))
         .saturating_add(size_of_val(m.tri_face.as_slice()))
         .saturating_add(edges)
         .saturating_add(m.seams.len())

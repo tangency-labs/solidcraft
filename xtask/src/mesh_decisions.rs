@@ -112,7 +112,6 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/kernel/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
     ("crates/kernel/src/body.rs:Body::mesh_untimed", "the mesher: a body's tessellation"),
     ("crates/kernel/src/body.rs:Body::retained_bytes", "the evaluation cache's memory estimate"),
-    ("crates/kernel/src/body.rs:mesh_retained_bytes", "the evaluation cache's memory estimate"),
     ("crates/kernel/src/body.rs:tess_plan_retained_bytes", "the evaluation cache's memory estimate"),
     ("crates/kernel/src/body.rs:Body::unmeshed_faces", "the mesher's report of faces it left out"),
     ("crates/kernel/src/loopback.rs:Loopback::tessellate", "the loopback kernel's display tessellation of a body it holds"),

@@ -2101,10 +2101,12 @@ fn cache_adopted_result(
         let relative = key.relative.filter(|_| change.relative().is_some());
         if let Some(k) = relative.into_iter().chain([*k]).find(|k| change.made_bodies_stamped(*k)) {
             let bytes = change.retained_bytes();
-            cache.changes.put(k, whole.with(change), bytes, r.ms);
+            let display = change_display_cache_bytes(&change);
+            cache.changes.put_with_display(k, whole.with(change), bytes, display, r.ms);
         }
     }
-    cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
+    let state_display: usize = r.state.bodies.iter().map(ModelBody::display_cache_bytes).fold(0, usize::saturating_add);
+    cache.states.put_with_display(key.whole, whole, r.state.retained_bytes(), state_display, r.ms);
     key.reached
 }
 
