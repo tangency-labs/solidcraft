@@ -99,13 +99,12 @@ impl WeldPick {
         if self.name.as_ref().is_some_and(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN) {
             return Err("a pick's name must be 1 byte to 1 MiB long".into());
         }
-        if let Some(from) = &self.from_edges {
-            if from.edges.iter().any(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN)
+        if let Some(from) = &self.from_edges
+            && (from.edges.iter().any(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN)
                 || from.inward.iter().any(|v| !v.is_finite() || v.abs() >= 1e9)
-                || self.face.is_none()
-            {
-                return Err("a place's edges need names 1 byte to 1 MiB long, finite distances and a face point".into());
-            }
+                || self.face.is_none())
+        {
+            return Err("a place's edges need names 1 byte to 1 MiB long, finite distances and a face point".into());
         }
         if self.point.is_some() {
             if self.body.is_some() || self.index.is_some() || self.name.is_some() {

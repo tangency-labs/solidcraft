@@ -277,7 +277,15 @@ fn a_pick_saved_without_a_name_whose_index_names_another_edge_or_face_is_lost() 
         .position(|(_, pts)| !pts.is_empty() && pts.iter().all(|p| (p.x - 30.0).abs() < 1e-9 && (p.z - 8.0).abs() < 1e-9))
         .unwrap();
     // picked on the plate's left top edge, saved with the right top edge's index
-    let edge = WeldPick { point: None, edge: Some([-30.0, 5.0, 8.0]), face: None, body: Some(plate.name.clone()), index: Some(right), name: None, from_edges: None };
+    let edge = WeldPick {
+        point: None,
+        edge: Some([-30.0, 5.0, 8.0]),
+        face: None,
+        body: Some(plate.name.clone()),
+        index: Some(right),
+        name: None,
+        from_edges: None,
+    };
     let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![edge])].into_iter().collect(), ..WeldSettings::default() };
     let f = follow_weld(&s, &parts(&st));
     assert!(matches!(&f.status, WeldStatus::Lost(why) if why.contains("edge") && why.contains("not where it was picked")), "{:?}", f.status);
