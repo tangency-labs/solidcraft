@@ -1161,7 +1161,12 @@ fn apply_size(app: &mut SolveApp, width: u32, height: u32, custom: bool) -> Resu
     let mut saved = app.session.doc.render.setups.get(&name).cloned().unwrap_or_default();
     saved.width = width;
     saved.height = height;
-    if saved.validate().is_err() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let capture_new_automatic_job =
+        super::prepare::enabled(app) && !app.session.doc.render.setups.contains_key(&name) && super::penumbra::eligible_new_shot(app);
+    #[cfg(target_arch = "wasm32")]
+    let capture_new_automatic_job = false;
+    if saved.validate().is_err() || capture_new_automatic_job {
         // A larger preset needs the explicitly selected executor's resource profile,
         // rather than the smaller raster profile of an older saved shot.
         patch["job"] = serde_json::to_value(setups::snapshot(app)?.job).map_err(|error| error.to_string())?;
