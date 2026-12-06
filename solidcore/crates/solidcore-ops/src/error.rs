@@ -1377,7 +1377,7 @@ impl std::fmt::Display for Error {
             } => {
                 write!(
                     f,
-                    "the wall leaves no cavity: a wall of {} needs a point more than {} in from the faces it is offset from",
+                    "the room test could not certify a cavity: a wall of {} needs a point more than {} in from the faces it is offset from",
                     Length(wall),
                     Length(needs)
                 )?;
@@ -1890,7 +1890,7 @@ mod wall_room_tests {
             deepest,
             unproved,
         };
-        let head = "the wall leaves no cavity: a wall of 12.49996 needs a point more than 12.50001 in from the faces it is offset from";
+        let head = "the room test could not certify a cavity: a wall of 12.49996 needs a point more than 12.50001 in from the faces it is offset from";
         assert_eq!(
             e(Some(12.5), false).to_string(),
             format!("{head}; the deepest point the search found is 12.5 in")
@@ -1912,7 +1912,7 @@ mod wall_room_tests {
                 unproved: false
             }
             .to_string(),
-            "the wall leaves no cavity: a wall of 2500 needs a point more than 2500.00005 in from the faces it is offset from; the deepest point the search found is 0 in"
+            "the room test could not certify a cavity: a wall of 2500 needs a point more than 2500.00005 in from the faces it is offset from; the deepest point the search found is 0 in"
         );
     }
 }
