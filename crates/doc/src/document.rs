@@ -172,7 +172,20 @@ pub enum PlaneRef {
         angle: Option<Expr>,
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
-    AlongPath { path: Box<GeoRef>, t: Expr },
+    /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along
+    /// all of them (#26900).
+    AlongPath {
+        path: Box<GeoRef>,
+        t: Expr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chain: bool,
+        /// The plane lies along the path instead of across it: it holds the path's tangent and
+        /// stands square to the path's own plane (#26900), facing out of the way the path turns.
+        /// On a body's edge beside an upright wall it touches the wall and faces out of the
+        /// material, as the wall does.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lie_along: bool,
+    },
     /// Through a straight edge (or line, axis) and square to a plane (or planar face).
     Perpendicular { plane: Box<GeoRef>, line: Box<GeoRef> },
     /// Through a picked point, square to a straight edge (or line, axis): with the point on the

@@ -7174,6 +7174,36 @@ Shape { geometry Box { size 2 2 2 } }",
         other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
         let as_saved = volumes(&other);
         assert!((as_saved[0].1 - rebuilt[0].1).abs() > 1.0);
+        // The same block built another way (a sketch extruded: its faces numbered and held
+        // otherwise) is the same body; the 40 tall one is not.
+        let mut extruded = Session::default();
+        extruded.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        extruded.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [10, 20]})).unwrap();
+        extruded.execute("sketch.finish", &json!({})).unwrap();
+        extruded.execute("solid.extrude", &json!({"profiles": [{"point": [5, 5]}], "distance": 30, "body_name": "Block"})).unwrap();
+        let mut plain = Session::default();
+        plain.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        let (a, b) = (plain.model.state(), extruded.model.state());
+        let differs = crate::cmd::open_saved_model::difference;
+        assert_eq!(differs(a.body("Block").unwrap(), b.body("Block")), None);
+        assert!(differs(a.body("Block").unwrap(), other.model.state().body("Block")).is_some());
+        // A hole moved 5 mm keeps the volume and the area: still a different body, and the saved
+        // one wins on open.
+        let holed = |x: f64| {
+            let mut h = Session::default();
+            h.execute("solid.box", &json!({"body_name": "Block", "length": 40, "width": 20, "height": 10})).unwrap();
+            h.execute("solid.cylinder", &json!({"radius": 3, "height": 20, "base": [x, 10, -5], "operation": "cut"})).unwrap();
+            h
+        };
+        let (here, moved) = (holed(10.0), holed(15.0));
+        let (vh, vm) = (volumes(&here), volumes(&moved));
+        assert!((vh[0].1 - vm[0].1).abs() < 1e-9 * vh[0].1, "{vh:?} {vm:?}");
+        assert!(differs(moved.model.state().body("Block").unwrap(), here.model.state().body("Block")).is_some());
+        let hole = with_stale_model(dir.path(), "hole.sc", &here.doc, &moved.model.saved(&moved.doc).unwrap());
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": hole})).unwrap();
+        assert!(opened.doc.find_feature("Block Saved Model").is_some(), "{reply}");
+        assert!(differs(moved.model.state().body("Block").unwrap(), opened.model.state().body("Block")).is_none(), "the hole where it was saved");
 
         // The rebuild matches the saved model: the design opens as it is, nothing to undo.
         let same = with_stale_model(dir.path(), "same.sc", &s.doc, &s.model.saved(&s.doc).unwrap());
