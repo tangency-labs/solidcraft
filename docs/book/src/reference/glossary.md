@@ -705,6 +705,19 @@ component.
 - **Elsewhere:** feature track.
 - **For translators:** not the Model workspace or its toolbar tab.
 
+### model note
+
+A short text pinned to a point of the model, drawn in the view as a callout that always faces
+the screen. It is for the people working on the design (a reminder, a review comment) and is saved
+with it; it is not printed on a drawing.
+
+- **In SolidCraft:** Inspect › Add Note, and Add Note Here in the view's right-click menu;
+  `note.add`, `note.update`, `note.delete` and `note.list`; a design's `notes`.
+- **Don't use:** annotation (the wider kind of thing that includes dimensions and symbols);
+  drawing note (see note).
+- **Elsewhere:** comment, markup, sticky note.
+- **For translators:** a remark to a colleague on the model, not text printed on a drawing.
+
 ### moment of inertia
 
 How a body's mass resists turning about an axis: the mass times the square of its distance from

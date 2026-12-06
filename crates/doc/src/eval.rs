@@ -5020,7 +5020,8 @@ impl Feature {
     /// numbers or a construction plane (its projections reading the bodies and sketches they
     /// name), an extrude or revolve from a sketch of its component on the bodies it names or its
     /// component's bodies (no To / From Object or taper; Through All only when it names its
-    /// target bodies), a fillet or chamfer of
+    /// target bodies), a pipe along curves of a sketch of its component on the same bodies, a
+    /// fillet or chamfer of
     /// the body its edges lie on (#6183), an import (the file it names, and nothing of the
     /// model), a boundary surface through curves of a sketch of its component. Construction geometry it names is in its key already
     /// ([`construct_digest`]). Never with a face picked by name, or an edge picked by name outside
@@ -5309,6 +5310,13 @@ impl Feature {
                     read_bodies.dedup();
                 }
                 Some(Reads { bodies: read_bodies, ..sketch(s)? })
+            }
+            // A pipe along curves of a sketch of its component reads that sketch and the bodies it
+            // cuts or joins (a new body: none), as an extrude of such a sketch does: its path is
+            // mapped into its frame as the extrude's profile is, and how it is placed is in its key
+            // ([`placement_digest`]). A pipe along a body's edges (`path_body`) may read anything.
+            FeatureKind::Pipe { path_sketch, path_body: None, .. } => {
+                Some(Reads { bodies: operated(self, feature_op(self))?, ..sketch(path_sketch)? })
             }
             // About an edge or round face of the model: that geometry is read too.
             FeatureKind::Revolve { axis: crate::AxisRef::Model { .. }, .. } => None,

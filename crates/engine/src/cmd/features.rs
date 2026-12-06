@@ -1396,6 +1396,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     }
     s.active_sketch = None;
     s.sketching_view = None;
+    if s.construct_only {
+        // `timeline.redefine` builds the edited feature itself (`Session::construct_only`).
+        return Ok(json!({ "feature": id }));
+    }
     s.refresh();
     // A feature that makes more bodies than it was given names (a multi-profile extrude with one
     // `body_name`) has the rest numbered after the first by the evaluator: `Ribs`, `Ribs (2)`,
