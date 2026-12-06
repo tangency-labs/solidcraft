@@ -72,15 +72,30 @@
 //! tolerance, and its bound stands. The largest bound over the pieces is returned: the
 //! caller decides (a station there, or a refusal).
 //!
+//! **Across a closed surface's seam.** Where the surface closes on itself in a direction (its
+//! two boundary curves there within the kernel's zone tolerance, by
+//! [`boundary_gap_bound`](crate::nurbs::b_spline_surface::BSplineSurface::boundary_gap_bound)),
+//! a rail along or across the seam has its nodes found on either side of it: one near the low
+//! end of the parameter, the next near the high end. The line between them runs the long way,
+//! across the whole surface, and no halving brings it back (#25084: a closed section given as
+//! one curve, a rail through its start). A piece whose nodes lie more than half the domain
+//! apart in that direction is taken the short way instead: from its first node to the seam at
+//! one end of the domain, and from the other end on to its second node, the seam reached at the
+//! rail parameter and other surface parameter that fraction of the way along. Each of the two
+//! is a correspondence like any other, so its bound holds for it whatever the seam's gap; the
+//! closure test only steers.
+//!
 //! Deviations: not upstream. No recursion: the intervals wait on a work list ([`on_circle`]'s
 //! pieces too, at most [`MAX_CIRCLE_HALVINGS`] deep and [`MAX_CIRCLE_PIECES`] in all, and
 //! [`meridian_collapse`]'s, at most [`MAX_COLLAPSE_HALVINGS`] deep and
 //! [`MAX_COLLAPSE_PIECES`] in all).
 
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::{Result, SolidError};
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::offset::construction::bernstein::{Bernstein2, Binomials, MAX_DEGREE};
@@ -384,6 +399,98 @@ struct Segment {
     depth: usize,
 }
 
+/// Per direction (u, then v) the ends of the patches' domain where the surface closes on
+/// itself across them: its two boundary curves in that direction within `zone` by
+/// [`boundary_gap_bound`](crate::nurbs::b_spline_surface::BSplineSurface::boundary_gap_bound)
+/// (module docs, "Across a closed surface's seam"). `None` for a direction that does not
+/// close, or a surface with no B-spline form.
+fn seams(k: &Kernel, surf: &Surface, pieces: &[Piece], zone: f64) -> Result<[Option<[f64; 2]>; 2]> {
+    let Some(form) = as_b_spline(k, surf)? else {
+        return Ok([None, None]);
+    };
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for piece in pieces {
+        let [u0, u1, v0, v1] = piece.uv;
+        lo = [lo[0].min(u0), lo[1].min(v0)];
+        hi = [hi[0].max(u1), hi[1].max(v1)];
+    }
+    let closes = |param: SurfParamType| -> Result<bool> {
+        Ok(form
+            .boundary_gap_bound(param)?
+            .is_some_and(|gap| gap <= zone))
+    };
+    let mut out = [None, None];
+    for (i, (slot, param)) in out
+        .iter_mut()
+        .zip([SurfParamType::U, SurfParamType::V])
+        .enumerate()
+    {
+        let (Some(&l), Some(&h)) = (lo.get(i), hi.get(i)) else {
+            continue;
+        };
+        if l < h && closes(param)? {
+            *slot = Some([l, h]);
+        }
+    }
+    Ok(out)
+}
+
+/// `seg` taken the short way across a seam of `seams` (module docs, "Across a closed surface's
+/// seam") where its nodes lie more than half the domain apart in that direction: from its
+/// first node to the seam at one end of the domain, and from the other end on to its second
+/// node, a part of no length left out. `None` where it crosses no seam that way.
+fn across_seam(seg: Segment, seams: &[Option<[f64; 2]>; 2]) -> Option<Vec<Segment>> {
+    for (axis, ends) in seams.iter().enumerate() {
+        let Some([lo, hi]) = *ends else {
+            continue;
+        };
+        let pick = |p: Point2| if axis == 0 { (p.x, p.y) } else { (p.y, p.x) };
+        let put = |along: f64, other: f64| {
+            if axis == 0 {
+                Point2::new(along, other)
+            } else {
+                Point2::new(other, along)
+            }
+        };
+        let ((a, oa), (b, ob)) = (pick(seg.uv0), pick(seg.uv1));
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN node crosses nothing
+        if !(2.0 * (b - a).abs() > hi - lo) {
+            continue;
+        }
+        // the first node's way to its end of the domain, and the second node's from the other
+        let (end_a, end_b, to_seam, from_seam) = if a > b {
+            (hi, lo, (hi - a).max(0.0), (b - lo).max(0.0))
+        } else {
+            (lo, hi, (a - lo).max(0.0), (hi - b).max(0.0))
+        };
+        let sum = to_seam + from_seam;
+        let f = if sum > 0.0 { to_seam / sum } else { 0.0 };
+        let t = seg.t0 + (seg.t1 - seg.t0) * f;
+        let other = oa + (ob - oa) * f;
+        let mut out = Vec::with_capacity(2);
+        if f > 0.0 {
+            out.push(Segment {
+                uv0: seg.uv0,
+                t0: seg.t0,
+                uv1: put(end_a, other),
+                t1: t,
+                depth: seg.depth,
+            });
+        }
+        if f < 1.0 {
+            out.push(Segment {
+                uv0: put(end_b, other),
+                t0: t,
+                uv1: seg.uv1,
+                t1: seg.t1,
+                depth: seg.depth,
+            });
+        }
+        return Some(out);
+    }
+    None
+}
+
 /// `seg` cut where it crosses a knot line of `pieces` or a knot of `rail_knots`, the cut's
 /// crossing coordinate set to the knot itself (so a cut is not cut again); `None` where it
 /// crosses none.
@@ -448,7 +555,8 @@ fn cut(seg: Segment, pieces: &[Piece], rail_knots: &[f64]) -> Option<Vec<Segment
 /// The correspondence starts as the line between them; a piece whose bound is above `tol` is
 /// halved at the rail's middle parameter, its new node the rail's point there found on the
 /// surface (by projection, not trusted: the bound holds for any correspondence), at most
-/// [`MAX_HALVINGS`] times. Returns the largest bound over the pieces.
+/// [`MAX_HALVINGS`] times. A piece whose nodes lie on either side of a closed surface's seam
+/// is taken the short way across it (module docs). Returns the largest bound over the pieces.
 ///
 /// # Errors
 ///
@@ -466,6 +574,7 @@ pub fn span_bound(
     tol: f64,
 ) -> Result<f64> {
     let (pieces, slack) = pieces_about(k, surf, None, p)?;
+    let seams = seams(k, surf, &pieces, k.tolerances.zone_tol_3d)?;
     let bi = Binomials::new();
     let rail_knots = rail.knots();
     let mut worst = 0.0_f64;
@@ -484,6 +593,10 @@ pub fn span_bound(
             return Ok(f64::INFINITY);
         };
         budget = left;
+        if let Some(parts) = across_seam(seg, &seams) {
+            work.extend(parts);
+            continue;
+        }
         if let Some(parts) = cut(seg, &pieces, &rail_knots) {
             work.extend(parts);
             continue;
