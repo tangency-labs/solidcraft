@@ -146,8 +146,8 @@ fn circle_holes_touching_inside_their_edges_mesh() {
 /// does. Today the display mesher refuses both ("triangulation does not follow the boundary") and
 /// fills the face leniently, at 500 nm and at 0.01 and 0.05 too, which `PCBCraft` reports as "could
 /// not produce a complete planar display mesh". Moved by 1 or 2 doubles or by 1e-12 it is refused
-/// as "boundary crosses itself"; moved by 1e-7, or apart or into each other by 1e-12, it meshes.
-/// Fails when it comes out right.
+/// as "boundary crosses itself"; moved by 1e-7, or apart or into each other by 1e-12, it meshes
+/// (tangency-labs/solidcraft#27250). Fails when it comes out right.
 #[test]
 fn circle_holes_touching_a_hair_off_the_same_point_known_failing() {
     let mut passing = Vec::new();

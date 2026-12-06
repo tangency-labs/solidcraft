@@ -1347,7 +1347,8 @@ fn tool_faces_touching_at_a_point_cut_both_whole() {
 
 /// [`touching_square_and_circle`] with the circle starting at pi / 2 (the touch inside its edge)
 /// or at pi (its vertex at the touch): the 2D boolean gives no faces at all, an empty result,
-/// where 12 - 1 - pi / 4 should be left. Fails when it comes out right.
+/// where 12 - 1 - pi / 4 should be left (tangency-labs/solidcraft#27249). Fails when it comes
+/// out right.
 #[test]
 fn tool_faces_touching_at_a_point_cut_nothing_known_failing() {
     all_fixes();
@@ -1374,7 +1375,8 @@ fn tool_faces_touching_at_a_point_cut_nothing_known_failing() {
 /// Today the 2D boolean refuses: "solidcore failed (status 1001)", the kernel's reason
 /// "`boolean::topology_intersector::p1::record`: relating the operands' entities failed: an
 /// entity of the B-rep is related to an entity and was asked for an entity: another entity is
-/// already related to the other one". The left square and the circle alone give an empty result, as in
+/// already related to the other one" (tangency-labs/solidcraft#27249). The left square and the
+/// circle alone give an empty result, as in
 /// [`tool_faces_touching_at_a_point_cut_nothing_known_failing`]. Fails when it comes out right.
 #[test]
 fn tool_faces_touching_at_two_points_refused_known_failing() {
