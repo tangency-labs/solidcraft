@@ -20,6 +20,86 @@ pub enum Refusal {
 /// Source points and triangles over them.
 pub type IndexedFacets = (Vec<[f64; 3]>, Vec<[u32; 3]>);
 
+/// Volume and centroidal inertia of a uniformly filled triangle mesh at unit density.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshMassProperties {
+    /// Enclosed volume, independent of winding.
+    pub volume: f64,
+    /// Center of mass in the input coordinates.
+    pub centroid: [f64; 3],
+    /// Inertia about the center of mass, in the input axes.
+    pub inertia: [[f64; 3]; 3],
+}
+
+/// Integrate over an indexed mesh whose edges each occur once in both directions.
+/// Returns `None` for missing vertices, non-finite results or volume at most 1e-12.
+pub fn closed_mesh_mass_properties<P: Copy + Into<[f64; 3]>>(
+    points: &[P],
+    triangles: &[[u32; 3]],
+) -> Option<MeshMassProperties> {
+    let point = |i: u32| points.get(i as usize).map(|p| Vec3::from((*p).into()));
+    // Using a corner keeps both the tetrahedra and the parallel-axis correction
+    // on the scale of the part, however far it lies from the coordinate origin.
+    let origin = point(triangles.first()?[0])?;
+    let mut edges = std::collections::HashSet::new();
+    let mut six = 0.0;
+    let mut first = Vec3::ZERO;
+    let mut second = [[0.0; 3]; 3];
+    for &[i, j, k] in triangles {
+        for edge in [(i, j), (j, k), (k, i)] {
+            if !edges.insert(edge) {
+                return None;
+            }
+        }
+        let [a, b, c] = [point(i)?, point(j)?, point(k)?].map(|p| p - origin);
+        let det = a.dot(b.cross(c));
+        let sum = a + b + c;
+        six += det;
+        first += sum * det;
+        // Integral of x xᵀ over (0,a,b,c) = det/120 · (Σ p pᵀ + sum sumᵀ).
+        let axes = [
+            [a.x, b.x, c.x, sum.x],
+            [a.y, b.y, c.y, sum.y],
+            [a.z, b.z, c.z, sum.z],
+        ];
+        for (row, v) in second.iter_mut().zip(axes) {
+            for (entry, w) in row.iter_mut().zip(axes) {
+                *entry += det / 120.0 * v.iter().zip(w).map(|(x, y)| x * y).sum::<f64>();
+            }
+        }
+    }
+    let volume = six.abs() / 6.0;
+    if !volume.is_finite()
+        || volume <= 1e-12
+        || edges.iter().any(|&(i, j)| !edges.contains(&(j, i)))
+    {
+        return None;
+    }
+    let local_center = first / (4.0 * six);
+    let c = local_center.to_array();
+    for (row, ci) in second.iter_mut().zip(c) {
+        for (entry, cj) in row.iter_mut().zip(c) {
+            *entry = six.signum() * *entry - volume * ci * cj;
+        }
+    }
+    let [[xx, xy, xz], [_, yy, yz], [_, _, zz]] = second;
+    let inertia = [
+        [yy + zz, -xy, -xz],
+        [-xy, xx + zz, -yz],
+        [-xz, -yz, xx + yy],
+    ];
+    let centroid = (origin + local_center).to_array();
+    centroid
+        .iter()
+        .chain(inertia.iter().flatten())
+        .all(|v| v.is_finite())
+        .then_some(MeshMassProperties {
+            volume,
+            centroid,
+            inertia,
+        })
+}
+
 /// Weld to the first retained corner within `tolerance`, preserving source order.
 /// Unlike transitive coincidence for boundary detection, a discarded point cannot
 /// draw a more distant corner into the group.
@@ -500,6 +580,24 @@ mod tests {
             Mesh::hollow_tube(&[[0.0; 3], [0.0, 0.0, 1.0]], 4.0, 4.0, 8),
             None
         );
+    }
+
+    #[test]
+    fn a_long_thin_tetrahedron_keeps_its_moment_about_its_long_axis() {
+        let length = 1e9;
+        let base = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        let points = [
+            base,
+            base + Vec3::new(length, 0.0, 0.0),
+            base + Vec3::new(0.0, 4.0, 0.0),
+            base + Vec3::new(0.0, 0.0, 6.0),
+        ]
+        .map(Vec3::to_array);
+        let triangles = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let m = closed_mesh_mass_properties(&points, &triangles).unwrap();
+        // Ixx = mass · (Var(y) + Var(z)) for a uniform right tetrahedron.
+        let expected = (length * 4.0 * 6.0 / 6.0) * 3.0 * (16.0 + 36.0) / 80.0;
+        assert!((m.inertia[0][0] - expected).abs() < expected * 1e-12);
     }
 
     #[test]

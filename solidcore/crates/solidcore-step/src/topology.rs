@@ -806,8 +806,9 @@ impl<'b, 'a> Builder<'b, 'a> {
     }
 
     /// The curve of EDGE_CURVE `id`, which the file gives none (`$`), from vertex `vs` to `ve`:
-    /// the intersection of the surfaces of the two faces whose loops use it, traced by the kernel
-    /// from one vertex to the other ([`crate::kernel::intersection_between`], at the solid's
+    /// the intersection of the surfaces of the two faces whose loops use it. A two-edge loop
+    /// can establish the missing arc of a closed conic. Other intersections are traced by the
+    /// kernel from one vertex to the other ([`crate::kernel::intersection_between`], at the solid's
     /// tolerance; the vertices may lie off the surfaces by their own tolerance and by the
     /// file's). Refused, with the cause, where other than two faces use the edge, where a face
     /// has no surface, and where the two surfaces do not meet along the way within the tolerance.
@@ -832,18 +833,108 @@ impl<'b, 'a> Builder<'b, 'a> {
             let (surface, _) = swept::map_surface(&s, &extent, self.asm.tol).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
             surfaces.push(surface);
         }
-        let [sa, sb] = surfaces.as_slice() else { return Err(format!("edge #{id}: its faces' surfaces")) };
+        let [sa, sb] = surfaces.as_slice() else {
+            return Err(format!("edge #{id}: its faces' surfaces"));
+        };
         let tol = self.asm.tol;
         let reach = self.asm.stated.max(tol).max(self.vertex_tolerance(vs)?).max(self.vertex_tolerance(ve)?);
-        let traced = crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?;
-        let (curve, interval) =
-            traced.map_err(|why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})"))?;
+        let across = |why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})");
+        let (curve, interval) = match self.conic_left_by_loops(id, [*fa, *fb], [sa, sb], [ps, pe], reach) {
+            Ok(Some(arc)) => arc,
+            // Not proved: the kernel trace decides, as before.
+            Ok(None) | Err(_) => {
+                crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?.map_err(across)?
+            }
+        };
         let eval = CurveEval::new(&curve).map_err(|m| format!("edge #{id}: {m}"))?;
         let start = eval.point(interval[0]).ok_or_else(|| format!("edge #{id}: no point at {}", interval[0]))?;
-        // The traced curve runs from the edge's start or from its end.
+        // The recovered curve runs from the edge's start or from its end.
         let with_step = start.dist(v3(ps)) <= start.dist(v3(pe));
         self.asm.curves_rebuilt += 1;
         Ok(Mapped { curve, interval, with_step, sense_mismatch: false })
+    }
+
+    /// A plane section of a cone, cylinder or sphere with a two-edge loop can identify the
+    /// missing arc from the other edge's conic. Once the support is proved on both faces, that
+    /// edge occupies its interval exactly. Its complement on the same turn shares only the
+    /// endpoints. No trace order or sample on the conic chooses between them.
+    fn conic_left_by_loops(
+        &mut self,
+        id: u64,
+        faces: [u64; 2],
+        surfaces: [&BSurface; 2],
+        points: [P3; 2],
+        reach: f64,
+    ) -> R<Option<(BCurve, [f64; 2])>> {
+        let plane = |s: &BSurface| matches!(s, BSurface::Plane { .. } | BSurface::PlaneThrough { .. });
+        let round = |s: &BSurface| matches!(s, BSurface::Cone { .. } | BSurface::Cylinder { .. } | BSurface::Sphere { .. });
+        let [a, b] = surfaces;
+        if !(plane(a) && round(b) || plane(b) && round(a)) {
+            return Ok(None);
+        }
+        let ends = |p: &[Param]| -> Option<[u64; 2]> { Some([p.get(1)?.as_ref_id()?, p.get(2)?.as_ref_id()?]) };
+        let vertices = ends(entity(self.ex, id)?.params()).ok_or("missing edge vertices")?;
+        let mut peers: Vec<_> = faces
+            .into_iter()
+            .filter_map(|face| self.ex.get(face))
+            .flat_map(|face| face_edge_loops(self.ex, face))
+            .filter_map(|lp| match lp.as_slice() {
+                [a, b] if *a == id && *b != id => Some(*b),
+                [a, b] if *b == id && *a != id => Some(*a),
+                _ => None,
+            })
+            .collect();
+        peers.sort_unstable();
+        peers.dedup();
+        let unresolved = |id| format!("coverage of the closed intersection by loop edge #{id} could not be proved");
+        let mut selected: Option<(BCurve, [f64; 2])> = None;
+        for peer in peers {
+            let e = entity(self.ex, peer)?;
+            let Some(order) = ends(e.params()) else {
+                continue;
+            };
+            let order_is_forward = order == vertices;
+            let [first, last] = order;
+            if !order_is_forward && [last, first] != vertices {
+                continue;
+            }
+            let Some(curve_id) = e.params().get(3).and_then(Param::as_ref_id) else {
+                return Err(unresolved(peer));
+            };
+            let why = |cause| format!("{}: {cause}", unresolved(peer));
+            let curve = self.edge_geometry(curve_id, 0).map_err(why)?;
+            if !matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. } | Curve::BSpline(_)) {
+                continue;
+            }
+            let [p, q] = points;
+            let (p, q) = if order_is_forward { (p, q) } else { (q, p) };
+            let same_sense = flag(e.params().get(4), "edge same_sense").map_err(why)?;
+            let mapped = map_edge(&curve, p, q, same_sense, false, false, self.asm.tol).map_err(why)?;
+            if !matches!(mapped.curve, BCurve::Circle { .. } | BCurve::Ellipse { .. }) {
+                continue;
+            }
+            let [lo, hi] = mapped.interval;
+            let end = lo + TAU;
+            if !(lo < hi && hi < end) {
+                return Err(unresolved(peer));
+            }
+            let eval = CurveEval::new(&mapped.curve).map_err(why)?;
+            let ends = if mapped.with_step { [p, q] } else { [q, p] };
+            if !mapped.interval.into_iter().zip(ends).all(|(t, p)| eval.point(t).is_some_and(|q| q.dist(v3(p)) <= reach))
+                || !crate::kernel::closed_conic_on_surfaces(&mapped.curve, [lo, end], surfaces, points.map(v3), reach).map_err(why)?
+            {
+                return Err(unresolved(peer));
+            }
+            let free = [hi, end];
+            if let Some((curve, interval)) = &selected {
+                if !matches!(crate::kernel::curves_within(&mapped.curve, free, curve, *interval, self.asm.tol).map_err(why)?, Some(true)) {
+                    return Err(unresolved(peer));
+                }
+            } else {
+                selected = Some((mapped.curve, free));
+            }
+        }
+        Ok(selected)
     }
 
     /// Vertex `v`'s tolerance as read so far.
@@ -868,28 +959,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 if !matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
                     continue;
                 }
-                let bounds = e.params().get(1).and_then(Param::as_list).unwrap_or_default();
-                for bound in bounds.iter().filter_map(Param::as_ref_id) {
-                    let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else { continue };
-                    if lp.name() != "EDGE_LOOP" {
-                        continue;
-                    }
-                    let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
-                    for u in uses.iter().filter_map(Param::as_ref_id) {
-                        // Through nested ORIENTED_EDGEs to the EDGE_CURVE.
-                        let mut edge = u;
-                        for _ in 0..=MAX_NESTING {
-                            match ex.get(edge) {
-                                Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
-                                    Some(inner) => edge = inner,
-                                    None => break,
-                                },
-                                _ => break,
-                            }
-                        }
-                        if curveless.contains(&edge) {
-                            index.entry(edge).or_default().push(face);
-                        }
+                for edge in face_edge_loops(ex, e).into_iter().flatten() {
+                    if curveless.contains(&edge) {
+                        index.entry(edge).or_default().push(face);
                     }
                 }
             }
@@ -2035,6 +2107,38 @@ pub(crate) fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve>
         Curve::Replica { parent, transform } => replicate(&replicate(parent, transform, depth + 1)?, t, depth + 1)?,
         Curve::OffsetCurve3d { .. } => return Err(unsupported("a CURVE_REPLICA of an OFFSET_CURVE_3D")),
     })
+}
+
+/// The entities the EDGE_LOOPs of face entity `face` (an ADVANCED_FACE or FACE_SURFACE) use,
+/// through nested ORIENTED_EDGEs and SEAM_EDGEs to the EDGE_CURVE, in loop order.
+fn face_edge_loops(ex: &Exchange, face: &Entity) -> Vec<Vec<u64>> {
+    let mut out = Vec::new();
+    let bounds = face.params().get(1).and_then(Param::as_list).unwrap_or_default();
+    for bound in bounds.iter().filter_map(Param::as_ref_id) {
+        let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else {
+            continue;
+        };
+        if lp.name() != "EDGE_LOOP" {
+            continue;
+        }
+        let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
+        let mut edges = Vec::new();
+        for u in uses.iter().filter_map(Param::as_ref_id) {
+            let mut edge = u;
+            for _ in 0..=MAX_NESTING {
+                match ex.get(edge) {
+                    Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
+                        Some(inner) => edge = inner,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            edges.push(edge);
+        }
+        out.push(edges);
+    }
+    out
 }
 
 /// An edge on its schema curve.

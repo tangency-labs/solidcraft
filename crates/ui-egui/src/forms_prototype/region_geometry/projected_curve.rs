@@ -5,6 +5,20 @@ use crate::selection::BoxSel;
 use solidcraft_engine::geom::bspline::HPoint;
 use solidcraft_kernel::api::record::Vec3;
 
+use solidcraft_kernel::services::forms_view_queries::native_face::{
+    self as exact, RegionBoundary, contains, segment_touches_box, visibility_outside,
+};
+impl RegionBoundary for BoxSel {
+    fn crossing(&self) -> bool {
+        self.crossing
+    }
+    fn rect_bounds(&self) -> [f64; 4] {
+        [self.rect.min.x, self.rect.min.y, self.rect.max.x, self.rect.max.y].map(f64::from)
+    }
+    fn vertices(&self) -> impl ExactSizeIterator<Item = [f64; 2]> + Clone {
+        self.lasso.iter().map(|p| [f64::from(p.x), f64::from(p.y)])
+    }
+}
 const MAX_CONTROLS: usize = 33;
 const MAX_DEPTH: usize = 24;
 const UNCERTAIN_SIZE: f64 = 0.25;
@@ -16,40 +30,7 @@ pub(super) fn project_controls(
     proj: &crate::viewport::Proj,
     controls: &[solidcraft_engine::geom::bspline::HPoint],
 ) -> Result<Option<Vec<[f64; 3]>>, &'static str> {
-    if controls.len() < 2
-        || controls.len() > MAX_CONTROLS
-        || controls.iter().any(|p| !p.is_finite() || p.w < f64::MIN_POSITIVE)
-        || !proj.rect.is_finite()
-        || proj.rect.width() <= 0.0
-        || proj.rect.height() <= 0.0
-    {
-        return Err("invalid Form curve projection input");
-    }
-    let mut result = Vec::with_capacity(controls.len());
-    let mut front = 0;
-    for p in controls {
-        let world = [p.x, p.y, p.z, p.w];
-        let clip: [f64; 4] = std::array::from_fn(|row| (0..4).map(|column| proj.vp.0[column][row] * world[column]).sum());
-        if clip.iter().any(|v| !v.is_finite()) {
-            return Err("Form curve projection overflowed");
-        }
-        front += usize::from(clip[3] > 1e-9 * p.w);
-        result.push([
-            f64::from(proj.rect.left()) * clip[3] + (clip[0] + clip[3]) * f64::from(proj.rect.width()) * 0.5,
-            f64::from(proj.rect.top()) * clip[3] + (clip[3] - clip[1]) * f64::from(proj.rect.height()) * 0.5,
-            clip[3],
-        ]);
-    }
-    if front == 0 {
-        return Ok(None);
-    }
-    if front != controls.len() {
-        return Err("the Form selection crosses the camera near plane; rotate or zoom out");
-    }
-    if result.iter().flatten().any(|v| !v.is_finite()) {
-        return Err("Form curve projection overflowed");
-    }
-    Ok(Some(result))
+    exact::project_hull(&super::super::curves::projection(proj), controls.iter().map(|p| [p.x, p.y, p.z, p.w]))
 }
 
 /// Controls are `(screen_x * w, screen_y * w, w)` after homogeneous projection.
@@ -132,48 +113,6 @@ fn classify(region: &BoxSel, controls: &[[f64; 3]], remaining: &mut usize, depth
         return b;
     }
     a.and(b)
-}
-
-fn contains(region: &BoxSel, p: [f64; 2]) -> bool {
-    if p.iter().any(|v| !v.is_finite()) {
-        return false;
-    }
-    let r = region.rect;
-    if p[0] < f64::from(r.min.x) || p[1] < f64::from(r.min.y) || p[0] > f64::from(r.max.x) || p[1] > f64::from(r.max.y) {
-        return false;
-    }
-    if !region.is_lasso() {
-        return true;
-    }
-    let mut inside = false;
-    for (a, b) in region.lasso.iter().zip(region.lasso.iter().cycle().skip(1)).take(region.lasso.len()) {
-        let (a, b) = ([f64::from(a.x), f64::from(a.y)], [f64::from(b.x), f64::from(b.y)]);
-        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
-            inside = !inside;
-        }
-    }
-    inside
-}
-
-fn segment_touches_box(a: [f64; 2], b: [f64; 2], r: [f64; 4]) -> bool {
-    let d = [b[0] - a[0], b[1] - a[1]];
-    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
-    for axis in 0..2 {
-        if d[axis] == 0.0 {
-            if a[axis] < r[axis] || a[axis] > r[axis + 2] {
-                return false;
-            }
-        } else {
-            let x = (r[axis] - a[axis]) / d[axis];
-            let y = (r[axis + 2] - a[axis]) / d[axis];
-            lo = lo.max(x.min(y));
-            hi = hi.min(x.max(y));
-            if lo > hi {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn split(controls: &[[f64; 3]]) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
@@ -357,31 +296,6 @@ pub(super) fn validate_visibility_region(region: &BoxSel, remaining: &mut usize)
 fn visibility_spend(remaining: &mut usize, work: usize) -> Result<(), String> {
     *remaining = remaining.checked_sub(work).ok_or("Form visibility exceeded its shared work budget")?;
     Ok(())
-}
-/// The rectangle encloses the complete projected image. No polygon boundary in
-/// that connected rectangle makes membership constant; an outside probe then
-/// proves that the whole image misses even a concave or self-intersecting lasso.
-pub(super) fn visibility_outside(region: &BoxSel, bounds: [f64; 4]) -> bool {
-    if bounds.iter().any(|value| !value.is_finite()) || bounds[0] > bounds[2] || bounds[1] > bounds[3] {
-        return false;
-    }
-    let rect = [f64::from(region.rect.min.x), f64::from(region.rect.min.y), f64::from(region.rect.max.x), f64::from(region.rect.max.y)];
-    if bounds[2] < rect[0] || bounds[3] < rect[1] || bounds[0] > rect[2] || bounds[1] > rect[3] {
-        return true;
-    }
-    if !region.is_lasso() {
-        return false;
-    }
-    // Probe the intersection with rect, so a caller's conservative rect need
-    // not exactly equal the lasso's bounds.
-    let probe = [bounds[0].max(rect[0]), bounds[1].max(rect[1])];
-    !contains(region, probe)
-        && region
-            .lasso
-            .iter()
-            .zip(region.lasso.iter().cycle().skip(1))
-            .take(region.lasso.len())
-            .all(|(a, b)| !segment_touches_box([f64::from(a.x), f64::from(a.y)], [f64::from(b.x), f64::from(b.y)], bounds))
 }
 fn split_world(
     controls: &[solidcraft_engine::geom::bspline::HPoint],

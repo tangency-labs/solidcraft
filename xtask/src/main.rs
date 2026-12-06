@@ -8,6 +8,7 @@ mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod document_icons;
 mod drawing_corpus;
 mod drawing_standards;
 mod external_corpus;
@@ -19,6 +20,7 @@ mod kernel_cases;
 mod kernel_corpus;
 mod kernel_coupling;
 mod kernel_ladder;
+mod kernel_perf;
 mod known_failing;
 mod layers;
 mod licences;
@@ -69,6 +71,8 @@ commands:
   package-includes check compile-time includes stay inside their package
   assets          check that every non-code asset file is attributed in ATTRIBUTION.md
   app-icons       regenerate shared app-icon exports for Linux, FreeBSD and Windows
+  document-icons  regenerate the Part, Assembly, Drawing and Drawing Template file icons' exports
+                  (Linux, FreeBSD, Windows, macOS) from assets/icons/documents/source
   icons           validate UI icon standards, discovery and review-tool behavior (Python 3.11+)
   plugin-examples [--run]
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
@@ -89,7 +93,7 @@ commands:
                   replay the reference tests (tests/oracle/*/recipe.json), compare with each
                   case's expected.json and write docs/oracle.md (--cli: a solidcraft-cli
                   already built, instead of cargo run --release)
-  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR]
+  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]]
                   the kernel regression rig: run every case in tests/kernel-cases/<area>/<id>/ on
                   solidcore (one process each, killed after --timeout, default 180 s), grade it against
                   the case's own answer and write docs/kernel-cases.md; DIR (default
@@ -114,6 +118,17 @@ commands:
                   kernel operations, operand records, fix set and expected values in
                   DIR/<area>/<case>.json and DIR/manifest.json, every case not expressible as
                   kernel input listed with its reasons; with --ladder too
+                  --base-cli BIN: the speed and quality gate too (#26304): every case also runs on
+                  BIN, the base's build (needs --cli), and the run fails on a case this build makes
+                  dramatically slower (over 2x and 0.25 s, confirmed by more runs) or worse (2x the
+                  kernel calls, an open or 2x denser mesh, 2x the faces); results in DIR/perf.json;
+                  --accepted-base FILE: the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, whose
+                  lines are history (only this change's new lines accept a slowdown); with --ladder too
+  perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
+                  the speed and quality gate before pushing, as CI runs it: the rig areas this change
+                  reaches (CI's plan, from the files changed since REF, default upstream/main), and the
+                  ladder, on this tree's CLI and the base's (built in target/perf-base, kept for an
+                  incremental build next time); fails on a case dramatically slower or worse
   known-failing --junit PATH... [--nextest-exit CODE] [--list FILE] [--quarantine FILE]
                   grade a nextest run's junit report (a file, or every .xml under a directory)
                   against the tests known to fail today on the default kernel,
@@ -247,11 +262,13 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
+        Some("document-icons") => document_icons::run(&root()),
         Some("features") => features::run(&root()),
         Some("python") => python::run(&root(), &rest),
         Some("typescript") => typescript::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
         Some("kernel-cases") => kernel_cases::run(&rest),
+        Some("perf") => kernel_perf::run_local(&rest),
         Some("known-failing") => known_failing::run(&root(), &rest),
         Some("oracle") => cmd_oracle(rest.iter().position(|a| *a == "--cli").and_then(|i| rest.get(i + 1)).copied()),
         Some("action-matrix") => {

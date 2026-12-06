@@ -1,0 +1,47 @@
+{
+  "en": {
+    "import_options.names_help": "What imported bodies are named after: the solid, the part that holds it, or the assembly occurrence.",
+    "import_options.split_to_files_help": "Write each part once as a SolidCraft file and each assembly as a design that links its children.",
+    "import_options.structure_help": "Each linked assembly keeps its components inside the link. Off: one component holds all of its bodies."
+  },
+  "pl": {
+    "import_options.names_help": "Od czego biorą nazwy importowane bryły: od bryły, od części, która ją zawiera, albo od wystąpienia w złożeniu.",
+    "import_options.split_to_files_help": "Zapisz każdą część raz jako plik SolidCraft, a każde złożenie jako projekt z linkami do dzieci.",
+    "import_options.structure_help": "Każde linkowane złożenie zachowuje swoje komponenty wewnątrz linku. Wyłączone: jeden komponent trzyma wszystkie jego bryły."
+  },
+  "de": {
+    "import_options.names_help": "Wonach importierte Körper benannt werden: der Körper, das Teil, das ihn enthält, oder die Baugruppeninstanz.",
+    "import_options.split_to_files_help": "Jedes Teil einmal als SolidCraft-Datei speichern und jede Baugruppe als Konstruktion, die ihre Kinder verknüpft.",
+    "import_options.structure_help": "Jede verknüpfte Baugruppe behält ihre Komponenten im Link. Aus: eine Komponente enthält alle Körper."
+  },
+  "ar": {
+    "import_options.names_help": "ممّا تُسمّى الأجسام المستوردة: الجسم، أو الجزء الذي يحويه، أو مثيل التجميعة.",
+    "import_options.split_to_files_help": "اكتب كل جزء مرة كملف SolidCraft وكل تجميعة كتصميم يربط أبناءه.",
+    "import_options.structure_help": "كل تجميعة مرتبطة تحتفظ بمكوّناتها داخل الرابط. معطلاً: مكوّن واحد يحمل كل أجسامها."
+  },
+  "he": {
+    "import_options.names_help": "על שם מה נקראים הגופים המיובאים: הגוף, החלק שמכיל אותו, או המופע בהרכבה.",
+    "import_options.split_to_files_help": "שמור כל חלק פעם אחת כקובץ SolidCraft וכל הרכבה כתכן שמקשר את ילדיו.",
+    "import_options.structure_help": "כל הרכבה מקושרת שומרת את הרכיבים שלה בתוך הקישור. כבוי: רכיב אחד מחזיק את כל הגופים שלה."
+  },
+  "ja": {
+    "import_options.names_help": "インポートしたボディの名前の元: ソリッド、それを含む部品、またはアセンブリのオカレンス。",
+    "import_options.split_to_files_help": "各部品を SolidCraft ファイルとして一度書き出し、各アセンブリを子をリンクするデザインとして書き出します。",
+    "import_options.structure_help": "リンクされた各アセンブリはコンポーネントをリンク内に保持します。オフの場合、1 つのコンポーネントがすべてのボディを持ちます。"
+  },
+  "ko": {
+    "import_options.names_help": "가져온 바디의 이름 기준: 솔리드, 그것을 담은 부품, 또는 어셈블리 인스턴스.",
+    "import_options.split_to_files_help": "각 부품을 SolidCraft 파일로 한 번 쓰고, 각 어셈블리를 자식을 링크하는 디자인으로 씁니다.",
+    "import_options.structure_help": "링크된 각 어셈블리는 구성 요소를 링크 안에 유지합니다. 끄면 한 구성 요소가 모든 바디를 가집니다."
+  },
+  "vi": {
+    "import_options.names_help": "Thân được nhập lấy tên theo: khối đặc, chi tiết chứa nó, hoặc lần xuất hiện trong cụm lắp.",
+    "import_options.split_to_files_help": "Ghi mỗi chi tiết một lần thành tệp SolidCraft và mỗi cụm lắp thành thiết kế liên kết các con.",
+    "import_options.structure_help": "Mỗi cụm lắp được liên kết giữ các cụm chi tiết bên trong liên kết. Tắt: một cụm chi tiết giữ mọi thân của nó."
+  },
+  "zh": {
+    "import_options.names_help": "导入实体的命名依据：实体本身、包含它的零件，或装配中的实例。",
+    "import_options.split_to_files_help": "每个零件写一次为 SolidCraft 文件，每个装配写为链接其子项的设计。",
+    "import_options.structure_help": "每个链接装配在链接内保留其组件。关闭时：一个组件容纳其全部实体。"
+  }
+}
