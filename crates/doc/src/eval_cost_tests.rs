@@ -1154,6 +1154,105 @@ fn add_imported_part(doc: &mut Document, part_name: &str, body_name: &str, origi
     (comp, id)
 }
 
+/// Past the naming depth limit (a model whose bodies were named through more than
+/// [`crate::naming::MAX_DEPTH`] features, as a large design's are by the end of its timeline), an
+/// edit that changes the design's components reads no import's file ahead when the import's change
+/// is kept: the key it is read ahead by holds the naming depth, as the key it is replayed by does.
+/// (Deleting a part of a design of 2,300 features read every later STEP import ahead, and the
+/// timeline then replayed each one.)
+#[test]
+fn imports_past_the_naming_limit_are_not_read_ahead_for_nothing() {
+    let mut doc = Document::new("past the naming limit");
+    // Each block's body is named one feature deeper than the deepest before it.
+    for i in 0..crate::naming::MAX_DEPTH {
+        block(&mut doc, &format!("Spacer{i}"), Vec3::new(0.0, -20.0 - 3.0 * i as f64, 0.0), [2.0, 2.0, 2.0]);
+    }
+    let (comp_a, _) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(initial.imports_read, 3, "{initial:?}");
+    let before_b = &model.results[model.results.len() - 3].state;
+    assert!(crate::naming::past_limit(before_b), "the imports stand past the naming limit");
+
+    // PartA goes: the design's components change, so nothing is taken as the last evaluation left
+    // it, and PartB and PartC replay their kept changes without their files being read again.
+    doc.remove_component_tree(comp_a).unwrap();
+    // Two cores at least, so the work ahead of the timeline runs on any machine.
+    let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.imports_read, 0, "PartB and PartC replay: {work:?}");
+    assert_eq!(work.imports_prefetched, 0, "and are not read ahead for nothing: {work:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
+/// Inserting a STEP file past the naming limit, as `file.insert_step` does: the import is added and
+/// read, then its body is given its component, which changes the design's body-to-component
+/// overrides, so the next evaluation takes nothing as the last one left it. Every import, the new
+/// one too, then replays its kept change, and no file is read ahead for nothing. (Each STEP insert
+/// into a design of some 2,300 features took 3 to 4.5 minutes.)
+#[test]
+fn an_insert_past_the_naming_limit_reads_no_import_ahead() {
+    let mut doc = Document::new("insert past the naming limit");
+    for i in 0..crate::naming::MAX_DEPTH {
+        block(&mut doc, &format!("Spacer{i}"), Vec3::new(0.0, -20.0 - 3.0 * i as f64, 0.0), [2.0, 2.0, 2.0]);
+    }
+    add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+
+    let (comp_d, _) = add_imported_part(&mut doc, "PartD", "BlockD", 60.0, 10.0);
+    let added = counted(|| model.evaluate(&doc));
+    assert_eq!(added.imports_read, 1, "only PartD's file is read: {added:?}");
+    assert!(crate::naming::past_limit(&model.results[model.results.len() - 2].state), "PartD stands past the naming limit");
+
+    doc.body_components.insert("BlockD".into(), comp_d);
+    // Two cores at least, so the work ahead of the timeline runs on any machine.
+    let placed = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(placed.imports_read, 0, "every import replays its kept change: {placed:?}");
+    assert_eq!(placed.imports_prefetched, 0, "and none is read ahead for nothing: {placed:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
+/// An import's change is held for its feature, outside the bounded changes, and the read-ahead
+/// finds it there: deleting a part before two imports reads neither file ahead. (It read both on
+/// other threads and waited for them, and the timeline then replayed each held change.)
+#[test]
+fn an_import_held_for_its_feature_is_not_read_ahead() {
+    let mut doc = Document::new("held imports");
+    let (comp_a, _) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(initial.imports_read, 3, "{initial:?}");
+    assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 3, "each import is held for its feature");
+
+    // PartA goes: PartB and PartC move up the timeline, so neither is taken as the last evaluation
+    // left it, and both replay their held changes without their files being read again.
+    doc.remove_component_tree(comp_a).unwrap();
+    // Two cores at least, so the work ahead of the timeline runs on any machine.
+    let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.imports_read, 0, "PartB and PartC replay: {work:?}");
+    assert_eq!(work.imports_prefetched, 0, "and are not read ahead for nothing: {work:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
 /// Snapshot of a model's bodies (name, cache key, owning component, quantized volume, face names)
 /// and threads for verifying cached replay matches fresh evaluation identically.
 fn import_snapshot(model: &Model) -> (Vec<(String, u64, u64, i64, Vec<String>)>, Vec<ThreadInfo>) {
