@@ -636,4 +636,13 @@ fn hindi_and_indic_conjuncts_shape_with_harfrust() {
         );
         assert_ne!(got, raw, "{family}: {sample} must not be laid out codepoint-by-codepoint");
     }
+
+    // Mixed Latin + Devanagari must still shape the Devanagari piece with its own script.
+    let mixed = m.laid_out("abc क्षि", k);
+    let pure_dev = m.laid_out("क्षि", k);
+    assert_eq!(
+        mixed.glyphs.len(),
+        "abc ".chars().count() + pure_dev.glyphs.len(),
+        "{family}: mixed-script Latin prefix must not disable Devanagari shaping"
+    );
 }
