@@ -68,6 +68,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-sheet-metal", Class::Layer(1)),
     ("feature-cam", Class::Layer(1)),
     ("feature-cell-grid", Class::Layer(1)),
+    ("feature-contact", Class::Layer(1)),
     ("feature-drawing", Class::Layer(1)),
     ("feature-fabrication", Class::Layer(1)),
     ("feature-frames", Class::Layer(1)),
@@ -78,7 +79,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-plastic", Class::Layer(1)),
     // Stretch (#20512): a part made longer, wider or taller, its details kept their size
     ("feature-stretch", Class::Layer(1)),
-    // weld symbols and their drawing, on geom's shapes
+    // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
     // the older wrapper over solidcore, which the adapter still calls for the families not yet on solidcore-ops
     ("smlib", Class::Layer(1)),
@@ -167,6 +168,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["io", "exchange"],
     &["cadmpeg", "io"],
     &["kernel", "feature-cell-grid"],
+    &["kernel", "feature-contact"],
     &["kernel", "feature-fabrication"],
     &["kernel", "feature-frames"],
     &["kernel", "feature-holes"],
@@ -175,6 +177,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-shaft-spline"],
     &["kernel", "feature-sheet-metal"],
     &["kernel", "feature-stretch"],
+    &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
 ];

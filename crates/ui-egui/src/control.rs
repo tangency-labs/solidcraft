@@ -970,7 +970,8 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         };
     }
     let in_chat_turn = req.chat_turn.is_some();
-    if scope.is_none() && level.is_none() {
+    let strip_document = !req.method.starts_with("assistant.") && req.params.get("document").is_some();
+    if scope.is_none() && level.is_none() && !strip_document {
         return dispatch(app, ctx, &req.method, &req.params, in_chat_turn);
     }
     let mut p = req.params.clone();
@@ -979,6 +980,9 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         o.remove("design_folders");
         o.remove("allow_open_design");
         o.remove("param_check");
+        if strip_document {
+            o.remove("document");
+        }
     }
     let run = |app: &mut SolveApp| match level {
         Some(level) => dispatch_checked(app, ctx, &req.method, &p, level, in_chat_turn),
@@ -2330,14 +2334,19 @@ pub(crate) fn handle_background_slot(
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
-    let chat = shared_chat.unwrap_or(agent_chat);
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
-    let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+    let reply = if req.chat_turn.is_some() {
+        let chat = shared_chat.unwrap_or(agent_chat);
+        let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+            handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
+        });
+        chat.clear_model_changes();
+        reply
+    } else {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
-    });
-    chat.clear_model_changes();
+    };
     session.set_background_checks(background);
     reply
 }
@@ -2359,7 +2368,8 @@ fn handle_background_request(
         Err(e) => return outcome_value(err(e)),
     };
     let p_owned;
-    let p = if scope.is_none() && level.is_none() {
+    let strip_document = !req.method.starts_with("assistant.") && req.params.get("document").is_some();
+    let p = if scope.is_none() && level.is_none() && !strip_document {
         &req.params
     } else {
         let mut p = req.params.clone();
@@ -2368,6 +2378,9 @@ fn handle_background_request(
             o.remove("design_folders");
             o.remove("allow_open_design");
             o.remove("param_check");
+            if strip_document {
+                o.remove("document");
+            }
         }
         p_owned = p;
         &p_owned

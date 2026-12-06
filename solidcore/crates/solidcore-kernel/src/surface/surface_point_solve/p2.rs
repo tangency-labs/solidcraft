@@ -1021,6 +1021,16 @@ impl SurfPtGlobalSolver<'_> {
     ) -> Result<SolutionArray<O>> {
         // We have to enable out-of-bounds evaluations.  Otherwise, the evaluators
         // will silently clamp, leading to wrong answers.
+        Ok(self.solve_with_omitted(k, surface_obj)?.0)
+    }
+
+    /// The same solve, also retaining its candidate when the target culls it. A caller
+    /// that requires a certified omission can keep this candidate without solving again.
+    pub(crate) fn solve_with_omitted<O: SolutionObject>(
+        &mut self,
+        k: &Kernel,
+        surface_obj: Option<O>,
+    ) -> Result<(SolutionArray<O>, Option<Solution<O>>)> {
         with_out_of_bounds_enabled_in_place(self.base.surface(), || self.solve_body(k, surface_obj))
     }
 
@@ -1029,7 +1039,7 @@ impl SurfPtGlobalSolver<'_> {
         &mut self,
         k: &Kernel,
         surface_obj: Option<O>,
-    ) -> Result<SolutionArray<O>> {
+    ) -> Result<(SolutionArray<O>, Option<Solution<O>>)> {
         self.set_dropped_beyond_target(false);
         let mut solutions = SolutionArray::new();
 
@@ -1073,7 +1083,7 @@ impl SurfPtGlobalSolver<'_> {
                     .target_distance()
                     .is_some_and(|target| distance + self.base.loose_tol() < target.abs())
                 {
-                    return Ok(solutions);
+                    return Ok((solutions, None));
                 }
                 let mut sol = Solution::new();
                 sol.solution_type = SolutionType::SingleValue;
@@ -1085,7 +1095,7 @@ impl SurfPtGlobalSolver<'_> {
                 sol.start.solution_value = distance;
                 solutions.add(&sol);
             }
-            return Ok(solutions);
+            return Ok((solutions, None));
         }
 
         // First find a rough guess.
@@ -1297,6 +1307,7 @@ impl SurfPtGlobalSolver<'_> {
         // on it would drop answers the farther candidates honour; the kernel sends
         // a maximise to the tree solve, which bounds every candidate. The tree solve
         // culls only a minimum and a maximum by it.
+        let mut omitted = None;
         if found_answer {
             if let Some(target) = self.base.target_distance() {
                 let value = sol.start.solution_value;
@@ -1309,6 +1320,7 @@ impl SurfPtGlobalSolver<'_> {
                 };
                 if !better && far {
                     found_answer = false;
+                    omitted = Some(sol);
                     self.set_dropped_beyond_target(true);
                 }
             }
@@ -1320,7 +1332,7 @@ impl SurfPtGlobalSolver<'_> {
             solutions = self.check_seams(k, self.base.tight_tol(), &sol, surface_obj)?;
         }
 
-        Ok(solutions)
+        Ok((solutions, omitted))
     }
 }
 
