@@ -1164,7 +1164,8 @@ impl OffscreenFrames {
 #[cfg(test)]
 mod tests {
     /// #26214: a background picture the operating system has no thread to read is reported like
-    /// one that can't be read, in the same frame. Started with `std::thread::spawn`, it ended the app.
+    /// one that can't be read, in the same frame, and only once. Started with `std::thread::spawn`, it
+    /// ended the app.
     #[test]
     fn a_background_picture_without_a_thread_reads_as_unreadable() {
         let mut app = crate::SolveApp::new(Default::default(), Default::default());
@@ -1174,6 +1175,11 @@ mod tests {
         crate::worker::refused(|| super::paint_background_picture(&mut app, &painter, egui::Rect::EVERYTHING));
         let Some((text, _, error)) = &app.status else { panic!("no status: the failure went unreported") };
         assert!(*error && text.contains("failed to spawn thread"), "{text}");
+        // The next frame keeps that picture: no other thread is asked for, and nothing is reported
+        // again (a second refusal would say so a second time).
+        app.status = None;
+        crate::worker::refused(|| super::paint_background_picture(&mut app, &painter, egui::Rect::EVERYTHING));
+        assert_eq!(app.status, None, "a later frame asked for another thread");
     }
 
     /// The web app drew its scene at 1x whatever Graphics said (#11622). It now takes its sample
