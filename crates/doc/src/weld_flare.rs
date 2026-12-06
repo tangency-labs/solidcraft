@@ -98,9 +98,6 @@ type Result<T> = std::result::Result<T, FlareRefusal>;
 /// The half-thickness of the slab the plate under a flare-bevel's strip is read with, as a part
 /// of the rod's radius: thinner than any plate a rod lies on.
 const SKIN: f64 = 0.01;
-/// How much of that slab's lower half may be missing from the plate, as a part of it: the
-/// kernel's volume rounding, far below a hole or an edge under the strip.
-const UNDER_SHORT: f64 = 1e-4;
 
 /// One flare channel's bead.
 #[derive(Debug)]
@@ -182,24 +179,25 @@ pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 
     // the side picked: where the rod's point lies across the line of contact
     let s = side_of(affine::distance_along(origin, x, rod_at), zone)?;
     // the plate under the whole strip from the line of contact to the toe, all along the rod: a
-    // slab over that strip, `SKIN` of the rod's radius above and below the plate's face, is in the
-    // plate for its lower half only where nothing is missing (an end, an edge, a hole)
+    // slab over that strip, `SKIN` of the rod's radius above and below the plate's face, meets
+    // the plate in exactly its lower half (the same faces, the same box) only where nothing is
+    // missing; an end, an edge or a hole of any size under the strip adds faces or moves the box
     let d = r * SKIN;
     let [lo, hi] = if s > 0.0 { [0.0, r] } else { [-r, 0.0] };
-    let strip = Region2 {
-        outer: Loop2 {
-            segs: vec![
-                Seg2::Line { a: Vec2::new(lo, -d), b: Vec2::new(hi, -d) },
-                Seg2::Line { a: Vec2::new(hi, -d), b: Vec2::new(hi, d) },
-                Seg2::Line { a: Vec2::new(hi, d), b: Vec2::new(lo, d) },
-                Seg2::Line { a: Vec2::new(lo, d), b: Vec2::new(lo, -d) },
-            ],
-        },
-        holes: Vec::new(),
+    let strip = |top: f64| {
+        let corners = [Vec2::new(lo, -d), Vec2::new(hi, -d), Vec2::new(hi, top), Vec2::new(lo, top)];
+        let segs = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
+        extrude_planar_regions(&frame, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, length)
     };
-    let slab = extrude_planar_regions(&frame, std::slice::from_ref(&strip), 0.0, length)?;
-    let under = boolean(plate, &slab, BoolOp::Intersect)?.and_then(|b| b.volume_at(0.0)).unwrap_or(0.0);
-    if under < r * d * length * (1.0 - UNDER_SHORT) {
+    let (slab, lower) = (strip(d)?, strip(0.0)?);
+    let Some(under) = boolean(plate, &slab, BoolOp::Intersect)? else {
+        return Err(FlareRefusal::PlateShort);
+    };
+    let (got, want) = (under.exact_bounds()?, lower.exact_bounds()?);
+    let same_box = [(got.min, want.min), (got.max, want.max)]
+        .iter()
+        .all(|(g, w)| (g.x - w.x).abs() <= zone && (g.y - w.y).abs() <= zone && (g.z - w.z).abs() <= zone);
+    if under.face_count() != lower.face_count() || !same_box {
         return Err(FlareRefusal::PlateShort);
     }
     // in the section the plate's face is y = 0 and the rod the circle about (0, r); the plate's
@@ -392,8 +390,8 @@ mod tests {
     }
 
     /// CodeRabbit on #27469: a hole through the plate under the bead's strip between the rod's
-    /// ends and middle (at x = 30, y 30.5 to 34.5) refuses the +y side, and the −y side, whose
-    /// plate is whole, still builds. A point on the rod's rim (its side and its end both within
+    /// ends and middle (at x = 30, y 30.5 to 34.5), and a pinhole of radius 0.1 on the toe line,
+    /// each refuse the +y side, and the −y side, whose plate is whole, still builds. A point on the rod's rim (its side and its end both within
     /// reach) reads the side. Half a bar (its side trimmed at its axis) is not a round.
     #[test]
     fn a_hole_under_the_bead_half_a_bar_and_a_pick_on_a_rim_are_read_right() {
@@ -402,6 +400,12 @@ mod tests {
         let holed = boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
         assert_eq!(rod_on_plate(&rod, PLUS_Y, &holed, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::PlateShort);
         rod_on_plate(&rod, MINUS_Y, &holed, ON_PLATE, &FLUSH).unwrap();
+        // a pinhole of radius 0.1 on the toe line (x = 30, y = 35): no part of the strip may be
+        // missing, however small
+        let pin = cylinder(Vec3::new(30.0, 35.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 0.1, 12.0).unwrap();
+        let pinholed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(rod_on_plate(&rod, PLUS_Y, &pinholed, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::PlateShort);
+        rod_on_plate(&rod, MINUS_Y, &pinholed, ON_PLATE, &FLUSH).unwrap();
         let rim = rod_on_plate(&rod, [10.0, 35.0, 15.0], &plate, ON_PLATE, &FLUSH).unwrap();
         close(rim.body.volume_at(1e-9).unwrap(), 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 80.0, "picked on the rim");
         let top_half = box_solid(Vec3::new(0.0, 0.0, 15.0), Vec3::new(100.0, 60.0, 30.0)).unwrap();
