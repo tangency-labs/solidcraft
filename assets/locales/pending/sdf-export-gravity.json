@@ -1,0 +1,6 @@
+{
+  "en": {
+    "sdf_export.gravity": "Gravity on the links",
+    "sdf_export.gravity_help": "Off by default: Gazebo leaves each link where its joints hold it. Tick it for a model whose parts fall and settle under gravity."
+  }
+}
