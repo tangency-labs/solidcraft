@@ -604,6 +604,7 @@ impl Writer {
                 solidcraft_kernel::FilletTurn::Mitre => "mitre",
                 solidcraft_kernel::FilletTurn::Swept => "swept",
                 solidcraft_kernel::FilletTurn::Auto => "auto",
+                solidcraft_kernel::FilletTurn::MitreFirst => "mitre_first",
             };
             self.rounds.push(json!({"body": of, "before": i, "edges": edges, "turn": turn}));
             if !new {
@@ -1354,6 +1355,7 @@ impl SavedModel {
                     Some("mitre") => solidcraft_kernel::FilletTurn::Mitre,
                     Some("swept") => solidcraft_kernel::FilletTurn::Swept,
                     Some("auto") => solidcraft_kernel::FilletTurn::Auto,
+                    Some("mitre_first") => solidcraft_kernel::FilletTurn::MitreFirst,
                     _ => return Err(refused()),
                 },
             };
@@ -1681,6 +1683,7 @@ impl Model {
                 unkept: false,
                 unkept_error: false,
                 state: state.clone(),
+                unchecked: None,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -1875,6 +1878,7 @@ impl Model {
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
+                unchecked: None,
             };
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
             // and pieces of split lines included, needs reevaluation for trims. Path bodies
@@ -2079,6 +2083,7 @@ fn cache_adopted_result(
         lost_projections: None,
         ms: r.ms,
         state: r.state.clone(),
+        unchecked: None,
     };
     // And what it changed, by what it read, as an evaluation keeps it: the first edit
     // after opening then evaluates only the features that read what the edit changed,
@@ -2208,7 +2213,8 @@ mod tests {
         let st = model.state();
         let orig = st.bodies.first().expect("filleted block");
         let (_, orig_edges, orig_turn) = orig.body.rounds().expect("rounds recorded on filleted body");
-        assert_eq!(orig_turn, solidcraft_kernel::FilletTurn::Auto);
+        // Auto is the kernel's mitre-first turn, saved as `mitre_first`
+        assert_eq!(orig_turn, solidcraft_kernel::FilletTurn::MitreFirst);
 
         let saved = model.saved(&doc).expect("saved model");
         let adopted = Model::adopt(&doc, &saved).expect("adopt with turn");
@@ -2216,7 +2222,7 @@ mod tests {
         let restored = st_restored.bodies.first().expect("restored block");
         let (_, restored_edges, restored_turn) = restored.body.rounds().expect("restored rounds");
         assert_eq!(restored_edges, orig_edges);
-        assert_eq!(restored_turn, solidcraft_kernel::FilletTurn::Auto);
+        assert_eq!(restored_turn, solidcraft_kernel::FilletTurn::MitreFirst);
 
         // Older saved models without a `"turn"` key in `"rounds"` default cleanly to Mitre.
         let mut legacy = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };

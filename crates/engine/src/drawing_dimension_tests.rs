@@ -149,6 +149,7 @@ impl Fixture {
             text: TextPlace::Centred,
             decimals: 2,
             override_text,
+            tolerance: None,
             last_good: None,
             from_model: None,
         })]);

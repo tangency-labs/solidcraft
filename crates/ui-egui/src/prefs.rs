@@ -1012,6 +1012,9 @@ pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
+/// The widths Preferences › Appearance offers for the edge under the pointer, in points (#22042).
+pub const HOVER_EDGE_WIDTH: std::ops::RangeInclusive<f32> = 1.0..=6.0;
+
 /// How far the origin planes' squares may be scaled (Preferences › Design › Origin › Origin plane
 /// size, #21191).
 pub const ORIGIN_PLANE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
@@ -1497,6 +1500,12 @@ pub fn perspective_fov(p: &Prefs) -> f64 {
 /// outside the accepted range (a hand edit). Applies in the open sketch and to Show Dimensions.
 pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
+}
+
+/// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
+/// outside the accepted range (a hand edit).
+pub fn hover_edge_width(p: &Prefs) -> f32 {
+    if accepted::hover_edge_width(p) { p.hover_edge_width } else { 2.0 }
 }
 
 /// The factor the origin planes' squares are drawn at, of the size they take on screen by default:
@@ -2501,6 +2510,12 @@ pub fn apply_new_design(app: &mut SolveApp) {
     apply_new_design_units(app, &app.preferences.default_units.clone());
 }
 
+/// Apply new-design defaults (personal materials and preferred units) directly to `session`.
+pub(crate) fn apply_new_design_to_session(session: &mut solidcraft_engine::Session, materials: &[solidcraft_engine::doc::UserMaterial], p: &Prefs) {
+    SolveApp::seed_personal_materials_on(materials, session);
+    apply_new_design_units_on(session, &p.default_units);
+}
+
 /// What `drawing.create` run from the app starts from when it names no template: the preferred
 /// template for a drawing of a part or of an assembly, as the design is one
 /// ([`template::is_assembly`]), in the preferred projection and the interface font when that is a
@@ -2533,12 +2548,17 @@ pub(crate) fn default_units_changed(app: &mut SolveApp) {
 
 /// Explicit units for a new-design tile; the user's default preference stays unchanged.
 pub(crate) fn apply_new_design_units(app: &mut SolveApp, units: &str) {
-    if app.session.doc.features.is_empty() && app.session.doc.units != units {
-        let saved = !app.session.is_dirty();
-        if app.session.execute("document.units", &json!({ "units": units })).is_ok() {
-            app.session.undo.pop();
+    apply_new_design_units_on(&mut app.session, units);
+}
+
+/// Apply preferred units to an untouched `session` without creating an undo step.
+pub(crate) fn apply_new_design_units_on(session: &mut solidcraft_engine::Session, units: &str) {
+    if session.doc.features.is_empty() && session.doc.units != units {
+        let saved = !session.is_dirty();
+        if session.execute("document.units", &json!({ "units": units })).is_ok() {
+            session.undo.pop();
             if saved {
-                app.session.mark_saved();
+                session.mark_saved();
             }
         }
     }
@@ -3367,8 +3387,10 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut long_jobs = crate::space_mouse::button_long_jobs(app, &device);
     let mut numbers: std::collections::BTreeSet<u8> = jobs.keys().copied().collect();
     numbers.extend(app.space_mouse.seen.iter());
-    // A measured device lists all its keys from the start, also those without a job yet.
-    numbers.extend(crate::space_mouse::known_buttons(&device));
+    // A measured device lists all its keys from the start, also those without a job yet, in
+    // printed order; any other button follows by number.
+    let known = crate::space_mouse::known_buttons(&device);
+    numbers.extend(known.iter().copied());
     // Readers with long-press reports offer a held job for every button; others only
     // where a held job is saved or a long press has been seen.
     let held_everywhere = device.starts_with("smed ");
@@ -3376,6 +3398,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     numbers.extend(long_numbers.iter().copied());
     let held = |number: u8| held_everywhere || long_numbers.contains(&number);
     let any_held = numbers.iter().any(|&number| held(number));
+    let numbers: Vec<u8> = known.iter().copied().chain(numbers.into_iter().filter(|number| !known.contains(number))).collect();
     let (mut changed, mut long_changed) = (false, false);
     let lock = app.space_mouse.lock;
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
@@ -4613,6 +4636,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::hover_edge_width(&p) {
+        p.hover_edge_width = Prefs::default().hover_edge_width;
+    }
     if !accepted::forms_cad_tolerance(&p) {
         p.forms_cad_tolerance = Prefs::default().forms_cad_tolerance;
     }
@@ -4931,6 +4957,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::hover_edge_width(&new) {
+        return Err("`hover_edge_width` must be 1…6".into());
     }
     if !accepted::forms_cad_tolerance(&new) {
         return Err("`forms_cad_tolerance` must be 0.000001…1 mm".into());
@@ -7261,6 +7290,12 @@ mod tests {
         for key in ["V1", "V3", "1", "12"] {
             assert!(h.widget(key).is_some(), "smed: the row {key}");
         }
+        // In printed order, not by number: 11 and 12 (77, 78) right after 10, before Esc (23).
+        // The lowest widget with that text: the Buttons table ends the page, and a "1" or "11" can
+        // also be a value further up.
+        let y = |key: &str| h.widgets(key).iter().map(|centre| centre[1]).fold(f64::NAN, f64::max);
+        let ys: Vec<(&str, f64)> = ["V3", "1", "10", "11", "12", "Esc"].into_iter().map(|key| (key, y(key))).collect();
+        assert!(ys.windows(2).all(|pair| pair[0].1 < pair[1].1), "the rows in this order: {ys:?}");
         assert!(h.widget("Create Sketch").is_some(), "key 1's command");
         let h = space_mouse_buttons_page("hid 046d:c62b", None);
         assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
@@ -14288,7 +14323,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
         let response = answer.clone();
-        h.app.services.pick_open = Some(Box::new(move |_: &[&str]| {
+        h.app.services.pick_open = Some(Box::new(move |_| {
             let response = response.clone();
             Box::pin(std::future::poll_fn(move |_| response.borrow_mut().take().map_or(std::task::Poll::Pending, std::task::Poll::Ready)))
         }));

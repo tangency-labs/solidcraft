@@ -618,7 +618,8 @@ fn eval_component_chain(
         let Some(rel_key) = key.relative else {
             break;
         };
-        let cached = CachedEval { error: None, error_code: None, warning, import_report, repair, lost_projections: None, ms, state: change };
+        let cached =
+            CachedEval { error: None, error_code: None, warning, import_report, repair, lost_projections: None, ms, state: change, unchecked: None };
         emitted.push((
             (f.id, rel_key),
             PrefetchedChange {
