@@ -1732,7 +1732,7 @@ impl BlendFailure {
             Self::OverflowPointDoesNotDrop(_) => ErrorKind::NotFound,
             Self::ParameterListSizes { .. } => ErrorKind::InvalidInput,
             // built by no library site, and deleted with the other phrase causes (#21566)
-            Self::PassedOn { status, .. } => ErrorKind::of_status(*status),
+            Self::PassedOn { status, .. } => super::kind_of_status(*status),
             Self::PerEdgeListLength { .. } => ErrorKind::InvalidInput,
             Self::PlaneCurveEndOff { .. } => ErrorKind::NotFound,
             Self::PlaneCurveFitCap { .. } => ErrorKind::NotWithinTolerance,

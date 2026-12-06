@@ -10458,6 +10458,84 @@ mod order_dependence_tests {
         Surface::from(r)
     }
 
+    #[test]
+    fn ssi_derivative_order_bitwise_equality() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::Z));
+        let offset = Surface::from(OffsetSurface::new(&k, 0.25, sphere(&k, 2.0), true, 0).unwrap());
+        let ball_sphere = sphere(&k, 2.0);
+        let SurfaceKind::Sphere(ball_sphere) = ball_sphere.kind() else {
+            panic!("sphere fixture");
+        };
+        let ball = BallPatch::create(ball_sphere.base().base(), Point3::ZERO, 2.0).unwrap();
+        let surfaces = [
+            ("ball patch", Surface::from(ball)),
+            ("plane", plane),
+            ("cylinder", cylinder(&k, 2.0)),
+            ("cone", cone(&k)),
+            ("sphere", sphere(&k, 2.0)),
+            ("torus", torus(&k)),
+            ("revolution", revolved_line(&k, 2.0)),
+            (
+                "curve bounded",
+                Surface::from(
+                    CurveBoundedSurface::new(sphere(&k, 2.0), Vec::new(), Vec::new(), true)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "STEP",
+                Surface::from(StepSurface::new(sphere(&k, 2.0), true).unwrap()),
+            ),
+            (
+                "extrusion",
+                Surface::from(
+                    SurfOfExtrusion::create_canonical(
+                        &k,
+                        Curve::from(
+                            crate::primitive::api_curves::create_line_segment(
+                                Point3::ZERO,
+                                Point3::new(2.0, 0.0, 0.0),
+                            )
+                            .unwrap(),
+                        ),
+                        Vec3::Z,
+                    )
+                    .unwrap(),
+                ),
+            ),
+            ("offset", offset),
+        ];
+        for (kind, surface) in surfaces {
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            for u in [0.0, 0.25, 0.37, 0.5, 0.75, 1.0] {
+                for v in [0.0, 0.25, 0.61, 0.75, 1.0] {
+                    let uv = domain.evaluate(u, v);
+                    for side in [Side::Left, Side::Right] {
+                        let flags = EvaluateFlags {
+                            u_side: side,
+                            v_side: side,
+                            only_upper_half: true,
+                            non_zero_tangents: true,
+                        };
+                        let first = surface.evaluate(&k, uv, 1, 1, flags).unwrap();
+                        let second = surface.evaluate(&k, uv, 2, 2, flags).unwrap();
+                        for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                            let a = first[i][j];
+                            let b = second[i][j];
+                            assert_eq!(
+                                [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                "kind={kind}, uv={uv:?}, side={side:?}, entry=({i},{j})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The curves' points at nine parameters each, to compare two results bit for bit.
     fn points(k: &Kernel, out: &SurfaceIntersection) -> Vec<Vec<Point3>> {
         out.curves_3d

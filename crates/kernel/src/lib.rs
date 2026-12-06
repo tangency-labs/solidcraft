@@ -348,6 +348,7 @@ pub use curvature_comb::comb_edge_near;
 pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
+pub use curvature_comb::edge_middle_offset;
 pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
 pub use distance::BodyDistance;
@@ -444,6 +445,7 @@ pub use measure::reach_past;
 pub use measure::reaches_past_plane;
 pub use meshbody::MAX_TRIANGLES;
 pub use meshbody::mesh_body;
+pub use meshbody::mesh_body_with_fan_diagonals;
 pub use meshbody::mesh_body_with_normals;
 pub use meshbody::reduce_mesh;
 pub use native::body_from_smlib;
@@ -551,6 +553,7 @@ pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
+pub use route::nets;
 pub use route::offset_faces;
 pub use route::planar;
 pub use route::points;
@@ -820,12 +823,16 @@ pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
+pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;
 pub use validation::detach_kept;
 pub use validation::failing_check;
 pub use validation::is_result_only_check_refusal;
+pub use validation::kept_check_intact;
+pub use validation::not_recordable;
 pub use validation::validating;
+pub use validation::validating_recorded;
 pub use validity::SmlibCheck;
 pub use validity::Validity;
 pub use validity::smlib_dump_dir;
@@ -1008,6 +1015,7 @@ impl KernelError {
     /// read from its error's fields: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
     /// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
     /// carries. `None` for a wrapper error that names none, and for every other error.
+    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
     pub fn wrapper_status(&self) -> Option<i32> {
         use solidcore_ops::Error as Ops;
         use solidcraft_smlib::Error as SmError;

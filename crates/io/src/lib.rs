@@ -126,6 +126,7 @@ pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
 pub use native_cad::native_cad_design;
 pub use native_cad::native_cad_records;
+pub use native_cad::native_cad_shapeless_sketches;
 pub use native_cad::native_cad_sketches;
 pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
@@ -325,12 +326,20 @@ pub const SOURCE_COMMIT: &str = env!("SOLIDCRAFT_SOURCE_COMMIT");
 
 /// Design file extension: new designs, autosaves and recovery files are written as `.sc`.
 pub const DESIGN_EXT: &str = "sc";
+/// A design saved as a part: the same design file as [`DESIGN_EXT`], byte for byte. The extension
+/// is only a label and a starting template: a `.scprt` may hold anything a `.sc` holds, and renaming
+/// one to `.sc` (or `.scasm`) loses nothing. Short and plain for the browsers' file pickers.
+pub const PART_EXT: &str = "scprt";
+/// A design saved as an assembly: the same design file as [`DESIGN_EXT`], as [`PART_EXT`] is.
+pub const ASSEMBLY_EXT: &str = "scasm";
 /// The design extensions of earlier releases, newest first. Compatibility shim
 /// (docs/compatibility.md): such files still open everywhere a design opens, and Save keeps
 /// writing an opened file under its own name; new designs are saved as [`DESIGN_EXT`].
 pub const LEGACY_DESIGN_EXTS: [&str; 1] = ["solidcraft"];
+/// The extensions a design is saved as today, the default first: what Save As offers.
+pub const SAVED_DESIGN_EXTS: [&str; 3] = [DESIGN_EXT, PART_EXT, ASSEMBLY_EXT];
 /// Every extension a design file may have, current first.
-pub const DESIGN_EXTS: [&str; 2] = [DESIGN_EXT, LEGACY_DESIGN_EXTS[0]];
+pub const DESIGN_EXTS: [&str; 4] = [DESIGN_EXT, PART_EXT, ASSEMBLY_EXT, LEGACY_DESIGN_EXTS[0]];
 
 /// Is this extension (without the dot) one a design file may have (`sc` or a legacy one), any case?
 pub fn is_design_ext(ext: &str) -> bool {
@@ -353,6 +362,20 @@ pub const DRAWING_EXT: &str = "scdwg";
 /// Is this a drawing file name (`.scdwg`, any case)?
 pub fn is_drawing_path(path: &str) -> bool {
     std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(DRAWING_EXT))
+}
+
+/// Drawing template file extension (`drawing.template.save`): a drawing container holding the
+/// template's sheets. Short and plain for the browsers' file pickers, as [`DRAWING_EXT`].
+pub const TEMPLATE_EXT: &str = "scdwgt";
+/// Every container extension a template is read from: [`TEMPLATE_EXT`], and [`DRAWING_EXT`], as a
+/// template is a drawing container without views (templates were saved as drawing files before).
+/// Templates are only written as [`TEMPLATE_EXT`].
+pub const TEMPLATE_EXTS: [&str; 2] = [TEMPLATE_EXT, DRAWING_EXT];
+
+/// Is this a file name a template container is read from (`.scdwgt`, or a `.scdwg` drawing), any
+/// case? A plain `.json` template is not a container and is not one.
+pub fn is_template_path(path: &str) -> bool {
+    std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| TEMPLATE_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 /// Largest design file read by default; the desktop app may raise it ([`limits`], #4086).
 pub const MAX_DESIGN_BYTES: usize = 256 << 20;
@@ -507,6 +530,7 @@ pub fn flat_body_names(imp: &solidcraft_kernel::StepImport, chosen: &[String]) -
 }
 
 /// A STEP file read as an import feature.
+#[derive(Clone)]
 pub struct StepFeature {
     /// Timeline name: the root product's name, else the file name.
     pub name: String,
@@ -1010,6 +1034,7 @@ pub fn mesh_import_feature_in_prepared(
             triangles: object.triangles.into_iter().flatten().collect(),
             color: object.color,
             corner_normals: object.corner_normals.into_iter().flatten().flat_map(<[f64; 3]>::from).collect(),
+            fan_diagonals: object.fan_diagonals.into_iter().flatten().collect(),
         })
         .collect();
     // Check every mesh now, so the command fails rather than the timeline.
@@ -2217,6 +2242,8 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         tri_faces,
         faces,
         corner_normals: Vec::new(),
+        // Export writes triangles; a fan diagonal is a reader's mark on a polygon's split.
+        fan_diagonals: Vec::new(),
     };
     Ok((object, notes))
 }
@@ -3197,7 +3224,13 @@ mod tests {
         assert_eq!(Format::from_name("NEW.SC").unwrap(), Format::Design);
         assert!(!is_design_path("/d/old.SOLVECRAFT") && is_design_path("older.solidcraft") && is_design_path("new.sc") && !is_design_path("a.step"));
         assert_eq!(DESIGN_EXT, "sc");
-        assert_eq!(DESIGN_EXTS, ["sc", "solidcraft"], "new extension first, then every older one");
+        assert_eq!(DESIGN_EXTS, ["sc", "scprt", "scasm", "solidcraft"], "the extensions saved today first, then every older one");
+        // A part and an assembly file are design files under another name.
+        for name in ["bracket.scprt", "FRAME.SCASM"] {
+            assert!(is_design_path(name) && is_design_container_path(std::path::Path::new(name)), "{name}");
+            assert_eq!(Format::from_name(name).unwrap(), Format::Design, "{name}");
+        }
+        assert!(!is_design_path("bracket.scdwg") && is_drawing_path("bracket.scdwg"), "a drawing file is no design");
         assert!(read_stl(&[0u8; 10]).is_err());
         let mut fake = vec![0u8; 84];
         fake[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
