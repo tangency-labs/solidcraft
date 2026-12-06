@@ -112,12 +112,17 @@ pub struct MatingKind {
     pub checks: Vec<String>,
 }
 
-/// The face the plate of `fr` bolts to: a planar face of a body of `st` lying in the plate's
-/// outer face `outer` (plate coordinates: `fr.plane`'s x and y), or up to `max_gap` beyond it
-/// along the plate's outward normal, facing the plate and overlapping its `outline`. The nearest
-/// wins, then the largest overlap. Candidates are the bodies of the feature's component but the
-/// end's member; the end's own plate never qualifies, its faces there facing away. An error when
-/// the kernel won't read a candidate face's regions or their overlap with the plate.
+/// The face the plate of `fr` bolts to: a planar face of a body of `st` facing the plate and
+/// overlapping its `outline` (plate coordinates: `fr.plane`'s x and y), lying in the plate's outer
+/// face `outer` or up to `max_gap` beyond it along the plate's outward normal; or up to `into`
+/// (the plate's thickness) behind it, in a body the plate runs into (its member drawn to the
+/// middle of another and not fitted). A face behind wins over any in front, which lies inside
+/// that body (the end of a member drawn to the same point from the other side); of either, the
+/// nearest to the outer face, then the largest overlap. Candidates are the bodies of the
+/// feature's component but the end's member; the end's own plate never qualifies, its faces
+/// there facing away, nor behind the outer face any of the feature's plates. An error when the
+/// kernel won't read a candidate face's regions or their overlap with the plate.
+#[allow(clippy::too_many_arguments)]
 pub fn mating_face(
     doc: &Document,
     st: &ModelState,
@@ -126,22 +131,28 @@ pub fn mating_face(
     outer: Plane,
     outline: &[[f64; 2]],
     max_gap: f64,
+    into: f64,
 ) -> kernel::Result<Option<MatingFace>> {
     let n = fr.plane.normal() * f64::from(fr.hand);
     let corners: Vec<Vec2> = outline.iter().map(|q| Vec2::new(q[0], q[1])).collect();
     let plate = [Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }];
-    let mut best: Option<(f64, f64, MatingFace)> = None;
+    // (in front, distance from the outer face), the overlap and the face.
+    let mut best: Option<((bool, f64), f64, MatingFace)> = None;
+    let worse = |a: (bool, f64), b: (bool, f64), tol: f64| (a.0 && !b.0) || (a.0 == b.0 && a.1 > b.1 + tol);
     // ponytail: bodies placed in another component or with an offset are not candidates (their
     // frame isn't mapped); map them when a frame bolts across components.
     let candidates =
         st.bodies.iter().filter(|b| b.name != fr.body && doc.model_body_component(b) == f.component && doc.model_body_offset(b).is_none());
     for b in candidates {
         let tol = tolerance(b);
+        let own = b.feature == f.id;
         for i in 0..b.body.face_count() {
             let Some(p) = b.body.planar_face(i) else { continue };
             let gap = along(outer.origin, n, p.origin);
             let parallel = along(Vec3::ZERO, n, p.normal()).abs() > FACING;
-            if !(parallel && gap > -tol && gap <= max_gap + tol) || best.as_ref().is_some_and(|(g, ..)| gap > g + tol) {
+            let key = (gap > -tol, gap.abs());
+            let window = gap <= max_gap + tol && (key.0 || (!own && gap > -into + tol));
+            if !(parallel && window) || best.as_ref().is_some_and(|(k, ..)| worse(key, *k, tol)) {
                 continue;
             }
             let regions = face_regions(b, i, &outer, n, gap, tol)?;
@@ -149,9 +160,9 @@ pub fn mating_face(
                 continue;
             }
             let overlap: f64 = kernel::planar_regions_boolean(&regions, &plate, BoolOp::Intersect, tol)?.iter().map(area).sum();
-            if overlap > tol && best.as_ref().is_none_or(|(g, a, _)| gap < g - tol || overlap > *a) {
+            if overlap > tol && best.as_ref().is_none_or(|(k, a, _)| worse(*k, key, tol) || overlap > *a) {
                 let plate_body = doc.feature(b.feature).is_some_and(|s| matches!(s.kind, FeatureKind::FrameEndPlate { .. }));
-                best = Some((gap, overlap, MatingFace { body: b.name.clone(), face: i, gap, plate_body }));
+                best = Some((key, overlap, MatingFace { body: b.name.clone(), face: i, gap, plate_body }));
             }
         }
     }
@@ -578,6 +589,9 @@ fn report(
         if kind.gap > r.tol {
             lines.push(format!("{who}: plate is {} mm off the face", frame::short((kind.gap * 10.0).round() / 10.0)));
         }
+        if r.face.gap < -r.tol {
+            lines.push(format!("{who}: plate runs {} mm into the face", frame::short((-r.face.gap * 10.0).round() / 10.0)));
+        }
         if kind.taper {
             info.push(format!("{who}: taper washers needed"));
         }
@@ -751,7 +765,7 @@ fn read_end(
     let h = f64::from(fr.hand);
     let n = fr.plane.normal() * h;
     let Some(outer) = Plane::new(fr.plane.origin + n * outer_z, fr.plane.x, fr.plane.y) else { return Outcome::Refused };
-    let face = match mating_face(doc, st, f, fr, outer, &ask.outline, max_gap) {
+    let face = match mating_face(doc, st, f, fr, outer, &ask.outline, max_gap, ep.t) {
         Ok(Some(face)) => face,
         Ok(None) => return Outcome::Nothing,
         Err(_) => return Outcome::Refused,

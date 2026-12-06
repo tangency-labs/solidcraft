@@ -458,6 +458,37 @@ fn beams_on_both_sides_of_a_web_share_bolts() {
 }
 
 #[test]
+fn beams_drawn_to_a_webs_middle_bolt_to_the_web_not_each_others_ends() {
+    // As above, but both beams drawn to the column's middle (x 600) and not fitted: each runs 4
+    // into the web, so each plate does too, and the beams' ends meet inside it. Each plate bolts
+    // to the web face it runs through, never to the other beam's end (a 40 square ring 600 long,
+    // every hole off it); the second's holes are the first's.
+    let mut doc = Document::new("mating");
+    add_member(&mut doc, [[600.0, -300.0], [600.0, 300.0]], column(), "C", json!({}));
+    add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], tube(), "B1", turned());
+    add_member(&mut doc, [[1200.0, 0.0], [600.0, 0.0]], tube(), "B2", turned());
+    let st = evaluated(&doc);
+    let before = volume_of(&st, "C");
+    let holes = || vec![hole(40.0, 25.0), hole(-40.0, 25.0), hole(40.0, -25.0), hole(-40.0, -25.0)];
+    let plate = || rect(-60.0, 60.0, -40.0, 40.0, 10.0);
+    let end = end_at(&doc, &st, "B1", Vec3::X, 600.0, 1);
+    let first = add_type(&mut doc, &st, "EP-1", vec![end], plate(), holes(), mating(), Direction::Inward);
+    let end = end_at(&doc, &st, "B2", Vec3::X, 600.0, 1);
+    let second = add_type(&mut doc, &st, "EP-2", vec![end], plate(), holes(), mating(), Direction::Inward);
+    for (fid, mark, state) in [(first, "EP-1", HoleState::Clear), (second, "EP-2", HoleState::Shared)] {
+        let (kinds, lines) = kinds_of(&doc, fid);
+        assert_eq!(lines, vec![format!("{mark}.1: plate runs 4 mm into the face")], "{kinds:?}");
+        assert!(kinds[0].label.ends_with("web") && (kinds[0].thickness - 8.0).abs() < 1e-6, "{kinds:?}");
+        assert!(kinds[0].holes.iter().all(|h| h.state == state), "{mark}: {:?}", kinds[0].holes);
+    }
+    // Cut once, by the first, through the web.
+    let after_first = volume_of(&state_of(&doc, first), "C");
+    let want = 4.0 * std::f64::consts::PI * 9.0 * 9.0 * 8.0;
+    assert!(near(before - after_first, want), "{} vs {want}", before - after_first);
+    assert!((volume_of(&state_of(&doc, second), "C") - after_first).abs() < 1e-6);
+}
+
+#[test]
 fn one_connectors_ends_on_both_sides_of_a_web_cut_its_holes_once() {
     // As above, but one connector on both beams: the second end's holes are the first's. The
     // pattern has a hole off the middle (15, 0), so an end read with the wrong hand would miss it.
