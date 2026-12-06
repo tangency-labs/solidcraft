@@ -1578,10 +1578,11 @@ pub struct GpuImage {
     /// Bottom-left, bottom-right, top-right, top-left of the image.
     pub corners: [[f32; 3]; 4],
     pub opacity: f32,
-    /// The part of the image drawn, as triangles in image coordinates (`[s, t]`, 0 to 1 from the
-    /// bottom-left corner along the bottom and up the left edge): a decal's face, without a
-    /// hole cut after it (#25562). `None`: the whole quad.
-    pub region: Option<Arc<Vec<[[f32; 2]; 3]>>>,
+    /// The part of the image drawn, as triangles whose corners are `[x, y, z, s, t]`: a point on
+    /// the image and its image coordinates (0 to 1 from the bottom-left corner along the bottom
+    /// and up the left edge). A decal's face, without a hole cut after it (#25562). `None`: the
+    /// whole quad.
+    pub region: Option<Arc<Vec<[[f32; 5]; 3]>>>,
 }
 
 /// Texture dimensions are adapter limits, independently of the source image's tracing grid.
@@ -1594,8 +1595,7 @@ const IMG_SIZE: usize = 24;
 
 /// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad on its four
 /// corners as given (a plugin screen's tile on a curved face need not be flat), or the triangles
-/// of its region, each corner `[s, t]` placed at `bl + s (br - bl) + t (tl - bl)` and showing
-/// the picture's pixel there.
+/// of its region, each corner at its point and showing the picture's pixel at its `[s, t]`.
 fn image_vertices(img: &GpuImage) -> Vec<u8> {
     let Some(tris) = img.region.as_deref() else {
         let c = img.corners;
@@ -1608,11 +1608,9 @@ fn image_vertices(img: &GpuImage) -> Vec<u8> {
         }
         return bytes;
     };
-    let [bl, br, _, tl] = img.corners;
     let mut bytes = Vec::with_capacity(tris.len() * 3 * IMG_SIZE);
-    for [s, t] in tris.iter().flatten() {
-        let at = |k: usize| bl[k] + s * (br[k] - bl[k]) + t * (tl[k] - bl[k]);
-        for v in [at(0), at(1), at(2), *s, 1.0 - t, img.opacity] {
+    for [x, y, z, s, t] in tris.iter().flatten() {
+        for v in [*x, *y, *z, *s, 1.0 - t, img.opacity] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
     }
@@ -7748,8 +7746,8 @@ mod tests {
         super::GpuImage { id: 1, version, size: [2, 2], rgba: std::sync::Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0, region: None }
     }
 
-    /// An image draws its whole quad, or only the triangles of its region, each corner `[s, t]`
-    /// placed on the quad and showing the picture's pixel there (#25562).
+    /// An image draws its whole quad, or only the triangles of its region, each corner at its
+    /// point and showing the picture's pixel at its `[s, t]` (#25562).
     #[test]
     fn an_image_draws_its_quad_or_only_its_region() {
         let floats = |bytes: Vec<u8>| -> Vec<[f32; 6]> {
@@ -7768,7 +7766,7 @@ mod tests {
         assert!(bent.contains(&[21.0, 12.0, 6.0, 1.0, 0.0, 1.0]), "the top-right corner stays where it was given: {bent:?}");
         img.corners[2] = [20.0, 10.0, 5.0];
 
-        img.region = Some(std::sync::Arc::new(vec![[[0.5, 0.5], [1.0, 0.5], [0.5, 1.0]]]));
+        img.region = Some(std::sync::Arc::new(vec![[[10.0, 5.0, 5.0, 0.5, 0.5], [20.0, 5.0, 5.0, 1.0, 0.5], [10.0, 10.0, 5.0, 0.5, 1.0]]]));
         img.opacity = 0.5;
         assert_eq!(
             floats(super::image_vertices(&img)),
@@ -7837,7 +7835,7 @@ mod tests {
         let one = key(|f| f.images.push(image(1)));
         let cut = key(|f| {
             let mut i = image(1);
-            i.region = Some(std::sync::Arc::new(vec![[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]]));
+            i.region = Some(std::sync::Arc::new(vec![[[0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0, 1.0]]]));
             f.images.push(i);
         });
         assert_ne!(one, cut, "image region must draw again");

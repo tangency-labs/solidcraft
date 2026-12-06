@@ -255,6 +255,7 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
         .filter(|(c, _, _)| c.opacity > 0.0)
         .flat_map(|(c, corners, region)| {
             let Some((version, size, rgba)) = pixels(c) else { return Vec::new() };
+            let region = placed_cover(corners, &region);
             let corners = corners.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
             let image = GpuImage { id: c.id, version, size, rgba, corners, opacity: c.opacity.clamp(0.0, 1.0) as f32, region: region.clone() };
             // Keep the mask next to its reference image so later images retain their draw order;
@@ -313,16 +314,40 @@ fn trace_texture(ctx: &egui::Context, image: &GpuImage) -> TextureId {
     })
 }
 
+/// The point at image coordinates `(s, t)` of a picture whose bottom-left, bottom-right and
+/// top-left corners are these.
+fn picture_point(bl: Vec3, br: Vec3, tl: Vec3) -> impl Fn(f64, f64) -> [f64; 3] {
+    let arr = |p: Vec3| [p.x, p.y, p.z];
+    let (corner, u, v) = (arr(bl), arr(br - bl), arr(tl - bl));
+    move |s, t| solidcraft_kernel::affine::parallelogram_point(corner, u, v, s, t)
+}
+
+/// A cover's triangles placed on a picture with these corners, each corner `[x, y, z, s, t]`.
+fn placed_cover(corners: [Vec3; 4], cover: &Cover) -> Option<Arc<Vec<[[f32; 5]; 3]>>> {
+    let [bl, br, _, tl] = corners;
+    let at = picture_point(bl, br, tl);
+    let tris = cover.as_deref()?;
+    Some(Arc::new(
+        tris.iter()
+            .map(|tri| {
+                tri.map(|[s, t]| {
+                    let [x, y, z] = at(f64::from(s), f64::from(t));
+                    [x as f32, y as f32, z as f32, s, t]
+                })
+            })
+            .collect(),
+    ))
+}
+
 /// Both the picture and its mask use the same subdivided mesh and UV orientation: the whole
 /// quad, or the part of it its face shows (`region`, in image coordinates, #25562).
 fn paint_quad(painter: &egui::Painter, proj: &Proj, corners: [Vec3; 4], region: Option<&[[[f32; 2]; 3]]>, texture: TextureId, opacity: f32) {
     let [bl, br, _, tl] = corners;
-    let arr = |p: Vec3| [p.x, p.y, p.z];
-    let (corner, u, v) = (arr(bl), arr(br - bl), arr(tl - bl));
+    let at = picture_point(bl, br, tl);
     let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0) as u8);
     // The point of the picture at image coordinates (s, t), on the screen.
     let vertex = |s: f64, t: f64| {
-        let [x, y, z] = solidcraft_kernel::affine::parallelogram_point(corner, u, v, s, t);
+        let [x, y, z] = at(s, t);
         proj.to_screen(solidcore_record::Vec3::new(x, y, z)).map(|q| egui::epaint::Vertex { pos: q, uv: pos2(s as f32, 1.0 - t as f32), color: tint })
     };
     let mut mesh = Mesh::with_texture(texture);
@@ -379,13 +404,14 @@ fn cover_mesh(mesh: &mut Mesh, tris: &[[[f32; 2]; 3]], vertex: impl Fn(f64, f64)
     const SPLIT: u32 = 4;
     // Where row j of a triangle's grid starts: rows 0 to j - 1 hold SPLIT + 1, SPLIT, … points.
     let row = |j: u32| j * (SPLIT + 1) - j * j.saturating_sub(1) / 2;
-    for [[ax, ay], [bx, by], [cx, cy]] in tris.iter().map(|t| t.map(|p| p.map(f64::from))) {
+    for [a, b, c] in tris.iter().map(|t| t.map(|[s, t]| Vec3::new(f64::from(s), f64::from(t), 0.0))) {
         let first = mesh.vertices.len() as u32;
+        // The triangle's points a + (b - a) i / SPLIT + (c - a) j / SPLIT, in image coordinates.
+        let at = picture_point(a, b, c);
         for j in 0..=SPLIT {
             for i in 0..=SPLIT - j {
-                // a + (b - a) i / SPLIT + (c - a) j / SPLIT.
-                let (fi, fj) = (f64::from(i) / f64::from(SPLIT), f64::from(j) / f64::from(SPLIT));
-                let Some(q) = vertex(ax + (bx - ax) * fi + (cx - ax) * fj, ay + (by - ay) * fi + (cy - ay) * fj) else { return false };
+                let [s, t, _] = at(f64::from(i) / f64::from(SPLIT), f64::from(j) / f64::from(SPLIT));
+                let Some(q) = vertex(s, t) else { return false };
                 mesh.vertices.push(q);
             }
         }
@@ -613,32 +639,27 @@ mod codec_tests {
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Box"})).unwrap();
         h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 20, "name": "Decal"})).unwrap();
 
-        // The area of a region's triangles, and whether one of them holds a point.
-        let area = |tris: &[[[f32; 2]; 3]]| -> f64 {
-            tris.iter()
-                .map(|[a, b, c]| {
-                    let [a, b, c] = [a, b, c].map(|p| p.map(f64::from));
-                    ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.0
-                })
-                .sum()
+        // A region's triangles in image coordinates, their area, and whether one of them holds a
+        // point, as the kernel reads them.
+        use solidcraft_kernel::affine::{loop_holds, loop_signed_area};
+        use solidcraft_kernel::api::record::{Loop2, Vec2};
+        let loops = |r: &[[[f32; 5]; 3]]| -> Vec<Loop2> {
+            r.iter().map(|tri| Loop2::polygon(&tri.map(|[_, _, _, s, t]| Vec2::new(f64::from(s), f64::from(t))))).collect()
         };
-        let holds = |tris: &[[[f32; 2]; 3]], [x, y]: [f32; 2]| {
-            tris.iter().any(|[a, b, c]| {
-                let side = |p: &[f32; 2], q: &[f32; 2]| (q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]);
-                let s = [side(a, b), side(b, c), side(c, a)];
-                s.iter().all(|v| *v > 0.0) || s.iter().all(|v| *v < 0.0)
-            })
-        };
+        let area = |tris: &[Loop2]| -> f64 { tris.iter().map(|l| loop_signed_area(l).unwrap().value.abs()).sum() };
+        let holds = |tris: &[Loop2], [x, y]: [f64; 2]| tris.iter().any(|l| loop_holds(l, Vec2::new(x, y)) == Some(true));
 
         let images = super::gpu_images(&h.app);
         assert_eq!(images.len(), 1);
-        let whole = images[0].region.clone().expect("a decal on a face is drawn on its face");
+        let whole = loops(&images[0].region.clone().expect("a decal on a face is drawn on its face"));
         assert!((area(&whole) - 1.0).abs() < 1e-6, "the face holds the whole picture: {}", area(&whole));
 
         h.app.run("solid.hole", json!({"position": [20, 15, 10], "diameter": 6, "body": "Body1"})).unwrap();
         let images = super::gpu_images(&h.app);
         assert_eq!(images.len(), 1, "the decal is still drawn");
-        let cut = images[0].region.clone().expect("a decal on a face is drawn on its face");
+        let placed = images[0].region.clone().expect("a decal on a face is drawn on its face");
+        assert!(placed.iter().flatten().all(|p| (p[2] - 10.0).abs() < 1e-4), "every corner is on the top face");
+        let cut = loops(&placed);
         for inside in [[0.5, 0.5], [0.6, 0.5], [0.5, 0.25], [0.4, 0.7]] {
             assert!(!holds(&cut, inside), "the hole shows at {inside:?}");
         }
