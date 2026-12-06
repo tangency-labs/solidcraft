@@ -81,6 +81,10 @@ pub(crate) struct Faces {
     pub(crate) rec: std::sync::Arc<Brep>,
     /// Whether each face's outward normal is its surface's natural normal (`None`: in no face shell).
     forward: Vec<Option<bool>>,
+    /// The body, for what the kernel is asked of it.
+    body: Body,
+    /// The vertices where a crease closes ([`crease_closings`]), asked the first time one is.
+    closings: std::sync::OnceLock<Vec<usize>>,
 }
 
 impl Faces {
@@ -96,7 +100,12 @@ impl Faces {
                 }
             }
         }
-        Ok(Faces { rec, forward })
+        Ok(Faces { rec, forward, body: body.clone(), closings: std::sync::OnceLock::new() })
+    }
+
+    /// Whether a crease closes at vertex `v` ([`crease_closings`]).
+    fn closes(&self, v: u32) -> bool {
+        self.closings.get_or_init(|| crease_closings(&self.body)).binary_search(&(v as usize)).is_ok()
     }
 
     pub(crate) fn point(&self, v: u32) -> Option<Vec3> {
@@ -1615,23 +1624,28 @@ fn same_faces(rec: &Faces, a: usize, b: usize) -> bool {
     fa.len() == 2 && fa == fb
 }
 
-/// Whether edge `e`'s two faces touch at its end `v`, their outward normals there within
-/// [`TANGENT`] of one line: the crease closes up, as two tubes meeting at a mitre are tangent at
-/// the ends of its ellipse's minor axis. A chain ends there: the edge past it is another to blend
-/// (there of the other convexity, which [`convex_at`] cannot tell at `v`, where the faces are
-/// alike). No where a normal cannot be found.
+/// Whether the faces of edge `e` touch at its end `v` while crossing along it: the crease closes
+/// up there ([`crease_closings`]), as two tubes meeting at a mitre are tangent at the ends of its
+/// ellipse's minor axis. A chain ends there: the edge past it is another to blend (there of the
+/// other convexity, which [`convex_at`] cannot tell at `v`, where the faces are alike).
 fn closes_at(rec: &Faces, e: usize, v: u32) -> bool {
-    let accept = normal_reach(rec);
-    let Some(edge) = rec.rec.edges.get(e) else { return false };
-    let [ua, ub] = edge.uses.as_slice() else { return false };
-    let Some(p) = rec.point(v) else { return false };
-    match (rec.normal_at(ua.face as usize, p, accept), rec.normal_at(ub.face as usize, p, accept)) {
-        (Some(a), Some(b)) => a.dot(b).abs() >= TANGENT.cos(),
-        _ => false,
-    }
+    rec.rec.edges.get(e).is_some_and(|x| x.vertices.contains(&v)) && rec.closes(v)
 }
 
-/// `body` with each edge cut where its crease turns over ([`crate::tangent_edge::crease_flips`]):
+/// The record vertices of `body` where a crease closes, sorted: two edges that are not seams
+/// meet there, between faces that touch there but cross along the edges (the kernel's
+/// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
+/// cannot read, or where it cannot answer.
+pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
+    let Some(form) = body.ops_body() else { return Vec::new() };
+    let (ops, order) = &*form;
+    ops.crease_closings(order, TANGENT).unwrap_or_else(|e| {
+        log::debug!("no crease closings: {e}");
+        Vec::new()
+    })
+}
+
+/// `body` with each edge cut where its crease turns over ([`solidcore_ops::Body::crease_turns`]):
 /// two tubes mitred meet along an ellipse that is convex on one side of the bend and concave
 /// on the other, the tubes tangent where it turns over; there it is two edges, each a blend
 /// takes on its own (a round cannot pass from one side of the faces to the other), as a part
@@ -1641,26 +1655,14 @@ fn closes_at(rec: &Faces, e: usize, v: u32) -> bool {
 /// no edge turns over (or the body is none the kernel holds, or the cut does not apply); `body`
 /// stands then.
 pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Option<Body>> {
-    let Ok(rec) = Faces::of(body) else { return Ok(None) };
-    let mut cuts: Vec<(usize, [f64; 3])> = Vec::new();
-    for (e, edge) in rec.rec.edges.iter().enumerate() {
-        // a decision the kernel cannot make for one edge leaves that edge whole
-        let Ok(flips) = crate::tangent_edge::crease_flips(&rec.rec, |f| rec.side(f), e) else { continue };
-        if flips.is_empty() {
-            continue;
-        }
-        let Ok(c) = CurveEval::new(edge.parameters()) else { continue };
-        for t in flips {
-            if let Some(p) = c.point(t) {
-                cuts.push((e, [p.x, p.y, p.z]));
-            }
-        }
-    }
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    // an edge the kernel cannot decide gives no cut and stays whole
+    let cuts =
+        ops.crease_turns(order, crate::smooth_edges::ANGLE).map_err(|e| crate::body::ops_failure("finding where edges' creases turn over", e))?;
     if cuts.is_empty() {
         return Ok(None);
     }
-    let Some(form) = body.ops_body() else { return Ok(None) };
-    let (ops, order) = &*form;
     let Some((split, history)) = solidcore_ops::trim::split_edges_at(ops, order, &cuts)
         .map_err(|e| crate::body::ops_failure("cutting edges where their crease turns over", e))?
     else {

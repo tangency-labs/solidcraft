@@ -6,7 +6,6 @@
 //! are merged, edges between merged faces disappear, and chains of edges through vertices that
 //! only join two pieces of one edge are counted once.
 
-use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -77,11 +76,17 @@ struct Faces<'a> {
     shape: Shape<'a>,
     surfs: Vec<OnceCell<Option<Surf>>>,
     tol: f64,
+    /// The body, for what the kernel is asked of it.
+    body: &'a Body,
+    /// The vertices where a crease closes ([`crate::blend::crease_closings`]), asked the first
+    /// time one is.
+    closings: OnceCell<Vec<usize>>,
 }
 
 impl<'a> Faces<'a> {
-    fn new(record: &'a Brep, tol: f64) -> Faces<'a> {
-        Faces { shape: Shape::Record(record), surfs: (0..record.faces.len()).map(|_| OnceCell::new()).collect(), tol }
+    fn new(body: &'a Body, record: &'a Brep, tol: f64) -> Faces<'a> {
+        let surfs = (0..record.faces.len()).map(|_| OnceCell::new()).collect();
+        Faces { shape: Shape::Record(record), surfs, tol, body, closings: OnceCell::new() }
     }
 
     /// Body `b`'s faces: its record's for a body solidcore holds (or another kernel's that gives
@@ -89,10 +94,10 @@ impl<'a> Faces<'a> {
     #[track_caller]
     fn of(b: &'a Body, tol: f64) -> Faces<'a> {
         if b.held_body().is_none() {
-            return Faces::new(b.record(), tol);
+            return Faces::new(b, b.record(), tol);
         }
         match b.topology() {
-            BodyTopology::Record(record) => Faces::new(record, tol),
+            BodyTopology::Record(record) => Faces::new(b, record, tol),
             BodyTopology::Held(topology) => {
                 let cells = |n: usize| (0..n).map(|_| OnceCell::new()).collect::<Vec<_>>();
                 let held = Held {
@@ -102,7 +107,7 @@ impl<'a> Faces<'a> {
                     curves: (0..topology.edges.len()).map(|_| OnceCell::new()).collect(),
                     points: (0..topology.vertices).map(|_| OnceCell::new()).collect(),
                 };
-                Faces { shape: Shape::Held(held), surfs: cells(topology.faces.len()), tol }
+                Faces { shape: Shape::Held(held), surfs: cells(topology.faces.len()), tol, body: b, closings: OnceCell::new() }
             }
         }
     }
@@ -207,20 +212,9 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// The unit normal of face `f`'s exact surface at `p` (a point within the tolerance of it),
-    /// either way round: no side is asked. `None` where the face has no surface the kernel gives,
-    /// `p` is off it, or the normal is undefined there (a pole).
-    fn normal_line(&self, f: usize, p: Vec3) -> Option<Vec3> {
-        let eval = match &self.shape {
-            Shape::Record(r) => SurfaceEval::new(r.faces.get(f)?.parameters()).ok()?,
-            Shape::Held(h) => {
-                let x = h.exact(f)?;
-                SurfaceEval::new(x.form.as_ref().unwrap_or(&x.surface)).ok()?
-            }
-        };
-        let uv = eval.project(p, None, self.tol)?;
-        let (_, su, sv) = eval.derivs(uv[0], uv[1])?;
-        su.cross(sv).normalized().filter(|n| n.is_finite())
+    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings`]).
+    fn closes(&self, v: u32) -> bool {
+        self.closings.get_or_init(|| crate::blend::crease_closings(self.body)).binary_search(&(v as usize)).is_ok()
     }
 
     fn surf(&self, f: usize) -> Option<&Surf> {
@@ -474,24 +468,7 @@ fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoI
     // Two faces that touch at `v` but cross along the pieces, as two tubes meeting at a mitre are
     // tangent at the ends of its ellipse's minor axis, change there from a convex edge to a
     // concave one (or the crease closes up there): each side is an edge of its own to blend.
-    (!touches_only_at(faces, v, (a, fa.as_slice()), (b, fb.as_slice()))).then_some(b)
-}
-
-/// Do the faces at vertex `v` touch there (their exact normals within
-/// [`crate::smooth_edges::ANGLE`] of one line) while crossing at the middle of edge `a` or of `b`,
-/// each between the two faces given with it? No where a normal cannot be found.
-fn touches_only_at(faces: &Faces, v: u32, (a, fa): (usize, &[usize]), (b, fb): (usize, &[usize])) -> bool {
-    let cos = crate::smooth_edges::ANGLE.cos();
-    let parallel = |fs: &[usize], p: Vec3| match *fs {
-        [f0, f1] => Some(faces.normal_line(f0, p)?.dot(faces.normal_line(f1, p)?).abs() >= cos),
-        _ => None,
-    };
-    let Some(p) = faces.point(v) else { return false };
-    if parallel(fa, p) != Some(true) {
-        return false;
-    }
-    let crosses = |e: usize, fs: &[usize]| faces.edge_points(e).get(2).and_then(|&m| parallel(fs, m)) == Some(false);
-    crosses(a, fa) || crosses(b, fb)
+    (!faces.closes(v)).then_some(b)
 }
 
 /// Do two edges' faces (two each) lie on the same two faces: each the same face, or a piece of
@@ -764,7 +741,7 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     // A body another kernel holds: each face's cylinder as its kernel gives it, its side read
     // from the mesh's normals (`cylinder_extent`), reading no record.
     let held = b.held_body().is_some();
-    let faces = (!held).then(|| Faces::new(b.record(), (size * 1e-4).max(1e-6) * 10.0));
+    let faces = (!held).then(|| Faces::new(b, b.record(), (size * 1e-4).max(1e-6) * 10.0));
     // The facets of a curved face lie off it by up to the mesh's tolerance, so the triangle
     // nearest a point on a hole's wall can be one of the face round its rim (they share the
     // rim's points; in a thin plate the wall is a few long facets). Of the faces within that
