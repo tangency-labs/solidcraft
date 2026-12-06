@@ -1852,12 +1852,12 @@ sheets the two builds export are the same.
 ## A public assembly for drawing work (2026-12-06)
 
 The drawing work above was measured on private designs, which a pull request can't show.
-`examples/large-assembly.json` builds a public stand-in: a 60 × 40 × 6 mm plate with a 6 × 4 grid
-of 3 mm holes and a lofted spline bump (so its body is drawn from its mesh), made a component and
-placed 22 × 22 × 4 times, 1,936 bodies in all:
+`examples/perf/large-assembly.json` builds a public stand-in: a 60 × 40 × 6 mm plate with a 6 × 4
+grid of 3 mm holes and a lofted spline bump (so its body is drawn from its mesh), made a component
+and placed 22 × 22 × 4 times, 1,936 bodies in all:
 
 ```sh
-solidcraft-cli run examples/large-assembly.json --save large-assembly.sc
+solidcraft-cli run examples/perf/large-assembly.json --save large-assembly.sc
 ```
 
 It takes about 30 s and saves a 250 KB design. Its front, top and iso drawing views were refused
