@@ -10324,7 +10324,14 @@ mod tests {
             let pos_weak = std::sync::Arc::downgrade(&positions);
             let tri_weak = std::sync::Arc::downgrade(&triangles);
             let norm_weak = std::sync::Arc::downgrade(&corner_normals);
-            let mesh = MeshData { name: "ScanBody".into(), positions, triangles, corner_normals, color: Some([0.2, 0.4, 0.6]) };
+            let mesh = MeshData {
+                name: "ScanBody".into(),
+                positions,
+                triangles,
+                corner_normals,
+                fan_diagonals: Default::default(),
+                color: Some([0.2, 0.4, 0.6]),
+            };
 
             remember_read_parts(
                 &file,
@@ -10349,6 +10356,7 @@ mod tests {
                 positions: std::sync::Arc::from([-0.0, 0.0, -0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0]),
                 triangles: std::sync::Arc::from([0, 1, 2]),
                 corner_normals: std::sync::Arc::from([0.0, -0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]),
+                fan_diagonals: Default::default(),
                 color: Some([0.2, 0.4, 0.6]),
             };
             assert!(unchanged_read(&file, None, None, mode, bytes_hash, step_hash, faces_hash, &[equivalent]).is_some());
