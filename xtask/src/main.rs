@@ -28,6 +28,7 @@ mod layers;
 mod licences;
 mod lists;
 mod mesh_decisions;
+mod naming_corpus;
 mod package_includes;
 mod parallel;
 mod params;
@@ -132,6 +133,12 @@ commands:
                   that kernel, the loopback's or the probe's feature), results in DIR (default
                   target/kernel-cases-NAME) with each case's kernel and fallbacks to solidcore, and
                   no report; --strict: a case that passes with any fallback is `fallback` instead
+  naming-corpus --kernel NAME [--loopback-operations] [--strict] [--report FILE]
+                  the naming corpus on solidcore and on NAME (loopback, probe), each design
+                  compared (identical, names differ, fails to build), the report in FILE (default
+                  target/naming-corpus-NAME.txt); --loopback-operations: the loopback's operations
+                  registered as the kernel asked first; --strict: fails unless every design is
+                  identical
   kernel-compare DIR DIR...
                   kernel-cases runs on several kernels (their DIRs, the reference first) joined into
                   one table: per area and kernel, pass / refused / failed / fell back and the median
@@ -289,6 +296,7 @@ fn main() -> ExitCode {
         Some("i18n") => i18n::run(&root(), &rest),
         Some("kernel-cases") => kernel_cases::run(&rest),
         Some("kernel-compare") => kernel_compare::run(&rest),
+        Some("naming-corpus") => naming_corpus::run(&rest),
         Some("perf") => kernel_perf::run_local(&rest),
         Some("known-failing") => known_failing::run(&root(), &rest),
         Some("oracle") => cmd_oracle(rest.iter().position(|a| *a == "--cli").and_then(|i| rest.get(i + 1)).copied()),
