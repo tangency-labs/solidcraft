@@ -26,7 +26,7 @@ pub struct SectionFace<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SectionNearest {
     /// Each face's point in the section, within `tol` of its plane, and their distance, settled
-    /// to `tol`.
+    /// to `tol` (what the points still have to go, at the rate they slow, is no more than `tol`).
     Found {
         /// The first face's point, then the second's.
         points: [[f64; 3]; 2],
@@ -37,7 +37,7 @@ pub enum SectionNearest {
     NoAnswer,
     /// A face that does not reach the section: parallel to it off it, or trimmed short of it.
     OffSection,
-    /// The distance still shrinking past `tol` when the kernel's turns ran out: not established.
+    /// The points not settled when the kernel's turns ran out: the distance is not established.
     Unsettled,
 }
 
