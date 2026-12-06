@@ -532,8 +532,14 @@ impl FootBlend {
                 k,
                 crate::geom::tol::USE_DEFAULT,
             ));
-            let surface =
-                reaching_support(body, *face, surface, zone, &reach_box(&ends, spread + zone))?;
+            let surface = reaching_support(
+                k,
+                body,
+                *face,
+                surface,
+                zone,
+                &reach_box(&ends, spread + zone),
+            )?;
             let up = crate::topology::face::p2::outer_faceuse(body, *face)?
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face with no face use"))?;
             // the face's outer use is the one on a void: the infinite region or a cavity
