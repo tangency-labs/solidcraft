@@ -238,6 +238,7 @@ fn ties_outside(k: &ConstraintKind) -> bool {
         ConstraintKind::Fix { .. }
             | ConstraintKind::Pierce { .. }
             | ConstraintKind::OffsetDistance { .. }
+            | ConstraintKind::PatternSpacing { .. }
             | ConstraintKind::PatternPoint { .. }
             | ConstraintKind::PatternRadius { .. }
     )
