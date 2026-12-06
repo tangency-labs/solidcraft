@@ -1661,6 +1661,9 @@ mod tests {
         assert_eq!(s.doc.rigid_group_of(rig).unwrap().members.len(), 3);
         let expected = [[320, 2000, 200, 200], [320, 4500, 200, 200]];
         assert_eq!(shapes(&s), expected);
+        let beam_placement = s.doc.occurrences.iter().find(|o| o.parent == arm).unwrap().id;
+        run(&mut s, "joint.origin", json!({"name": "Beam datum", "occurrence": beam_placement, "point": [10, 0, 0]}));
+        run(&mut s, "joint.origin", json!({"name": "Rig datum", "occurrence": rig_placement.id, "point": [0, 0, 0]}));
 
         let file = dir.join("arm.sc");
         let out = run(&mut s, "component.extract", json!({"component": arm, "path": file}));
@@ -1670,9 +1673,12 @@ mod tests {
         assert_eq!(s.doc.occurrence_of(arm), Some(&arm_placement));
         assert_eq!(s.doc.rigid_group_of(rig).unwrap().members, [arm_placement.id]);
         assert_eq!(shapes(&s), expected);
+        assert_eq!(s.doc.assembly.origins.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Rig datum"]);
 
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path": file}));
+        let origins: Vec<_> = part.doc.assembly.origins.iter().map(|o| (o.name.as_str(), o.origin.occurrence)).collect();
+        assert_eq!(origins, [("Beam datum", beam_placement)]);
         assert_eq!(shapes(&part), [[320, 1000, 200, 200], [320, 3500, 200, 200]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
