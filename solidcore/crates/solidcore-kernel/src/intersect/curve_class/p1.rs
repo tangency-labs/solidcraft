@@ -3317,20 +3317,23 @@ fn surface_global_point_solve(
     point: Point3,
 ) -> Result<Option<(f64, Point2)>> {
     let tol = 0.001 * size.length();
-    let solutions = ignored(
-        surface.global_point_solve_point_test_off::<crate::surface::surface::p4::NoObject>(
+    let Some(bounded) = ignored(
+        surface.global_point_solve_point_test_off_bounded::<crate::surface::surface::p4::NoObject>(
             k,
             Some(crate::surface::surface::p4::NoObject),
             &surface.natural_uv_domain_with_nurb(k)?,
-            SolverOperation::Minimize,
             point,
             tol,
-            Some(1.0),
-            SolutionRequested::Single,
+            1.0,
         ),
     )?
-    .unwrap_or_default();
-    Ok(solutions.as_slice().first().map(|s| {
+    else {
+        return Ok(None);
+    };
+    if let Some(lower) = bounded.dropped_lower_bound {
+        check_target_omission(lower, 1.0, tol)?;
+    }
+    Ok(bounded.solutions.as_slice().first().map(|s| {
         (
             s.start.solution_value,
             Point2::new(
@@ -3339,6 +3342,22 @@ fn surface_global_point_solve(
             ),
         )
     }))
+}
+
+/// A checked omission must exclude the caller's entire acceptance band, not just
+/// the target itself. NaN, infinity and a bound on the boundary prove no omission.
+fn check_target_omission(lower: f64, target: f64, tolerance: f64) -> Result<()> {
+    if lower.is_finite() && lower > target.abs() + tolerance {
+        Ok(())
+    } else {
+        Err(SolidError::intersect(
+            OP_GAPS,
+            IntersectFailure::Defect {
+                why:
+                    "a bounded surface solve omitted a candidate without excluding the target band",
+            },
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -3451,5 +3470,62 @@ mod tests {
         assert!(!c.is_referenced(None));
         assert_eq!(object_dimension(Some(v)), 0);
         assert_eq!(object_dimension::<H>(None), 4);
+    }
+
+    #[test]
+    fn a_target_omission_must_exclude_the_whole_acceptance_band() {
+        assert!(check_target_omission(1.25, 1.0, 0.125).is_ok());
+        for lower in [0.0, 1.0, 1.125, f64::NAN, f64::INFINITY] {
+            let error = check_target_omission(lower, 1.0, 0.125).unwrap_err();
+            assert!(error.is_defect(), "{lower}: {error}");
+        }
+        assert!(check_target_omission(1.25, -1.0, 0.125).is_ok());
+    }
+
+    /// All four homogeneous weights are -1. Dividing coordinates by the same
+    /// nonzero weight gives S(u,v)=(u,v,0) exactly, but the positive-weight hull
+    /// certificate deliberately does not support this representation. It cannot
+    /// authorize discarding the real foot at (1/4,1/4,0), distance 2 away.
+    #[test]
+    fn an_uncertified_target_drop_keeps_a_real_surface_gap() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let pw = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, -1.0),
+                CPoint::new(0.0, -1.0, 0.0, -1.0),
+            ],
+            vec![
+                CPoint::new(-1.0, 0.0, 0.0, -1.0),
+                CPoint::new(-1.0, -1.0, 0.0, -1.0),
+            ],
+        ];
+        let surface = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                1,
+                1,
+                1,
+                3,
+                3,
+                &pw,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let point = Point3::new(0.25, 0.25, 2.0);
+        let solution: Solution<()> = Solution::new();
+        let gaps =
+            get_cci_surface_gaps(&k, point, point, &solution, &[&surface], &[None], 0).unwrap();
+        assert!(gaps.success);
+        assert_eq!(gaps.uv_points.len(), 1);
+        let actual = surface.evaluate_point(&k, gaps.uv_points[0]).unwrap();
+        assert!(actual.distance(Point3::new(0.25, 0.25, 0.0)) < 1e-10);
+        assert!((gaps.curve_surface_gap - actual.distance(point)).abs() < 1e-12);
+        assert!((gaps.curve_surface_gap - 2.0).abs() < 1e-10);
+        // A retained point supplies its distance; its mere existence is not a hit.
+        assert!(gaps.curve_surface_gap > 1.0);
     }
 }

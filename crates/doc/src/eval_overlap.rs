@@ -196,6 +196,11 @@ impl Checks {
         }
     }
 
+    /// The checks run beside the evaluation ([`Checks::detach`] detaches them), not in line.
+    pub fn detaches(&self) -> bool {
+        self.on
+    }
+
     /// The check of the bodies `after` adds to `before`, detached from them so it can run beside
     /// the features after it ([`kernel::detach_kept`]); `None` when it runs in line.
     pub fn detach(&self, before: &ModelState, after: &ModelState) -> Option<Vec<(String, kernel::KeptCheck)>> {
@@ -553,6 +558,7 @@ mod tests {
             lost_projections: None,
             ms: 0.0,
             state: Arc::new(ModelState::default()),
+            unchecked: None,
         };
         CacheEntry { key, feature: 0, whole, bytes: 1, change: None }
     }

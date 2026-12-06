@@ -1034,6 +1034,7 @@ pub fn mesh_import_feature_in_prepared(
             triangles: object.triangles.into_iter().flatten().collect(),
             color: object.color,
             corner_normals: object.corner_normals.into_iter().flatten().flat_map(<[f64; 3]>::from).collect(),
+            fan_diagonals: object.fan_diagonals.into_iter().flatten().collect(),
         })
         .collect();
     // Check every mesh now, so the command fails rather than the timeline.
@@ -2241,6 +2242,8 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         tri_faces,
         faces,
         corner_normals: Vec::new(),
+        // Export writes triangles; a fan diagonal is a reader's mark on a polygon's split.
+        fan_diagonals: Vec::new(),
     };
     Ok((object, notes))
 }

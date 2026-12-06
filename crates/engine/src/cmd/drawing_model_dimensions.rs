@@ -139,6 +139,7 @@ fn place(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure) -> 
         text: None,
         decimals: None,
         override_text: None,
+        tolerance: None,
         choose_diameter: false,
         fit_sheet,
     };
