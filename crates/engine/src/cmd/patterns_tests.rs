@@ -3131,9 +3131,13 @@ fn a_pattern_of_a_join_and_a_later_to_object_cut_whose_stop_is_removed_keeps_the
 /// window's four edges along x, patterned 50 mm up. With `rail_bottom` -5, the rail's copy (z 45
 /// to 48) only touches the top of the original window. With -6, it reaches 1 mm into the window's
 /// span (z 44 to 47), in front of the wall. Cutting the original window again before its copies
-/// took the original's rounds with it; only the copies kept theirs.
-fn window_pattern_with_a_rail(rail_bottom: f64) -> Session {
+/// took the original's rounds with it; only the copies kept theirs. With `moved`, it is all built
+/// in a component, which is then moved 60 mm along x.
+fn window_pattern_with_a_rail(rail_bottom: f64, moved: bool) -> Session {
     let mut s = Session::default();
+    if moved {
+        run(&mut s, "component.create", json!({"name": "Unit"}));
+    }
     for (command, params) in [
         ("solid.box", json!({"corner": [-5, -100, -15], "length": 5, "width": 100, "height": 175, "body_name": "Wall"})),
         ("solid.box", json!({"corner": [0, -100, rail_bottom], "length": 10, "width": 30, "height": 3, "operation": "join", "name": "Rail"})),
@@ -3148,6 +3152,12 @@ fn window_pattern_with_a_rail(rail_bottom: f64) -> Session {
     let r =
         run(&mut s, "solid.pattern.rectangular", json!({"features": ["Rail", "Window", "Rounds"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50}));
     assert!(r["error"].is_null(), "{r}");
+    if moved {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        // The first part is grounded when it is made; this one is moved.
+        run(&mut s, "occurrence.ground", json!({"occurrence": 2, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": 2, "translate": [60, 0, 0]}));
+    }
     s
 }
 
@@ -3164,7 +3174,7 @@ fn assert_both_windows_rounded(s: &mut Session, refilled: f64) {
 
 #[test]
 fn a_pattern_whose_join_copy_touches_the_original_cut_keeps_its_fillets() {
-    let mut s = window_pattern_with_a_rail(-5.0);
+    let mut s = window_pattern_with_a_rail(-5.0, false);
     assert_both_windows_rounded(&mut s, 0.0);
 }
 
@@ -3172,7 +3182,15 @@ fn a_pattern_whose_join_copy_touches_the_original_cut_keeps_its_fillets() {
 /// front of the wall, is cut away as the window cuts it, and the original window keeps its rounds.
 #[test]
 fn a_pattern_whose_join_copy_fills_part_of_the_original_cut_keeps_its_fillets() {
-    let mut s = window_pattern_with_a_rail(-6.0);
+    let mut s = window_pattern_with_a_rail(-6.0, false);
+    assert_both_windows_rounded(&mut s, 10.0 * 10.0 * 1.0);
+}
+
+/// The same, all in a component that is moved after the pattern: the rail's copy is met in the
+/// frame the window's tool is built in, so the part of it in the window is still found.
+#[test]
+fn a_pattern_in_a_moved_component_whose_join_copy_fills_part_of_the_original_cut_keeps_its_fillets() {
+    let mut s = window_pattern_with_a_rail(-6.0, true);
     assert_both_windows_rounded(&mut s, 10.0 * 10.0 * 1.0);
 }
 

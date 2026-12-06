@@ -23256,10 +23256,21 @@ fn source_tools(
     Ok(tools)
 }
 
-/// A copy that a join of a pattern or mirror has joined, with its box (`None`: not known).
+/// A copy that a join of a pattern or mirror has joined, with its box and the frame the join's
+/// tools are built in (`None`: not known).
 struct JoinedCopy {
     bounds: Option<solidcraft_geom::Aabb3>,
+    frame: Option<crate::Mat>,
     copy: Traced,
+}
+
+/// The frame feature `f`'s drawn tools are built in (see [`ToolFrames`]): the identity in a design
+/// with no placed components or bodies, `None` where it is not known.
+fn tools_frame(doc: &Document, f: &Feature) -> Option<crate::Mat> {
+    if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
+        return Some(crate::IDENTITY);
+    }
+    tools_component(doc, f).map(|c| doc.component_transform(c))
 }
 
 /// Less than this (mm³) of a cut tool inside a join copy is a touch, not material the copy put
@@ -23292,23 +23303,16 @@ fn refilled_cut_tools(
     let _frames = ToolFrames::install(doc, src, st);
     // A tool the cut cannot build again here leaves the cut as it was made: the copies still cut.
     let Ok(tools) = source_tools(doc, vals, st, inputs, src, sources, separate) else { return Ok(None) };
+    let frame = tools_frame(doc, src);
     let mut refilled = Vec::new();
     for tool in tools {
         let bounds = tool_cut_box(&tool.body, 0.0);
-        let meeting = joined.iter().filter(|j| match (&bounds, &j.bounds) {
-            (Some(b), Some(j)) => j.meets(b),
-            _ => true,
-        });
-        for j in meeting {
-            match kernel::boolean(&tool.body, &j.copy.body, BoolOp::Intersect) {
+        for j in joined {
+            match refilled_part(&tool, bounds.as_ref(), frame.as_ref(), j) {
+                Ok(Some(inside)) => refilled.push(inside),
                 Ok(None) => {}
-                Ok(Some(inside)) => {
-                    if kernel::measure_mass(&inside).is_ok_and(|m| m.volume > REFILL_MIN_VOLUME) {
-                        refilled.push(Traced::step(inside, &[&tool, &j.copy]));
-                    }
-                }
                 // A cancelled rebuild stops here, and is not taken for a part not found.
-                Err(e) if kernel::watch::cancelled() => return Err(e.into()),
+                Err(e) if kernel::watch::cancelled() => return Err(e),
                 // Where the part inside a copy cannot be found, the whole tool is cut again: the
                 // cut's own opening stays, as it did before #27418.
                 Err(e) => {
@@ -23324,6 +23328,32 @@ fn refilled_cut_tools(
     }
     // Not remembered by the cut's recipe: the body it cuts is not the one the cut was made in.
     Ok(Some(refilled.into_iter().map(|t| t.rebuilt(src.id).with_recipe(None)).collect()))
+}
+
+/// The part of cut tool `tool` (its box `bounds`, built in `frame`) inside join copy `j`, its faces
+/// named as the tool's and the copy's: `None` where they are apart or only touch. An error where
+/// the part cannot be found: an unknown frame, a failed move into the tool's frame, a failed
+/// intersection or a volume that cannot be measured.
+fn refilled_part(tool: &Traced, bounds: Option<&solidcraft_geom::Aabb3>, frame: Option<&crate::Mat>, j: &JoinedCopy) -> Result<Option<Traced>> {
+    let unknown = || DocError::Invalid("the frame of a joined copy or of the cut is not known".into());
+    let (Some(frame), Some(own)) = (frame, j.frame.as_ref()) else { return Err(unknown()) };
+    // The copy moved into the frame the cut's tools are built in, as `ToolFrames` moves a tool
+    // into a body's frame.
+    let moved;
+    let (copy, copy_bounds) = if frame == own {
+        (&j.copy, j.bounds)
+    } else {
+        let into = crate::mat_inverse(frame).ok_or_else(unknown)?;
+        moved = j.copy.then(kernel::transform_matrix(&j.copy.body, crate::mat_mul(&into, own))?);
+        (&moved, tool_cut_box(&moved.body, 0.0))
+    };
+    if let (Some(a), Some(b)) = (bounds, copy_bounds.as_ref())
+        && !a.meets(b)
+    {
+        return Ok(None);
+    }
+    let Some(inside) = kernel::boolean(&tool.body, &copy.body, BoolOp::Intersect)? else { return Ok(None) };
+    Ok((kernel::measure_mass(&inside)?.volume > REFILL_MIN_VOLUME).then(|| Traced::step(inside, &[tool, copy])))
 }
 
 /// Exact box of a cut tool, grown by twice its tolerance plus `extra_tol`: tools whose boxes are
@@ -24446,7 +24476,8 @@ fn replay_planned(
             sources,
         )?;
         if op == Operation::Join {
-            joined.extend(built.copies.iter().map(|t| JoinedCopy { bounds: tool_cut_box(&t.body, 0.0), copy: t.clone() }));
+            let frame = tools_frame(doc, src);
+            joined.extend(built.copies.iter().map(|t| JoinedCopy { bounds: tool_cut_box(&t.body, 0.0), frame, copy: t.clone() }));
         }
         if can_batch && !built.copies.is_empty() {
             let fits_pending = pending.as_ref().is_some_and(|batch| batch.copies.len() + built.copies.len() <= batch_limit);
