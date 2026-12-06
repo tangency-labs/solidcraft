@@ -1007,6 +1007,10 @@ pub struct Session {
     redo_watch: Option<RedoWatch>,
     /// Only a constructor running inside timeline.redefine may retain the old pattern exclusions.
     pattern_edit: Option<u64>,
+    /// A blend constructor running inside timeline.redefine only makes its feature: the trial
+    /// builds the edited feature itself at its own place right after, so building the
+    /// constructor's temporary copy too would build the same round twice.
+    pub(crate) construct_only: bool,
     /// Sketch feature being edited (sketch mode).
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -1919,6 +1923,7 @@ impl Session {
             redo: Vec::new(),
             redo_watch: None,
             pattern_edit: None,
+            construct_only: false,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -4973,6 +4978,7 @@ impl Session {
             redo: Vec::new(),
             redo_watch: Some(redo_watch),
             pattern_edit: None,
+            construct_only: false,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),
