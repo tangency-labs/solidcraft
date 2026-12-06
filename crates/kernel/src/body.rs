@@ -8,6 +8,10 @@ use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
 use crate::{EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
 
+/// What [`Body::nearest_in_section`] finds: the faces' points and their distance, or why there
+/// are none (solidcore-ops' own).
+pub use solidcore_ops::section_nearest::SectionNearest;
+
 #[path = "planar_regularize.rs"]
 mod planar_regularize;
 #[path = "planar_sources.rs"]
@@ -99,14 +103,26 @@ impl Placing {
 #[derive(Debug)]
 pub(crate) struct LazyMove {
     source: std::sync::Arc<Brep>,
+    /// Exact tight bounds of `source`, shared with the unmoved body and all its lazy copies so
+    /// pattern copies reuse one template measurement instead of re-measuring SMLib bounds per copy.
+    source_bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
+    /// Weak handle to `source`'s SMLib form so the first copy measuring `source_bounds` reuses it
+    /// if alive without pinning it past [`Body::release_kernel_form`].
+    source_smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
     motion: crate::placement::Rigid,
     matrix: [[f64; 4]; 4],
     made: std::sync::OnceLock<std::sync::Arc<Brep>>,
 }
 
 impl LazyMove {
-    pub(crate) fn new(source: std::sync::Arc<Brep>, motion: crate::placement::Rigid, matrix: [[f64; 4]; 4]) -> LazyMove {
-        LazyMove { source, motion, matrix, made: std::sync::OnceLock::new() }
+    pub(crate) fn new(
+        source: std::sync::Arc<Brep>,
+        source_bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
+        source_smlib: std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>>,
+        motion: crate::placement::Rigid,
+        matrix: [[f64; 4]; 4],
+    ) -> LazyMove {
+        LazyMove { source, source_bounds, source_smlib, motion, matrix, made: std::sync::OnceLock::new() }
     }
 
     fn record(&self) -> &std::sync::Arc<Brep> {
@@ -128,6 +144,18 @@ impl LazyMove {
     /// its counts, its size.
     pub(crate) fn source(&self) -> &std::sync::Arc<Brep> {
         &self.source
+    }
+
+    pub(crate) fn source_bounds(&self) -> &std::sync::Arc<std::sync::Mutex<Option<Aabb3>>> {
+        &self.source_bounds
+    }
+
+    pub(crate) fn source_smlib(&self) -> &std::sync::Weak<FormCell<solidcraft_smlib::Brep, Refusal>> {
+        &self.source_smlib
+    }
+
+    pub(crate) fn motion(&self) -> &crate::placement::Rigid {
+        &self.motion
     }
 }
 
@@ -730,6 +758,8 @@ fn same_shared<T: PartialEq>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync
 /// canonical order) and at least one face. A solid's faces bound material; a surface body's lie
 /// in open shells.
 pub(crate) fn solid_record(record: Brep) -> Result<Brep> {
+    #[cfg(test)]
+    path_counts::SOLID_RECORD.with(|c| c.set(c.get() + 1));
     // The record validator exposes its reason as a static string. Identify the
     // ceiling check here so pattern evaluation can give advice for that failure.
     solidcore_ops::record_check::validate_built(&record).map_err(|e| match e.0 {
@@ -740,6 +770,23 @@ pub(crate) fn solid_record(record: Brep) -> Result<Brep> {
         return Err(KernelError::Failed("empty result".into()));
     }
     Ok(record)
+}
+
+/// Counts of the work an import of linked bodies does ([`Body::own_record_and_body`]), for the
+/// tests that pin them: a count, not a time. Per thread, so tests do not mix.
+#[cfg(test)]
+pub(crate) mod path_counts {
+    use std::cell::Cell;
+    thread_local! {
+        /// Calls of [`super::solid_record`].
+        pub(crate) static SOLID_RECORD: Cell<usize> = const { Cell::new(0) };
+        /// Clones of a [`super::Brep`] made on the import path.
+        pub(crate) static BREP_CLONES: Cell<usize> = const { Cell::new(0) };
+    }
+    /// The two counts (record checks, record clones), then both back to zero.
+    pub(crate) fn take() -> (usize, usize) {
+        (SOLID_RECORD.with(|c| c.replace(0)), BREP_CLONES.with(|c| c.replace(0)))
+    }
 }
 
 /// The record of no solid: only the infinite region.
@@ -1008,6 +1055,36 @@ impl Body {
     /// record says.
     pub fn from_record(record: Brep) -> Result<Body> {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
+    }
+
+    /// The body of `record`, which MUST already have passed [`solid_record`] unchanged: it is not
+    /// checked again. Only [`Body::own_record_and_body`] calls it, with a copy of the record of a
+    /// body that is ready (a ready record was checked when its body was made).
+    fn from_validated_record(record: Brep) -> Body {
+        Body::made(Body::bare(record, None))
+    }
+
+    /// A copy of this body's record, and the body [`Body::from_record`] makes of another copy of
+    /// it (nothing else set: no colour, paint, face sources or unchecked faces), as a linked
+    /// design is imported as records. The copies are equal to the bit to the record read.
+    ///
+    /// The check [`solid_record`] makes is skipped when this body's record is ready
+    /// ([`RecordCell::Ready`], not a mesh body): every ready record of a body that has faces was
+    /// checked when its body was made (`Body::bare` is called only after `solid_record`, and the
+    /// record is immutable behind its `Arc`), and the check only reads the record (it neither
+    /// normalizes nor caches), so a second one over the same bits can only say the same. A record
+    /// moved lazily or held by another kernel has not been checked as it is, so it is checked as
+    /// before.
+    pub(crate) fn own_record_and_body(&self) -> Result<(Brep, Body)> {
+        let record = self.record();
+        #[cfg(test)]
+        path_counts::BREP_CLONES.with(|c| c.set(c.get() + 2));
+        let (kept, owned) = (record.clone(), record.clone());
+        let body = match self.record {
+            RecordCell::Ready(_) if !self.is_mesh() => Body::from_validated_record(owned),
+            _ => Body::from_record(owned)?,
+        };
+        Ok((kept, body))
     }
 
     /// [`Body::from_record`] as solidcore holds it, whatever kernel the build holds the bodies
@@ -1395,7 +1472,8 @@ impl Body {
                 Some(t) => t,
                 None => h.record(std::panic::Location::caller()).tolerance,
             },
-            RecordCell::Ready(_) | RecordCell::Moved(_) => self.record.arc().tolerance,
+            RecordCell::Ready(r) => r.tolerance,
+            RecordCell::Moved(m) => m.source().tolerance,
         }
     }
 
@@ -1924,6 +2002,26 @@ impl Body {
         }
     }
 
+    /// [`Body::ops_body`] for a look that need not keep the form: the form the body holds, or one
+    /// made from the record for the caller alone and let go with it, so a body asked once (a
+    /// boolean's result looked over for creases that turn) still holds the record alone until a
+    /// use asks for a form (#19629). None where [`Body::ops_body`] gives none, or the record is
+    /// not converted now.
+    pub(crate) fn ops_body_unkept(&self) -> Option<OpsForm> {
+        if let Some(own) = self.own() {
+            return own.ops_body_unkept();
+        }
+        if self.is_mesh() || self.ops.refusal().is_some() {
+            return None;
+        }
+        if let Some(form) = self.ops.get() {
+            return Some(form);
+        }
+        solidcraft_smlib::start();
+        let fast = self.unchecked_faces();
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)).ok().map(std::sync::Arc::new)
+    }
+
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
     pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
         if self.is_mesh() {
@@ -2427,9 +2525,14 @@ impl Body {
             Some((shared, t)) => Some(std::sync::Arc::new((shared.clone(), solidcore_ops::affine::then(t, &matrix).ok()?))),
             None => None,
         };
-        let (source, matrix) = match self.record.lazy().filter(|_| self.record.pending()) {
-            Some(inner) => (inner.source().clone(), solidcore_ops::affine::then(&inner.matrix, &matrix).ok()?),
-            None => (self.record.arc().clone(), matrix),
+        let (source, source_bounds, source_smlib, matrix) = match self.record.lazy().filter(|_| self.record.pending()) {
+            Some(inner) => (
+                inner.source().clone(),
+                inner.source_bounds().clone(),
+                inner.source_smlib().clone(),
+                solidcore_ops::affine::then(&inner.matrix, &matrix).ok()?,
+            ),
+            None => (self.record.arc().clone(), self.bounds.clone(), std::sync::Arc::downgrade(&self.smlib), matrix),
         };
         let motion = crate::placement::Rigid::of_matrix(&matrix).filter(|m| movable.by(m))?;
         // Past the ceiling the copy is moved now, so `validate_built` refuses it. A lazy record
@@ -2438,7 +2541,7 @@ impl Body {
             return None;
         }
         Some(Body {
-            record: RecordCell::Moved(std::sync::Arc::new(LazyMove::new(source, motion, matrix))),
+            record: RecordCell::Moved(std::sync::Arc::new(LazyMove::new(source, source_bounds, source_smlib, motion, matrix))),
             placing: self.placing.clone(),
             smlib: std::sync::Arc::default(),
             ops: std::sync::Arc::default(),
@@ -2644,9 +2747,184 @@ impl Body {
         Some(*self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(b))
     }
 
-    /// Whether [`Body::exact_bounds`] is already cached for this body.
+    /// Whether [`Body::exact_bounds`] is already cached for this body (directly or via an
+    /// axis-aligned lazy move of a template whose bounds are already cached).
     pub(crate) fn has_cached_bounds(&self) -> bool {
-        self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some())
+        self.is_mesh()
+            || self.bounds.lock().ok().is_some_and(|g| g.is_some())
+            || self.record.lazy().is_some_and(|l| l.motion().is_axis_aligned() && l.source_bounds().lock().ok().is_some_and(|g| g.is_some()))
+    }
+
+    /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
+    /// now, or `None` when bounds are already available without calling SMLib.
+    pub(crate) fn cold_bounds_key(&self) -> Option<usize> {
+        if self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some()) {
+            return None;
+        }
+        if let Some(lazy) = self.record.lazy() {
+            if lazy.source_bounds().lock().ok().is_some_and(|g| g.is_some()) {
+                return None;
+            }
+            return Some(std::sync::Arc::as_ptr(lazy.source_bounds()) as usize);
+        }
+        Some(std::sync::Arc::as_ptr(&self.bounds) as usize)
+    }
+
+    /// Measure (once) and return the exact tight bounds of `lazy.source()`, reusing the source
+    /// body's cached SMLib form if still alive and caching the result in `lazy.source_bounds` so
+    /// every rigidly placed copy of the same template shares one measurement.
+    fn lazy_source_bounds(&self, lazy: &LazyMove) -> Result<Aabb3> {
+        let mut src_slot = lazy.source_bounds().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(b) = *src_slot {
+            return Ok(b);
+        }
+        let (lo, hi) = if let Some(brep) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
+            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+        } else {
+            let fast = self.unchecked_faces();
+            let brep = solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record_unchecked(lazy.source().as_ref(), true, &fast))
+                .map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+            brep.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?
+        };
+        let b = Aabb3 { min: v3(lo), max: v3(hi) };
+        *src_slot = Some(b);
+        Ok(b)
+    }
+
+    /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact
+    /// (`true`: [`Body::exact_bounds`]; `false`: the template's exact tight box rigidly rotated
+    /// into place, a conservative enclosing box that avoids re-measuring SMLib bounds per copy).
+    pub(crate) fn conservative_bounds(&self) -> Result<(Aabb3, bool)> {
+        if let Some(held) = self.held_bounds() {
+            return Ok((held, true));
+        }
+        if self.is_mesh() {
+            return Ok((self.outline_bounds(), true));
+        }
+        if let Some(b) = self.bounds.lock().ok().and_then(|g| *g) {
+            return Ok((b, true));
+        }
+        if let Some(lazy) = self.record.lazy() {
+            let src_bb = self.lazy_source_bounds(lazy)?;
+            if let Some(moved_bb) = lazy.motion().transform_aabb(src_bb) {
+                if lazy.motion().is_axis_aligned() {
+                    *self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(moved_bb);
+                    return Ok((moved_bb, true));
+                }
+                return Ok((moved_bb, false));
+            }
+        }
+        Ok((self.exact_bounds()?, true))
+    }
+
+    /// Whether [`Body::exact_bounds`] has a populated tight bounding box cache entry.
+    #[doc(hidden)]
+    pub fn has_cached_exact_bounds(&self) -> bool {
+        self.bounds.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    /// Whether [`crate::measure_mass`] has a populated SMLib mass-properties cache entry.
+    #[doc(hidden)]
+    pub fn has_cached_mass(&self) -> bool {
+        self.mass.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    /// Cached SMLib mass properties `(volume, area, centroid)` if already measured on this record.
+    pub(crate) fn cached_mass(&self) -> Option<(f64, f64, Vec3)> {
+        self.mass.lock().ok().and_then(|g| *g)
+    }
+
+    /// Cached tight bounding box ([`Body::exact_bounds`]) if already measured on this record.
+    pub(crate) fn cached_bounds(&self) -> Option<Aabb3> {
+        self.bounds.lock().ok().and_then(|g| *g)
+    }
+
+    /// Whether this body's cached SMLib mass properties are authoritative for [`crate::measure_mass`].
+    pub(crate) fn caches_smlib_mass(&self) -> bool {
+        !self.is_mesh() && (self.own().is_some() || self.held_body().is_none())
+    }
+
+    /// Pre-populate this body's cached mass properties and/or exact bounds from a trusted local
+    /// cache entry. Only populates empty slots and ignores non-applicable bodies (mesh or external
+    /// held kernels that measure themselves).
+    pub(crate) fn seed_cached_measure(&self, mass: Option<(f64, f64, Vec3)>, bounds: Option<Aabb3>) {
+        if self.is_mesh() {
+            return;
+        }
+        if let Some(b) = bounds
+            && b.min.is_finite()
+            && b.max.is_finite()
+            && !b.is_empty()
+        {
+            let mut slot = self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.get_or_insert(b);
+        }
+        if let Some((volume, area, centroid)) = mass
+            && self.caches_smlib_mass()
+            && volume.is_finite()
+            && area.is_finite()
+            && area >= 0.0
+            && centroid.is_finite()
+        {
+            let mut slot = self.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.get_or_insert((volume, area, centroid));
+            if let Some(cell) = &self.volume
+                && let Ok(mut vslot) = cell.lock()
+            {
+                vslot.get_or_insert((0, volume));
+            }
+        }
+    }
+
+    /// Cached SMLib mass properties and tight bounds as exact IEEE-754 bit patterns, for local
+    /// persistent caches (`[volume, area, cx, cy, cz]` and `[min_x, min_y, min_z, max_x, max_y, max_z]`).
+    #[doc(hidden)]
+    pub fn cached_measure_bits(&self) -> (Option<[u64; 5]>, Option<[u64; 6]>) {
+        if self.is_mesh() {
+            return (None, None);
+        }
+        let mass = self
+            .caches_smlib_mass()
+            .then(|| self.cached_mass())
+            .flatten()
+            .map(|(v, a, c)| [v.to_bits(), a.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]);
+        let bounds = self
+            .cached_bounds()
+            .map(|b| [b.min.x.to_bits(), b.min.y.to_bits(), b.min.z.to_bits(), b.max.x.to_bits(), b.max.y.to_bits(), b.max.z.to_bits()]);
+        (mass, bounds)
+    }
+
+    /// Validate and seed cached mass properties and tight bounds from exact IEEE-754 bit patterns.
+    /// Returns `false` if any supplied bit pattern is non-finite, has negative area, or forms an
+    /// inverted bounding box.
+    #[doc(hidden)]
+    pub fn seed_cached_measure_bits(&self, mass_bits: Option<[u64; 5]>, bounds_bits: Option<[u64; 6]>) -> bool {
+        let mass = match mass_bits {
+            Some([v, a, cx, cy, cz]) => {
+                let (volume, area, centroid) =
+                    (f64::from_bits(v), f64::from_bits(a), Vec3::new(f64::from_bits(cx), f64::from_bits(cy), f64::from_bits(cz)));
+                if !(volume.is_finite() && area.is_finite() && area >= 0.0 && centroid.is_finite()) {
+                    return false;
+                }
+                Some((volume, area, centroid))
+            }
+            None => None,
+        };
+        let bounds = match bounds_bits {
+            Some([lx, ly, lz, hx, hy, hz]) => {
+                let (min, max) = (
+                    Vec3::new(f64::from_bits(lx), f64::from_bits(ly), f64::from_bits(lz)),
+                    Vec3::new(f64::from_bits(hx), f64::from_bits(hy), f64::from_bits(hz)),
+                );
+                if !(min.is_finite() && max.is_finite() && min.x <= max.x && min.y <= max.y && min.z <= max.z) {
+                    return false;
+                }
+                Some(Aabb3 { min, max })
+            }
+            None => None,
+        };
+        self.seed_cached_measure(mass, bounds);
+        true
     }
 
     /// The exact box of the body's faces, edges and vertices (SMLib's tight box); a mesh body's
@@ -2665,6 +2943,17 @@ impl Body {
         }
         let b = if self.is_mesh() {
             self.outline_bounds()
+        } else if let Some(lazy) = self.record.lazy()
+            && lazy.motion().is_axis_aligned()
+        {
+            let src_bb = self.lazy_source_bounds(lazy)?;
+            match lazy.motion().transform_aabb(src_bb) {
+                Some(moved_bb) => moved_bb,
+                None => {
+                    let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
+                    Aabb3 { min: v3(lo), max: v3(hi) }
+                }
+            }
         } else {
             let (lo, hi) = self.smlib()?.bounds().map_err(|e| KernelError::smlib("SMLib bounds", e))?;
             Aabb3 { min: v3(lo), max: v3(hi) }
@@ -3963,6 +4252,38 @@ impl Body {
         Ok(c.map(members_closest))
     }
 
+    /// The nearest points of face `face` of this body and face `other_face` of `other` held to
+    /// the plane through `origin` square to `along` (a section across a path at `origin`), and
+    /// their distance: each face's exact nearest point slid along the face back into that plane,
+    /// by turns until the distance stops shrinking by more than `tol`
+    /// ([`solidcore_ops::section_nearest::faces_nearest_in_section`]). A face sloping along
+    /// `along` does not draw the points out of the plane, as [`Body::closest_to_point`]'s would.
+    /// A face that does not reach the plane, and a distance not settled to `tol`, are said so
+    /// ([`SectionNearest`]), never reported as a distance.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for an index past either body's faces, an `origin` or `along`
+    /// that is not finite, a zero `along`, a `tol` that is not finite and positive, and a face
+    /// with no normal at a point (a pole, an apex) or no side that faces out, as
+    /// [`Body::face_normal_at`] gives them; [`KernelError::Failed`] for a mesh body and the
+    /// kernel's failure.
+    pub fn nearest_in_section(
+        &self,
+        face: usize,
+        other: &Body,
+        other_face: usize,
+        origin: [f64; 3],
+        along: [f64; 3],
+        tol: f64,
+    ) -> Result<SectionNearest> {
+        use solidcore_ops::section_nearest::{SectionFace, faces_nearest_in_section};
+        const WHAT: &str = "nearest points in a section";
+        let mine = self.exact_form(WHAT)?;
+        let theirs = other.exact_form(WHAT)?;
+        let faces = [SectionFace { body: &mine.0, order: &mine.1, face }, SectionFace { body: &theirs.0, order: &theirs.1, face: other_face }];
+        faces_nearest_in_section(faces, origin, along, tol).map_err(|e| section_failure(WHAT, e))
+    }
+
     /// The closest points of edge `edge` of `other` (over its interval) and faces `faces` and
     /// edges `edges` of this body, as [`Body::closest_to_point`] measures them
     /// ([`solidcore_ops::Body::closest_to_curve`]).
@@ -4766,7 +5087,59 @@ pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
     }
 }
 
+/// [`Body::nearest_in_section`]'s errors: a face's normal refused as [`Body::face_normal_at`]
+/// refuses it (no normal there, a pole or an apex; no side that faces out) is
+/// [`KernelError::Invalid`], as it was when the caller read the normals itself; the rest as
+/// [`ops_failure`].
+fn section_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Degenerate => KernelError::Invalid(format!("{what}: the face has no normal at that point")),
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("{what}: the face has no side that faces out: {why}")),
+        e => ops_failure(what, e),
+    }
+}
+
 /// solidcore-ops' closest points, field for field.
 fn members_closest(c: solidcore_ops::measure::MembersClosest) -> solidcraft_kernel_api::MembersClosest {
     solidcraft_kernel_api::MembersClosest { distance: c.distance, from: c.from, to: c.to }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    /// A pole or an apex refused by the normal query reaches the caller as `Invalid`, as
+    /// `Body::face_normal_at` gives it; an argument refused stays `Invalid`, a failure `Failed`.
+    #[test]
+    fn a_normal_refused_in_a_section_is_invalid_as_the_face_normal_gives_it() {
+        let what = "nearest points in a section";
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Degenerate), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Unsupported("material on both sides")), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
+    }
+
+    /// Two boxes' faces parallel to the section and off it are said not to reach it; a zero or
+    /// not finite direction and a tolerance that is not finite and positive are `Invalid`.
+    #[test]
+    fn a_section_the_faces_do_not_reach_or_cannot_be_read_is_refused() {
+        let face_at = |b: &Body, x: f64| {
+            (0..b.face_count())
+                .find(|&f| b.face_square_level(f, [1.0, 0.0, 0.0].into(), [x, 0.0, 0.0].into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap()
+        };
+        let a = crate::box_solid(Vec3::new(0.0, -5.0, -5.0), Vec3::new(1.0, 5.0, 5.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(2.0, -5.0, -5.0), Vec3::new(3.0, 5.0, 5.0)).unwrap();
+        let (fa, fb) = (face_at(&a, 1.0), face_at(&b, 2.0));
+        let section = |origin: [f64; 3], along: [f64; 3], tol: f64| a.nearest_in_section(fa, &b, fb, origin, along, tol);
+        assert_eq!(section([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1e-9).unwrap(), SectionNearest::OffSection);
+        // across the gap at y = 0: the faces' points 1 apart
+        match section([1.5, 0.0, 0.0], [0.0, 1.0, 0.0], 1e-9).unwrap() {
+            SectionNearest::Found { gap, .. } => assert!((gap - 1.0).abs() < 1e-9, "{gap}"),
+            other => panic!("{other:?}"),
+        }
+        for (along, tol) in [([0.0; 3], 1e-9), ([f64::NAN, 0.0, 0.0], 1e-9), ([1.0, 0.0, 0.0], f64::INFINITY), ([1.0, 0.0, 0.0], 0.0)] {
+            assert!(matches!(section([1.5, 0.0, 0.0], along, tol), Err(KernelError::Invalid(_))), "{along:?} {tol}");
+        }
+    }
 }

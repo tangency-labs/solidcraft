@@ -1,5 +1,8 @@
 //! Geometry queries for picking a Form in a projected viewport.
 
+/// Exact trimmed native-face region queries.
+pub mod native_face;
+
 use super::vec::VecExt;
 use crate::math::det;
 use crate::Vec3;
@@ -117,9 +120,13 @@ pub struct Projection {
 
 impl Projection {
     fn clip(self, point: Vec3) -> [f64; 4] {
+        self.clip_homogeneous([point.x, point.y, point.z, 1.0])
+    }
+
+    fn clip_homogeneous(self, world: [f64; 4]) -> [f64; 4] {
         self.matrix
             .into_iter()
-            .zip([point.x, point.y, point.z, 1.0])
+            .zip(world)
             .fold([0.0; 4], |mut out, (col, v)| {
                 for (result, value) in out.iter_mut().zip(col) {
                     *result += value * v;
