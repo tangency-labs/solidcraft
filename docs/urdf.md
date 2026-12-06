@@ -178,8 +178,8 @@ the assembly.
 
 1. From `base_link` and the grounded occurrences, it follows the joints outwards.
 2. A group of parts joined to each other but to nothing grounded is fixed where it is by the
-   A side of its first joint, as the solver does when nothing is grounded. A warning says the
-   part is not grounded.
+   A side of its first joint, which is the hold the solver itself gives such a group. A warning
+   says the part is not grounded.
 3. A part no joint reaches is fixed where it is. A nested one hangs on its parent part, so it
    moves with it, as in SolidCraft. A top-level one hangs on `base_link`, with a warning.
 4. A joint that would close a loop is left out, with a warning, since a tree cannot hold it.

@@ -37,6 +37,9 @@ pub(crate) struct Counts {
     pub moved: usize,
     pub digested: usize,
     pub imports_read: usize,
+    /// Imported files handed to worker threads to be read ahead of the timeline
+    /// ([`super::parallel::prefetch_imports`]), counted on the thread that hands them out.
+    pub imports_prefetched: usize,
     pub cam_meshes: usize,
     pub mesh_digested: usize,
     pub joint_faces: usize,
@@ -76,6 +79,8 @@ pub(crate) struct Counts {
     pub step_joint_solves: usize,
     /// Historical states whose bodies `Model::release_left` had to scan.
     pub release_states_scanned: usize,
+    /// Timelines mapped to find the component of a body's feature ([`super::FeatureComponents`]).
+    pub feature_maps: usize,
     /// Prior feature states scanned to build `kept_before` during `Model::evaluate`.
     pub kept_before_scanned: usize,
 }
@@ -86,6 +91,7 @@ thread_local! {
             moved: 0,
             digested: 0,
             imports_read: 0,
+            imports_prefetched: 0,
             cam_meshes: 0,
             mesh_digested: 0,
             joint_faces: 0,
@@ -120,6 +126,7 @@ thread_local! {
             join_unions: 0,
             step_joint_solves: 0,
             release_states_scanned: 0,
+            feature_maps: 0,
             kept_before_scanned: 0,
         })
     };
@@ -193,6 +200,7 @@ pub(crate) fn add(delta: Counts) {
         moved,
         digested,
         imports_read,
+        imports_prefetched,
         cam_meshes,
         mesh_digested,
         joint_faces,
@@ -227,12 +235,14 @@ pub(crate) fn add(delta: Counts) {
         join_unions,
         step_joint_solves,
         release_states_scanned,
+        feature_maps,
         kept_before_scanned,
     } = delta;
     count(|c| {
         c.moved += moved;
         c.digested += digested;
         c.imports_read += imports_read;
+        c.imports_prefetched += imports_prefetched;
         c.cam_meshes += cam_meshes;
         c.mesh_digested += mesh_digested;
         c.joint_faces += joint_faces;
@@ -267,6 +277,7 @@ pub(crate) fn add(delta: Counts) {
         c.join_unions += join_unions;
         c.step_joint_solves += step_joint_solves;
         c.release_states_scanned += release_states_scanned;
+        c.feature_maps += feature_maps;
         c.kept_before_scanned += kept_before_scanned;
     });
 }
@@ -663,6 +674,26 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     assert!(model.state().bodies[0].body.size() > size, "the patch reaches the moved corner");
 }
 
+/// A sketch's own colour (#18115): a design saved without one reads and saves as before, and a
+/// colour given to one sketch is read back from the file on that sketch only.
+#[test]
+fn a_sketch_colour_is_saved_only_when_set() {
+    let mut doc = Document::new("Colours");
+    let first = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(10.0, 1.0)), None).unwrap();
+    let second = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XZ".into() }, Vec2::new(5.0, 2.0)), None).unwrap();
+    let plain = doc.to_json();
+    assert!(!plain.contains("\"color\""), "a design without sketch colours saves no colour key");
+    let old = Document::from_json(&plain).unwrap();
+    assert_eq!((old.sketch_color(first), old.sketch_color(second)), (None, None));
+    assert_eq!(old.to_json(), plain, "a file without colours saves unchanged");
+
+    let given = crate::component_color::PALETTE[4];
+    doc.sketch_mut(first).unwrap().view.color = Some(given);
+    let saved = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(saved.sketch_color(first), Some(given));
+    assert_eq!(saved.sketch_color(second), None, "only the sketch given a colour has one");
+}
+
 /// Construction geometry can follow another part in a sketch while the whole boundary extruded
 /// from it stays put. A shared point still moves the drawn curve, and a missing boundary fails.
 #[test]
@@ -856,7 +887,7 @@ fn a_frame_without_turns_keeps_its_fingerprint() {
         let f = doc.feature(frame).unwrap();
         let steps = super::ImportDigests::default();
         let constructions = super::construction_indices(doc);
-        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, None, &constructions);
+        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, None, &constructions, &super::FeatureComponents::new(doc));
         // And the key its result is cached under, which leaves the chain out.
         let comps = super::ComponentDigests::of(doc);
         (fp, super::EvalKey::new(doc, &vals, f, fp, 0, 0, &ModelState::default(), &steps, &constructions, &comps).whole)
@@ -1075,6 +1106,20 @@ fn updating_an_early_import_keeps_later_independent_imports() {
         assert_eq!(candidate.last_recomputed, 1, "{what}: only the updated import should recompute: {work:?}");
         assert_eq!(import_snapshot(&candidate), expected, "{what}: cached replay must match fresh evaluation");
     }
+}
+
+/// An Import replayed from the cache keeps every other record of the state before it, so a state whose Frame Member
+/// end records changed is not that Import's change: replaying it would bring back the old ends.
+#[test]
+fn an_import_change_needs_the_frame_member_end_records_unchanged() {
+    use crate::frame_corners::{EndCut, MemberEnds};
+    let before = ModelState::default();
+    let import = 7;
+    assert!(before.clone().import_change_from(&before, import).is_some(), "nothing else changed: the Import's own change");
+    let mut after = before.clone();
+    let ends = MemberEnds { body: "Member 1".into(), member: "L1".into(), ends: [EndCut::Square, EndCut::Coped] };
+    after.member_ends.insert(3, vec![ends]);
+    assert!(after.import_change_from(&before, import).is_none(), "another feature's end records changed");
 }
 
 /// Independent Import caching must stay exact when body-name collisions are unchanged, removed, or
@@ -2161,7 +2206,7 @@ fn looking_bodies_up_once_keeps_every_placement_digest() {
     let cuts: Vec<&Feature> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Box { operation: Operation::Cut, .. })).collect();
     assert_eq!(cuts.len(), 5);
     for f in cuts {
-        let digest = placement_digest(&doc, f, Some(&st));
+        let digest = placement_digest(&doc, f, Some(&st), &super::FeatureComponents::new(&doc));
         assert_ne!(digest, 0);
         assert_eq!(digest, digest_searching_each_body(&doc, f, &st), "cut {}", f.id);
     }
@@ -2182,7 +2227,7 @@ fn a_mirror_of_a_cut_naming_a_further_placements_body_reads_every_placement() {
     let digests = |doc: &Document| {
         let mut model = Model::new();
         model.evaluate(doc);
-        [cut, mirror].map(|id| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id))))
+        [cut, mirror].map(|id| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), &super::FeatureComponents::new(doc)))
     };
     let before = digests(&doc);
     doc.occurrences.iter_mut().find(|o| o.id == second).unwrap().transform = rigid(Vec3::new(80.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
@@ -2204,7 +2249,7 @@ fn a_mirror_of_a_cut_reads_where_the_cuts_target_is_placed() {
     let digest = |doc: &Document| {
         let mut model = Model::new();
         model.evaluate(doc);
-        placement_digest(doc, doc.feature(mirror).unwrap(), Some(&model.state_before(mirror)))
+        placement_digest(doc, doc.feature(mirror).unwrap(), Some(&model.state_before(mirror)), &super::FeatureComponents::new(doc))
     };
     let before = digest(&doc);
     assert_ne!(before, 0);
@@ -2243,7 +2288,7 @@ fn a_mirror_of_a_mirror_in_another_part_reads_where_that_part_is_placed() {
     let digest = |doc: &Document| {
         let mut model = Model::new();
         model.evaluate(doc);
-        placement_digest(doc, doc.feature(outer).unwrap(), Some(&model.state_before(outer)))
+        placement_digest(doc, doc.feature(outer).unwrap(), Some(&model.state_before(outer)), &super::FeatureComponents::new(doc))
     };
     place(&mut doc, part, rigid(Vec3::new(0.0, 0.0, 20.0), Vec3::ZERO, Vec3::Z, std::f64::consts::PI));
     let before = digest(&doc);
@@ -7385,15 +7430,19 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     assert!(initial.moved <= extras.len() + 2, "unexpected frame body transforms: {initial:?}");
 
     let tracked = [anchored_sketch, anchored_plane, pinned_link_sketch, housing_cut];
-    let digests_before: Vec<u64> =
-        tracked.iter().map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)))).collect();
+    let digests_before: Vec<u64> = tracked
+        .iter()
+        .map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), &super::FeatureComponents::new(&doc)))
+        .collect();
     let state_before = model.state();
 
     // Rigidly translate Cap along Z (simulating a slider `joint.drive` stroke).
     for stroke in [-20.0_f64, -100.0, -250.0, 0.0] {
         place(&mut doc, cap, rigid(Vec3::new(0.0, 0.0, stroke), Vec3::ZERO, Vec3::Z, 0.0));
-        let digests_after: Vec<u64> =
-            tracked.iter().map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)))).collect();
+        let digests_after: Vec<u64> = tracked
+            .iter()
+            .map(|&id| placement_digest(&doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), &super::FeatureComponents::new(&doc)))
+            .collect();
         assert_eq!(digests_after, digests_before, "rigid stroke {stroke} must not change captured placement digests");
         let work = counted(|| model.evaluate(&doc));
         assert_eq!(model.last_recomputed, 0, "rigid stroke {stroke} must recompute zero features");
@@ -7404,8 +7453,18 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     // Breaking Cap's occurrence path must still invalidate the captured face anchor and fail cleanly.
     let mut broken = doc.clone();
     broken.occurrences.retain(|o| o.component != cap);
-    let broken_sketch_digest = placement_digest(&broken, broken.feature(anchored_sketch).unwrap(), Some(&model.state_before(anchored_sketch)));
-    let broken_plane_digest = placement_digest(&broken, broken.feature(anchored_plane).unwrap(), Some(&model.state_before(anchored_plane)));
+    let broken_sketch_digest = placement_digest(
+        &broken,
+        broken.feature(anchored_sketch).unwrap(),
+        Some(&model.state_before(anchored_sketch)),
+        &super::FeatureComponents::new(&broken),
+    );
+    let broken_plane_digest = placement_digest(
+        &broken,
+        broken.feature(anchored_plane).unwrap(),
+        Some(&model.state_before(anchored_plane)),
+        &super::FeatureComponents::new(&broken),
+    );
     assert_ne!(broken_sketch_digest, digests_before[0], "missing source occurrence must invalidate captured sketch anchor");
     assert_ne!(broken_plane_digest, digests_before[1], "missing source occurrence must invalidate captured plane anchor");
     let mut broken_model = model.clone();
@@ -7420,9 +7479,19 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
     }
     let mut legacy_model = Model::new();
     legacy_model.evaluate(&legacy);
-    let legacy_before = placement_digest(&legacy, legacy.feature(anchored_sketch).unwrap(), Some(&legacy_model.state_before(anchored_sketch)));
+    let legacy_before = placement_digest(
+        &legacy,
+        legacy.feature(anchored_sketch).unwrap(),
+        Some(&legacy_model.state_before(anchored_sketch)),
+        &super::FeatureComponents::new(&legacy),
+    );
     place(&mut legacy, cap, rigid(Vec3::new(0.0, 0.0, -50.0), Vec3::ZERO, Vec3::Z, 0.0));
-    let legacy_after = placement_digest(&legacy, legacy.feature(anchored_sketch).unwrap(), Some(&legacy_model.state_before(anchored_sketch)));
+    let legacy_after = placement_digest(
+        &legacy,
+        legacy.feature(anchored_sketch).unwrap(),
+        Some(&legacy_model.state_before(anchored_sketch)),
+        &super::FeatureComponents::new(&legacy),
+    );
     assert_ne!(legacy_after, legacy_before, "uncaptured legacy FaceAnchor must stay live across motion");
 }
 
@@ -7478,7 +7547,8 @@ fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
     let unpinned = offset_sketch(false, "UnpinnedOffset", &mut doc);
     model.evaluate(&doc);
 
-    let digest = |doc: &Document, id: u64| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)));
+    let digest =
+        |doc: &Document, id: u64| placement_digest(doc, doc.feature(id).unwrap(), Some(&model.state_before(id)), &super::FeatureComponents::new(doc));
     let (pinned_before, unpinned_before) = (digest(&doc, pinned), digest(&doc, unpinned));
     place(&mut doc, cap, rigid(Vec3::new(0.0, 0.0, -30.0), Vec3::ZERO, Vec3::Z, 0.0));
     assert_eq!(digest(&doc, pinned), pinned_before, "moving the pinned sketch's component must not rebuild the offset");
@@ -7783,7 +7853,7 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
         let comps = super::ComponentDigests::of(doc);
         let constructions = super::construction_indices(doc);
         let f = doc.feature(cut_id).unwrap();
-        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, Some(st), &constructions);
+        let fp = super::chain_fingerprint(doc, &vals, f, 0, false, &steps, Some(st), &constructions, &super::FeatureComponents::new(doc));
         let k = super::EvalKey::new(doc, &vals, f, fp, 11, 22, st, &steps, &constructions, &comps);
         (k.reads.map(|(h, _)| h).unwrap(), k.relative.unwrap())
     };
@@ -10817,7 +10887,7 @@ fn same_component_planar_path_sketch_has_zero_placement_digest_and_preserves_cac
 
     let st = model.state();
     let f = doc.feature(sw).unwrap();
-    assert_eq!(placement_digest(&doc, f, Some(&st)), 0);
+    assert_eq!(placement_digest(&doc, f, Some(&st), &super::FeatureComponents::new(&doc)), 0);
 
     place(&mut doc, c1, rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.4));
     model.evaluate(&doc);
@@ -11902,6 +11972,26 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
     assert!((volume(&model, "Block") - (30.0 * 30.0 * 20.0 - 2.0 * 6.0 * 10.0 * 30.0)).abs() < 1e-4);
 }
 
+#[test]
+fn a_walk_maps_the_timeline_once_however_many_features_read_bodies() {
+    // Every cut reads where the bodies of its part are placed, and finds a body's part through the
+    // feature that made it. Mapping the timeline for each cut made an evaluation of a large
+    // assembly cost its features squared, even with every feature taken from the cache.
+    let maps = |blocks: usize| {
+        let mut doc = Document::new("blocks");
+        blocks_with_cuts(&mut doc, 0, blocks, blocks);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let work = counted(|| model.evaluate(&doc));
+        assert_eq!(model.last_recomputed, 0);
+        work.feature_maps
+    };
+    let (few, many) = (maps(4), maps(24));
+    assert!(few >= 1, "the cuts found no body's part through its feature");
+    assert_eq!(few, many, "the timeline was mapped {few} times for 4 cuts, {many} for 24");
+}
+
 /// A hole drilled at a position reads only the bodies near its axis line: an edit of a body far
 /// from it does not drill it again, while moving that body onto the axis does, and both give what
 /// a cold evaluation gives. With its position's face name stored (as the command stores it) too.
@@ -12107,6 +12197,55 @@ fn an_edit_before_large_imports_does_not_read_them_again() {
     assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 2);
 }
 
+/// Inserting a part reads its own file and no other (#26726). An insert files the new bodies
+/// under their component (`body_components`), which every feature reads, so the parts inserted
+/// before are evaluated in a new context. Their imports are held for their features and reused
+/// there; the work done in parallel ahead of the timeline looked only among the other cached
+/// changes, read every earlier part's file again, and each insert took longer than the one
+/// before. A part whose component has a feature after its import is evaluated ahead as a chain
+/// of its own: there only the new part, which nothing holds yet, reads its file.
+#[test]
+fn inserting_a_part_reads_only_its_own_file() {
+    for with_feature in [false, true] {
+        let mut doc = Document::new("inserted parts");
+        let mut model = Model::new();
+        for i in 0..6 {
+            let x = 20.0 * i as f64;
+            let body = format!("Block{i}");
+            let (comp, _) = add_imported_part(&mut doc, &format!("Part{i}"), &body, x, 10.0);
+            doc.body_components.insert(body, comp);
+            if with_feature {
+                let corner = point_expr(Vec3::new(x, 30.0, 0.0));
+                let kind = FeatureKind::Box {
+                    corner,
+                    length: "5".into(),
+                    width: "5".into(),
+                    height: "5".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                };
+                let id = doc.add_feature(kind, None).unwrap();
+                let f = doc.feature_mut(id).unwrap();
+                f.component = comp;
+                f.body_names = vec![format!("Peg{i}")];
+                doc.body_components.insert(format!("Peg{i}"), comp);
+            }
+            let (_, work) = measure(|| model.evaluate(&doc));
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+            assert_eq!(model.state().bodies.len(), (i + 1) * (1 + usize::from(with_feature)));
+            assert_eq!(model.cache.lock().unwrap().pinned_imports().0, i + 1);
+            // Two parts with a feature each are the fewest evaluated ahead as chains; with one core
+            // (or on wasm) nothing is evaluated ahead and the timeline reads the new file itself.
+            let ahead = usize::from(with_feature && i > 0 && super::parallel::available_cores() > 1);
+            assert_eq!((work.imports_read, work.imports_prefetched), (1, ahead), "insert {i} (feature {with_feature}): {work:?}");
+        }
+        let mut fresh = Model::new();
+        fresh.evaluate(&doc);
+        assert_eq!(import_snapshot(&model), import_snapshot(&fresh), "feature {with_feature}");
+    }
+}
+
 /// Appending a sketch on a face and projecting one edge of another body must not scan every
 /// historical state for `kept_before` or move every unrelated placed component into the sketch's
 /// frame (#24011).
@@ -12226,4 +12365,322 @@ fn sketch_on_face_and_edge_projection_do_not_scan_prior_states_or_move_unrelated
         assert!((p.y - 20.0).abs() < 1e-6, "projected edge must use Base's placed y=20, got {p:?}");
         assert!((p.x - 10.0).abs() < 1e-6 || (p.x - 50.0).abs() < 1e-6, "projected edge must use Base's placed x in {{10, 50}}, got {p:?}");
     }
+}
+
+/// Multi-body cuts, joins, cavity/join-apart notices, duplicate-name first-match lookups, and the
+/// `Rigor::Fast` certified-retry path produce identical `ModelState`, warnings, and errors without
+/// quadratic `ModelState::body` scans.
+#[test]
+fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans() {
+    let mut doc = Document::new("cut join notices and parity");
+    for k in 0..12 {
+        block(&mut doc, &format!("Block{k}"), Vec3::new(20.0 * k as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    let through_cut = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(4.0, 4.0, -1.0)),
+                length: "2".into(),
+                width: "2".into(),
+                height: "12".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            Some("ThroughCut"),
+        )
+        .unwrap();
+    let cavity_cut = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(24.0, 4.0, 4.0)),
+                length: "2".into(),
+                width: "2".into(),
+                height: "2".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            Some("CavityCut"),
+        )
+        .unwrap();
+    let touch_join = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(40.0, 0.0, 8.0)),
+                length: "4".into(),
+                width: "4".into(),
+                height: "4".into(),
+                operation: Operation::Join,
+                centred: false,
+                turn: None,
+            },
+            Some("TouchJoin"),
+        )
+        .unwrap();
+    let apart_join = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(0.0, 50.0, 0.0)),
+                length: "2".into(),
+                width: "2".into(),
+                height: "2".into(),
+                operation: Operation::Join,
+                centred: false,
+                turn: None,
+            },
+            Some("ApartJoin"),
+        )
+        .unwrap();
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let cold = cold_model(&doc);
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold));
+    let notes = |m: &Model| m.results.iter().map(|r| (r.id, r.error.clone(), r.warning.clone())).collect::<Vec<_>>();
+    assert_eq!(notes(&model), notes(&cold));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert!(model.result(through_cut).unwrap().warning.is_none());
+    let cavity_warning = model.result(cavity_cut).unwrap().warning.as_deref().unwrap_or_default();
+    assert!(cavity_warning.contains("closed cavity inside `Block1`"), "{cavity_warning}");
+    assert!(model.result(touch_join).unwrap().warning.is_none());
+    let apart_warning = model.result(apart_join).unwrap().warning.as_deref().unwrap_or_default();
+    assert!(apart_warning.contains("doesn't touch `Block0`") && apart_warning.contains("2 separate pieces"), "{apart_warning}");
+
+    // Duplicate-name states keep first-match semantics (`ModelState::body`) with zero linear scans.
+    let state = model.state();
+    let solid_plain = state.body("Block3").unwrap().body.clone();
+    let solid_cavity = state.body("Block1").unwrap().body.clone();
+    let solid_two_lumps = state.body("Block0").unwrap().body.clone();
+    let cut_feature = doc.feature(cavity_cut).unwrap();
+    let mut before = ModelState::default();
+    before.bodies.push(ModelBody::new("Dup".into(), solid_plain.clone(), 1));
+
+    let mut after_first_plain = ModelState::default();
+    after_first_plain.bodies.push(ModelBody::new("Dup".into(), solid_plain.clone(), 1));
+    after_first_plain.bodies.push(ModelBody::new("Dup".into(), solid_two_lumps.clone(), 2));
+    let mut after_first_plain_cavity = ModelState::default();
+    after_first_plain_cavity.bodies.push(ModelBody::new("Dup".into(), solid_plain.clone(), 1));
+    after_first_plain_cavity.bodies.push(ModelBody::new("Dup".into(), solid_cavity.clone(), 2));
+
+    let mut after_first_two = ModelState::default();
+    after_first_two.bodies.push(ModelBody::new("Dup".into(), solid_two_lumps, 1));
+    after_first_two.bodies.push(ModelBody::new("Dup".into(), solid_plain.clone(), 2));
+    let mut after_first_cavity = ModelState::default();
+    after_first_cavity.bodies.push(ModelBody::new("Dup".into(), solid_cavity, 1));
+    after_first_cavity.bodies.push(ModelBody::new("Dup".into(), solid_plain, 2));
+
+    let mut warn_plain = None;
+    let mut warn_cavity = None;
+    let work = counted(|| {
+        assert!(join_pieces_added(&before, &after_first_plain).is_empty());
+        assert_eq!(join_pieces_added(&before, &after_first_two), vec![("Dup".to_string(), 2)]);
+        super::note_cut_cavity(&before, &after_first_plain_cavity, cut_feature, &mut warn_plain);
+        super::note_cut_cavity(&before, &after_first_cavity, cut_feature, &mut warn_cavity);
+    });
+    assert_eq!(work.body_searches, 0, "indexed notice helpers must not linearly scan bodies: {work:?}");
+    assert!(warn_plain.is_none(), "first match has no cavity: {warn_plain:?}");
+    assert!(warn_cavity.as_deref().is_some_and(|w| w.contains("closed cavity inside `Dup`")), "{warn_cavity:?}");
+
+    // Appending cuts and joins must not scale `body_searches` with the existing body count.
+    let tail_searches = |blocks: usize| {
+        let mut d = Document::new("cut join scaling");
+        for k in 0..blocks {
+            d.add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(20.0 * k as f64, 0.0, 0.0)),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let mut m = Model::new();
+        m.evaluate(&d);
+        d.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(4.0, 4.0, -1.0)),
+                length: "2".into(),
+                width: "2".into(),
+                height: "12".into(),
+                operation: Operation::Cut,
+                centred: false,
+                turn: None,
+            },
+            Some("Cut"),
+        )
+        .unwrap();
+        d.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(20.0, 0.0, 8.0)),
+                length: "4".into(),
+                width: "4".into(),
+                height: "4".into(),
+                operation: Operation::Join,
+                centred: false,
+                turn: None,
+            },
+            Some("Join"),
+        )
+        .unwrap();
+        let work = counted(|| m.evaluate(&d));
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().find(|r| r.error.is_some()));
+        work.body_searches
+    };
+    let (few, many) = (tail_searches(6), tail_searches(24));
+    assert_eq!(few, many, "cut/join body_searches must stay O(1) in body count: few={few}, many={many}");
+
+    // Certified-retry path (`certify_geometry = false`) matches `certify_geometry = true` on both
+    // successful bodies and refused features.
+    kernel::rigor::following_designs(|| {
+        let build = |certify: bool| {
+            let mut d = Document::new("retry parity");
+            d.certify_geometry = certify;
+            block(&mut d, "Part", Vec3::new(-30.0, -20.0, 0.0), [60.0, 40.0, 25.0]);
+            d.add_feature(
+                FeatureKind::Sphere { center: point_expr(Vec3::new(0.0, 0.0, 12.5)), radius: "35.75".into(), operation: Operation::Intersect },
+                Some("Trim"),
+            )
+            .unwrap();
+            let top = [Vec3::new(30.0, -10.0, 25.0), Vec3::new(-30.0, 10.0, 25.0), Vec3::new(-15.0, -20.0, 25.0), Vec3::new(15.0, 20.0, 25.0)];
+            d.add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: top.into_iter().map(Position).collect(),
+                    radius: "5".into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: true,
+                    edge_radii: Vec::new(),
+                },
+                Some("TooLargeFillet"),
+            )
+            .unwrap();
+            let mut m = Model::new();
+            m.evaluate(&d);
+            m
+        };
+        let fast = build(false);
+        let certified = build(true);
+        assert_eq!(full_eval_snapshot(&fast), full_eval_snapshot(&certified));
+        assert_eq!(notes(&fast), notes(&certified));
+        assert!(fast.results.last().unwrap().error.is_some());
+    });
+}
+
+/// Stress benchmark for A+B measurement of multi-body cut/join evaluation and notice-helper
+/// scaling: builds a 240-body timeline + 40 cuts + 40 joins, plus a 400-body direct helper
+/// micro-benchmark, printing exact wall-clock ms and `body_searches` / `kept_before_scanned`.
+#[test]
+#[ignore]
+fn bench_multibody_cut_join_eval_scaling() {
+    const BLOCKS: usize = 240;
+    const CUTS: usize = 40;
+    const JOINS: usize = 40;
+
+    let mut base_doc = Document::new("multibody cut join bench");
+    for k in 0..BLOCKS {
+        block(&mut base_doc, &format!("B{k}"), Vec3::new(20.0 * k as f64, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    }
+    let mut full_doc = base_doc.clone();
+    let mut first_cut_id = None;
+    for k in 0..CUTS {
+        let id = full_doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(20.0 * k as f64 + 4.0, 4.0, -1.0)),
+                    length: "2".into(),
+                    width: "2".into(),
+                    height: "12".into(),
+                    operation: Operation::Cut,
+                    centred: false,
+                    turn: None,
+                },
+                Some(&format!("Cut{k}")),
+            )
+            .unwrap();
+        if first_cut_id.is_none() {
+            first_cut_id = Some(id);
+        }
+    }
+    for k in 0..JOINS {
+        let target_k = CUTS + k;
+        full_doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(20.0 * target_k as f64, 0.0, 8.0)),
+                    length: "4".into(),
+                    width: "4".into(),
+                    height: "4".into(),
+                    operation: Operation::Join,
+                    centred: false,
+                    turn: None,
+                },
+                Some(&format!("Join{k}")),
+            )
+            .unwrap();
+    }
+
+    // 1. Incremental tail: pre-evaluate the 240 base blocks, then evaluate the 40 cuts + 40 joins.
+    let mut inc = Model::new();
+    inc.evaluate(&base_doc);
+    let t_inc = std::time::Instant::now();
+    let inc_counts = counted(|| inc.evaluate(&full_doc));
+    let inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
+    assert!(inc.results.iter().all(|r| r.error.is_none()), "{:?}", inc.results.iter().find(|r| r.error.is_some()));
+
+    // 2. Cold full evaluation (240 blocks + 40 cuts + 40 joins).
+    let mut cold = Model::new();
+    cold.no_cache = true;
+    let t_cold = std::time::Instant::now();
+    let cold_counts = counted(|| cold.evaluate(&full_doc));
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert!(cold.results.iter().all(|r| r.error.is_none()), "{:?}", cold.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(inc.state().bodies.len(), BLOCKS);
+    assert_eq!(cold.state().bodies.len(), BLOCKS);
+
+    // 3. Direct notice-helper micro-benchmark on 400-body states (200 iterations each).
+    let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let mut before = ModelState::default();
+    let mut after = ModelState::default();
+    for k in 0..400 {
+        let name = format!("Body{k}");
+        before.bodies.push(ModelBody::new(name.clone(), solid.clone(), k as u64 + 1));
+        after.bodies.push(ModelBody::new(name, solid.clone(), k as u64 + 1));
+    }
+    let cut_feature = full_doc.feature(first_cut_id.unwrap()).unwrap();
+    let t_helpers = std::time::Instant::now();
+    let helper_counts = counted(|| {
+        for _ in 0..200 {
+            let mut warn = None;
+            super::note_cut_cavity(&before, &after, cut_feature, &mut warn);
+            assert!(warn.is_none());
+            assert!(join_pieces_added(&before, &after).is_empty());
+        }
+    });
+    let helpers_ms = t_helpers.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "bench_multibody_cut_join_eval_scaling ({BLOCKS} blocks + {CUTS} cuts + {JOINS} joins): \
+         inc={inc_ms:.2} ms (body_searches={}, kept_before_scanned={}, cut={}, join_unions={}, contact_tests={}), \
+         cold={cold_ms:.2} ms (body_searches={}, kept_before_scanned={}), \
+         helpers_400x200={helpers_ms:.2} ms (body_searches={})",
+        inc_counts.body_searches,
+        inc_counts.kept_before_scanned,
+        inc_counts.cut,
+        inc_counts.join_unions,
+        inc_counts.contact_tests,
+        cold_counts.body_searches,
+        cold_counts.kept_before_scanned,
+        helper_counts.body_searches,
+    );
 }

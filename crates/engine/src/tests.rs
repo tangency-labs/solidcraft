@@ -502,6 +502,38 @@ fn extrude_a_face_where_another_body_lies_flush_on_it() {
     assert!(e.contains("Nope"), "{e}");
 }
 
+/// A face is an extrude's whole profile, so a sketch or profiles given beside it are refused
+/// rather than dropped without a word, as Sweep refuses them; the face alone, or the sketch
+/// alone, still extrudes (a 20 × 20 top face by 2: 800; the 10 × 10 square by 3: 300).
+#[test]
+fn extrude_refuses_a_face_with_a_sketch_or_profiles() {
+    let mut s = Session::default();
+    let help = run(&mut s, "engine.describe", json!({"command": "solid.extrude"}));
+    for field in ["sketch", "profiles"] {
+        let description = help["input"]["properties"][field]["description"].as_str().unwrap();
+        assert!(description.contains("Must be omitted when `face` is given"), "{field}: {description}");
+    }
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 4, "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for extra in [json!({"sketch": "S", "profiles": [0]}), json!({"sketch": "S"}), json!({"profiles": [0]})] {
+        let mut p = json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
+        assert!(e.contains("an extrude's profile is either a face or a sketch, not both"), "{extra}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{extra}: nothing is added");
+    }
+    let volume = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "solid.extrude", json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new", "body_name": "F"}));
+    assert!((volume(&mut s, "F") - 800.0).abs() < 1e-6);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": "3 mm", "operation": "new", "body_name": "P"}));
+    assert!((volume(&mut s, "P") - 300.0).abs() < 1e-6);
+}
+
 #[test]
 fn join_bridging_two_bodies_merges_them() {
     let mut s = Session::default();
@@ -5831,9 +5863,11 @@ fn press_pull_on_curved_faces() {
     let v1 = volume(&mut s);
     assert!(rel(v1 - v0, PI * (25.0 - 16.0) * 20.0) < 1e-3, "{v0} {v1}");
     // A shell's inner wall behind a fillet (`F3:inner(F2:blend(…))`) only names the fillet: it is
-    // offset like any curved face, not taken for the shell's fillet. Pulled 0.5 into the cavity
-    // (radius 3 to 2.5), the wall alone moves, stepping in from its tangent neighbours: the
-    // quarter ring between the radii, 18 high, is added.
+    // an Offset Face, not taken for the shell's fillet. The wall is a round of 3 in the cavity's
+    // corner, tangent to the inner walls x = 38 and y = 38, its normals pointing at its axis (a
+    // fillet in a concave edge of the body): pulled 0.5 into the cavity it goes back at
+    // 3 + 0.5 = 3.5, still tangent to them (solidcraft#23043). The corner's area between the
+    // walls and the round, (1 - pi/4) r², grows from r = 3 to 3.5, 18 high.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 40, 10]], "radius": 5}));
@@ -5842,9 +5876,9 @@ fn press_pull_on_curved_faces() {
     let v0 = volume(&mut s);
     let out = run(&mut s, "solid.press_pull", json!({"face": [on.x, on.y, on.z], "distance": 0.5}));
     assert!(out["name"].as_str().is_some_and(|n| n.starts_with("OffsetFace")) && out.get("edited").is_none(), "{out}");
-    let ring = PI / 4.0 * (3.0 * 3.0 - 2.5 * 2.5) * 18.0;
+    let grown = (1.0 - PI / 4.0) * (3.5 * 3.5 - 3.0 * 3.0) * 18.0;
     // Each volume to the measure's 2e-7.
-    assert!((volume(&mut s) - v0 - ring).abs() < 4e-7 * v0, "{} vs {ring}", volume(&mut s) - v0);
+    assert!((volume(&mut s) - v0 - grown).abs() < 4e-7 * v0, "{} vs {grown}", volume(&mut s) - v0);
 }
 
 /// #4986: Press Pull on a chamfer's flat face changes the chamfer's distance, as on a fillet's
@@ -7194,6 +7228,55 @@ fn shell_invalid_pick_keeps_the_selection_error() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// #25895: shelling a slot-to-circle loft must not fail with a cusp or collapsed control
+/// polygon on the bottom edge of the offset loft faces.
+#[test]
+fn shell_loft_slot_to_circle_builds_across_thicknesses() {
+    let make_loft = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bottom"}));
+        run(&mut s, "sketch.slot.center_to_center", json!({"p0": [-20, 0], "p1": [20, 0], "width": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "TopPlane"}));
+        run(&mut s, "sketch.create", json!({"plane": "TopPlane", "name": "Top"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}]}));
+        s
+    };
+
+    // Independently integrated (Gauss-Legendre divergence theorem over exact NURBS surfaces
+    // and their analytical inward offset S - t n) shell volumes for bottom cap removed.
+    let expected: [(f64, f64); 3] = [(2.0, 4182.252655), (1.0, 2226.593454), (0.5, 1148.229002)];
+    let mut bottom_2mm = 0.0;
+    for (thickness, want) in expected {
+        let mut s = make_loft();
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 0]], "thickness": thickness}));
+        assert_eq!(s.model.state().bodies.len(), 1, "t={thickness}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["closed"], json!(true), "t={thickness}: {m}");
+        let v = body["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-5, "t={thickness}: got {v}, want {want}");
+        if (thickness - 2.0).abs() < 1e-9 {
+            bottom_2mm = v;
+        }
+    }
+
+    // Both end caps removed at 2 mm and 1 mm: removing the top 2 mm disk (~241 mm³) leaves a
+    // closed open-ended duct strictly smaller than the bottom-only shell.
+    for thickness in [2.0, 1.0] {
+        let mut s = make_loft();
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 0], [0, 0, 20]], "thickness": thickness}));
+        assert_eq!(s.model.state().bodies.len(), 1, "both caps t={thickness}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["closed"], json!(true), "both caps t={thickness}: {m}");
+        let v = body["volume_mm3"].as_f64().unwrap();
+        assert!(v > 0.0 && v < bottom_2mm, "both caps t={thickness}: v={v}");
+    }
+}
+
 /// Hole To Object (a face it meets, or a point) and holes at every point of a sketch.
 #[test]
 fn hole_to_object_and_at_sketch_points() {
@@ -8507,6 +8590,28 @@ fn a_run_of_deferred_edits_evaluates_the_design_once() {
     s.set_defer_edit_refreshes(false);
     run(&mut s, "select.clear", json!({}));
     assert!((s.model.state().body("A").unwrap().mesh().bounds().max.z - 15.0).abs() < 1e-9);
+}
+
+/// A hole's `direction: null` in a run of deferred edits (#26506) looks for the face at its
+/// position in the design with the edits before it, as one by one: a plate raised past the
+/// hole's position leaves no face there, not the face the design had before the run.
+#[test]
+fn a_null_hole_direction_in_a_deferred_run_reads_the_design_after_the_edits_before_it() {
+    for deferred in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+        let plate = s.doc.features[0].id;
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [30, 20, 10], "diameter": 4, "direction": [0.25881904510252074, 0.0, -0.9659258262890683], "name": "Tilted"}),
+        );
+        s.set_defer_edit_refreshes(deferred);
+        run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"height": "20"}}));
+        let r = s.execute("timeline.edit", &json!({"feature": "Tilted", "set": {"direction": null}}));
+        s.set_defer_edit_refreshes(false);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("no face at the hole's position")), "deferred {deferred}: {r:?}");
+    }
 }
 
 #[test]
@@ -10937,4 +11042,21 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
         let v = volume(&mut s);
         assert!((v - want).abs() < 0.2, "notch {with_notch}: volume {v}, want {want}");
     }
+}
+
+/// Shared W23 assembly fixture (#11773): run the same command script for BOM,
+/// balloon, drawing-view and table tests. Each `as` name maps to the occurrence
+/// returned by that step, so all four suites use one set of names and results.
+pub(crate) fn w23_assembly_sheet() -> (Session, std::collections::BTreeMap<String, u64>) {
+    let script: Value = serde_json::from_str(include_str!("../../../tests/fixtures/w23-assembly-sheet/assembly.json")).unwrap();
+    let mut session = Session::default();
+    let results = session.run_script(&script).unwrap();
+    let mut occurrences = std::collections::BTreeMap::new();
+    for (command, reply) in script["commands"].as_array().unwrap().iter().zip(results.iter()) {
+        if let Some(name) = command["as"].as_str() {
+            let id = reply["occurrence"].as_u64().unwrap_or_else(|| panic!("assembly step {name} did not return an occurrence"));
+            assert!(occurrences.insert(name.to_owned(), id).is_none(), "duplicate assembly fixture name: {name}");
+        }
+    }
+    (session, occurrences)
 }

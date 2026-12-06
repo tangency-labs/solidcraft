@@ -12,7 +12,9 @@
 //! - **Angle**: between two straight edges, the smaller angle between their lines, or on its other
 //!   side π minus it, whichever way the kernel runs the edges.
 //! - **Radial** (W20a): a circle's or an arc's radius, or its diameter, on a view that sees it face
-//!   on, read exactly from the body.
+//!   on, read exactly from the body. An edge held as a spline that keeps to the circle its ends and
+//!   end directions give, such as a variable fillet's end (#26625), reads that circle's: the
+//!   fillet's radius there.
 //! - **Chain** (W20c): from each of its points to the next along one line, as the view shows them,
 //!   the members adding up to the overall from the first point to the last.
 //! - **Baseline** (W41, #13052): from one origin to each of its targets along one line, as the view
@@ -30,7 +32,8 @@
 //!   named by its face and by whether it is the one nearer the other cylinder or the one farther,
 //!   as the view shows them ([`Silhouette`]). Two silhouettes of one cylinder are its diameter.
 //! - **Faces**: between two flat, parallel faces the view sees edge-on, which a fillet that takes
-//!   their corners leaves measured.
+//!   their corners leaves measured. An outside cylinder or sphere can bound it at its tangent
+//!   square to the direction measured: an overall size to a round extreme.
 //!
 //! A reference names its body, the feature that made the body (so a suppressed feature can be told
 //! from a deleted one) and its occurrence path (so a part placed twice has a dimension on each copy).
@@ -84,7 +87,8 @@ use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::unit_scale;
 use crate::format::MAX_REAL;
-use solidcraft_kernel::{FaceSurface, PointClass, edge_circle, face_surface};
+use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
+use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
 use crate::appearance::face_index_at;
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
@@ -330,7 +334,8 @@ pub enum DimensionKind {
     /// The distance between a silhouette of one cylinder and a silhouette of another, as the view
     /// shows them.
     Silhouettes { a: Silhouette, b: Silhouette, direction: LinearDirection },
-    /// The distance between two flat, parallel faces, on a view that sees both edge-on.
+    /// The distance between two flat, parallel faces, on a view that sees both edge-on. An outside
+    /// cylinder or sphere can bound it at its tangent square to the direction measured.
     Faces { a: ModelFace, b: ModelFace, direction: LinearDirection },
 }
 
@@ -919,8 +924,10 @@ impl Document {
     /// of body `body`, placed through `path`, on the view through `basis`, rounded corners included:
     /// a dimension between the two flat faces that bound it, each found by name, so it is the
     /// `faces` kind. Exact: the faces are the body's planar faces square to the view's axis, and the
-    /// body's exact box must reach no farther than the two (a rounded side, whose bulge a flat face
-    /// doesn't bound, is refused).
+    /// body's exact box must reach no farther than the two. The dimension can also go to the
+    /// tangent of an outside sphere or of a cylinder whose axis is square to the view's axis.
+    /// A body bounded on both sides by one whole cylinder or circle takes that round's diameter
+    /// ([`Document::overall_round`], #25951).
     pub fn overall_kind(&self, model: &Model, body: &str, path: &[u64], basis: &Plane, vertical: bool) -> Result<DimensionKind> {
         let state = model.state();
         let b = state
@@ -943,24 +950,191 @@ impl Document {
         }
         let way = if vertical { "height" } else { "width" };
         let by_offset = |p: &&(usize, f64), q: &&(usize, f64)| p.1.total_cmp(&q.1);
-        let (Some(low), Some(high)) = (square.iter().min_by(by_offset), square.iter().max_by(by_offset)) else {
-            return Err(DocError::Invalid(format!(
-                "body `{body}` has no flat face square to the view's {way}: its overall {way} is not between two faces"
-            )));
+        let flat = || -> Result<(usize, usize)> {
+            let extent = body_extent_in_view(b, &frame, basis, vertical)?;
+            // Said only when no round bounds it either (the fallbacks below), so it says so.
+            let (Some(low), Some(high)) = (square.iter().min_by(by_offset), square.iter().max_by(by_offset)) else {
+                return Err(DocError::Invalid(format!(
+                    "body `{body}` has no flat face square to the view's {way}, and no supported round bounds its overall {way} ({extent:.3} mm): dimension what bounds it there (silhouettes)"
+                )));
+            };
+            require(square.len() > 1, || {
+                format!(
+                    "body `{body}` has only one flat face square to the view's {way}, and no supported round bounds its overall {way} ({extent:.3} mm) on the other side: dimension what bounds it there (silhouettes)"
+                )
+            })?;
+            let gap = high.1 - low.1;
+            require(gap > tol, || {
+                format!(
+                    "body `{body}`'s flat faces square to the view's {way} lie on one side only, and no supported round bounds its overall {way} ({extent:.3} mm) on the other: dimension what bounds it there (silhouettes)"
+                )
+            })?;
+            require((extent - gap).abs() <= tol * 10.0, || {
+                format!(
+                    "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
+                    (extent - gap).abs()
+                )
+            })?;
+            Ok((low.0, high.0))
         };
-        let gap = high.1 - low.1;
-        require(gap > tol, || {
-            format!("body `{body}`'s flat faces square to the view's {way} are one plane: there is no overall {way} between them")
-        })?;
-        let extent = body_extent_in_view(b, &frame, basis, vertical)?;
-        require((extent - gap).abs() <= tol * 10.0, || {
-            format!(
-                "body `{body}` reaches {:.3} mm past its two flat faces along the view's {way}: dimension what bounds it there (silhouettes), or turn the view square to the part",
-                (extent - gap).abs()
-            )
-        })?;
         let face = |f: usize| self.face_reference(model, &EdgePick::Index { body: body.to_string(), index: f }, path);
-        Ok(DimensionKind::Faces { a: face(low.0)?, b: face(high.0)?, direction: LinearDirection::Aligned })
+        match flat() {
+            Ok((low, high)) => Ok(DimensionKind::Faces { a: face(low)?, b: face(high)?, direction: LinearDirection::Aligned }),
+            // A round can bound a `faces` dimension at its tangent along the view's width or height.
+            // A whole cylinder or circle bounding both sides takes its diameter (#25951).
+            Err(refusal) => self
+                .overall_to_rounds(model, b, path, &frame, &square, basis, vertical, tol)
+                .or_else(|| {
+                    let extent = body_extent_in_view(b, &frame, basis, vertical).ok()?;
+                    self.overall_round(model, b, &frame, path, basis, vertical, extent)
+                })
+                .ok_or(refusal),
+        }
+    }
+
+    /// The two faces of body `b` (placed by `frame`) that bound it along the view's height (when
+    /// `vertical`) or width. At least one end is at the tangent of an outside sphere or of a
+    /// cylinder whose axis is square to that way. `square` is the flat faces square to the way,
+    /// by where they cut it, and a flat face wins a tie. The faces must measure the body's exact
+    /// extent (to `tol` times ten). A single round bounding both ends has its own size dimension.
+    #[allow(clippy::too_many_arguments)]
+    fn overall_to_rounds(
+        &self,
+        model: &Model,
+        b: &ModelBody,
+        path: &[u64],
+        frame: &Mat,
+        square: &[(usize, f64)],
+        basis: &Plane,
+        vertical: bool,
+        tol: f64,
+    ) -> Option<DimensionKind> {
+        let along = if vertical { basis.y } else { basis.x };
+        let extent = body_extent_in_view(b, frame, basis, vertical).ok()?;
+        // Each end: the face, its offset along the way, and its round surface if it has one.
+        let mut low: Option<(usize, f64, Option<usize>)> = square.iter().min_by(|p, q| p.1.total_cmp(&q.1)).map(|&(f, at)| (f, at, None));
+        let mut high: Option<(usize, f64, Option<usize>)> = square.iter().max_by(|p, q| p.1.total_cmp(&q.1)).map(|&(f, at)| (f, at, None));
+        // One round surface may be split across several faces.
+        let mut rounds: Vec<(Curved, Vec<usize>)> = Vec::new();
+        for (f, curved) in curved_of(b).into_iter().enumerate() {
+            let Some(surface @ (Curved::Cylinder(_) | Curved::Sphere(_))) = curved else { continue };
+            if b.body.face_sense(f) != Some(true) {
+                continue;
+            }
+            match rounds.iter_mut().find(|(round, _)| round.same(&surface, tol)) {
+                Some((_, faces)) => faces.push(f),
+                None => rounds.push((surface, vec![f])),
+            }
+        }
+        for (i, (surface, faces)) in rounds.iter().enumerate() {
+            if let Curved::Sphere(sphere) = surface {
+                let offset = |point: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], along.into(), point.into());
+                if let Some(from) = sphere_tangent(b, frame, *sphere, faces, -along, tol).map(offset)
+                    && low.is_none_or(|(_, at, _)| from < at - tol)
+                {
+                    low = Some((faces[0], from, Some(i)));
+                }
+                if let Some(to) = sphere_tangent(b, frame, *sphere, faces, along, tol).map(offset)
+                    && high.is_none_or(|(_, at, _)| to > at + tol)
+                {
+                    high = Some((faces[0], to, Some(i)));
+                }
+                continue;
+            }
+            let Curved::Cylinder(c) = surface else { continue };
+            let round = solidcraft_feature_drawing::round_reach::Round {
+                origin: apply_point(frame, c.origin),
+                axis: apply_vector(frame, c.axis),
+                radius: c.radius,
+            };
+            let Ok(([from, to], axis)) = round.reach_along(along) else { continue };
+            let on = OnCylinder {
+                cylinder: Cylinder { origin: round.origin, axis, radius: c.radius },
+                body: 0,
+                corners: face_corners(b, frame, faces),
+                faces: faces.clone(),
+                tol,
+                exact: true,
+            };
+            if low.is_none_or(|(_, at, _)| from < at - tol) && on.covers(-along) {
+                low = Some((faces[0], from, Some(i)));
+            }
+            if high.is_none_or(|(_, at, _)| to > at + tol) && on.covers(along) {
+                high = Some((faces[0], to, Some(i)));
+            }
+        }
+        let ((low, _, low_round), (high, _, high_round)) = (low?, high?);
+        if low_round.is_none() && high_round.is_none() || low_round.is_some() && low_round == high_round {
+            return None;
+        }
+        let face = |f: usize| self.face_reference(model, &EdgePick::Index { body: b.name.clone(), index: f }, path).ok();
+        let (a, b) = (face(low)?, face(high)?);
+        let direction = if vertical { LinearDirection::Vertical } else { LinearDirection::Horizontal };
+        // Read as the dimension will read it, so what it saves measures the body's extent.
+        let found = Lookup::new(self, model).faces(&a, &b, direction, basis).ok()?;
+        ((found.measured.value - extent).abs() <= tol * 10.0).then_some(DimensionKind::Faces { a, b, direction })
+    }
+
+    /// The overall width or height of body `b` (placed by `frame`, through `path`) on the view
+    /// through `basis`, as [`Document::overall_kind`] measures it, when a round bounds the body
+    /// there on both sides: the diameter of a whole cylinder whose axis runs square to that way, on
+    /// a view that doesn't look along it (its two silhouettes are then the body's extremes), or the
+    /// diameter of a circle the view sees face on, whose arcs on the body reach both extremes. The
+    /// diameter must be the body's `extent` that way, from its exact box. None when no round
+    /// bounds it.
+    #[allow(clippy::too_many_arguments)]
+    fn overall_round(
+        &self,
+        model: &Model,
+        b: &ModelBody,
+        frame: &Mat,
+        path: &[u64],
+        basis: &Plane,
+        vertical: bool,
+        extent: f64,
+    ) -> Option<DimensionKind> {
+        let tol = surface_tolerance(b);
+        let fits = |radius: f64| (2.0 * radius - extent).abs() <= tol * 10.0;
+        // Worked in the body's own frame, which the occurrence carries rigidly to the design's.
+        let local = |d: Vec3| solidcraft_kernel::affine::line_in_frame(frame, [0.0; 3], d.into()).ok().map(|(_, d)| d);
+        let way = local(if vertical { basis.y } else { basis.x })?;
+        let view = local(basis.normal())?;
+        // How nearly `a` runs along `b`, either way (the kernel's cosine).
+        let along = |a: Vec3, b: [f64; 3]| solidcraft_kernel::direction_cosine(a.into(), b).map(f64::abs);
+        let pick = |index: usize| EdgePick::Index { body: b.name.clone(), index };
+        let mut lookup = Lookup::new(self, model);
+        for f in 0..b.body.face_count() {
+            let Some(FaceSurface::Cylinder { axis, radius, .. }) = face_surface(&b.body, f) else { continue };
+            let axis = Vec3::from(axis);
+            let square = along(axis, way).is_some_and(|c| c <= EDGE_ON) && along(axis, view).is_some_and(|c| c <= SAME_WAY);
+            if !fits(radius) || !square {
+                continue;
+            }
+            // Read as the dimension will be: both silhouettes on the body's faces on that cylinder.
+            let Ok(face) = self.face_reference(model, &pick(f), path) else { continue };
+            if lookup.cylinder(&face, basis).is_ok() {
+                return Some(DimensionKind::Cylinder { face });
+            }
+        }
+        let circles: Vec<(usize, EdgeCircle)> = (0..b.body.edge_count())
+            .filter_map(|e| edge_circle(&b.body, e).map(|c| (e, c)))
+            .filter(|(_, c)| fits(c.radius) && along(Vec3::from(c.axis), view).is_some_and(|c| c > SAME_WAY))
+            .collect();
+        let arcs: Vec<CircleArc> = circles
+            .iter()
+            .map(|(_, c)| CircleArc { center: c.center, axis: Vec3::from(c.axis), radius: c.radius, start: c.start, angle: c.angle })
+            .collect();
+        for (i, (e, _)) in circles.iter().enumerate() {
+            // Both extremes of the circle that way lie on the body's arcs of it.
+            if !arcs_span_across(&arcs, i, Vec3::from(way), tol) {
+                continue;
+            }
+            let Ok(edge) = self.edge_reference(model, &pick(*e), path) else { continue };
+            if lookup.whole_arc(&edge, basis).is_ok() {
+                return Some(DimensionKind::Radial { edge, diameter: true });
+            }
+        }
+        None
     }
 
     /// How far body `body` (placed through `path`) reaches along the unit vector `axis` of the design's
@@ -1160,6 +1334,8 @@ struct OnCylinder {
     /// frame.
     body: usize,
     corners: Vec<[Vec3; 3]>,
+    /// Every face of the body on the cylinder.
+    faces: Vec<usize>,
     /// The kernel's tolerance for faces on one cylinder of the body.
     tol: f64,
     exact: bool,
@@ -1199,6 +1375,89 @@ impl OnPlane {
         let order = |p: &&Vec3, q: &&Vec3| p.dot(across).total_cmp(&q.dot(across));
         let points = || self.corners.iter().flatten();
         Some([*points().min_by(order)?, *points().max_by(order)?])
+    }
+}
+
+/// The tangent point of a sphere in the unit direction `way` of the view. It must lie on
+/// one of the trimmed faces on the sphere. The occurrence frame is rigid.
+fn sphere_tangent(b: &ModelBody, frame: &Mat, sphere: Sphere, faces: &[usize], way: Vec3, tol: f64) -> Option<Vec3> {
+    let local_way = apply_vector(&mat_inverse(frame)?, way);
+    let local_way = Vec3::from(solidcraft_kernel::affine::directed_unit(local_way.into())?);
+    let point = sphere.center + local_way * sphere.radius;
+    faces.iter().any(|&f| b.body.point_lies_on_face(f, point, tol).is_ok_and(|p| p.is_some())).then(|| apply_point(frame, point))
+}
+
+/// A face a `faces` dimension measures to ([`Lookup::bound`]).
+enum Bound {
+    Flat(OnPlane),
+    Round(OnCylinder),
+    Sphere(OnSurface, Sphere),
+}
+
+impl Bound {
+    fn exact(&self) -> bool {
+        match self {
+            Bound::Flat(flat) => flat.exact,
+            Bound::Round(round) => round.exact,
+            Bound::Sphere(on, _) => on.exact,
+        }
+    }
+
+    /// A reference point for choosing the opposite face's tangent: on a plane, on a cylinder's
+    /// axis or at a sphere's centre.
+    fn origin(&self) -> Vec3 {
+        match self {
+            Bound::Flat(flat) => flat.origin,
+            Bound::Round(round) => round.cylinder.origin,
+            Bound::Sphere(on, sphere) => apply_point(&on.frame, sphere.center),
+        }
+    }
+
+    /// The plane this face bounds a dimension along the unit `along` with, from `other` (a point
+    /// on it and its normal), and its ends on the view through `basis`. A round's tangent plane
+    /// is square to `along` and its points must lie on the round.
+    fn side(
+        &self,
+        other: &Bound,
+        along: Vec3,
+        face: &ModelFace,
+        basis: &Plane,
+        state: &ModelState,
+    ) -> std::result::Result<((Vec3, Vec3), [Vec3; 2]), Status> {
+        match self {
+            Bound::Flat(flat) => {
+                let ends = flat.ends(basis).ok_or_else(|| Status::Unmeasurable(format!("face `{}` has no mesh", face.name)))?;
+                Ok(((flat.origin, flat.normal), ends))
+            }
+            Bound::Round(on) => {
+                let Cylinder { origin, axis, radius } = on.cylinder;
+                let round = solidcraft_feature_drawing::round_reach::Round { origin, axis, radius };
+                let (way, point) = round.tangent_away(along, other.origin(), on.tol).map_err(|e| Status::Unmeasurable(e.reason.to_string()))?;
+                if !on.covers(way) {
+                    return Err(Status::Unmeasurable(format!("face `{}`'s tangent square to the direction in this view isn't on it", face.name)));
+                }
+                Ok(((point, way), on.ends(way)))
+            }
+            Bound::Sphere(on, sphere) => {
+                let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                let tangent = |way| sphere_tangent(b, &on.frame, *sphere, &on.faces, way, on.tol).map(|point| (point, way));
+                let gap = solidcraft_kernel::affine::distance_along(self.origin().into(), along.into(), other.origin().into());
+                // A trim can leave just one tangent, even when the other face is level with
+                // the centre or lies between that centre and the surviving tangent.
+                let side = match (tangent(-along), tangent(along)) {
+                    (Some(low), Some(_)) if gap > on.tol => low,
+                    (Some(_), Some(high)) if gap < -on.tol => high,
+                    (Some(side), None) | (None, Some(side)) => side,
+                    _ => {
+                        return Err(Status::Unmeasurable(format!(
+                            "face `{}` has no unique spherical tangent square to the direction in this view",
+                            face.name
+                        )));
+                    }
+                };
+                Ok((side, [side.0; 2]))
+            }
+        }
     }
 }
 
@@ -1380,7 +1639,7 @@ impl<'a> Lookup<'a> {
                 let points: Vec<Vec3> = found.into_iter().map(|(p, _)| p).collect();
                 let (origin, targets) = points.split_first().ok_or_else(|| Status::Unmeasurable("a set has no origin".into()))?;
                 let set = measure::from_origin(basis, *origin, targets, *direction).map_err(unmeasurable)?;
-                // An ordinate shows a target in line with its origin as 0; a baseline set has no line for it.
+                // A zero-distance ordinate is implied by the origin's 0 on paper. A baseline needs a span for each member.
                 let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
                 if baseline && set.members.iter().any(|m| m.value <= solidcraft_geom::EPS) {
                     return Err(Status::Unmeasurable("a target in line with its origin has no distance to dimension".into()));
@@ -1504,7 +1763,9 @@ impl<'a> Lookup<'a> {
 
     /// The circle or arc that `piece` of `found` is, as the view through `basis` sees it face on:
     /// its radius, and its centre and its start, middle and end in the design's frame. Read exactly
-    /// from the body, in the view's plane through the edge, so the points are the edge's.
+    /// from the body, in the view's plane through the edge, so the points are the edge's: the arc
+    /// the kernel reads the edge as, else the circle of a cylinder it bounds, else the circle its
+    /// ends and end directions give, when the kernel certifies that the edge keeps to it.
     fn arc(&self, edge: &ModelEdge, found: &Edges, piece: &(usize, Vec<Vec3>), basis: &Plane) -> std::result::Result<(f64, [Vec3; 4]), Status> {
         let face_on = || Status::Unmeasurable(format!("edge `{}` isn't a circle in this view (it isn't parallel to it)", edge.name));
         let (index, line) = piece;
@@ -1527,7 +1788,17 @@ impl<'a> Lookup<'a> {
         // still the circle of a cylinder it bounds when the view looks along that cylinder's axis:
         // the kernel's certified circular reading of it.
         let segs = segments(pieces).or_else(|| body.body.cylinder_edge_projection(&local, *index).and_then(segments));
-        let (radius, points) = segs.as_deref().and_then(one_arc).ok_or_else(not_round)?;
+        // The end of a variable fillet (#26625) bounds no cylinder, and where the fillet's radius
+        // changes it is no circle: the fillet is the envelope of its balls, and its end bulges off
+        // the ball it ends on by about 0.086 r r'^2. But it ends on that ball, square to the
+        // fillet's two faces, so the circle its exact ends and end directions give is the ball's,
+        // and its radius the fillet's there, never a circle fitted through the edge's points. The
+        // kernel reads that circle and certifies the whole edge keeps to it, within the tolerance
+        // an edge's centre is found round with (`edge_circle`). It is tried whenever no arc was
+        // read, so also for a spline the kernel gives as one free-form segment.
+        let read = |segs: Option<Vec<Seg2>>| segs.as_deref().and_then(one_arc);
+        let (radius, points) =
+            read(segs).or_else(|| read(body.body.end_tangent_circle_projection(&local, *index).and_then(segments))).ok_or_else(not_round)?;
         Ok((radius, points.map(|p| apply_point(&found.frame, local.to_world(p)))))
     }
 
@@ -1687,7 +1958,8 @@ impl<'a> Lookup<'a> {
         let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let axis = apply_vector(&on.frame, first.axis).normalized().ok_or_else(|| Status::lost("its occurrence flattens it"))?;
         let cylinder = Cylinder { origin: apply_point(&on.frame, first.origin), axis, radius: first.radius };
-        Ok(OnCylinder { cylinder, body: on.body, corners: face_corners(b, &on.frame, &on.faces), tol: on.tol, exact: on.exact })
+        let corners = face_corners(b, &on.frame, &on.faces);
+        Ok(OnCylinder { cylinder, body: on.body, corners, faces: on.faces, tol: on.tol, exact: on.exact })
     }
 
     /// The curved surface `face` lies on (or the pieces it was cut into, all on one), with every
@@ -1817,15 +2089,59 @@ impl<'a> Lookup<'a> {
         Ok(OnPlane { origin: apply_point(&frame, plane.origin), normal, corners: face_corners(b, &frame, &found), exact })
     }
 
-    /// The distance between flat faces `a` and `b` on the view through `basis`. Its points are each
-    /// face's ends on the view, `a`'s first.
+    /// The distance between faces `a` and `b` on the view through `basis`. A round bounds it at a
+    /// tangent square to the direction measured. Measured aligned, that direction is a flat face's
+    /// normal. Its points are each face's ends on the view, `a`'s first. A sphere contributes the
+    /// same tangent point twice, as a cylinder's tangent does when projected end-on.
     fn faces(&mut self, a: &ModelFace, b: &ModelFace, direction: LinearDirection, basis: &Plane) -> std::result::Result<Found, Status> {
-        let (on_a, on_b) = (self.on_plane(a)?, self.on_plane(b)?);
-        let between = measure::between_faces(basis, (on_a.origin, on_a.normal), (on_b.origin, on_b.normal), direction);
-        let measured = between.map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
-        let ends = |on: &OnPlane, face: &ModelFace| on.ends(basis).ok_or_else(|| Status::Unmeasurable(format!("face `{}` has no mesh", face.name)));
-        let points = [ends(&on_a, a)?, ends(&on_b, b)?].concat();
-        Ok(Found::new(measured, points, on_a.exact && on_b.exact))
+        let (on_a, on_b) = (self.bound(a)?, self.bound(b)?);
+        let along = match (direction, &on_a, &on_b) {
+            (LinearDirection::Aligned, Bound::Flat(flat), _) | (LinearDirection::Aligned, _, Bound::Flat(flat)) => flat.normal,
+            (LinearDirection::Aligned, _, _) => {
+                let both_cylinders = matches!((&on_a, &on_b), (Bound::Round(_), Bound::Round(_)));
+                let faces = if both_cylinders { "cylinders" } else { "curved" };
+                return Err(Status::Unmeasurable(format!("both faces are {faces}: give the direction to measure their tangents along")));
+            }
+            (direction, _, _) => {
+                let on_view = measure::axis(direction, Vec2::X).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+                basis.x * on_view.x + basis.y * on_view.y
+            }
+        };
+        let (a_side, a_points) = on_a.side(&on_b, along, a, basis, &self.state)?;
+        let (b_side, b_points) = on_b.side(&on_a, along, b, basis, &self.state)?;
+        let measured = measure::between_faces(basis, a_side, b_side, direction).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+        Ok(Found::new(measured, [a_points, b_points].concat(), on_a.exact() && on_b.exact()))
+    }
+
+    /// The flat face `face` names, or its outside round surface. Every face of the body on that
+    /// surface must face out, so the tangent cannot come from a cavity.
+    fn bound(&mut self, face: &ModelFace) -> std::result::Result<Bound, Status> {
+        let isnt = || Status::Unmeasurable(format!("face `{}` isn't flat or on the outside of a cylinder or sphere", face.name));
+        match self.on_plane(face) {
+            Ok(flat) => return Ok(Bound::Flat(flat)),
+            Err(Status::Unmeasurable(_)) => {}
+            Err(other) => return Err(other),
+        }
+        let bound = match self.on_cylinder(face) {
+            Ok(round) => Bound::Round(round),
+            Err(Status::Unmeasurable(_)) => {
+                let (on, sphere) = self
+                    .on_surface(face, "sphere", |c| if let Curved::Sphere(s) = c { Some(*s) } else { None })
+                    .map_err(|e| if matches!(e, Status::Unmeasurable(_)) { isnt() } else { e })?;
+                Bound::Sphere(on, sphere)
+            }
+            Err(other) => return Err(other),
+        };
+        let (body, faces) = match &bound {
+            Bound::Round(on) => (on.body, &on.faces),
+            Bound::Sphere(on, _) => (on.body, &on.faces),
+            Bound::Flat(_) => return Ok(bound),
+        };
+        let b = self.state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        if faces.is_empty() || !faces.iter().all(|f| b.body.face_sense(*f) == Some(true)) {
+            return Err(isnt());
+        }
+        Ok(bound)
     }
 }
 
