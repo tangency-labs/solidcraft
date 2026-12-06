@@ -396,6 +396,38 @@ impl Body {
         self.mesh.as_ref().is_some_and(|m| m.closed)
     }
 
+    /// Distance from `p` to a mesh body's surface (`0.0` inside a closed mesh's solid material),
+    /// or `None` for a B-rep body, an empty mesh, or a non-finite point. A mesh body's triangles
+    /// are its exact shape, so a point in a hollow mesh's cavity keeps its distance to the walls.
+    pub fn mesh_point_distance(&self, p: Vec3) -> Option<f64> {
+        if !p.is_finite() {
+            return None;
+        }
+        let m = self.mesh.as_ref()?;
+        let mut best_sq = f64::INFINITY;
+        for t in &m.triangles {
+            let (Some(&a), Some(&b), Some(&c)) = (m.positions.get(t[0] as usize), m.positions.get(t[1] as usize), m.positions.get(t[2] as usize))
+            else {
+                continue;
+            };
+            let dv = solidcraft_geom::compare::closest_on_triangle(p, a, b, c) - p;
+            let d2 = dv.dot(dv);
+            if d2 < best_sq {
+                best_sq = d2;
+                if best_sq == 0.0 {
+                    return Some(0.0);
+                }
+            }
+        }
+        if !best_sq.is_finite() {
+            return None;
+        }
+        if m.closed && self.exact_bounds().is_ok_and(|bb| bb.contains(p)) && m.to_mesh().contains(p) {
+            return Some(0.0);
+        }
+        Some(best_sq.sqrt())
+    }
+
     /// A mesh body moved by a column-major affine matrix (reflections keep outward winding).
     pub(crate) fn mesh_transformed(&self, m: &[[f64; 4]; 4]) -> Option<Body> {
         let tm = self.mesh.as_ref()?;
@@ -505,5 +537,32 @@ mod reduction_tests {
             assert_eq!(source.triangle_corner_normals().unwrap(), original_normals);
             assert!(!source.is_closed_mesh());
         }
+    }
+
+    #[test]
+    fn mesh_point_distance_distinguishes_cavity_wall_and_exterior() {
+        // Closed unit cube [0, 2]^3 as a mesh body.
+        let cube = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        assert!(cube.mesh_point_distance(Vec3::new(1.0, 1.0, 1.0)).is_none(), "B-rep body returns None");
+        let m = cube.mesh(&crate::MeshTolerance::chord(0.1)).unwrap();
+        let mesh_cube = mesh_body(&m.positions, &m.triangles).unwrap();
+        assert!(mesh_cube.is_closed_mesh());
+        assert_eq!(mesh_cube.mesh_point_distance(Vec3::new(1.0, 1.0, 1.0)), Some(0.0), "inside closed mesh");
+        assert_eq!(mesh_cube.mesh_point_distance(Vec3::new(2.0, 1.0, 1.0)), Some(0.0), "on closed mesh face");
+        let outside = mesh_cube.mesh_point_distance(Vec3::new(5.0, 1.0, 1.0)).unwrap();
+        assert!((outside - 3.0).abs() < 1e-9, "outside closed mesh: {outside}");
+        assert!(mesh_cube.mesh_point_distance(Vec3::new(f64::NAN, 0.0, 0.0)).is_none());
+
+        // Hollow frame [-10, 10]^2 x [0, 10] with central cavity [-7, 7]^2 x [0, 10]:
+        // a point inside the cavity is inside the AABB (bb_d == 0) yet 7 mm from the nearest wall.
+        let outer = crate::box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let hole = crate::box_solid(Vec3::new(-7.0, -7.0, -1.0), Vec3::new(7.0, 7.0, 11.0)).unwrap();
+        let frame = crate::boolean(&outer, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+        let fm = frame.mesh(&crate::MeshTolerance::chord(0.1)).unwrap();
+        let mesh_frame = mesh_body(&fm.positions, &fm.triangles).unwrap();
+        assert!(mesh_frame.is_closed_mesh());
+        let cavity_d = mesh_frame.mesh_point_distance(Vec3::new(0.0, 0.0, 5.0)).unwrap();
+        assert!((cavity_d - 7.0).abs() < 1e-6, "cavity centre must report distance to inner wall, got {cavity_d}");
+        assert_eq!(mesh_frame.mesh_point_distance(Vec3::new(8.5, 0.0, 5.0)), Some(0.0), "inside solid frame wall");
     }
 }
