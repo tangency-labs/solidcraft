@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, MAX_GROUP_EDGES, MarkCandidate, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
@@ -361,7 +361,7 @@ pub(super) fn bolt_circle_group(id: u64, centre: Vec2, radius: f64, line_group: 
     Group { object: id, kind: ObjectKind::CentreMark, items }
 }
 
-fn stroke(line: solidcore_record::Seg2, line_group: LineGroup, iso: bool) -> Item {
+fn stroke(line: cad_values::Seg2, line_group: LineGroup, iso: bool) -> Item {
     let (a, b) = (line.start(), line.end());
     let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
     let d = LineKind::Centre.width_mm(line_group);

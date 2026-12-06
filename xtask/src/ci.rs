@@ -62,7 +62,7 @@ pub const PATH_GATES: &[Gate] = &[
 ];
 
 /// The checks every run makes, in order, for the report.
-const ALWAYS: &str = "fmt --check, assets, icons, licences --check, lists, skills, layers, shared, ui-containers, \
+const ALWAYS: &str = "fmt --check, assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules, \
 mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
 
 #[derive(Debug, Default, PartialEq)]
@@ -181,7 +181,7 @@ fn runner(check: &str) -> Option<Runner> {
 }
 
 /// The steps [`run`] always makes, whatever changed: one for each `p.step(` call there.
-const ALWAYS_STEPS: usize = 16;
+const ALWAYS_STEPS: usize = 17;
 
 /// How many steps a run makes: the ones every run makes and the path gates that are on.
 fn total_steps(plan: &[(&'static Gate, bool, String)]) -> usize {
@@ -283,6 +283,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     // workspace's test run below runs them (CI's shared-crates job runs them on their own).
     p.step("shared", || crate::shared::check(root, paths.as_deref(), crate::shared::Tests::Build))?;
     p.step("ui-containers", || crate::ui_containers::run(root))?;
+    p.step("ui-modules", || crate::ui_modules::run(root, o.base.as_deref()))?;
     p.step("mesh-decisions", || crate::mesh_decisions::run(root))?;
     // The same base as the path-picked checks (#22688): a fork clone's `origin/main` may be weeks old.
     let base: Vec<&str> = o.base.as_deref().map(|b| vec!["--base", b]).unwrap_or_default();
