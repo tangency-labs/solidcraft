@@ -189,6 +189,8 @@ pub struct Built {
     pub plugin_view: Option<Value>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
+    pub routes: Option<Vec<(String, Vec<Vec3>)>>,
 }
 
 /// The solved joint pose a preview shows: the joints it posed, with what posed them and the
@@ -335,6 +337,8 @@ pub struct PreviewState {
     pub mirror_decided: Option<u64>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// The sampled lines of a joint preview (including an empty set if none resolve).
+    pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// Flange corners from the successful preview of the current inputs only.
     pub flange_corners: Vec<[solidcraft_engine::doc::SheetEdgeName; 2]>,
     pub flange_faces: Vec<FlangeCornerFaces>,
@@ -460,6 +464,7 @@ impl PreviewState {
     fn hide_scene(&mut self) {
         self.drop_layer();
         self.interaction = None;
+        self.routes = None;
         self.flange_corners.clear();
         self.flange_faces.clear();
         self.hovered_corner = None;
@@ -574,6 +579,7 @@ impl PreviewState {
         match job {
             Ok(b) => {
                 self.interaction = b.interaction;
+                self.routes = b.routes;
                 self.sketches = b.sketches;
                 self.replaced = b.replaced;
                 self.outlines = b.outlines;
@@ -1518,6 +1524,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
+        routes: None,
     }
 }
 
@@ -1604,6 +1611,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
+        routes: None,
     }
 }
 
@@ -2022,6 +2030,7 @@ fn build_scene(
         joints: Vec::new(),
         plugin_view: None,
         centrelines: Vec::new(),
+        routes: None,
     }
 }
 
@@ -2547,6 +2556,7 @@ mod tests {
             joints: Vec::new(),
             plugin_view: None,
             centrelines: Vec::new(),
+            routes: None,
         }
     }
 

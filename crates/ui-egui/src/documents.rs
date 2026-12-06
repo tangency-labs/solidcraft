@@ -1549,6 +1549,8 @@ pub(crate) fn design_opened(app: &mut SolveApp, path: &str) {
     {
         view_open(app, kind, None, true);
     }
+    // New Drawing File waits for this design to make its drawing.
+    crate::new_linked::after_open(app);
 }
 
 /// Close the view `id` of the shown design (never the last one; Reopen brings it back).
@@ -2574,6 +2576,8 @@ pub fn new_design(app: &mut SolveApp) {
     app.home.open = false;
     if active_is_blank(app) {
         crate::prefs::apply_new_design(app);
+        // A blank tab kept for New Design is a Unified design's again, after New Part.
+        app.session.save_extension = None;
         return;
     }
     if let Err(e) = open_tab(app, Session::default()) {
