@@ -1995,9 +1995,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             section,
             evaluated: None,
         });
-        if s.undo.len() > crate::MAX_UNDO {
-            s.undo.remove(0);
-        }
+        s.trim_undo_history();
     }
     // Redo of a step undone while editing must not reopen a finished temporary rollback.
     for snap in &mut s.redo {
