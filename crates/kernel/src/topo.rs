@@ -468,7 +468,9 @@ fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoI
     // Two faces that touch at `v` but cross along the pieces, as two tubes meeting at a mitre are
     // tangent at the ends of its ellipse's minor axis, change there from a convex edge to a
     // concave one (or the crease closes up there): each side is an edge of its own to blend.
-    (!faces.closes(v)).then_some(b)
+    // Only two curved faces can touch so; a plane's pieces are not asked about.
+    let curved = fa.iter().all(|&f| !faces.planar(f));
+    (!(curved && faces.closes(v))).then_some(b)
 }
 
 /// Do two edges' faces (two each) lie on the same two faces: each the same face, or a piece of

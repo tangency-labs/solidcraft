@@ -1594,7 +1594,6 @@ fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>>
         let Some(edge) = rec.rec.edges.get(e) else { continue };
         for v in edge.vertices {
             let Some(d) = leaving(e, v) else { continue };
-            let closing = closes_at(rec, e, v);
             for (f, other) in rec.rec.edges.iter().enumerate() {
                 let passed_over = hidden.get(f).copied().unwrap_or(false);
                 let held = in_chain.get(f).copied().unwrap_or(true);
@@ -1602,7 +1601,7 @@ fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>>
                     continue;
                 }
                 // the same two faces past a point where they touch: the crease turned over
-                if closing && same_faces(rec, e, f) {
+                if same_faces(rec, e, f) && closes_at(rec, e, v) {
                     continue;
                 }
                 let turns_over = matches!((convex(e, v), convex(f, v)), (Some(a), Some(b)) if a != b);
@@ -1628,8 +1627,21 @@ fn same_faces(rec: &Faces, a: usize, b: usize) -> bool {
 /// up there ([`crease_closings`]), as two tubes meeting at a mitre are tangent at the ends of its
 /// ellipse's minor axis. A chain ends there: the edge past it is another to blend (there of the
 /// other convexity, which [`convex_at`] cannot tell at `v`, where the faces are alike).
+/// Only an edge between two curved faces is asked: a plane's crease with a curved face does not
+/// close at a point.
 fn closes_at(rec: &Faces, e: usize, v: u32) -> bool {
-    rec.rec.edges.get(e).is_some_and(|x| x.vertices.contains(&v)) && rec.closes(v)
+    let Some(edge) = rec.rec.edges.get(e) else { return false };
+    edge.vertices.contains(&v) && between_curved(&rec.rec, e) && rec.closes(v)
+}
+
+/// Whether edge `e` of `rec` lies between two faces, neither of them a plane: where a crease can
+/// turn over or close (two planes meet at one angle all along their line, and a plane with a
+/// curved face does not come to touch it at a point of their edge).
+fn between_curved(rec: &Brep, e: usize) -> bool {
+    let Some(edge) = rec.edges.get(e) else { return false };
+    let curved = |f: u32| rec.faces.get(f as usize).is_some_and(|x| !matches!(x.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }));
+    let [a, b] = edge.uses.as_slice() else { return false };
+    a.face != b.face && curved(a.face) && curved(b.face)
 }
 
 /// The record vertices of `body` where a crease closes, sorted: two edges that are not seams
@@ -1637,7 +1649,8 @@ fn closes_at(rec: &Faces, e: usize, v: u32) -> bool {
 /// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
 /// cannot read, or where it cannot answer.
 pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
-    let Some(form) = body.ops_body() else { return Vec::new() };
+    // the form only for this look: the body keeps its record alone (#19629)
+    let Some(form) = body.ops_body_unkept() else { return Vec::new() };
     let (ops, order) = &*form;
     ops.crease_closings(order, TANGENT).unwrap_or_else(|e| {
         log::debug!("no crease closings: {e}");
@@ -1655,7 +1668,14 @@ pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
 /// no edge turns over (or the body is none the kernel holds, or the cut does not apply); `body`
 /// stands then.
 pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Option<Body>> {
-    let Some(form) = body.ops_body() else { return Ok(None) };
+    // only a body with an edge between two curved faces has a crease that can turn over: a drilled
+    // block's every edge has a plane on one side, and is not looked at
+    let rec = body.record();
+    if !(0..rec.edges.len()).any(|e| between_curved(rec, e)) {
+        return Ok(None);
+    }
+    // the form only for this look: the result keeps its record alone until a use asks (#19629)
+    let Some(form) = body.ops_body_unkept() else { return Ok(None) };
     let (ops, order) = &*form;
     // an edge the kernel cannot decide gives no cut and stays whole
     let cuts =
