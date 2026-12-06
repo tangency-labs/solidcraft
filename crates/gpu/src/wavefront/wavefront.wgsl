@@ -692,6 +692,23 @@ fn rough_conductor_draw(n:vec3<f32>,v:vec3<f32>,incident_ior:f32,a:f32,
     let g1=2.0*nl/(nl+smith_root(nl,a));
     return RoughContactDraw(direction,g1*conductor_reflectance(vh,incident_ior,absolute_n,absolute_k));
 }
+// The VNDF pdf (ggx_pdf_iso) times RoughContactDraw.weight reduces to
+// this f*cos. Use the same single scatter and absolute optical constants
+// for next-event evaluation and continuation at the certified support.
+fn eval_curved_conductor(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,
+                         incident_ior:f32,model:vec4<f32>,absolute_k:vec3<f32>)->vec3<f32> {
+    let nv=clamp(dot(n,v),0.0,1.0);
+    let nl=clamp(dot(n,l),0.0,1.0);
+    let hs=v+l;
+    if nv<=0.0 || nl<=0.0 || dot(hs,hs)<1e-12 {return vec3(0.0);}
+    let h=normalize(hs);
+    let orth=cross(n,h);
+    let a=model.w;
+    let q=a*clamp(dot(n,h),0.0,1.0);
+    let normalized=a/(dot(orth,orth)+q*q);
+    let g=nl/((nv+smith_root(nv,a))*(nl+smith_root(nl,a)));
+    return conductor_reflectance(dot(v,h),incident_ior,model.xyz,absolute_k)*(normalized*normalized/PI)*g;
+}
 fn rough_contact(n:vec3<f32>,v:vec3<f32>,incident_ior:f32,rng:ptr<function,u32>)->RoughContactDraw {
     let material=camera.optical[0].planes[2];
     let uv=vec2(random(rng),random(rng));
@@ -2145,8 +2162,20 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         if q<arrayLength(&outgoing.ids){outgoing.ids[q]=i;} else {ray.state.w|=2u;}
         rays[i]=ray;return;
     }
+    let exterior_contact=curved_contact_slot();
+    let on_contact_support=exterior_contact<50u && t.a.w==camera.optical[exterior_contact].planes[4].x;
+    var contact_model=vec4(0.0);
+    var contact_k=vec3(0.0);
+    if on_contact_support {
+        contact_model=camera.optical[exterior_contact].planes[2];
+        contact_k=camera.optical[exterior_contact].planes[3].xyz;
+        if t.b.w!=contact_model.w || any(t.glass!=vec4(0.0)) {
+            ray.state.w|=16u;rays[i]=ray;return;
+        }
+    }
     var n=ng;
-    var use_normals=dot(t.na.xyz,t.na.xyz)>0.0;
+    // The certified support uses its native geometric normal in both media.
+    let use_normals=!on_contact_support && dot(t.na.xyz,t.na.xyz)>0.0;
     if use_normals {
         let a=t.b.xyz-t.a.xyz;
         let b=t.c.xyz-t.a.xyz;
@@ -2202,8 +2231,6 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     if ggx>0.0 {ggx_frame=make_ggx_frame(n,ggx,t.brush,ray.hit.xyz);}
     if ggx==0.0 {ray.weight=vec4(incoming_weight*albedo,1);}
     var to_scene=ray.hit.xyz+ng*(4.0*EPS);
-    let exterior_contact=curved_contact_slot();
-    let on_contact_support=exterior_contact<50u && t.a.w==camera.optical[exterior_contact].planes[4].x;
     if on_contact_support {
         // A genuine glass-to-air gap can be smaller than the general
         // opaque offset. Keep this certified support on its own plane;
@@ -2256,7 +2283,10 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         } else if !opaque_dielectric && !mixed_metal && ggx>0.0 && ggx<=0.0625 && t.brush.w==0.0 && ms_blend==0.0 {
             glossy_weight=0.5;
         }
-        if glossy_weight>0.0 && light.rgb.w>0.0 && area>0.0 {
+        // The optional glossy proposal is still defined at an unsplit
+        // origin. Keep the support on uniform area sampling until the
+        // proposal and its density share the same exact endpoint origin.
+        if !on_contact_support && glossy_weight>0.0 && light.rgb.w>0.0 && area>0.0 {
             let ideal=reflect(-v,n);
             if dot(ideal,n)>0.0 && hit_analytic_rect(ray.hit.xyz,ideal,light).w>0.0 {
                 proposal_weight=glossy_weight;
@@ -2296,7 +2326,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
                 let end=length(segment);
                 if end>2.0*EPS {
                     ray.shadow_segment=vec4(segment/end,end-EPS);
-                    if authored_mix {
+                    if on_contact_support {
+                        ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_curved_conductor(n,v,omega,1.0,contact_model,contact_k)*(pick.inverse_pmf*geometry),0);
+                    } else if authored_mix {
                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*eval_layered_metallic(ggx_frame,v,omega,albedo,dielectric_f0,metallic,evaluated_coat)*(pick.inverse_pmf*geometry),0);
                     } else if aged {
                         ray.shadow=vec4(incoming_weight*light.rgb.xyz*evaluate_weathered(ggx_frame,v,omega,albedo,metallic,weather_f0,evaluated_coat,ms_blend)*(pick.inverse_pmf*geometry),0);
@@ -2321,7 +2353,9 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         let cos_sun=max(0.0,dot(n,camera.sun.xyz));
         if cos_sun>0.0 && (!use_normals || dot(ng,camera.sun.xyz)>0.0) && any(camera.sun_rgb.xyz>vec3<f32>(0)) {
             ray.shadow_segment=vec4(camera.sun.xyz,FAR);
-            if authored_mix {
+            if on_contact_support {
+                ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_curved_conductor(n,v,camera.sun.xyz,1.0,contact_model,contact_k),0);
+            } else if authored_mix {
                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*eval_layered_metallic(ggx_frame,v,camera.sun.xyz,albedo,dielectric_f0,metallic,evaluated_coat),0);
             } else if aged {
                 ray.shadow=vec4(incoming_weight*camera.sun_rgb.xyz*evaluate_weathered(ggx_frame,v,camera.sun.xyz,albedo,metallic,weather_f0,evaluated_coat,ms_blend),0);
@@ -2350,7 +2384,12 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         // selection PDF; its internal directional PDF remains unchanged.
         sample_conductor=random(&rng)<metallic;
     }
-    if authored_mix {
+    if on_contact_support {
+        let uv=vec2(random(&rng),random(&rng));
+        let draw=rough_conductor_draw(n,v,1.0,contact_model.w,contact_model.xyz,contact_k,uv);
+        ray.d=vec4(draw.direction,0.0);
+        ray.weight=vec4(incoming_weight*draw.weight,1.0);
+    } else if authored_mix {
         let draw=sample_layered_metallic(ggx_frame,v,albedo,dielectric_f0,metallic,evaluated_coat,&rng);
         ray.d=vec4(draw.direction,0.0);
         ray.weight=vec4(incoming_weight*draw.weight,1.0);
