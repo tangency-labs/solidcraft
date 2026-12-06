@@ -184,12 +184,13 @@ fn a_refused_inline_rename_keeps_the_editor_and_shows_the_error() {
     h.step(&json!({"click":{"handle":"row:B"}})).unwrap();
     h.frames(30);
     assert!(h.app.menu.rename.as_ref().is_some_and(|r| r.inline), "B's row is being renamed");
-    h.step(&json!({"text":"A"})).unwrap();
+    // A taken name is numbered (#25147); a name over 128 characters is still refused.
+    h.step(&json!({"text":"x".repeat(129)})).unwrap();
     h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(2);
     assert!(h.app.menu.rename.is_some(), "the editor stays open after a refused rename");
     let (text, _, error) = h.app.status.clone().expect("the refusal is shown");
-    assert!(error && text.contains("another body is called"), "{text}");
+    assert!(error && text.contains("128 characters"), "{text}");
     assert!(h.app.session.world_state().unwrap().body("B").is_some(), "the body keeps its name");
     h.step(&json!({"text":"C"})).unwrap();
     h.step(&json!({"key":"Enter"})).unwrap();

@@ -613,15 +613,42 @@ pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeN
 }
 
 /// View `id` of `d`'s box as the page last drew it, whether or not it would draw it so now: another
-/// view's, for a dimension laid out alone to keep off ([`neighbours`]). Never drawn here: drawing every
+/// view's, for a dimension laid out alone to keep off ([`neighbours`]). Not drawn here: drawing every
 /// view of a sheet for one dimension costs as much as the sheet. None when the page hasn't drawn it; the
-/// sheet lays the dimension out again among the boxes it draws.
+/// sheet lays the dimension out again among the boxes it draws. On a preview's copy ([`preview_cache`]),
+/// which the sheet doesn't lay out again, the box the page drew if it would draw it so now, else the view
+/// drawn now: as the sheet will draw it.
 fn last_box(s: &Session, d: &Drawing, id: u64) -> Option<Aabb2> {
     let cache = &s.drawing_scenes;
     if cache.drawing == Some(d.id) {
         return cache.views.get(&id).and_then(|entry| entry.drawn.boundary);
     }
-    cache.boxes.as_ref().filter(|(drawing, _)| *drawing == d.id).and_then(|(_, boxes)| boxes.get(&id).copied())
+    let (_, boxes) = cache.boxes.as_ref().filter(|(drawing, _)| *drawing == d.id)?;
+    boxes.get(&id).copied().or_else(|| drawn_now(s, d, id).and_then(|(boundary, _)| boundary))
+}
+
+/// The cache for a preview's copy of `s` ([`Session::scratch_for_preview`]): the boxes of the open
+/// drawing's views as its page last drew them, from its cache whether active or parked, those it would
+/// draw so now. What [`last_box`] reads there.
+pub(crate) fn preview_cache(s: &Session) -> Cache {
+    let Some(open) = s.open_drawing else { return Cache::default() };
+    let all = &s.drawing_scenes;
+    let source = if all.drawing == Some(open) { Some(all) } else { all.parked.get(&open).map(Box::as_ref) };
+    let state = s.pending_moves.is_empty().then(|| s.world_state().ok()).flatten();
+    let boxes = match (source, s.drawing("drawing.dimension.preview"), state) {
+        (Some(source), Ok(d), Some(state)) => {
+            // One for every view: it works out once whether the design is in the configuration views name.
+            let sessions = ViewSessions::new(s);
+            let current = |id: u64, entry: &Entry| {
+                let Ok(view) = d.resolve_view(id) else { return false };
+                let view = DrawnView::new(s, view);
+                !entry.retold && source.fresh(id, &state, &view) && sessions.choice(&view).is_placed()
+            };
+            source.views.iter().filter(|(id, entry)| current(**id, entry)).filter_map(|(id, entry)| Some((*id, entry.drawn.boundary?))).collect()
+        }
+        _ => BTreeMap::new(),
+    };
+    Cache { boxes: Some((open, boxes)), ..Cache::default() }
 }
 
 /// View `id` of `d`'s box and lines as [`view_shape_now`] reads them.
@@ -663,9 +690,9 @@ impl ShapeNow {
 
 /// The boxes of the views of `boxes` (each its id, its centre on the sheet and its box from there, or
 /// none) other than `view` and on its sheet of `d`, on paper from `view`'s centre, in `boxes`' order,
-/// and then the paper's surroundings ([`off_paper`]): what an ordinate set on `view` keeps off
-/// ([`ViewShape::neighbours`]), as Check Drawing compares views and holds dimensions to the paper.
-/// None when `view` isn't among them.
+/// and then what lies outside its sheet's drawing space ([`off_room`]): what an ordinate set on `view`
+/// keeps off ([`ViewShape::neighbours`]), as Check Drawing compares views. None when `view` isn't among
+/// them.
 fn neighbours(d: &Drawing, view: u64, boxes: &[(u64, Vec2, Option<Aabb2>)]) -> Vec<Aabb2> {
     let Some(&(_, centre, _)) = boxes.iter().find(|(id, ..)| *id == view) else { return Vec::new() };
     let sheet = d.view(view).map(|v| v.sheet);
@@ -673,24 +700,28 @@ fn neighbours(d: &Drawing, view: u64, boxes: &[(u64, Vec2, Option<Aabb2>)]) -> V
     let mut out: Vec<Aabb2> = others
         .filter_map(|(_, at, b)| b.filter(|b| !b.is_empty()).map(|b| Aabb2 { min: b.min + (*at - centre), max: b.max + (*at - centre) }))
         .collect();
-    out.extend(sheet.and_then(|sheet| off_paper(d, sheet, centre)).into_iter().flatten());
+    out.extend(sheet.and_then(|sheet| off_room(d, sheet, centre)).into_iter().flatten());
     out
 }
 
-/// How far past the paper's edges [`off_paper`]'s boxes reach: further than any sheet.
+/// How far past the drawing space's border [`off_room`]'s boxes reach: further than any sheet.
 const PAST_PAPER_MM: f64 = 1e5;
 
-/// Four boxes round sheet `sheet`'s paper, on paper from `centre`: off them, a thing lies on the paper,
-/// as Check Drawing holds a dimension to it. None when the sheet or its size can't be read.
-fn off_paper(d: &Drawing, sheet: u64, centre: Vec2) -> Option<[Aabb2; 4]> {
-    let size = crate::drawing_view::sheet(d, sheet, "drawing.scene").ok()?.sheet.size_mm().ok()?;
-    let (lo, hi, far) = (-centre, size - centre, PAST_PAPER_MM);
-    Some([
+/// Four boxes round sheet `sheet`'s drawing space and its title block, on paper from `centre`: off them,
+/// a thing lies inside the border and clear of the title block, where ISO 5457 and ASME Y14.1 keep the
+/// drawing and where a view is held ([`crate::drawing_view::Room`]). On a sheet with no border the space
+/// is the paper. None when the sheet or its room can't be read.
+fn off_room(d: &Drawing, sheet: u64, centre: Vec2) -> Option<Vec<Aabb2>> {
+    let room = crate::drawing_view::Room::on(crate::drawing_view::sheet(d, sheet, "drawing.scene").ok()?, "drawing.scene").ok()?;
+    let (lo, hi, far) = (room.space.min - centre, room.space.max - centre, PAST_PAPER_MM);
+    let mut out = vec![
         Aabb2 { min: Vec2::new(lo.x - far, lo.y - far), max: Vec2::new(lo.x, hi.y + far) },
         Aabb2 { min: Vec2::new(hi.x, lo.y - far), max: Vec2::new(hi.x + far, hi.y + far) },
         Aabb2 { min: Vec2::new(lo.x, lo.y - far), max: Vec2::new(hi.x, lo.y) },
         Aabb2 { min: Vec2::new(lo.x, hi.y), max: Vec2::new(hi.x, hi.y + far) },
-    ])
+    ];
+    out.extend(room.block.map(|block| Aabb2 { min: block.min - centre, max: block.max - centre }));
+    Some(out)
 }
 
 /// [`neighbours`] of each of the views of `boxes`, by id.
@@ -2893,7 +2924,7 @@ pub struct Cache {
     /// The latest view asked of [`begin`]: the one result [`finish`] may take.
     requested: Option<u64>,
     /// A drawing's view boxes as its page last drew them, by view id, in a preview's copy of the session
-    /// ([`Cache::boxes_copy`]), which draws no views of its own: what [`last_box`] reads there.
+    /// ([`preview_cache`]), which keeps no views of its own: what [`last_box`] reads there.
     boxes: Option<(u64, BTreeMap<u64, Aabb2>)>,
     /// The bodies pictures are drawn from, for the last world state and design they were read for.
     bodies: Option<Bodies>,
@@ -3274,14 +3305,6 @@ impl Assembled {
 }
 
 impl Cache {
-    /// The cache for a preview's copy of the session ([`Session::scratch_for_preview`]): only the open
-    /// drawing's view boxes as its page last drew them, so a dimension laid out there keeps off the other
-    /// views as on its sheet without drawing them ([`last_box`]).
-    pub(crate) fn boxes_copy(&self) -> Cache {
-        let boxes = self.drawing.map(|drawing| (drawing, self.views.iter().filter_map(|(id, entry)| Some((*id, entry.drawn.boundary?))).collect()));
-        Cache { boxes, ..Cache::default() }
-    }
-
     /// What [`as_shown`] reads of the drawing open, for a copy of the session that exports it
     /// ([`Session::scratch_as_shown`]): the world state its last [`update`] took, each view's and
     /// dimension's last drawing, and the serial they were numbered to, so the copy's numbers never
