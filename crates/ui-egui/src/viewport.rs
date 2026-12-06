@@ -11123,8 +11123,18 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             if picked.is_none() && !add && !crate::dim_view::model_text_at(p) {
                                 app.viewport.edit_dimensions = None;
                             }
+                            // A bead is drawn like a body but is none: a click on it selects its weld
+                            // in the Welds folder.
+                            let weld = picked.as_ref().and_then(|(hit, _)| match hit {
+                                Hit::Face { body, .. } | Hit::Edge { body, .. } => app.session.weld_of_body(body),
+                                _ => None,
+                            });
+                            let picked = if weld.is_some() { None } else { picked };
+                            if weld.is_some() || !add {
+                                app.tree.selected_weld = weld;
+                            }
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
-                            select(app, sel.clone(), add, allow_toggle);
+                            select(app, sel.clone(), add && weld.is_none(), allow_toggle);
                             if let Some((hit, _)) = picked {
                                 crate::brush_3d::remember_pick(app, &hit);
                             }
@@ -11239,9 +11249,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.dialog.is_none()
             && crate::sketch_view::active_sketch(app).is_none()
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
-            && !crate::edit_in_place::double_click_face(app, &body)
         {
-            app.edit_feature_of_face(&body, index, point);
+            // A bead opens its weld in the Weld panel.
+            if let Some(weld) = app.session.weld_of_body(&body) {
+                crate::dialogs_weld::edit(app, weld);
+            } else if !crate::edit_in_place::double_click_face(app, &body) {
+                app.edit_feature_of_face(&body, index, point);
+            }
         }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.

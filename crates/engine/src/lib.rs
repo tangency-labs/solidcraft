@@ -75,6 +75,7 @@ pub mod upright_image;
 pub mod usage;
 pub mod view;
 mod view_context;
+pub mod weld_beads;
 
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, Weak};
@@ -1204,6 +1205,8 @@ pub struct Session {
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
+    /// The welds' beads in the view (display only), shared with this session's copies.
+    weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
@@ -1893,6 +1896,7 @@ impl Session {
             row_models: Vec::new(),
             drag_preview: None,
             world_cache: Default::default(),
+            weld_beads: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             names_pinned: None,
@@ -4900,6 +4904,7 @@ impl Session {
             row_models: self.row_models.clone(),
             drag_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
+            weld_beads: self.weld_beads.clone(),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a

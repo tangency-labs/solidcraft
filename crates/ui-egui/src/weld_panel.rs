@@ -268,6 +268,11 @@ impl Default for WeldPanelState {
 }
 
 impl WeldPanelState {
+    /// The list of picks (chips) the weld type shows.
+    pub(crate) fn pick_list(&mut self) -> &mut Vec<String> {
+        sections::picks(self)
+    }
+
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
     }

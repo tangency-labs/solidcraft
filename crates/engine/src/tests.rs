@@ -135,9 +135,80 @@ mod weld_tests {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
         let body = s.model.state().bodies[0].name.clone();
-        s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":0}]}})).unwrap();
+        // A valid index passes the index check; a lone box's edge is then refused by the build.
+        let refused = s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":0}]}})).unwrap_err();
+        assert!(!refused.to_string().contains("index does not exist"), "{refused}");
         let before = s.doc.clone();
         assert!(s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":999999}]}})).is_err());
+        assert_eq!(s.doc, before);
+    }
+    #[test]
+    fn weld_whose_bead_cannot_be_built_is_refused_and_not_saved() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+        let body = s.model.state().bodies[0].name.clone();
+        let before = s.doc.clone();
+        // A lone box's outside edge is no joint: there is nothing to weld.
+        let refused = s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[10,10,10],"body":body,"index":0}]}}));
+        assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
+        assert_eq!(s.doc, before);
+        // A weld without picks is a symbol only, saved as before.
+        s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
+        assert_eq!(s.doc.welds.len(), 1);
+        let world = s.world_state().unwrap();
+        assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world), "a symbol only draws no bead");
+    }
+    #[test]
+    fn weld_beads_are_drawn_weld_blue_hidden_by_their_eyes_and_never_bodies() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let id = s.doc.welds[0].id;
+        assert_eq!(s.doc.features.len(), 2, "a weld adds no feature");
+        let world = s.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 2, "a bead is no body of the design");
+        let shown = s.with_weld_beads(world.clone());
+        let beads: Vec<_> = shown.bodies.iter().skip(2).collect();
+        assert!(!beads.is_empty(), "the fillet draws its bead: {:?}", s.weld_problem(id));
+        for bead in &beads {
+            assert_eq!(s.weld_of_body(&bead.name), Some(id));
+            let [r, g, b] = solidcraft_doc::weld_process::BLUE.map(|c| f32::from(c) / 255.0);
+            assert_eq!(bead.body.color(), Some([r, g, b]));
+        }
+        assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &shown), "unchanged welds draw the same world");
+        s.set_weld_hidden(id, true);
+        assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world));
+        s.set_weld_hidden(id, false);
+        s.set_welds_folder_hidden(true);
+        assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world));
+        s.set_welds_folder_hidden(false);
+        assert_eq!(s.with_weld_beads(world).bodies.len(), shown.bodies.len());
+    }
+    #[test]
+    fn weld_edit_replaces_the_weld_keeping_its_identity_and_number() {
+        let mut s = Session::default();
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":3}})).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap();
+        let (id, number) = (s.doc.welds[0].id, s.doc.welds[0].number);
+        let reply = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":5},"replace":id})).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["number"], format!("W{number}"));
+        assert_eq!(s.doc.welds.len(), 2);
+        assert_eq!(s.doc.welds[0].settings.size["a"], 5.);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.size["a"], 3.);
+        let before = s.doc.clone();
+        assert!(s.execute("weld.create", &json!({"weld_type":"fillet","replace":999_999})).is_err());
         assert_eq!(s.doc, before);
     }
 }

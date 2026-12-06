@@ -14,8 +14,8 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     h.step(&json!({"click":{"handle":"dialog:action:pick_geometry"}})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_mut().expect("Weld starts as a real dialog");
-    assert!(d.inputs.is_empty());
-    assert!(d.error.is_none(), "clicking an unavailable picker must not generate a validation error");
+    assert_eq!(d.inputs.len(), 1, "the faces, edges and vertices picked in the view are the weld's picks");
+    assert!(d.error.is_none(), "clicking the picker must not generate a validation error");
 
     assert!(matches!(d.kind, Kind::Weld(_)));
     d.confirm = true;
@@ -24,6 +24,75 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     assert_eq!(h.app.session.doc.welds.len(), 1);
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(h.app.session.doc.welds.is_empty());
+}
+
+#[test]
+fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let face = Sel::Face { body: "Body 1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) };
+    let edge = Sel::Edge { body: "Body 2".into(), index: 5, point: solidcore_record::Vec3::new(4.0, 5.0, 6.0) };
+    d.inputs[0].items = vec![face.clone(), edge];
+    chips(&mut d, false);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.panel.picks.line.len(), 2, "a fillet shows its picks as chips, in pick order");
+    let p = request(&d).unwrap();
+    assert_eq!(p["picks"]["line"][0], json!({"face":[1.0,2.0,3.0],"body":"Body 1","index":2}));
+    assert_eq!(p["picks"]["line"][1], json!({"edge":[4.0,5.0,6.0],"body":"Body 2","index":5}));
+    assert!(p.get("replace").is_none());
+    // A chip removed in the panel drops its pick.
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.picks.line.remove(1);
+    chips(&mut d, true);
+    assert_eq!(d.inputs[0].items, vec![face.clone()]);
+    // Edit Weld opens the panel on the weld with its picks and replaces it on OK.
+    app.run("weld.create", json!({"weld_type":"spot","size":{"d":"7 mm"}})).unwrap();
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let d = app.dialog.as_ref().expect("Edit Weld opens the Weld panel");
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.editing, Some(id));
+    assert_eq!(state.panel.weld_type, crate::weld_panel::WeldType::Spot);
+    assert_eq!(state.panel.size.d, "7");
+    assert_eq!(state.panel.number, "W1");
+    assert_eq!(request(d).unwrap()["replace"], id);
+}
+
+#[test]
+fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
+    use crate::weld_panel::WeldType;
+    let app = app();
+    let at = |x: f64| solidcore_record::Vec3::new(x, 0.0, 0.0);
+    let face = |body: &str, x: f64| Sel::Face { body: body.into(), index: 1, point: at(x) };
+    let edge = |body: &str, x: f64| Sel::Edge { body: body.into(), index: 3, point: at(x) };
+    let picks = |kind: WeldType, root: usize, items: Vec<Sel>| {
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.panel.pick_type(kind);
+        state.panel.root = root;
+        d.inputs[0].items = items;
+        request(&d).unwrap()["picks"].clone()
+    };
+    // a stud: the stud's foot edge, then the plate's face it stands on
+    let p = picks(WeldType::Stud, 0, vec![edge("Stud", 1.0), face("Plate", 2.0)]);
+    assert_eq!(p["ring"].as_array().map(Vec::len), Some(1));
+    assert_eq!(p["ring"][0]["edge"], json!([1.0, 0.0, 0.0]));
+    assert_eq!(p["area"][0]["face"], json!([2.0, 0.0, 0.0]));
+    // a butt weld on a backing strip: the two plates, then the strip
+    let p = picks(WeldType::Butt, 3, vec![face("A", 1.0), face("B", 2.0), face("Strip", 3.0)]);
+    assert_eq!(p["groove"].as_array().map(Vec::len), Some(2));
+    assert_eq!(p["backing"][0]["body"], "Strip");
+    // without a backing root a third part stays in the groove
+    let p = picks(WeldType::Butt, 0, vec![face("A", 1.0), face("B", 2.0), face("Strip", 3.0)]);
+    assert_eq!(p["groove"].as_array().map(Vec::len), Some(3));
+    assert!(p.get("backing").is_none());
+    // a vertex is a fixed point; a spot's face pick is its place
+    let vertex = Sel::Vertex { body: String::new(), point: at(4.0) };
+    let p = picks(WeldType::Tack, 0, vec![face("A", 1.0), face("B", 2.0), vertex]);
+    assert_eq!(p["line"].as_array().map(Vec::len), Some(2));
+    assert_eq!(p["point"][0]["point"], json!([4.0, 0.0, 0.0]));
+    let p = picks(WeldType::Spot, 0, vec![face("Top", 1.0)]);
+    assert_eq!(p["point"][0]["body"], "Top");
 }
 
 #[test]

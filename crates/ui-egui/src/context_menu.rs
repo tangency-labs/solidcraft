@@ -153,6 +153,10 @@ pub enum Target {
     },
     /// The browser's Analysis folder.
     Analysis,
+    /// A weld in the browser's Welds folder (its id).
+    Weld {
+        id: u64,
+    },
     /// A saved section in the browser's Analysis folder (its name).
     SavedSection {
         name: String,
@@ -781,6 +785,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
+        Target::Weld { id } => crate::browser::weld_items(app, *id),
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
@@ -3118,6 +3123,23 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
         }
         "ui.editSection" | "ui.editSectionView" => crate::dialogs::edit_section_plane(app, p.get("plane").and_then(Value::as_u64)),
+        "ui.weldEdit" => {
+            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
+                crate::dialogs_weld::edit(app, id);
+            }
+        }
+        "ui.weldVisible" => {
+            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
+                app.session.set_weld_hidden(id, !app.session.weld_hidden(id));
+            }
+        }
+        "ui.weldDelete" => {
+            if let Some(id) = p.get("weld").and_then(Value::as_u64)
+                && let Err(why) = app.run("weld.delete", json!({ "id": id }))
+            {
+                app.set_status(why, true);
+            }
+        }
         "ui.sectionVisible" => {
             if let Some(id) = p.get("plane").and_then(Value::as_u64) {
                 crate::browser::set_section_shown(app, id, p.get("visible").and_then(Value::as_bool).unwrap_or(true));
@@ -4209,6 +4231,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         // Shown or hidden, the browser lists it, in the Analysis folder while it has any plane.
         Target::Section { plane } => app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == *plane),
         Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty() || !doc.saved_sections.is_empty(),
+        Target::Weld { id } => doc.welds.iter().any(|w| w.id == *id),
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),

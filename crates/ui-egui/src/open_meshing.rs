@@ -302,7 +302,7 @@ pub(crate) fn still_world(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::d
 
 /// The world the viewport draws: while an opened design is being meshed, the bodies meshed so
 /// far (the picture grows a few times a second), then all of them, in the order they came, until
-/// the design changes; otherwise the session's ([`session_world`]).
+/// the design changes; otherwise the session's ([`session_world`]) with the welds' beads.
 pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     // A joint drag drawn by moving its bodies shows the world it began on, they moved on the GPU.
     if let Some(w) = crate::viewport::joint_motions::world(app) {
@@ -312,9 +312,9 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
         return w;
     }
     let world = session_world(&app.session);
-    let Some(m) = app.open_meshing.as_ref() else { return world };
+    let Some(m) = app.open_meshing.as_ref() else { return app.session.with_weld_beads(world) };
     if !Arc::ptr_eq(&world, &m.world) {
-        return world;
+        return app.session.with_weld_beads(world);
     }
     m.shown.as_ref().map(|(_, st)| st.clone()).unwrap_or_else(|| Arc::new(ModelState::default()))
 }
