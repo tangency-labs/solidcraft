@@ -562,6 +562,7 @@ pub use route::projection;
 pub use route::query;
 pub use route::revolve;
 pub use route::revolve_joining_arcs;
+pub use route::revolve_joining_arcs_and_curves;
 pub use route::revolve_whole;
 pub use route::revolve_whole_sides;
 pub use route::runtime;

@@ -116,6 +116,10 @@ mod tests {
             records(&revolve_whole_sides(&pl, &regions, o, d, a, one).unwrap()),
             records(&crate::build::revolve_whole_sides(&pl, &regions, o, d, a, one).unwrap())
         );
+        assert_eq!(
+            records(&revolve_joining_arcs_and_curves(&pl, &regions, o, d, a, one).unwrap()),
+            records(&crate::build::revolve_joining_arcs_and_curves(&pl, &regions, o, d, a, one).unwrap())
+        );
     }
 
     /// Every fillet and chamfer entry point is the adapter's call: the same record (and, for
