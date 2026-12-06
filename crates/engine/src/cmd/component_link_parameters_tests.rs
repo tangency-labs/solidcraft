@@ -474,6 +474,65 @@ fn a_value_edit_that_adds_a_body_keeps_the_names_given_here() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A design a link builds with values stays open for the next ones. What it gives is what a new
+/// read of the file gives: after values the part can't be built with, after a change to the
+/// file, and for a value outside a limit the part declares.
+#[test]
+fn a_design_kept_open_gives_what_a_new_read_gives() {
+    let dir = folder("kept-open");
+    let part = dir.join("block.sc");
+    let mut block = Session::default();
+    run(&mut block, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+    run(&mut block, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut block, "solid.box", json!({"length": 10, "width": "w", "height": "h", "body_name": "Block"}));
+    run(&mut block, "config.configure", json!({"params": ["w"]}));
+    run(
+        &mut block,
+        "config.rule",
+        json!({"rule": {"id": "range", "name": "Width limit", "condition": {"type": "always"},
+            "effect": {"type": "parameter_range", "parameter": "w", "minimum": "5 mm", "maximum": "40 mm"}}}),
+    );
+    run(&mut block, "file.save", json!({"path": part}));
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "lift", "expression": "12 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "wide", "expression": "20 mm"}));
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Block", "parameter_expressions": {"h": "lift", "w": "wide"}}));
+    assert!((volume(&mut s) - 10.0 * 20.0 * 12.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": "lift", "expression": "7 mm"}));
+    assert!((volume(&mut s) - 10.0 * 20.0 * 7.0).abs() < 1e-6);
+
+    // A value outside the part's limit: the edit is refused naming the rule, and nothing changes.
+    let before = (s.doc.to_json(), volume(&mut s));
+    let refused = fails(&mut s, "parameters.change", json!({"name": "wide", "expression": "50 mm"}));
+    assert!(refused.contains("Width limit"), "{refused}");
+    assert_eq!((s.doc.to_json(), volume(&mut s)), before, "the refused edit changed nothing");
+
+    // Values the part can't be built with: refused too, and the next good values build.
+    let failed = fails(&mut s, "parameters.change", json!({"name": "lift", "expression": "0 mm"}));
+    assert!(failed.contains("Block"), "{failed}");
+    assert_eq!((s.doc.to_json(), volume(&mut s)), before, "the failed edit changed nothing");
+    run(&mut s, "parameters.change", json!({"name": "lift", "expression": "9 mm"}));
+    assert!((volume(&mut s) - 10.0 * 20.0 * 9.0).abs() < 1e-6, "{}", volume(&mut s));
+
+    // The file changes: Update Links builds the new design, with the link's values.
+    run(&mut block, "solid.box", json!({"length": 10, "width": "w", "height": "h", "origin": [20, 0, 0], "body_name": "Second"}));
+    run(&mut block, "file.save", json!({"path": part}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 2.0 * 10.0 * 20.0 * 9.0).abs() < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "lift", "expression": "8 mm"}));
+    assert!((volume(&mut s) - 2.0 * 10.0 * 20.0 * 8.0).abs() < 1e-6, "{}", volume(&mut s));
+
+    // The same link, read anew in another session, has the same bodies.
+    let asm = dir.join("asm.sc");
+    run(&mut s, "file.save", json!({"path": asm}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": asm}));
+    run(&mut again, "component.update_links", json!({}));
+    assert!((volume(&mut again) - volume(&mut s)).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `component.set_link_parameters` gives plain values (#23175). It is refused for a parameter the
 /// link works out, naming the expression or the match by name, and the values the link last gave
 /// stay with it.
