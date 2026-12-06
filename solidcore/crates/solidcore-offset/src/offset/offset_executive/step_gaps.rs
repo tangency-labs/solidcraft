@@ -3980,6 +3980,64 @@ mod tests {
     /// loops the kernel built), naming the input's face and its numbers, with the status
     /// (`SM_ERR`) of the stage failure it replaced and where the search stood; a reviewed
     /// defect of the search keeps the same status and site.
+    /// #27064: in a local operation, the gap search never reads an offset face whose source
+    /// keeps its surface and every edge and vertex: its loops are the input's own and have
+    /// no gap. Each such face was searched on every offset, so every earlier thread made the
+    /// next offset cost more. Here the face has no face use, which the search reports for a
+    /// face it reads; a kept one is passed over.
+    #[test]
+    fn the_gap_search_passes_over_kept_faces() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::object::ObjectRef;
+        use crate::topology::{FaceuseId, RegionId};
+
+        let mut kernel = Kernel::default();
+        let original = Brep::new();
+        let mut b = Brep::new();
+        let shell = b.add_shell().unwrap();
+        let face = b.add_face(shell).unwrap();
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let dummy = ObjectRef {
+            key: ObjectKey(1),
+            type_code: 0,
+        };
+        let key_of = |_: EntityRef| dummy;
+        let curve_ref = |_: EdgeId, _: i64| dummy;
+        let source_lists = |_: bool, _: RegionId| [dummy, dummy];
+        let mut notifications = OffsetNotifications {
+            records: &mut records,
+            attributes: &mut attributes,
+            original_key_of: &key_of,
+            result_key_of: &key_of,
+            original_curve_ref: &curve_ref,
+            result_curve_ref: &curve_ref,
+            boolean_source_lists: &source_lists,
+            result_brep: dummy,
+            merge_identities: None,
+        };
+        let source_fu = FaceuseId::from_index(0);
+        let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, 0.0, 1.0e-6);
+        exec.relate_faceuse(source_fu, face);
+        let mut search = |exec: &mut OffsetExecutive, b: &mut Brep| {
+            let (mut closed, mut segments) = (Vec::new(), Vec::new());
+            let r = exec.close_gaps_of_faces(
+                &mut kernel,
+                &original,
+                b,
+                1.0e-6,
+                &mut notifications,
+                &mut closed,
+                &mut segments,
+            );
+            (r, closed.len(), segments.len())
+        };
+        // a face that is not kept is read
+        assert!(search(&mut exec, &mut b).0.is_err());
+        exec.kept_faceuses.insert(source_fu);
+        assert_eq!(search(&mut exec, &mut b), (Ok(()), 0, 0));
+    }
+
     #[test]
     fn a_gap_the_search_cannot_close_is_a_defect_with_its_numbers_and_status() {
         let (executive, original, offset, face, edgeuse, input_face, input_edge) = mapped_gap();
