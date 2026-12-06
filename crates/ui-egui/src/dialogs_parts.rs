@@ -99,20 +99,33 @@ pub struct Pt {
     pub modeled: bool,
 }
 
-/// The dialog for Insert Part.
-pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
+/// The dialog for Insert Part. Started from the gallery (`crate::parts_gallery`) it opens on the
+/// family its card named, at the size the gallery's search named.
+pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
+    if !matches!(id, "parts.fastener" | "parts.insert" | "parts.library") {
+        return None;
+    }
+    let mut pt = Pt { family: 0, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: false };
+    if let Some(pick) = &app.parts_pick {
+        let lib = library_read(app);
+        if let Some(index) = lib.iter().position(|f| f.id == pick.family)
+            && let Some(f) = lib.get(index)
+        {
+            pt.family = index;
+            pt.size = pick.size.as_ref().and_then(|size| f.sizes.iter().position(|(name, _)| name == size)).unwrap_or_else(|| default_size(f));
+            pt.length = selected_length(f, pt.size, None);
+        }
+        // The gallery already read it: the dialog's lists and its picture need not read it again.
+        pt.lib = Some(lib);
+    }
     // Standard Parts itself only lists the library: started from the app it opens the dialog
     // that shows it (#8735), which did nothing before.
-    matches!(id, "parts.fastener" | "parts.insert" | "parts.library").then(|| {
-        (
-            Kind::Part(Pt { family: 0, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: false }),
-            vec![SelInput::new("parts.holes", FACES | EDGES, true)],
-        )
-    })
+    Some((Kind::Part(pt), vec![SelInput::new("parts.holes", FACES | EDGES, true)]))
 }
 
-fn library(app: &mut SolveApp) -> Vec<Family> {
-    app.session.execute("parts.library", &json!({})).map(|v| families(&v)).unwrap_or_default()
+/// The library, read without changing anything: the gallery needs it before its dialog exists.
+pub(crate) fn library_read(app: &SolveApp) -> Vec<Family> {
+    app.session.scratch().execute("parts.library", &json!({})).map(|v| families(&v)).unwrap_or_default()
 }
 
 /// The insert command's parameters for the hole picks: one part seated in each.
@@ -191,9 +204,21 @@ fn preview_resource(params: &Value) -> String {
     format!("parts.insert:{params}")
 }
 
+/// A family's picture: an insert of it with nothing chosen, head up at the origin, which is what
+/// the gallery's cards show. `None` for a family the library has no sizes for.
+pub(crate) fn picture_recipe(f: &Family) -> Option<Value> {
+    let size = default_size(f);
+    let mut recipe = part_recipe(f, size, selected_length(f, size, None))?;
+    if let Value::Object(params) = &mut recipe {
+        params.insert("point".into(), json!([0.0, 0.0, 0.0]));
+        params.insert("direction".into(), json!([0.0, 0.0, 1.0]));
+    }
+    Some(recipe)
+}
+
 /// Keep just the current catalog picture in the desktop host across changes and dialog reopenings.
 pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut Pt) {
-    let lib = k.lib.get_or_insert_with(|| library(app));
+    let lib = k.lib.get_or_insert_with(|| library_read(app));
     let Some(f) = lib.get(k.family) else { return };
     let Some(mut recipe) = part_recipe(f, k.size, selected_length(f, k.size, k.length)) else { return };
     let resource = preview_resource(&recipe);
@@ -215,7 +240,7 @@ pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut P
 }
 
 pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: &mut impl crate::dialogs::tool_body::ToolBody) {
-    let lib = k.lib.get_or_insert_with(|| library(app));
+    let lib = k.lib.get_or_insert_with(|| library_read(app));
     let Some(f) = lib.get(k.family) else {
         host.fields(vec![Field::hint("parts_unavailable", solidcraft_ui_text::tr_label("the parts library is not available"))]);
         return;

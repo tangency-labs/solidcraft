@@ -1,0 +1,362 @@
+//! Insert Part gallery: the standard parts library as a grid of cards, each with a picture of the
+//! part, a search box over the families, sizes and standards, and the unit system filter. A person
+//! picks a part by looking at it or by typing what they want ("M2 ISO 4762" finds the socket head
+//! cap screw at M2) instead of scrolling the dialog's Type list, which grows with the library.
+//!
+//! The gallery is a way into the Insert Part dialog, nothing more: a card hands the dialog the
+//! family it names and the size the search named, and the dialog opens on them with its own size,
+//! length, thread, flip and hole picks. The commands, their parameters and the engine are
+//! unchanged; the search only chooses where the dialog starts.
+//!
+//! The pictures are drawn once per family, from the same recipe the dialog's own picture uses
+//! (the family's default size at its default length), off the window thread on the desktop.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::dialogs_parts::{self, Family};
+use crate::{SolveApp, ui_kit};
+
+/// The part a card hands to the Insert Part dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick {
+    /// The family's id in the library.
+    pub family: String,
+    /// The size the search named, if it named one: the dialog opens on it.
+    pub size: Option<String>,
+}
+
+/// The gallery, kept with the app so its pictures stay drawn once they are there.
+#[derive(Default)]
+pub struct Gallery {
+    /// Whether it is on screen.
+    pub open: bool,
+    /// What the search box holds.
+    pub search: String,
+    /// Which families the grid lists: 0 all of them, 1 the metric ones, 2 the inch ones.
+    pub system: usize,
+    /// The library, read once.
+    lib: Option<Vec<Family>>,
+    /// Each family's picture, once drawn (a family with no picture is not queued again).
+    pictures: HashMap<String, Option<ui_kit::PreviewTextures>>,
+    /// Families still to draw, with the recipe their picture is drawn from.
+    queued: Vec<(String, Value)>,
+    /// The pictures the drawing thread sends as it finishes them.
+    #[cfg(not(target_arch = "wasm32"))]
+    drawing: Option<std::sync::mpsc::Receiver<(String, Option<ui_kit::PreviewImage>)>>,
+}
+
+/// Open the gallery, reading the library the first time it is asked for.
+pub fn open(app: &mut SolveApp) {
+    if app.parts_gallery.lib.is_none() {
+        app.parts_gallery.lib = Some(dialogs_parts::library_read(app));
+    }
+    app.parts_gallery.queue();
+    app.parts_gallery.open = true;
+}
+
+impl Gallery {
+    /// Queue the picture of every family that has none yet.
+    fn queue(&mut self) {
+        let Some(lib) = &self.lib else { return };
+        for family in lib {
+            if self.pictures.contains_key(&family.id) || self.queued.iter().any(|(id, _)| *id == family.id) {
+                continue;
+            }
+            match dialogs_parts::picture_recipe(family) {
+                Some(recipe) => self.queued.push((family.id.clone(), recipe)),
+                // A family the library has no shape for: nothing to draw, and nothing to retry.
+                None => {
+                    self.pictures.insert(family.id.clone(), None);
+                }
+            }
+        }
+    }
+
+    /// Hand the queued pictures to the drawing thread, leaving them blank until they come back.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_drawing(&mut self) {
+        if self.drawing.is_some() || self.queued.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.queued);
+        for (key, _) in &queued {
+            self.pictures.insert(key.clone(), None);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("part pictures".into()).spawn(move || {
+            for (key, recipe) in queued {
+                let image = std::panic::catch_unwind(|| picture(&recipe)).ok().flatten();
+                if tx.send((key, image)).is_err() {
+                    return;
+                }
+            }
+        });
+        if spawned.is_ok() {
+            self.drawing = Some(rx);
+        }
+    }
+
+    /// The web has no threads: it draws one picture a frame instead.
+    #[cfg(target_arch = "wasm32")]
+    fn start_drawing(&mut self) {}
+
+    /// Whether pictures are still on their way.
+    fn drawing(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.drawing.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+}
+
+/// A family's picture: an insert of it with nothing chosen, head up at the origin, drawn as the
+/// dialog's model view draws it.
+fn picture(recipe: &Value) -> Option<ui_kit::PreviewImage> {
+    let mut session = solidcraft_engine::Session::default();
+    session.execute("parts.insert", recipe).ok()?;
+    crate::home::thumbnail(&session)
+}
+
+/// The text `text` folded for matching: lower case, with the spaces, dashes and punctuation the
+/// catalogues spell the same standard with left out, so "iso4762" finds "ISO 4762".
+fn folded(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Whether `family` is of the unit system the filter shows (0 shows every system).
+fn in_system(family: &Family, system: usize) -> bool {
+    match system {
+        1 => family.system == "metric",
+        2 => family.system == "inch",
+        _ => true,
+    }
+}
+
+/// The size `query` asks for, when `family` answers the rest of it: `Some(None)` for a family the
+/// query matches without naming a size, `None` for a family it does not match. A word that is one
+/// of the family's sizes picks that size; every other word must be in its name, its standard or
+/// its id. Nothing in the query matches every family.
+fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
+    let mut size = None;
+    for word in query.split_whitespace() {
+        let word = folded(word);
+        if word.is_empty() {
+            continue;
+        }
+        if let Some((name, _)) = family.sizes.iter().find(|(name, _)| folded(name) == word) {
+            size = Some(name.clone());
+            continue;
+        }
+        let text = format!(
+            "{} {} {} {}",
+            folded(&family.id),
+            folded(&family.name),
+            folded(&dialogs_parts::family_name(family)),
+            folded(&family.standard)
+        );
+        if !text.contains(&word) {
+            return None;
+        }
+    }
+    Some(size)
+}
+
+/// The standard as a card's pill shows it: its first one, without the notes in brackets, so it
+/// fits the card and tells apart families whose names are the same ("ISO 4014" from "GOST 7798-70").
+fn pill_standard(standard: &str) -> &str {
+    let first = standard.split(" / ").next().unwrap_or(standard);
+    first.split(" (").next().unwrap_or(first).trim()
+}
+
+/// Draw the search row, the unit system filter and the grid of cards; the card clicked is handed
+/// back as the dialog's starting point.
+fn grid(
+    ui: &mut egui::Ui,
+    gallery: &mut Gallery,
+    words: &GridWords<'_>,
+    systems: &[&str; 3],
+    accent: solidcraft_theme::TabAccent,
+    chosen: &mut Option<Pick>,
+) {
+    let (_, search) = ui_kit::text_field_reserving(ui, &mut gallery.search, words.hint, 0.0);
+    crate::scenario::publish_handle("parts_gallery:search", search.rect.center());
+    ui_kit::segmented(ui, &mut gallery.system, systems, ui_kit::Segments::default());
+    let t = solidcraft_theme::Tokens::get();
+    ui.add_space(t.space_4);
+    let shown: Vec<&Family> = gallery
+        .lib
+        .iter()
+        .flatten()
+        .filter(|family| in_system(family, gallery.system) && match_family(family, &gallery.search).is_some())
+        .collect();
+    if shown.is_empty() {
+        ui_kit::text(ui, words.no_match, ui_kit::Text::Note(words.no_match));
+        return;
+    }
+    let pictures: Vec<Option<ui_kit::PreviewArt>> = shown
+        .iter()
+        .map(|family| gallery.pictures.get(&family.id).and_then(Option::as_ref).map(ui_kit::PreviewTextures::art))
+        .collect();
+    let size = ui_kit::PartCardSize::Medium;
+    let room = ui.available_width();
+    let gap = ui_kit::PartCardSize::gap();
+    let columns = size.columns_in(room);
+    let width = ((room - gap * (columns - 1) as f32) / columns as f32).min(size.width() * 1.3).max(1.0);
+    let span = width * columns as f32 + gap * (columns - 1) as f32;
+    let left = ((room - span) / 2.0).max(0.0);
+    for (row, families) in shown.chunks(columns).enumerate() {
+        if row > 0 {
+            ui.add_space(gap);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.add_space(left);
+            for (column, family) in families.iter().enumerate() {
+                let name = dialogs_parts::family_name(family);
+                let standard = pill_standard(&family.standard);
+                let face = ui_kit::PartFace::Part {
+                    picture: pictures.get(row * columns + column).copied().flatten(),
+                    badge: (!standard.is_empty()).then_some(standard),
+                };
+                let card = ui_kit::PartCard {
+                    name: &name,
+                    face,
+                    size,
+                    width,
+                    selected: false,
+                    dragging: false,
+                    accent,
+                };
+                let response = crate::ui_kit::part_card(ui, card);
+                crate::scenario::publish_handle(&format!("parts_gallery:{}", family.id), response.rect.center());
+                if response.clicked() {
+                    *chosen = Some(Pick { family: family.id.clone(), size: match_family(family, &gallery.search).flatten() });
+                }
+            }
+        });
+    }
+}
+
+/// The gallery's own words, translated by the caller so this module reads no language state.
+struct GridWords<'a> {
+    hint: &'a str,
+    no_match: &'a str,
+}
+
+/// Per frame: draw the gallery while it is open, and start the dialog on the card that was clicked.
+pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    if !app.parts_gallery.open {
+        return;
+    }
+    install(app, ctx);
+    let mut gallery = std::mem::take(&mut app.parts_gallery);
+    gallery.start_drawing();
+    let words = GridWords { hint: tr!(app, "parts.gallery.search"), no_match: tr!(app, "parts.gallery.no_match") };
+    let systems = [tr!(app, "ui.all"), tr!(app, "parts.system.metric"), tr!(app, "parts.system.inch")];
+    let accent = crate::workspace::tab_accent(&solidcraft_theme::Tokens::get(), "MODEL");
+    let mut chosen = None;
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_parts_gallery"), "fastener", tr!(app, "cmd.parts_insert"))
+        .actions("", tr!(app, "ui.cancel"), None)
+        .cards(2.0)
+        // Three columns of Medium cards, a little wider than a form card.
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, true, |ui| grid(ui, &mut gallery, &words, &systems, accent, &mut chosen));
+    if closed || matches!(action, ui_kit::Action::Cancel) {
+        gallery.open = false;
+    }
+    let drawing = gallery.drawing();
+    app.parts_gallery = gallery;
+    // The pictures come in at their own pace: keep drawing until they are all here.
+    if drawing || !app.parts_gallery.queued.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    if let Some(pick) = chosen {
+        app.parts_pick = Some(pick);
+        app.start("parts.fastener");
+    }
+}
+
+/// Take the pictures that are drawn: from the thread on the desktop, one a frame on the web.
+fn install(app: &mut SolveApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(rx) = app.parts_gallery.drawing.take() {
+        let mut live = true;
+        loop {
+            match rx.try_recv() {
+                Ok((family, image)) => crate::home::install_texture(&mut app.parts_gallery.pictures, ctx, &family, image),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    live = false;
+                    break;
+                }
+            }
+        }
+        if live {
+            app.parts_gallery.drawing = Some(rx);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some((family, recipe)) = app.parts_gallery.queued.pop() {
+        let image = picture(&recipe);
+        crate::home::install_texture(&mut app.parts_gallery.pictures, ctx, &family, image);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn lib() -> Vec<Family> {
+        dialogs_parts::families(&json!({"families": [
+            {"family": "socket_head_cap_screw", "name": "Socket head cap screw", "standard": "ISO 4762", "system": "metric",
+             "sizes": [{"size": "M2"}, {"size": "M6", "default_size": true}], "lengths": [10, 16]},
+            {"family": "hex_nut_gost", "name": "Hex nut", "standard": "GOST 5915-70", "system": "metric",
+             "sizes": [{"size": "M2"}, {"size": "M6"}], "lengths": null},
+            {"family": "hex_nut_inch", "name": "Hex nut (inch)", "standard": "ASME B18.2.2", "system": "inch",
+             "sizes": [{"size": "1/4-20"}], "lengths": null},
+            {"family": "bearing", "name": "Deep groove ball bearing (envelope)", "standard": "ISO 15 (6000/6200/600 series)",
+             "sizes": [{"size": "608"}], "lengths": null}
+        ]}))
+    }
+
+    /// A search names the size to open on, and every word of it must be in the part it finds:
+    /// "M2 ISO 4762" is the M2 socket head cap screw, and neither the nut nor the bearing.
+    #[test]
+    fn the_search_names_the_size_and_the_standard_it_asks_for() {
+        let lib = lib();
+        let (screw, nut, inch, bearing) = (&lib[0], &lib[1], &lib[2], &lib[3]);
+        assert_eq!(match_family(screw, "M2 iso4762"), Some(Some("M2".into())));
+        assert_eq!(match_family(screw, "ISO 4762"), Some(None), "no size named: the dialog's own default");
+        assert_eq!(match_family(nut, "M2 iso4762"), None, "the nut is no socket head cap screw");
+        assert_eq!(match_family(bearing, "M2"), None, "a bearing has no M2");
+        assert_eq!(match_family(inch, "1/4-20 asme"), Some(Some("1/4-20".into())));
+        assert_eq!(match_family(screw, ""), Some(None), "an empty search lists every family");
+        assert_eq!(match_family(bearing, "608"), Some(Some("608".into())));
+    }
+
+    /// The pill carries the standard, so two families whose names are the same are told apart.
+    #[test]
+    fn the_pill_carries_the_first_standard_and_no_notes() {
+        assert_eq!(pill_standard("ISO 4014 / ISO 4017"), "ISO 4014");
+        assert_eq!(pill_standard("ISO 15 (6000/6200/600 series)"), "ISO 15");
+        assert_eq!(pill_standard("GOST 7798-70"), "GOST 7798-70");
+        assert_eq!(pill_standard(""), "");
+    }
+
+    /// One unit system at a time, and both without the filter.
+    #[test]
+    fn the_filter_shows_one_unit_system_at_a_time() {
+        let lib = lib();
+        let ids = |system: usize| -> Vec<String> { lib.iter().filter(|f| in_system(f, system)).map(|f| f.id.clone()).collect() };
+        assert_eq!(ids(0).len(), lib.len(), "All shows every family");
+        assert!(ids(1).iter().all(|id| id != "hex_nut_inch") && ids(1).len() == lib.len() - 1);
+        assert_eq!(ids(2), ["hex_nut_inch"]);
+    }
+}
