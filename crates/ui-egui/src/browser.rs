@@ -1335,7 +1335,7 @@ fn sel_of_key(k: &str) -> Option<Sel> {
     }
     if let Some(name) = k.strip_prefix("origin:") {
         return match name {
-            "O" => Some(Sel::Vertex { body: String::new(), point: solidcore_record::Vec3::ZERO }),
+            "O" => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
             "X" | "Y" | "Z" => Some(Sel::Axis { name: name.to_string() }),
             "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: name.to_string() }),
             _ => None,
@@ -2812,7 +2812,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
             "plane" => Some(Sel::Plane { name: name.clone() }),
             "axis" => Some(Sel::Axis { name: name.clone() }),
             _ if component => Some(Sel::ConstructionPoint { name: name.clone() }),
-            _ => Some(Sel::Vertex { body: String::new(), point: solidcore_record::Vec3::ZERO }),
+            _ => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
         };
         let (selected, mark) = lit_row(lit(&thing));
         let item_key = if component { name.clone() } else { format!("origin:{name}") };
@@ -3510,7 +3510,7 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
         return;
     }
     let hit = match &x {
-        Sel::Plane { name } => crate::viewport::Hit::Plane { name: name.clone(), point: solidcore_record::Vec3::ZERO },
+        Sel::Plane { name } => crate::viewport::Hit::Plane { name: name.clone(), point: cad_values::Vec3::ZERO },
         Sel::Axis { name } => crate::viewport::Hit::Axis { name: name.clone() },
         Sel::ConstructionPoint { name } => crate::viewport::Hit::ConstructionPoint { name: name.clone() },
         Sel::Vertex { body, point } if body.is_empty() => crate::viewport::Hit::Vertex { body: String::new(), point: *point },
@@ -4541,7 +4541,7 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// panels and the ribbon over the viewport cover them (#16846). A double-click on a value edits
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
 pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_engine::sketch::{DimFrame, chain_centres, default_text, dim_layout_reaching, dim_reach};
     crate::dim_view::set_model_drawn(Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
