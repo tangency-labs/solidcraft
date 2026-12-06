@@ -15,7 +15,7 @@ use crate::prelude::*;
 use crate::tess::partials::{Partials, tabulate, trig_derivative};
 use crate::tess::uv::{self, Domain};
 use crate::tess::{EvalCurve, EvalSurface, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, from_kernel, from_kernel3, to_kernel};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 /// Why a record's point could not be had: the record is malformed or out of bounds (`Invalid`),

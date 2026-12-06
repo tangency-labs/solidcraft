@@ -542,7 +542,7 @@ impl OffsetSurface {
     /// The base surface, mutably: for a caller's temporary change of the shared base's
     /// state (`SmTemporaryChangeValue` on its `GetOutOfBoundsEnabled()`), which that
     /// caller restores.
-    pub(crate) fn base_surface_mut(&mut self) -> &mut Surface {
+    pub fn base_surface_mut(&mut self) -> &mut Surface {
         &mut self.surface
     }
 
@@ -621,7 +621,7 @@ impl OffsetSurface {
     /// current extension (`other` having none leaves this one's): the copies stand for
     /// one `SmOffsetSurface`, whose `m_pExtendedSurface` the last extension made sets.
     /// The extension is copied into the pending slot.
-    pub(crate) fn follow_extension_of(&self, other: &Self) {
+    pub fn follow_extension_of(&self, other: &Self) {
         // (kernel-free; an extension is made from the offset's NURB, never lazy)
         let theirs = other.with_current_extension(|e| e.map(Surface::natural_uv_domain_if_built));
         if theirs.is_none() {
@@ -639,7 +639,7 @@ impl OffsetSurface {
     /// Takes over an extension `other` (a copy of this offset that ran an inherited
     /// `SmSurface` body) made since it was copied: upstream runs that body on this
     /// object, whose `m_pExtendedSurface` it sets.
-    pub(crate) fn keep_extension_made_by(&self, other: &Self) {
+    pub fn keep_extension_made_by(&self, other: &Self) {
         if let Some(m) = other.pending_extension.take() {
             self.pending_extension.set(Some(m));
         }
@@ -648,7 +648,7 @@ impl OffsetSurface {
     /// Takes over the current extension of `other`, a copy of this offset (a copy
     /// takes the current extension) that was evaluated in its place, pending or stored:
     /// upstream evaluates this object, whose `m_pExtendedSurface` then holds it.
-    pub(crate) fn take_extension_of(&mut self, other: &Self) {
+    pub fn take_extension_of(&mut self, other: &Self) {
         let current =
             other.with_current_extension(|e| e.map(|e| Box::new(e.clone_keeping_owner())));
         *self.pending_extension.get_mut() = None;
@@ -2770,10 +2770,7 @@ pub(crate) type ClosedDirection = (Extent1d, bool);
 /// # Errors
 ///
 /// Those of reading the surface of revolution and its turn.
-pub(crate) fn closed_turn(
-    k: &Kernel,
-    surface: &Surface,
-) -> Result<Option<[Option<ClosedDirection>; 2]>> {
+pub fn closed_turn(k: &Kernel, surface: &Surface) -> Result<Option<[Option<ClosedDirection>; 2]>> {
     if !extends_as_itself(k, surface) {
         return Ok(None);
     }

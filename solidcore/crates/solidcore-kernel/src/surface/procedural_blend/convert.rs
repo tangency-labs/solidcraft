@@ -23,14 +23,15 @@ use super::record::{
     ClassInputsRecord, CornerRecord, DraftRecord, EndCornerRecord, ExactClassRecord,
     ExactNetKindRecord, ExactNetRecord, ExactRoundDefinition, ExactRoundRecord, FaceDefinition,
     LeaderMapRecord, MixedCornerRecord, MixedSideRecord, NurbsCurveRecord, NurbsSurfaceRecord,
-    OffsetDefinitionRecord, ParameterMapRecord, PlaneRecord, ProceduralBlendRecord,
-    QuadricKindRecord, QuadricRecord, RadiusRecord, RevolutionRecord, SetbackCornerRecord,
-    SetbackRoundRecord, SupportKindRecord, SupportRecord, SweptCornerRecord, TightCornerRecord,
+    OffsetDefinitionRecord, ParameterMapRecord, PlaneRecord, PlaneSupportRecord,
+    ProceduralBlendRecord, QuadricKindRecord, QuadricRecord, RadiusRecord, RevolutionRecord,
+    SetbackCornerRecord, SetbackRoundRecord, SupportKindRecord, SupportRecord, SweptCornerRecord,
+    TightCornerRecord,
 };
 use super::{BlendDefinitionInput, BlendRef, ProceduralBlend, BLEND_MAX_DEPTH};
 use crate::blend::blend_corner::mixed::algebra::{Crv, Side};
 use crate::blend::blend_setback::{Face, FaceKind, Round};
-use crate::blend::fillet_exact::{classify_supports, BlendSpine, ClassInputs};
+use crate::blend::fillet_exact::class::{classify_supports, BlendSpine, ClassInputs};
 use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::surface::SurfaceFailure;
@@ -89,7 +90,9 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
         {
             RadiusRecord::EqualSetback
         }
-        None => RadiusRecord::Constant { offsets: d.offsets },
+        None => RadiusRecord::Constant {
+            offsets: d.stored_offsets()?,
+        },
     };
     let [seed0, seed1] = &d.seeds;
     Ok(ProceduralBlendRecord {
@@ -165,6 +168,12 @@ fn nurbs_record(k: &Kernel, s: &Surface, depth: u32, proved: bool) -> Result<Sup
         }
         _ => None,
     };
+    let plane = match plane_record(s) {
+        Some(pl) if !plane_derives_identically(k, &stored_form, &pl)? => {
+            proved_plane(k, &stored_form, SupportKindRecord::Plane, &pl)?.map(|_| pl)
+        }
+        _ => None,
+    };
     let reads_back = |kind: SupportKind| -> Result<bool> {
         match labelled(k, kind, stored_form.copy()) {
             Ok(_) => Ok(true),
@@ -176,9 +185,11 @@ fn nurbs_record(k: &Kernel, s: &Surface, depth: u32, proved: bool) -> Result<Sup
             Err(_) => Ok(false),
         }
     };
-    // The label stands when the stored cone places on the form, or when the form proves it.
+    // The label stands when the stored cone or plane places on the form, or when the form proves it.
     let label = match AnalyticSupport::of(s).map(|a| a.kind()) {
-        Some(kind) if !proved || revolution.is_some() || reads_back(kind)? => Some(kind),
+        Some(kind) if !proved || revolution.is_some() || plane.is_some() || reads_back(kind)? => {
+            Some(kind)
+        }
         _ => None,
     };
     let kind = match label {
@@ -193,7 +204,95 @@ fn nurbs_record(k: &Kernel, s: &Surface, depth: u32, proved: bool) -> Result<Sup
         kind,
         form,
         revolution,
+        plane,
     })
+}
+
+/// Whether deriving a plane from `form` already reproduces `plane` bit-for-bit, so storing
+/// `plane` beside `form` would be redundant.
+fn plane_derives_identically(
+    k: &Kernel,
+    form: &BSplineSurface,
+    plane: &PlaneSupportRecord,
+) -> Result<bool> {
+    match AnalyticSupport::derive(k, SupportKind::Plane, form) {
+        Ok(AnalyticSupport::Plane {
+            placement,
+            uv_scale,
+            ..
+        }) => {
+            let o = placement.origin();
+            let x = placement.x_axis();
+            let y = placement.y_axis();
+            Ok([o.x, o.y, o.z] == plane.origin
+                && [x.x, x.y, x.z] == plane.x_axis
+                && [y.x, y.y, y.z] == plane.y_axis
+                && [uv_scale.x, uv_scale.y] == plane.uv_scale)
+        }
+        Ok(_) | Err(SolidError::InvalidInput { .. }) => Ok(false),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The plane `s` is, as stored. `None` for any other surface.
+fn plane_record(s: &Surface) -> Option<PlaneSupportRecord> {
+    let AnalyticSupport::Plane {
+        placement,
+        uv_scale,
+        ..
+    } = AnalyticSupport::of(s)?
+    else {
+        return None;
+    };
+    let o = placement.origin();
+    let x = placement.x_axis();
+    let y = placement.y_axis();
+    Some(PlaneSupportRecord {
+        origin: [o.x, o.y, o.z],
+        x_axis: [x.x, x.y, x.z],
+        y_axis: [y.x, y.y, y.z],
+        uv_scale: [uv_scale.x, uv_scale.y],
+    })
+}
+
+/// `form` as the plane `plane` names, when the form lies on it and reproduces its affine
+/// parametrisation. `None` when the numbers are not a valid plane placement or disagree with
+/// the form.
+fn proved_plane(
+    k: &Kernel,
+    form: &BSplineSurface,
+    kind: SupportKindRecord,
+    plane: &PlaneSupportRecord,
+) -> Result<Option<Surface>> {
+    if kind != SupportKindRecord::Plane {
+        return Ok(None);
+    }
+    let xyz = |p: [f64; 3]| Point3::new(p[0], p[1], p[2]);
+    let origin = xyz(plane.origin);
+    let x_axis = xyz(plane.x_axis);
+    let y_axis = xyz(plane.y_axis);
+    let finite = [origin, x_axis, y_axis]
+        .iter()
+        .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+        && plane.uv_scale[0].is_finite()
+        && plane.uv_scale[1].is_finite()
+        && plane.uv_scale[0] != 0.0
+        && plane.uv_scale[1] != 0.0;
+    if !finite {
+        return Ok(None);
+    }
+    let support = AnalyticSupport::Plane {
+        placement: Axis2Placement::from_stored(origin, x_axis, y_axis),
+        uv_scale: crate::math::Vec2::new(plane.uv_scale[0], plane.uv_scale[1]),
+        domain: form.natural_uv_domain(),
+    };
+    match support.place_on(k, form) {
+        Ok(surface) => Ok(Some(surface)),
+        Err(e) if e.is_cancelled() || e.is_not_certified() => Err(e),
+        Err(SolidError::InvalidInput { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The cone or cylinder `s` is, as stored. `None` for any other surface.
@@ -263,19 +362,28 @@ fn proved_revolution(
     }
 }
 
-/// A NURBS support read back. A stored cone or cylinder places on the form, or the read
-/// is refused. A support with no stored cone is the surface derived from its label.
+/// A NURBS support read back. A stored cone, cylinder or plane places on the form, or the
+/// read is refused. A support with neither is the surface derived from its label.
 fn surface_of_support(
     k: &Kernel,
     kind: SupportKindRecord,
     form: BSplineSurface,
     revolution: Option<&RevolutionRecord>,
+    plane: Option<&PlaneSupportRecord>,
 ) -> Result<Surface> {
     if let Some(revolution) = revolution {
         return proved_revolution(k, &form, kind, revolution)?.ok_or_else(|| {
             SolidError::invalid_input(
                 OP_SUPPORT,
                 "a support's cone does not place on its NURBS form",
+            )
+        });
+    }
+    if let Some(plane) = plane {
+        return proved_plane(k, &form, kind, plane)?.ok_or_else(|| {
+            SolidError::invalid_input(
+                OP_SUPPORT,
+                "a support's plane does not place on its NURBS form",
             )
         });
     }
@@ -432,19 +540,25 @@ fn from_record_at(k: &Kernel, rec: &ProceduralBlendRecord, depth: u32) -> Result
                 kind,
                 form,
                 revolution,
-            } => surface_of_support(k, *kind, surface_of(form)?, revolution.as_ref()).map_err(
-                |e| match e {
-                    SolidError::InvalidInput { .. } => SolidError::invalid_input(
-                        OP_FROM,
-                        if i == 0 {
-                            "support 1's NURBS form is not of its kind"
-                        } else {
-                            "support 2's NURBS form is not of its kind"
-                        },
-                    ),
-                    other => other,
-                },
-            )?,
+                plane,
+            } => surface_of_support(
+                k,
+                *kind,
+                surface_of(form)?,
+                revolution.as_ref(),
+                plane.as_ref(),
+            )
+            .map_err(|e| match e {
+                SolidError::InvalidInput { .. } => SolidError::invalid_input(
+                    OP_FROM,
+                    if i == 0 {
+                        "support 1's NURBS form is not of its kind"
+                    } else {
+                        "support 2's NURBS form is not of its kind"
+                    },
+                ),
+                other => other,
+            })?,
             SupportRecord::Blend(b) => Surface::from(from_record_at(k, b, depth + 1)?),
         })
     };
@@ -715,7 +829,14 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
                 kind,
                 form,
                 revolution,
-            } => surface_of_support(k, *kind, surface_of(form)?, revolution.as_ref())?,
+                plane,
+            } => surface_of_support(
+                k,
+                *kind,
+                surface_of(form)?,
+                revolution.as_ref(),
+                plane.as_ref(),
+            )?,
             SupportRecord::Blend(_) => {
                 return Err(SolidError::invalid_input(
                     OP_EXACT_FROM,
@@ -829,6 +950,12 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
         // the bound written is the one proved from the numbers written, so a reader proves the same
         // (and, on this kernel, finds that proof kept: [`definition_surface`])
         let mut record = offset.to_record(k)?;
+        // "Certify geometry" off, or a sheet built with it off, writes the bound it states, as a
+        // blend's (§4.7): its reader with the setting off takes it as stated, and one that proves
+        // it is told which faces were built unproved (`adopt_unchecked_definitions`)
+        if k.uncertified() || offset.is_uncertified() {
+            return Ok(Some(FaceDefinition::Offset(Box::new(record))));
+        }
         let keyed = offset_proof_record(&record, &surface_record(net)?);
         record.bound = proved_remembered(k, PROOF_OFFSET, &keyed, || offset.recertify(k, net))?;
         return Ok(Some(FaceDefinition::Offset(Box::new(record))));
@@ -920,7 +1047,12 @@ pub fn definition_surface(
                 definition: (**d).clone(),
                 net,
             };
-            let pb = from_record(k, &record)?;
+            let mut pb = from_record(k, &record)?;
+            // A fast read takes the stated bound and marks the blend. A certifying read still
+            // proves it, and does not mark it.
+            if k.uncertified() {
+                pb.mark_uncertified();
+            }
             certified(recertify_remembered(k, &pb, &record), d.bound)?.map(|()| Surface::from(pb))
         }
         FaceDefinition::ExactRound(d) => {
@@ -940,6 +1072,9 @@ pub fn definition_surface(
             };
             let made = exact_from_record(k, &rec)?;
             let proved = match made.procedural_blend() {
+                // "Certify geometry" off takes a record's exact round as it is stated (§4.7); it
+                // was proved where it was built (`ExactRound::recertify`)
+                Some(_) if k.uncertified() => Ok(()),
                 Some(blend) => certified(
                     proved_remembered(k, PROOF_EXACT, &rec, || blend.recertify(k)),
                     0.0,
@@ -949,20 +1084,18 @@ pub fn definition_surface(
             proved.map(|()| made)
         }
         FaceDefinition::Offset(d) => {
-            let definition = OffsetDefinition::from_record(k, d)?;
+            let mut definition = OffsetDefinition::from_record(k, d)?;
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
             // proved past the stored bound is not certified within it
-            let keyed = offset_proof_record(d, &net);
-            // "Certify geometry" off takes the stated bound as it is (§4.7)
-            let proved = if k.uncertified() {
-                d.bound
-            } else {
-                proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, &sheet))?
-            };
+            let proved = proved_offset(k, d, &definition, &sheet, &net)?;
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
             if !(proved <= d.bound) {
                 return Ok(Err(proved));
+            }
+            // As the procedural arm: a fast read marks the stated bound; a certifying read does not.
+            if k.uncertified() {
+                crate::surface::offset_definition::mark_uncertified(&mut definition);
             }
             let mut surface = Surface::from(sheet);
             surface.set_offset_definition(definition);
@@ -1121,7 +1254,7 @@ fn recertify_remembered(
 /// written. A sheet whose record cannot be written keeps nothing (its writer then says why).
 ///
 /// [`sheet_bound`]: crate::surface::offset_definition::sheet_bound
-pub(crate) fn remember_offset_sheet_proof(
+pub fn remember_offset_sheet_proof(
     k: &Kernel,
     definition: &OffsetDefinition,
     net: &BSplineSurface,
@@ -1136,6 +1269,47 @@ pub(crate) fn remember_offset_sheet_proof(
     if let Some(key) = proof_key(k, PROOF_OFFSET, &offset_proof_record(&record, &net)) {
         remember_proof(k, key, bound);
     }
+}
+
+/// The distance an offset sheet's net (`sheet`, its stored numbers `net`) is proved within of its
+/// definition `d` (`definition`, made from it): the proof its record's reader runs
+/// ([`definition_surface`]), from the kernel's memo when it ran on the same numbers before, else
+/// run now and kept. "Certify geometry" off takes the stated bound as it is (§4.7).
+fn proved_offset(
+    k: &Kernel,
+    d: &OffsetDefinitionRecord,
+    definition: &OffsetDefinition,
+    sheet: &BSplineSurface,
+    net: &NurbsSurfaceRecord,
+) -> Result<f64> {
+    if k.uncertified() {
+        return Ok(d.bound);
+    }
+    let keyed = offset_proof_record(d, net);
+    proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, sheet))
+}
+
+/// The bound to store for an offset face whose definition is `d` and whose net, as its record
+/// stores it, is `net`: the distance a reader of the record proves ([`definition_surface`]), on
+/// these very numbers, so the reader proves what is stored and finds the proof kept on a kernel
+/// sharing this one's memo. A record moved outside the kernel (a rigid placement moves its
+/// numbers by its own rounding) stores this for its moved numbers, as the kernel's writer
+/// ([`face_definition`]) does for the numbers it writes.
+///
+/// # Errors
+///
+/// Those of making the definition and the net from their records, and of the proof (a rational
+/// net, a net past the base's domain, a cancel).
+pub fn offset_record_bound(
+    k: &Kernel,
+    d: &OffsetDefinitionRecord,
+    net: &NurbsSurfaceRecord,
+) -> Result<f64> {
+    let definition = OffsetDefinition::from_record(k, d)?;
+    let sheet = surface_of(net)?;
+    // (keyed by the numbers as the kernel holds them, as the reader keys them)
+    let held = surface_record(&sheet)?;
+    proved_offset(k, d, &definition, &sheet, &held)
 }
 
 /// An offset sheet's definition record and net as [`PROOF_OFFSET`] keys them: the record's bound
@@ -1252,6 +1426,10 @@ pub fn adopt_unchecked_definitions(
     faces: &[(FaceId, FaceDefinition)],
 ) -> Result<()> {
     for (f, definition) in faces {
+        if let FaceDefinition::Offset(d) = definition {
+            adopt_unchecked_offset(k, b, key_of, *f, d)?;
+            continue;
+        }
         let FaceDefinition::Procedural(d) = definition else {
             adopt_definitions(k, b, key_of, &[(*f, definition.clone())])?;
             continue;
@@ -1276,6 +1454,11 @@ pub fn adopt_unchecked_definitions(
             pb.mark_uncertified();
             Surface::from(pb)
         };
+        // the blend is its net with the definition over it, on the net's parameters: the
+        // face's uses keep the UV trims the record gives them across the surface change, as
+        // [`adopt_definitions`] keeps them (else the first check, bounds or measure of the
+        // body made each again, dropping points on the definition S)
+        let trims = take_uv_trims(b, face)?;
         crate::topology::face::p1::set_surface(
             k,
             b,
@@ -1284,7 +1467,45 @@ pub fn adopt_unchecked_definitions(
             made,
             true,
         )?;
+        put_back_uv_trims(b, trims)?;
     }
+    Ok(())
+}
+
+/// [`adopt_unchecked_definitions`] for an offset sheet built with "Certify geometry" off: its
+/// definition made from the record exactly, its stated bound taken as it is and marked
+/// ([`crate::surface::offset_definition::OffsetDefinition::is_uncertified`]), never refused for
+/// want of a proof.
+fn adopt_unchecked_offset(
+    k: &Kernel,
+    b: &mut crate::topology::Brep,
+    key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
+    face: FaceId,
+    d: &OffsetDefinitionRecord,
+) -> Result<()> {
+    let made = {
+        let surface = b
+            .face(face)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| SolidError::invalid_input(OP_ADOPT, "a face without a surface"))?;
+        let Some(form) = as_b_spline(k, surface)? else {
+            return Err(SolidError::invalid_input(
+                OP_ADOPT,
+                "an offset face's net is not a NURBS surface",
+            ));
+        };
+        let mut definition = OffsetDefinition::from_record(k, d)?;
+        crate::surface::offset_definition::mark_uncertified(&mut definition);
+        let mut surface = Surface::from(form.into_owned());
+        surface.set_offset_definition(definition);
+        surface
+    };
+    // (the sheet is its net, on the net's parameters: its uses keep their UV trims across the
+    // surface change, as [`adopt_definitions`] keeps them)
+    let trims = take_uv_trims(b, face)?;
+    crate::topology::face::p1::set_surface(k, b, face, key_of(EntityRef::Face(face)), made, true)?;
+    put_back_uv_trims(b, trims)?;
     Ok(())
 }
 
@@ -1473,7 +1694,14 @@ fn corner_surface_of(k: &Kernel, s: &SupportRecord) -> Result<Surface> {
             kind,
             form,
             revolution,
-        } => surface_of_support(k, *kind, surface_of(form)?, revolution.as_ref()),
+            plane,
+        } => surface_of_support(
+            k,
+            *kind,
+            surface_of(form)?,
+            revolution.as_ref(),
+            plane.as_ref(),
+        ),
         SupportRecord::Blend(_) => Err(SolidError::invalid_input(
             OP_CORNER_FROM,
             "a corner's face is a NURBS form",
@@ -1586,7 +1814,7 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
             return Ok(net);
         }
         CornerRecord::TightCorner(r) => {
-            use crate::blend::blend_corner::tight_corner::TightCornerSpec;
+            use crate::blend::blend_corner::tight_spec::TightCornerSpec;
             let base = corner_surface_of(k, &r.base)?;
             let cylinder = corner_surface_of(k, &r.cylinder)?;
             let w0 = corner_surface_of(k, &r.walls[0])?;
@@ -1759,21 +1987,22 @@ pub fn draft_from_record(k: &Kernel, rec: &DraftRecord) -> Result<Surface> {
         )
     })?;
     let p = |a: [f64; 3]| Point3::new(a[0], a[1], a[2]);
-    let draft = crate::offset::draft::Draft::from_parts(
+    let draft = crate::offset::draft::definition::Draft::from_parts(
         p(rec.neutral_origin),
         p(rec.neutral_normal),
         p(rec.pull),
         rec.angle,
     )?;
     let source = corner_surface_of(k, &rec.source)?;
-    let definition = crate::offset::draft::DraftDefinition::create(k, &source, rec.outward, draft)?;
+    let definition =
+        crate::offset::draft::definition::DraftDefinition::create(k, &source, rec.outward, draft)?;
     let mut net = corner_surface_of(k, &rec.net)?;
     net.set_draft_definition(definition);
     Ok(net)
 }
 
 /// [`draft_from_record`] and the net re-certified against the definition
-/// ([`crate::offset::draft::DraftDefinition::recertify`]), refused unless it is.
+/// ([`crate::offset::draft::definition::DraftDefinition::recertify`]), refused unless it is.
 ///
 /// # Errors
 ///
@@ -2007,7 +2236,14 @@ fn face_surface_of(k: &Kernel, s: &SupportRecord) -> Result<Surface> {
             kind,
             form,
             revolution,
-        } => surface_of_support(k, *kind, surface_of(form)?, revolution.as_ref()),
+            plane,
+        } => surface_of_support(
+            k,
+            *kind,
+            surface_of(form)?,
+            revolution.as_ref(),
+            plane.as_ref(),
+        ),
         SupportRecord::Blend(_) => Err(SolidError::invalid_input(
             OP_FOOT_FROM,
             "a foot blend's supports are faces",
@@ -2095,6 +2331,7 @@ mod tests {
     /// A placement the patch does not lie on contributes no surface.
     #[test]
     fn a_one_degree_cone_keeps_the_axis_it_was_built_with() {
+        use crate::nurbs::knots::Side;
         use crate::surface::cone::Cone;
         use crate::surface::surface::Surface;
         let k = Kernel::default();
@@ -2123,6 +2360,7 @@ mod tests {
             kind,
             form,
             revolution: Some(revolution),
+            ..
         } = rec
         else {
             panic!("the cone was not stored");
@@ -2133,6 +2371,7 @@ mod tests {
             SupportKindRecord::Cone,
             surface_of(&form).unwrap(),
             Some(&revolution),
+            None,
         )
         .unwrap();
         let read = AnalyticSupport::of(&back).unwrap();
@@ -2186,6 +2425,7 @@ mod tests {
             kind,
             form,
             revolution: Some(revolution),
+            ..
         } = rec
         else {
             panic!("the cylinder was not stored");
@@ -2197,6 +2437,7 @@ mod tests {
             SupportKindRecord::Cylinder,
             surface_of(&form).unwrap(),
             Some(&revolution),
+            None,
         )
         .unwrap();
         let AnalyticSupport::Cylinder { placement, radius } = AnalyticSupport::of(&back).unwrap()
@@ -2205,6 +2446,114 @@ mod tests {
         };
         assert!((placement.origin() - cyl_origin).length() < 1e-9);
         assert!((radius - 28.5).abs() < 1e-9);
+
+        // SolidCraft #26082: a cylinder whose sweep starts 90° from its placement's x-axis
+        // must round-trip with consistent STEP points and NURBS normals (not 90° out of phase).
+        let rot_origin = Point3::new(18.8, 5.55, 1.75);
+        let rot_x = Point3::new(0.0, 0.0, 1.0);
+        let rot_y = Point3::new(1.0, 0.0, 0.0);
+        let rot_z = rot_x.cross(rot_y);
+        let mut rot_cyl = Cone::new_cylinder_bounded(
+            rot_origin, rot_x, rot_y, 0.85, 90.0, 270.0, 3.0, false, false, false,
+        );
+        rot_cyl.make_nurb(&k).unwrap();
+        let rot_surf = Surface::from(rot_cyl);
+        let rec = nurbs_record(&k, &rot_surf, 1, true).unwrap();
+        let SupportRecord::Nurbs {
+            kind: SupportKindRecord::Cylinder,
+            form,
+            revolution: Some(revolution),
+            ..
+        } = rec
+        else {
+            panic!("quarter-rotated cylinder was not stored with its revolution record");
+        };
+        let back = surface_of_support(
+            &k,
+            SupportKindRecord::Cylinder,
+            surface_of(&form).unwrap(),
+            Some(&revolution),
+            None,
+        )
+        .unwrap();
+        let dom = surface_of(&form).unwrap().natural_uv_domain();
+        for fu in [0.1, 0.5, 0.9] {
+            let uv = dom.evaluate(fu, 0.5);
+            let pt = back.evaluate_point(&k, uv).unwrap();
+            let n = back
+                .evaluate_normal(&k, uv, Side::Right, Side::Right)
+                .unwrap();
+            let radial = (pt - rot_origin) - rot_z * (pt - rot_origin).dot(rot_z);
+            let unit_radial = radial / radial.length();
+            assert!(
+                n.dot(unit_radial).abs() > 0.999_999,
+                "quarter-rotated cylinder normal disagrees with point: dot={}",
+                n.dot(unit_radial)
+            );
+        }
+    }
+
+    /// SolidCraft #24772: a wide planar patch (such as a ±2000 or asymmetric [1000, 5000] sheet
+    /// tilted at 60°) keeps the exact placement and parameter scales it was built with when
+    /// round-tripped through a support record, and refuses a forged placement that disagrees
+    /// with its NURBS form.
+    #[test]
+    fn a_wide_plane_keeps_the_placement_it_was_built_with() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::math::Vec2;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let x_dir = Point3::new(0.0, 0.0, -1.0);
+        let y_dir = Point3::new(-0.866_025_403_784_438_6, 0.500_000_000_000_000_1, 0.0);
+        let normal = x_dir.cross(y_dir);
+        let origin = normal * 2.5;
+        for dom in [
+            Extent2d::from_points(Point2::new(-2000.0, -2000.0), Point2::new(2000.0, 2000.0)),
+            Extent2d::from_points(Point2::new(1000.0, 1000.0), Point2::new(5000.0, 5000.0)),
+        ] {
+            let mut pl = Plane::new(origin, x_dir, y_dir, Vec2::new(1.0, 1.0), &dom);
+            pl.make_nurb().unwrap();
+            let built_pos = *pl.position();
+            let built_scale = pl.uv_scale();
+            let surface = Surface::from(pl);
+            let rec = nurbs_record(&k, &surface, 1, true).unwrap();
+            let SupportRecord::Nurbs {
+                kind,
+                form,
+                revolution: None,
+                plane: Some(stored_plane),
+            } = rec
+            else {
+                panic!("the plane was not stored: {rec:?}");
+            };
+            assert_eq!(kind, SupportKindRecord::Plane);
+            let back = surface_of_support(
+                &k,
+                SupportKindRecord::Plane,
+                surface_of(&form).unwrap(),
+                None,
+                Some(&stored_plane),
+            )
+            .unwrap();
+            let AnalyticSupport::Plane {
+                placement,
+                uv_scale,
+                ..
+            } = AnalyticSupport::of(&back).unwrap()
+            else {
+                panic!("the support did not read back as a plane");
+            };
+            assert_eq!(placement.origin(), built_pos.origin());
+            assert_eq!(placement.x_axis(), built_pos.x_axis());
+            assert_eq!(placement.y_axis(), built_pos.y_axis());
+            assert_eq!(uv_scale, built_scale);
+
+            let nurbs = surface_of(&form).unwrap();
+            let mut forged = stored_plane;
+            forged.origin[0] += 1.0;
+            let refused = proved_plane(&k, &nurbs, SupportKindRecord::Plane, &forged).unwrap();
+            assert!(refused.is_none(), "a forged plane placement was accepted");
+        }
     }
 
     /// The memo keeps keys up to its cap, starts again empty when the next key would pass it,

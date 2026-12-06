@@ -12,6 +12,7 @@ use solidcraft_geom::prelude::*;
 use crate::blend::{Faces, too_large, unsupported};
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
+use solidcraft_kernel_api::OpKind;
 
 /// The two planar faces at an edge, the in-face directions away from it (`t1`, `t2`), the
 /// angle between the directions.
@@ -198,6 +199,18 @@ impl RadiusSpline {
     }
 }
 
+impl From<&RadiusSpline> for solidcraft_kernel_api::RadiusLaw {
+    fn from(s: &RadiusSpline) -> Self {
+        solidcraft_kernel_api::RadiusLaw { degree: s.degree, knots: s.knots.clone(), radii: s.radii.clone() }
+    }
+}
+
+impl From<solidcraft_kernel_api::RadiusLaw> for RadiusSpline {
+    fn from(l: solidcraft_kernel_api::RadiusLaw) -> Self {
+        RadiusSpline { degree: l.degree, knots: l.knots, radii: l.radii }
+    }
+}
+
 /// Fillet one straight edge with a radius that varies along it: (position, radius) points with
 /// positions 0 (the end nearest `start`) to 1 (the other end) and any between, the radius
 /// straight between them or `smooth`. One end's radius may be zero.
@@ -211,11 +224,21 @@ pub fn fillet_variable_points(body: &Body, edge_at: Vec3, start: Vec3, points: &
 /// edge is SMLib's refusal ([`KernelError::TooLarge`]).
 pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_variable_spline");
-    body.require_brep("fillet")?;
-    spline.check()?;
-    if !(edge_at.is_finite() && start.is_finite()) {
-        return Err(KernelError::Invalid("the edge pick and the start point must be finite".into()));
+    let checked = || -> Result<()> {
+        spline.check()?;
+        if !(edge_at.is_finite() && start.is_finite()) {
+            return Err(KernelError::Invalid("the edge pick and the start point must be finite".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one(body, OpKind::Fillet, |k, h| k.fillet_variable(h, edge_at, start, &spline.into())) {
+            return made;
+        }
     }
+    body.require_brep("fillet")?;
+    checked()?;
     crate::blend_smlib::fillet_variable(body, edge_at, start, spline)
 }
 
@@ -226,11 +249,21 @@ pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &
 /// not join end to end, are not supported, and a round SMLib's check refuses is refused.
 pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_variable_spline_chain");
-    body.require_brep("fillet")?;
-    spline.check()?;
-    if edges.is_empty() || !(edges.iter().all(|p| p.is_finite()) && start.is_finite()) {
-        return Err(KernelError::Invalid("the edge picks and the start point must be finite, and at least one edge picked".into()));
+    let checked = || -> Result<()> {
+        spline.check()?;
+        if edges.is_empty() || !(edges.iter().all(|p| p.is_finite()) && start.is_finite()) {
+            return Err(KernelError::Invalid("the edge picks and the start point must be finite, and at least one edge picked".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one(body, OpKind::Fillet, |k, h| k.fillet_variable_chain(h, edges, start, &spline.into())) {
+            return made;
+        }
     }
+    body.require_brep("fillet")?;
+    checked()?;
     let made = crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?;
     // SMLib can build a law that varies along a chain through a curved edge with its round's
     // edges off its surfaces; refused here, so a caller can round the picked edge alone instead
@@ -470,6 +503,9 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
 /// edge (in `edges`' order; None where the radius is constant).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
+    if let Some(made) = crate::route::held_one_with(body, OpKind::Fillet, |k, h| k.fillet_tapered(h, edges, radius)) {
+        return made.map(|(b, tapers)| (b, tapers.into_iter().map(|t| t.map(|t| Taper { start: t.start, spline: t.law.into() })).collect()));
+    }
     let why = match crate::fillet(body, edges, radius) {
         Err(KernelError::TooLarge(why)) => why,
         other => return other.map(|b| (b, vec![None; edges.len()])),
@@ -507,13 +543,23 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
 /// the flat face it rolls on is built by carrying that face on ([`crate::blend::or_carried_on`]).
 pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_chord");
+    let checked = || -> Result<()> {
+        if !(chord.is_finite() && chord > 1e-6 && chord < 1e6) {
+            return Err(KernelError::Invalid("the chord length must be positive".into()));
+        }
+        if edges.is_empty() || edges.len() > 1000 {
+            return Err(KernelError::Invalid("select 1…1000 edges".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one(body, OpKind::Fillet, |k, h| k.fillet_chord(h, edges, chord)) {
+            return made;
+        }
+    }
     body.require_brep("fillet")?;
-    if !(chord.is_finite() && chord > 1e-6 && chord < 1e6) {
-        return Err(KernelError::Invalid("the chord length must be positive".into()));
-    }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
-    }
+    checked()?;
     let plain = crate::blend_smlib::fillet_chord(body, edges, chord);
     crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))
 }

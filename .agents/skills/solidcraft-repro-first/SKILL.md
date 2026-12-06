@@ -1,11 +1,15 @@
 ---
 name: solidcraft-repro-first
-description: "Use before fixing a bug that happens only on some machines: an operating system, desktop or window system, graphics backend or driver, display scaling, or the updater and installer. Covers the evidence a fix needs and how to keep everyone else's path unchanged."
+description: "Use before 'fixing' a behaviour someone dislikes, or a bug that happens only on some machines: an operating system, desktop or window system, graphics backend or driver, display scaling, or the updater and installer. Covers the evidence a fix needs and how to keep everyone else's path unchanged."
 ---
 
 # Platform, graphics, driver and updater fixes: reproduce first
 
 These bugs show up on one kind of machine and not on yours. A fix written from a guess often changes the path that works for everyone else. So the evidence comes first.
+
+## A behaviour someone wants "fixed"
+- Push back first: ask why and which settings they have on. If a setting or tool option already controls it, or the behaviour is intended (orbiting around the view center is a chosen setting; geometry far from the part is legitimate), the answer is that setting, not a code change.
+- Defaults (camera, orbit and navigation feel above all) never change in a PR on their own: talk to the maintainers on Discord first.
 
 ## Before you write code
 - Get a recording or the log from a **released build** (a release or a nightly, with its version) on the machine where it fails. A build of your own branch doesn't count: it is not what users run.

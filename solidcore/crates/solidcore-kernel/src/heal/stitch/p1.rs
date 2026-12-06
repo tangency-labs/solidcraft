@@ -704,9 +704,11 @@ fn test_and_split_edge_with(
 /// Actual notification services borrowed by a contextual stitch operation.
 /// Implementations retain the caller's topology records, attributes and identities.
 #[allow(clippy::too_many_arguments)]
-pub(crate) trait StitchEditContext {
+pub trait StitchEditContext {
+    /// Moves vertex `v` to `point`.
     fn set_point(&mut self, k: &mut Kernel, b: &mut Brep, v: VertexId, point: Point3)
         -> Result<()>;
+    /// Glues vertex `delete` onto `keep`, along `wire` where one is given.
     fn glue_vertices(
         &mut self,
         k: &mut Kernel,
@@ -715,7 +717,9 @@ pub(crate) trait StitchEditContext {
         delete: VertexId,
         wire: Option<&[EdgeId]>,
     ) -> Result<()>;
+    /// Removes `faces` from the body.
     fn remove_faces(&mut self, k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<()>;
+    /// Glues edge `delete` onto `keep` in `orientation`, the two within `dist`.
     fn glue_edges(
         &mut self,
         k: &mut Kernel,
@@ -727,6 +731,7 @@ pub(crate) trait StitchEditContext {
         delete: EdgeId,
         inside: Option<&[FaceuseId]>,
     ) -> Result<()>;
+    /// Squeezes edge `e` to its vertex `keep`.
     fn squeeze_edge(
         &mut self,
         k: &mut Kernel,
@@ -734,6 +739,7 @@ pub(crate) trait StitchEditContext {
         e: Option<EdgeId>,
         keep: VertexId,
     ) -> Result<()>;
+    /// Splits edge `e` at parameter `t`: the two edges and the vertex between them.
     fn split_edge(
         &mut self,
         k: &mut Kernel,
@@ -741,7 +747,9 @@ pub(crate) trait StitchEditContext {
         e: EdgeId,
         t: f64,
     ) -> Result<(Option<EdgeId>, Option<EdgeId>, Option<VertexId>)>;
+    /// Tells the body an edit begins.
     fn brep_pre_edit(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()>;
+    /// Deletes face `f`, with its edges and vertices when `delete_ev`.
     fn delete_face(
         &mut self,
         k: &mut Kernel,
@@ -752,6 +760,7 @@ pub(crate) trait StitchEditContext {
         out: Option<&mut Vec<EntityRef>>,
         region: Option<RegionId>,
     ) -> Result<()>;
+    /// Notifies `operation` on face `f` with its data.
     fn face_notify(
         &mut self,
         b: &mut Brep,
@@ -764,8 +773,10 @@ pub(crate) trait StitchEditContext {
 
 /// A stitch edit service borrowing the real notification environment.
 /// New split-curve identities must be registered by the owner or refused explicitly.
-pub(crate) struct BorrowedStitchEdits<'a, 'e> {
+pub struct BorrowedStitchEdits<'a, 'e> {
+    /// The notification environment the edits report to.
     pub env: &'a mut edge::NotifyEnv<'e>,
+    /// How a curve made by a split is given its identity.
     pub curve_identity: crate::topology::brep::p9::CurveIdentity<'a>,
 }
 
@@ -933,9 +944,10 @@ impl StitchEditContext for BorrowedStitchEdits<'_, '_> {
 pub struct Stitch<'c> {
     /// Picks the kept and the deleted object of a glued pair (`m_rStitchCallback`).
     callback: &'c mut dyn StitchCallback,
-    pub(crate) edits: Option<&'c mut dyn StitchEditContext>,
+    /// The caller's notification services ([`StitchEditContext`]), where it follows the edits.
+    pub edits: Option<&'c mut dyn StitchEditContext>,
     /// Geometry-owner identities for the final region-nesting query.
-    pub(crate) query_identity: Option<crate::query::brep::BrepIdentity<'c>>,
+    pub query_identity: Option<crate::query::brep::BrepIdentity<'c>>,
     /// Max 3d distance between coincident edges and vertices (`m_dStitchTol3d`).
     tol_3d: f64,
     /// Find and set the infinite region after gluing (`m_bDoRegionNesting`).
@@ -2704,7 +2716,7 @@ pub(crate) fn squeeze_edge_to(
 /// (not upstream) The state holds `b`'s own attributes for the split and gives them
 /// back afterwards, so both pieces of a split edge keep its attributes
 /// (`SM_NO_SPLIT_IN_BREP`), as upstream's live on the edge.
-pub(crate) fn make_vertex_split_edge(
+pub fn make_vertex_split_edge(
     k: &mut Kernel,
     b: &mut Brep,
     e: EdgeId,

@@ -325,8 +325,13 @@ fn a_drawing_container_refuses_what_it_cant_take() {
 fn drawing_files_open_from_disk_in_either_form() {
     // The browsers' file pickers take only ASCII letters, digits, `+` and `.`, up to 16 long.
     assert!(crate::DRAWING_EXT.len() < 16 && crate::DRAWING_EXT.bytes().all(|b| b.is_ascii_alphanumeric()), "{}", crate::DRAWING_EXT);
-    for (path, drawing) in [("a.scdwg", true), ("A.SCDWG", true), ("a.sc", false), ("scdwg", false), ("a.dwg", false)] {
+    for (path, drawing) in [("a.scdwg", true), ("A.SCDWG", true), ("a.sc", false), ("scdwg", false), ("a.dwg", false), ("a.scdwgt", false)] {
         assert_eq!(is_drawing_path(path), drawing, "{path}");
+    }
+    // Templates are saved as .scdwgt and read from that or a drawing file (.scdwg); plain JSON is not a container.
+    assert!(crate::TEMPLATE_EXT.len() < 16 && crate::TEMPLATE_EXT.bytes().all(|b| b.is_ascii_alphanumeric()), "{}", crate::TEMPLATE_EXT);
+    for (path, template) in [("a.scdwgt", true), ("A.SCDWGT", true), ("a.scdwg", true), ("a.json", false), ("scdwgt", false), ("a.sc", false)] {
+        assert_eq!(crate::is_template_path(path), template, "{path}");
     }
     let d = drawing();
     let dir = std::env::temp_dir().join(format!("solidcraft-drawing-files-{}", std::process::id()));

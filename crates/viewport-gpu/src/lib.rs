@@ -202,7 +202,8 @@ pub fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, con
 /// crate: DXC from the `dxcompiler.dll` beside the program, by its full path, else FXC.
 /// wgpu's own `auto` loads `dxcompiler.dll` by name, so Windows takes the first one on `PATH`,
 /// whichever program put it there, and DXC 1.8.2505 from such folders (Obsidian's, NVIDIA SDK
-/// Manager's) crashed every start. `WGPU_DX12_COMPILER=dxc` still loads it that way. Looked up
+/// Manager's) crashed every start. On Windows explicit dynamic DXC choices use the same
+/// bundle check, including its companion `dxil.dll`, rather than searching PATH. Looked up
 /// once: neither the variable nor the program's folder changes while the app runs.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dx12_compiler() -> wgpu::Dx12Compiler {
@@ -214,7 +215,13 @@ pub fn dx12_compiler() -> wgpu::Dx12Compiler {
 /// program, if there is one.
 #[cfg(not(target_arch = "wasm32"))]
 fn dx12_compiler_for(setting: Option<&str>, beside_program: Option<std::path::PathBuf>) -> wgpu::Dx12Compiler {
-    match setting.map(str::parse::<wgpu::Dx12Compiler>) {
+    let parsed = setting.map(str::parse::<wgpu::Dx12Compiler>);
+    // Even an explicit dynamic compiler must not opt Windows back into DLL search by name.
+    #[cfg(target_os = "windows")]
+    if matches!(&parsed, Some(Ok(wgpu::Dx12Compiler::DynamicDxc { .. }))) {
+        return dx12_compiler_for(None, beside_program);
+    }
+    match parsed {
         Some(Ok(wgpu::Dx12Compiler::Auto) | Err(_)) | None => match beside_program.as_deref().and_then(std::path::Path::to_str) {
             Some(dxc_path) => wgpu::Dx12Compiler::DynamicDxc { dxc_path: dxc_path.to_string() },
             None => wgpu::Dx12Compiler::Fxc,
@@ -227,8 +234,18 @@ fn dx12_compiler_for(setting: Option<&str>, beside_program: Option<std::path::Pa
 #[cfg(not(target_arch = "wasm32"))]
 fn dxc_beside_program() -> Option<std::path::PathBuf> {
     let program = std::env::current_exe().ok()?;
-    let dll = program.parent()?.join("dxcompiler.dll");
-    dll.is_file().then_some(dll)
+    bundled_dxc(program.parent()?, std::path::Path::is_file, cfg!(target_os = "windows"))
+}
+
+/// Pure bundle selection: no working directory or PATH lookup, and an incomplete Windows
+/// bundle cannot supply a compiler. The caller provides the file probe for deterministic tests.
+#[cfg(not(target_arch = "wasm32"))]
+fn bundled_dxc(dir: &std::path::Path, is_file: impl Fn(&std::path::Path) -> bool, windows: bool) -> Option<std::path::PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let dll = dir.join("dxcompiler.dll");
+    (is_file(&dll) && (!windows || is_file(&dir.join("dxil.dll")))).then_some(dll)
 }
 
 /// wgpu's instance settings from the environment, with the D3D12 shader compiler chosen here

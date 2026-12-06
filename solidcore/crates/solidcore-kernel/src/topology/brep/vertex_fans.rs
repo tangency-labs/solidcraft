@@ -10,6 +10,7 @@
 //! | [`join_vertex_fans`] | `SmBrep::JoinVertexFans` |
 //! | [`split_pinched_loops`] | none (not in the fork) |
 //! | [`split_moved_face_pinches`] | none (not in the fork) |
+//! | [`split_kept_face_pinches`] | none (not in the fork) |
 //!
 //! Deviations: the new vertices come back as a `Vec` rather than an out-array. A fan is
 //! a `BTreeSet` of edge ids where the fork has a `std::set` of edge pointers; only
@@ -25,7 +26,9 @@
 //! comes apart into one per fan; the cuts on a face are bounded by its edge uses.
 //! [`split_moved_face_pinches`] is too (solidcraft#18301): the same for a local operation's
 //! moved faces, the move read at each vertex, and also where two loops of one face share a
-//! vertex; each face's touches are bounded by its edge uses.
+//! vertex; each face's touches are bounded by its edge uses. [`split_kept_face_pinches`] does the
+//! same on the faces that keep their surfaces, where a moved face beside the touch takes one
+//! side's corner off the vertex and leaves the other's on it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -320,6 +323,21 @@ fn cut_pinches_of_face(
     distance: &mut MoveAtVertex<'_>,
     walls_meet: &mut WallsMeetAtVertex<'_>,
 ) -> Result<Vec<VertexId>> {
+    cut_pinches_where(k, b, f, &mut |k, b, pinch| {
+        let reach = distance(k, b, pinch.vertex)?;
+        Ok(sectors_offset_apart(k, b, f, pinch, reach)?
+            && !sides_meet(k, b, f, pinch.vertex, &pinch_sides(pinch)?, walls_meet)?)
+    })
+}
+
+/// Each pinch of face `f`'s loops cut and its vertex split where `apart` says its two sides
+/// part; the new vertices.
+fn cut_pinches_where(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    apart: &mut dyn FnMut(&Kernel, &mut Brep, &Pinch) -> Result<bool>,
+) -> Result<Vec<VertexId>> {
     let mut made = Vec::new();
     let Some(fu) = b.face(f)?.faceuse else {
         return Ok(made);
@@ -341,11 +359,7 @@ fn cut_pinches_of_face(
             ));
         }
         budget -= 1;
-        let reach = distance(k, b, pinch.vertex)?;
-        if sectors_offset_apart(k, b, f, &pinch, reach)?
-            && !sides_meet(k, b, f, pinch.vertex, &pinch_sides(&pinch)?, walls_meet)?
-            && cut_pinched_loop(k, b, f, fu, &pinch)?
-        {
+        if apart(k, b, &pinch)? && cut_pinched_loop(k, b, f, fu, &pinch)? {
             b.refresh_cached_topology();
             made.extend(split_vertex_by_fans(b, pinch.vertex)?);
             b.refresh_cached_topology();
@@ -408,53 +422,7 @@ pub fn split_moved_face_pinches(
         let Some(fu) = b.face(f)?.faceuse else {
             continue;
         };
-        // the vertices two loops of the face pass through, each with those loops' edge uses
-        // from it round to it
-        let mut touches: Vec<(VertexId, [Vec<EdgeuseId>; 2])> = Vec::new();
-        let mut seen: Vec<(VertexId, LoopuseId)> = Vec::new();
-        for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
-            if !matches!(b.loopuse(lu)?.start, LoopuseStart::Edgeuse(_)) {
-                continue;
-            }
-            let edgeuses = eu1::loopuse_edgeuses(b, lu)?;
-            for (i, &eu) in edgeuses.iter().enumerate() {
-                let Some(vu) = eu1::vertexuse(b, eu)? else {
-                    continue;
-                };
-                let Some(v) = b.vertexuse(vu)?.vertex else {
-                    continue;
-                };
-                let (Some(tail), Some(head)) = (edgeuses.get(i..), edgeuses.get(..i)) else {
-                    continue;
-                };
-                let from_v: Vec<EdgeuseId> = tail.iter().chain(head).copied().collect();
-                let other = seen
-                    .iter()
-                    .find(|&&(w, l)| w == v && l != lu)
-                    .map(|&(_, l)| l);
-                seen.push((v, lu));
-                let Some(other) = other else {
-                    continue;
-                };
-                if touches.iter().any(|(w, _)| *w == v) {
-                    continue;
-                }
-                let others = eu1::loopuse_edgeuses(b, other)?;
-                let mut other_from_v = None;
-                for (j, &ou) in others.iter().enumerate() {
-                    let at = eu1::vertexuse(b, ou)?.map(|u| b.vertexuse(u)).transpose()?;
-                    if at.and_then(|u| u.vertex) == Some(v) {
-                        if let (Some(tail), Some(head)) = (others.get(j..), others.get(..j)) {
-                            other_from_v = Some(tail.iter().chain(head).copied().collect());
-                        }
-                        break;
-                    }
-                }
-                if let Some(other_from_v) = other_from_v {
-                    touches.push((v, [from_v, other_from_v]));
-                }
-            }
-        }
+        let touches = loop_touches(b, fu)?;
         for (v, [one, other]) in touches {
             let reach = moves(k, b, f, v)?;
             if sides_offset_apart(k, b, f, v, [&one, &other], reach)?
@@ -468,6 +436,116 @@ pub fn split_moved_face_pinches(
         }
     }
     Ok(made)
+}
+
+/// The vertices two loops of face use `fu` pass through, each with those loops' edge uses from
+/// it round to it.
+fn loop_touches(b: &Brep, fu: FaceuseId) -> Result<Vec<(VertexId, [Vec<EdgeuseId>; 2])>> {
+    let mut touches: Vec<(VertexId, [Vec<EdgeuseId>; 2])> = Vec::new();
+    let mut seen: Vec<(VertexId, LoopuseId)> = Vec::new();
+    for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+        if !matches!(b.loopuse(lu)?.start, LoopuseStart::Edgeuse(_)) {
+            continue;
+        }
+        let edgeuses = eu1::loopuse_edgeuses(b, lu)?;
+        for (i, &eu) in edgeuses.iter().enumerate() {
+            let Some(vu) = eu1::vertexuse(b, eu)? else {
+                continue;
+            };
+            let Some(v) = b.vertexuse(vu)?.vertex else {
+                continue;
+            };
+            let (Some(tail), Some(head)) = (edgeuses.get(i..), edgeuses.get(..i)) else {
+                continue;
+            };
+            let from_v: Vec<EdgeuseId> = tail.iter().chain(head).copied().collect();
+            let other = seen
+                .iter()
+                .find(|&&(w, l)| w == v && l != lu)
+                .map(|&(_, l)| l);
+            seen.push((v, lu));
+            let Some(other) = other else {
+                continue;
+            };
+            if touches.iter().any(|(w, _)| *w == v) {
+                continue;
+            }
+            let others = eu1::loopuse_edgeuses(b, other)?;
+            let mut other_from_v = None;
+            for (j, &ou) in others.iter().enumerate() {
+                let at = eu1::vertexuse(b, ou)?.map(|u| b.vertexuse(u)).transpose()?;
+                if at.and_then(|u| u.vertex) == Some(v) {
+                    if let (Some(tail), Some(head)) = (others.get(j..), others.get(..j)) {
+                        other_from_v = Some(tail.iter().chain(head).copied().collect());
+                    }
+                    break;
+                }
+            }
+            if let Some(other_from_v) = other_from_v {
+                touches.push((v, [from_v, other_from_v]));
+            }
+        }
+    }
+    Ok(touches)
+}
+
+/// Whether the move takes the corners of a touch's two sides apart, as
+/// [`split_kept_face_pinches`] reads it: the kernel, the B-rep, the vertex and the faces across
+/// each side in.
+pub type SidesPart<'a> = dyn FnMut(&Kernel, &Brep, VertexId, [&[FaceId]; 2]) -> Result<bool> + 'a;
+
+/// (not upstream) In a local operation, the vertices where a loop of a face that keeps its
+/// surface passes twice, or where two of its loops meet, split into one vertex per fan of
+/// faces, all at the vertex's point, where `parts` says the move takes the corners of the two
+/// sides apart; the new vertices are returned. `faces` are the faces that keep their surfaces;
+/// `parts` takes the kernel, the B-rep, the vertex and the faces across each side.
+///
+/// A plate's underside whose outline touches itself where a boss under it meets the corner of
+/// a notch: the boss's wall moved in takes the boss's corner off the notch's, and the one
+/// vertex, on the notch's walls that stay, cannot stand for both. A loop through the vertex
+/// twice is cut there into two loops first, as [`split_pinched_loops`] does.
+///
+/// # Errors
+///
+/// As [`split_pinched_loops`]; those of `parts`.
+pub fn split_kept_face_pinches(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    parts: &mut SidesPart<'_>,
+) -> Result<Vec<VertexId>> {
+    let mut made = Vec::new();
+    for &f in faces {
+        made.extend(cut_pinches_where(k, b, f, &mut |k, b, pinch| {
+            let [one, other] = pinch_sides(pinch)?;
+            sides_part(k, b, f, pinch.vertex, [&one, &other], parts)
+        })?);
+        let Some(fu) = b.face(f)?.faceuse else {
+            continue;
+        };
+        for (v, [one, other]) in loop_touches(b, fu)? {
+            if sides_part(k, b, f, v, [&one, &other], parts)? {
+                made.extend(split_vertex_by_fans(b, v)?);
+                b.refresh_cached_topology();
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// [`split_kept_face_pinches`]' `parts` on the faces other than `f` across each side of a touch.
+fn sides_part(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    v: VertexId,
+    sides: [&[EdgeuseId]; 2],
+    parts: &mut SidesPart<'_>,
+) -> Result<bool> {
+    let (mut one, mut other) = (Vec::new(), Vec::new());
+    across_ids(b, f, sides[0], &mut one)?;
+    across_ids(b, f, sides[1], &mut other)?;
+    parts(k, b, v, [&one, &other])
 }
 
 /// (not upstream) Whether a face loop of `b` passes through one vertex twice, not at a seam's

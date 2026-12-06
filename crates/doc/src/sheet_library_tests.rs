@@ -229,13 +229,14 @@ fn a_pack_round_trips_through_json_and_csv() {
     assert!(csv.lines().nth(1).is_some_and(|l| l.starts_with("\"'=1+1")), "{csv}");
 }
 
-/// A pack row has a K-factor and no 90° bend deduction or allowance (#6794). A rule that unfolds
-/// from one goes into a pack with the K-factor it works out to, so the pack unfolds as the rule
-/// does; a pack that names the value is read without it.
+/// A pack row keeps a rule's 90° bend deduction or allowance (`unfold_method` and `unfold_value`)
+/// on export and import (#6794, #25852), alongside the K-factor it works out to (so older builds
+/// that skip those two fields still unfold the same way).
 #[test]
-fn a_rule_that_unfolds_from_a_90_degree_value_goes_into_a_pack_with_its_k_factor() {
+fn a_rule_that_unfolds_from_a_90_degree_value_round_trips_through_json_and_csv() {
     // T 2, R 2, BD90 3.5 mm: BA90 = 2·(R + T) − 3.5 = 4.5, K = (4.5/(π/2) − 2)/2 = 0.432394487827058.
-    // The rule's own K-factor text is not read, and is not what the pack gets.
+    // The rule's own K-factor text (0.3) is replaced by the equivalent K-factor while the 90°
+    // deduction itself is kept unchanged.
     let chart = SheetRule {
         thickness: "2 mm".into(),
         bend_radius: "2 mm".into(),
@@ -247,31 +248,71 @@ fn a_rule_that_unfolds_from_a_90_degree_value_goes_into_a_pack_with_its_k_factor
     let no_parameters = std::collections::BTreeMap::new();
     let k = crate::Document::default().rule_values(&no_parameters, &chart).unwrap().k_factor;
     assert!((k - 0.432394487827058).abs() < 1e-12, "{k}");
-    let row = PackRule::of(chart.clone()).expect("a chart rule of plain numbers has a K-factor");
-    assert_eq!((row.rule.unfold_method.as_str(), row.rule.unfold_value.as_str()), ("k_factor", ""));
+    let row = PackRule::of(chart.clone()).expect("a chart rule of plain numbers exports cleanly");
+    assert_eq!((row.rule.unfold_method.as_str(), row.rule.unfold_value.as_str()), ("deduction", "3.5 mm"));
     assert_eq!(row.rule.k_factor.parse::<f64>(), Ok(k));
-    // A 90° value or a thickness that reads a design's parameter has no K-factor outside that
-    // design: no row, rather than one with the stored K-factor (0.3) the rule does not unfold by.
+
+    // Bend allowance and expressions using `Thickness` also round-trip unchanged.
+    let allowance = SheetRule {
+        thickness: "2 mm".into(),
+        bend_radius: "Thickness".into(),
+        k_factor: "0.3".into(),
+        unfold_method: "allowance".into(),
+        unfold_value: "2.25 * Thickness".into(),
+        ..SheetRule::named("Allowance")
+    };
+    let allowance_row = PackRule::of(allowance.clone()).expect("an allowance rule using Thickness exports cleanly");
+    assert_eq!((allowance_row.rule.unfold_method.as_str(), allowance_row.rule.unfold_value.as_str()), ("allowance", "2.25 * Thickness"));
+
+    // A 90° value or a thickness that reads a design's parameter, or a unitless 90° value, cannot
+    // be exported as a portable pack row.
     assert!(PackRule::of(SheetRule { unfold_value: "BD90".into(), ..chart.clone() }).is_none());
     assert!(PackRule::of(SheetRule { thickness: "Stock".into(), ..chart.clone() }).is_none());
-    // A K-factor rule goes in as it is, a parameter in it too.
+    assert!(PackRule::of(SheetRule { unfold_value: "3.5".into(), ..chart.clone() }).is_none());
+    // A unitless expression that divides by zero at 1 mm still cannot slip past the unit check
+    // on export or import when evaluated at the rule's actual thickness (2 mm).
+    let tricky = "3.5 * (Thickness - 1 mm) / (Thickness - 1 mm)";
+    assert!(PackRule::of(SheetRule { unfold_value: tricky.into(), ..chart.clone() }).is_none());
+    let bad_tricky = format!(
+        r#"{{"format":"solidcraft-sheet-rules","version":1,"rules":[{{"name":"Tricky","thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"{tricky}"}}]}}"#
+    );
+    assert!(read(bad_tricky.as_bytes()).is_err());
+
+    // A K-factor rule goes in as it is, without writing `unfold_method`/`unfold_value` in JSON.
     let plain = SheetRule { k_factor: "0.44".into(), ..SheetRule::named("Plain") };
-    assert_eq!(PackRule::of(plain.clone()).map(|row| row.rule), Some(plain));
-    let pack = RulePack { rules: vec![row.clone()], ..RulePack::default() };
+    let plain_row = PackRule::of(plain.clone()).expect("plain K-factor rule");
+    assert_eq!(plain_row.rule, plain);
+    let plain_json = write_json(&RulePack { rules: vec![plain_row], ..RulePack::default() });
+    assert!(!plain_json.contains("unfold"), "{plain_json}");
+
+    // Deduction and allowance rules round-trip cleanly through both JSON and CSV.
+    let pack = RulePack { rules: vec![row.clone(), allowance_row.clone()], ..RulePack::default() };
     for text in [write_json(&pack), write_csv(&pack)] {
-        assert!(!text.contains("unfold"), "{text}");
         let back = read(text.as_bytes()).unwrap_or_else(|e| panic!("{e}\n{text}"));
         assert!(back.skipped.is_empty(), "{:?}", back.skipped);
-        assert_eq!(back.pack.rules[0].rule, row.rule);
+        assert_eq!(back.pack.rules, pack.rules);
         assert_eq!(crate::Document::default().rule_values(&no_parameters, &back.pack.rules[0].rule).unwrap().k_factor, k);
+        assert_eq!(crate::Document::default().rule_values(&no_parameters, &back.pack.rules[1].rule).unwrap().k_factor, k);
     }
-    // A pack that names the two settings is read as a K-factor rule, and says what it skipped.
-    let text = r#"{"format":"solidcraft-sheet-rules","version":1,"rules":[
-        {"name":"A","thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"3.5 mm"}]}"#;
-    let read = read(text.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(read.skipped, ["unfold_method", "unfold_value"]);
-    let rule = &read.pack.rules[0].rule;
-    assert_eq!((rule.unfold_method.as_str(), rule.unfold_value.as_str(), rule.k_factor.as_str()), ("k_factor", "", "0.4"));
+
+    // A shop pack with `unfold_method` and `unfold_value` and no `k_factor` reads cleanly in both
+    // JSON and CSV, keeps `given.k_factor == false` on round-trip, and fills the rule's K-factor.
+    let json_shop = r#"{"format":"solidcraft-sheet-rules","version":1,"rules":[
+        {"name":"Shop 16","thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"3.5 mm"}]}"#;
+    let csv_shop = "name,thickness,bend_radius,unfold_method,unfold_value\nShop 16,2 mm,2 mm,deduction,3.5 mm\n";
+    for text in [json_shop, csv_shop] {
+        let parsed = read(text.as_bytes()).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        assert!(parsed.skipped.is_empty(), "{:?}", parsed.skipped);
+        let r = &parsed.pack.rules[0];
+        assert!(!r.given.k_factor);
+        assert_eq!((r.rule.unfold_method.as_str(), r.rule.unfold_value.as_str()), ("deduction", "3.5 mm"));
+        assert!((r.rule.k_factor.parse::<f64>().unwrap() - k).abs() < 1e-12);
+        // Round-tripping preserves `given.k_factor == false` and both unfold fields.
+        let back_json = read(write_json(&parsed.pack).as_bytes()).unwrap();
+        let back_csv = read(write_csv(&parsed.pack).as_bytes()).unwrap();
+        assert_eq!(back_json.pack.rules, parsed.pack.rules);
+        assert_eq!(back_csv.pack.rules, parsed.pack.rules);
+    }
 }
 
 #[test]
@@ -338,6 +379,16 @@ fn hostile_packs_are_refused_with_what_to_change() {
         (row(r#""thickness":"2 deg","k_factor":"0.4","bend_radius":"2 mm""#), "rule 1 of the pack (`R`)"),
         (row(r#""thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","corner_relief_shape":"star""#), "notch, round"),
         (row(r#""thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","angle_display":"x""#), "bend or included"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"magic","unfold_value":"3.5 mm""#), "k_factor, deduction or allowance"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction""#), "unfold_value"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_value":"3.5 mm""#), "unfold_method"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"3.5""#), "no unit"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"BD90""#), "only the rule's own `Thickness`"),
+        (row(r#""thickness":"2 mm","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"99 mm""#), "outside 0 to 1"),
+        (
+            row(r#""thickness":"2 mm","k_factor":"1.5","bend_radius":"2 mm","unfold_method":"deduction","unfold_value":"3.5 mm""#),
+            "K-factor must be between 0 and 1",
+        ),
         (row(r#""thickness":"2 mm","k_factor":{"a":1},"bend_radius":"2 mm""#), "text or a number"),
         (row(&format!(r#""thickness":"2 mm","k_factor":"0.4","bend_radius":"{}""#, "1".repeat(600))), "at most 512"),
         (row(r#""thickness":"2 mm\u0007","k_factor":"0.4","bend_radius":"2 mm""#), "one line"),

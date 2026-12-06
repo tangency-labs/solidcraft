@@ -4,81 +4,48 @@
 use egui::{Color32, FontId, Painter, Pos2, Sense, Shape, Stroke, TextFormat, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SizeFigure {
-    Fillet,
-    Groove,
-    Spot,
-    Plug,
-    Stud,
-    Overlay,
-    Edge,
-    Seam,
-    Tack,
-}
+pub(crate) use solidcraft_panel_layout::form::weld::{FigureState, SizeFigure};
 
-#[derive(Clone, Debug)]
-pub(crate) struct FigureState {
-    pub face: crate::weld_panel::Face,
-    pub blend_toes: bool,
-    pub side: usize,
-    pub both_sides: bool,
-    pub partial: bool,
-    pub root: usize,
-    pub groove: usize,
-    pub advanced: bool,
-    pub tack_mode: usize,
-    pub add_fillet: bool,
-    pub by_leg: bool,
-    pub spans: bool,
-    pub span_values: [f64; 3],
-    pub staggered: bool,
-    pub values: std::collections::BTreeMap<&'static str, f64>,
-    pub letters: std::collections::BTreeSet<&'static str>,
-}
-
-impl FigureState {
-    pub fn from_panel(p: &crate::weld_panel::WeldPanelState) -> Self {
-        let s = &p.size;
-        let fields = [
-            ("a", &s.a),
-            ("z", &s.z),
-            ("z1", &s.z1),
-            ("z2", &s.z2),
-            ("h", &s.h),
-            ("s", &s.s),
-            ("d", &s.d),
-            ("w", &s.w),
-            ("t", &s.t),
-            ("l", &s.l),
-            ("e", &s.e),
-            ("n", &s.n),
-            ("o", &p.overlap),
-            ("b", &p.root_gap),
-        ];
-        let letters = fields.iter().filter_map(|(k, v)| (!v.trim().is_empty()).then_some(*k)).collect();
-        let values: std::collections::BTreeMap<_, _> =
-            fields.into_iter().filter_map(|(k, v)| crate::ui_kit::parse_number(v).filter(|v| v.is_finite() && *v >= 0.).map(|v| (k, v))).collect();
-        let span_values = [(&p.span_count, 3.), (&p.span_length, 10.), (&p.span_pitch, 40.)]
-            .map(|(text, fallback)| crate::ui_kit::parse_number(text).filter(|v| *v > 0.).unwrap_or(fallback));
-        Self {
-            face: p.face,
-            blend_toes: p.blend_toes,
-            side: p.side,
-            both_sides: p.both_sides,
-            spans: p.spans,
-            span_values,
-            staggered: p.staggered,
-            partial: p.partial_penetration,
-            root: p.root,
-            groove: p.groove,
-            advanced: p.advanced_open,
-            tack_mode: p.tack_mode,
-            add_fillet: p.add_fillet,
-            by_leg: p.size_by_leg,
-            values,
-            letters,
-        }
+pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
+    let s = &p.size;
+    let fields = [
+        ("a", &s.a),
+        ("z", &s.z),
+        ("z1", &s.z1),
+        ("z2", &s.z2),
+        ("h", &s.h),
+        ("s", &s.s),
+        ("d", &s.d),
+        ("w", &s.w),
+        ("t", &s.t),
+        ("l", &s.l),
+        ("e", &s.e),
+        ("n", &s.n),
+        ("o", &p.overlap),
+        ("b", &p.root_gap),
+    ];
+    let letters = fields.iter().filter_map(|(k, v)| (!v.trim().is_empty()).then_some(*k)).collect();
+    let values: std::collections::BTreeMap<_, _> =
+        fields.into_iter().filter_map(|(k, v)| crate::ui_kit::parse_number(v).filter(|v| v.is_finite() && *v >= 0.).map(|v| (k, v))).collect();
+    let span_values = [(&p.span_count, 3.), (&p.span_length, 10.), (&p.span_pitch, 40.)]
+        .map(|(text, fallback)| crate::ui_kit::parse_number(text).filter(|v| *v > 0.).unwrap_or(fallback));
+    FigureState {
+        face: p.face,
+        blend_toes: p.blend_toes,
+        side: p.side,
+        both_sides: p.both_sides,
+        spans: p.spans,
+        span_values,
+        staggered: p.staggered,
+        partial: p.partial_penetration,
+        root: p.root,
+        groove: p.groove,
+        advanced: p.advanced_open,
+        tack_mode: p.tack_mode,
+        add_fillet: p.add_fillet,
+        by_leg: p.size_by_leg,
+        values,
+        letters,
     }
 }
 

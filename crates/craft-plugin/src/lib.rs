@@ -408,6 +408,11 @@ pub trait PluginHost {
     /// Host-side notification of importer preparation and conversion. Not a guest capability.
     fn importer_stage(&mut self, _plugin: &str, _preparing: bool) {}
 
+    /// What a command entry that finished used of its budgets. Called once, after the entry
+    /// returned valid JSON and before the transaction commits. Not a guest capability; hosts
+    /// that do not report it need not implement it.
+    fn run_usage(&mut self, _usage: RunUsage) {}
+
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
         Err(HostError::InteractiveRequired { entry: entry.into() })
@@ -592,6 +597,29 @@ impl HostLimits {
     }
 }
 
+/// What one finished run used of its budgets, each beside the limit the run had.
+/// Every budget of `runtime.limits` has its pair of figures here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct RunUsage {
+    /// Fuel the guest's code used.
+    pub fuel_consumed: u64,
+    /// The run's fuel budget (`runtime.limits.fuel`, under the user's ceiling).
+    pub fuel_limit: u64,
+    /// Host calls the guest made.
+    pub host_calls: u64,
+    /// The run's host-call budget.
+    pub host_calls_limit: u64,
+    /// The largest size the guest's memory reached, in bytes.
+    pub memory_peak_bytes: u64,
+    /// The run's memory budget (`runtime.limits.memory_mib`), in bytes.
+    pub memory_limit_bytes: u64,
+    /// The time the guest's own code ran, in whole milliseconds. Time inside host calls does
+    /// not count, as for the deadline.
+    pub running_ms: u64,
+    /// The run's deadline for that time, in milliseconds.
+    pub deadline_ms: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -770,6 +798,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether the entry's dialog may preview it: false when the root input schema says
+    /// `"x-solidcraft-preview": false`, for an entry whose result is not in the design (it saves
+    /// a file or a setting), so a preview has nothing to show.
+    pub fn offers_preview(&self) -> bool {
+        self.input_schema.get("x-solidcraft-preview") != Some(&Value::Bool(false))
+    }
     /// Whether this importer claims `path`'s extension (ignoring case).
     pub fn claims(&self, path: &Path) -> bool {
         self.kind == EntryKind::Importer && self.has_extension_of(path)
@@ -1084,6 +1118,9 @@ impl RuntimeManifest {
             {
                 return Err(invalid(format!("{field}.x-solidcraft-field-order"), "must be \"declared\" when present"));
             }
+            if entry.input_schema.get("x-solidcraft-preview").is_some_and(|preview| preview != &Value::Bool(false)) {
+                return Err(invalid(format!("{field}.x-solidcraft-preview"), "must be false when present"));
+            }
             layout::validate(&entry.input_schema, &field)?;
             validate_list_inputs(&entry.input_schema, &field)?;
             directory_read_fields(&entry.input_schema)?;
@@ -1231,7 +1268,7 @@ fn validate_kind(runtime: &RuntimeManifest, entry: &Entry) -> Result<()> {
                 (1..=16).contains(&bytes.len())
                     && bytes.first().copied().is_some_and(is_alnum)
                     && bytes.last().copied().is_some_and(is_alnum)
-                    && bytes.iter().all(|&c| is_alnum(c) || c == b'_')
+                    && bytes.iter().all(|&c| is_alnum(c) || matches!(c, b'_' | b'-'))
             };
             if entry.extensions.is_empty() || entry.extensions.len() > MAX_EXTENSIONS || !entry.extensions.iter().all(|e| valid(e) && seen.insert(e))
             {

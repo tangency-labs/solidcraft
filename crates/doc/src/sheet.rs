@@ -10,8 +10,8 @@
 //! face of its body was made for (`face_names`). The `sheet:` face names designs saved before
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
@@ -838,11 +838,29 @@ pub fn split_sheet_face_name(name: &str) -> Option<(&str, &str)> {
 /// from surfaces (#6748), the model's name for the edge of its body at a free edge of the sheet
 /// (`<face A>|<face B>`, #7990), as every feature's edges are named.
 pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
+    sheet_edge_names_in(st, pts, |_| true)
+}
+
+/// Persistent names of free sheet edges at `pts`, restricted to `body` when named, else preferring
+/// sheets owned by `owner` before any subcomponent within `owner` (#25467). Sheets outside `owner`
+/// (hidden or inactive sibling/parent components) never match.
+pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
+    if let Some(name) = body {
+        return sheet_edge_names_in(st, pts, |s| &s.body == name);
+    }
+    let exact = sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.model_body_component(b) == owner));
+    if exact.iter().any(|n| !n.is_empty()) {
+        return exact;
+    }
+    sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner)))
+}
+
+fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
     pts.iter()
         .map(|p| {
             st.surface_sheets
                 .iter()
-                .filter(|s| !s.unfolded)
+                .filter(|s| !s.unfolded && allowed(s))
                 .find_map(|s| {
                     s.free_edge_at(*p).ok().flatten()?;
                     let b = st.body(&s.body)?;

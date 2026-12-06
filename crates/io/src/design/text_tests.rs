@@ -31,6 +31,7 @@ fn mesh() -> MeshData {
         triangles: vec![0, 1, 2].into(),
         color: Some([0.25, 0.5, 0.75]),
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     }
 }
 

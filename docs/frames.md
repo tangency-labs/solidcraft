@@ -371,7 +371,8 @@ name are its line's, so a crossing elsewhere on that line renames nothing). A pi
 cutting tube is dropped; one that sticks out is kept. With Fit Ends to Earlier Frames, every tube
 also gives way where it overlaps an earlier Frame Member's tube or a copy of one, which never changes; a
 piece split off there that lies wholly past its line's start or end (a corner or a fit inside the earlier
-tube built the member on through it and out) is dropped too, so nothing sticks out of the frame. X is then `<feature id>:<member
+tube built the member on through it and out) is dropped too, so nothing sticks out of the frame, unless every
+piece lies past: then all are kept, as the member is never dropped whole this way. X is then `<feature id>:<member
 id>` for an earlier Frame Member's own tube, so renaming that tube keeps the piece's id, or the body
 name of a Move, Mirror or Pattern copy; the piece's name uses the tube's body name either way.
 None leaves overlaps as they are. Split pieces behave like crossing pieces: their names are pinned

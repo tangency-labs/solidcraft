@@ -1,0 +1,15 @@
+[package]
+name = "solidcraft-ui-intent"
+description = "Toolkit-free descriptions of UI content, host intents and effects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

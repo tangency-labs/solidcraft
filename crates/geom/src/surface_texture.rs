@@ -16,7 +16,7 @@ use std::f64::consts::{PI, TAU};
 
 use serde::{Deserialize, Serialize};
 
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 use crate::paper::Item;
 

@@ -37,7 +37,7 @@
 
 use std::collections::BTreeMap;
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{
     Body, ChannelFill, FillOptions, KernelError, PathSeg, affine, edge_circle, edge_middle, edge_path, fill_channel, revolved_face_section, sweep,
 };

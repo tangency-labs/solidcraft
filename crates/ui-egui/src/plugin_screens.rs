@@ -469,7 +469,7 @@ fn stop(app: &mut SolveApp, plugin: &str, clear: bool) {
 /// but on it, or the window going to the background takes them back and pauses it. Pausing only
 /// pauses: the plugin keeps its state, and a click on the screen (or *title* on Face) goes on
 /// from there. A screen whose plugin failed stops and says why.
-pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context, fresh_input: bool) {
     if app.plugin_screens.ctx.is_none() {
         app.plugin_screens.ctx = Some(ctx.clone());
     }
@@ -487,6 +487,14 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     // had the focus (a test, a remote session) keeps playing.
     let window_focused = ctx.input(|i| i.focused);
     let blurred = std::mem::replace(&mut app.plugin_screens.window_focused, window_focused) && !window_focused;
+    if !fresh_input {
+        if blurred && let Some(run) = app.plugin_screens.runs.iter_mut().find(|run| run.focused) {
+            set_focus(run, false);
+            let title = run.title.clone();
+            app.set_status(say("ui.screen_paused_resume", &title), false);
+        }
+        return;
+    }
     if std::mem::take(&mut app.plugin_screens.deselect) && matches!(app.session.selection.as_slice(), [Sel::Face { .. }]) {
         app.session.selection.clear();
     }

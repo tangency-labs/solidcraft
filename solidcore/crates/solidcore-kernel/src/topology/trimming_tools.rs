@@ -464,38 +464,49 @@ pub struct TrimInput {
 
 /// Model-space trim data, with the original surface retained separately.
 #[derive(Debug)]
-pub(crate) struct TrimCurvesInput {
-    pub(crate) loop_counts: Vec<usize>,
-    pub(crate) curves: Vec<Curve>,
-    pub(crate) orientations: Vec<OrientType>,
-    pub(crate) loop_points: Vec<Point3>,
-    pub(crate) uv_domain: Extent2d,
-    pub(crate) surface_orientation: OrientType,
+pub struct TrimCurvesInput {
+    /// The number of curves in each loop.
+    pub loop_counts: Vec<usize>,
+    /// The trim curves, loop after loop.
+    pub curves: Vec<Curve>,
+    /// Each curve's orientation.
+    pub orientations: Vec<OrientType>,
+    /// A point of each loop.
+    pub loop_points: Vec<Point3>,
+    /// The surface's parameter domain.
+    pub uv_domain: Extent2d,
+    /// The surface's orientation.
+    pub surface_orientation: OrientType,
 }
 
 /// Original surface location after a consuming trim attempt, including errors.
 #[derive(Debug)]
-pub(crate) enum TrimSurfaceLocation {
+pub enum TrimSurfaceLocation {
+    /// The caller still owns the surface.
     Owned(Box<Surface>),
+    /// The surface is installed on this face.
     Installed(FaceId),
+    /// The trim tool destroyed the surface.
     Destroyed,
 }
 
 /// The native trim tool destroys inputs on early errors, but hands ownership to
 /// the face builder after continuity validation. No surface copy is made here.
 #[derive(Debug)]
-pub(crate) struct TrimSurfaceTransfer {
+pub struct TrimSurfaceTransfer {
     transfer: Option<crate::topology::brep::p6::FaceSurfaceTransfer>,
 }
 
 impl TrimSurfaceTransfer {
-    pub(crate) const fn new(surface: Surface) -> Self {
+    /// A transfer that owns `surface`.
+    pub const fn new(surface: Surface) -> Self {
         Self {
             transfer: Some(crate::topology::brep::p6::FaceSurfaceTransfer::new(surface)),
         }
     }
 
-    pub(crate) fn into_location(self) -> Result<TrimSurfaceLocation> {
+    /// Where the surface is now.
+    pub fn into_location(self) -> Result<TrimSurfaceLocation> {
         use crate::topology::brep::p6::FaceSurfaceLocation;
         match self.transfer {
             None => Ok(TrimSurfaceLocation::Destroyed),
@@ -542,7 +553,7 @@ impl TrimSurfaceBackend<'_> {
 /// Uses the native cliff flags: first loop outer, loops not pre-oriented, no seam split.
 /// Non-G1 inputs therefore fail the native early check and are destroyed.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-pub(crate) fn trim_surface_with_model_space_curves_transfer(
+pub fn trim_surface_with_model_space_curves_transfer(
     k: &mut Kernel,
     b: &mut Brep,
     region: Option<RegionId>,
@@ -1535,8 +1546,12 @@ fn curve_within(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<bool> {
 /// its end), `close` the start of the loop's first curve, `found` the nearest end to
 /// `arrive`. The ends at that vertex (within `tol_3d` of `found`) that the loop can go
 /// on from are those of curves it has not used, and `close`; a curve that lies wholly within
-/// `tol_3d` of the vertex (collapsed there) offers only its start, so it is run forwards,
-/// while a closed curve through the vertex offers both ends. Of them it takes the one
+/// `tol_3d` of the vertex (collapsed there) offers only the end nearer to `arrive`
+/// (tie-breaking to its start, #17033), and ends lying strictly closer to that collapsed
+/// curve's far end than to `arrive` (or, right after traversing a collapsed curve, closer to
+/// its start than to `arrive`) are deferred so the loop walks through the collapsed step
+/// instead of skipping it and stranding it as a zero-normal single-curve loop (#25850). A
+/// closed curve through the vertex offers both ends. Of the remaining ends it takes the one
 /// whose leaving tangent comes next round the vertex from the arriving curve's,
 /// counterclockwise about `turn_normal` (unit, one for all the vertices of a call, from
 /// `loops_turn_normal`; zero where the curves lie on one line; tangency-labs/smlib
@@ -1560,31 +1575,100 @@ fn next_round_the_vertex(
     found: usize,
 ) -> Result<usize> {
     // the ends there the loop can go on from
+    let arrive_pt = at(ends, arrive)?;
     let found_pt = at(ends, found)?;
     let mut candidates = Vec::new();
+    // Each unseen collapsed curve at this vertex records `(curve_index, near_pt, far_pt)` when
+    // its nearer end to `arrive_pt` is strictly closer to `arrive_pt` than its farther end.
+    let mut collapsed_ahead: Vec<(usize, Point3, Point3)> = Vec::new();
     for (ii, end) in ends.iter().enumerate() {
         if ii == arrive || end.distance(found_pt) > tol_3d {
             continue;
         }
-        if at(seen, ii / 2)? && ii != close {
+        let curve_idx = ii / 2;
+        if at(seen, curve_idx)? && ii != close {
             continue;
         }
-        // a curve collapsed to this vertex (all of it within `tol_3d` of it) leaves it
-        // only from its start: its end's tangent would run it backwards (#17033). A
-        // closed curve through the vertex has both ends there too but is not collapsed:
-        // both its ends stay candidates.
-        if ii % 2 == 1
-            && at(ends, ii - 1)?.distance(found_pt) <= tol_3d
+        // A curve collapsed to this vertex (all of it within `tol_3d` of `found_pt`) offers
+        // only the end nearer to `arrive_pt` (tie-breaking to its start, #17033), so it runs
+        // forwards from `arrive_pt` rather than backwards. A closed curve through the vertex
+        // has both ends there too but is not collapsed: both its ends stay candidates.
+        let mate = ii ^ 1;
+        let mate_pt = at(ends, mate)?;
+        if !at(seen, curve_idx)?
+            && mate_pt.distance(found_pt) <= tol_3d
             && curve_within(
                 k,
-                curves.get(ii / 2).ok_or_else(|| null("curve index"))?,
+                curves.get(curve_idx).ok_or_else(|| null("curve index"))?,
                 found_pt,
                 tol_3d,
             )?
         {
-            continue;
+            let d_this = end.distance(arrive_pt);
+            let d_mate = mate_pt.distance(arrive_pt);
+            let is_far_end = if ii & 1 == 1 {
+                d_mate <= d_this
+            } else {
+                d_mate < d_this
+            };
+            if is_far_end {
+                continue;
+            }
+            if d_this < d_mate {
+                collapsed_ahead.push((curve_idx, *end, mate_pt));
+            }
         }
         candidates.push(ii);
+    }
+    if candidates.len() >= 2 {
+        // Do not jump past an unseen collapsed curve onto an end sitting at its far side:
+        // skipping a sub-tolerance step strands it as a zero-normal single-curve loop (#25850).
+        // The collapsed curve whose near end minimizes `near_pt.distance(arrive_pt)` can never
+        // satisfy `near_pt_other.distance(arrive_pt) < d_arr`, so `filtered` is always non-empty.
+        if !collapsed_ahead.is_empty() {
+            let mut filtered = Vec::new();
+            for &cand in &candidates {
+                let pt = at(ends, cand)?;
+                let d_arr = pt.distance(arrive_pt);
+                let behind_collapsed = collapsed_ahead.iter().any(|&(ci, near_pt, far_pt)| {
+                    cand >> 1 != ci
+                        && pt.distance(far_pt) < d_arr
+                        && near_pt.distance(arrive_pt) < d_arr
+                });
+                if !behind_collapsed {
+                    filtered.push(cand);
+                }
+            }
+            candidates = filtered;
+        }
+        // Right after traversing a collapsed curve, do not jump back across it (including
+        // prematurely closing onto its own start `close`) when a continuation sits at `arrive_pt`.
+        // `filtered` is empty only when every remaining candidate sits back at `prev_pt` (such as
+        // a 1-curve collapsed loop closing onto `close`, or an open dead-end), in which case
+        // keeping `candidates` lets `order_curves_into_loops` report the open/zero-normal loop.
+        let arrive_curve = arrive >> 1;
+        let prev_pt = at(ends, arrive ^ 1)?;
+        if prev_pt.distance(found_pt) <= tol_3d
+            && curve_within(
+                k,
+                curves
+                    .get(arrive_curve)
+                    .ok_or_else(|| null("curve index"))?,
+                found_pt,
+                tol_3d,
+            )?
+        {
+            let mut filtered = Vec::new();
+            for &cand in &candidates {
+                let pt = at(ends, cand)?;
+                if pt.distance(arrive_pt) <= pt.distance(prev_pt) {
+                    filtered.push(cand);
+                }
+            }
+            if !filtered.is_empty() {
+                candidates = filtered;
+            }
+        }
     }
     if candidates.len() < 2 {
         return Ok(candidates.first().copied().unwrap_or(found));
@@ -3971,6 +4055,95 @@ mod tests {
                 "top {top}: {e}"
             );
         }
+    }
+
+    /// #25850: a closed loop with ~1 um diagonal corner steps (shorter than `tol_3d`) whose
+    /// outward step bends past the continuation's leaving angle. Before, `next_round_the_vertex`
+    /// jumped from the arriving curve directly to the continuation at the step's far end,
+    /// leaving the step orphaned as a collinear single-curve loop (`LoopWithoutNormal`).
+    /// Every cyclic rotation (including starting on the short step), reversed short-step
+    /// orientation, a chain of two consecutive sub-tolerance steps, and two loops touching at a
+    /// corner with a sub-tolerance step on one loop must all order into valid closed loops.
+    #[test]
+    fn issue_25850_outward_sub_tolerance_step_stays_in_loop_for_any_order_and_orientation() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let pi = std::f64::consts::PI;
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let dy = 2.1739e-7;
+        let pts = [
+            [490.8, -pi, 0.0],
+            [490.8, -half_pi, 0.0],
+            [490.55, -half_pi, 0.0],
+            [490.549_999, -half_pi + dy, 0.0],
+            [0.250_001, -half_pi + dy, 0.0],
+            [0.25, -half_pi, 0.0],
+            [0.0, -half_pi, 0.0],
+            [0.0, -pi, 0.0],
+        ];
+        let base: Vec<Curve> = (0..pts.len())
+            .map(|i| line3(pts[i], pts[(i + 1) % pts.len()]))
+            .collect();
+
+        // Every cyclic starting rotation (including starting on either 1 um step) and both
+        // forward and reversed orientations of the two 1 um steps close as one 8-curve loop.
+        for flip_steps in [false, true] {
+            let mut cs = base.clone();
+            if flip_steps {
+                cs[2] = line3(pts[3], pts[2]);
+                cs[4] = line3(pts[5], pts[4]);
+            }
+            for rot in 0..cs.len() {
+                let rotated: Vec<Curve> = (0..cs.len())
+                    .map(|i| cs[(i + rot) % cs.len()].clone())
+                    .collect();
+                let r = order_curves_into_loops(&k, &rotated, tol).unwrap();
+                assert!(r.status().is_ok(), "flip={flip_steps} rot={rot}");
+                assert_eq!(r.loop_counts, vec![8], "flip={flip_steps} rot={rot}");
+                assert!((r.plane_normal.z.abs() - 1.0).abs() < 1e-12);
+            }
+        }
+
+        // A chain of two consecutive sub-tolerance outward steps stays in one loop.
+        let chain_pts = [
+            [10.0, 0.0, 0.0],
+            [10.0, 1.0, 0.0],
+            [5.0, 1.0, 0.0],
+            [4.999_999, 1.0 + 3e-7, 0.0],
+            [4.999_998, 1.0 + 5e-7, 0.0],
+            [0.0, 1.0 + 5e-7, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let chain: Vec<Curve> = (0..chain_pts.len())
+            .map(|i| line3(chain_pts[i], chain_pts[(i + 1) % chain_pts.len()]))
+            .collect();
+        for rot in 0..chain.len() {
+            let rotated: Vec<Curve> = (0..chain.len())
+                .map(|i| chain[(i + rot) % chain.len()].clone())
+                .collect();
+            let r = order_curves_into_loops(&k, &rotated, tol).unwrap();
+            assert!(r.status().is_ok(), "chain rot={rot}");
+            assert_eq!(r.loop_counts, vec![7], "chain rot={rot}");
+        }
+
+        // Two squares touching at the origin where the second square has a 1 um step leaving
+        // from the shared corner still close as two disjoint loops (4 edges and 5 edges).
+        let touching = vec![
+            line3([-10.0, -10.0, 0.0], [0.0, -10.0, 0.0]),
+            line3([0.0, -10.0, 0.0], [0.0, 0.0, 0.0]),
+            line3([0.0, 0.0, 0.0], [-10.0, 0.0, 0.0]),
+            line3([-10.0, 0.0, 0.0], [-10.0, -10.0, 0.0]),
+            line3([0.0, 0.0, 0.0], [1e-6, 2e-7, 0.0]),
+            line3([1e-6, 2e-7, 0.0], [10.0, 2e-7, 0.0]),
+            line3([10.0, 2e-7, 0.0], [10.0, 10.0, 0.0]),
+            line3([10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+            line3([0.0, 10.0, 0.0], [0.0, 0.0, 0.0]),
+        ];
+        let r = order_curves_into_loops(&k, &touching, tol).unwrap();
+        assert!(r.status().is_ok());
+        let mut counts = r.loop_counts.clone();
+        counts.sort_unstable();
+        assert_eq!(counts, vec![4, 5], "counts={:?}", r.loop_counts);
     }
 
     #[test]

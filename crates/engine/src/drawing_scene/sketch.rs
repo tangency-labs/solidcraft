@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::drawing::SolvedSheetSketch;
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_view::ViewFrame;

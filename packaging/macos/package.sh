@@ -11,9 +11,9 @@
 #        packaging/macos/package.sh --build-only <rust-target>
 #
 # --build-only builds just that target (aarch64-apple-darwin or x86_64-apple-darwin) and stops,
-# so the release workflow can build the two halves of the universal binary on separate runners;
-# a later `--arch universal --skip-build` run joins the binaries it finds under
-# $CARGO_TARGET_DIR/<target>/release/ and packages them.
+# so the release workflow can build each architecture on its own runner; a later
+# `--arch <arch> --skip-build` run (or `--arch universal`, which joins both) packages the binaries it
+# finds under $CARGO_TARGET_DIR/<target>/release/.
 #
 # Signing: with --sign, MACOS_SIGN_IDENTITY (a "Developer ID Application: ..." name or its SHA-1
 # hash, found in the keychain) signs the app, the CLI and the DMG with the hardened runtime and a
@@ -100,7 +100,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --arch) ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    --build-only) BUILD_ONLY="$2"; shift 2 ;;
+    --build-only)
+      BUILD_ONLY="${2:-}"
+      if [ -z "$BUILD_ONLY" ]; then echo "--build-only needs a target" >&2; exit 2; fi
+      shift 2 ;;
     --sign) SIGN=1; shift ;;
     -h | --help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -186,6 +189,8 @@ EXTENSIONS=(thumbnail preview)
 for bin in solidcraft solidcraft-cli solidcraft-cli-bundle solidcraft-thumbnail-extension solidcraft-preview-extension; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
+  # lipo skips a missing input without an error, which would ship a one-architecture universal app.
+  for i in "${inputs[@]}"; do test -s "$i" || { echo "missing $i" >&2; exit 1; }; done
   lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
   lipo -info "$WORK/bin/$bin"
 done
@@ -211,6 +216,10 @@ cp "$WORK/bin/solidcraft-cli-bundle" "$APP/Contents/MacOS/solidcraft-cli"
 # Keep compiled resources so packaging also works on runners with older Xcode versions.
 cp "$ROOT/assets/icons/app/macos/exports/Assets.car" "$APP/Contents/Resources/Assets.car"
 cp "$ROOT/assets/icons/app/macos/exports/icon.icns" "$APP/Contents/Resources/SolidCraft.icns"
+# The file types' document icons (CFBundleTypeIconFile and UTTypeIconFile in Info.plist).
+for kind in part:Part assembly:Assembly drawing:Drawing drawing-template:DrawingTemplate; do
+  cp "$ROOT/assets/icons/documents/macos/exports/${kind%%:*}.icns" "$APP/Contents/Resources/${kind#*:}.icns"
+done
 # The crash symbol indexes, one per architecture, beside the stripped app (docs/crash-reports.md).
 if [ "$ARCH" = universal ]; then archs=(aarch64 x86_64); else archs=("$(arch_of "${TARGETS[0]}")"); fi
 for arch in "${archs[@]}"; do

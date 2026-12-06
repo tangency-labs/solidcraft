@@ -8,6 +8,11 @@
 //! `Width: 85 mm`, a length in the design's units, an angle in degrees (`30°`), or a mass in
 //! kilograms, up to three decimals without trailing zeros. `number(Width)` is the number alone (`85`) and
 //! `number(Width, 2)` gives it two decimals (`85.00`).
+//!
+//! A text parameter can be built the same way (#26038): typed as a words expression that reads a
+//! parameter and quotes its texts or shows a number with `number()` (`'STRIP-' + number(k, 0)`),
+//! it keeps that expression and reads what it comes to now, so it follows `k`. Any other input, a
+//! bare name included, is a text as typed, as before.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +34,9 @@ pub struct TextParam {
     pub text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
+    /// `text` is a words expression built from parameters ([`is_built`]), not the text itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub built: bool,
 }
 
 /// Is `unit` the text unit, ignoring ASCII case and surrounding whitespace?
@@ -52,6 +60,39 @@ pub fn unquote(s: &str) -> String {
         }
     }
     t.to_string()
+}
+
+/// A text parameter's text as a parameters export writes it (#26038): a text as typed that reads
+/// like one built from parameters (`"A" + k`) as one quoted text with its quotes doubled, so an
+/// import gives back the same text instead of building it; anything else as it is.
+pub fn exported(text: &str, built: bool) -> String {
+    if built || !is_built(text) {
+        return text.to_string();
+    }
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Whether a text parameter's input is a words expression built from parameters rather than a
+/// text as typed: it reads a parameter, and it quotes a text or shows a number with `number()`
+/// (`'STRIP-' + k`, `'STRIP-' + number(k, 0)`, `Label + '-L'`, `number(k)`). A bare name (`Label`),
+/// one quoted text and anything that is not a words expression (`STRIP-4`) stay texts as typed.
+pub fn is_built(s: &str) -> bool {
+    let Ok(terms) = terms(s.trim()) else { return false };
+    let reads = terms.iter().any(|(t, _, _)| !matches!(t, Term::Text(_)));
+    let marked = terms.iter().any(|(t, _, _)| matches!(t, Term::Text(_) | Term::Number { .. } | Term::NumberExpr { .. }));
+    reads && marked
+}
+
+/// Most built text parameters one evaluation reads, counting a text read twice twice: built texts
+/// that read each other many times over are refused instead of taking ever longer.
+const MAX_BUILT_READS: usize = 256;
+
+/// The built text parameters an evaluation is reading through (to name a circle) and how many it
+/// has read.
+#[derive(Default)]
+struct Reads {
+    path: std::cell::Cell<Vec<String>>,
+    count: std::cell::Cell<usize>,
 }
 
 enum Term {
@@ -341,6 +382,44 @@ impl Document {
 
     /// The words a words expression comes to in this design, number parameters from `vals`.
     pub fn eval_words(&self, e: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
+        self.eval_words_in(e, vals, &Reads::default())
+    }
+
+    /// What text parameter `name` reads now: its text, or what the words expression of a text
+    /// built from parameters comes to, number parameters from `vals`.
+    pub fn text_value(&self, name: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
+        self.text_value_in(name, vals, &Reads::default())
+    }
+
+    fn text_value_in(&self, name: &str, vals: &BTreeMap<String, Value>, reads: &Reads) -> Result<String> {
+        let Some(p) = self.text_param(name) else { return Err(DocError::Expr(format!("unknown text parameter `{name}`"))) };
+        if !p.built {
+            return Ok(p.text.clone());
+        }
+        let mut path = reads.path.take();
+        let refused = if let Some(at) = path.iter().position(|n| n == name) {
+            let circle: Vec<&str> = path.get(at..).unwrap_or_default().iter().map(String::as_str).chain([name]).collect();
+            Some(format!("text parameters are built from each other in a circle: {}", circle.join(" → ")))
+        } else if reads.count.get() >= MAX_BUILT_READS {
+            Some(format!("text parameters read each other more than {MAX_BUILT_READS} times"))
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            reads.path.set(path);
+            return Err(DocError::Expr(why));
+        }
+        reads.count.set(reads.count.get() + 1);
+        path.push(name.to_string());
+        reads.path.set(path);
+        let words = self.eval_words_in(&p.text, vals, reads);
+        let mut path = reads.path.take();
+        path.pop();
+        reads.path.set(path);
+        words
+    }
+
+    fn eval_words_in(&self, e: &str, vals: &BTreeMap<String, Value>, reads: &Reads) -> Result<String> {
         let number = |expr: &str, show: Show| {
             let value = crate::expr::eval_with(expr, &|n| {
                 if self.text_param(n).is_some() {
@@ -355,7 +434,7 @@ impl Document {
             e,
             &|n, show| match (self.text_param(n), vals.get(n)) {
                 (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
-                (Some(p), _) => Ok(p.text.clone()),
+                (Some(_), _) => self.text_value_in(n, vals, reads),
                 (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
                 (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
                 (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
@@ -375,9 +454,11 @@ impl Document {
         if comment.is_some_and(|c| c.len() > 4096) {
             return Err(DocError::Invalid("comment too long".into()));
         }
-        let text = unquote(text);
+        let built = is_built(text);
+        let text = if built { text.trim().to_string() } else { unquote(text) };
         if let Some(p) = self.text_params.iter_mut().find(|p| p.name == name) {
             p.text = text;
+            p.built = built;
             if let Some(c) = comment {
                 p.comment = c.to_string();
             }
@@ -389,7 +470,7 @@ impl Document {
         if self.params.len() + self.text_params.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
-        self.text_params.push(TextParam { name: name.to_string(), text, comment: comment.unwrap_or_default().to_string() });
+        self.text_params.push(TextParam { name: name.to_string(), text, comment: comment.unwrap_or_default().to_string(), built });
         Ok(())
     }
 
@@ -477,6 +558,77 @@ mod tests {
         assert_eq!(rename_reference("number(Width, 1) + Width + 'Width'", "Width", "W"), "number(W, 1) + W + 'Width'");
         assert_eq!(show_number(Value::length(-0.0001), "mm", Show::Named).unwrap(), "0 mm");
         assert!(show_number(Value::num(f64::NAN), "mm", Show::Named).is_err());
+    }
+
+    /// #26038: `parameters.change` with several names reads each changed built text with that batch's
+    /// numbers: a text naming nothing, or two built from each other, is refused and changes nothing,
+    /// and a count changed together with a text built from it is seen.
+    #[test]
+    fn a_batch_change_refuses_a_text_that_cannot_be_read_and_sees_its_own_numbers() {
+        let mut doc = Document::new("Batch texts");
+        doc.add_user_param("k", "4", None, None).unwrap();
+        doc.set_text_param("code", "'STRIP-' + number(k, 0)", None).unwrap();
+        doc.set_text_param("other", "B", None).unwrap();
+        let change = |doc: &mut Document, list: &[(&str, &str)]| {
+            doc.change_params_atomic(&list.iter().map(|(n, e)| (n.to_string(), e.to_string())).collect::<Vec<_>>())
+        };
+        let before = doc.clone();
+        let unknown = change(&mut doc, &[("code", "'STRIP-' + nosuch")]).unwrap_err().to_string();
+        assert!(unknown.contains("`code`") && unknown.contains("nosuch"), "{unknown}");
+        let circle = change(&mut doc, &[("code", "other + '-A'"), ("other", "code + '-B'")]).unwrap_err().to_string();
+        assert!(circle.contains("circle"), "{circle}");
+        assert_eq!(doc.text_param("code").unwrap().text, before.text_param("code").unwrap().text);
+        assert_eq!(doc.text_param("other").unwrap().text, "B");
+        assert!(!doc.text_param("other").unwrap().built);
+        change(&mut doc, &[("k", "12"), ("code", "'S-' + number(k, 0)")]).unwrap();
+        let (vals, _) = doc.param_values();
+        assert_eq!(doc.text_value("code", &vals).unwrap(), "S-12");
+    }
+
+    /// #26038: a text parameter typed as a words expression that reads a parameter is built from
+    /// it and follows it, `number()` with `if()` and the comparisons included; any other input
+    /// stays a text as typed. A name it can't read and a circle are errors, not a crash or a hang.
+    #[test]
+    fn a_text_parameter_built_from_a_number_parameter_follows_it() {
+        for built in ["'STRIP-' + k", "\"STRIP-\" + k", "'STRIP-' + number(k, 0)", "number(k)", "Label + '-L'"] {
+            assert!(is_built(built), "{built}");
+        }
+        assert!(is_built("'S' + number(if(gt(k, 9), k, 0), 0)"));
+        for typed in ["STRIP-4", "k", "'STRIP-4'", "'a' + 'b'", "concat(\"STRIP-\", k)", "M6 + washer", "a = b", ""] {
+            assert!(!is_built(typed), "{typed}");
+        }
+        let count = |k: &str| crate::expr::eval_params(&[crate::expr::ParamDef { name: "k".into(), expr: k.into(), unit: String::new() }], 1.0);
+        let (vals, errors) = count("4");
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut doc = Document::new("Built texts");
+        doc.set_text_param("code", " \"STRIP-\" + number(k, 0) ", None).unwrap();
+        doc.set_text_param("label", "code + '-L'", None).unwrap();
+        doc.set_text_param("plain", "STRIP-4", None).unwrap();
+        doc.set_text_param("big", "'S' + number(if(gt(k, 9), k, 0), 0)", None).unwrap();
+        let code = doc.text_param("code").unwrap();
+        assert!(code.built && !doc.text_param("plain").unwrap().built);
+        assert_eq!(code.text, "\"STRIP-\" + number(k, 0)", "kept as typed, without the spaces round it");
+        assert_eq!(doc.text_value("code", &vals).unwrap(), "STRIP-4");
+        assert_eq!(doc.text_value("label", &vals).unwrap(), "STRIP-4-L");
+        assert_eq!(doc.text_value("big", &vals).unwrap(), "S0");
+        assert_eq!(doc.eval_words("label + '/' + plain", &vals).unwrap(), "STRIP-4-L/STRIP-4");
+        let (vals, _) = count("12");
+        assert_eq!(doc.text_value("code", &vals).unwrap(), "STRIP-12");
+        assert_eq!(doc.text_value("label", &vals).unwrap(), "STRIP-12-L");
+        assert_eq!(doc.text_value("big", &vals).unwrap(), "S12");
+        // Typed again as a text, it is a text again.
+        doc.set_text_param("code", "'STRIP-9'", None).unwrap();
+        assert!(!doc.text_param("code").unwrap().built);
+        assert_eq!(doc.text_value("code", &vals).unwrap(), "STRIP-9");
+        doc.set_text_param("code", "'x' + nope", None).unwrap();
+        assert!(doc.text_value("code", &vals).unwrap_err().to_string().contains("nope"));
+        doc.set_text_param("code", "'x' + label", None).unwrap();
+        let e = doc.text_value("label", &vals).unwrap_err().to_string();
+        assert!(e.contains("circle: label → code → label"), "{e}");
+        // Saved with its flag, and read back built.
+        let reopened = Document::from_json(&doc.to_json()).unwrap();
+        assert!(reopened.text_param("big").unwrap().built && !reopened.text_param("plain").unwrap().built);
+        assert_eq!(reopened.text_value("big", &vals).unwrap(), "S12");
     }
 
     /// A number expression inside `number()`: the words show its value, hostile input is refused.

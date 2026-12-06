@@ -160,7 +160,7 @@ use std::fmt::Write as _;
 
 use goldens::case::repo_root;
 use goldens::units::{nurbs_b_spline_surface_n_lib_p2 as nlib, topology_brep_p1 as bp1};
-use goldens::{golden, registry, CaseContext, Output};
+use goldens::{golden, golden_format1, registry, CaseContext, Output};
 use serde_json::Value;
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::tol::is_zero;
@@ -1515,7 +1515,8 @@ fn moved_cone_rows_are_proven() {
             let new = unit.run_rust(&case).unwrap();
             let floors = unit.abs_floors();
             let enc = golden::encode(&case.name, &new);
-            let d = golden::diff(&row.new, &enc, floors);
+            let d =
+                golden_format1::diff(&row.new, &golden_format1::encode(&case.name, &new), floors);
             assert!(
                 d.is_none(),
                 "{} {}: re-run is not the inventory's new line: {d:?}",
@@ -1531,7 +1532,8 @@ fn moved_cone_rows_are_proven() {
             );
             let ov = &old_out[&(unit.id().to_owned(), case.name.clone())];
             let old = old_output(&new, &row.old, ov);
-            let d = golden::diff(&row.old, &golden::encode(&case.name, &old), floors);
+            let d =
+                golden_format1::diff(&row.old, &golden_format1::encode(&case.name, &old), floors);
             assert!(
                 d.is_none(),
                 "{} {}: old outputs are not the inventory's old line: {d:?}",

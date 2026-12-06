@@ -83,7 +83,7 @@ use super::{
     round_jets, row_middle, second, smax, smax_usize, smin, Bern, Face, FaceKind, Fill, FillStats,
     Hom, Net, Refusal, Round, RoundJets, Tensor, GW, GX, HOM_ZERO,
 };
-use crate::blend::fillet_exact::{
+use crate::blend::fillet_exact::class::{
     classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
 };
 use crate::error::blend::CornerStep;
@@ -2027,7 +2027,14 @@ pub(super) fn graph_g1_curved(
                 free,
             )?;
             let sp = el(&signs, p)?;
-            rows.add_patch(&theta, sp, scale, 1.0e-12 * strict.factor * scale, pc0, pcf)?;
+            rows.add_patch(
+                &theta,
+                sp,
+                scale,
+                1.0e-12 * strict.factor * scale,
+                pc0,
+                &pcf,
+            )?;
         }
         stats.solves += 1;
         stats.curved_degrees += 1;

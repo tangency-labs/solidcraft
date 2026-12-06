@@ -1,5 +1,8 @@
 use super::*;
 use crate::scenario::{self, Harness, handle_at, rect_of};
+use crate::tool_form::shaft_figure::{circle_points, place};
+use egui::{Rect, Shape, pos2, vec2};
+use solidcraft_engine::cmd::SplineCircle;
 
 /// The dialog's values, as the open dialog holds them.
 fn spline(h: &mut Harness) -> &mut Spline {

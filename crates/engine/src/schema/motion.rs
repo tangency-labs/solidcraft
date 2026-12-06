@@ -1123,8 +1123,8 @@ pub struct ExplodeMoveInfo {
     pub translate: [f64; 3],
 }
 
-impl From<&(u64, solidcore_record::Vec3)> for ExplodeMoveInfo {
-    fn from((occurrence, t): &(u64, solidcore_record::Vec3)) -> Self {
+impl From<&(u64, cad_values::Vec3)> for ExplodeMoveInfo {
+    fn from((occurrence, t): &(u64, cad_values::Vec3)) -> Self {
         ExplodeMoveInfo { occurrence: *occurrence, translate: [t.x, t.y, t.z] }
     }
 }

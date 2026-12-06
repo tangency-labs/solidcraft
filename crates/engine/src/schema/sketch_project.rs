@@ -262,9 +262,9 @@ impl<'de> Deserialize<'de> for IntersectParams {
     }
 }
 
-/// Include model edges, vertices, and other sketches' curves and points in the active sketch as
-/// linked geometry; curves out of the sketch plane are flattened onto it. Takes the references of
-/// `sketch.project`, and always keeps the link. One undo step.
+/// Include model edges, faces, vertices, and other sketches' curves and points in the active
+/// sketch as linked geometry; references off the sketch plane stay in 3D space. Takes the
+/// references of `sketch.project`, and always keeps the link. One undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = refs_required)]
 pub struct Include3dParams {

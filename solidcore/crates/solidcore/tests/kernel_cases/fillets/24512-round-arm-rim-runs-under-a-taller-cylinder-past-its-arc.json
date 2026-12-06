@@ -1,0 +1,341 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 2.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                -0.0,
+                -0.0,
+                -1.0
+              ],
+              "center": [
+                17.406895185529322,
+                48.99999999999988,
+                0.0
+              ],
+              "end": 1.9121340989943298,
+              "radius": 9.999999999999915,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 1.5707963267949077
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 3.141592653589793,
+              "radius": 42.00000000000001,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 1.2294585545954788
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 5.053726752584107,
+              "radius": 42.000000000000014,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 3.141592653589793
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                -0.0,
+                -0.0,
+                -1.0
+              ],
+              "center": [
+                17.406895185529336,
+                -48.99999999999992,
+                0.0
+              ],
+              "end": -1.570796326794909,
+              "radius": 9.999999999999922,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": -1.91213409899433
+            }
+          },
+          {
+            "line": {
+              "end": [
+                60.0,
+                -39.0,
+                0.0
+              ],
+              "start": [
+                17.406895185529212,
+                -39.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                60.0,
+                39.0,
+                0.0
+              ],
+              "start": [
+                60.0,
+                -39.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                17.406895185529212,
+                38.99999999999996,
+                0.0
+              ],
+              "start": [
+                60.0,
+                39.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 3.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 42.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b10"
+      ],
+      "op": "blend_dropping",
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  17.40689518552921,
+                  38.99999999999996,
+                  2.0
+                ],
+                [
+                  14.059415342158205,
+                  39.57692307692308,
+                  2.0
+                ]
+              ],
+              "index": 16
+            },
+            {
+              "at": [
+                [
+                  60.0,
+                  39.0,
+                  2.0
+                ],
+                [
+                  17.40689518552921,
+                  38.99999999999996,
+                  2.0
+                ]
+              ],
+              "index": 3
+            }
+          ],
+          "points": [
+            [
+              15.708479634312313,
+              39.145286172831554,
+              2.0
+            ],
+            [
+              38.703447592764604,
+              38.99999999999998,
+              2.0
+            ]
+          ],
+          "tolerance": 6.6125429364105335
+        },
+        "kind": "round",
+        "sizes": [
+          1.0,
+          1.0
+        ],
+        "turn": "auto"
+      },
+      "outputs": [
+        "b11"
+      ]
+    }
+  ],
+  "case": "24512-round-arm-rim-runs-under-a-taller-cylinder-past-its-arc",
+  "expected": {
+    "body_count": 1,
+    "method": "Arc centre A = (sqrt(303), 49) (|A| = 52 = 42 + 10), T = (42/52) A = (14.059415, 39.576923), J = (sqrt(303), 39). Body: the frame's profile (the disc's back arc, the two R10 arcs, y = +-39 to x = 60 and x = 60) has area 7514.070813026 by Green's theorem over its lines and arcs, so V0 = 2 * 7514.070813026 + 3 * pi * 42^2 = 31653.449948849. The round takes h(d) = 1 - sqrt(2d - d^2) off at plan distance d (0 to 1) from the edge, wherever the plan point is outside the disc x^2 + y^2 < 42^2 (inside it the cylinder's wall carried down keeps the material), and ends flat in the end face x = 60. On the arc, with d = rho - 10 about A and dA = (10 + d) dd dphi, the band is outside the disc for d < d*(phi) = rho_in(phi) - 10, rho_in = -A.e - sqrt((A.e)^2 - (52^2 - 42^2)) where the ray from A enters the disc; the arc's part is the integral over phi from the angle of T (-109.557214 deg) to -90 deg of H(d*(phi)), H(D) = int_0^D h(d) (10 + d) dd in closed form (with y = 1 - d it is P(1) - P(1 - D), P(y) = 11 y - y^2/2 - 11 S(y) + Q(y), S = (y sqrt(1-y^2) + asin y)/2, Q = -(1-y^2)^(3/2)/3), = 0.375622941353 (Gauss-Legendre, 8 x 80 nodes; 4 x 40 agrees to 1e-13). On the line y = 39 the full section (1 - pi/4) over 60 - sqrt(303) is 9.140558519790, less the part under the disc between x = sqrt(303) and Q = (sqrt(320), 38): int [(1 - pi/4) - G(39 - sqrt(42^2 - x^2))] dx = 0.000226001863, G(D) = int_0^D h. Removed 9.515955459281; V = 31643.933993389 mm3. A midpoint sum over (phi, d) on the arc and (x, d) on the line, 1000 x 1000 points each, agrees to 2e-6 mm3, and the same integral gives the volumes the kernel builds for the shapes with the contact line coming out on the arc (r 0.5 here, and the arm with walls y = +-30) to 1e-9.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#24512"
+    ],
+    "tolerance": {
+      "rel": 1e-07
+    },
+    "volume_mm3": 31643.933993389,
+    "what": "Obstacle 1 of #24512, reduced: a cylinder R42 (z 0 to 5) with an arm 2 tall (to x = 60, side walls y = +-39) whose side walls join the cylinder on concave arcs R10, tangent to the cylinder at T and to the wall at J. The r 1 round on the arm's +y top edge chain (the arc T-J and the line y = 39) runs on under the cylinder for 21.97 degrees about the arc's centre, more than the arc's 19.56 degrees, so its contact line comes out from under the cylinder 0.48 mm along the straight edge. The right result keeps r 1 and trims the round along its crease with the cylinder's wall carried on downwards (generic-blend.md 3.4 and 5); today it is refused as running into the material, 'the largest radius that fits is 0.76697'."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "24512-round-arm-rim-runs-under-a-taller-cylinder-past-its-arc.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b11"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#24512"
+  ],
+  "ungraded": [],
+  "what": "Obstacle 1 of #24512, reduced: a cylinder R42 (z 0 to 5) with an arm 2 tall (to x = 60, side walls y = +-39) whose side walls join the cylinder on concave arcs R10, tangent to the cylinder at T and to the wall at J. The r 1 round on the arm's +y top edge chain (the arc T-J and the line y = 39) runs on under the cylinder for 21.97 degrees about the arc's centre, more than the arc's 19.56 degrees, so its contact line comes out from under the cylinder 0.48 mm along the straight edge. The right result keeps r 1 and trims the round along its crease with the cylinder's wall carried on downwards (generic-blend.md 3.4 and 5); today it is refused as running into the material, 'the largest radius that fits is 0.76697'.",
+  "why_not": []
+}

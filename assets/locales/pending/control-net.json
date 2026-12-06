@@ -1,0 +1,58 @@
+{
+  "en": {
+    "cmd.inspect_control_net": "Control Net Analysis",
+    "cmd.model_control_net": "Read Control Net",
+    "help.inspect.control_net": "Draws the control net of B-spline faces: the control points that shape the surface and the lines joining them. Use it to see how a surface is built and where its control points bunch up.",
+    "inspect.hint.control_net": "Control net: click faces",
+    "ui.viewport_status_faces": "{count} faces"
+  },
+  "ar": {
+    "cmd.inspect_control_net": "تحليل شبكة التحكم",
+    "cmd.model_control_net": "قراءة شبكة التحكم",
+    "help.inspect.control_net": "يرسم شبكة التحكم لأوجه B-spline: نقاط التحكم التي تحدد شكل السطح والخطوط التي تصل بينها. استخدمه لترى كيف بُني السطح وأين تتكدس نقاط التحكم.",
+    "inspect.hint.control_net": "شبكة التحكم: انقر الأوجه",
+    "ui.viewport_status_faces": "{count} أوجه"
+  },
+  "de": {
+    "cmd.inspect_control_net": "Kontrollnetzanalyse",
+    "cmd.model_control_net": "Kontrollnetz lesen",
+    "help.inspect.control_net": "Zeichnet das Kontrollnetz von B-Spline-Flächen: die Kontrollpunkte, die die Fläche formen, und die Linien zwischen ihnen. Damit sehen Sie, wie eine Fläche aufgebaut ist und wo sich ihre Kontrollpunkte häufen.",
+    "inspect.hint.control_net": "Kontrollnetz: Flächen anklicken",
+    "ui.viewport_status_faces": "{count} Flächen"
+  },
+  "he": {
+    "cmd.inspect_control_net": "ניתוח רשת בקרה",
+    "cmd.model_control_net": "קריאת רשת בקרה",
+    "help.inspect.control_net": "מצייר את רשת הבקרה של פאות B-spline: נקודות הבקרה שקובעות את צורת המשטח והקווים שמחברים ביניהן. השתמשו בו כדי לראות איך המשטח בנוי והיכן נקודות הבקרה מצטופפות.",
+    "inspect.hint.control_net": "רשת בקרה: לחצו על פאות",
+    "ui.viewport_status_faces": "{count} פאות"
+  },
+  "ja": {
+    "cmd.inspect_control_net": "制御ネット解析",
+    "cmd.model_control_net": "制御ネットを読み取る",
+    "help.inspect.control_net": "B スプライン面の制御ネット（面の形を決める制御点と、それらを結ぶ線）を表示します。面の構成や、制御点が密集している箇所を確認できます。",
+    "inspect.hint.control_net": "制御ネット: 面をクリック",
+    "ui.viewport_status_faces": "{count} 面"
+  },
+  "ko": {
+    "cmd.inspect_control_net": "제어망 분석",
+    "cmd.model_control_net": "제어망 읽기",
+    "help.inspect.control_net": "B-스플라인 면의 제어망, 즉 면의 모양을 정하는 제어점과 그 사이를 잇는 선을 그립니다. 면이 어떻게 구성되어 있고 제어점이 어디에 몰려 있는지 확인할 때 사용합니다.",
+    "inspect.hint.control_net": "제어망: 면 클릭",
+    "ui.viewport_status_faces": "면 {count}개"
+  },
+  "vi": {
+    "cmd.inspect_control_net": "Phân tích lưới điều khiển",
+    "cmd.model_control_net": "Đọc lưới điều khiển",
+    "help.inspect.control_net": "Vẽ lưới điều khiển của các mặt B-spline: các điểm điều khiển tạo nên hình dạng mặt và các đường nối chúng. Dùng để xem mặt được dựng thế nào và các điểm điều khiển dồn lại ở đâu.",
+    "inspect.hint.control_net": "Lưới điều khiển: nhấp vào các mặt",
+    "ui.viewport_status_faces": "{count} mặt"
+  },
+  "zh": {
+    "cmd.inspect_control_net": "控制网分析",
+    "cmd.model_control_net": "读取控制网",
+    "help.inspect.control_net": "绘制 B 样条面的控制网：决定曲面形状的控制点及其连线。用它查看曲面的构成，以及控制点聚集的位置。",
+    "inspect.hint.control_net": "控制网：单击面",
+    "ui.viewport_status_faces": "{count} 个面"
+  }
+}

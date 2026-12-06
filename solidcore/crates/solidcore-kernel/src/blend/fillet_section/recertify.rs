@@ -48,7 +48,7 @@ use super::section::{
     NetForm, StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
 };
 use super::series::Trunc;
-use super::station::{as_b_spline, GnStation, Nurbs, STATION_STEP};
+use super::station::{as_b_spline, GnStation, Nurbs, STATION_ROUNDING_ULPS, STATION_STEP};
 use crate::error::blend::{BlendFailure, SectionInput, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
@@ -280,9 +280,13 @@ fn derivative_bounds(n: &Nurbs) -> (f64, f64) {
 /// - D, the stations: Newton stops after a step of at most `STATION_STEP (1 + |x|)` in each
 ///   foot parameter ([`STATION_STEP`]), which bounds the feet's error in the parameters;
 ///   in space a foot is then within `L_u eta_u + L_v eta_v` of its root, `L` the support's
-///   derivative bounds and `eta = STATION_STEP (1 + max |knot|)`, the worse support; the
-///   jets and the centre are smooth functions of the feet and move with them to first
-///   order;
+///   derivative bounds and `eta = STATION_STEP (1 + max |knot|)`, the worse support; or
+///   (#25627) after a step that moves each foot by at most `STATION_ROUNDING_ULPS` units in
+///   the last place of its coordinates ([`STATION_ROUNDING_ULPS`]), which bounds its error in
+///   space by `STATION_ROUNDING_ULPS * EPSILON * max(1, M_abs)`, `M_abs` the net's largest
+///   coordinate about the origin (the feet lie on the net's boundary rows); D is the larger
+///   of the two; the jets and the centre are smooth functions of the feet and move with
+///   them to first order;
 /// - `gamma_K M`, the rows: each control point of the net is a sum of at most `2 (n + 1)`
 ///   products of the section's coefficients with the jets (or the arc's rows), then a
 ///   Hermite point (two operations), its division by its weight and the weight's scale (two
@@ -291,8 +295,9 @@ fn derivative_bounds(n: &Nurbs) -> (f64, f64) {
 /// - G, the rows' weights: a homogeneous error becomes a Euclidean one divided by the
 ///   weight, at most the net's weight ratio `w_max / w_min` times its size.
 ///
-/// It does not depend on where the round lies. At part scale (a round and knots of tens of
-/// millimetres) it is about 1e-10, the stations' term; the rows' is about 1e-14.
+/// At part scale (a round and knots of tens of millimetres) it is about 1e-10, the stations'
+/// parameter term; the rows' is about 1e-14. Only a round far from the origin, where the
+/// rounding of its coordinates passes that, gets a larger floor.
 ///
 /// # Errors
 ///
@@ -331,6 +336,9 @@ pub fn precision_floor(
         );
         d = d.max(lu * eu + lv * ev);
     }
+    // (a station stopped at the rounding of its feet's coordinates, #25627)
+    let far = points.iter().fold(0.0_f64, |a, p| a.max(p.length()));
+    d = d.max(STATION_ROUNDING_ULPS * f64::EPSILON * far.max(1.0));
     let n = order as usize;
     let floor = g * (d + gamma(2 * (n + 1) + 6) * m);
     if floor.is_finite() {
@@ -598,7 +606,7 @@ pub fn recertify_with_thumbweight(
 /// Those of [`recertify`] other than a net not proved within its bound (a net that is not
 /// one of its definition's stations, the station solves, the certificate); `InvalidInput`
 /// for a bound that is not finite.
-pub(crate) fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<f64>> {
+pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<f64>> {
     let centre = frame_centre(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
     let Some((achieved, _)) = recertify_in_frame(k, &local, ceiling, frame_rounding(pb.net())?)?

@@ -33,8 +33,11 @@ name in the URDF; with `place_meshes` the files are also written where it points
   coordinates, and the decal's image beside it. See [Decals](#decals).
 
 Every path is checked before anything is written, including against the folders an agent may
-use (`allow_paths`). The meshes are written first and the `.urdf` last. If a write fails part
-way, the error names the files already written and the one that failed.
+use (`allow_paths`). On Linux, a sandboxed save picker can give SolidCraft access to just the
+`.urdf` file. If the export needs to put meshes beside that file, it refuses before writing
+anything. Save in Documents or give SolidCraft access to the export folder. The meshes are
+written first and the `.urdf` last. If a write fails part way, the error names the files already
+written and the one that failed.
 
 ## Parameters
 
@@ -175,8 +178,8 @@ the assembly.
 
 1. From `base_link` and the grounded occurrences, it follows the joints outwards.
 2. A group of parts joined to each other but to nothing grounded is fixed where it is by the
-   A side of its first joint, as the solver does when nothing is grounded. A warning says the
-   part is not grounded.
+   A side of its first joint, which is the hold the solver itself gives such a group. A warning
+   says the part is not grounded.
 3. A part no joint reaches is fixed where it is. A nested one hangs on its parent part, so it
    moves with it, as in SolidCraft. A top-level one hangs on `base_link`, with a warning.
 4. A joint that would close a loop is left out, with a warning, since a tree cannot hold it.

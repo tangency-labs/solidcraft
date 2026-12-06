@@ -938,6 +938,89 @@ fn replacement_reports_cancelled_jobs_and_export_explains_cancellation() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// #23754: a `render.export` that names no job takes the selected result, which after a render
+/// that ended without an image is a picture from further back. The reported case wrote the image
+/// of the render two before it, with only the serial inside `frame` to say so, on a script that
+/// makes fabrication pictures. Refused naming the newest job; naming the job meant still exports.
+#[test]
+fn export_with_no_job_names_the_newest_render_that_ended_without_an_image_and_refuses() {
+    let (mut s, host) = session();
+    let older = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job": older})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("unnamed-export-{}.png", older.session));
+    s.execute("render.export", &json!({"job": older, "path": &path})).unwrap();
+    let first = std::fs::read(&path).unwrap();
+    // The newest job completed: this is the case the command has always answered, untouched.
+    s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap();
+
+    let ended = start(&mut s);
+    s.execute("render.cancel", &json!({"job": ended})).unwrap();
+    s.execute("render.status", &json!({"job": ended})).unwrap();
+    let error = s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap_err().to_string();
+    assert!(error.contains("was cancelled") && error.contains(&format!("serial {}", ended.serial)), "{error}");
+    assert!(error.contains("Cancelled"), "{error} the job's own reason is carried, not a new one");
+    assert_eq!(std::fs::read(&path).unwrap(), first, "the older picture is left as it was");
+
+    // Naming the job the caller means is the way out, and writes the bytes it always wrote.
+    s.execute("render.export", &json!({"job": older, "path": &path, "overwrite": true})).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    // And a job that ended without an image answers with its own ending, not an unknown job:
+    // what #23754 saw as `UnknownJob: render job is no longer retained` while `render.status`
+    // returned the same job (fixed for both endings by e563e7f4be; pinned here as reported).
+    let ended_export = s.execute("render.export", &json!({"job": ended, "path": &path, "overwrite": true})).unwrap_err().to_string();
+    assert!(ended_export.contains("Cancelled") && !ended_export.contains("no longer retained"), "{ended_export}");
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+
+    // A render that completes ends the refusal: the newest job now has an image of its own.
+    let completed = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job": completed})).unwrap();
+    s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap();
+}
+
+/// The history is filled in the order live jobs turn terminal, not the order they were submitted:
+/// a job cancelled while still queued enters it ahead of a job that was already running and
+/// completes after it. The newest render is still the cancelled one, so an unnamed export is
+/// refused naming it even though the older job has a fresh image by then (#23754).
+#[test]
+fn a_queued_job_cancelled_while_an_older_one_still_runs_refuses_an_unnamed_export_too() {
+    let (mut s, host) = session();
+    let running = start(&mut s);
+    let queued = start(&mut s);
+    assert!(queued.serial > running.serial, "queued behind it by submission");
+    s.execute("render.cancel", &json!({"job": queued})).unwrap();
+    // A queued job's cancellation reaches the host when it next runs: wait for it rather than
+    // assume it. Whether the cancelled job or the running one reaches the history first is the
+    // ordering this guard must not depend on, and both end in the same answer.
+    let mut ended = false;
+    for _ in 0..1000 {
+        host.pump(4096).unwrap();
+        if s.execute("render.status", &json!({"job": queued})).unwrap()["progress"]["phase"] == "cancelled" {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "a queued job's cancellation was never noticed");
+    // The older job completes afterwards.
+    finish(&host);
+    assert_eq!(s.execute("render.status", &json!({"job": running})).unwrap()["progress"]["phase"], "completed");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("after-queued-cancel-{}.png", running.session));
+    let error = s.execute("render.export", &json!({"path": &path})).unwrap_err().to_string();
+    assert!(
+        error.contains("was cancelled") && error.contains(&format!("serial {}", queued.serial)),
+        "{error} names the newest render, not the one that ended last"
+    );
+    assert!(!path.exists(), "nothing is written while the newest render has no image");
+
+    // The image the older job did make is available to a caller that names it.
+    s.execute("render.export", &json!({"job": running, "path": &path})).unwrap();
+    assert!(path.exists());
+}
+
 #[test]
 fn unsupported_intent_is_rejected_and_export_preserves_existing_files() {
     let (mut s, host) = session();
@@ -4008,4 +4091,66 @@ fn a_saved_cpu_job_over_its_camera_envelope_is_refused_where_the_request_is_chec
     let admitted = s.execute("render.preflight", &json!({"setup":"admitted"})).unwrap();
     assert_eq!(admitted["cpu_budget"], "studio");
     assert!(admitted["resolved"]["warnings"].as_array().unwrap().is_empty());
+}
+
+/// #26679: a CPU raytrace request inside the camera-sample envelope whose per-visit
+/// shading cost pushes estimated work past the profile's limit emits an advisory
+/// warning in `render.preflight` and reports `admission.estimated_work_units`, while
+/// raster requests omit `estimated_work_units`.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn cpu_preflight_warns_when_estimated_work_exceeds_profile_budget() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Plate","body_name":"Plate"})).unwrap();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("solidcraft-preflight-work-{}-{nonce}.hdr", std::process::id()));
+    let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y 2 +X 4\n".to_vec();
+    for _ in 0..8 {
+        bytes.extend_from_slice(&[128, 64, 32, 129]);
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let info = s.execute("render.hdr.inspect", &json!({"path":path})).unwrap();
+    s.execute(
+        "render.settings.capture_hdr",
+        &json!({
+            "name": "HeavyCompact",
+            "path": path,
+            "expected_sha256": info["sha256"],
+            "samples": 64,
+            "set": {
+                "width": 4096,
+                "height": 1024,
+                "job": {"method": "cpu_raytrace", "options": {"budget": "compact", "primary_samples": 4, "shadows": true}}
+            }
+        }),
+    )
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("render.scene", &json!({})).unwrap();
+
+    let checked = s.execute("render.preflight", &json!({"setup": "HeavyCompact"})).unwrap();
+    let estimated = checked["admission"]["estimated_work_units"].as_u64().expect("CPU raytrace estimated_work_units");
+    let max_work = checked["cpu_limits"]["max_work_units"].as_u64().unwrap();
+    assert!(estimated > max_work, "estimated {estimated} should exceed Compact max_work_units {max_work}");
+    let warnings = checked["warnings"].as_array().expect("work warning array");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|text| text.contains("Compact") && text.contains("Studio"))), "{warnings:?}");
+
+    let studio = s
+        .execute(
+            "render.preflight",
+            &json!({
+                "integrator": "raytrace",
+                "settings": {"width": 4096, "height": 1024},
+                "raytrace": {"budget": "studio", "primary_samples": 4, "shadows": true},
+                "environment": {"resource": info["sha256"], "samples": 64}
+            }),
+        )
+        .unwrap();
+    assert_eq!(studio["admission"]["estimated_work_units"].as_u64(), Some(estimated));
+    assert!(estimated <= studio["cpu_limits"]["max_work_units"].as_u64().unwrap());
+    assert!(studio.get("warnings").is_none(), "{studio}");
+
+    let raster = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 64}})).unwrap();
+    assert!(raster["admission"].get("estimated_work_units").is_none());
 }

@@ -320,6 +320,52 @@ pub(super) fn body_edge_lines(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"bodies": bodies, "show": show}))
 }
 
+pub(super) const BODY_TRIANGLE_EDGES_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyTriangleEdgesParams> =
+    crate::schema::TypedContract::new();
+
+/// Draw mesh bodies with or without each side of their triangles as a faint line (set per body,
+/// saved in the design): a mesh being inspected shows its triangles, the others keep their look.
+pub(super) fn body_triangle_edges(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "body.triangle_edges";
+    let bodies: Vec<String> = match (crate::params::str_(p, "body"), p.get("bodies").filter(|v| !v.is_null())) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `body` or `bodies`, not both")),
+        (None, None) => return Err(bad(cmd, "give `body` or `bodies`")),
+        (Some(name), None) => vec![name.to_string()],
+        (None, Some(list)) => {
+            let list = list.as_array().ok_or_else(|| bad(cmd, "`bodies` must be a list of body names"))?;
+            list.iter()
+                .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`bodies` must be a list of body names")))
+                .collect::<Result<_>>()?
+        }
+    };
+    if bodies.is_empty() {
+        return Err(bad(cmd, "`bodies` is empty"));
+    }
+    // One map of the model's bodies: a Select All can send tens of thousands of names.
+    let state = s.model.state();
+    let mesh: std::collections::HashMap<&str, bool> = state.bodies.iter().map(|b| (b.name.as_str(), b.body.is_mesh())).collect();
+    for name in &bodies {
+        match mesh.get(name.as_str()) {
+            None => return Err(bad(cmd, format!("no body `{name}`"))),
+            Some(false) => return Err(bad(cmd, format!("`{name}` is not a mesh body: only a mesh is drawn from triangles"))),
+            Some(true) => {}
+        }
+    }
+    let show = match p.get("show").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`show` must be true or false"))?,
+    };
+    let doc = s.doc_mut();
+    for b in &bodies {
+        if show {
+            doc.triangle_edge_bodies.insert(b.clone());
+        } else {
+            doc.triangle_edge_bodies.remove(b);
+        }
+    }
+    Ok(json!({"bodies": bodies, "show": show}))
+}
+
 pub(super) const PHYSICAL_OVERRIDE_CONTRACT: crate::schema::TypedContract<crate::schema::component::PhysicalOverrideParams> =
     crate::schema::TypedContract::new();
 

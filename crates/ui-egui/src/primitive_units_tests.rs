@@ -404,7 +404,7 @@ fn a_size_switched_between_diameter_and_radius_keeps_its_unit_and_its_text() {
 fn editing_a_coil_reopens_its_dialog_filled_in_and_ok_redefines_it() {
     // #3862: Edit Feature on a coil opens the Coil dialog with every setting it was made with,
     // not the command line; OK changes what was edited and keeps the rest.
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc::{CoilSection, FeatureKind};
     use solidcraft_engine::geom::prelude::*;
     let mut h = design("mm");
@@ -643,7 +643,7 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", "", "10", "3"]),
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
         ("solid.rib", &["2", ""]),
         ("solid.web", &["2", ""]),
         ("solid.emboss", &["1", "", ""]),
@@ -667,7 +667,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("plastic.boss", &["6", "10", "3", "", "", "1", "3", "1"]),
         ("plastic.lip", &["1.5", "2", ""]),
         ("plastic.snap_fit", &["10", "1.5", "5", "1", "2", ""]),
-        ("plastic.rest", &["10", "15", "2", ""]),
+        // Round diameter and rectangular width retain separate drafts across shape changes.
+        ("plastic.rest", &["10", "10", "15", "2", ""]),
         ("joint.create", &["0", "0", "0"]),
         ("joint.gear", &["10", "20"]),
         ("joint.rack_pinion", &["10", ""]),
@@ -955,6 +956,14 @@ fn the_box_dialog_places_the_box_by_its_corner_or_its_centre() {
     type_into(&mut h, "Z", "2 * 5 mm");
     h.frames(2);
     assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["0 mm", "0 mm", "0 mm"]));
+    type_into(&mut h, "X", "50");
+    choose(&mut h, "Placement", "Corner");
+    assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["50", "0 mm", "0 mm"]));
+    choose(&mut h, "Placement", "Corner");
     ok(&mut h);
     let made = bounds(&mut h.app.session);
     assert_near(made[0].0, [10.0, -5.0, 10.0]);
@@ -1069,7 +1078,7 @@ fn the_cylinder_dialog_takes_its_base_point() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     // The box made here overlaps Base, which the window would join or cut (#6901): this test is
@@ -1109,7 +1118,7 @@ fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_reads_in_the_design_unit() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("in");
     h.app.preferences.auto_operation = false;
@@ -1237,7 +1246,7 @@ fn editing_a_sphere_torus_or_cone_shows_its_placement_and_keeps_it() {
 
 #[test]
 fn a_point_picked_in_the_sphere_or_torus_dialog_becomes_its_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Base"})).unwrap();
@@ -1316,7 +1325,7 @@ fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
         h.app.start(cmd);
         h.frames(3);
         assert!(crate::snap_wake::wanted(&h.app), "{cmd}");
-        let point = solidcore_record::Vec3::new(5.0, 7.5, 0.0);
+        let point = cad_values::Vec3::new(5.0, 7.5, 0.0);
         let hit = crate::viewport::Hit::Vertex { body: String::new(), point };
         let sel = h.app.dialog.as_ref().and_then(|d| d.active_input()).and_then(|i| i.accepts(&hit, None, |_, _| false));
         let Some(sel) = sel else { panic!("{cmd}: the snap point is not taken") };

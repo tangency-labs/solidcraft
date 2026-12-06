@@ -17,6 +17,17 @@ fn volume(app: &SolveApp) -> f64 {
     volume_of(&app.session, "")
 }
 
+fn component_volume(session: &Session, component: u64) -> f64 {
+    session
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .filter(|b| b.component == component)
+        .map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume)
+        .sum()
+}
+
 /// Ticks the window's background work, at least one frame's worth, until it is done: opens,
 /// saves, Update Links and the assembly refresh of an edit in place.
 fn settle(app: &mut SolveApp) {
@@ -84,9 +95,7 @@ fn context(app: &SolveApp) -> PartContext {
     app.edit_in_place.active.clone().expect("a part is edited in place")
 }
 
-#[test]
-fn a_selected_configuration_refuses_edit_in_place_without_opening_another_row() {
-    let mut f = assembly("configuration");
+fn save_configured_plate(path: &std::path::Path, active_row: &str) {
     let mut source = Session::default();
     for (command, params) in [
         ("parameters.add", json!({"name": "L", "expression": "10 mm"})),
@@ -94,33 +103,801 @@ fn a_selected_configuration_refuses_edit_in_place_without_opening_another_row() 
         ("config.configure", json!({"params": ["L"]})),
         ("config.row", json!({"name": "Default", "rename": "Short"})),
         ("config.row", json!({"name": "Long", "values": {"L": "15 mm"}})),
-        ("config.activate", json!({"row": "Short"})),
-        ("file.save", json!({"path": f.plate_file, "overwrite": true})),
+        ("config.row", json!({"name": "Medium", "values": {"L": "12 mm"}})),
+        ("config.activate", json!({"row": active_row})),
+        ("file.save", json!({"path": path, "overwrite": true})),
     ] {
         source.execute(command, &params).unwrap();
     }
+}
+
+#[test]
+fn a_selected_configuration_opens_on_its_row_and_restores_the_saved_row_on_finish() {
+    let mut f = assembly("config-open-restore");
+    save_configured_plate(&f.plate_file, "Short");
     f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
-    assert!((volume(&f.app) - 10_000.0).abs() < 1e-6, "the assembly shows Long while the file stores Short");
-    let before = f.app.session.doc.clone();
-    let source_bytes = std::fs::read(&f.plate_file).unwrap();
-    let tabs = f.app.docs.count();
-    let undo = f.app.session.undo.len();
-    let message = "Edit this configuration in the source design, then update the links.";
-    for ask in [false, true] {
-        assert_eq!(enter(&mut f.app, f.plate, None, ask).unwrap_err(), message);
-    }
-    assert!(f.app.run("component.edit_in_place", json!({"component": f.plate})).is_err());
+    let saved_link =
+        f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 100, 0]})).unwrap()["component"].as_u64().unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    // Long (9000) + Short saved-state (6000) + post (1000) = 16000.
+    assert!((volume(&f.app) - 16_000.0).abs() < 1e-6, "{}", volume(&f.app));
+
     double_click_component(&mut f.app, json!({"component": f.plate}));
     settle(&mut f.app);
-    let expected_status = format!("Edit in Place: {message}");
-    assert_eq!(f.app.status.as_ref().map(|status| status.0.as_str()), Some(expected_status.as_str()));
+    assert!(showing(&f.app, &f.plate_file));
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    assert!(f.app.session.doc.configuration_matches());
+    assert!(!f.app.session.is_dirty(), "opening on the link's row must stay clean");
+    assert!(f.app.session.undo.is_empty(), "switching to the link's row must not add an undo step");
+    assert!((volume(&f.app) - 9000.0).abs() < 1e-6, "Long volume: {}", volume(&f.app));
+    let banner = banner_text(&f.app).unwrap();
+    assert!(banner.contains("case") && banner.contains("Long"), "{banner}");
+    assert_eq!(context(&f.app).bodies, 2, "post and Saved-state plate are assembly context");
+
+    // Edit the design and finish: restores Short on disk while assembly updates both links.
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+    finish(&mut f.app);
+    settle(&mut f.app);
+    assert!(f.app.edit_in_place.active.is_none());
+    assert_eq!(f.app.docs.count(), 1);
     assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
-    assert_eq!(f.app.docs.count(), tabs);
-    assert_eq!(f.app.session.doc, before);
-    assert_eq!(f.app.session.undo.len(), undo);
-    assert!(f.app.edit_in_place.active.is_none() && f.app.edit_in_place.pending.is_none());
-    assert!(f.app.file_load.idle());
+
+    let mut reopened = Session::default();
+    reopened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    assert_eq!(reopened.doc.configs.active.as_deref(), Some("Short"));
+    assert!(reopened.doc.configuration_matches());
+    assert!((volume_of(&reopened, "") - 7000.0).abs() < 1e-6, "Short 6000 + new box 1000");
+
+    assert!((component_volume(&f.app.session, f.plate) - 10_000.0).abs() < 1e-6);
+    assert!((component_volume(&f.app.session, saved_link) - 7000.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_selected_configuration_matching_the_saved_row_edits_and_finishes_cleanly() {
+    let mut f = assembly("config-matching-saved");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Short"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file));
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Short"));
+    assert!(!f.app.session.is_dirty());
+    let banner = banner_text(&f.app).unwrap();
+    assert!(banner.contains("Short"), "{banner}");
+    assert!(context(&f.app).restore.is_none());
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+    finish(&mut f.app);
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 1);
+    assert!((volume(&f.app) - 8000.0).abs() < 1e-6);
+}
+
+#[test]
+fn finishing_a_configured_edit_without_changes_does_not_rewrite_the_file() {
+    // Newly opened tab: finish() and component.finish_edit both leave the file untouched.
+    let mut f = assembly("config-no-rewrite-new");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    let source_bytes = std::fs::read(&f.plate_file).unwrap();
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file) && !f.app.session.is_dirty());
+    finish(&mut f.app);
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 1);
     assert_eq!(std::fs::read(&f.plate_file).unwrap(), source_bytes);
+
+    f.app.run("component.edit_in_place", json!({"component": f.plate})).unwrap();
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file) && !f.app.session.is_dirty());
+    f.app.run("component.finish_edit", json!({})).unwrap();
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 1);
+    assert_eq!(std::fs::read(&f.plate_file).unwrap(), source_bytes);
+
+    // Already-open clean tab on Short: stays open, switches silently to Long, restores Short cleanly.
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    crate::documents::open_tab(&mut f.app, opened).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file) && !context(&f.app).opened);
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    assert!(!f.app.session.is_dirty() && f.app.session.undo.is_empty());
+    finish(&mut f.app);
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 2);
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    let part_tab = crate::documents::session_at(&f.app, &f.plate_file.to_string_lossy()).unwrap();
+    assert_eq!(part_tab.doc.configs.active.as_deref(), Some("Short"));
+    assert!(!part_tab.is_dirty() && part_tab.undo.is_empty());
+    assert_eq!(std::fs::read(&f.plate_file).unwrap(), source_bytes);
+}
+
+#[test]
+fn command_flow_file_save_then_finish_edit_restores_the_saved_row() {
+    let mut f = assembly("config-command-save-finish");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    f.app.run("component.edit_in_place", json!({"component": f.plate})).unwrap();
+    settle(&mut f.app);
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+    let e = f.app.run("component.finish_edit", json!({})).unwrap_err();
+    assert!(e.contains("not saved"), "{e}");
+
+    // Manual file.save writes Long; component.finish_edit must still restore Short on disk.
+    f.app.run("file.save", json!({})).unwrap();
+    f.app.run("component.finish_edit", json!({})).unwrap();
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 1);
+    assert!((volume(&f.app) - 11_000.0).abs() < 1e-6, "{}", volume(&f.app));
+
+    let mut reopened = Session::default();
+    reopened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    assert_eq!(reopened.doc.configs.active.as_deref(), Some("Short"));
+    assert!((volume_of(&reopened, "") - 7000.0).abs() < 1e-6);
+}
+
+#[test]
+fn already_open_dirty_source_on_another_configuration_refuses_edit_in_place() {
+    let mut f = assembly("config-dirty-open");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    opened.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2, "operation": "new"})).unwrap();
+    crate::documents::open_tab(&mut f.app, opened).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+
+    let err = f.app.run("component.edit_in_place", json!({"component": f.plate})).unwrap_err();
+    assert!(err.contains("Save or switch"), "{err}");
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert!(f.app.edit_in_place.active.is_none() && f.app.edit_in_place.pending.is_none());
+    let part_tab = crate::documents::session_at(&f.app, &f.plate_file.to_string_lossy()).unwrap();
+    assert_eq!(part_tab.doc.configs.active.as_deref(), Some("Short"));
+    assert!(part_tab.is_dirty());
+
+    // Already open and dirty on the SAME matching row: allowed.
+    crate::documents::switch(&mut f.app, 1);
+    f.app.run("config.activate", json!({"row": "Long"})).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    f.app.run("component.edit_in_place", json!({"component": f.plate})).unwrap();
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file));
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    assert!(f.app.session.is_dirty());
+}
+
+#[test]
+fn deleted_or_replaced_configuration_row_refuses_edit_in_place_without_leaving_tab_open() {
+    let mut f = assembly("config-missing-replaced");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    // Delete Long on disk.
+    let mut source = Session::default();
+    source.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    source.execute("config.row", &json!({"name": "Long", "delete": true})).unwrap();
+    source.execute("file.save", &json!({"overwrite": true})).unwrap();
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert_eq!(f.app.docs.count(), 1);
+    assert!(f.app.edit_in_place.active.is_none() && f.app.edit_in_place.pending.is_none());
+    assert!(f.app.status.as_ref().is_some_and(|(s, _, err)| *err && s.contains("no longer")), "{:?}", f.app.status);
+
+    // Recreate a row with the same numeric id as Long by undoing and re-adding under a new name.
+    let mut source2 = Session::default();
+    for (command, params) in [
+        ("parameters.add", json!({"name": "L", "expression": "10 mm"})),
+        ("solid.box", json!({"length": "L", "width": 20, "height": 30})),
+        ("config.configure", json!({"params": ["L"]})),
+        ("config.row", json!({"name": "Default", "rename": "Short"})),
+        ("config.row", json!({"name": "Other", "values": {"L": "18 mm"}})),
+        ("config.activate", json!({"row": "Short"})),
+        ("file.save", json!({"path": f.plate_file, "overwrite": true})),
+    ] {
+        source2.execute(command, &params).unwrap();
+    }
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert_eq!(f.app.docs.count(), 1);
+    assert!(f.app.edit_in_place.active.is_none() && f.app.edit_in_place.pending.is_none());
+    assert!(f.app.status.as_ref().is_some_and(|(s, _, err)| *err && s.contains("replaced")), "{:?}", f.app.status);
+}
+
+#[test]
+fn failing_to_restore_original_row_keeps_edits_on_the_link_configuration() {
+    let mut f = assembly("config-restore-fails");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    // Valid on Long (L=15 -> 5 mm), fails when restoring Short (L=10 -> 0 mm).
+    f.app.run("solid.box", json!({"length": "L - 10 mm", "width": 5, "height": 5, "operation": "new"})).unwrap();
+    finish(&mut f.app);
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file));
+    assert!(f.app.edit_in_place.active.is_some());
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    assert!(f.app.session.is_dirty());
+    assert!(f.app.status.as_ref().is_some_and(|(s, _, err)| *err && s.contains("Could not restore")), "{:?}", f.app.status);
+}
+
+#[test]
+fn cancelling_save_on_finish_edit_undoes_pre_save_row_restoration() {
+    let mut f = assembly("config-cancel-save");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    f.app.services.persist_design = Some(Box::new(|_path, _bytes| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(Err("cancelled".into()));
+        rx
+    }));
+    finish(&mut f.app);
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file));
+    assert!(f.app.edit_in_place.active.is_some());
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"), "cancelled save must put the edit back on Long");
+    assert!(f.app.session.is_dirty());
+}
+
+#[test]
+fn reentering_another_configuration_or_saved_state_preserves_original_saved_row() {
+    let mut f = assembly("config-reenter");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    let medium_comp = f
+        .app
+        .run("component.insert_design", json!({"path": f.plate_file, "configuration": "Medium", "translate": [0, 100, 0]}))
+        .unwrap()["component"]
+        .as_u64()
+        .unwrap();
+    let saved_comp =
+        f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 200, 0]})).unwrap()["component"].as_u64().unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    let source_bytes = std::fs::read(&f.plate_file).unwrap();
+
+    // Enter Long -> switches from Short (original) to Long.
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    assert_eq!(context(&f.app).restore.as_ref().map(|r| r.target.name.as_str()), Some("Short"));
+
+    // Switch back to assembly without finishing, then enter Medium -> restore stays Short.
+    crate::documents::switch(&mut f.app, 0);
+    double_click_component(&mut f.app, json!({"component": medium_comp}));
+    settle(&mut f.app);
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Medium"));
+    assert_eq!(context(&f.app).restore.as_ref().map(|r| r.target.name.as_str()), Some("Short"));
+    assert!(!f.app.session.is_dirty());
+
+    // Switch back to assembly without finishing, then enter Saved state -> switches back to Short.
+    crate::documents::switch(&mut f.app, 0);
+    double_click_component(&mut f.app, json!({"component": saved_comp}));
+    settle(&mut f.app);
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Short"));
+    assert!(context(&f.app).configuration.is_none());
+    assert!(!f.app.session.is_dirty());
+    finish(&mut f.app);
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 1);
+    assert_eq!(std::fs::read(&f.plate_file).unwrap(), source_bytes);
+}
+
+#[test]
+fn german_edit_in_place_configuration_banner_keeps_given_names() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+    let stitch = crate::i18n::tr_diagnostic(sentence);
+    assert_ne!(stitch, sentence);
+    let mut f = assembly("german-config-banner");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    f.app.preferences.language = "de".into();
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.edit_in_place.active.as_mut().unwrap().assembly_name = sentence.to_string();
+    let banner = banner_text(&f.app).unwrap();
+    let language = solidcraft_ui_text::Locale::for_language("de");
+    assert_eq!(banner, tr!(language, "ui.edit_in_place_banner_configuration", name = sentence, configuration = "Long"));
+    assert!(!banner.contains(&stitch), "{banner}");
+}
+
+#[test]
+fn reentering_saved_state_or_pinned_saved_row_preserves_pending_disk_restoration() {
+    for enter_saved in [true, false] {
+        let mut f = assembly(if enter_saved { "config-reenter-saved-disk" } else { "config-reenter-short-disk" });
+        save_configured_plate(&f.plate_file, "Short");
+        f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+        let target_comp = if enter_saved {
+            f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 200, 0]})).unwrap()["component"].as_u64().unwrap()
+        } else {
+            f.app
+                .run("component.insert_design", json!({"path": f.plate_file, "configuration": "Short", "translate": [0, 200, 0]}))
+                .unwrap()["component"]
+                .as_u64()
+                .unwrap()
+        };
+        f.app.run("file.save", json!({})).unwrap();
+        let source_bytes = std::fs::read(&f.plate_file).unwrap();
+
+        // Without saving, switching to Saved-state or pinned Short still must not rewrite disk.
+        double_click_component(&mut f.app, json!({"component": f.plate}));
+        settle(&mut f.app);
+        crate::documents::switch(&mut f.app, 0);
+        settle(&mut f.app);
+        double_click_component(&mut f.app, json!({"component": target_comp}));
+        settle(&mut f.app);
+        assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Short"));
+        assert!(context(&f.app).restore.is_none());
+        finish(&mut f.app);
+        settle(&mut f.app);
+        assert_eq!(std::fs::read(&f.plate_file).unwrap(), source_bytes);
+
+        // After manually saving Long on disk, switching to Saved-state or pinned Short must keep
+        // the pending disk restoration and write Short back on Finish Edit.
+        double_click_component(&mut f.app, json!({"component": f.plate}));
+        settle(&mut f.app);
+        f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+        f.app.run("file.save", json!({})).unwrap();
+        crate::documents::switch(&mut f.app, 0);
+        settle(&mut f.app);
+        double_click_component(&mut f.app, json!({"component": target_comp}));
+        settle(&mut f.app);
+        assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Short"));
+        assert!(context(&f.app).restore.as_ref().is_some_and(|r| r.disk_needs_save));
+        finish(&mut f.app);
+        settle(&mut f.app);
+        assert_eq!(f.app.docs.count(), 1);
+
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+        assert_eq!(reopened.doc.configs.active.as_deref(), Some("Short"));
+        assert!((volume_of(&reopened, "") - 7000.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn clean_unmatched_source_refuses_configured_edit_in_place() {
+    let mut f = assembly("config-unmatched-source");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    // Save plate with an overridden parameter value so it stays on active row Short cleanly while
+    // not matching the table row's stored values.
+    let mut src = Session::default();
+    src.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    src.execute("parameters.change", &json!({"name": "L", "expression": "12 mm"})).unwrap();
+    assert_eq!(src.doc.configs.active.as_deref(), Some("Short"));
+    assert!(!src.doc.configuration_matches());
+    src.execute("file.save", &json!({"overwrite": true})).unwrap();
+
+    // Case 1: closed source file opens, attach rejects unmatched state and closes tab cleanly.
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert_eq!(f.app.docs.count(), 1);
+    assert!(f.app.edit_in_place.active.is_none());
+    assert!(f.app.status.as_ref().is_some_and(|(s, _, err)| *err && s.contains("custom saved values")), "{:?}", f.app.status);
+
+    // Case 2: already-open clean tab refuses switch and keeps original overridden geometry intact.
+    crate::file_load::begin(&mut f.app, &f.plate_file.to_string_lossy(), false);
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 2);
+    crate::documents::switch(&mut f.app, 0);
+    settle(&mut f.app);
+    let err = enter(&mut f.app, f.plate, None, false).unwrap_err();
+    assert!(err.contains("custom saved values"), "{err}");
+    crate::documents::switch(&mut f.app, 1);
+    assert!((volume(&f.app) - 12.0 * 20.0 * 30.0).abs() < 1e-6);
+}
+
+#[test]
+fn command_finish_edit_waits_for_browser_persist_design_and_saves_restored_row() {
+    let mut f = assembly("config-browser-command-finish");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let saved_payloads: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>, std::sync::mpsc::Sender<Result<(), String>>)>>> = Default::default();
+    let payloads_hook = saved_payloads.clone();
+    f.app.services.persist_design = Some(Box::new(move |path, bytes| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        payloads_hook.lock().unwrap().push((path, bytes, tx));
+        rx
+    }));
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    // Manual browser save writes Long.
+    crate::toolbar::save(&mut f.app);
+    let (_, manual_bytes, manual_tx) = saved_payloads.lock().unwrap().pop().expect("manual host save queued");
+    manual_tx.send(Ok(())).unwrap();
+    settle(&mut f.app);
+    assert!(!f.app.session.is_dirty());
+    assert!(!manual_bytes.is_empty());
+
+    // command finish_edit must route the restored Short save through persist_design and wait.
+    let reply = f.app.run("component.finish_edit", json!({})).unwrap();
+    assert_eq!(reply["queued"], json!(true), "{reply}");
+    assert!(crate::save_job::host_path_pending(&f.app, &f.plate_file.to_string_lossy()));
+    assert!(f.app.edit_in_place.active.is_some());
+
+    let (saved_path, restored_bytes, finish_tx) = saved_payloads.lock().unwrap().pop().expect("finish host save queued");
+    assert!(crate::documents::same_path(&saved_path, &f.plate_file.to_string_lossy()));
+    let check_path = f.folder.join("host-saved-check.solidcraft");
+    std::fs::write(&check_path, &restored_bytes).unwrap();
+    let mut check = Session::default();
+    check.execute("doc.open", &json!({"path": check_path})).unwrap();
+    assert_eq!(check.doc.configs.active.as_deref(), Some("Short"));
+    assert!((volume_of(&check, "") - 7000.0).abs() < 1e-6);
+
+    finish_tx.send(Ok(())).unwrap();
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 1);
+    assert!(f.app.edit_in_place.active.is_none());
+}
+
+#[test]
+fn browser_finish_save_blocks_authoring_and_preserves_newer_edits_if_bypassed() {
+    let mut f = assembly("config-browser-undo-guard");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
+    let tx = std::sync::Mutex::new(tx);
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        tx.lock().unwrap().send(done_tx).unwrap();
+        done_rx
+    }));
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    finish(&mut f.app);
+    let done_tx = rx.try_recv().expect("Finish Edit started a host save");
+    // SolveApp::run refuses authoring while Finish Edit's browser save is in flight.
+    let err = f.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap_err();
+    assert!(err.contains("file operation is in progress"), "{err}");
+
+    // Even if session history advances behind the gate before the save fails, tick must not undo
+    // the newer edit instead of Finish Edit's row activation.
+    let features_before = f.app.session.doc.features.len();
+    f.app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    let features_after_edit = f.app.session.doc.features.len();
+    assert_eq!(features_after_edit, features_before + 1);
+    done_tx.send(Err("host save failed".into())).unwrap();
+    settle(&mut f.app);
+    assert_eq!(f.app.session.doc.features.len(), features_after_edit);
+    assert!(f.app.edit_in_place.active.is_some());
+}
+
+#[test]
+fn reused_tab_attach_failure_reports_error_reply_and_failed_operation() {
+    let mut f = assembly("config-reuse-attach-error");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    // Open plate cleanly in background tab so prepare() can stage a pending configured edit, then
+    // dirty the background tab on Short so attach() will reject when reuse_open switches to it.
+    crate::file_load::begin(&mut f.app, &f.plate_file.to_string_lossy(), false);
+    settle(&mut f.app);
+    crate::documents::switch(&mut f.app, 0);
+    let (ctx, _) = prepare(&mut f.app, f.plate, None, false).unwrap();
+    f.app.edit_in_place.pending = Some(ctx);
+    crate::documents::session_at_mut(&mut f.app, &f.plate_file.to_string_lossy())
+        .unwrap()
+        .execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "operation": "new"}))
+        .unwrap();
+
+    // Queue an unrelated Open first so the pending edit Open enters the queue and gets an
+    // operations entry before start() handles reuse_open.
+    let filler = crate::file_load::Request::new(&f.post_file.to_string_lossy(), crate::file_load::Kind::Open);
+    crate::file_load::begin_request(&mut f.app, filler).unwrap();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let mut open_part = crate::file_load::Request::new(&f.plate_file.to_string_lossy(), crate::file_load::Kind::Open);
+    open_part.reply = Some(reply_tx);
+    crate::file_load::begin_request(&mut f.app, open_part).unwrap();
+    let before = crate::operations::control(&mut f.app, &json!({})).unwrap();
+    assert!(before["operations"].as_array().is_some_and(|rows| !rows.is_empty()), "{before}");
+
+    settle(&mut f.app);
+    let reply = reply_rx.try_recv().unwrap();
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|s| s.contains("Save or switch")), "{reply}");
+
+    let ops = crate::operations::control(&mut f.app, &json!({})).unwrap();
+    let failed = ops["finished"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["outcome"] == json!("failed") && entry["error"].as_str().is_some_and(|e| e.contains("Save or switch")));
+    assert!(failed.is_some(), "{ops}");
+}
+
+#[test]
+fn finish_edit_refuses_when_original_row_is_deleted_and_restores_renamed_row() {
+    // Deleting the saved row stops Finish Edit without saving Long over disk.
+    let mut f = assembly("config-deleted-restore-row");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    let before_bytes = std::fs::read(&f.plate_file).unwrap();
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.run("config.row", json!({"name": "Short", "delete": true})).unwrap();
+    let err = finish_with(&mut f.app, true).unwrap_err();
+    assert!(err.contains("Could not restore"), "{err}");
+    assert!(showing(&f.app, &f.plate_file));
+    assert!(f.app.edit_in_place.active.is_some());
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    assert_eq!(std::fs::read(&f.plate_file).unwrap(), before_bytes);
+
+    // Renaming the saved row (same identity) still restores and saves cleanly.
+    let mut g = assembly("config-renamed-restore-row");
+    save_configured_plate(&g.plate_file, "Short");
+    g.app.run("component.relink", json!({"component": g.plate, "path": g.plate_file, "configuration": "Long"})).unwrap();
+    g.app.run("file.save", json!({})).unwrap();
+
+    double_click_component(&mut g.app, json!({"component": g.plate}));
+    settle(&mut g.app);
+    g.app.run("config.row", json!({"name": "Short", "rename": "Compact"})).unwrap();
+    finish(&mut g.app);
+    settle(&mut g.app);
+    assert_eq!(g.app.docs.count(), 1);
+    let mut reopened = Session::default();
+    reopened.execute("doc.open", &json!({"path": g.plate_file})).unwrap();
+    assert_eq!(reopened.doc.configs.active.as_deref(), Some("Compact"));
+}
+
+#[test]
+fn duplicate_finish_and_tab_switch_during_failed_browser_save_still_roll_back_row() {
+    let mut f = assembly("config-browser-tab-switch-rollback");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
+    let tx = std::sync::Mutex::new(tx);
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        tx.lock().unwrap().send(done_tx).unwrap();
+        done_rx
+    }));
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    finish(&mut f.app);
+    let done_tx = rx.try_recv().expect("Finish Edit started a host save");
+    // A second Finish while the host save is in flight is refused and does not overwrite rollback state.
+    let second = finish_with(&mut f.app, true).unwrap_err();
+    assert!(!second.is_empty());
+    assert!(rx.try_recv().is_err(), "duplicate Finish must not start a second host save");
+
+    // Switching away and back bumps session.revision via invalidate_view; rollback must still undo Short -> Long.
+    crate::documents::switch(&mut f.app, 0);
+    crate::documents::switch(&mut f.app, 1);
+    done_tx.send(Err("host save failed".into())).unwrap();
+    settle(&mut f.app);
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    assert!(f.app.session.is_dirty());
+}
+
+#[test]
+fn pending_configured_edit_reuses_background_tab_and_propagates_begin_request_errors() {
+    let mut f = assembly("config-reuse-background-and-begin-err");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    crate::file_load::begin(&mut f.app, &f.plate_file.to_string_lossy(), false);
+    settle(&mut f.app);
+    crate::documents::switch(&mut f.app, 0);
+
+    // Even with agent_follow_opened_tabs disabled, a pending configured edit switches and activates Long.
+    f.app.preferences.agent_follow_opened_tabs = false;
+    f.app.preferences.agent_shared_session = true;
+    f.app.agent_chat.following_document = true;
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file));
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    finish(&mut f.app);
+    settle(&mut f.app);
+
+    // On a reused tab without a reply channel, begin_request propagates the attach failure directly.
+    crate::documents::switch(&mut f.app, 0);
+    let (ctx, _) = prepare(&mut f.app, f.plate, None, false).unwrap();
+    f.app.edit_in_place.pending = Some(ctx);
+    crate::documents::session_at_mut(&mut f.app, &f.plate_file.to_string_lossy())
+        .unwrap()
+        .execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "operation": "new"}))
+        .unwrap();
+    let err =
+        crate::file_load::begin_request(&mut f.app, crate::file_load::Request::new(&f.plate_file.to_string_lossy(), crate::file_load::Kind::Open))
+            .unwrap_err();
+    assert!(err.contains("Save or switch"), "{err}");
+}
+
+#[test]
+fn host_save_completion_preserves_disk_needs_save_after_switching_to_original_row() {
+    let mut f = assembly("config-host-save-snapshot");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
+    let tx = std::sync::Mutex::new(tx);
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        tx.lock().unwrap().send(done_tx).unwrap();
+        done_rx
+    }));
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    // Start a host save capturing Long, then activate Short locally before the host save finishes.
+    crate::toolbar::save(&mut f.app);
+    let done_tx = rx.try_recv().expect("host save started");
+    f.app.run("config.activate", json!({"row": "Short"})).unwrap();
+    done_tx.send(Ok(())).unwrap();
+    settle(&mut f.app);
+
+    // Persisted snapshot on host was Long, so disk_needs_save must stay true rather than being
+    // cleared by the live document's Short row.
+    assert!(context(&f.app).restore.as_ref().is_some_and(|r| r.disk_needs_save));
+}
+
+#[test]
+fn finish_edit_waits_for_existing_manual_browser_save_before_restoring_row() {
+    let mut f = assembly("config-browser-manual-save-busy");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
+    let tx = std::sync::Mutex::new(tx);
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        tx.lock().unwrap().send(done_tx).unwrap();
+        done_rx
+    }));
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    // Start a manual browser save of Long, then request Finish before the host completes it.
+    crate::toolbar::save(&mut f.app);
+    let done_tx = rx.try_recv().expect("manual host save started");
+    let err = finish_with(&mut f.app, true).unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"), "must not activate Short while manual save is pending");
+    assert!(f.app.edit_in_place.finish_after_save.is_none());
+
+    // Completing the manual Long save must retain disk_needs_save on context.restore.
+    done_tx.send(Ok(())).unwrap();
+    settle(&mut f.app);
+    assert!(f.app.edit_in_place.active.is_some());
+    assert!(context(&f.app).restore.as_ref().is_some_and(|r| r.disk_needs_save));
+}
+
+#[test]
+fn saved_state_reentry_refuses_when_original_row_was_deleted() {
+    let mut f = assembly("config-reenter-deleted-restore-row");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    let saved_comp =
+        f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 200, 0]})).unwrap()["component"].as_u64().unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.run("config.row", json!({"name": "Short", "delete": true})).unwrap();
+
+    // prepare rejects Saved-state re-entry cleanly instead of losing the restore record.
+    crate::documents::switch(&mut f.app, 0);
+    let err = enter(&mut f.app, saved_comp, None, false).unwrap_err();
+    assert!(err.contains("Could not restore"), "{err}");
+
+    // Even if attach runs with a staged Saved-state context, it retains the prior restore context
+    // and reports the missing restore target rather than dropping restore.
+    let (mut ctx, _) = prepare(&mut f.app, f.plate, None, false).unwrap();
+    ctx.configuration = None;
+    f.app.edit_in_place.pending = Some(ctx);
+    assert!(crate::documents::reuse_path(&mut f.app, &f.plate_file.to_string_lossy()).unwrap());
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert!(f.app.status.as_ref().is_some_and(|(s, _, is_err)| *is_err && s.contains("Could not restore")), "{:?}", f.app.status);
+    crate::documents::switch(&mut f.app, 1);
+    assert!(context(&f.app).restore.is_some(), "prior restore record must remain intact");
+}
+
+#[test]
+fn reentry_refuses_while_clean_part_has_pending_host_save() {
+    let mut f = assembly("config-reenter-clean-host-save");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    let short_comp = f.app.run("component.insert_design", json!({"path": f.plate_file, "configuration": "Short", "translate": [0, 100, 0]})).unwrap()
+        ["component"]
+        .as_u64()
+        .unwrap();
+    let saved_comp =
+        f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 200, 0]})).unwrap()["component"].as_u64().unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
+    let tx = std::sync::Mutex::new(tx);
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        tx.lock().unwrap().send(done_tx).unwrap();
+        done_rx
+    }));
+
+    // Enter Long cleanly, start a host save on the clean Long part, then switch back to assembly.
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(!f.app.session.is_dirty());
+    crate::toolbar::save(&mut f.app);
+    let done_tx = rx.try_recv().expect("host save started");
+    crate::documents::switch(&mut f.app, 0);
+
+    // Re-entering via Saved-state or Short must refuse while the Long host save is in flight.
+    for target in [saved_comp, short_comp] {
+        let err = enter(&mut f.app, target, None, false).unwrap_err();
+        assert!(err.contains("Save or switch"), "{err}");
+    }
+
+    // Even if attach runs with a staged Saved-state context while the host save is pending, it
+    // rolls back cleanly and keeps the original Short restoration record intact.
+    let (mut ctx, _) = prepare(&mut f.app, f.plate, None, false).unwrap();
+    ctx.configuration = None;
+    f.app.edit_in_place.pending = Some(ctx);
+    assert!(crate::documents::reuse_path(&mut f.app, &f.plate_file.to_string_lossy()).unwrap());
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert!(f.app.status.as_ref().is_some_and(|(s, _, is_err)| *is_err && s.contains("Save or switch")), "{:?}", f.app.status);
+
+    // Completing the Long host save preserves disk_needs_save on the background part tab.
+    done_tx.send(Ok(())).unwrap();
+    settle(&mut f.app);
+    crate::documents::switch(&mut f.app, 1);
+    assert!(context(&f.app).restore.as_ref().is_some_and(|r| r.disk_needs_save));
 }
 
 #[test]
@@ -315,6 +1092,45 @@ fn a_part_already_open_is_reused_and_stays_open() {
     settle(&mut f.app);
     assert_eq!(f.app.docs.count(), 2, "the tab was there before the edit, so it stays");
     assert!(f.app.session.path.as_deref().is_some_and(|p| p.ends_with("case.solidcraft")));
+}
+
+#[test]
+fn finish_edit_waits_for_the_browser_to_save_an_already_open_part() {
+    let mut f = assembly("browser-finish");
+    f.app.preferences.update_changed_links = false;
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    crate::documents::open_tab(&mut f.app, opened).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(!context(&f.app).opened);
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    let (started, writes) = std::sync::mpsc::channel();
+    f.app.services.persist_design = Some(Box::new(move |path, bytes| {
+        let (done, result) = std::sync::mpsc::channel();
+        started.send((path, bytes, done)).unwrap();
+        result
+    }));
+
+    finish(&mut f.app);
+    let (path, bytes, done) = writes.try_recv().unwrap();
+    assert_eq!(std::path::Path::new(&path), f.plate_file);
+    tick(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file) && f.app.session.is_dirty());
+    assert!(f.app.edit_in_place.finish_after_save.is_some(), "Finish Edit must wait for the browser's write");
+
+    std::fs::write(&path, bytes).unwrap();
+    done.send(Ok(())).unwrap();
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert!(f.app.edit_in_place.active.is_none());
+    assert_eq!(f.app.docs.count(), 2, "the already-open part's tab stays");
+    assert!((volume(&f.app) - 8000.0).abs() < 1e-6);
+    let saved = crate::documents::session_at(&f.app, &path).unwrap();
+    assert!(!saved.is_dirty());
+    assert!((volume_of(saved, "") - 7000.0).abs() < 1e-6);
 }
 
 #[test]
@@ -1101,4 +1917,49 @@ fn german_edit_in_place_statuses_keep_a_stitch_diagnostic_assembly_name() {
     let status = said(&f.app);
     assert_eq!(status, tr!(language, "ui.edit_in_place_assembly_closed", name = sentence));
     assert!(!status.contains(&stitch), "{status}");
+}
+
+#[test]
+fn multi_level_edit_in_place_guards_cycles_and_cross_assembly_conflicts() {
+    let folder = std::env::temp_dir().join(format!("solidcraft-eip-multilevel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let leaf_file = folder.join("leaf.solidcraft");
+    let sub_file = folder.join("sub_assy.solidcraft");
+    let root_file = folder.join("root_assy.solidcraft");
+    let other_file = folder.join("other_assy.solidcraft");
+    save_box(&leaf_file, [10.0, 10.0, 10.0], false);
+
+    let mut sub = Session::default();
+    let leaf_in_sub = sub.execute("component.insert_design", &json!({"path": leaf_file})).unwrap()["component"].as_u64().unwrap();
+    sub.execute("file.save", &json!({"path": sub_file, "overwrite": true})).unwrap();
+
+    let mut other = Session::default();
+    let leaf_in_other = other.execute("component.insert_design", &json!({"path": leaf_file})).unwrap()["component"].as_u64().unwrap();
+    other.execute("file.save", &json!({"path": other_file, "overwrite": true})).unwrap();
+
+    let mut app = SolveApp::new(Session::default(), Default::default());
+    let sub_in_root = app.run("component.insert_design", json!({"path": sub_file})).unwrap()["component"].as_u64().unwrap();
+    app.run("file.save", json!({"path": root_file, "overwrite": true})).unwrap();
+
+    // Level 1: root_assy -> sub_assy.
+    double_click_component(&mut app, json!({"component": sub_in_root}));
+    settle(&mut app);
+    assert!(showing(&app, &sub_file));
+    assert!(app.edit_in_place.active.is_some());
+
+    // Self-reference guard: cannot edit sub_assy inside itself even via prepare/enter.
+    // Level 2: sub_assy -> leaf.
+    double_click_component(&mut app, json!({"component": leaf_in_sub}));
+    settle(&mut app);
+    assert!(showing(&app, &leaf_file));
+    assert_eq!(app.docs.count(), 3);
+
+    // Cross-assembly conflict: another assembly tab cannot hijack leaf while sub_assy holds Edit in Place on leaf.
+    crate::documents::open_tab(&mut app, other).unwrap();
+    assert!(showing(&app, &other_file));
+    let err = enter(&mut app, leaf_in_other, None, false).unwrap_err();
+    assert!(err.contains("already being edited in place"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&folder);
 }

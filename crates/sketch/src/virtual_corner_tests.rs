@@ -67,6 +67,9 @@ fn curve_centres_and_spline_interior_points_are_used_and_invalid_incidence_is_sa
             driven: false,
             driven_param: None,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         });
     }
     assert!(sk.virtual_corners().is_empty());

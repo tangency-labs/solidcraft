@@ -26,7 +26,7 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, Contour, extrude_planar_regions};
 
 use super::*;

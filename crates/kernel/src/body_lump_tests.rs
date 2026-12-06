@@ -358,6 +358,32 @@ fn face_normal_at_answers_through_solidcore() {
     assert_eq!(body.face_normal_at(0, Vec3::new(f64::NAN, 0.0, 0.0)).unwrap(), None);
 }
 
+/// Principal curvatures signed by the outward normal, positive round the material: a cylinder
+/// of radius 5 reads [1/5, 0] on its side and 0 on its caps; a bore of radius 5 cut through a
+/// cube reads [0, -1/5]; a torus R20 r5 about z reads [1/5, 1/25] on its outer side, a saddle
+/// [1/5, -1/15] on its inner side. Off every face: none.
+#[test]
+fn face_principal_curvatures_are_signed_by_the_outward_normal() {
+    let near = |got: Option<[f64; 2]>, want: [f64; 2]| got.is_some_and(|[a, b]| (a - want[0]).abs() < 1e-12 && (b - want[1]).abs() < 1e-12);
+    let at = |body: &Body, p: Vec3| -> Vec<[f64; 2]> {
+        (0..body.record().faces.len()).filter_map(|f| body.face_principal_curvatures_at(f, p).unwrap()).collect()
+    };
+    let rod = crate::cylinder(Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 5.0, 40.0).unwrap();
+    let side = at(&rod, Vec3::new(5.0, 0.0, 0.0));
+    assert!(side.len() == 1 && near(side.first().copied(), [0.2, 0.0]), "{side:?}");
+    let cap = at(&rod, Vec3::new(1.0, 1.0, 20.0));
+    assert!(cap.len() == 1 && near(cap.first().copied(), [0.0, 0.0]), "{cap:?}");
+    let bored = boolean(&cube(10.0), &rod, BoolOp::Cut).unwrap().unwrap();
+    let bore = at(&bored, Vec3::new(0.0, 5.0, 0.0));
+    assert!(bore.len() == 1 && near(bore.first().copied(), [0.0, -0.2]), "{bore:?}");
+    let ring = crate::torus(Vec3::ZERO, 20.0, 5.0).unwrap();
+    let outer = at(&ring, Vec3::new(25.0, 0.0, 0.0));
+    assert!(outer.len() == 1 && near(outer.first().copied(), [0.2, 1.0 / 25.0]), "{outer:?}");
+    let inner = at(&ring, Vec3::new(-15.0, 0.0, 0.0));
+    assert!(inner.len() == 1 && near(inner.first().copied(), [0.2, -1.0 / 15.0]), "{inner:?}");
+    assert!(at(&ring, Vec3::new(26.0, 0.0, 0.0)).is_empty());
+}
+
 /// A ball of radius 5 less everything above z = 3: its sphere faces end at the circle of radius 4
 /// there. The contour seen along (0.8, -0.6, 0), the circle of radius 5 in the plane of x = (0.6, 0.8,
 /// 0) and z, meets that rim where 5 sin t = 3: at asin 0.6 and pi less it, away from the rim's

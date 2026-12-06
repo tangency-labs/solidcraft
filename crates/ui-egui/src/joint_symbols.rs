@@ -128,6 +128,15 @@ fn pair_freedom(a: u64, b: u64, dof: &BTreeMap<u64, usize>, pairs: &BTreeMap<(u6
     pairs.get(&(a, b)).copied().unwrap_or_else(in_the_world)
 }
 
+/// The two parts a joint moves against each other, lowest id first: its sides' occurrences, or,
+/// when both sides are on one occurrence (a joint inside a flexible subassembly, whose parts are
+/// `inside` it), the parts in it (#26333). A part that sits in a subassembly placed more than once
+/// is shared by every copy, so between occurrences the occurrences stand for the parts.
+fn joined(j: &Joint) -> (u64, u64) {
+    let (a, b) = if j.a.occurrence == j.b.occurrence { (j.a.part(), j.b.part()) } else { (j.a.occurrence, j.b.occurrence) };
+    (a.min(b), a.max(b))
+}
+
 /// The joints that draw bright: those that let their parts move against each other. A rigid or
 /// suppressed joint isn't one of them, and nor is a joint between parts the construction has
 /// locked together, however they move as one on the joints further along. That is how it shows
@@ -144,8 +153,7 @@ fn pair_freedom(a: u64, b: u64, dof: &BTreeMap<u64, usize>, pairs: &BTreeMap<(u6
 pub(crate) fn bright_joints(joints: &[Joint], dof: &BTreeMap<u64, usize>, pairs: &BTreeMap<(u64, u64), usize>) -> BTreeSet<u64> {
     let mut stacks: BTreeMap<(u64, u64), Vec<&Joint>> = BTreeMap::new();
     for j in joints.iter().filter(|j| j.kind != JointKind::Rigid && !j.suppressed) {
-        let (a, b) = (j.a.occurrence, j.b.occurrence);
-        stacks.entry((a.min(b), a.max(b))).or_default().push(j);
+        stacks.entry(joined(j)).or_default().push(j);
     }
     let mut bright = BTreeSet::new();
     for ((a, b), stack) in stacks {
@@ -172,7 +180,7 @@ pub(crate) fn drivable_joints(
 ) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for j in joints.iter().filter(|j| j.kind != JointKind::Rigid && !j.suppressed) {
-        let (a, b) = (j.a.occurrence.min(j.b.occurrence), j.a.occurrence.max(j.b.occurrence));
+        let (a, b) = joined(j);
         if a == b {
             continue;
         }

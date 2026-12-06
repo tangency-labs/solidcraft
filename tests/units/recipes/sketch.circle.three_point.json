@@ -1,0 +1,293 @@
+[
+  {
+    "call": {
+      "command": "sketch.circle.three_point",
+      "params": {
+        "p0": [
+          "$V",
+          0
+        ],
+        "p1": [
+          0,
+          0
+        ],
+        "p2": [
+          0,
+          "1 in"
+        ]
+      }
+    },
+    "field": ".p0<SnapPoint>",
+    "read": {
+      "path": "curves.0.center_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.125,
+        "text": 3.175,
+        "unit": 3.175
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.circle.three_point",
+      "params": {
+        "p0": {
+          "at": [
+            "$V",
+            0
+          ]
+        },
+        "p1": [
+          0,
+          0
+        ],
+        "p2": [
+          0,
+          "1 in"
+        ]
+      }
+    },
+    "field": ".p0<SnapPoint>.at",
+    "read": {
+      "path": "curves.0.center_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.125,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.circle.three_point): invalid parameters for `sketch.circle.three_point`: a point must be [x, y], a point id like \"l1.end\", or {at, ref}"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.circle.three_point",
+      "params": {
+        "p0": {
+          "on_edge": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "p1": [
+          0,
+          0
+        ],
+        "p2": [
+          0,
+          "1 in"
+        ]
+      }
+    },
+    "field": ".p0<SnapPoint>.on_edge",
+    "note": "a pick on a box edge; sketch point reading does not scale with the pick",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 3.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.circle.three_point): invalid parameters for `sketch.circle.three_point`: a point must be [x, y], a point id like \"l1.end\", or {at, ref}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.circle.three_point",
+      "params": {
+        "p0": {
+          "vertex": [
+            101.6,
+            "$V",
+            0
+          ]
+        },
+        "p1": [
+          0,
+          0
+        ],
+        "p2": [
+          0,
+          "1 in"
+        ]
+      }
+    },
+    "field": ".p0<SnapPoint>.vertex",
+    "note": "a pick of a box vertex (nearest to the point); reading does not scale",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 2.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.circle.three_point): invalid parameters for `sketch.circle.three_point`: a point must be [x, y], a point id like \"l1.end\", or {at, ref}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.circle.three_point",
+      "params": {
+        "p0": [
+          0,
+          "$V"
+        ],
+        "p1": [
+          0,
+          0
+        ],
+        "p2": [
+          "1 in",
+          0
+        ]
+      }
+    },
+    "field": ".p0<SnapPoint>[]",
+    "read": {
+      "path": "curves.0.center_at.1",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.125,
+        "text": 3.175,
+        "unit": 3.175
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

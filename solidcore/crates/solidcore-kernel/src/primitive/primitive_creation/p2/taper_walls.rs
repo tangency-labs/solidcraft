@@ -126,7 +126,7 @@ pub struct CornerRefusal {
 
 /// One profile curve, as its wall reads it (`sm_DraftWall`).
 #[derive(Debug, Clone, Default)]
-struct Wall {
+pub struct Wall {
     /// An arc of a circle, else a line.
     arc: bool,
     /// A line of no length on the profile: an arc's tangent plane at a corner.

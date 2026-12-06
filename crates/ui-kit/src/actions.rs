@@ -200,8 +200,25 @@ fn icon_button_presentation(
     ink: Option<egui::Color32>,
     presentation: IconPresentation,
 ) -> Response {
+    let id = ui.make_persistent_id(("icon_button", icon, label));
+    icon_button_with_id(ui, id, rect, icon, label, ink, presentation)
+}
+
+pub(super) fn quiet_icon_button_with_id(ui: &mut Ui, id: egui::Id, rect: egui::Rect, icon: &str, label: &str) -> Response {
+    icon_button_with_id(ui, id, rect, icon, label, None, IconPresentation::Quiet)
+}
+
+fn icon_button_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    icon: &str,
+    label: &str,
+    ink: Option<egui::Color32>,
+    presentation: IconPresentation,
+) -> Response {
     let t = Tokens::get();
-    let response = ui.interact(rect, ui.make_persistent_id(("icon_button", icon, label)), egui::Sense::click());
+    let response = ui.interact(rect, id, egui::Sense::click());
     if response.clicked() {
         response.request_focus();
     }
@@ -410,7 +427,7 @@ pub(super) fn draw_footer(
             if stacked {
                 ui.spacing_mut().item_spacing.y = t.space_6;
             }
-            for (label, kind) in footer_labels(ok_label, cancel_label, apply_label.filter(|_| !confirm)) {
+            for (label, kind) in footer_labels(ok_label, cancel_label, apply_label.filter(|_| !confirm && !secondary_left)) {
                 let (mut padding, mut min_width) = action_button_space(look.primary(kind), &t);
                 if stacked {
                     padding = padding.min(inner.width() / 8.0).floor();
@@ -426,7 +443,7 @@ pub(super) fn draw_footer(
     });
     let left_rect = egui::Rect::from_min_max(inner.min, egui::pos2((actions_left - t.space_8).max(inner.left()), inner.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        if let Some(label) = apply_label.filter(|_| confirm) {
+        if let Some(label) = apply_label.filter(|_| confirm || secondary_left) {
             let marked = selected == Some(Action::Apply);
             let tone = if !secondary_left {
                 ButtonTone::Ghost
@@ -792,6 +809,20 @@ pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) 
     response
 }
 
+/// A named icon on the standard button, including its selected and disabled appearances.
+pub(crate) fn named_icon_button(ui: &mut Ui, label: &str, icon: &str, style: Button) -> Response {
+    let response = button(ui, super::fields::leading_icon_text(label), style);
+    let tone = match style {
+        Button::SmallSelected => ButtonTone::Selected,
+        Button::Primary => ButtonTone::Primary,
+        Button::DangerOutlined => ButtonTone::DangerOutlined,
+        _ => ButtonTone::Normal,
+    };
+    let ink = button_appearance(ui, Some(&response), tone).ink;
+    crate::icons::paint_ink(ui.painter(), super::fields::leading_icon_rect(ui, response.rect), icon, ink);
+    response
+}
+
 /// The same button at an existing rectangle, with stable identity and centred native text.
 /// Tokens: shared button colours; caller supplies its token-sized rectangle and optional typography.
 pub fn button_at(ui: &mut Ui, id: &str, rect: egui::Rect, label: impl Into<egui::WidgetText>, options: Button) -> Response {
@@ -843,9 +874,22 @@ pub fn wide_primary_button(ui: &mut Ui, label: &str) -> Response {
     response
 }
 
+/// A secondary action that keeps its half of a paired footer when the primary action is gone.
+/// The empty half keeps a second tap on the old primary action from hitting Cancel.
+pub fn wide_secondary_with_empty_primary(ui: &mut Ui, secondary: &str) -> Response {
+    wide_action_row(ui, secondary, |ui, size| {
+        let _ = ui.allocate_space(size);
+    })
+    .0
+}
+
 /// A full-width row of a secondary action and the primary one, side by side in the order every
 /// dialog footer uses (Cancel left of OK), each half the row: `(secondary, primary)`.
 pub fn wide_secondary_and_primary(ui: &mut Ui, secondary: &str, primary: &str) -> (Response, Response) {
+    wide_action_row(ui, secondary, |ui, size| wide_pair_button(ui, size, primary, ButtonTone::Primary))
+}
+
+fn wide_action_row<R>(ui: &mut Ui, secondary: &str, primary: impl FnOnce(&mut Ui, egui::Vec2) -> R) -> (Response, R) {
     let t = Tokens::get();
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8))
@@ -853,23 +897,24 @@ pub fn wide_secondary_and_primary(ui: &mut Ui, secondary: &str, primary: &str) -
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = t.space_6;
                 let size = vec2(dimension((ui.available_width() - t.space_6) / 2.0), t.form_button_height);
-                let add = |ui: &mut Ui, label: &str, tone: ButtonTone| {
-                    let mut text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
-                    if matches!(tone, ButtonTone::Primary) {
-                        text = text.bold_face();
-                    }
-                    let response = ui.add_sized(size, styled_button(ui, text.into(), tone).corner_radius(t.control_radius));
-                    t.button_bevel(ui, &response, false);
-                    pointer_on_hover(ui, &response);
-                    response
-                };
-                let secondary = add(ui, secondary, ButtonTone::Normal);
-                let primary = add(ui, primary, ButtonTone::Primary);
-                (secondary, primary)
+                let secondary = wide_pair_button(ui, size, secondary, ButtonTone::Normal);
+                (secondary, primary(ui, size))
             })
             .inner
         })
         .inner
+}
+
+fn wide_pair_button(ui: &mut Ui, size: egui::Vec2, label: &str, tone: ButtonTone) -> Response {
+    let t = Tokens::get();
+    let mut text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
+    if matches!(tone, ButtonTone::Primary) {
+        text = text.bold_face();
+    }
+    let response = ui.add_sized(size, styled_button(ui, text.into(), tone).corner_radius(t.control_radius));
+    t.button_bevel(ui, &response, false);
+    pointer_on_hover(ui, &response);
+    response
 }
 
 #[cfg(test)]
@@ -937,7 +982,19 @@ fn compact_button_presentation(ui: &mut Ui, glyph: &str, tooltip: &str, enabled:
                     crate::icons::paint_ink(ui.painter(), icon, "chevron", ink);
                 }
             } else {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(t.font_label), ink);
+                let font = egui::FontId::proportional(t.font_label);
+                let galley = ui.painter().layout_no_wrap(glyph.into(), font.clone(), ink);
+                let bounds = galley.mesh_bounds;
+                if bounds.is_positive() && bounds.is_finite() {
+                    // CENTER_CENTER aligns the font's metrics box, but no bundled face draws the
+                    // star: a system fallback draws it, and its ink rides high inside that box
+                    // (#26755). Centre the ink itself on the button; the horizontal placement
+                    // stays as it was.
+                    let pos = egui::pos2(rect.center().x - galley.rect.width() / 2.0, rect.center().y - bounds.center().y);
+                    ui.painter().galley(pos, galley, ink);
+                } else {
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, font, ink);
+                }
             }
             response.widget_info(|| {
                 if toggle {

@@ -1,0 +1,5 @@
+{
+  "issue": "tangency-labs/solidcraft#24512",
+  "reason": "obstacle 1: the round's contact line stays under the cylinder past the last arc and comes out on the straight edge, whose own solver has no tangent end, so the round is refused as running into the material ('the largest radius that fits is 0.76697'); the right result keeps r 1 and trims it with the cylinder's wall carried down",
+  "fails": "call 5 (blend_dropping) refused: too large: the largest Radius that fits is 0.7669703315613015"
+}

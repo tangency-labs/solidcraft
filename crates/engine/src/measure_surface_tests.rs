@@ -165,11 +165,7 @@ fn a_flat_face_with_an_elliptic_hole_is_the_plate_less_the_exact_ellipse() {
 }
 
 /// The body's own volume is its exact πr²h, not the display mesh's (#9086).
-///
-/// The volume of a body is still measured on a tessellation of it: the exact volume of a
-/// body is measured on its surfaces, which is a follow-up to the faces' own areas.
 #[test]
-#[ignore = "the body's volume still comes from a tessellation: the exact volume of a body is a follow-up (#9086)"]
 fn a_cylinders_volume_is_its_exact_value() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));
@@ -179,11 +175,7 @@ fn a_cylinders_volume_is_its_exact_value() {
 }
 
 /// The body's bounding box is its exact one: the tessellation's runs inside a curve (#9086).
-///
-/// The box of a body is still measured on a tessellation of it: the exact box of a body is
-/// measured on its surfaces, which is a follow-up to the faces' own areas.
 #[test]
-#[ignore = "the body's box still comes from a tessellation: the exact box of a body is a follow-up (#9086)"]
 fn a_cylinders_bounding_box_is_its_exact_one() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [40, 10, 0], "operation": "new"}));

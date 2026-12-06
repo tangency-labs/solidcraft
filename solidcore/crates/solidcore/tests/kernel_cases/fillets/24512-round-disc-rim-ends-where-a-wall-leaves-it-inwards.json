@@ -1,0 +1,248 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 2.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 20.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 3.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 0.6981317007977318,
+              "radius": 20.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": -0.6981317007977318
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                11.490666646784671,
+                9.641814145298097,
+                0.0
+              ],
+              "end": 2.26892802759263,
+              "radius": 4.999999999999993,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6981317007977307
+            }
+          },
+          {
+            "line": {
+              "end": [
+                15.32088886237956,
+                -12.855752193730785,
+                0.0
+              ],
+              "start": [
+                8.276728598351974,
+                13.472036360892977,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b10"
+      ],
+      "op": "blend_dropping",
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  15.320888862379556,
+                  12.855752193730792,
+                  2.0
+                ],
+                [
+                  15.320888862379563,
+                  -12.855752193730785,
+                  2.0
+                ]
+              ],
+              "index": 3
+            }
+          ],
+          "points": [
+            [
+              -20.000000000000004,
+              -3.947838585022546e-15,
+              2.0
+            ]
+          ],
+          "tolerance": 2.8404541729001367
+        },
+        "kind": "round",
+        "sizes": [
+          1.0
+        ],
+        "turn": "auto"
+      },
+      "outputs": [
+        "b11"
+      ]
+    }
+  ],
+  "case": "24512-round-disc-rim-ends-where-a-wall-leaves-it-inwards",
+  "expected": {
+    "body_count": 1,
+    "method": "Body: the ring's profile (the R20 arc from -40 to 40 deg, the R5 arc from T1 to E1, the line E1-T2) has area 179.984062569 by Green's theorem, so V0 = 2 * 400 pi + 3 * 179.984062569 = 3053.226310578. The round takes h(d) = 1 - sqrt(2d - d^2) off at d = 20 - rho (0 to 1) from the rim, dA = (20 - d) dd dphi, wherever the plan point is outside the ring. The full section is F = int_0^1 h(d) (20 - d) dd = 20 (1 - pi/4) - (5/6 - pi/4) = 115/6 - 19 pi/4 = 4.244101562115. (a) Past T1 the ring covers the band inside |p - C1| < 5, i.e. rho < rho+(phi) = 15 c + sqrt(225 c^2 - 200), c = cos(phi - 40 deg), until the contact line rho = 19 leaves the circle at phi = 40 deg + acos(561/570) = 50.195172 deg: int over [40 deg, 50.195172 deg] of H(20 - rho+(phi)), H(D) = int_0^D h(d) (20 - d) dd in closed form, = 0.428714234736. (b) Back from there to -40 deg (269.804828 deg): F times that angle, 19.985400348041. (c) Past T2 the straight wall crosses the band: the ray at phi meets it at rho_L(phi) = (n.T2)/(n.e(phi)), n normal to E1-T2, and the band is uncovered for rho < rho_L, from -40 deg to where rho_L = 19 (-37.858282 deg): int of [H(1) - H(20 - rho_L(phi))] dphi = 0.033755149314. Removed 20.447869732091 (Gauss-Legendre 8 x 80 nodes, 16 x 160 agrees to 1e-13); V = 3032.778440846 mm3. A polar midpoint sum agrees to 1e-5 mm3; with the ring's walls leaving radially (a sector) the same rule gives the volume the kernel builds to 1e-8.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#24512"
+    ],
+    "tolerance": {
+      "rel": 1e-07
+    },
+    "volume_mm3": 3032.778440846,
+    "what": "Obstacle W of #24512, reduced: a disc R20 (z 0 to 2) with a ring on it (z 2 to 5) whose wall follows the disc's wall from -40 to +40 degrees, leaves it inwards at T1 = 20 (cos 40, sin 40) on an arc R5 internally tangent there (centre C1 = 15 (cos 40, sin 40)), and comes back to T2 = 20 (cos 40, -sin 40) on a straight wall from E1 = C1 + 5 (cos 130, sin 130). The r 1 round on the disc's top rim (from T2 round the back to T1) ends at T1 on the ring's tangent wall and at T2 on its straight wall, trimmed along its crease with each wall carried on downwards (generic-blend.md 3.4 and 5). Today it fails: 'the blend could not be certified within its tolerance in the work allowed (1016 spans halved, 1025 stations)'."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "24512-round-disc-rim-ends-where-a-wall-leaves-it-inwards.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b11"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#24512"
+  ],
+  "ungraded": [],
+  "what": "Obstacle W of #24512, reduced: a disc R20 (z 0 to 2) with a ring on it (z 2 to 5) whose wall follows the disc's wall from -40 to +40 degrees, leaves it inwards at T1 = 20 (cos 40, sin 40) on an arc R5 internally tangent there (centre C1 = 15 (cos 40, sin 40)), and comes back to T2 = 20 (cos 40, -sin 40) on a straight wall from E1 = C1 + 5 (cos 130, sin 130). The r 1 round on the disc's top rim (from T2 round the back to T1) ends at T1 on the ring's tangent wall and at T2 on its straight wall, trimmed along its crease with each wall carried on downwards (generic-blend.md 3.4 and 5). Today it fails: 'the blend could not be certified within its tolerance in the work allowed (1016 spans halved, 1025 stations)'.",
+  "why_not": []
+}

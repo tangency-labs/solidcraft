@@ -1,0 +1,26 @@
+{
+  "en": {
+    "diagnostic.blend_open_rim": "This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first."
+  },
+  "ar": {
+    "diagnostic.blend_open_rim": "تنتمي هذه الحافة المفتوحة إلى وجه واحد فقط. اختر حافة مشتركة بين وجهين، أو زِد سماكة السطح أولًا."
+  },
+  "de": {
+    "diagnostic.blend_open_rim": "Dieser offene Rand gehört zu nur einer Fläche. Wählen Sie eine gemeinsame Kante zweier Flächen oder geben Sie der Oberfläche zuerst eine Dicke."
+  },
+  "he": {
+    "diagnostic.blend_open_rim": "השפה הפתוחה הזאת שייכת לפאה אחת בלבד. יש לבחור מקצוע משותף לשתי פאות או לעבות תחילה את המשטח."
+  },
+  "ja": {
+    "diagnostic.blend_open_rim": "この開いた境界エッジに接する面は1つだけです。2つの面が共有するエッジを選ぶか、先にサーフェスに厚みを付けてください。"
+  },
+  "ko": {
+    "diagnostic.blend_open_rim": "이 열린 경계 모서리는 한 면에만 속합니다. 두 면이 공유하는 모서리를 선택하거나 먼저 곡면에 두께를 주세요."
+  },
+  "vi": {
+    "diagnostic.blend_open_rim": "Cạnh biên hở này chỉ thuộc một mặt. Hãy chọn cạnh chung của hai mặt hoặc tạo độ dày cho bề mặt trước."
+  },
+  "zh": {
+    "diagnostic.blend_open_rim": "这条开放边界只属于一个面。请选择两个面共用的边，或先加厚曲面。"
+  }
+}

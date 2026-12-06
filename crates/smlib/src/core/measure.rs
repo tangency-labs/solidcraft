@@ -59,6 +59,7 @@ fn measure_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Str
 
 /// `smlib_brep_bounds`: `SmBrep::CalculateTightBoundingBox` ([`Body::bounds`]); no box (not
 /// finite, or its corners out of order) is the capi's rejected input.
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 pub(crate) fn bounds(body: &Body) -> Result<([f64; 3], [f64; 3])> {
     ops_as(
         "bounds",

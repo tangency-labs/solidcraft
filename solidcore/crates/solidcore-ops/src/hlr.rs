@@ -334,6 +334,20 @@ pub fn prepare_cancellable(
     k::prepare_cancellable(&kernel_body(b, cancel)?, opts, cancel)
 }
 
+/// [`prepare_cancellable`], or `None` for a freeform face `opts` leaves out
+/// ([`k::prepare_unless_freeform`]).
+///
+/// # Errors
+/// As [`prepare_cancellable`].
+pub fn prepare_unless_freeform(
+    b: &Brep,
+    opts: &Options,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<Prepared>, HlrError> {
+    crate::record_check::validate(b).map_err(|_| HlrError::Invalid("portable B-rep"))?;
+    k::prepare_unless_freeform(&kernel_body(b, cancel)?, opts, cancel)
+}
+
 /// The hidden-line drawing of the scene `scene` of the bodies `defs` in `view`, on the calling
 /// thread ([`k::hidden_lines`]).
 ///
@@ -388,8 +402,8 @@ pub fn hidden_lines_on(
     })
 }
 
-/// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`
-/// ([`k::silhouettes`]).
+/// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`, on the calling
+/// thread ([`k::silhouettes`]).
 ///
 /// # Errors
 /// The kernel's refusal: an invalid placement or view, a budget exceeded.
@@ -399,8 +413,22 @@ pub fn silhouettes(
     view: &View,
     opts: &Options,
 ) -> Result<Vec<Silhouette>, HlrError> {
+    silhouettes_on(def, p, view, opts, &Serial)
+}
+
+/// [`silhouettes`] on the threads `workers` runs ([`k::silhouettes_on`]).
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn silhouettes_on(
+    def: &Prepared,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
+) -> Result<Vec<Silhouette>, HlrError> {
     Ok(
-        k::silhouettes(def, &kernel_placement(p), &kernel_view(view), opts)?
+        k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), opts, workers)?
             .into_iter()
             .map(|s| Silhouette {
                 face: s.face,

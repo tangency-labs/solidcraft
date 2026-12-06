@@ -31,7 +31,7 @@
 //! The landing on a wall repeats what the kernel's `emboss_project_face` and its wrap do
 //! (`laid`, `wall_frame`); `emboss_tests.rs` holds it to what the build makes.
 
-use solidcore_record::{Plane, Region2, Vec2, Vec3};
+use cad_values::{Plane, Region2, Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{FeatureKind, ProfileSel, SolvedSketch};

@@ -1,0 +1,38 @@
+{
+  "en": {
+    "cmd.route_create": "New Cable Route",
+    "cmd.route_list": "List Cable Routes",
+    "cmd.route_edit": "Edit Cable Route",
+    "cmd.route_delete": "Delete Cable Route"
+  },
+  "ar": {
+    "cmd.route_create": "مسار كابل جديد",
+    "cmd.route_list": "قائمة مسارات الكابل",
+    "cmd.route_edit": "تعديل مسار الكابل",
+    "cmd.route_delete": "حذف مسار الكابل"
+  },
+  "he": {
+    "cmd.route_create": "מסלול כבל חדש",
+    "cmd.route_list": "רשימת מסלולי כבל",
+    "cmd.route_edit": "עריכת מסלול כבל",
+    "cmd.route_delete": "מחיקת מסלול כבל"
+  },
+  "ja": {
+    "cmd.route_create": "新しいケーブル経路",
+    "cmd.route_list": "ケーブル経路の一覧",
+    "cmd.route_edit": "ケーブル経路の編集",
+    "cmd.route_delete": "ケーブル経路の削除"
+  },
+  "vi": {
+    "cmd.route_create": "Tuyến cáp mới",
+    "cmd.route_list": "Danh sách tuyến cáp",
+    "cmd.route_edit": "Chỉnh sửa tuyến cáp",
+    "cmd.route_delete": "Xóa tuyến cáp"
+  },
+  "zh": {
+    "cmd.route_create": "新建线缆路线",
+    "cmd.route_list": "列出线缆路线",
+    "cmd.route_edit": "编辑线缆路线",
+    "cmd.route_delete": "删除线缆路线"
+  }
+}

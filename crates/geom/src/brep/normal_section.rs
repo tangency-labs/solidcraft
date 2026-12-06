@@ -19,7 +19,7 @@
 
 use crate::prelude::*;
 use crate::tess::partials::{MAX_PARTIAL_ORDER, Partials, orders};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// Taylor coefficients in `x` up to the fourth power (index = power).
 type Series<T> = [T; MAX_PARTIAL_ORDER + 1];

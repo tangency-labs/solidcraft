@@ -2,8 +2,8 @@
 //! screen-facing callout (#1631). Personal design documentation — reminders, decisions,
 //! warnings — saved with the design, not collaboration.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 /// Longest text a note may hold (characters).
 pub const MAX_NOTE_CHARS: usize = 4000;

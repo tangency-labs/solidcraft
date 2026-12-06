@@ -696,6 +696,629 @@ pub fn reversed_metadata(knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>)
     )
 }
 
+/// Maximum number of active control points per planar B-spline span (`MAX_DEGREE + 1`).
+pub const MAX_BSPLINE_COLS: usize = MAX_DEGREE + 1;
+
+/// Exact closest-point result on a non-rational planar B-spline, including the active control
+/// point indices, basis weights, and unit left normal for envelope-theorem derivatives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BsplineClosest {
+    /// Signed distance to the curve (positive on the left of its tangent).
+    pub signed_dist: f64,
+    /// Unit left normal at the closest point, or zero when the tangent is degenerate.
+    pub normal: Vec2,
+    /// Effective spline degree (`1..=MAX_DEGREE`).
+    pub degree: usize,
+    /// Control-point indices active on the winning knot span (`0..=degree` are populated).
+    pub cp_indices: [usize; MAX_BSPLINE_COLS],
+    /// Cox–de Boor basis weights for `cp_indices` at the closest parameter (`0..=degree`).
+    pub basis: [f64; MAX_BSPLINE_COLS],
+    /// Whether the closest point is interior, C1-smooth, orthogonal, non-degenerate, and
+    /// unambiguous so the envelope-theorem gradient applies directly.
+    pub analytic_grad_ok: bool,
+}
+
+/// Exact squared distance from `q` to the axis-aligned bounding box of `pts` (a guaranteed lower
+/// bound on `min_t |q - C(t)|^2` for any curve lying in the convex hull of `pts`).
+#[must_use]
+pub fn points_aabb_dist2(pts: &[Vec2], q: Vec2) -> f64 {
+    let Some(first) = pts.first().copied() else {
+        return 0.0;
+    };
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.x, first.x, first.y, first.y);
+    for &p in pts.iter().skip(1) {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let dx = if q.x < min_x {
+        min_x - q.x
+    } else if q.x > max_x {
+        q.x - max_x
+    } else {
+        0.0
+    };
+    let dy = if q.y < min_y {
+        min_y - q.y
+    } else if q.y > max_y {
+        q.y - max_y
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}
+
+fn dot2(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+fn cross2(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+/// Basis functions `N[0..=k]`, first derivatives `dN[0..=k]`, and second derivatives `ddN[0..=k]`
+/// at parameter `u` inside knot span `[knot(s), knot(s + 1)]` (Piegl & Tiller, Algorithm A2.3).
+fn bspline_basis_ders2(
+    s: usize,
+    k: usize,
+    u: f64,
+    knot: &dyn Fn(usize) -> f64,
+) -> Option<(
+    [f64; MAX_BSPLINE_COLS],
+    [f64; MAX_BSPLINE_COLS],
+    [f64; MAX_BSPLINE_COLS],
+)> {
+    if k == 0 || k > MAX_DEGREE || !u.is_finite() {
+        return None;
+    }
+    let mut ndu = [[0.0_f64; MAX_BSPLINE_COLS]; MAX_BSPLINE_COLS];
+    let mut left = [0.0_f64; MAX_BSPLINE_COLS];
+    let mut right = [0.0_f64; MAX_BSPLINE_COLS];
+    *ndu.get_mut(0)?.get_mut(0)? = 1.0;
+    for j in 1..=k {
+        let ku_l = knot(s.checked_add(1)?.checked_sub(j)?);
+        let ku_r = knot(s.checked_add(j)?);
+        *left.get_mut(j)? = u - ku_l;
+        *right.get_mut(j)? = ku_r - u;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let denom = *right.get(r + 1)? + *left.get(j - r)?;
+            if denom == 0.0 || !denom.is_finite() {
+                return None;
+            }
+            *ndu.get_mut(j)?.get_mut(r)? = denom;
+            let temp = *ndu.get(r)?.get(j - 1)? / denom;
+            if !temp.is_finite() {
+                return None;
+            }
+            *ndu.get_mut(r)?.get_mut(j)? = saved + *right.get(r + 1)? * temp;
+            saved = *left.get(j - r)? * temp;
+        }
+        *ndu.get_mut(j)?.get_mut(j)? = saved;
+    }
+    let mut ders = [[0.0_f64; MAX_BSPLINE_COLS]; 3];
+    for j in 0..=k {
+        *ders.get_mut(0)?.get_mut(j)? = *ndu.get(j)?.get(k)?;
+    }
+    let max_d = k.min(2);
+    let mut a = [[0.0_f64; MAX_BSPLINE_COLS]; 2];
+    for r in 0..=k {
+        let (mut s1, mut s2) = (0usize, 1usize);
+        *a.get_mut(0)?.get_mut(0)? = 1.0;
+        for d in 1..=max_d {
+            let mut sum = 0.0;
+            let rk = isize::try_from(r).ok()? - isize::try_from(d).ok()?;
+            let pk = k - d;
+            if r >= d {
+                let idx = r - d;
+                let denom = *ndu.get(pk + 1)?.get(idx)?;
+                if denom == 0.0 || !denom.is_finite() {
+                    return None;
+                }
+                let val = *a.get(s1)?.first()? / denom;
+                if !val.is_finite() {
+                    return None;
+                }
+                *a.get_mut(s2)?.first_mut()? = val;
+                sum = val * *ndu.get(idx)?.get(pk)?;
+            }
+            let j1: usize = if rk >= -1 {
+                1
+            } else {
+                usize::try_from(-rk).ok()?
+            };
+            let j2: usize = if isize::try_from(r).ok()? - 1 <= isize::try_from(pk).ok()? {
+                d - 1
+            } else {
+                k - r
+            };
+            for j in j1..=j2 {
+                let idx = usize::try_from(rk + isize::try_from(j).ok()?).ok()?;
+                let denom = *ndu.get(pk + 1)?.get(idx)?;
+                if denom == 0.0 || !denom.is_finite() {
+                    return None;
+                }
+                let val = (*a.get(s1)?.get(j)? - *a.get(s1)?.get(j - 1)?) / denom;
+                if !val.is_finite() {
+                    return None;
+                }
+                *a.get_mut(s2)?.get_mut(j)? = val;
+                sum += val * *ndu.get(idx)?.get(pk)?;
+            }
+            if r <= pk {
+                let denom = *ndu.get(pk + 1)?.get(r)?;
+                if denom == 0.0 || !denom.is_finite() {
+                    return None;
+                }
+                let val = -*a.get(s1)?.get(d - 1)? / denom;
+                if !val.is_finite() {
+                    return None;
+                }
+                *a.get_mut(s2)?.get_mut(d)? = val;
+                sum += val * *ndu.get(r)?.get(pk)?;
+            }
+            *ders.get_mut(d)?.get_mut(r)? = sum;
+            std::mem::swap(&mut s1, &mut s2);
+        }
+    }
+    let f1 = k as f64;
+    let f2 = (k * k.saturating_sub(1)) as f64;
+    for j in 0..=k {
+        *ders.get_mut(1)?.get_mut(j)? *= f1;
+        *ders.get_mut(2)?.get_mut(j)? *= f2;
+    }
+    Some((*ders.first()?, *ders.get(1)?, *ders.get(2)?))
+}
+
+/// Exact Bézier control polygon `B[0..=k]` of knot span `[knot(s), knot(s + 1)]`, computed by
+/// local blossoming `B[i] = blossom(u_lo [k - i times], u_hi [i times])` without heap allocation.
+fn span_bezier_ctrl(
+    s: usize,
+    k: usize,
+    span_ctrl: &[Vec2; MAX_BSPLINE_COLS],
+    knot: &dyn Fn(usize) -> f64,
+) -> Option<[Vec2; MAX_BSPLINE_COLS]> {
+    let u_lo = knot(s);
+    let u_hi = knot(s.checked_add(1)?);
+    let mut bez = [Vec2::ZERO; MAX_BSPLINE_COLS];
+    for i in 0..=k {
+        let mut d = *span_ctrl;
+        for r in 1..=k {
+            let u = if r <= k - i { u_lo } else { u_hi };
+            for j in (r..=k).rev() {
+                let t_l = knot(s.checked_sub(k)?.checked_add(j)?);
+                let t_r = knot(s.checked_add(j)?.checked_add(1)?.checked_sub(r)?);
+                let denom = t_r - t_l;
+                if denom == 0.0 || !denom.is_finite() {
+                    return None;
+                }
+                let alpha = (u - t_l) / denom;
+                if !alpha.is_finite() {
+                    return None;
+                }
+                let prev = *d.get(j - 1)?;
+                let curr = *d.get(j)?;
+                *d.get_mut(j)? = prev * (1.0 - alpha) + curr * alpha;
+            }
+        }
+        *bez.get_mut(i)? = *d.get(k)?;
+    }
+    Some(bez)
+}
+
+/// Split degree-`k` Bézier polygon `sub` at midpoint `t = 0.5` by exact de Casteljau subdivision.
+fn bezier_halves(
+    sub: &[Vec2; MAX_BSPLINE_COLS],
+    k: usize,
+) -> Option<([Vec2; MAX_BSPLINE_COLS], [Vec2; MAX_BSPLINE_COLS])> {
+    let mut work = *sub;
+    let mut left = [Vec2::ZERO; MAX_BSPLINE_COLS];
+    let mut right = [Vec2::ZERO; MAX_BSPLINE_COLS];
+    *left.get_mut(0)? = *work.first()?;
+    *right.get_mut(k)? = *work.get(k)?;
+    for r in 1..=k {
+        for j in 0..=(k - r) {
+            let a = *work.get(j)?;
+            let b = *work.get(j + 1)?;
+            *work.get_mut(j)? = (a + b) * 0.5;
+        }
+        *left.get_mut(r)? = *work.first()?;
+        *right.get_mut(k - r)? = *work.get(k - r)?;
+    }
+    Some((left, right))
+}
+
+/// Exact closest point on a non-rational planar B-spline (open uniform, closed periodic uniform,
+/// or non-rational custom-knot NURBS).
+///
+/// Uses exact convex-hull AABB pruning per knot span and per-span Bézier branch-and-bound with
+/// hodograph monotonicity and convexity certificates (`df > 0`), guaranteeing every local minimum
+/// and both span endpoints are retained before bracketed analytic Newton refinement. Returns `None`
+/// for rational splines (non-uniform weights) or invalid inputs so callers can fall back.
+#[must_use]
+pub fn bspline_closest(
+    ctrl: &[Vec2],
+    degree: u8,
+    periodic: bool,
+    knots: Option<&[f64]>,
+    weights: Option<&[f64]>,
+    q: Vec2,
+) -> Option<BsplineClosest> {
+    enum KnotMode<'a> {
+        OpenUniform { k: usize, n: usize, spans: f64 },
+        ClosedUniform,
+        Custom(&'a [f64]),
+    }
+    struct BestState {
+        d: f64,
+        u: f64,
+        span: usize,
+        pt: Vec2,
+        d1: Vec2,
+        basis: [f64; MAX_BSPLINE_COLS],
+        cp: [usize; MAX_BSPLINE_COLS],
+        near_tie: bool,
+    }
+    let n = ctrl.len();
+    if n < 2 || !finite(&q) || ctrl.iter().any(|p| !finite(p)) {
+        return None;
+    }
+    let (k, span_range, mode, u_min, u_max) = if let Some(custom_knots) = knots {
+        let w = weights.unwrap_or(&[]);
+        if periodic
+            || w.windows(2).any(|pair| pair.first() != pair.get(1))
+            || check_control(n, usize::from(degree), custom_knots, w, MAX_CONTROLS).is_err()
+        {
+            return None;
+        }
+        let k = usize::from(degree);
+        if k == 0 || k > MAX_DEGREE {
+            return None;
+        }
+        let u_min = *custom_knots.get(k)?;
+        let u_max = *custom_knots.get(n)?;
+        (k, k..n, KnotMode::Custom(custom_knots), u_min, u_max)
+    } else if periodic {
+        let k = usize::from(degree);
+        if k == 0 || k > MAX_DEGREE || n < k + 1 {
+            return None;
+        }
+        (
+            k,
+            k..(n + k),
+            KnotMode::ClosedUniform,
+            k as f64,
+            (n + k) as f64,
+        )
+    } else {
+        let k = usize::from(degree)
+            .min(MAX_DEGREE)
+            .min(n.saturating_sub(1))
+            .max(1);
+        let spans = (n - k) as f64;
+        (k, k..n, KnotMode::OpenUniform { k, n, spans }, 0.0, 1.0)
+    };
+    let domain_len = u_max - u_min;
+    if !domain_len.is_finite() || domain_len <= 0.0 {
+        return None;
+    }
+    let knot = |j: usize| -> f64 {
+        match mode {
+            KnotMode::OpenUniform { k, n, spans } => {
+                if j <= k {
+                    0.0
+                } else if j >= n {
+                    1.0
+                } else {
+                    (j - k) as f64 / spans
+                }
+            }
+            KnotMode::ClosedUniform => j as f64,
+            KnotMode::Custom(ks) => ks.get(j).copied().unwrap_or(u_max),
+        }
+    };
+
+    // Exact convex-hull AABB lower bound per strictly increasing knot span.
+    let mut candidates: Vec<(f64, usize)> = Vec::new();
+    for s in span_range {
+        let (u_lo, u_hi) = (knot(s), knot(s + 1));
+        if !u_lo.is_finite() || !u_hi.is_finite() || u_hi <= u_lo {
+            continue;
+        }
+        let mut lb_pts = [Vec2::ZERO; MAX_BSPLINE_COLS];
+        for r in 0..=k {
+            let mut idx = s - k + r;
+            if periodic && idx >= n {
+                idx -= n;
+            }
+            *lb_pts.get_mut(r)? = *ctrl.get(idx)?;
+        }
+        let lb2 = points_aabb_dist2(lb_pts.get(..=k)?, q);
+        candidates.push((lb2, s));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut best = BestState {
+        d: f64::INFINITY,
+        u: u_min,
+        span: 0,
+        pt: Vec2::ZERO,
+        d1: Vec2::ZERO,
+        basis: [0.0_f64; MAX_BSPLINE_COLS],
+        cp: [0usize; MAX_BSPLINE_COLS],
+        near_tie: false,
+    };
+
+    let param_sep = |a: f64, b: f64| -> f64 {
+        let diff = (a - b).abs();
+        if periodic {
+            diff.min((domain_len - diff).abs())
+        } else {
+            diff
+        }
+    };
+
+    let consider = |best: &mut BestState,
+                    s: usize,
+                    span_cp: [usize; MAX_BSPLINE_COLS],
+                    u: f64,
+                    pt: Vec2,
+                    d1: Vec2,
+                    nv: [f64; MAX_BSPLINE_COLS]| {
+        let d = distance(pt, q);
+        if !d.is_finite() {
+            return;
+        }
+        let tie_band = 1e-5 * (1.0 + best.d.min(d));
+        let distinct = best.d.is_finite()
+            && param_sep(u, best.u) > 1e-4 * domain_len
+            && distance(pt, best.pt) > tie_band;
+        let strictly_clear = !best.d.is_finite() || d + tie_band < best.d;
+        if best.d.is_finite() && distinct && (d - best.d).abs() <= tie_band {
+            best.near_tie = true;
+        }
+        let better = !best.d.is_finite()
+            || d + 1e-12 * (1.0 + d) < best.d
+            || ((d - best.d).abs() <= 1e-12 * (1.0 + d) && u < best.u);
+        if better {
+            if strictly_clear {
+                best.near_tie = false;
+            }
+            best.d = d;
+            best.u = u;
+            best.span = s;
+            best.pt = pt;
+            best.d1 = d1;
+            best.basis = nv;
+            best.cp = span_cp;
+        }
+    };
+
+    for (lb2, s) in candidates {
+        if best.d.is_finite() {
+            // Keep a margin above best.d so we also catch distinct branches within the tie band.
+            let guard = best.d + 1e-4 * (1.0 + best.d);
+            if lb2 > guard * guard {
+                break;
+            }
+        }
+        let (u_lo, u_hi) = (knot(s), knot(s + 1));
+        let span_len = u_hi - u_lo;
+        let mut span_ctrl = [Vec2::ZERO; MAX_BSPLINE_COLS];
+        let mut span_cp = [0usize; MAX_BSPLINE_COLS];
+        for r in 0..=k {
+            let mut idx = s - k + r;
+            if periodic && idx >= n {
+                idx -= n;
+            }
+            *span_ctrl.get_mut(r)? = *ctrl.get(idx)?;
+            *span_cp.get_mut(r)? = idx;
+        }
+        let eval_at = |u: f64| -> Option<(Vec2, Vec2, [f64; MAX_BSPLINE_COLS])> {
+            let (nv, dnv, _) = bspline_basis_ders2(s, k, u, &knot)?;
+            let (mut pt, mut d1) = (Vec2::ZERO, Vec2::ZERO);
+            for r in 0..=k {
+                let cp = *span_ctrl.get(r)?;
+                pt += cp * *nv.get(r)?;
+                d1 += cp * *dnv.get(r)?;
+            }
+            Some((pt, d1, nv))
+        };
+        let refine_interval =
+            |mut lo: f64, mut hi: f64| -> Option<(f64, Vec2, Vec2, [f64; MAX_BSPLINE_COLS])> {
+                let mut u = 0.5 * (lo + hi);
+                let tol = 1e-14 * span_len;
+                for _ in 0..28 {
+                    let (nv, dnv, ddnv) = bspline_basis_ders2(s, k, u, &knot)?;
+                    let (mut pt, mut d1, mut d2) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+                    for r in 0..=k {
+                        let cp = *span_ctrl.get(r)?;
+                        pt += cp * *nv.get(r)?;
+                        d1 += cp * *dnv.get(r)?;
+                        d2 += cp * *ddnv.get(r)?;
+                    }
+                    let h = pt - q;
+                    let f = dot2(h, d1);
+                    let df = dot2(d1, d1) + dot2(h, d2);
+                    if f < 0.0 {
+                        lo = u;
+                    } else if f > 0.0 {
+                        hi = u;
+                    } else {
+                        return Some((u, pt, d1, nv));
+                    }
+                    let next = if df.is_finite() && df > 1e-300 {
+                        let step = u - f / df;
+                        if step.is_finite() && (step - u).abs() <= tol && step >= lo && step <= hi {
+                            return Some((u, pt, d1, nv));
+                        }
+                        if step > lo && step < hi {
+                            step
+                        } else {
+                            0.5 * (lo + hi)
+                        }
+                    } else {
+                        0.5 * (lo + hi)
+                    };
+                    if next == u || (hi - lo) <= tol {
+                        u = next;
+                        break;
+                    }
+                    u = next;
+                }
+                let (pt, d1, nv) = eval_at(u)?;
+                Some((u, pt, d1, nv))
+            };
+
+        if let Some((pt, d1, nv)) = eval_at(u_lo) {
+            consider(&mut best, s, span_cp, u_lo, pt, d1, nv);
+        }
+        if let Some((pt, d1, nv)) = eval_at(u_hi) {
+            consider(&mut best, s, span_cp, u_hi, pt, d1, nv);
+        }
+
+        let bez = span_bezier_ctrl(s, k, &span_ctrl, &knot)?;
+        let mut stack: Vec<([Vec2; MAX_BSPLINE_COLS], f64, f64, u8)> = Vec::new();
+        stack.push((bez, 0.0, 1.0, 0));
+        while let Some((sub, t0, t1, depth)) = stack.pop() {
+            let sub_lb2 = points_aabb_dist2(sub.get(..=k)?, q);
+            if best.d.is_finite() {
+                let guard = best.d + 1e-4 * (1.0 + best.d);
+                if sub_lb2 > guard * guard {
+                    continue;
+                }
+            }
+            // Hodograph control points D_j = k * (B_{j+1} - B_j).
+            let mut d1_ctrl = [Vec2::ZERO; MAX_BSPLINE_COLS];
+            let kf = k as f64;
+            for j in 0..k {
+                *d1_ctrl.get_mut(j)? = (*sub.get(j + 1)? - *sub.get(j)?) * kf;
+            }
+            // Convex-hull bounds on f(t) = (B(t) - q) · B'(t): if strictly positive or strictly
+            // negative across all control pairs, no interior stationary point can exist on [t0, t1].
+            let mut min_f = f64::INFINITY;
+            let mut max_f = f64::NEG_INFINITY;
+            for i in 0..=k {
+                let hi = *sub.get(i)? - q;
+                for j in 0..k {
+                    let v = dot2(hi, *d1_ctrl.get(j)?);
+                    min_f = min_f.min(v);
+                    max_f = max_f.max(v);
+                }
+            }
+            if min_f > 0.0 {
+                let u0 = u_lo + t0 * span_len;
+                if let Some((pt, d1, nv)) = eval_at(u0) {
+                    consider(&mut best, s, span_cp, u0, pt, d1, nv);
+                }
+                continue;
+            }
+            if max_f < 0.0 {
+                let u1 = u_lo + t1 * span_len;
+                if let Some((pt, d1, nv)) = eval_at(u1) {
+                    consider(&mut best, s, span_cp, u1, pt, d1, nv);
+                }
+                continue;
+            }
+            // Convex-hull lower bound on f'(t) = |B'(t)|^2 + (B(t) - q) · B''(t). When strictly
+            // positive everywhere on [t0, t1], f is strictly increasing so at most one stationary
+            // point exists and bracketed Newton finds it uniquely.
+            let mut min_d1_dot = f64::INFINITY;
+            for i in 0..k {
+                let di = *d1_ctrl.get(i)?;
+                for j in 0..k {
+                    min_d1_dot = min_d1_dot.min(dot2(di, *d1_ctrl.get(j)?));
+                }
+            }
+            let min_h_dd = if k >= 2 {
+                let km1 = (k - 1) as f64;
+                let mut m_val = f64::INFINITY;
+                for m in 0..(k - 1) {
+                    let ddm = (*d1_ctrl.get(m + 1)? - *d1_ctrl.get(m)?) * km1;
+                    for i in 0..=k {
+                        m_val = m_val.min(dot2(*sub.get(i)? - q, ddm));
+                    }
+                }
+                m_val
+            } else {
+                0.0
+            };
+            let convex =
+                min_d1_dot.is_finite() && min_h_dd.is_finite() && min_d1_dot + min_h_dd > 0.0;
+            if convex || depth >= 24 || (t1 - t0) <= 1e-12 {
+                let ua = u_lo + t0 * span_len;
+                let ub = u_lo + t1 * span_len;
+                if let Some((u, pt, d1, nv)) = refine_interval(ua, ub) {
+                    consider(&mut best, s, span_cp, u, pt, d1, nv);
+                }
+                if !convex {
+                    if let Some((pt, d1, nv)) = eval_at(ua) {
+                        consider(&mut best, s, span_cp, ua, pt, d1, nv);
+                    }
+                    if let Some((pt, d1, nv)) = eval_at(ub) {
+                        consider(&mut best, s, span_cp, ub, pt, d1, nv);
+                    }
+                }
+                continue;
+            }
+            let (left, right) = bezier_halves(&sub, k)?;
+            let tm = 0.5 * (t0 + t1);
+            let lb_l = points_aabb_dist2(left.get(..=k)?, q);
+            let lb_r = points_aabb_dist2(right.get(..=k)?, q);
+            // Explore the nearer half first to tighten best.d before inspecting the other half.
+            if lb_l <= lb_r {
+                stack.push((right, tm, t1, depth + 1));
+                stack.push((left, t0, tm, depth + 1));
+            } else {
+                stack.push((left, t0, tm, depth + 1));
+                stack.push((right, tm, t1, depth + 1));
+            }
+        }
+    }
+
+    if !best.d.is_finite() {
+        return None;
+    }
+    let delta = q - best.pt;
+    let d = det::hypot(delta.x, delta.y);
+    let signed_dist = if cross2(best.d1, delta) >= 0.0 { d } else { -d };
+    let t_len = det::hypot(best.d1.x, best.d1.y);
+    let is_interior =
+        periodic || (best.u > u_min + 1e-7 * domain_len && best.u < u_max - 1e-7 * domain_len);
+    let (span_lo, span_hi) = (knot(best.span), knot(best.span + 1));
+    let span_eps = 1e-7 * (span_hi - span_lo);
+    let at_left_c0 = (best.u - span_lo).abs() <= span_eps
+        && (knot(best.span) - knot(best.span.saturating_sub(k - 1))).abs() <= 1e-12;
+    let at_right_c0 = (span_hi - best.u).abs() <= span_eps
+        && (knot(best.span + k) - knot(best.span + 1)).abs() <= 1e-12;
+    let smooth_c1 = !at_left_c0 && !at_right_c0;
+    let ortho_ok = t_len > 1e-12 && dot2(delta, best.d1).abs() <= 1e-6 * t_len * (1.0 + d);
+    let normal = if t_len > 1e-12 {
+        Vec2::new(-best.d1.y / t_len, best.d1.x / t_len)
+    } else {
+        Vec2::ZERO
+    };
+    let analytic_grad_ok = is_interior
+        && smooth_c1
+        && ortho_ok
+        && !best.near_tie
+        && signed_dist.is_finite()
+        && normal.x.is_finite()
+        && normal.y.is_finite();
+    Some(BsplineClosest {
+        signed_dist,
+        normal,
+        degree: k,
+        cp_indices: best.cp,
+        basis: best.basis,
+        analytic_grad_ok,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,5 +1482,124 @@ mod tests {
         assert!(uniform_knots(MAX_CONTROLS + 1, 3).is_err());
         assert!(check_control(MAX_CONTROLS + 1, 3, &[], &[], MAX_CONTROLS).is_err());
         assert!(natural_spans(&vec![Vec2::ZERO; MAX_CONTROLS + 1]).is_err());
+    }
+
+    #[test]
+    fn bspline_closest_retains_narrow_spans_and_all_subspan_minima() {
+        // CodeRabbit #26025 finding 1: a strictly increasing span narrower than 1e-15 must not be
+        // skipped when finding the closest point on a custom-knot spline.
+        let narrow_ctrl = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+        ];
+        let narrow_knots = [0.0, 0.0, 5e-16, 1.0, 1.0];
+        let narrow_weights = [1.0, 1.0, 1.0];
+        let hit = bspline_closest(
+            &narrow_ctrl,
+            1,
+            false,
+            Some(&narrow_knots),
+            Some(&narrow_weights),
+            Vec2::new(5.0, 0.0),
+        )
+        .unwrap();
+        assert!(hit.signed_dist.abs() < 1e-12, "narrow span hit={hit:?}");
+
+        // CodeRabbit #26025 finding 2: a quadratic with two close minima inside [0, 1/12] where
+        // C(0.035) = (0, 0) and a secondary minimum sits near t = 0.05495 (d ≈ 0.02).
+        let sharp_ctrl = [
+            Vec2::new(1.925, -0.035),
+            Vec2::new(-43.075, 0.465),
+            Vec2::new(911.925, 0.965),
+        ];
+        let hit = bspline_closest(&sharp_ctrl, 2, false, None, None, Vec2::ZERO).unwrap();
+        assert!(
+            hit.signed_dist.abs() < 1e-12,
+            "missed on-curve minimum: {hit:?}"
+        );
+        assert!(
+            hit.analytic_grad_ok,
+            "expected unique interior minimum: {hit:?}"
+        );
+
+        // Envelope-theorem gradient matches central finite differences across open degrees 1..=9
+        // and periodic quintics.
+        for &(deg, count, periodic) in &[
+            (1u8, 5usize, false),
+            (2, 7, false),
+            (3, 10, false),
+            (5, 16, false),
+            (7, 12, false),
+            (9, 10, false),
+            (5, 10, true),
+        ] {
+            let ctrl: Vec<Vec2> = (0..count)
+                .map(|i| {
+                    if periodic {
+                        let a = std::f64::consts::TAU * (i as f64) / (count as f64);
+                        let r = 20.0 + 3.0 * det::cos(2.0 * a);
+                        Vec2::new(r * det::cos(a), r * det::sin(a))
+                    } else {
+                        let x = i as f64 * 4.0;
+                        let y = 8.0 * det::sin((i as f64) * 0.55);
+                        Vec2::new(x, y)
+                    }
+                })
+                .collect();
+            let q = if periodic {
+                Vec2::new(22.5, 4.0)
+            } else {
+                Vec2::new((count as f64) * 2.0 + 0.3, 2.5)
+            };
+            let hit = bspline_closest(&ctrl, deg, periodic, None, None, q).unwrap();
+            assert!(
+                hit.analytic_grad_ok,
+                "deg={deg} periodic={periodic}: {hit:?}"
+            );
+            let h = 1e-6;
+            let dq_x = (bspline_closest(&ctrl, deg, periodic, None, None, Vec2::new(q.x + h, q.y))
+                .unwrap()
+                .signed_dist
+                - bspline_closest(&ctrl, deg, periodic, None, None, Vec2::new(q.x - h, q.y))
+                    .unwrap()
+                    .signed_dist)
+                / (2.0 * h);
+            let dq_y = (bspline_closest(&ctrl, deg, periodic, None, None, Vec2::new(q.x, q.y + h))
+                .unwrap()
+                .signed_dist
+                - bspline_closest(&ctrl, deg, periodic, None, None, Vec2::new(q.x, q.y - h))
+                    .unwrap()
+                    .signed_dist)
+                / (2.0 * h);
+            assert!(
+                (dq_x - hit.normal.x).abs() < 1e-6 && (dq_y - hit.normal.y).abs() < 1e-6,
+                "deg={deg} periodic={periodic}: dq=({dq_x},{dq_y}) vs {:?}",
+                hit.normal
+            );
+            for j in 0..count {
+                let mut plus = ctrl.clone();
+                let mut minus = ctrl.clone();
+                plus[j].y += h;
+                minus[j].y -= h;
+                let fd = (bspline_closest(&plus, deg, periodic, None, None, q)
+                    .unwrap()
+                    .signed_dist
+                    - bspline_closest(&minus, deg, periodic, None, None, q)
+                        .unwrap()
+                        .signed_dist)
+                    / (2.0 * h);
+                let mut analytic = 0.0;
+                for r in 0..=hit.degree {
+                    if hit.cp_indices[r] == j {
+                        analytic -= hit.basis[r] * hit.normal.y;
+                    }
+                }
+                assert!(
+                    (fd - analytic).abs() < 1e-6,
+                    "deg={deg} periodic={periodic} j={j}: fd={fd} analytic={analytic}"
+                );
+            }
+        }
     }
 }

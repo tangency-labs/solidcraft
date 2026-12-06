@@ -178,7 +178,12 @@ fn soft<T>(r: Result<T>) -> Result<Option<T>> {
 /// The foot of `p` on `curve` over `interval`: its parameter, clamped to the interval, and the
 /// drop's distance. Where to look, never part of a proof (the drop snaps a foot to an end of
 /// the interval only within the scaled zero). `None` where the drop finds none.
-fn foot_on(k: &Kernel, curve: &Curve, interval: &Extent1d, p: Vec3) -> Result<Option<(f64, f64)>> {
+pub(crate) fn foot_on(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    p: Vec3,
+) -> Result<Option<(f64, f64)>> {
     let zero = EFF_ZERO * (1.0 + p.x.abs().max(p.y.abs()).max(p.z.abs()));
     let dropped =
         soft(curve.drop_point(k, interval, p, None, zero, None, SolverOperation::Minimize))?;
@@ -742,6 +747,27 @@ impl Curve {
         let size = tube.a.length() + tube.b.length();
         let radius = (half + tube.rho + gamma(4) * size) * (1.0 + gamma(4));
         Ok(radius.is_finite().then_some((centre, radius)))
+    }
+
+    /// Not upstream (#19680): a segment and a radius that enclose the piece of this curve
+    /// over `[a, b]`: every point of the piece within the radius of the segment between the
+    /// two points (module docs, "A tube"), rounding included. `None` where the piece has no
+    /// certified hull.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    pub(crate) fn piece_tube(&self, a: f64, b: f64) -> Result<Option<([Vec3; 2], f64)>> {
+        if !(a.is_finite() && b.is_finite() && a <= b) {
+            return Ok(None);
+        }
+        let Some(form) = form(self) else {
+            return Ok(None);
+        };
+        Ok(soft(form.tube(a, b))?
+            .flatten()
+            .filter(|t| t.rho.is_finite())
+            .map(|t| ([t.a, t.b], t.rho)))
     }
 
     /// How far along `edge` the crossing of this curve with it is known, enclosed: this

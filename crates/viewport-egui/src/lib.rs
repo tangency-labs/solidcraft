@@ -13,6 +13,12 @@ use std::sync::Arc;
 
 use solidcraft_viewport_gpu::view::{DrawStatsHandle, Frame, GpuTarget, Renderer};
 
+/// The overlay glyph under the pointer, preferring the nearest centre when they overlap.
+/// Coordinates and reach are in egui's screen points.
+pub fn nearest_glyph<K>(glyphs: impl IntoIterator<Item = (K, egui::Pos2)>, pos: egui::Pos2, reach: f32) -> Option<(K, egui::Pos2)> {
+    glyphs.into_iter().filter(|(_, centre)| centre.distance(pos) <= reach).min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos)))
+}
+
 /// A frame of the viewport as an egui paint callback.
 pub struct ViewportCallback(pub Frame);
 /// A frame of one of several views drawn in the same window (tiles): the view `.0` keeps its own
@@ -266,13 +272,14 @@ mod tests {
                     ctx.set_pixels_per_point(scale);
                     let card = Rect::from_min_size(origin, vec2(240.0, 160.0));
                     let radius = egui::CornerRadius { nw: if header { 0 } else { 8 }, ne: if header { 0 } else { 8 }, sw: 8, se: 8 };
-                    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                         let ctx = ui.ctx();
                         let painter = ctx.layer_painter(egui::LayerId::background());
                         let start = painter.add(egui::Shape::Noop);
                         painter.rect_filled(card, 0, egui::Color32::RED);
                         super::clip_card(&painter, start, card, radius);
                     });
+                    output.textures_delta.clear();
                     let clips: Vec<_> =
                         output.shapes.iter().filter(|entry| matches!(entry.shape, egui::Shape::Rect(_))).map(|entry| entry.clip_rect).collect();
                     assert!(!clips.is_empty());

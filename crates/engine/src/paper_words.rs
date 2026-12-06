@@ -227,6 +227,7 @@ mod tests {
             fold: false,
             purchased_contents: false,
             mass: MassFormat::default(),
+            hardware: false,
         });
         let label = ViewLabel::given("A".into());
         let mut named: Vec<PaperText> = Vec::new();

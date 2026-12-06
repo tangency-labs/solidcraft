@@ -49,6 +49,7 @@ fn mesh_session(solids: &[solidcraft_kernel::Body]) -> Session {
                 triangles: triangles.into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),

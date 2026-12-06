@@ -180,6 +180,22 @@ pub trait PrimitiveAccess: SweepAccess {
         })?);
         Ok(())
     }
+    /// [`Self::surface_face`] with the edge of natural side `side` on `curve` (the same curve
+    /// as that side's iso curve, other spans; SolidCraft change, #26829).
+    fn surface_face_with_side(
+        &mut self,
+        brep: BrepId,
+        surface: Surface,
+        domain: Extent2d,
+        side: usize,
+        curve: Curve,
+    ) -> Result<FaceId> {
+        with_face_env(self, brep, |kernel, model, fenv| {
+            crate::topology::brep::p8::create_face_from_surface_with_side(
+                kernel, model, surface, &domain, side, curve, fenv,
+            )
+        })
+    }
     /// Delete a face without its connected edges/vertices; do region nesting
     /// (`SmBrep::DeleteFace(face, FALSE, TRUE)`).
     fn delete_primitive_face(&mut self, face: FaceRef) -> Result<()> {

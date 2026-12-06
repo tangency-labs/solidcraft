@@ -1,0 +1,1212 @@
+[
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          "$V",
+          0,
+          0
+        ],
+        "clip": "whole",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "shape": "square",
+        "size": "1 in",
+        "sketch": "Field",
+        "web": "1 in"
+      }
+    },
+    "field": ".anchor",
+    "note": "the lattice has pitch 2 in; the field excludes the cell at the anchor (it reaches below the field edge for every value) so x/y min of the raised cells is anchor + 1.5 in",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 38.35,
+        "text": 38.35,
+        "unit": 44.45
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "0.6 in",
+            "-30 mm"
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        },
+        "clip": "whole",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "shape": "square",
+        "size": "1 in",
+        "sketch": "Field",
+        "web": "1 in"
+      }
+    },
+    "field": ".anchor<PointExpr3>.x",
+    "note": "the lattice has pitch 2 in; the field excludes the cell at the anchor (it reaches below the field edge for every value) so x/y min of the raised cells is anchor + 1.5 in",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 38.35,
+        "text": 38.35,
+        "unit": 44.45
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "0.6 in",
+            "-30 mm"
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        },
+        "clip": "whole",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "shape": "square",
+        "size": "1 in",
+        "sketch": "Field",
+        "web": "1 in"
+      }
+    },
+    "field": ".anchor<PointExpr3>.y",
+    "note": "the lattice has pitch 2 in; the field excludes the cell at the anchor (it reaches below the field edge for every value) so x/y min of the raised cells is anchor + 1.5 in",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 38.35,
+        "text": 38.35,
+        "unit": 44.45
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            "0.6 in"
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        },
+        "clip": "whole",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "shape": "square",
+        "size": "1 in",
+        "sketch": "Field",
+        "web": "1 in"
+      }
+    },
+    "field": ".anchor<PointExpr3>.z",
+    "note": "the lattice has pitch 2 in; the field excludes the cell at the anchor (it reaches below the field edge for every value) so x/y min of the raised cells is anchor + 1.5 in; sketch on XZ so z is in the sketch plane (anchor is projected onto the plane); sketch y is world -z there, so the field is at sketch y -8..-0.3 in and z min = anchor z + 1.5 in",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 38.35,
+        "text": 38.35,
+        "unit": 44.45
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XZ"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            "-8 in"
+          ],
+          "p1": [
+            "8 in",
+            "-0.3 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          "$V",
+          0,
+          0
+        ],
+        "clip": "whole",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "shape": "square",
+        "size": "1 in",
+        "sketch": "Field",
+        "web": "1 in"
+      }
+    },
+    "field": ".anchor<PointExpr3>[]",
+    "note": "the lattice has pitch 2 in; the field excludes the cell at the anchor (it reaches below the field edge for every value) so x/y min of the raised cells is anchor + 1.5 in",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 38.35,
+        "text": 38.35,
+        "unit": 44.45
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            "0.6 in",
+            "-30 mm"
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "cell_origin": [
+          "$V",
+          0
+        ],
+        "cell_sketch": "Cell",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "pitch_x": "2 in",
+        "pitch_y": "2 in",
+        "shape": "sketch",
+        "sketch": "Field",
+        "web": "0.1 in"
+      }
+    },
+    "field": ".cell_origin",
+    "note": "shape sketch, square cell 1 in, pitch 2 in; the field starts at 0 so the cell at the lattice origin (placed at -cell_origin) is excluded for every value and min = 2 in - cell_origin",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 44.45,
+        "text": 44.45,
+        "unit": 44.45
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Cell",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "cell_origin": {
+          "x": "$V",
+          "y": 0
+        },
+        "cell_sketch": "Cell",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "pitch_x": "2 in",
+        "pitch_y": "2 in",
+        "shape": "sketch",
+        "sketch": "Field",
+        "web": "0.1 in"
+      }
+    },
+    "field": ".cell_origin<PointExpr2>.x",
+    "note": "shape sketch, square cell 1 in, pitch 2 in; the field starts at 0 so the cell at the lattice origin (placed at -cell_origin) is excluded for every value and min = 2 in - cell_origin",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 44.45,
+        "text": 44.45,
+        "unit": 44.45
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Cell",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "cell_origin": {
+          "x": 0,
+          "y": "$V"
+        },
+        "cell_sketch": "Cell",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "pitch_x": "2 in",
+        "pitch_y": "2 in",
+        "shape": "sketch",
+        "sketch": "Field",
+        "web": "0.1 in"
+      }
+    },
+    "field": ".cell_origin<PointExpr2>.y",
+    "note": "shape sketch, square cell 1 in, pitch 2 in; the field starts at 0 so the cell at the lattice origin (placed at -cell_origin) is excluded for every value and min = 2 in - cell_origin",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 44.45,
+        "text": 44.45,
+        "unit": 44.45
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Cell",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "cell_origin": [
+          "$V",
+          0
+        ],
+        "cell_sketch": "Cell",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "pitch_x": "2 in",
+        "pitch_y": "2 in",
+        "shape": "sketch",
+        "sketch": "Field",
+        "web": "0.1 in"
+      }
+    },
+    "field": ".cell_origin<PointExpr2>[]",
+    "note": "shape sketch, square cell 1 in, pitch 2 in; the field starts at 0 so the cell at the lattice origin (placed at -cell_origin) is excluded for every value and min = 2 in - cell_origin",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 44.45,
+        "text": 44.45,
+        "unit": 44.45
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Cell",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "clip": "whole",
+        "corner_radius": "$V",
+        "depth": "0.5 in",
+        "irregularity": 0,
+        "mode": "raised",
+        "shape": "voronoi",
+        "size": "0.5 in",
+        "sketch": "Field",
+        "web": "0.1 in"
+      }
+    },
+    "field": ".corner_radius",
+    "note": "voronoi with irregularity 0 (hexagonal centers); rounding the corners pulls the leftmost vertex in, x min is linear in the radius",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 5.983761,
+        "text": 5.983761,
+        "unit": 5.983761
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "2 in",
+            "2 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.03
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "clip": "whole",
+        "depth": "$V",
+        "mode": "raised",
+        "shape": "square",
+        "size": "1 in",
+        "sketch": "Field",
+        "web": "1 in"
+      }
+    },
+    "field": ".depth",
+    "note": "raised cells stand depth high",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            "-30 mm"
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "clip": "whole",
+        "depth": "0.5 in",
+        "margin": "$V",
+        "mode": "raised",
+        "shape": "square",
+        "size": "0.5 in",
+        "sketch": "Field",
+        "web": "0.1 in"
+      }
+    },
+    "field": ".margin",
+    "note": "no linear reading found: the margin only decides which whole cells are kept, so the reading is a step function (x min unchanged for 0, 0.1, 0.2 in)",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "skip": "a run with units failed: 8.89",
+      "unit": 8.89
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "2 in",
+            "2 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "cell_sketch": "Cell",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "pitch_x": "$V",
+        "pitch_y": "0.9 in",
+        "shape": "sketch",
+        "sketch": "Field",
+        "web": "0.1 in"
+      }
+    },
+    "field": ".pitch_x",
+    "note": "shape sketch, cell 0.001 in square, field 1 in square from 0: the first whole column/row is at the pitch, so min = pitch - 0.0005 in",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.3373,
+        "text": 6.3373,
+        "unit": 6.3373
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Cell",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "0.001 in",
+            "0.001 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "cell_sketch": "Cell",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "pitch_x": "0.9 in",
+        "pitch_y": "$V",
+        "shape": "sketch",
+        "sketch": "Field",
+        "web": "0.1 in"
+      }
+    },
+    "field": ".pitch_y",
+    "note": "shape sketch, cell 0.001 in square, field 1 in square from 0: the first whole column/row is at the pitch, so min = pitch - 0.0005 in",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.3373,
+        "text": 6.3373,
+        "unit": 6.3373
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "1 in",
+            "1 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Cell",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            0
+          ],
+          "p1": [
+            "0.001 in",
+            "0.001 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "clip": "whole",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "profiles": [
+          {
+            "point": [
+              100,
+              "$V"
+            ]
+          }
+        ],
+        "shape": "square",
+        "size": "1 in",
+        "sketch": "Field",
+        "web": "1 in"
+      }
+    },
+    "field": ".profiles<Profiles>[].point",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 12.7,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.cell_grid): invalid parameters for `solid.cell_grid`: profile point must be [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            "-30 mm"
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "clip": "whole",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "shape": "square",
+        "size": "$V",
+        "sketch": "Field",
+        "web": "1 in"
+      }
+    },
+    "field": ".size",
+    "note": "x min of the first whole cell column (column 1 centered at size + web)",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 28.575,
+        "text": 28.575,
+        "unit": 28.575
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            "-30 mm"
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.cell_grid",
+      "params": {
+        "anchor": [
+          0,
+          0,
+          0
+        ],
+        "clip": "whole",
+        "depth": "0.5 in",
+        "mode": "raised",
+        "shape": "square",
+        "size": "1 in",
+        "sketch": "Field",
+        "web": "$V"
+      }
+    },
+    "field": ".web",
+    "note": "square cells, size 1 in, field starts at x = 0: the first whole cell is column 1, centered at pitch = size + web",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 19.05,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Field",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.rectangle.two_point",
+        "params": {
+          "p0": [
+            0,
+            "-30 mm"
+          ],
+          "p1": [
+            "8 in",
+            "8 in"
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]

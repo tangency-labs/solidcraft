@@ -2,7 +2,6 @@
 //! sketch text's outlines; OK runs `sketch.edit_text`. The canvas follows the fields as they
 //! change (live `sketch.edit_text`); the whole edit is one undo step and Cancel puts the text
 //! back. The Text tool places a text and opens this dialog on it, so a new text is typed here too.
-use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
@@ -14,9 +13,10 @@ use solidcraft_engine::{
 };
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::selection::SelInput;
-use crate::ui_kit;
+use crate::tool_form::{Control, Field};
 
 /// Field rows after the text: position, height (lengths), angle, letter spacing (a length) and
 /// line spacing (a factor).
@@ -126,28 +126,29 @@ pub(crate) fn one_letter() -> bool {
 }
 
 /// A text is picked whole: the profiles of its letters when profile `index` of `sketch` is a
-/// letter of one text, or the counter of one (none when it is bounded by other geometry alone,
-/// or by two texts). A letter that other geometry crosses (a face's projected edge the text runs
-/// over) is cut into pieces bounded by both: each piece inside the letter is picked, so the
-/// letter is picked whole. The letters' counters (the inside of an O) are left out; inside one,
-/// a letter is a letter again. The picked profile comes first when it is a letter.
+/// letter of one text (none when it is bounded by other geometry alone, or by two texts). A
+/// letter that other geometry crosses (a face's projected edge the text runs over) is cut into
+/// pieces bounded by both: each piece inside the letter is picked, so the letter is picked
+/// whole. The letters' counters (the inside of an O) are left out, and a click inside one picks
+/// that counter alone (#4753); inside one, a letter is a letter again. The picked profile comes
+/// first.
 pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
     let state = crate::open_meshing::session_world(s);
     let ss = state.sketch(sketch)?;
-    // The text bounding a profile, with or without other curves; whether only it bounds it.
-    let text_of = |profile: &solidcraft_engine::sketch::Profile| -> Option<(String, bool)> {
-        let (mut link, mut alone): (Option<&str>, bool) = (None, true);
+    // The one text bounding a profile, with or without other curves.
+    let text_of = |profile: &solidcraft_engine::sketch::Profile| -> Option<String> {
+        let mut link: Option<&str> = None;
         for id in profile.curve_ids() {
             let curve = ss.sketch.curves.iter().find(|curve| curve.id == id)?;
             match curve.link.as_deref().and_then(|l| ss.sketch.link(l)).filter(|source| source.kind == LinkKind::Text) {
                 Some(source) if link.is_some_and(|old| old != source.id.as_str()) => return None,
                 Some(source) => link = Some(source.id.as_str()),
-                None => alone = false,
+                None => {}
             }
         }
-        link.map(|l| (l.to_owned(), alone))
+        link.map(str::to_owned)
     };
-    let (link, alone) = text_of(ss.profiles.get(index)?)?;
+    let link = text_of(ss.profiles.get(index)?)?;
     // The text's own outlines, the other curves left out: a point is in a letter when an odd
     // number of them surround it (an O's ring is in one, its counter in two).
     let mut own = ss.sketch.clone();
@@ -163,13 +164,14 @@ pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: 
             outlines.iter().filter(|o| o.region.outer.contains(at)).count() % 2 == 1
         })
     };
-    // A piece the text shares with other geometry is the text's only inside a letter: the region
-    // round the letters (a face's, bounded by its edges and the letters crossing them) is not.
-    if !alone && !in_letter(index) {
+    // Only a piece inside a letter picks the text: the region round the letters (a face's,
+    // bounded by its edges and the letters crossing them) does not, and neither does a counter
+    // (the inside of an e or the circles of a %), which is picked alone (#4753, #12196).
+    if !in_letter(index) {
         return None;
     }
     let mut letters: Vec<usize> =
-        (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|(l, _)| l == link) && in_letter(i)).collect();
+        (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|l| l == link) && in_letter(i)).collect();
     letters.sort_by_key(|&i| i != index);
     (!letters.is_empty()).then_some(letters)
 }
@@ -503,133 +505,132 @@ fn font_has_bold_face(name: &str) -> bool {
 
 /// The dialog's rows; true when Enter was pressed in a value field or in the text (Shift+Enter
 /// starts a new line there). `inputs` and `active`: the dialog's Path input.
-pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], active: &mut usize) -> bool {
-    let mut enter = false;
-    let id = egui::Id::unique("sketch_text_content");
-    if ui.memory(|m| m.has_focus(id)) {
-        enter |= ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput], active: &mut usize) -> bool {
+    const VERTICAL: [TextVerticalAlign; 4] =
+        [TextVerticalAlign::Baseline, TextVerticalAlign::Top, TextVerticalAlign::Middle, TextVerticalAlign::Bottom];
+    const HORIZONTAL: [TextAlign; 3] = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
+    let mut horizontal = HORIZONTAL.iter().position(|v| *v == k.style.align).unwrap_or(0);
+    let mut vertical = VERTICAL.iter().position(|v| *v == k.style.vertical_align).unwrap_or(0);
+    let horizontal_names = ["sketch_text.align_left", "sketch_text.align_center", "sketch_text.align_right"].map(solidcraft_ui_text::tr_by_id);
+    let vertical_names = ["sketch_text.valign_baseline", "sketch_text.valign_top", "sketch_text.valign_middle", "sketch_text.valign_bottom"]
+        .map(solidcraft_ui_text::tr_by_id);
+
+    let builtin = tr!("sketch_text.builtin_font", family = solidcraft_engine::sketch::DEFAULT_FONT_FAMILY);
+    let current = if k.font.trim().is_empty() { &builtin } else { &k.font };
+    let families = host.font_families();
+    let mut fonts = vec![("", builtin.as_str(), Some("dialog:Font built-in"))];
+    if let Some(list) = &families {
+        fonts.extend(list.iter().map(|name| (name.as_str(), name.as_str(), None)));
     }
-    let response = ui_kit::multiline_text_field(ui, "Text", id, &mut k.text).backing_on_hover_text(tr!("sketch_text.formula"));
-    crate::scenario::publish_handle("dialog:Text", response.rect.center());
-    // Say how to type several lines: Enter finishes the text, so it is not found by trying (#16738).
-    // The words are only there while the Text box has focus, as #17121's review asked; the line keeps
-    // its height either way, so the rows under it do not move when the Text box loses focus.
-    let new_line_hint = tr!("sketch_text.new_line_hint");
-    if ui.memory(|m| m.has_focus(id)) {
-        ui_kit::text(ui, new_line_hint, ui_kit::Text::Hint("sketch_text_new_line"));
-    } else {
-        ui_kit::hint_space(ui, new_line_hint);
-    }
-    if k.focus {
-        response.request_focus();
-        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(k.text.chars().count()));
-        state.cursor.set_char_range(Some(all));
-        state.store(ui.ctx(), id);
-        k.focus = false;
-    }
-    let font_has_bold = font_has_bold_face(&k.font);
-    if !font_has_bold && k.style.bold {
+    let custom = is_font_file(&k.font_filter).then(|| tr!("sketch_text.use_font_file", path = k.font_filter.trim()));
+    let mut chosen_font = None;
+    let bold_enabled = font_has_bold_face(&k.font);
+    if !bold_enabled {
         k.style.bold = false;
     }
-    ui_kit::row(ui, "Font", |ui| font_row(ui, k));
-    let emphasis = ui_kit::EmphasisLabels { bold: tr!("sketch_text.bold"), italic: tr!("sketch_text.italic"), no_bold: tr!("sketch_text.no_bold") };
-    ui_kit::row(ui, "Style", |ui| ui_kit::text_emphasis(ui, &mut k.style.bold, &mut k.style.italic, font_has_bold, &emphasis));
-    ui_kit::row(ui, "Alignment", |ui| {
-        let mut selected = match k.style.align {
-            TextAlign::Left => 0,
-            TextAlign::Center => 1,
-            TextAlign::Right => 2,
-        };
-        let labels = ["sketch_text.align_left", "sketch_text.align_center", "sketch_text.align_right"].map(solidcraft_ui_text::tr_by_id);
-        ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { compact: true, glyphs: Some(&paragraph_glyph), ..Default::default() });
-        k.style.align = match selected {
-            1 => TextAlign::Center,
-            2 => TextAlign::Right,
-            _ => TextAlign::Left,
-        };
-        for (label, handle) in labels.iter().zip(["dialog:Align left", "dialog:Align center", "dialog:Align right"]) {
-            if let Some(at) = crate::scenario::handle_at(&format!("dialog:Alignment:{label}")) {
-                crate::scenario::publish_handle(handle, at);
-            }
-        }
-    });
-    ui_kit::row(ui, "Vertical", |ui| {
-        const ORDER: [TextVerticalAlign; 4] =
-            [TextVerticalAlign::Baseline, TextVerticalAlign::Top, TextVerticalAlign::Middle, TextVerticalAlign::Bottom];
-        let mut selected = ORDER.iter().position(|v| *v == k.style.vertical_align).unwrap_or(0);
-        let labels = ["sketch_text.valign_baseline", "sketch_text.valign_top", "sketch_text.valign_middle", "sketch_text.valign_bottom"]
-            .map(solidcraft_ui_text::tr_by_id);
-        // Four worded segments do not fit the dialog's width: each shows "Ag" with a line where the anchor is.
-        let glyph = |p: &egui::Painter, r: egui::Rect, i: usize, ink: egui::Color32| {
-            vertical_glyph(p, r, ORDER.get(i).copied().unwrap_or_default(), ink);
-        };
-        ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { compact: true, glyphs: Some(&glyph), ..Default::default() });
-        k.style.vertical_align = ORDER.get(selected).copied().unwrap_or_default();
-        for (label, handle) in
-            labels.iter().zip(["dialog:Vertical baseline", "dialog:Vertical top", "dialog:Vertical middle", "dialog:Vertical bottom"])
-        {
-            if let Some(at) = crate::scenario::handle_at(&format!("dialog:Vertical:{label}")) {
-                crate::scenario::publish_handle(handle, at);
-            }
-        }
-    });
-    // On a path the curve places the text: X, Y and the angle do not.
+    let mut fields = vec![
+        Field::control(
+            "content",
+            Control::Multiline {
+                label: "Text",
+                value: &mut k.text,
+                focus_all: &mut k.focus,
+                help: tr!("sketch_text.formula"),
+                keyboard_hint: tr!("sketch_text.new_line_hint"),
+                handle: "dialog:Text",
+            },
+        ),
+        Field::control(
+            "font",
+            Control::Search {
+                id: "sketch_text_font",
+                label: "Font",
+                current,
+                filter: &mut k.font_filter,
+                options: fonts,
+                custom: custom.as_deref(),
+                pending: families.is_none().then(|| tr!("sketch_text.loading_fonts")),
+                chosen: &mut chosen_font,
+            },
+        ),
+        Field::control(
+            "style",
+            Control::Emphasis {
+                label: "Style",
+                bold: &mut k.style.bold,
+                italic: &mut k.style.italic,
+                bold_enabled,
+                names: [tr!("sketch_text.bold"), tr!("sketch_text.italic"), tr!("sketch_text.no_bold")],
+            },
+        ),
+        Field::control(
+            "horizontal",
+            Control::TextAlignment {
+                label: "Alignment",
+                vertical: false,
+                selected: &mut horizontal,
+                names: &horizontal_names,
+                targets: &["dialog:Align left", "dialog:Align center", "dialog:Align right"],
+            },
+        ),
+        Field::control(
+            "vertical",
+            Control::TextAlignment {
+                label: "Vertical",
+                vertical: true,
+                selected: &mut vertical,
+                names: &vertical_names,
+                targets: &["dialog:Vertical baseline", "dialog:Vertical top", "dialog:Vertical middle", "dialog:Vertical bottom"],
+            },
+        ),
+    ];
     let on_path = k.style.path.is_some();
     let (xy, rest) = k.values.split_at_mut(2);
     if let [x, y] = xy {
-        let response = ui.add_enabled_ui(!on_path, |ui| ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], None));
-        enter |= response.inner;
-        if on_path {
-            response.response.backing_on_disabled_hover_text(tr!("sketch_text.on_path"));
-        }
+        let field = Field::control("position", Control::Pair { label: "Position", values: [x, y], axes: ["X", "Y"], names: None });
+        fields.push(if on_path { field.enabled(false).with_help(tr!("sketch_text.on_path")) } else { field });
     }
-    for (i, (label, value)) in LABELS.iter().skip(2).zip(rest).enumerate() {
-        let index = i + 2;
-        let response = ui.add_enabled_ui(!(on_path && index == ANGLE), |ui| ui_kit::row(ui, label, |ui| ui_kit::field(ui, value)));
-        enter |= response.inner;
-        if on_path && index == ANGLE {
-            response.response.backing_on_disabled_hover_text(tr!("sketch_text.on_path"));
-        }
+    for (index, ((id, label), value)) in ["height", "angle", "letter_spacing", "line_spacing"].into_iter().zip(&LABELS[2..]).zip(rest).enumerate() {
+        let field = Field::expr(id, label, value, "");
+        fields.push(if on_path && index + 2 == ANGLE { field.enabled(false).with_help(tr!("sketch_text.on_path")) } else { field });
     }
-    path_row(ui, k, inputs, active);
+    let picked_text = if on_path { tr!("dialog.selected_count", count = "1") } else { tr!("dialog.select").into() };
+    let (mut pick, mut clear) = (false, false);
+    fields.push(Field::control(
+        "path",
+        Control::Pick {
+            label: "Path",
+            text: &picked_text,
+            active: k.picking,
+            filled: on_path,
+            tip: tr!("sketch_text.path_hint"),
+            clear_tip: "sketch_text.path_clear",
+            handles: ["dialog:Path", "dialog:Path clear"],
+            pick: &mut pick,
+            clear: &mut clear,
+        },
+    ));
+    if on_path {
+        fields.push(Field::section("path_options", "Options", true, vec![Field::toggle("reverse", "Reverse", &mut k.style.reverse)]));
+    }
+    let enter = render(host, fields);
+    if let Some(font) = chosen_font {
+        k.font = font;
+        k.font_filter.clear();
+    }
+    k.style.align = HORIZONTAL.get(horizontal).copied().unwrap_or(TextAlign::Left);
+    k.style.vertical_align = VERTICAL.get(vertical).copied().unwrap_or_default();
+    if clear {
+        for input in inputs {
+            input.items.clear();
+        }
+        k.style.path = None;
+        k.picking = false;
+    } else if pick {
+        k.picking = true;
+        *active = 0;
+    }
     enter
-}
-
-/// The curve the text follows: a chip that, clicked, takes the next curve clicked on the canvas;
-/// × takes the text off it; Reverse runs it the other way along.
-fn path_row(ui: &mut egui::Ui, k: &mut Tx, inputs: &mut [SelInput], active: &mut usize) {
-    ui_kit::row(ui, "Path", |ui| {
-        let on = k.style.path.is_some();
-        let text = if on { tr!("dialog.selected_count", count = "1") } else { tr!("dialog.select").into() };
-        let chip = ui_kit::selection_field(ui, &text, ui_kit::Selection { active: k.picking, filled: on })
-            .backing_on_hover_text(tr!("sketch_text.path_hint"));
-        let chip_rect = chip.rect;
-        crate::scenario::publish_handle("dialog:Path", chip.rect.center());
-        if chip.clicked() {
-            k.picking = true;
-            *active = 0;
-        }
-        if on {
-            let size = solidcraft_theme::Tokens::get().space_24;
-            let rect = egui::Rect::from_center_size(egui::pos2(chip_rect.right() - size / 2.0, chip_rect.center().y), egui::vec2(size, size));
-            let clear = ui_kit::icon_button_at(ui, rect, "close", "sketch_text.path_clear");
-            crate::scenario::publish_handle("dialog:Path clear", clear.rect.center());
-            if clear.clicked() {
-                for input in inputs.iter_mut() {
-                    input.items.clear();
-                }
-                k.style.path = None;
-                k.picking = false;
-            }
-        }
-    });
-    if k.style.path.is_some() {
-        ui_kit::section(ui, "path_options", "Options", true, |ui| {
-            let reverse = ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Reverse"), &mut k.style.reverse);
-            crate::scenario::publish_handle("dialog:Reverse", reverse.rect.center());
-        });
-    }
 }
 
 /// The installed font families, listed once in the background (none on the web).
@@ -662,68 +663,6 @@ pub(crate) fn families(ctx: &egui::Context) -> Option<Arc<Vec<String>>> {
 fn is_font_file(s: &str) -> bool {
     let lower = s.trim().to_ascii_lowercase();
     lower.contains(['/', '\\']) || [".ttf", ".otf", ".ttc", ".otc"].iter().any(|e| lower.ends_with(e))
-}
-
-/// The application supplies families/file recognition; the kit owns search and list widgets.
-/// The symbol of a horizontal alignment (0 left, 1 centre, 2 right): three lines of a paragraph set that way.
-fn paragraph_glyph(p: &egui::Painter, r: egui::Rect, align: usize, ink: egui::Color32) {
-    let t = solidcraft_theme::Tokens::get();
-    let width = r.width().min(t.space_16 + t.space_2);
-    let stroke = egui::Stroke::new(1.5, ink);
-    for (row, share) in [1.0_f32, 0.6, 0.8].into_iter().enumerate() {
-        let length = width * share;
-        let left = match align {
-            0 => r.center().x - width / 2.0,
-            1 => r.center().x - length / 2.0,
-            _ => r.center().x + width / 2.0 - length,
-        };
-        p.hline(left..=left + length, r.center().y + (row as f32 - 1.0) * t.space_4, stroke);
-    }
-}
-
-/// The symbol of a vertical alignment: "Ag" with an accent line where the text's anchor is, at the
-/// capitals' tops, halfway down them, on the baseline or under the g's tail.
-fn vertical_glyph(p: &egui::Painter, r: egui::Rect, align: TextVerticalAlign, ink: egui::Color32) {
-    let t = solidcraft_theme::Tokens::get();
-    let size = t.font_label;
-    let galley = p.layout_no_wrap("Ag".to_owned(), crate::ui_kit::type_face::semibold(size), ink);
-    let at = r.center() - galley.size() / 2.0;
-    // The baseline: where the first row's glyphs stand, else an estimate from the font size.
-    let baseline = galley.rows.first().and_then(|row| row.row.glyphs.first().map(|g| row.pos.y + g.pos.y)).unwrap_or(galley.size().y * 0.8);
-    let base = at.y + baseline;
-    let cap = size * 0.72;
-    let y = match align {
-        TextVerticalAlign::Top => base - cap,
-        TextVerticalAlign::Middle => base - cap / 2.0,
-        TextVerticalAlign::Baseline => base,
-        TextVerticalAlign::Bottom => base + size * 0.24,
-    };
-    let half = (galley.size().x / 2.0 + t.space_3).min(r.width() / 2.0);
-    p.galley(at, galley, ink);
-    p.hline(r.center().x - half..=r.center().x + half, y, egui::Stroke::new(1.5, t.accent));
-}
-
-fn font_row(ui: &mut egui::Ui, k: &mut Tx) {
-    let builtin = tr!("sketch_text.builtin_font", family = solidcraft_engine::sketch::DEFAULT_FONT_FAMILY);
-    let current = if k.font.trim().is_empty() { builtin.clone() } else { k.font.clone() };
-    let families = families(ui.ctx());
-    let mut options = vec![ui_kit::SearchOption { value: "", label: &builtin, handle: Some("dialog:Font built-in") }];
-    if let Some(list) = &families {
-        options.extend(list.iter().map(|family| ui_kit::SearchOption { value: family, label: family, handle: None }));
-    }
-    let custom = is_font_file(&k.font_filter).then(|| tr!("sketch_text.use_font_file", path = k.font_filter.trim()));
-    if let Some(font) = ui_kit::searchable_dropdown(
-        ui,
-        "sketch_text_font",
-        &current,
-        &mut k.font_filter,
-        &options,
-        custom.as_deref(),
-        families.is_none().then(|| tr!("sketch_text.loading_fonts")),
-    ) {
-        k.font = font;
-        k.font_filter.clear();
-    }
 }
 
 /// The command OK runs. Fields take expressions with units and parameters; a bare number is
@@ -1561,8 +1500,8 @@ mod tests {
         let mut want = vec![i, ring];
         want.sort();
         assert_eq!(whole, want);
-        // Inside the O's counter, the text is picked too (its letters).
-        assert_eq!(text_profiles(&h.app.session, sid, counter).map(|v| v.len()), Some(2));
+        // Inside the O's counter, no text is picked: the counter is picked alone (#4753).
+        assert!(text_profiles(&h.app.session, sid, counter).is_none());
         assert!(text_profiles(&h.app.session, sid, 99).is_none());
     }
 
@@ -1619,6 +1558,26 @@ mod tests {
         let picked = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
         assert_eq!(picked.len(), 1, "{picked:?}");
         assert!(has(&picked, ring));
+    }
+
+    /// #4753, #12196: a click inside a letter's counter (the O's here), in the sketch and in the
+    /// Extrude dialog, picks that counter alone, not the letters round it.
+    #[test]
+    fn clicking_inside_a_counter_selects_the_counter_alone() {
+        let (mut h, sid, _, _, counter) = letters();
+        let at = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[counter].centroid;
+        h.step(&json!({"click":{"sketch":[at.x,at.y]}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch: sid, index: counter }]);
+        h.app.session.selection.clear();
+        h.app.finish_sketch();
+        h.frames(3);
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"world":[at.x,at.y,0.0]}})).unwrap();
+        h.frames(2);
+        let picked = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        assert_eq!(picked, vec![Sel::Profile { sketch: sid, index: counter }]);
     }
 
     #[test]

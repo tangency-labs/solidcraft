@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{Color32, Mesh, Shape, TextureHandle, TextureId, pos2};
+use solidcore_record::Vec3;
 use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
 
 use crate::SolveApp;
@@ -30,6 +31,8 @@ thread_local! {
     static PIXELS: RefCell<HashMap<u64, Cached>> = RefCell::new(HashMap::new());
     /// egui textures for the CPU path, by canvas id, with the version they hold.
     static TEX: RefCell<HashMap<u64, (u64, TextureHandle)>> = RefCell::new(HashMap::new());
+    /// The trace mask has its own texture namespace and lifetime, independent of saved canvases.
+    static TRACE_TEX: RefCell<Option<(u64, u64, TextureHandle, egui::Context)>> = const { RefCell::new(None) };
     static VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -68,6 +71,14 @@ fn forget_removed(app: &SolveApp) {
     let doc = &app.session.doc;
     PIXELS.with(|m| m.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
     TEX.with(|t| t.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
+    let tracing = app.tree.canvas_panel.as_ref().is_some_and(|p| {
+        p.trace
+            && !app.session.folder_hidden(crate::browser::CANVASES)
+            && doc.canvases.iter().any(|c| c.id == p.canvas && c.visible && c.opacity > 0.0)
+    });
+    if !tracing {
+        TRACE_TEX.with(|t| *t.borrow_mut() = None);
+    }
 }
 
 /// Canvas `c` is drawn at its first placement (used by unit tests for root bodies/canvases).
@@ -180,10 +191,16 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
     placed_canvases(app)
         .into_iter()
         .filter(|(c, _)| c.opacity > 0.0)
-        .filter_map(|(c, corners)| {
-            let (version, size, rgba) = pixels(c)?;
+        .flat_map(|(c, corners)| {
+            let Some((version, size, rgba)) = pixels(c) else { return Vec::new() };
             let corners = corners.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
-            Some(GpuImage { id: c.id, version, size, rgba, corners, opacity: c.opacity.clamp(0.0, 1.0) as f32 })
+            let image = GpuImage { id: c.id, version, size, rgba, corners, opacity: c.opacity.clamp(0.0, 1.0) as f32 };
+            // Keep the mask next to its reference image so later images retain their draw order.
+            let overlay = crate::browser_canvas::trace_overlay(app, c.id).map(|mut overlay| {
+                overlay.corners = corners;
+                overlay
+            });
+            std::iter::once(image).chain(overlay).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -205,50 +222,104 @@ fn texture(ctx: &egui::Context, c: &Canvas) -> Option<TextureId> {
     })
 }
 
+fn trace_texture(ctx: &egui::Context, image: &GpuImage) -> TextureId {
+    TRACE_TEX.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((id, version, texture, owner)) = cache.as_mut()
+            && *id == image.id
+            && *owner == *ctx
+        {
+            if *version != image.version {
+                texture.set(
+                    egui::ColorImage::from_rgba_unmultiplied([image.size[0] as usize, image.size[1] as usize], &image.rgba),
+                    egui::TextureOptions::LINEAR,
+                );
+                *version = image.version;
+            }
+            return texture.id();
+        }
+        let texture = ctx.load_texture(
+            "sc_canvas_trace",
+            egui::ColorImage::from_rgba_unmultiplied([image.size[0] as usize, image.size[1] as usize], &image.rgba),
+            egui::TextureOptions::LINEAR,
+        );
+        let id = texture.id();
+        *cache = Some((image.id, image.version, texture, ctx.clone()));
+        id
+    })
+}
+
+/// Both the picture and its mask use the same subdivided quad and UV orientation.
+fn paint_quad(painter: &egui::Painter, proj: &Proj, corners: [Vec3; 4], texture: TextureId, opacity: f32) {
+    let [bl, br, _, tl] = corners;
+    let arr = |p: Vec3| [p.x, p.y, p.z];
+    let (corner, u, v) = (arr(bl), arr(br - bl), arr(tl - bl));
+    let tint = Color32::from_white_alpha((opacity.clamp(0.0, 1.0) * 255.0) as u8);
+    let mut mesh = Mesh::with_texture(texture);
+    for j in 0..=CELLS {
+        for i in 0..=CELLS {
+            let (s, t) = (i as f64 / CELLS as f64, j as f64 / CELLS as f64);
+            let [x, y, z] = solidcraft_kernel::affine::parallelogram_point(corner, u, v, s, t);
+            // Behind the camera: skip rather than draw a torn image.
+            let Some(q) = proj.to_screen(solidcore_record::Vec3::new(x, y, z)) else { return };
+            mesh.vertices.push(egui::epaint::Vertex { pos: q, uv: pos2(s as f32, 1.0 - t as f32), color: tint });
+        }
+    }
+    let w = (CELLS + 1) as u32;
+    for j in 0..CELLS as u32 {
+        for i in 0..CELLS as u32 {
+            let a = j * w + i;
+            mesh.add_triangle(a, a + 1, a + w + 1);
+            mesh.add_triangle(a, a + w + 1, a + w);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 /// CPU viewport only: the images over the rendered model.
 pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     if app.viewport.gpu.is_some() {
         return;
     }
     forget_removed(app);
-    for (c, [bl, br, _, tl]) in placed_canvases(app) {
+    for (c, corners) in placed_canvases(app) {
         let Some(tex) = texture(ui.ctx(), c) else { continue };
-        let arr = |p: solidcore_record::Vec3| [p.x, p.y, p.z];
-        let (corner, u, v) = (arr(bl), arr(br - bl), arr(tl - bl));
-        let tint = Color32::from_white_alpha((c.opacity.clamp(0.0, 1.0) * 255.0) as u8);
-        let mut mesh = Mesh::with_texture(tex);
-        let mut ok = true;
-        for j in 0..=CELLS {
-            for i in 0..=CELLS {
-                let (s, t) = (i as f64 / CELLS as f64, j as f64 / CELLS as f64);
-                // The point on the image's quad, from the kernel.
-                let [x, y, z] = solidcraft_kernel::affine::parallelogram_point(corner, u, v, s, t);
-                let Some(q) = proj.to_screen(solidcore_record::Vec3::new(x, y, z)) else {
-                    ok = false;
-                    continue;
-                };
-                mesh.vertices.push(egui::epaint::Vertex { pos: q, uv: pos2(s as f32, 1.0 - t as f32), color: tint });
-            }
+        paint_quad(painter, proj, corners, tex, c.opacity as f32);
+        if let Some(image) = crate::browser_canvas::trace_overlay(app, c.id) {
+            let tex = trace_texture(ui.ctx(), &image);
+            paint_quad(painter, proj, corners, tex, image.opacity);
         }
-        // Behind the camera: skip rather than draw a torn image.
-        if !ok {
-            continue;
-        }
-        let w = (CELLS + 1) as u32;
-        for j in 0..CELLS as u32 {
-            for i in 0..CELLS as u32 {
-                let a = j * w + i;
-                mesh.add_triangle(a, a + 1, a + w + 1);
-                mesh.add_triangle(a, a + w + 1, a + w);
-            }
-        }
-        painter.add(Shape::mesh(mesh));
     }
 }
 
 #[cfg(test)]
 mod codec_tests {
     use super::decode_reference;
+
+    #[test]
+    fn trace_texture_updates_in_place_and_is_released_after_closing_the_tool() {
+        use std::sync::Arc;
+
+        let h = crate::scenario::Harness::new();
+        let mut image =
+            crate::gpu::GpuImage { id: u64::MAX, version: 1, size: [2, 2], rgba: Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0 };
+        let first = super::trace_texture(&h.ctx, &image);
+        image.version += 1;
+        image.rgba = Arc::new(vec![128; 16]);
+        let updated = super::trace_texture(&h.ctx, &image);
+        assert_eq!(first, updated, "dragging the tolerance must update the existing texture");
+        super::TRACE_TEX.with(|cache| assert_eq!(cache.borrow().as_ref().unwrap().1, image.version));
+        let another = egui::Context::default();
+        super::trace_texture(&another, &image);
+        super::TRACE_TEX.with(|cache| {
+            let cache = cache.borrow();
+            let owner = &cache.as_ref().unwrap().3;
+            assert_eq!(owner, &another, "a new context needs its own uploaded texture");
+            assert_ne!(owner, &h.ctx, "texture handles cannot move between egui contexts");
+        });
+        super::forget_removed(&h.app);
+        super::TRACE_TEX.with(|cache| assert!(cache.borrow().is_none(), "a closed tool must release the mask texture"));
+    }
 
     #[test]
     fn design_tabs_keep_their_own_canvas_pixels() {

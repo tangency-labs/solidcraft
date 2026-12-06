@@ -163,3 +163,21 @@ fn a_session_failure_says_what_the_session_noted() {
          does not sew into the body along its creases and rails, at the edge at (-10.000, 2.500, 4.000)"
     );
 }
+
+/// Where both the mitre and Auto's turns are refused, `Turn::MitreFirst` reports the size
+/// refusal whose largest fit is larger (the larger size one of the two turn rules says fits),
+/// and the mitre's refusal otherwise.
+#[test]
+fn mitre_first_reports_the_larger_fit_of_two_size_refusals() {
+    let too_large = |size: f64| Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why: None,
+    };
+    assert_eq!(larger_fit(too_large(1.5), too_large(2.5)), too_large(2.5));
+    assert_eq!(larger_fit(too_large(2.5), too_large(1.5)), too_large(2.5));
+    assert_eq!(larger_fit(too_large(2.0), Error::NoRoom), too_large(2.0));
+    assert_eq!(larger_fit(Error::NoRoom, too_large(2.0)), Error::NoRoom);
+}

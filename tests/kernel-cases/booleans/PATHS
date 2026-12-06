@@ -18,7 +18,7 @@ crates/engine/src/cmd/surface.rs
 crates/kernel/src/assemble.rs
 crates/kernel/src/delete_face.rs
 crates/kernel/src/draft_corners.rs
-crates/features-plastic/src/emboss.rs
+crates/feature-plastic/src/emboss.rs
 crates/kernel/src/fill.rs
 crates/kernel/src/helix.rs
 crates/kernel/src/intersection.rs

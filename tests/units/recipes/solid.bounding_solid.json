@@ -1,0 +1,86 @@
+[
+  {
+    "call": {
+      "command": "solid.bounding_solid",
+      "params": {
+        "margin": "$V"
+      }
+    },
+    "field": ".margin",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 38.1,
+        "text": 38.1,
+        "unit": 38.1
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.bounding_solid",
+      "params": {
+        "margins": [
+          0,
+          "$V",
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".margins[]",
+    "note": "reads x size of all bodies (box 1 in + the +X margin)",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 31.75,
+        "text": 31.75,
+        "unit": 31.75
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

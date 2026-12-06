@@ -166,7 +166,9 @@ use crate::topology::proto_topology::{
 };
 use crate::EntityRef;
 
-use super::coincident_strip::{crossing_inside_coincident_pair, strip_contacts};
+use super::coincident_strip::{
+    crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
+};
 use super::curved_strip::drop_strip_crossings;
 use super::duplicate_edge_run::drop_duplicate_edge_runs;
 use super::p1::{
@@ -1952,7 +1954,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
-        let contacts = strip_contacts(k, brep, &intersections, approx_tol)?;
+        let mut contacts = strip_contacts(k, brep, &intersections, approx_tol)?;
+        // (#19680) and those of the strips between a curve and a seam beside it
+        contacts.extend(seam_strip_contacts(k, &*brep, &intersections)?);
         self.proto_topo_mgr
             .as_mut()
             .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "no proto topology manager"))?

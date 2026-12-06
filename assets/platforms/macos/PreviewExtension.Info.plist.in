@@ -35,7 +35,7 @@
     <key>NSExtensionAttributes</key>
     <dict>
       <key>QLSupportedContentTypes</key>
-      <array><string>io.tangencylabs.solidcraft.design</string></array>
+      <array><string>io.tangencylabs.solidcraft.design</string><string>io.tangencylabs.solidcraft.part</string><string>io.tangencylabs.solidcraft.assembly</string></array>
       <!-- A view-controller preview (the model turns with the pointer), not a data-based one. -->
       <key>QLIsDataBasedPreview</key>
       <false/>

@@ -24,6 +24,17 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
             Value::String(x) => (x.clone(), s.doc.find_feature(x)),
             _ => return Err(bad(cmd, "`sketch` must be an id or a name")),
         };
+        // An annotation plane's sketch is a sketch to every sketch command (RFC 0025): its id
+        // names it, or its name when no feature has that name.
+        if found.is_none() {
+            let plane = match v {
+                Value::Number(n) => n.as_u64().and_then(|id| s.doc.annotations.plane(id)),
+                _ => s.doc.annotations.planes.iter().find(|plane| plane.name == key || plane.id.to_string() == key),
+            };
+            if let Some(plane) = plane {
+                return Ok(plane.id);
+            }
+        }
         let f = found.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
         if !matches!(f.kind, FeatureKind::Sketch { .. }) {
             return Err(bad(cmd, format!("`{key}` is not a sketch")));
@@ -36,6 +47,12 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
 /// The sketch being edited, if any; each command keeps its own refusal when there is none.
 pub(super) fn active(s: &Session) -> Option<u64> {
     s.active_sketch
+}
+
+/// Whether sketch `id` is an annotation plane's (RFC 0025): it holds projected model geometry and
+/// driven dimensions only.
+pub(super) fn is_annotation(s: &Session, id: u64) -> bool {
+    s.doc.feature(id).is_none() && s.doc.annotations.plane(id).is_some()
 }
 
 /// Sketch `id`, to read.
@@ -129,7 +146,11 @@ pub(super) fn edit_sheet<T>(
     let design = s.doc.clone();
     let mut candidate = s.drawing(cmd)?.solve_sheet_sketch(&design, entry.sketch)?.sketch;
     let mut source = (*design).clone();
+    let guard = super::sketch_group::GroupGuard::new(&candidate);
     let out = change(&mut candidate, &mut source)?;
+    if let Some(guard) = &guard {
+        guard.check(&candidate, cmd)?;
+    }
     if source != *design {
         return Err(bad(cmd, "a sheet sketch cannot change the source design or its parameters"));
     }

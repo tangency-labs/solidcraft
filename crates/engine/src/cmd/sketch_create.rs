@@ -1,8 +1,8 @@
 //! More sketch creation tools: midpoint line, tangent arc, tangent circles, center-point and
 //! arc slots.
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, LinkSource, Shape, Sketch, TextAlign, TextExprs, TextStyle, TextVerticalAlign};
 
@@ -710,8 +710,8 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
     }
     let guide = guide(sk, &src);
     let exprs = text_exprs(&src);
-    sk.set_link_source(&l, src.clone());
     sk.update_link(&l, &geom)?;
+    sk.set_link_source(&l, src);
     let curves = ids_of(sk, &sk.link_curves(&l));
     Ok(TextChange { link: l, curves, guide, exprs })
 }
@@ -1081,7 +1081,7 @@ fn spline_cv3(s: &mut Session, p: &Value) -> Result<Value> {
         Some(d) => d
             .as_u64()
             .and_then(|d| u8::try_from(d).ok())
-            .filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+            .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
             .ok_or_else(|| bad(cmd, "`degree` must be a whole number from 1 to 9"))?,
     };
     spline(s, p, cmd, true, degree, None)
@@ -1109,7 +1109,7 @@ fn spline_knots(s: &mut Session, p: &Value) -> Result<Value> {
         .get("degree")
         .and_then(Value::as_u64)
         .and_then(|d| u8::try_from(d).ok())
-        .filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+        .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
         .ok_or_else(|| bad(cmd, "`degree` must be a whole number from 1 to 9"))?;
     let knots = number_list(p, "knots", cmd)?;
     let weights = match p.get("weights") {
@@ -1137,6 +1137,7 @@ fn spline_insert_point(s: &mut Session, p: &Value) -> Result<Value> {
     let ((point, curve), info) = edit(s, p, cmd, false, |sk, _| {
         let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?;
         let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, &[id.to_string()], cmd)?;
         let new = match end {
             None => sk.insert_spline_point(c, at),
             Some(at_start) => sk.extend_spline(c, at, at_start),
@@ -1156,6 +1157,7 @@ fn spline_remove_point(s: &mut Session, p: &Value) -> Result<Value> {
     let point = str_(p, "point").ok_or_else(|| bad(cmd, "`point` must be one of the spline's points"))?.to_string();
     let ((point, deleted), info) = edit(s, p, cmd, false, |sk, _| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         let at = sk.resolve_point(&point).ok_or_else(|| bad(cmd, format!("unknown sketch point `{point}`")))?;
         let name = sk.points.get(at).map_or(point.clone(), |q| q.id.clone());
         let deleted = sk.remove_spline_point(c, at).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1170,6 +1172,7 @@ fn spline_control_polygon(s: &mut Session, p: &Value) -> Result<Value> {
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?;
     let (out, info) = edit(s, p, cmd, false, |sk, _| {
         let curve = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, &[id.to_string()], cmd)?;
         let sides = sk.add_spline_control_polygon(curve).map_err(|error| bad(cmd, error.to_string()))?;
         Ok((ids_of(sk, &sides), Vec::new()))
     })?;
@@ -1181,6 +1184,7 @@ fn spline_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
     let (handles, info) = edit(s, p, cmd, false, |sk, _| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         if matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if !handles.is_empty()) {
             return Err(bad(cmd, format!("`{id}` already has tangent handles")));
         }
@@ -1199,6 +1203,7 @@ fn spline_reset_handles(s: &mut Session, p: &Value) -> Result<Value> {
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
     let (removed, info) = edit(s, p, cmd, false, |sk, _| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         let (spline, handles) = match sk.curves.get(c) {
             Some(curve) => match &curve.kind {
                 CurveKind::Spline { handles, .. } => (curve.id.clone(), handles.clone()),
@@ -1682,8 +1687,8 @@ pub(super) fn solve_new_only(sk: &mut Sketch, first_new: usize) {
 
 #[cfg(test)]
 mod blend_tests {
+    use cad_values::{Seg2, Vec2};
     use serde_json::{Value, json};
-    use solidcore_record::{Seg2, Vec2};
     use solidcraft_geom::prelude::*;
     use solidcraft_sketch::CurveKind;
 

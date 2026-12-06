@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "ui.edit_in_place_banner_configuration": "تحرير في {name}، التكوين {configuration}",
+    "ui.edit_in_place_configuration_activate_failed": "تعذر تبديل {name} إلى التكوين {configuration}: {error}",
+    "ui.edit_in_place_configuration_dirty_open": "احفظ {name} أو بدّله قبل تحرير تكوين آخر في مكانه",
+    "ui.edit_in_place_configuration_missing": "لم يعد التكوين المرتبط موجوداً في {name}؛ حدد تكويناً مرة أخرى",
+    "ui.edit_in_place_configuration_replaced": "تم استبدال التكوين المرتبط في {name}؛ حدد تكويناً مرة أخرى",
+    "ui.edit_in_place_configuration_restore_failed": "تعذرت استعادة التكوين {configuration} في {name}: {error}",
+    "ui.edit_in_place_configuration_unmatched": "يحتوي {name} على قيم محفوظة مخصصة لا تطابق أي صف تكوين. افتح {name} مباشرة أو فعّل صف تكوين قبل تحريره في مكانه."
+  },
+  "de": {
+    "ui.edit_in_place_banner_configuration": "Bearbeitung in {name}, Konfiguration {configuration}",
+    "ui.edit_in_place_configuration_activate_failed": "{name} konnte nicht auf Konfiguration {configuration} umgestellt werden: {error}",
+    "ui.edit_in_place_configuration_dirty_open": "Speichern oder wechseln Sie {name}, bevor Sie eine andere Konfiguration direkt bearbeiten",
+    "ui.edit_in_place_configuration_missing": "Die verknüpfte Konfiguration ist nicht mehr in {name}; wählen Sie erneut eine Konfiguration",
+    "ui.edit_in_place_configuration_replaced": "Die verknüpfte Konfiguration in {name} wurde ersetzt; wählen Sie erneut eine Konfiguration",
+    "ui.edit_in_place_configuration_restore_failed": "Konfiguration {configuration} in {name} konnte nicht wiederhergestellt werden: {error}",
+    "ui.edit_in_place_configuration_unmatched": "{name} enthält benutzerdefinierte gespeicherte Werte, die keiner Konfigurationszeile entsprechen. Öffnen Sie {name} direkt oder aktivieren Sie eine Konfigurationszeile, bevor Sie direkt bearbeiten."
+  },
+  "en": {
+    "ui.edit_in_place_banner_configuration": "Editing in {name}, configuration {configuration}",
+    "ui.edit_in_place_configuration_activate_failed": "Could not switch {name} to configuration {configuration}: {error}",
+    "ui.edit_in_place_configuration_dirty_open": "Save or switch {name} before editing another configuration in place",
+    "ui.edit_in_place_configuration_missing": "The linked configuration is no longer in {name}; select a configuration again",
+    "ui.edit_in_place_configuration_replaced": "The linked configuration in {name} was replaced; select a configuration again",
+    "ui.edit_in_place_configuration_restore_failed": "Could not restore configuration {configuration} in {name}: {error}",
+    "ui.edit_in_place_configuration_unmatched": "{name} has custom saved values that do not match a configuration row. Open {name} directly or activate a configuration row before editing it in place."
+  },
+  "he": {
+    "ui.edit_in_place_banner_configuration": "עריכה בתוך {name}, תצורה {configuration}",
+    "ui.edit_in_place_configuration_activate_failed": "לא ניתן להעביר את {name} לתצורה {configuration}: {error}",
+    "ui.edit_in_place_configuration_dirty_open": "יש לשמור או להחליף את {name} לפני עריכת תצורה אחרת במקום",
+    "ui.edit_in_place_configuration_missing": "התצורה המקושרת אינה נמצאת עוד ב-{name}; יש לבחור תצורה שוב",
+    "ui.edit_in_place_configuration_replaced": "התצורה המקושרת ב-{name} הוחלפה; יש לבחור תצורה שוב",
+    "ui.edit_in_place_configuration_restore_failed": "לא ניתן לשחזר את התצורה {configuration} ב-{name}: {error}",
+    "ui.edit_in_place_configuration_unmatched": "ל-{name} יש ערכים שמורים מותאמים אישית שאינם תואמים לאף שורת תצורה. יש לפתוח את {name} ישירות או להפעיל שורת תצורה לפני עריכה במקום."
+  },
+  "ja": {
+    "ui.edit_in_place_banner_configuration": "{name} 内で編集中、構成 {configuration}",
+    "ui.edit_in_place_configuration_activate_failed": "{name} を構成 {configuration} に切り替えられませんでした: {error}",
+    "ui.edit_in_place_configuration_dirty_open": "別の構成をその場で編集する前に、{name} を保存または切り替えてください",
+    "ui.edit_in_place_configuration_missing": "リンクされた構成は {name} に存在しません；構成を再度選択してください",
+    "ui.edit_in_place_configuration_replaced": "{name} のリンクされた構成が置き換えられました；構成を再度選択してください",
+    "ui.edit_in_place_configuration_restore_failed": "{name} の構成 {configuration} を復元できませんでした: {error}",
+    "ui.edit_in_place_configuration_unmatched": "{name} には構成行と一致しないカスタム保存値があります。その場で編集する前に {name} を直接開くか構成行を有効にしてください。"
+  },
+  "ko": {
+    "ui.edit_in_place_banner_configuration": "{name}에서 편집 중, 구성 {configuration}",
+    "ui.edit_in_place_configuration_activate_failed": "{name}을(를) 구성 {configuration}(으)로 전환할 수 없습니다: {error}",
+    "ui.edit_in_place_configuration_dirty_open": "다른 구성을 제자리 편집하기 전에 {name}을(를) 저장하거나 전환하세요",
+    "ui.edit_in_place_configuration_missing": "연결된 구성이 {name}에 더 이상 없습니다; 구성을 다시 선택하세요",
+    "ui.edit_in_place_configuration_replaced": "{name}의 연결된 구성이 교체되었습니다; 구성을 다시 선택하세요",
+    "ui.edit_in_place_configuration_restore_failed": "{name}에서 구성 {configuration}을(를) 복원할 수 없습니다: {error}",
+    "ui.edit_in_place_configuration_unmatched": "{name}에 구성 행과 일치하지 않는 사용자 지정 저장 값이 있습니다. 제자리 편집 전에 {name}을(를) 직접 열거나 구성 행을 활성화하세요."
+  },
+  "vi": {
+    "ui.edit_in_place_banner_configuration": "Đang chỉnh sửa trong {name}, cấu hình {configuration}",
+    "ui.edit_in_place_configuration_activate_failed": "Không thể chuyển {name} sang cấu hình {configuration}: {error}",
+    "ui.edit_in_place_configuration_dirty_open": "Hãy lưu hoặc chuyển {name} trước khi chỉnh sửa tại chỗ một cấu hình khác",
+    "ui.edit_in_place_configuration_missing": "Cấu hình được liên kết không còn trong {name}; hãy chọn lại một cấu hình",
+    "ui.edit_in_place_configuration_replaced": "Cấu hình được liên kết trong {name} đã bị thay thế; hãy chọn lại một cấu hình",
+    "ui.edit_in_place_configuration_restore_failed": "Không thể khôi phục cấu hình {configuration} trong {name}: {error}",
+    "ui.edit_in_place_configuration_unmatched": "{name} có giá trị đã lưu tùy chỉnh không khớp với hàng cấu hình nào. Hãy mở trực tiếp {name} hoặc kích hoạt một hàng cấu hình trước khi chỉnh sửa tại chỗ."
+  },
+  "zh": {
+    "ui.edit_in_place_banner_configuration": "正在 {name} 中编辑，配置 {configuration}",
+    "ui.edit_in_place_configuration_activate_failed": "无法将 {name} 切换到配置 {configuration}：{error}",
+    "ui.edit_in_place_configuration_dirty_open": "在就地编辑另一个配置前，请先保存或切换 {name}",
+    "ui.edit_in_place_configuration_missing": "链接的配置已不在 {name} 中；请重新选择配置",
+    "ui.edit_in_place_configuration_replaced": "{name} 中链接的配置已被替换；请重新选择配置",
+    "ui.edit_in_place_configuration_restore_failed": "无法在 {name} 中恢复配置 {configuration}：{error}",
+    "ui.edit_in_place_configuration_unmatched": "{name} 包含与任何配置行都不匹配的自定义保存值。请先直接打开 {name} 或激活一个配置行，然后再就地编辑。"
+  }
+}

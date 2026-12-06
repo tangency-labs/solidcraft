@@ -1,0 +1,319 @@
+[
+  {
+    "call": {
+      "command": "solid.pattern.path",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count": 2,
+        "distance": "$V",
+        "path": [
+          "l1"
+        ],
+        "path_sketch": "Path"
+      }
+    },
+    "field": ".distance",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 19.05,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "4 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.path",
+      "params": {
+        "bodies": [
+          "Pin"
+        ],
+        "count": 2,
+        "path_body": "Block",
+        "path_edges": [
+          [
+            "$V",
+            0,
+            25.4
+          ]
+        ],
+        "spacing": "1 in"
+      }
+    },
+    "field": ".path_edges<PathEdgePoints>[]",
+    "note": "a pick on the block's top front edge; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 38.1,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.pattern.path): invalid parameters for `solid.pattern.path`: each `path_edges` entry must be a point [x,y,z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Block",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "1 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Pin",
+          "corner": [
+            0,
+            "-0.25 in",
+            "1 in"
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.path",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count": 2,
+        "path": [
+          "l1"
+        ],
+        "path_sketch": "Path",
+        "spacing": "$V"
+      }
+    },
+    "field": ".spacing",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 19.05,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "4 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pattern.path",
+      "params": {
+        "bodies": [
+          "P"
+        ],
+        "count": 2,
+        "path": [
+          "l1",
+          "l2"
+        ],
+        "path_sketch": "Path",
+        "spacing": "3 in",
+        "start": "$V"
+      }
+    },
+    "field": ".start",
+    "note": "the path turns a corner at 2 in; the copy's offset along the second segment is start + 3 in - 2 in, so y max reads start",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 44.45,
+        "text": 44.45,
+        "unit": 44.45
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "P",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "length": "0.5 in",
+          "width": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "2 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l2"
+          ],
+          "points": [
+            [
+              "2 in",
+              0
+            ],
+            [
+              "2 in",
+              "4 in"
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]

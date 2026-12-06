@@ -4,8 +4,8 @@ use crate::{
     DocError, Result,
     render_surface::{RenderBodyTarget, bounded_sequence},
 };
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_render::transmission::{Transmission, subsurface::Subsurface};
 use solidcraft_viewport::surface::OpaqueSurface;
 use std::collections::BTreeSet;

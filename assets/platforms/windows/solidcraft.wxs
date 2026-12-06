@@ -10,7 +10,8 @@
   (Program Files\SolidCraft, or %LocalAppData%\Programs\SolidCraft just for me; an update keeps
   the installed scope and folder and skips both pages), Ready, progress, and a Finish page with a
   ticked "Launch SolidCraft" box. Installs a Start Menu shortcut, solidcraft-cli (and adds its folder to the system PATH), the licence files (including
-  THIRD-PARTY-LICENSES.txt), makes SolidCraft the owner of `.sc` (and of the older `.solidcraft`) and of `solidcraft://` links, and offers it under
+  THIRD-PARTY-LICENSES.txt), makes SolidCraft the owner of `.sc` (and of the older `.solidcraft`), of the linked design files
+  (`.scprt`, `.scasm`, `.scdwg`, `.scdwgt`, each with its own icon) and of `solidcraft://` links, and offers it under
   "Open with" for STEP, IGES, 3MF and STL. `msiexec /qn` installs silently.
 
   Install scope (docs/book/src/guide/getting-started.md, "Installing on Windows"). The package is
@@ -228,6 +229,28 @@
             <Verb Id="open" Command="Open" TargetFile="SolidcraftExe" Argument="&quot;%1&quot;" />
           </Extension>
         </ProgId>
+        <!-- Linked design files: the same container as .sc, named for what they hold, each with its
+             own document icon (assets/icons/documents). SolidCraft is their default app. -->
+        <ProgId Id="Solidcraft.Part" Description="SolidCraft Part" Icon="PartIcon" IconIndex="0">
+          <Extension Id="scprt" ContentType="application/x-solidcraft-part">
+            <Verb Id="open" Command="Open" TargetFile="SolidcraftExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
+        <ProgId Id="Solidcraft.Assembly" Description="SolidCraft Assembly" Icon="AssemblyIcon" IconIndex="0">
+          <Extension Id="scasm" ContentType="application/x-solidcraft-assembly">
+            <Verb Id="open" Command="Open" TargetFile="SolidcraftExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
+        <ProgId Id="Solidcraft.Drawing" Description="SolidCraft Drawing" Icon="DrawingIcon" IconIndex="0">
+          <Extension Id="scdwg" ContentType="application/x-solidcraft-drawing">
+            <Verb Id="open" Command="Open" TargetFile="SolidcraftExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
+        <ProgId Id="Solidcraft.DrawingTemplate" Description="SolidCraft Drawing Template" Icon="DrawingTemplateIcon" IconIndex="0">
+          <Extension Id="scdwgt" ContentType="application/x-solidcraft-drawing-template">
+            <Verb Id="open" Command="Open" TargetFile="SolidcraftExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
         <!-- STEP, IGES and meshes: offered under "Open with", never forced as the default
              (the rest of their registration is in solidcraft-registry.wxi). -->
         <ProgId Id="Solidcraft.Model" Description="3D model" Icon="SolidcraftExe" IconIndex="0" />
@@ -249,6 +272,14 @@
         <RegistryValue Root="HKMU" Key="Software\SolidCraft" Name="ProductCode" Value="[ProductCode]" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\SolidCraft" Name="SortableVersion" Value="$(var.SortableVersion)" Type="string" />
         <RemoveFile Id="RemoveUserStartMenuShortcut" Directory="ProgramMenuFolder" Name="SolidCraft.lnk" On="uninstall" />
+      </Component>
+
+      <!-- The document icons the file types above show (several unversioned files: an explicit GUID, WIX0367). -->
+      <Component Id="SolidcraftDocumentIcons" Guid="5D2A8E61-3B7C-4F90-9A1E-C47B6D02F3A8" Subdirectory="icons">
+        <File Id="PartIcon" Source="$(var.BinDir)\icons\part.ico" KeyPath="yes" />
+        <File Id="AssemblyIcon" Source="$(var.BinDir)\icons\assembly.ico" />
+        <File Id="DrawingIcon" Source="$(var.BinDir)\icons\drawing.ico" />
+        <File Id="DrawingTemplateIcon" Source="$(var.BinDir)\icons\drawing-template.ico" />
       </Component>
 
       <Component Id="SolidcraftCli">

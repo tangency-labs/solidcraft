@@ -180,7 +180,7 @@ fn ser_as_true(e: &SolidError) -> bool {
 /// default-construct to them; a failure partway through `EvaluateBinormal`, which
 /// has written some outputs already, is not modelled). [`SolidError::Unported`], null
 /// dereferences and dangling ids propagate.
-pub(crate) fn binormal_ignoring_status(
+pub fn binormal_ignoring_status(
     k: &Kernel,
     b: &mut Brep,
     eu: EdgeuseId,

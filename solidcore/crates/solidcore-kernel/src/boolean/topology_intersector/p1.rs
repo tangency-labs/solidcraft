@@ -1809,8 +1809,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     }
 
     /// Populate valid paired mate-map fixtures without exposing maps in production.
-    #[cfg(test)]
-    pub(crate) fn seed_mates_for_test(&mut self, pairs: &[(O, O)]) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_mates_for_test(&mut self, pairs: &[(O, O)]) {
         for &(primary, other) in pairs {
             self.b_to_o
                 .get_or_insert_with(BTreeMap::new)

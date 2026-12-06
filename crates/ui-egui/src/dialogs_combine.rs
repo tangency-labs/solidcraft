@@ -4,6 +4,8 @@
 //! rule on the list. OK sends the list as `solid.combine`'s `placement`, with a rule whose two
 //! references are picked but not yet added; the preview shows the tool where the rules put it.
 
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::{Accessory, Content, Field};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::CombineConstraint;
 use solidcraft_engine::doc::joints::Constraint;
@@ -11,7 +13,6 @@ use solidcraft_engine::doc::joints::Constraint;
 use crate::SolveApp;
 use crate::dialogs_assembly::{SNAPS, SnapPt, picked_snap};
 use crate::selection::SelInput;
-use crate::ui_kit::{self, StatusTone, choice_row, expr_row, status_line};
 
 /// The pick input for the tool's reference, shown while the tool is placed.
 pub(crate) const TOOL_REFERENCE: &str = "ui.combine_tool_reference";
@@ -113,88 +114,91 @@ fn rule_label(i: usize, rule: &Value) -> String {
 
 /// The section's rows, under the Combine dialog's own; `tools` is how many tool bodies are picked.
 /// True when Enter was pressed in a value.
-pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, f: &mut PlacementForm, inputs: &mut Vec<SelInput>, active: &mut usize, tools: usize) -> bool {
-    let mut enter = false;
-    ui_kit::section(ui, "combine_placement", tr!("ui.combine_placement"), f.on, |ui| {
-        let one = tools == 1;
-        ui.add_enabled_ui(one, |ui| {
-            let r = ui_kit::checkbox(ui, tr!("ui.combine_place_tool"), &mut f.on);
-            crate::scenario::publish_handle("dialog:combine_place_tool", r.rect.center());
-        });
-        if !one {
-            status_line(ui, tr!("ui.combine_placement_one_tool"), StatusTone::Dim);
+pub(crate) fn rows(
+    app: &SolveApp,
+    host: &mut impl ToolBody,
+    f: &mut PlacementForm,
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    tools: usize,
+    drafts: &mut crate::dialogs::ModeDrafts,
+) -> bool {
+    let one = tools == 1;
+    let was_on = f.on;
+    let shown = was_on && one;
+    let pending = shown.then(|| pending(app, inputs)).flatten();
+    let choices = pending.as_ref().map(|(fit, ..)| fit.as_slice()).unwrap_or_default();
+    let labels: Vec<_> = choices.iter().map(|c| crate::dialogs_constrain::label(*c)).collect();
+    let mut pos = f.rule.and_then(|r| choices.iter().position(|c| *c == r)).unwrap_or(0);
+    let status = shown.then(|| freedom(app, inputs)).flatten();
+    let rules: Vec<_> = f.rules.iter().enumerate().map(|(i, rule)| (format!("dialog:combine_remove:{}", i + 1), rule_label(i, rule))).collect();
+    let mut removed = vec![false; rules.len()];
+    let mut add = false;
+    let mut fields = vec![
+        Field::toggle("enable", tr!("ui.combine_place_tool"), &mut f.on)
+            .enabled(one)
+            .target("dialog:combine_place_tool")
+            .reveals(&[TOOL_REFERENCE, TARGET_REFERENCE]),
+    ];
+    if !one {
+        fields.push(Field::hint("one_tool", tr!("ui.combine_placement_one_tool")));
+    }
+    if shown {
+        for ((key, name), remove) in rules.iter().zip(&mut removed) {
+            fields.push(
+                Field::accessory(key, Accessory::Removable { label: name, summary: "", tip: tr!("ui.combine_placement_remove"), remove }).target(key),
+            );
         }
-        let shown = f.on && one;
-        let had = inputs.iter().any(|i| i.label == TOOL_REFERENCE);
-        crate::dialogs::set_object_accepting(inputs, active, TOOL_REFERENCE, SNAPS, shown);
-        crate::dialogs::set_object_accepting(inputs, active, TARGET_REFERENCE, SNAPS, shown);
-        // Just shown: the first pick is the tool's, as the hint asks (adding Target Reference made
-        // it the active one). Later, the input the user chose stays active.
-        if shown
-            && !had
-            && let Some(at) = inputs.iter().position(|i| i.label == TOOL_REFERENCE)
-        {
-            *active = at;
-        }
-        if !shown {
-            return;
-        }
-        // The rules added, each with its Remove button.
-        let mut remove = None;
-        for (i, rule) in f.rules.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(rule_label(i, rule));
-                let r = ui_kit::button(ui, tr!("ui.combine_placement_remove"), ui_kit::Button::Normal);
-                crate::scenario::publish_handle(&format!("dialog:combine_remove:{}", i + 1), r.rect.center());
-                if r.clicked() {
-                    remove = Some(i);
+        if pending.is_none() {
+            fields.push(Field::hint("pick_rule", tr!("ui.combine_placement_hint")));
+        } else if choices.is_empty() {
+            fields.push(Field::content("incompatible", Content::Error(tr!("constrain.none_fit"))));
+        } else {
+            let rule = choices.get(pos).copied();
+            fields.push(Field::choice("combine_rule", tr!("constrain.type"), &mut pos, &labels));
+            match rule {
+                Some(Constraint::Angle) => fields.push(Field::expr("angle", tr!("constrain.angle"), &mut f.angle, "")),
+                Some(Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent) => {
+                    fields.push(Field::expr("offset", tr!("constrain.offset"), &mut f.offset, ""))
                 }
-            });
-        }
-        if let Some(i) = remove {
-            f.rules.remove(i);
-        }
-        // The next rule: the rules its picks fit, its gap or angle, and Add.
-        match pending(app, inputs) {
-            None => {
-                status_line(ui, tr!("ui.combine_placement_hint"), StatusTone::Dim);
+                _ => {}
             }
-            Some((fit, ..)) if fit.is_empty() => {
-                status_line(ui, tr!("constrain.none_fit"), StatusTone::Error);
-            }
-            Some((fit, ..)) => {
-                let mut pos = f.rule.and_then(|r| fit.iter().position(|c| *c == r)).unwrap_or(0);
-                let labels: Vec<&str> = fit.iter().map(|c| crate::dialogs_constrain::label(*c)).collect();
-                choice_row(ui, tr!("constrain.type"), "combine_rule", &mut pos, &labels);
-                f.rule = fit.get(pos).copied();
-                match f.rule {
-                    Some(Constraint::Angle) => enter |= expr_row(ui, tr!("constrain.angle"), &mut f.angle),
-                    Some(Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent) => {
-                        enter |= expr_row(ui, tr!("constrain.offset"), &mut f.offset)
-                    }
-                    _ => {}
-                }
-                ui_kit::checkbox(ui, tr!("constrain.flip"), &mut f.flip);
-                let r = ui_kit::button(ui, tr!("ui.combine_placement_add"), ui_kit::Button::Normal);
-                crate::scenario::publish_handle("dialog:combine_add", r.rect.center());
-                if r.clicked()
-                    && let Some(Ok(p)) = next_rule(app, f, inputs)
-                {
-                    f.rules.push(p);
-                    f.flip = false;
-                    for input in inputs.iter_mut().filter(|i| i.label == TOOL_REFERENCE || i.label == TARGET_REFERENCE) {
-                        input.items.clear();
-                        input.from_face.clear();
-                    }
-                    *active = inputs.iter().position(|i| i.label == TOOL_REFERENCE).unwrap_or(*active);
-                }
-            }
+            fields.extend([
+                Field::toggle("flip", tr!("constrain.flip"), &mut f.flip),
+                Field::action("add", tr!("ui.combine_placement_add"), true, &mut add).target("dialog:combine_add"),
+            ]);
         }
-        if let Some((text, warn)) = freedom(app, inputs) {
-            let r = status_line(ui, &text, if warn { StatusTone::Warning } else { StatusTone::Dim });
-            crate::scenario::publish_handle("dialog:combine_freedom", r.rect.center());
+        if let Some((text, warn)) = &status {
+            fields.push(if *warn { Field::warning("freedom", text) } else { Field::hint("freedom", text) }.target("dialog:combine_freedom"));
         }
-    });
+    }
+    let enter = render(host, [Field::section("combine_placement", tr!("ui.combine_placement"), was_on, fields)]);
+    let shown = f.on && one;
+    let had = inputs.iter().any(|i| i.label == TOOL_REFERENCE);
+    drafts.pick(inputs, active, TOOL_REFERENCE, SNAPS, shown);
+    drafts.pick(inputs, active, TARGET_REFERENCE, SNAPS, shown);
+    if shown
+        && !had
+        && let Some(at) = inputs.iter().position(|i| i.label == TOOL_REFERENCE)
+    {
+        *active = at;
+    }
+    if !shown {
+        return enter;
+    }
+    if let Some(index) = removed.iter().position(|remove| *remove) {
+        f.rules.remove(index);
+    }
+    if !choices.is_empty() {
+        f.rule = choices.get(pos).copied();
+    }
+    if add && let Some(Ok(rule)) = next_rule(app, f, inputs) {
+        f.rules.push(rule);
+        for input in inputs.iter_mut().filter(|i| i.label == TOOL_REFERENCE || i.label == TARGET_REFERENCE) {
+            input.items.clear();
+        }
+        *active = inputs.iter().position(|i| i.label == TOOL_REFERENCE).unwrap_or(*active);
+    }
     enter
 }
 

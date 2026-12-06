@@ -187,6 +187,43 @@ fn shell_thicker_than_half_a_step_keeps_the_step_solid() {
     assert!(v.ok() && matches!(v.smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{v:?}");
 }
 
+/// A shell thicker than a small chamfer can survive (#17130, robustness seeds 12 and 324): a
+/// 0.5 chamfer between two faces at a right angle is 0.5 √2 wide, its inset narrows by
+/// 2 t tan 22.5° and closes at t = 0.854. At a wall of 2 it has no inset, so the cavity is
+/// the unchamfered part's and the outside keeps the chamfer, a prism of 0.5² / 2 by its length.
+///
+/// First part: 37.5 x 37.5 x 7.5 with a 10 x 17.5 slot, the top edge of the slot's wall
+/// x = 22.5 chamfered, open at the bottom. Body (37.5² - 10 17.5) 7.5 - 0.125 17.5; cavity
+/// the profile inset by 2, 33.5² - 14 17.5, times 5.5.
+///
+/// Second part: 20 x 40 x 15 with a 7.5 x 20 slot, the top edge of the slot's wall x = 5
+/// chamfered, open at the side x = 20. Body (20 40 - 7.5 20) 15 - 0.125 20; cavity
+/// (18 36 - 11.5 20) 11.
+#[test]
+fn shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity() {
+    let first = script(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.line", "params": {"points": [[0, 0], [37.5, 0], [37.5, 37.5], [22.5, 37.5], [22.5, 20], [12.5, 20], [12.5, 37.5], [0, 37.5], [0, 0]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 7.5}},
+        {"command": "solid.chamfer", "params": {"distance": 0.5, "edges": [[22.5, 28.75, 7.5]]}},
+        {"command": "solid.shell", "params": {"faces": [[17.0, 17.5, 0]], "thickness": 2}}
+    ]));
+    let want = (37.5 * 37.5 - 10.0 * 17.5) * 7.5 - 0.125 * 17.5 - (33.5 * 33.5 - 14.0 * 17.5) * 5.5;
+    assert!((total_volume(&first) - want).abs() < 1e-6, "{} {want}", total_volume(&first));
+
+    let second = script(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.line", "params": {"points": [[0, 0], [20, 0], [20, 40], [12.5, 40], [12.5, 20], [5, 20], [5, 40], [0, 40], [0, 0]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"distance": 15}},
+        {"command": "solid.chamfer", "params": {"distance": 0.5, "edges": [[5, 30, 15]]}},
+        {"command": "solid.shell", "params": {"faces": [[20, 20, 7.5]], "thickness": 2}}
+    ]));
+    let want = (20.0 * 40.0 - 7.5 * 20.0) * 15.0 - 0.125 * 20.0 - (18.0 * 36.0 - 11.5 * 20.0) * 11.0;
+    assert!((total_volume(&second) - want).abs() < 1e-6, "{} {want}", total_volume(&second));
+}
+
 fn total_volume(s: &Session) -> f64 {
     s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or(0.0)).sum()
 }

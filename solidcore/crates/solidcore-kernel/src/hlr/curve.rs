@@ -103,6 +103,32 @@ fn on_both_surfaces(c: &C3, surfaces: &[Box<crate::eval::Surface>; 2], tolerance
 }
 
 impl C3 {
+    /// An estimate of the heap the curve owns: a spline's knots, control points and Bézier
+    /// pieces, a polyline's points.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        match self {
+            C3::Line { .. } | C3::Arc { .. } => 0,
+            C3::Spline {
+                knots,
+                points,
+                pieces,
+                ..
+            } => {
+                knots.capacity() * size_of::<f64>()
+                    + points.capacity() * size_of::<[f64; 4]>()
+                    + pieces.capacity() * size_of::<([f64; 2], Vec<[f64; 4]>)>()
+                    + pieces
+                        .iter()
+                        .map(|(_, p)| p.capacity() * size_of::<[f64; 4]>())
+                        .sum::<usize>()
+            }
+            C3::Polyline(points) => points.capacity() * size_of::<Vec3>(),
+        }
+    }
+}
+
+impl C3 {
     /// The bounded curve of an edge. A line, circle or ellipse with a NURBS form has its bounds
     /// on the form ([`Edge::parameters`]): a line's ends are evaluated there, a conic's angles come
     /// from [`solidcore_ops::label::edge_curve_interval`].
@@ -565,9 +591,20 @@ pub(crate) fn de_boor(p: usize, knots: &[f64], ctrl: &[[f64; 4]], t: f64) -> Vec
     let k = p + knots
         .get(p + 1..n)
         .map_or(0, |after| after.partition_point(|u| *u <= t));
-    let mut d: Vec<[f64; 4]> = (0..=p)
-        .map(|j| ctrl.get(j + k - p).copied().unwrap_or([0.; 4]))
-        .collect();
+    let mut stack = [[0.; 4]; 32];
+    let mut heap = Vec::new();
+    let d: &mut [[f64; 4]] = match stack.get_mut(..=p) {
+        Some(slice) => {
+            for (j, slot) in slice.iter_mut().enumerate() {
+                *slot = ctrl.get(j + k - p).copied().unwrap_or([0.; 4]);
+            }
+            slice
+        }
+        None => {
+            heap.extend((0..=p).map(|j| ctrl.get(j + k - p).copied().unwrap_or([0.; 4])));
+            &mut heap
+        }
+    };
     for r in 1..=p {
         for j in (r..=p).rev() {
             let (a, b) = (

@@ -920,6 +920,7 @@ struct EntityView<'a> {
 /// Write owned geometry as AutoCAD 2000 using one group-code backend. Files from
 /// DxfFile::new() keep strict finite/encoded-geometry admission,1,024 layers,
 /// 1,000,000 entities/geometry values and 64 MiB output. Nothing relaxes those caps.
+/// (A paper scene's file goes through `write_scene_dxf_file`, its geometry values sized to the scene.)
 /// Explicit flat-pattern/current-view constructors instead retain their immutable
 /// checked producer contracts and legacy accepted geometry and text. Every file
 /// writes numbers by one rule, and none writes a non-finite number.
@@ -958,6 +959,20 @@ where
     write_dxf_file_limited_with_text_bounds(file, crate::MAX_DRAWING_BYTES, MAX_DXF_FILE_VALUES, text_bounds)
 }
 
+/// Write the file a paper scene made ([`crate::paper::paper_dxf`]) from its `pieces`: the path pieces
+/// it drew, a glyph's outline counted at each place it stands. The scene's own limits
+/// (`solidcraft_geom::paper::MAX_RECORDS`, a glyph's pieces) bound those pieces, and one piece is
+/// written as at most [`MAX_PIECE_VALUES`] units, so a valid scene is never refused for its
+/// geometry payload: the budget is `pieces` at that cost, and never less than [`write_dxf_file`]'s.
+/// The 64 MiB output limit and every other check stay as [`write_dxf_file`] has them.
+pub(crate) fn write_scene_dxf_file(file: &DxfFile<DxfShape>, pieces: usize) -> Result<String> {
+    if let Some(budget) = file.compatibility {
+        return export_compatibility::write(file, budget, None);
+    }
+    let values = pieces.saturating_mul(MAX_PIECE_VALUES).max(MAX_DXF_FILE_VALUES);
+    write_dxf_file_limited(file, crate::MAX_DRAWING_BYTES, values)
+}
+
 // Private tightening seam lets the resource boundary be checked with tiny original cases.
 fn write_dxf_file_limited(file: &DxfFile<DxfShape>, bytes: usize, values: usize) -> Result<String> {
     write_dxf_file_limited_with_text_bounds(file, bytes, values, |_| Err(IoError::Invalid("aligned DXF TEXT requires explicit layout bounds".into())))
@@ -971,7 +986,6 @@ where
         return Err(IoError::Invalid("not supported yet: writing SketchImport source records requires explicit owned conversion".into()));
     }
     let bytes = bytes.min(crate::MAX_DRAWING_BYTES);
-    let values = values.min(MAX_DXF_FILE_VALUES);
     if file.layers().len() > 1_024 || file.entities().len() > 1_000_000 {
         return Err(IoError::Invalid("DXF file metadata count exceeds the supported limit".into()));
     }
@@ -1084,6 +1098,11 @@ fn shape_preflight(shape: &DxfShape) -> Result<()> {
 }
 
 const ARC_EXTENT_SAMPLES: usize = 65;
+const ELLIPSE_EXTENT_SAMPLES: usize = 129;
+/// The most units one path piece is written as ([`path_shapes`]): an ellipse's extent samples. A
+/// piece in a bulged polyline costs at most 15 (an arc over half a turn is two edges), a spline
+/// piece at most 30 (degree 9), a recognized whole loop one entity for all its pieces.
+pub(crate) const MAX_PIECE_VALUES: usize = ELLIPSE_EXTENT_SAMPLES;
 
 fn shape_work(shape: &DxfShape) -> Result<usize> {
     match shape {
@@ -1110,7 +1129,7 @@ fn shape_work(shape: &DxfShape) -> Result<usize> {
         DxfShape::Line(..) | DxfShape::Circle { .. } => Ok(2),
         DxfShape::Polyline { points } => Ok(points.len()),
         DxfShape::Arc { .. } => Ok(ARC_EXTENT_SAMPLES),
-        DxfShape::Ellipse { .. } => Ok(129),
+        DxfShape::Ellipse { .. } => Ok(ELLIPSE_EXTENT_SAMPLES),
         DxfShape::Text { .. } => Ok(4),
         DxfShape::AlignedText { .. } => Ok(2),
         DxfShape::Spline { knots, ctrl, weights, .. } => ctrl
@@ -3069,6 +3088,36 @@ mod tests {
         file.push(file.default_layer(), DxfShape::Ellipse { c: Vec2::ZERO, major: Vec2::X, ratio: 0.5, t0: 0.0, t1: TAU }, None).unwrap();
         assert!(write_dxf_file_limited(&file, crate::MAX_DRAWING_BYTES, 194).is_ok());
         assert!(write_dxf_file_limited(&file, crate::MAX_DRAWING_BYTES, 193).is_err());
+    }
+
+    /// A paper scene's budget is its pieces at `MAX_PIECE_VALUES` each: no single piece, of any kind,
+    /// costs more as the polyline style writes it, alone or followed by itself reversed.
+    #[test]
+    fn no_path_piece_costs_more_than_the_scene_budget_allows() {
+        let arc = |sweep: f64| Seg2::Arc { center: Vec2::new(3.0, 4.0), radius: 2.5, start: 0.3, sweep };
+        let mut p = [Vec2::ZERO; MAX_BEZIER_DEGREE + 1];
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, if i % 2 == 0 { 0.0 } else { 1.0 });
+        }
+        let pieces = [
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(1.0, 2.0) },
+            arc(0.4),
+            arc(-3.0),
+            arc(5.5),
+            arc(TAU),
+            Seg2::Conic { a: Vec2::new(2.0, 0.0), apex: Vec2::new(2.0, 1.0), b: Vec2::new(0.0, 1.0), w: std::f64::consts::FRAC_1_SQRT_2 },
+            Seg2::Conic { a: Vec2::ZERO, apex: Vec2::new(1.0, 2.0), b: Vec2::new(2.0, 0.0), w: 1.0 },
+            Seg2::Conic { a: Vec2::ZERO, apex: Vec2::new(1.0, 2.0), b: Vec2::new(2.0, 0.0), w: 3.0 },
+            Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1.0, 2.0), p2: Vec2::new(2.0, -1.0), p3: Vec2::new(3.0, 0.0) },
+            Seg2::Bezier { n: MAX_BEZIER_DEGREE as u8, p },
+        ];
+        for seg in pieces {
+            for (path, count) in [(vec![seg], 1), (vec![seg, seg.reversed()], 2)] {
+                let shapes = path_shapes(DxfPath::Open(&path), DxfPathStyle::Polyline).unwrap();
+                let work = shapes.iter().map(|s| shape_work(s).unwrap()).sum::<usize>();
+                assert!(work <= count * MAX_PIECE_VALUES, "{seg:?}: {work} units for {count} pieces");
+            }
+        }
     }
 
     #[test]

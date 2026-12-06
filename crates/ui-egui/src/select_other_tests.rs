@@ -21,7 +21,7 @@ fn select_other_feedback_is_local_when_the_browser_hover_expires() {
     h.app.viewport.select_other.popup = Some(super::Popup {
         at: egui::pos2(500.0, 300.0),
         rows: vec![super::Row {
-            hit: crate::viewport::Hit::Face { body: "Body1".into(), index: 0, point: solidcore_record::Vec3::ZERO },
+            hit: crate::viewport::Hit::Face { body: "Body1".into(), index: 0, point: cad_values::Vec3::ZERO },
             sel: Sel::Body { name: "Body1".into() },
             label: "Body1".into(),
             short_label: "Body1".into(),
@@ -587,7 +587,7 @@ fn an_edge_is_as_deep_as_its_point_under_the_pointer_not_its_middle() {
     h.call("ui.view", json!({"view":"fit"}));
     h.settle();
     // On the bottom plate's near top edge along Y (x = 15, y from -15 to 15), well off its middle.
-    let under = solidcore_record::Vec3::new(15.0, 9.0, 2.0);
+    let under = cad_values::Vec3::new(15.0, 9.0, 2.0);
     let at = h.call("ui.at", json!({"world": [under.x, under.y, under.z]}))["result"].clone();
     let pos = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
@@ -598,7 +598,7 @@ fn an_edge_is_as_deep_as_its_point_under_the_pointer_not_its_middle() {
     let index = st.bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
     let t = super::hit_depth(&st, &index, o, d, edge).expect("a depth");
     let want = (under - o).dot(d);
-    let mid = solidcore_record::Vec3::new(15.0, 0.0, 2.0);
+    let mid = cad_values::Vec3::new(15.0, 0.0, 2.0);
     assert!((t - want).abs() < 0.5, "depth {t}, the point under the pointer {want}, its middle {}", (mid - o).dot(d));
 }
 
@@ -1144,7 +1144,7 @@ fn hidden_edge_mode_is_scoped_and_invalidates_hover_without_pointer_motion() {
     h.app.session.visibility.hidden_bodies.clear();
     // The section removes the target entirely: even hidden-edge mode must exclude it.
     h.app.session.section =
-        vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::new(0.0, 0.0, -5.0), normal: solidcore_record::Vec3::Z }];
+        vec![solidcraft_engine::SectionPlane { id: 1, origin: cad_values::Vec3::new(0.0, 0.0, -5.0), normal: cad_values::Vec3::Z }];
     assert!(!pick_all(&h.app, &proj, pos).iter().any(target));
     h.app.session.section = Vec::new();
     h.call("ui.prefs", json!({"select_hidden_edges":false}));
@@ -1178,12 +1178,12 @@ fn hidden_edge_mode_keeps_section_caps_as_occluders() {
     assert!(pick_all(&h.app, &proj, pos).iter().any(target), "an ordinary face permits hidden edges");
     // The target remains below the cut, but the section cap through the cover hides it.
     h.app.session.section =
-        vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::new(0.0, 0.0, 25.0), normal: solidcore_record::Vec3::Z }];
+        vec![solidcraft_engine::SectionPlane { id: 1, origin: cad_values::Vec3::new(0.0, 0.0, 25.0), normal: cad_values::Vec3::Z }];
     assert!(!pick(&h.app, &proj, pos).iter().any(target), "ordinary picking must respect the cap");
     assert!(!pick_all(&h.app, &proj, pos).iter().any(target), "Select Other must respect the cap");
     // A plane between the bodies removes the cover without making a cap over the target.
     h.app.session.section =
-        vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::new(0.0, 0.0, 15.0), normal: solidcore_record::Vec3::Z }];
+        vec![solidcraft_engine::SectionPlane { id: 1, origin: cad_values::Vec3::new(0.0, 0.0, 15.0), normal: cad_values::Vec3::Z }];
     assert!(pick_all(&h.app, &proj, pos).iter().any(target));
 }
 
@@ -1200,11 +1200,11 @@ fn hidden_edge_mode_keeps_caps_behind_a_nearer_kept_face() {
     h.app.preferences.select_hidden_edges = true;
     let proj = projection(&h.app, h.app.viewport.rect.unwrap());
     // The ray lies inside the faces, close enough to reach the Target's edge.
-    let pos = proj.to_screen(solidcore_record::Vec3::new(5.0, 0.02, 10.0)).unwrap();
+    let pos = proj.to_screen(cad_values::Vec3::new(5.0, 0.02, 10.0)).unwrap();
     let target = |hit: &Hit| matches!(hit, Hit::Edge { body, .. } if body == "Target");
     assert!(pick_all(&h.app, &proj, pos).iter().any(target), "ordinary faces permit hidden edges");
     h.app.session.section =
-        vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::new(0.0, 0.0, 25.0), normal: solidcore_record::Vec3::Z }];
+        vec![solidcraft_engine::SectionPlane { id: 1, origin: cad_values::Vec3::new(0.0, 0.0, 25.0), normal: cad_values::Vec3::Z }];
     for enabled in [false, true] {
         h.app.preferences.select_hidden_edges = enabled;
         for hits in [pick(&h.app, &proj, pos), pick_all(&h.app, &proj, pos)] {
@@ -1236,11 +1236,11 @@ fn hidden_edge_ties_prefer_visible_edges_without_overriding_distance() {
             assert_eq!(h.app.session.world_state().unwrap().bodies[0].name, if front_first { "Front" } else { "Rear" });
             if offset == 0.0 {
                 for x in [0.0, 40.0] {
-                    assert_eq!(proj.to_screen(solidcore_record::Vec3::new(x, 0.0, 10.0)), proj.to_screen(solidcore_record::Vec3::new(x, 0.0, 30.0)));
+                    assert_eq!(proj.to_screen(cad_values::Vec3::new(x, 0.0, 10.0)), proj.to_screen(cad_values::Vec3::new(x, 0.0, 30.0)));
                 }
             }
             // Keep the ray inside both faces so boundary rounding cannot hide the nearer face.
-            let pos = proj.to_screen(solidcore_record::Vec3::new(20.0, 0.02, 10.0)).unwrap();
+            let pos = proj.to_screen(cad_values::Vec3::new(20.0, 0.02, 10.0)).unwrap();
             for enabled in [false, true] {
                 h.app.preferences.select_hidden_edges = enabled;
                 let expected = if enabled && offset != 0.0 { "Rear" } else { "Front" };
@@ -1546,4 +1546,336 @@ fn deeply_nested_tree_rows_stay_inside_the_popup() {
     assert!(rect.contains(deep_chev), "deep chevron must stay inside popup: {deep_chev:?} vs {rect:?}");
     assert!(rect.contains(deep_group), "deep group row must stay inside popup: {deep_group:?} vs {rect:?}");
     assert!(rect.contains(deep_leaf), "deep leaf row must stay inside popup: {deep_leaf:?} vs {rect:?}");
+}
+
+/// Screen point of a harness `ui.at` reply.
+fn pos(at: &Value) -> egui::Pos2 {
+    egui::pos2(at[0].as_f64().unwrap_or_default() as f32, at[1].as_f64().unwrap_or_default() as f32)
+}
+
+/// A finger (or, with `pen`, a pen the platform names) pressed at `from`, held still past the
+/// hold, moved to `to` and lifted there, as touch events with the pointer egui makes of them.
+/// Returns whether a selection box was showing while it moved.
+fn hold_still(h: &mut Harness, from: egui::Pos2, pen: bool) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
+    let mut down = vec![egui::Event::PointerMoved(from), button(from, true)];
+    if pen {
+        let mut frame = crate::input_sources::PointerFrame::default();
+        frame.push(crate::input_sources::PointerEvent::new(crate::input_sources::Source::Pen, 1, crate::input_sources::Phase::Down, from, 0.0));
+        let _ = h.app.pointers.begin_frame(frame, &[]);
+    } else {
+        down.push(touch(egui::TouchPhase::Start, from));
+    }
+    h.frame_with(down);
+    h.frames(45);
+}
+
+fn lift_hold(h: &mut Harness, at: egui::Pos2, pen: bool) {
+    let mut events = vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        egui::Event::PointerGone,
+    ];
+    if !pen {
+        events.push(egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::End,
+            pos: at,
+            force: None,
+        });
+    }
+    h.frame_with(events);
+    h.frames(2);
+}
+
+fn hold_then_drag(h: &mut Harness, from: egui::Pos2, to: egui::Pos2, pen: bool) -> bool {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
+    hold_still(h, from, pen);
+    let mut boxed = false;
+    for k in 1..=8 {
+        let at = from + (to - from) * (k as f32 / 8.0);
+        let mut moved = vec![egui::Event::PointerMoved(at)];
+        if !pen {
+            moved.push(touch(egui::TouchPhase::Move, at));
+        }
+        h.frame_with(moved);
+        boxed |= h.app.viewport.boxsel.is_some();
+    }
+    let mut up = vec![button(to, false), egui::Event::PointerGone];
+    if !pen {
+        up.push(touch(egui::TouchPhase::End, to));
+    }
+    h.frame_with(up);
+    h.frames(2);
+    boxed
+}
+
+#[test]
+fn armed_hold_yields_to_a_second_finger_pan() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.touchscreen_navigation = true;
+    let (from, _) = around_both_lines(&mut h);
+    hold_still(&mut h, from, false);
+    assert!(super::holding(&h.app));
+    let touch = |id, phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
+    let second = from + egui::vec2(60.0, 0.0);
+    h.frame_with(vec![touch(2, egui::TouchPhase::Start, second)]);
+    let before = h.app.cam;
+    let delta = egui::vec2(24.0, 16.0);
+    h.frame_with(vec![
+        egui::Event::PointerMoved(from + delta),
+        touch(1, egui::TouchPhase::Move, from + delta),
+        touch(2, egui::TouchPhase::Move, second + delta),
+    ]);
+    assert_ne!(h.app.cam, before, "a second finger still pans after a stationary hold");
+    h.frame_with(vec![touch(2, egui::TouchPhase::End, second + delta)]);
+    lift_hold(&mut h, from + delta, false);
+    assert!(!super::is_open(&h.app), "ending the pan does not open Select Other");
+    assert!(!h.app.session.has_selection());
+}
+
+#[test]
+fn armed_hold_cannot_click_a_tool_started_after_the_hold() {
+    let (mut h, at) = two_lines();
+    h.app.preferences.touchscreen_navigation = true;
+    let at = pos(&at);
+    hold_still(&mut h, at, false);
+    assert!(super::holding(&h.app));
+    h.app.tool = crate::tools::Tool::for_command("sketch.line");
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|tool| tool.pts.len()), Some(0));
+    lift_hold(&mut h, at, false);
+    assert_eq!(h.app.tool.as_ref().map(|tool| tool.pts.len()), Some(0), "the old hold does not click the new tool");
+    assert!(!super::is_open(&h.app));
+}
+
+#[test]
+fn armed_hold_cancelled_with_its_pen_tool_does_not_open_the_list() {
+    let (mut h, at) = two_lines();
+    h.app.tool = crate::tools::Tool::for_command("sketch.line");
+    h.frames(2);
+    let at = pos(&at);
+    hold_still(&mut h, at, true);
+    assert!(super::holding(&h.app));
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.tool.is_none());
+    lift_hold(&mut h, at, true);
+    assert!(!super::is_open(&h.app), "Escape also cancels the tool's armed hold");
+}
+
+#[test]
+fn armed_hold_with_a_closed_pick_dialog_does_not_open_the_list() {
+    let (mut h, at) = two_lines();
+    h.app.dialog = crate::dialogs::Dialog::for_command(&h.app, "solid.extrude");
+    assert!(h.app.dialog.as_ref().is_some_and(|dialog| dialog.wants_picks()));
+    h.frames(2);
+    let at = pos(&at);
+    hold_still(&mut h, at, true);
+    assert!(super::holding(&h.app));
+    h.app.dialog = None;
+    h.frames(2);
+    lift_hold(&mut h, at, true);
+    assert!(!super::is_open(&h.app), "closing the dialog also cancels its armed hold");
+}
+
+/// A move reported with the lift ends the hold without opening Select Other at its old point.
+#[test]
+fn armed_hold_moved_on_lift_does_not_open_select_other() {
+    for pen in [false, true] {
+        let (mut h, at) = two_lines();
+        h.app.preferences.touchscreen_navigation = true;
+        let from = pos(&at);
+        hold_still(&mut h, from, pen);
+        assert!(super::holding(&h.app));
+        lift_hold(&mut h, from + egui::vec2(30.0, 20.0), pen);
+        assert!(!super::is_open(&h.app), "a moved hold must not open Select Other on lift, pen={pen}");
+    }
+}
+
+/// Screen corners of a box, top left to bottom right, around both of [`two_lines_apart`]'s lines.
+fn around_both_lines(h: &mut Harness) -> (egui::Pos2, egui::Pos2) {
+    let ends: Vec<egui::Pos2> = [0.0, 15.0, 25.0, 40.0].iter().map(|x| pos(&h.call("ui.at", json!({"sketch":[x, 10.0]}))["result"])).collect();
+    let r = egui::Rect::from_points(&ends).expand(15.0);
+    (r.left_top(), r.right_bottom())
+}
+
+/// A finger held still opens the list when it lifts, not while it is down, so that it can still
+/// move on to a selection box.
+#[test]
+fn a_finger_held_still_opens_the_list_when_it_lifts() {
+    let (mut h, at) = two_lines();
+    h.app.preferences.touchscreen_navigation = true;
+    let p = pos(&at);
+    hold_then_drag(&mut h, p, p, false);
+    assert!(crate::select_other::is_open(&h.app), "the lift opened Select Other");
+    assert!(labels(&h).len() >= 2, "{:?}", labels(&h));
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+}
+
+/// A finger held still and then moved draws a selection box from where it was held, and the view
+/// does not turn with it, though a finger's plain drag does.
+#[test]
+fn a_finger_held_then_moved_box_selects_instead_of_turning_the_view() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.touchscreen_navigation = true;
+    let (from, to) = around_both_lines(&mut h);
+    let cam = h.app.cam;
+    assert!(hold_then_drag(&mut h, from, to, false), "a selection box showed");
+    assert_eq!(h.app.cam, cam, "the view did not turn");
+    assert!(!crate::select_other::is_open(&h.app));
+    assert_eq!(sorted(curves(&h)), ["l1", "l2"]);
+}
+
+/// The pen does the same inside a sketch tool: held still and then moved, it box-selects and the
+/// Line tool places nothing.
+#[test]
+fn a_pen_held_then_moved_in_the_line_tool_box_selects_and_draws_nothing() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.tool = crate::tools::Tool::for_command("sketch.line");
+    h.frames(2);
+    let (from, to) = around_both_lines(&mut h);
+    let before = h.app.session.doc.to_json();
+    assert!(hold_then_drag(&mut h, from, to, true), "a selection box showed");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(0), "the Line tool placed no point");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing was drawn");
+    assert_eq!(sorted(curves(&h)), ["l1", "l2"]);
+    // Lifted still, the hold is the tool's click: the list doesn't open over a tool.
+    hold_then_drag(&mut h, from, from, true);
+    assert!(!crate::select_other::is_open(&h.app));
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "the lift placed the line's first point");
+}
+
+/// A held finger released outside the view cancels its selection box, like a mouse drag.
+#[test]
+fn a_finger_hold_box_released_outside_the_view_cancels() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.touchscreen_navigation = true;
+    let (from, _) = around_both_lines(&mut h);
+    let to = egui::pos2(h.app.viewport.rect.unwrap().right() + 20.0, from.y + 40.0);
+    assert!(hold_then_drag(&mut h, from, to, false));
+    assert!(h.app.session.selection.is_empty(), "an outside release must not select the enclosed lines");
+    assert!(h.app.viewport.boxsel.is_none());
+}
+
+#[test]
+fn held_box_chips_route_through_the_toolbar_filters() {
+    use super::AreaFilter;
+    use crate::selection::{BODIES, EDGES, FACES, PROFILES};
+    let (mut h, _) = two_lines();
+    assert_eq!(super::area_accept(&h.app), None, "mouse boxes keep their established routing");
+    h.app.viewport.select_other.area_chips = true;
+    h.app.ui.pick_off = vec!["edges".into()];
+    assert_eq!(super::area_accept(&h.app), Some(FACES), "inherit the current toolbar filter");
+    h.app.ui.pick_off = vec!["faces".into()];
+    assert_eq!(super::area_accept(&h.app), Some(EDGES));
+    for (filter, mask) in [(AreaFilter::All, BODIES | PROFILES), (AreaFilter::Bodies, BODIES), (AreaFilter::Faces, FACES), (AreaFilter::Edges, EDGES)]
+    {
+        filter.apply(&mut h.app);
+        assert_eq!(super::area_accept(&h.app), Some(mask));
+        assert_eq!(crate::selection_mode::picks(&h.app).whole(), filter == AreaFilter::Bodies);
+    }
+    h.app.viewport.select_other.area_chips = false;
+    assert_eq!(super::area_accept(&h.app), None);
+
+    let mut model = Harness::new();
+    model.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    model.app.start("solid.fillet");
+    let accepted = model.app.dialog.as_ref().expect("Fillet asks for edges").active_input().unwrap().accept;
+    assert_ne!(accepted & EDGES, 0);
+    model.app.viewport.select_other.area_chips = true;
+    AreaFilter::All.apply(&mut model.app);
+    assert_eq!(super::area_accept(&model.app), Some(accepted), "All preserves the dialog's input types");
+    assert!(AreaFilter::All.active(&model.app));
+    assert!(!AreaFilter::Edges.active(&model.app), "an edge input is not an Edges-only toolbar filter");
+}
+
+#[test]
+fn a_second_finger_changes_a_held_box_filter_without_ending_the_drag() {
+    for pen in [false, true] {
+        let (mut h, _, _) = two_lines_apart();
+        h.app.preferences.touchscreen_navigation = true;
+        h.app.preferences.pencil_mode = pen;
+        let (from, to) = around_both_lines(&mut h);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let touch = |id, phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None };
+        let pointer_input = |source, id, phase, pos| {
+            let mut input = crate::input_sources::PointerFrame::default();
+            let mut event = crate::input_sources::PointerEvent::new(source, id, phase, pos, 0.0);
+            event.button = Some(0);
+            event.buttons = if phase == crate::input_sources::Phase::Up { 0 } else { 1 };
+            input.push(event);
+            input
+        };
+        let cam = h.app.cam;
+        let mut down = vec![egui::Event::PointerMoved(from), button(from, true)];
+        if !pen {
+            down.push(touch(1, egui::TouchPhase::Start, from));
+        }
+        if pen {
+            h.frame_with_input(down, pointer_input(crate::input_sources::Source::Pen, 1, crate::input_sources::Phase::Down, from));
+        } else {
+            h.frame_with(down);
+        }
+        h.frames(45);
+        h.frame_with(vec![egui::Event::PointerMoved(to)]);
+        h.frames(2);
+        assert!(h.app.viewport.boxsel.is_some());
+        let at = crate::scenario::handle_at("area_filter:Edges").expect("held box's chips");
+        h.frame_with_input(
+            vec![touch(2, egui::TouchPhase::Start, at)],
+            pointer_input(crate::input_sources::Source::Touch, 2, crate::input_sources::Phase::Down, at),
+        );
+        let next = to + egui::vec2(4.0, 4.0);
+        let mut moving = vec![egui::Event::PointerMoved(next), touch(2, egui::TouchPhase::End, at)];
+        if !pen {
+            moving.push(touch(1, egui::TouchPhase::Move, next));
+        }
+        h.frame_with_input(moving, pointer_input(crate::input_sources::Source::Touch, 2, crate::input_sources::Phase::Up, at));
+        assert!(h.app.viewport.boxsel.is_some(), "the first contact is still dragging");
+        assert_eq!(super::area_accept(&h.app), Some(crate::selection::EDGES));
+        assert_eq!(h.app.cam, cam);
+        let mut up = vec![button(next, false), egui::Event::PointerGone];
+        if !pen {
+            up.push(touch(1, egui::TouchPhase::End, next));
+        }
+        if pen {
+            h.frame_with_input(up, pointer_input(crate::input_sources::Source::Pen, 1, crate::input_sources::Phase::Up, next));
+        } else {
+            h.frame_with(up);
+        }
+        h.frames(2);
+        assert!(h.app.viewport.boxsel.is_none());
+        assert!(h.app.viewport.select_other.chip_rects.is_empty());
+        assert!(h.app.session.selection.is_empty(), "Edges excludes sketch geometry on release");
+    }
+}
+
+#[test]
+fn cancelled_chip_contacts_and_contacts_outside_chips_leave_the_filter_alone() {
+    let (mut h, _) = two_lines();
+    let at = egui::pos2(100.0, 100.0);
+    h.app.viewport.select_other.area_chips = true;
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, egui::Rect::from_center_size(at, egui::vec2(60.0, 44.0)))];
+    let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos, force: None };
+    for end in [egui::TouchPhase::Cancel, egui::TouchPhase::End] {
+        let first_move = egui::Event::PointerMoved(egui::pos2(400.0, 400.0));
+        let mut raw = egui::RawInput { events: vec![touch(egui::TouchPhase::Start, at), first_move.clone()], ..Default::default() };
+        super::area_chip_input(&mut h.app, &mut raw);
+        assert_eq!(raw.events, vec![first_move], "the first contact keeps moving");
+        raw.events = vec![touch(end, if end == egui::TouchPhase::End { at + egui::vec2(80.0, 0.0) } else { at })];
+        super::area_chip_input(&mut h.app, &mut raw);
+        assert!(h.app.ui.pick_off.is_empty());
+    }
+    let mut raw = egui::RawInput { events: vec![touch(egui::TouchPhase::Start, at)], ..Default::default() };
+    super::area_chip_input(&mut h.app, &mut raw);
+    raw.events = vec![touch(egui::TouchPhase::Move, at + egui::vec2(30.0, 0.0)), touch(egui::TouchPhase::End, at)];
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert!(h.app.ui.pick_off.is_empty(), "a drag back to its start is not a tap");
+    let outside = touch(egui::TouchPhase::Start, at + egui::vec2(100.0, 0.0));
+    let mut raw = egui::RawInput { events: vec![outside.clone()], ..Default::default() };
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert_eq!(raw.events, vec![outside]);
 }

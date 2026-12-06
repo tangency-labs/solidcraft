@@ -15,7 +15,7 @@
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
-use crate::blend::fillet_exact::{class_surface, classify_supports};
+use crate::blend::fillet_exact::class::{class_surface, classify_supports};
 use crate::error::{Result, SolidError};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};

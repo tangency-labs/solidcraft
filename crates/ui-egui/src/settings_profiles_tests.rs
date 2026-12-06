@@ -44,10 +44,13 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // the keyboard profile (#15302) is a portable Shortcuts preference; 111 -> 113 because the Roll
     // key and the twist's roll (roll_key, trackpad_twist_rolls, #22691) are two more portable
     // Navigation preferences; 113 -> 115 because show_discord_button and show_donate_button ride
-    // along so a profile can deploy the common setup (#25189).
+    // along so a profile can deploy the common setup (#25189); 115 -> 117 because
+    // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences;
+    // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
+    // step) are two more portable Pen & Touch preferences.
     assert_eq!(
         keys.len(),
-        115,
+        119,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -874,11 +877,13 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "quick_measure",
         "radial_context_menu",
         "ribbon_click_ends_tool",
+        "ribbon_help",
         "ribbon_icon_grid",
         "ribbon_labels",
         "ribbon_menus_follow_hover",
         "ribbon_menus_skip_pinned",
         "ribbon_reveal",
+        "ribbon_small_icons",
         "ribbon_tabs_only",
         "right_drag_orbits",
         "roll_key",
@@ -914,6 +919,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "theme_options",
         "timeline_origin_bodies",
         "toast_place",
+        "touch_twist_snap",
+        "touch_twist_turns",
         "trackpad_pan",
         "trackpad_twist_rolls",
         "trackpad_twist_turns",
@@ -942,7 +949,9 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Turn Around adds one portable Navigation preference to the 108 keys on main.
     // Test change: one more portable key, keyboard_profile (the keyboard profile your keys sit on, #15302).
     // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
-    assert_eq!(expected.len(), 115);
+    // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
+    // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
+    assert_eq!(expected.len(), 119);
     assert_eq!(actual, expected);
 }
 

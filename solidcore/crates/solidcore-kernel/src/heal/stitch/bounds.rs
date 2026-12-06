@@ -1233,7 +1233,7 @@ fn curve_box_at(curve: &Curve, range: Ivl, depth: usize) -> Result<Box3> {
 /// evaluation of a rational span can be far wider than the curve). A line, planar conic,
 /// Hermite curve or composite is covered by its enclosure over `parts` equal pieces of the
 /// range.
-pub(crate) fn curve_cover(curve: &Curve, a: f64, b: f64, parts: u32) -> Result<Vec<Box3>> {
+pub fn curve_cover(curve: &Curve, a: f64, b: f64, parts: u32) -> Result<Vec<Box3>> {
     let range = checked_range([a, b])?;
     let parts = parts.max(1);
     let cut = |t: Ivl, i: u32| {

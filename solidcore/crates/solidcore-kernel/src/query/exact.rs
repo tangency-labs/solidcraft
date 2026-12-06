@@ -12,7 +12,7 @@ use crate::math::Point3;
 
 /// An exact sum of binary64 components, smallest first.
 #[derive(Clone, Debug)]
-pub(crate) struct Exact(Vec<f64>);
+pub struct Exact(Vec<f64>);
 
 /// Error-free sum: the returned pair sums to the real sum of the inputs.
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
@@ -30,7 +30,7 @@ fn two_product(a: f64, b: f64) -> (f64, f64) {
 
 impl Exact {
     /// The exact value of one finite binary64 input.
-    pub(crate) fn of(x: f64) -> Self {
+    pub fn of(x: f64) -> Self {
         assert!(x.is_finite());
         Self(if x == 0.0 { Vec::new() } else { vec![x] })
     }
@@ -53,12 +53,12 @@ impl Exact {
     }
 
     /// Expansion sum, exactly, by repeated grow-expansion.
-    pub(crate) fn add(&self, other: &Self) -> Self {
+    pub fn add(&self, other: &Self) -> Self {
         other.0.iter().fold(self.clone(), |e, &x| e.grow(x))
     }
 
     /// Expansion difference, exactly (including coordinate subtraction).
-    pub(crate) fn sub(&self, other: &Self) -> Self {
+    pub fn sub(&self, other: &Self) -> Self {
         other.0.iter().fold(self.clone(), |e, &x| e.grow(-x))
     }
 
@@ -79,7 +79,7 @@ impl Exact {
     }
 
     /// Exact square, without a rounded intermediate product.
-    pub(crate) fn square(&self) -> Self {
+    pub fn square(&self) -> Self {
         self.mul(self)
     }
 
@@ -95,7 +95,7 @@ impl Exact {
 }
 
 /// Exact squared distance; every coordinate difference uses `TwoSum`.
-pub(crate) fn distance2(a: Point3, b: Point3) -> Exact {
+pub fn distance2(a: Point3, b: Point3) -> Exact {
     [a.x, a.y, a.z]
         .into_iter()
         .zip([b.x, b.y, b.z])
@@ -105,7 +105,7 @@ pub(crate) fn distance2(a: Point3, b: Point3) -> Exact {
 }
 
 /// Assert `lhs <= rhs` exactly, with the signed expansion in failure diagnostics.
-pub(crate) fn le(lhs: &Exact, rhs: &Exact) {
+pub fn le(lhs: &Exact, rhs: &Exact) {
     let slack = rhs.sub(lhs);
     assert_ne!(
         slack.sign(),
@@ -115,16 +115,16 @@ pub(crate) fn le(lhs: &Exact, rhs: &Exact) {
 }
 
 /// Fixed `SplitMix64` stream; the seed spells "rounding", to identify this corpus.
-pub(crate) struct Samples(u64);
+pub struct Samples(u64);
 
 impl Samples {
     /// Start the same corpus independently in each test.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self(0x726f_756e_6469_6e67)
     }
 
     /// A full 52-bit fraction in `[1, 2)`; no integer-to-float rounding.
-    pub(crate) fn mantissa(&mut self) -> f64 {
+    pub fn mantissa(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -135,7 +135,7 @@ impl Samples {
 
     /// Four exponent/cancellation regimes, each with 1024 full-mantissa probes.
     /// Coordinates stay below 2^30; tiny offsets are still normal binary64 values.
-    pub(crate) fn steps() -> impl Iterator<Item = (Point3, Point3)> {
+    pub fn steps() -> impl Iterator<Item = (Point3, Point3)> {
         let mut rng = Self::new();
         (0..4096).map(move |i| {
             let scale = match i % 4 {

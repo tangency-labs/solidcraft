@@ -10,6 +10,7 @@
 //!
 //! | Rust                                  | Status difftest compares |
 //! |---------------------------------------|--------------------------|
+//! | [`SweepFailure::AxisSideUndecided`]  | `SM_ERR`                 |
 //! | [`SweepFailure::BrepWithoutInfiniteRegion`] | `SM_ERR_NULL_POINTER` |
 //! | [`SweepFailure::Defect`]              | `SM_ERR` (or the site's, through `with_status`) |
 //! | [`SweepFailure::EdgeSweptOntoBody`]   | `SM_ERR`                 |
@@ -91,6 +92,14 @@ pub enum ProfileCurveStep {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum SweepFailure {
+    /// Which side of a revolution or screw axis a profile reaches was still undecided when
+    /// the exact search had looked at its bound of `pieces` Bézier pieces: an undecided
+    /// piece is no proof either way, so the sweep refuses rather than guess (#25645).
+    /// [`ErrorKind::Unsupported`].
+    AxisSideUndecided {
+        /// The most Bézier pieces the search looks at.
+        pieces: usize,
+    },
     /// A base edge to make in a face has a curve whose two ends are within tolerance of one
     /// face vertex. [`ErrorKind::InvalidInput`].
     BaseCurveEndsCoincide,
@@ -198,6 +207,141 @@ pub enum SweepFailure {
     FaceWithoutSurface {
         /// The face.
         face: FaceId,
+    },
+    /// A loft connector's point on a section is not on it: no such piece, or a fraction of the
+    /// piece's parameter that is not a number in [0, 1], or a connector without one point on
+    /// every section ([`crate::sweep::loft_sections`]). [`ErrorKind::InvalidInput`].
+    LoftConnectorOffSection {
+        /// The connector, by its place in the list given.
+        connector: usize,
+        /// The section.
+        section: usize,
+    },
+    /// A loft rail's point on a section (a guide of the pairing, [`crate::sweep::loft_sections`])
+    /// is not on it, as [`SweepFailure::LoftConnectorOffSection`]. [`ErrorKind::InvalidInput`].
+    LoftRailOffSection {
+        /// The rail, by its place in the list given.
+        rail: usize,
+        /// The section.
+        section: usize,
+    },
+    /// Two loft connectors meet at one point of `section` but not on every section, so the
+    /// strip between them has no width there and some on another. [`ErrorKind::InvalidInput`].
+    LoftConnectorsCoincide {
+        /// The first connector.
+        first: usize,
+        /// The second connector.
+        second: usize,
+        /// A section where they meet.
+        section: usize,
+    },
+    /// Loft connectors that come round `section` in another order than round the first
+    /// section: the strips between them would cross. [`ErrorKind::InvalidInput`].
+    LoftConnectorsCross {
+        /// One connector out of order.
+        first: usize,
+        /// The other.
+        second: usize,
+        /// The section whose order differs from the first's.
+        section: usize,
+    },
+    /// A loft connector that comes round `section` on the other side of a rail than round the
+    /// first section: it would cross the pairing the rail sets. [`ErrorKind::InvalidInput`].
+    LoftConnectorCrossesRail {
+        /// The connector.
+        connector: usize,
+        /// The rail.
+        rail: usize,
+        /// The section whose order differs from the first's.
+        section: usize,
+    },
+    /// Two loft rails that come round `section` in another order than round the first
+    /// section. [`ErrorKind::InvalidInput`].
+    LoftRailsCross {
+        /// One rail.
+        first: usize,
+        /// The other.
+        second: usize,
+        /// The section whose order differs from the first's.
+        section: usize,
+    },
+    /// Loft sections with connectors whose pairing grid is past the bound of the whole-grid
+    /// search ([`crate::sweep::loft_sections::MAX_CELLS`]): connectors are not taken by the
+    /// banded search such sections pair by. [`ErrorKind::Unsupported`].
+    LoftConnectorsTooLarge {
+        /// The first section's segments.
+        first: usize,
+        /// The second section's segments.
+        second: usize,
+        /// The most cells the grid may have.
+        most: usize,
+    },
+    /// A loft end's strength (its leaving derivative over today's) is not a number above 0
+    /// and below 3 ([`crate::sweep::skin_ends`]). [`ErrorKind::InvalidInput`].
+    LoftEndStrength {
+        /// 0 for the first section, 1 for the last.
+        end: usize,
+        /// The strength given.
+        strength: f64,
+    },
+    /// A loft end's angle (radians) is not a number within 85 degrees either way
+    /// ([`crate::sweep::skin_ends`]). [`ErrorKind::InvalidInput`].
+    LoftEndAngle {
+        /// 0 for the first section, 1 for the last.
+        end: usize,
+        /// The angle given.
+        angle: f64,
+    },
+    /// A loft end with an angle whose section does not lie in a plane: the angle turns about
+    /// the section's tangent towards its plane's normal, which it does not have.
+    /// [`ErrorKind::InvalidInput`].
+    LoftEndAngleOffPlane {
+        /// 0 for the first section, 1 for the last.
+        end: usize,
+    },
+    /// A loft end whose turned leaving direction at a point of its section lies in the
+    /// section's plane or behind it: the skin would leave along the section or back over it.
+    /// [`ErrorKind::InvalidInput`].
+    LoftEndTurnedFlat {
+        /// 0 for the first section, 1 for the last.
+        end: usize,
+    },
+    /// A loft whose ends' angle and strength make a wall that is not proved regular: it may
+    /// fold or turn over ([`crate::sweep::skin_ends`]). Lowering the strength or the angle at
+    /// the ends named helps. [`ErrorKind::InvalidInput`].
+    LoftEndFolds {
+        /// Whether the first section's leave is not the default.
+        first: bool,
+        /// Whether the last section's leave is not the default.
+        last: bool,
+    },
+    /// Loft sections whose walls, paired as matched, would fold through themselves between
+    /// section `section` and the next: the angle between the walls' normals at the two sections
+    /// reaches half a turn, where the two outlines run opposite ways at paired points, and no
+    /// start of a smooth section pairs them without it
+    /// ([`crate::sweep::loft_sections`]). [`ErrorKind::InvalidInput`].
+    LoftWallsFold {
+        /// The first of the two sections (from 0, in loft order).
+        section: usize,
+    },
+    /// A loft end with an angle whose sections have holes: the angle turns about one loop's
+    /// tangent, outward, which a hole's loop does not define the same way.
+    /// [`ErrorKind::InvalidInput`].
+    LoftEndAngleWithHoles {
+        /// Whether the first section has an angle.
+        first: bool,
+        /// Whether the last section has an angle.
+        last: bool,
+    },
+    /// A loft end with an angle or a strength on a loft whose degree across the sections is
+    /// below the cubic one (`min(sections - 1, 3)`): the conditioned skin is cubic, and today's
+    /// skin of a lower degree is not in its space, so the default would not be the loft as it
+    /// is. [`ErrorKind::InvalidInput`].
+    LoftEndDegree {
+        /// The loft's degree across the sections.
+        degree: usize,
+        /// The number of sections.
+        sections: usize,
     },
     /// Loft sections whose match ([`crate::sweep::loft_sections`]) would give a section
     /// `segments` segments, more than the caller's bound `most`.
@@ -351,7 +495,8 @@ impl SweepFailure {
     /// a null or missing input, `SM_ERR` otherwise.
     pub(crate) const fn comparison_status(&self) -> i32 {
         match self {
-            Self::BaseCurveEndsCoincide
+            Self::AxisSideUndecided { .. }
+            | Self::BaseCurveEndsCoincide
             | Self::BaseGeometryBuildsNothing
             | Self::CurveTangentToSweep
             | Self::CurveWithoutBSplineForm { .. }
@@ -364,6 +509,21 @@ impl SweepFailure {
             | Self::FaceSweptIntoBody { .. }
             | Self::FaceTurnedInItsPlane { .. }
             | Self::FaceVerticesCoincide
+            | Self::LoftConnectorOffSection { .. }
+            | Self::LoftRailOffSection { .. }
+            | Self::LoftConnectorsCoincide { .. }
+            | Self::LoftConnectorsCross { .. }
+            | Self::LoftConnectorCrossesRail { .. }
+            | Self::LoftRailsCross { .. }
+            | Self::LoftConnectorsTooLarge { .. }
+            | Self::LoftEndStrength { .. }
+            | Self::LoftEndAngle { .. }
+            | Self::LoftEndAngleOffPlane { .. }
+            | Self::LoftEndTurnedFlat { .. }
+            | Self::LoftEndFolds { .. }
+            | Self::LoftWallsFold { .. }
+            | Self::LoftEndAngleWithHoles { .. }
+            | Self::LoftEndDegree { .. }
             | Self::LoftMatchTooLarge { .. }
             | Self::LoftSectionsTooLarge { .. }
             | Self::MergeOfTwoSweptEntities { .. }
@@ -418,10 +578,26 @@ impl SweepFailure {
             | Self::RotationPastFullTurn { .. }
             | Self::SweepImageOfOtherKind { .. }
             | Self::SweepTooShort { .. }
+            | Self::LoftConnectorOffSection { .. }
+            | Self::LoftRailOffSection { .. }
+            | Self::LoftConnectorsCoincide { .. }
+            | Self::LoftConnectorsCross { .. }
+            | Self::LoftConnectorCrossesRail { .. }
+            | Self::LoftRailsCross { .. }
+            | Self::LoftEndStrength { .. }
+            | Self::LoftEndAngle { .. }
+            | Self::LoftEndAngleOffPlane { .. }
+            | Self::LoftEndTurnedFlat { .. }
+            | Self::LoftEndFolds { .. }
+            | Self::LoftWallsFold { .. }
+            | Self::LoftEndAngleWithHoles { .. }
+            | Self::LoftEndDegree { .. }
             | Self::UntaggedEdge { .. }
             | Self::UntaggedFace { .. } => ErrorKind::InvalidInput,
-            Self::BaseGeometryBuildsNothing
+            Self::AxisSideUndecided { .. }
+            | Self::BaseGeometryBuildsNothing
             | Self::CurveWithoutBSplineForm { .. }
+            | Self::LoftConnectorsTooLarge { .. }
             | Self::LoftMatchTooLarge { .. }
             | Self::LoftSectionsTooLarge { .. }
             | Self::MergeOfTwoSweptEntities { .. }
@@ -451,7 +627,23 @@ impl SweepFailure {
         !matches!(
             self,
             Self::RailPastStationCap { .. }
+                | Self::AxisSideUndecided { .. }
                 | Self::LoftSectionsTooLarge { .. }
+                | Self::LoftConnectorOffSection { .. }
+                | Self::LoftRailOffSection { .. }
+                | Self::LoftConnectorsCoincide { .. }
+                | Self::LoftConnectorsCross { .. }
+                | Self::LoftConnectorCrossesRail { .. }
+                | Self::LoftRailsCross { .. }
+                | Self::LoftConnectorsTooLarge { .. }
+                | Self::LoftEndStrength { .. }
+                | Self::LoftEndAngle { .. }
+                | Self::LoftEndAngleOffPlane { .. }
+                | Self::LoftEndTurnedFlat { .. }
+                | Self::LoftEndFolds { .. }
+                | Self::LoftWallsFold { .. }
+                | Self::LoftEndAngleWithHoles { .. }
+                | Self::LoftEndDegree { .. }
                 | Self::LoftMatchTooLarge { .. }
                 | Self::EdgeSweptOntoBody { .. }
                 | Self::FaceSweptIntoBody { .. }
@@ -662,9 +854,104 @@ impl core::fmt::Display for SweepFailure {
                 f,
                 "loft sections of {first} and {second} segments are too large to pair; sections of equal counts up to {largest} segments pair"
             ),
+            Self::LoftConnectorOffSection { connector, section } => write!(
+                f,
+                "loft connector {connector} has no point on section {section}"
+            ),
+            Self::LoftRailOffSection { rail, section } => {
+                write!(f, "loft rail {rail} has no point on section {section}")
+            }
+            Self::LoftConnectorsCoincide {
+                first,
+                second,
+                section,
+            } => write!(
+                f,
+                "loft connectors {first} and {second} meet on section {section} but not on every section"
+            ),
+            Self::LoftConnectorsCross {
+                first,
+                second,
+                section,
+            } => write!(
+                f,
+                "loft connectors {first} and {second} cross: section {section} has them in another order than the first section"
+            ),
+            Self::LoftConnectorCrossesRail {
+                connector,
+                rail,
+                section,
+            } => write!(
+                f,
+                "loft connector {connector} crosses rail {rail}: section {section} has them in another order than the first section"
+            ),
+            Self::LoftRailsCross {
+                first,
+                second,
+                section,
+            } => write!(
+                f,
+                "loft rails {first} and {second} cross: section {section} has them in another order than the first section"
+            ),
+            Self::LoftConnectorsTooLarge {
+                first,
+                second,
+                most,
+            } => write!(
+                f,
+                "loft sections of {first} and {second} segments are too large for connectors (more than {most} cells to pair)"
+            ),
+            Self::LoftEndStrength { end, strength } => write!(
+                f,
+                "loft end {end}: the strength {strength} is not above 0 and below 3"
+            ),
+            Self::LoftEndAngle { end, angle } => write!(
+                f,
+                "loft end {end}: the angle {angle} rad is not within 85 degrees either way"
+            ),
+            Self::LoftEndAngleOffPlane { end } => write!(
+                f,
+                "loft end {end}: an angle needs a section that lies in a plane"
+            ),
+            Self::LoftEndTurnedFlat { end } => write!(
+                f,
+                "loft end {end}: the turned leaving direction lies in the section's plane or behind it"
+            ),
+            Self::LoftEndFolds { first, last } => {
+                let ends = match (first, last) {
+                    (true, true) => "both end sections",
+                    (true, false) => "the first section",
+                    (false, _) => "the last section",
+                };
+                write!(
+                    f,
+                    "the loft's walls are not proved free of folds with the angle and strength at {ends}: lower the strength or the angle"
+                )
+            }
+            Self::LoftWallsFold { section } => write!(
+                f,
+                "loft walls fold through themselves between sections {section} and {}: the outlines run opposite ways at paired points",
+                section + 1
+            ),
+            Self::LoftEndAngleWithHoles { first, last } => {
+                let ends = match (first, last) {
+                    (true, true) => "both end sections",
+                    (true, false) => "the first section",
+                    (false, _) => "the last section",
+                };
+                write!(f, "an angle at {ends} of a loft whose sections have holes")
+            }
+            Self::LoftEndDegree { degree, sections } => write!(
+                f,
+                "an angle or strength at a loft end needs the cubic loft across its {sections} sections, not degree {degree}"
+            ),
             Self::LoftMatchTooLarge { segments, most } => write!(
                 f,
                 "matching loft sections would give a section {segments} segments, more than the {most} allowed"
+            ),
+            Self::AxisSideUndecided { pieces } => write!(
+                f,
+                "which side of the axis the profile reaches was not decided within the search's {pieces} Bézier pieces, so the sweep is refused rather than guessed"
             ),
         }
     }
@@ -673,7 +960,7 @@ impl core::fmt::Display for SweepFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a sweep routine that fails with `failure`.
     #[must_use]
-    pub(crate) fn sweep(operation: &'static str, failure: SweepFailure) -> Self {
+    pub fn sweep(operation: &'static str, failure: SweepFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 
@@ -692,7 +979,7 @@ impl crate::SolidError {
 
     /// A reviewed sweep defect ([`SweepFailure::Defect`]) with status [`SM_ERR`].
     #[must_use]
-    pub(crate) fn sweep_defect(operation: &'static str, why: &'static str) -> Self {
+    pub fn sweep_defect(operation: &'static str, why: &'static str) -> Self {
         Self::sweep(operation, SweepFailure::Defect { why })
     }
 
@@ -985,6 +1272,23 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "sweep::op: face 0 is swept into its own body, 5e0 against its outward normal (more than 1e-6), not into the infinite region"
+        );
+    }
+
+    /// An axis-side search that ran out of pieces (#25645) is a refusal of solidcore's own:
+    /// status `SM_ERR`, class `unsupported`, no upstream status, and it names its bound.
+    #[test]
+    fn an_undecided_axis_side_is_solidcores_own_refusal() {
+        let undecided = SweepFailure::AxisSideUndecided { pieces: 4096 };
+        let e = SolidError::sweep("sweep::op", undecided);
+        assert_eq!(e.sm_status(), Some(SM_ERR));
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert_eq!(e.upstream_status(), None);
+        assert!(!undecided.replaces_upstream_status());
+        assert_eq!(e.sweep_failure(), Some(&undecided));
+        assert_eq!(
+            e.to_string(),
+            "sweep::op: which side of the axis the profile reaches was not decided within the search's 4096 Bézier pieces, so the sweep is refused rather than guessed"
         );
     }
 

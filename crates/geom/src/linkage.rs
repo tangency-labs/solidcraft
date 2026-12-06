@@ -35,7 +35,7 @@
 use crate::brep::eval::SurfaceEval;
 #[cfg(test)]
 use crate::prelude::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 pub use solidcraft_kernel_services::form_fill::linkage::{Jet, MAX_CONTINUITY, Target};
 
 /// Read the exact source partials; the kernel constructs its directed height jet.

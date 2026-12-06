@@ -1,5 +1,5 @@
 use super::*;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 fn drawing() -> weld::Drawing {
     weld::Drawing {

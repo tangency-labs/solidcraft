@@ -467,6 +467,24 @@ fn cases() -> Vec<Case> {
         )
         .faces(2),
         Case::new(
+            "type/countersink-head-clearance/blind",
+            block(),
+            hole(json!({"position": [20, 15, 20], "depth": 10, "type": "countersink", "cs_diameter": 12, "head_clearance": "1.5 mm"})),
+            cyl(6.0, 1.5) + csink(6.0, r).0 + cyl(r, 10.0 - 1.5 - csink(6.0, r).1),
+            r,
+            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0))],
+        )
+        .faces(4),
+        Case::new(
+            "type/countersink-head-clearance/through-bottom",
+            block(),
+            hole(json!({"position": [20, 15, 0], "type": "countersink", "cs_diameter": 12, "head_clearance": "1.5 mm"})),
+            cyl(6.0, 1.5) + csink(6.0, r).0 + cyl(r, 20.0 - 1.5 - csink(6.0, r).1),
+            r,
+            vec![spot([20.0, 15.0, 0.0], UP, 20.0, None)],
+        )
+        .faces(3),
+        Case::new(
             "type/tapped-m6/blind",
             block(),
             json!({"position": [20, 15, 20], "thread": "M6", "depth": 10, "name": "H"}),
@@ -1354,4 +1372,128 @@ fn a_pattern_copy_with_a_far_seat_that_misses_the_part_is_only_a_miss() {
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"})).unwrap();
     assert!(!solid_at(&s, Vec3::new(17.5, 10.0, 1.0)), "the copy on the plate has its far counterbore");
     assert!(solid_at(&s, Vec3::new(17.5, 10.0, 2.5)), "the far counterbore's floor");
+}
+
+#[test]
+fn countersink_head_clearance_geometry_validation_edit_undo_and_roundtrip() {
+    let make_block = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s
+    };
+    let r = 3.0;
+    let rc = 6.0;
+    let (cs_vol, cs_len) = csink(rc, r);
+    let blind_want = |hc: f64| cyl(rc, hc) + cs_vol + cyl(r, 10.0 - hc - cs_len);
+    let thru_want = |hc: f64| cyl(rc, hc) + cs_vol + cyl(r, 20.0 - hc - cs_len);
+
+    // Blind countersink with head clearance: cylindrical access pocket above the cone.
+    let mut s = make_block();
+    let (v0, _) = measure(&mut s).unwrap();
+    let mut p = json!({
+        "position": [20, 15, 20],
+        "diameter": 6,
+        "depth": 10,
+        "type": "countersink",
+        "cs_diameter": 12,
+        "cs_angle": "90 deg",
+        "head_clearance": "2 mm",
+        "name": "H"
+    });
+    run(&mut s, "solid.hole", p.clone()).unwrap();
+    let (v1, _) = measure(&mut s).unwrap();
+    assert!(close(v0 - v1, blind_want(2.0), v0), "blind removed {}, want {}", v0 - v1, blind_want(2.0));
+    assert!(!solid_at(&s, Vec3::new(25.5, 15.0, 19.0)), "inside cylindrical head clearance pocket");
+    assert!(solid_at(&s, Vec3::new(26.5, 15.0, 19.0)), "outside cylindrical head clearance pocket");
+    assert!(!solid_at(&s, Vec3::new(24.5, 15.0, 17.0)), "inside countersink cone below pocket");
+    assert!(solid_at(&s, Vec3::new(25.5, 15.0, 17.0)), "outside countersink cone");
+    assert!(!solid_at(&s, Vec3::new(22.0, 15.0, 12.0)), "inside bore");
+    assert!(solid_at(&s, Vec3::new(20.0, 15.0, 9.5)), "below blind bottom");
+
+    // Round-trip serialization preserves head_clearance and rebuilt geometry.
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"head_clearance\""), "design saves head_clearance");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let (v_reopened, _) = measure(&mut reopened).unwrap();
+    assert!(close(v0 - v_reopened, blind_want(2.0), v0), "reopened volume mismatch");
+    assert!(!solid_at(&reopened, Vec3::new(25.5, 15.0, 19.0)), "reopened keeps head clearance pocket");
+
+    // Through-all countersink with head clearance.
+    let mut thru = make_block();
+    let mut p_thru = p.clone();
+    p_thru.as_object_mut().unwrap().remove("depth");
+    run(&mut thru, "solid.hole", p_thru).unwrap();
+    let (v_thru, _) = measure(&mut thru).unwrap();
+    assert!(close(v0 - v_thru, thru_want(2.0), v0), "through removed {}, want {}", v0 - v_thru, thru_want(2.0));
+    assert!(!solid_at(&thru, Vec3::new(25.5, 15.0, 19.0)), "through keeps pocket");
+    assert!(!solid_at(&thru, Vec3::new(22.0, 15.0, 0.5)), "through exits bottom");
+    assert!(solid_at(&thru, Vec3::new(23.5, 15.0, 0.5)), "material beside exit");
+
+    // Zero and null head_clearance match a plain countersink; null omits the key in JSON.
+    let mut zero = make_block();
+    p["head_clearance"] = json!("0 mm");
+    run(&mut zero, "solid.hole", p.clone()).unwrap();
+    let (v_zero, _) = measure(&mut zero).unwrap();
+    assert!(close(v0 - v_zero, blind_want(0.0), v0), "zero head clearance matches plain countersink");
+
+    let mut null_hc = make_block();
+    p["head_clearance"] = Value::Null;
+    run(&mut null_hc, "solid.hole", p.clone()).unwrap();
+    let (v_null, _) = measure(&mut null_hc).unwrap();
+    assert!(close(v0 - v_null, blind_want(0.0), v0), "null head clearance matches plain countersink");
+    assert!(!null_hc.doc.to_json().contains("\"head_clearance\""), "null omits head_clearance");
+
+    // Refusals: hc >= depth, negative, malformed, and non-countersink types.
+    let refusal = |params: &Value| {
+        let mut s = make_block();
+        let err = s.execute("solid.hole", params).err().map(|e| e.to_string()).unwrap_or_default();
+        let failed = s.doc.features.last().and_then(|f| s.model.result(f.id)).and_then(|r| r.error.clone()).unwrap_or_default();
+        format!("{err}{failed}")
+    };
+    for too_deep in [json!("10 mm"), json!("12 mm")] {
+        p["head_clearance"] = too_deep.clone();
+        let msg = refusal(&p);
+        assert!(msg.contains("shallower than the hole"), "hc {too_deep}: {msg}");
+    }
+    p["head_clearance"] = json!("-1 mm");
+    assert!(!refusal(&p).is_empty(), "negative head_clearance refused");
+    for bad in [json!("30 deg"), json!(true), json!([]), json!("")] {
+        p["head_clearance"] = bad.clone();
+        assert!(!refusal(&p).is_empty(), "bad head_clearance {bad} refused");
+    }
+    p["head_clearance"] = json!("1 mm");
+    for other_type in ["simple", "drilled", "counterbore"] {
+        let mut q = json!({"position": [20, 15, 20], "diameter": 6, "depth": 10, "type": other_type, "head_clearance": "1 mm"});
+        if other_type == "counterbore" {
+            q["cb_diameter"] = json!(12);
+            q["cb_depth"] = json!(3);
+        }
+        let msg = refusal(&q);
+        assert!(msg.contains("head_clearance needs type: countersink"), "{other_type}: {msg}");
+    }
+
+    // Parameter edit + undo/redo, and feature edit + undo/redo.
+    let mut ep = make_block();
+    run(&mut ep, "parameters.add", json!({"name": "hc", "expression": "1.5 mm"})).unwrap();
+    p["head_clearance"] = json!("hc");
+    run(&mut ep, "solid.hole", p).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(1.5), v0), "param initial 1.5 mm");
+    run(&mut ep, "parameters.change", json!({"name": "hc", "expression": "3.5 mm"})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(3.5), v0), "param edited 3.5 mm");
+    run(&mut ep, "edit.undo", json!({})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(1.5), v0), "undo restores 1.5 mm");
+    run(&mut ep, "edit.redo", json!({})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(3.5), v0), "redo restores 3.5 mm");
+
+    run(
+        &mut ep,
+        "timeline.edit",
+        json!({"feature": "H", "set": {"hole": {"type": "countersink", "cs_diameter": "12", "cs_angle": "90 deg", "head_clearance": "2.5 mm"}}}),
+    )
+    .unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(2.5), v0), "timeline.edit updates head_clearance");
+    run(&mut ep, "edit.undo", json!({})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(3.5), v0), "undo restores param expression");
+    run(&mut ep, "edit.redo", json!({})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(2.5), v0), "redo restores timeline.edit");
 }

@@ -630,3 +630,27 @@ fn an_auxiliary_side_refuses_each_cause() {
         assert_eq!(auxiliary_side(&f, upright, bad), Err(FoldRefusal::Input), "{bad:?}");
     }
 }
+
+/// A view looking along a direction stands its viewer on the other side, its paper y the parent's
+/// squared to it. Looking along the front view's own way (+Y) is the front view; looking down (-Z)
+/// from the front view (its up runs along the look, so up is the way it looks) is the top view (paper x along +X, y along
+/// +Y, normal +Z toward the viewer); looking along +X is the view from -X
+/// (paper x along -Y, y along +Z, normal -X); the parent's origin is kept, and what has no
+/// direction is refused.
+#[test]
+fn a_view_looking_along_a_direction_stands_its_viewer_opposite() {
+    let f = front();
+    let same = looking_basis(&f, [0.0, 1.0, 0.0]).unwrap();
+    assert_eq!((same.x, same.y), (f.x, f.y));
+    let top = looking_basis(&f, [0.0, 0.0, -1.0]).unwrap();
+    assert_eq!((top.x, top.y), (Vec3::X, Vec3::Y));
+    let left = looking_basis(&f, [1.0, 0.0, 0.0]).unwrap();
+    assert_eq!((left.x, left.y), (-Vec3::Y, Vec3::Z));
+    let moved = Plane { origin: Vec3::new(4.0, 5.0, 6.0), ..front() };
+    assert_eq!(looking_basis(&moved, [0.0, 0.0, -1.0]).unwrap().origin, moved.origin);
+    for look in [[0.0; 3], [f64::NAN, 0.0, 1.0], [f64::INFINITY, 0.0, 0.0]] {
+        assert!(says(looking_basis(&f, look), "no view along a reference"), "{look:?}");
+    }
+    assert!(says(looking_basis(&Plane { x: Vec3::new(1.0 + 2e-8, 0.0, 0.0), ..front() }, [0.0, 0.0, 1.0]), "not orthonormal"));
+    assert!(!negative_zero(top.x) && !negative_zero(top.y) && !negative_zero(left.x) && !negative_zero(left.y));
+}

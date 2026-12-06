@@ -78,14 +78,14 @@ use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::MODEL_TOL;
 use crate::query::brep::BrepClassifier;
-use crate::query::brep::{self as qbrep, BoundingBoxOptions};
+use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
 use crate::query::normal::{certify as certify_normal, Sense, UnitVector};
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep_cache::CacheObject;
-use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+use crate::topology::edgeuse::p3::{evaluate_binormal, evaluate_binormal_in, BinormalOptions};
 use crate::topology::{
     edge, edgeuse::p1 as eu, face::p2 as face, Brep, BrepId, EdgeId, EdgeuseId, FaceId, FaceuseId,
     VertexId,
@@ -2094,12 +2094,23 @@ pub fn edgeuse_face_frame(
     parameter: f64,
     faceuse: FaceuseId,
 ) -> Result<EdgeuseFaceFrame> {
-    let f = eu::face(brep, eu)?
+    edgeuse_face_frame_in(k, &mut brep.into(), eu, parameter, faceuse)
+}
+
+fn edgeuse_face_frame_in(
+    k: &Kernel,
+    brep: &mut LazyBrep<'_>,
+    eu: EdgeuseId,
+    parameter: f64,
+    faceuse: FaceuseId,
+) -> Result<EdgeuseFaceFrame> {
+    let f = eu::face(brep.get(), eu)?
         .ok_or_else(|| SolidError::invalid_input(OP, "edge use bounds no face"))?;
-    let at = evaluate_binormal(k, brep, eu, parameter, false, &BinormalOptions::default())?;
+    let at = evaluate_binormal_in(k, brep, eu, parameter, false, BinormalOptions::default())?;
+    let uv = at.eval.uv;
     Ok(EdgeuseFaceFrame {
-        uv: at.uv,
-        normal: face_normal_at_uv(k, brep, f, at.uv, faceuse)?,
+        uv,
+        normal: face_normal_at_uv(k, brep.get(), f, uv, faceuse)?,
     })
 }
 
@@ -2323,14 +2334,29 @@ pub fn face_normal_at_edge(
     f: FaceId,
     faceuse: FaceuseId,
 ) -> Result<EdgeuseFaceFrame> {
-    let eu = edge::edgeuse_of_face(brep, e, Some(f))?
+    face_normal_at_edge_in(k, &mut brep.into(), e, f, faceuse)
+}
+
+/// [`face_normal_at_edge`] with deferred B-rep edits.
+///
+/// # Errors
+/// Those of [`face_normal_at_edge`], or [`SolidError::PreparationRequired`] if the
+/// query needs to build a trim or face cache on a [`LazyBrep::Prepared`] body.
+pub fn face_normal_at_edge_in(
+    k: &Kernel,
+    brep: &mut LazyBrep<'_>,
+    e: EdgeId,
+    f: FaceId,
+    faceuse: FaceuseId,
+) -> Result<EdgeuseFaceFrame> {
+    let eu = edge::edgeuse_of_face(brep.get(), e, Some(f))?
         .ok_or_else(|| SolidError::invalid_input(OP, "the edge does not bound the face"))?;
-    let ivl = brep.edge(e)?.interval;
+    let ivl = brep.get().edge(e)?.interval;
     let t = 0.5 * (ivl.min() + ivl.max());
     if !t.is_finite() {
         return Err(SolidError::invalid_input(OP, "edge interval not finite"));
     }
-    edgeuse_face_frame(k, brep, eu, t, faceuse)
+    edgeuse_face_frame_in(k, brep, eu, t, faceuse)
 }
 
 /// The unit normal of face `f` at vertex `v` (one of `f`'s boundary or loop vertices),

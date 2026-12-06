@@ -1,0 +1,20 @@
+{
+  "en": {
+    "prefs.browser_hide_features_folder": "Hide the Features folder"
+  },
+  "ar": {
+    "prefs.browser_hide_features_folder": "إخفاء مجلد الميزات"
+  },
+  "he": {
+    "prefs.browser_hide_features_folder": "הסתרת תיקיית הפיצ'רים"
+  },
+  "ja": {
+    "prefs.browser_hide_features_folder": "フィーチャーフォルダーを非表示"
+  },
+  "vi": {
+    "prefs.browser_hide_features_folder": "Ẩn thư mục Các tính năng"
+  },
+  "zh": {
+    "prefs.browser_hide_features_folder": "隐藏特征文件夹"
+  }
+}

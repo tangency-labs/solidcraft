@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_render::{BackendId, RenderFormat, RenderLimits, RenderMode};
 use solidcraft_viewport::{Camera, UpAxis, ViewFrame};
 

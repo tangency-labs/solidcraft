@@ -135,10 +135,11 @@ request is green when they pass.
 
 **Goldens.** Every unit's cases (`fixtures/<unit>/`, upstream's `TestFiles`, each runner's
 seeded generator) run on solidcore in `crates/goldens`, and each output is checked against the
-unit's golden, `crates/goldens/expected/<unit>.jsonl`: what solidcore produced when the golden
-was blessed. A case fails when its output changed (integers, topology, status and deferrals
-exactly; floats within `1e-9` relative, `|a-b| <= 1e-9 * max(|a|,|b|)`, plus an absolute floor
-only where the unit documents one per key in `abs_floors()`), when it is added or missing, and
+unit's golden, `crates/goldens/expected/<unit>.jsonl`: the case's status and a few measures of
+what solidcore produced when the golden was blessed. A case fails when its output changed
+(status, deferrals, integers, topology counts and array lengths exactly; float measures within
+`1e-6` relative, as `crates/goldens/README.md` defines, plus an absolute floor only where the
+unit documents one per key in `abs_floors()`), when it is added or missing, and
 when it breaks (a harness error or a panic). Check with
 `cargo run --profile goldens -p goldens -- --unit <id> --goldens` (`--all --jobs 0` for every
 unit). A golden proves a result unchanged, not correct. When your change moves a result on

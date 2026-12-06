@@ -239,6 +239,49 @@ fn a_pick_saved_span_by_span_keeps_its_exact_meaning() {
     assert!(error.contains("no profile of Bowl is bounded by exactly"), "{error}");
 }
 
+/// A quarter disc closed by a spline `s1`, and a spline `s2` that ends at the arc's corner,
+/// tangent to it from outside. Before #20246 the loop ran through a hairline span of `s2` there,
+/// and a pick saved span by span named it once (#25597). The profile search no longer takes that
+/// detour, so the saved spans less `s2` are the region: the pick falls back to it, with a note.
+/// A curve the sketch does not have is no such span, and stays an error.
+#[test]
+fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Quarter"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 10], [-1, 6], [-1, 4], [0, 0]], "connect": false}));
+    let tangent = [[7.075556, 8.034845], [8.964569, 5.783607], [10.0, 2.938783], [10.0, 0.0]];
+    run(&mut s, "sketch.spline.control_point", json!({"points": tangent, "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Quarter", "profiles": [{"point": [3, 3]}], "distance": 2}));
+    let built = exact_volumes(&s);
+    let profiles = &s.model.state().sketches[0].profiles;
+    assert_eq!(profiles.len(), 1, "no hairline region beside the corner");
+    let now = profiles[0].outer_curves.clone();
+    assert!(!now.contains(&"s2".to_string()) && now.iter().filter(|id| *id == "s1").count() > 1, "{now:?}");
+    let id = s.doc.features.last().unwrap().id;
+    let pick = |s: &mut Session, extra: &str| {
+        let mut saved = now.clone();
+        saved.push(extra.into());
+        if let Some(f) = s.doc_mut().feature_mut(id)
+            && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
+        {
+            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+        }
+        s.refresh();
+    };
+    pick(&mut s, "s2");
+    assert_eq!(last_error(&s), None);
+    let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("`s2`"), "{warning}");
+    let v = exact_volumes(&s);
+    assert!(v.len() == 1 && (v[0] - built[0]).abs() < 1e-9 * built[0], "{v:?} vs {built:?}");
+    pick(&mut s, "s3");
+    let error = last_error(&s).expect("a curve the sketch lacks is no dropped span");
+    assert!(error.contains("no profile of Quarter is bounded by exactly"), "{error}");
+}
+
 /// A loop of lines and arcs that lists a curve twice (a circle's two arcs on a band across it)
 /// keeps its saved form: an analytic loop is read as its curves whatever the pieces already.
 #[test]

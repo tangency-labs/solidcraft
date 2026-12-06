@@ -88,6 +88,41 @@ static GO_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// answer maps back to the right function name (see `go_call_names`).
 static GO_GEMINI_CALL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// The host portion of an `http(s)://...` URL, without scheme, userinfo, port, or path.
+fn url_host(url: &str) -> Option<&str> {
+    let after_scheme = url.trim().split_once("://").map(|(_, rest)| rest)?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some(inner) = host_port.strip_prefix('[') {
+        inner.split_once(']').map(|(ip, _)| ip)
+    } else {
+        Some(host_port.split(':').next().unwrap_or(""))
+    }
+}
+
+/// Whether `base_url` points at OpenRouter (`openrouter.ai` or a subdomain).
+fn is_openrouter(base_url: &str) -> bool {
+    url_host(base_url).is_some_and(|host| {
+        let h = host.to_ascii_lowercase();
+        h == "openrouter.ai" || h.ends_with(".openrouter.ai")
+    })
+}
+
+/// Whether `model` names an Anthropic / Claude model (e.g. `anthropic/claude-haiku-5.5` or
+/// `claude-opus-4-6`).
+fn is_anthropic_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("anthropic/") || m.starts_with("claude") || m.contains("/claude")
+}
+
+fn ephemeral_cache_control() -> Value {
+    json!({"type": "ephemeral"})
+}
+
+fn rejected_cache_control(status: u16, body: &Value) -> bool {
+    status == 400 && http_error(status, body).to_ascii_lowercase().contains("cache_control")
+}
+
 /// A stable session ID for OpenCode Go's routing and prompt cache; one per chat,
 /// not per request. Unique per chat on this machine; the gateway only needs an
 /// opaque stable string.
@@ -954,6 +989,7 @@ impl ApiBackend {
                 cancel: stop,
                 no_reasoning: Default::default(),
                 no_stream_options: Default::default(),
+                no_cache_control: Default::default(),
                 service_tier: ServiceTier::Default,
             };
             w.run(cmd_rx);
@@ -1019,6 +1055,12 @@ impl ChatBackend for ApiBackend {
             h.shutdown(wait);
         }
     }
+
+    fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cmds = None;
+        self.mcp.take().and_then(|h| h.shutdown_async())
+    }
 }
 
 impl Drop for ApiBackend {
@@ -1051,6 +1093,8 @@ struct Worker {
     no_reasoning: std::cell::Cell<bool>,
     /// Set once an OpenAI-compatible endpoint refused `stream_options`: later requests omit it.
     no_stream_options: std::cell::Cell<bool>,
+    /// Set once an endpoint refused `cache_control`: later requests omit it.
+    no_cache_control: std::cell::Cell<bool>,
     service_tier: ServiceTier,
 }
 
@@ -1090,7 +1134,10 @@ impl Worker {
         for cmd in cmds {
             match cmd {
                 Cmd::Prompt(parts) => self.turn(parts),
-                Cmd::SetModel(m) => self.cfg.model = m,
+                Cmd::SetModel(m) => {
+                    self.cfg.model = m;
+                    self.no_cache_control.set(false);
+                }
                 Cmd::SetRequestTimeout(secs) => self.cfg.request_timeout_s = secs,
                 Cmd::SetReasoningEffort(effort) => {
                     self.cfg.reasoning_effort = super::agents::reasoning_effort(&effort);
@@ -1365,9 +1412,16 @@ impl Worker {
         let responses = self.uses_responses();
         let mut body = if responses { self.responses_body() } else { self.body() };
         self.add_service_tier(&mut body);
-        let (status, v) = self.post(&body)?;
+        let (mut status, mut v) = self.post(&body)?;
         if responses {
             return if status == 200 { responses_reply(&v) } else { Err(http_error(status, &v)) };
+        }
+        if !self.no_cache_control.get() && body.get("cache_control").is_some() && rejected_cache_control(status, &v) {
+            self.no_cache_control.set(true);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("cache_control");
+            }
+            (status, v) = self.post(&body)?;
         }
         // Some OpenAI models refuse function tools on this endpoint unless the reasoning effort is
         // "none" (HTTP 400 naming `reasoning_effort`): ask again once with it, and keep it for the
@@ -1423,6 +1477,19 @@ impl Worker {
             StreamOutcome::Streamed(r) => return r,
             StreamOutcome::Json(status, v) => (status, v),
         };
+        if !self.no_cache_control.get() && body.get("cache_control").is_some() && rejected_cache_control(status, &v) {
+            self.no_cache_control.set(true);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("cache_control");
+            }
+            match self.post_stream(stream, kind, &body)? {
+                StreamOutcome::Streamed(r) => return r,
+                StreamOutcome::Json(s, val) => {
+                    status = s;
+                    v = val;
+                }
+            }
+        }
         if kind == StreamKind::OpenAiChat && status == 400 && !self.no_stream_options.get() && http_error(status, &v).contains("stream_options") {
             self.no_stream_options.set(true);
             if let Some(obj) = body.as_object_mut() {
@@ -1616,10 +1683,23 @@ impl Worker {
         body
     }
 
+    /// Whether outgoing Chat Completions / Messages requests should include top-level
+    /// `cache_control` for Anthropic prompt caching (native Anthropic-compatible endpoints, or
+    /// OpenRouter requests targeting Anthropic/Claude models).
+    fn should_send_cache_control(&self) -> bool {
+        if self.no_cache_control.get() {
+            return false;
+        }
+        match self.cfg.protocol {
+            Protocol::Anthropic => true,
+            Protocol::OpenAi => is_openrouter(&self.cfg.base_url) && is_anthropic_model(&self.cfg.model),
+        }
+    }
+
     /// The request body in the endpoint's shape: the system note is a message for OpenAI and a
     /// top-level field for Anthropic.
     fn body(&self) -> Value {
-        match self.cfg.protocol {
+        let mut body = match self.cfg.protocol {
             Protocol::OpenAi => {
                 let messages = openai_chat_messages(&self.note, &self.history);
                 let mut body = json!({"model": self.cfg.model, "messages": messages});
@@ -1648,7 +1728,11 @@ impl Worker {
                 }
                 body
             }
+        };
+        if self.should_send_cache_control() {
+            body["cache_control"] = ephemeral_cache_control();
         }
+        body
     }
 
     fn post_to(&self, url: String, headers: Vec<(String, String)>, body: &Value) -> Result<(u16, Value), String> {
@@ -1713,9 +1797,11 @@ impl Worker {
         let (tx, rx) = channel();
         let http = self.cfg.http.clone();
         let started = std::time::Instant::now();
-        std::thread::spawn(move || {
+        // No thread for the request: it fails with the operating system's reason.
+        crate::worker::spawn("agent request", move || {
             let _ = tx.send(http(&req));
-        });
+        })
+        .map_err(|e| e.to_string())?;
         // The host ends the request at the limit; a few seconds more is the backstop for one
         // that does not.
         let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
@@ -1744,7 +1830,8 @@ impl Worker {
         let req_cancel = Arc::new(AtomicBool::new(false));
         let stop = req_cancel.clone();
         let started = std::time::Instant::now();
-        std::thread::spawn(move || {
+        // No thread for the stream: as in `send`, it fails with the operating system's reason.
+        crate::worker::spawn("agent stream", move || {
             let cancelled = || stop.load(Ordering::Relaxed) || turn_cancel.load(Ordering::Relaxed);
             let mut framer = SseFramer::default();
             let mut parser = SseParser::new(kind);
@@ -1780,7 +1867,8 @@ impl Worker {
                 }
             });
             let _ = tx.send(outcome);
-        });
+        })
+        .map_err(|e| e.to_string())?;
         let backstop = Duration::from_secs(self.limit_s().saturating_add(5));
         loop {
             if self.cancel.load(Ordering::Relaxed) {
@@ -4538,9 +4626,24 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             no_reasoning: Default::default(),
             no_stream_options: Default::default(),
+            no_cache_control: Default::default(),
             service_tier: ServiceTier::Default,
         };
         (w, seen)
+    }
+
+    /// #26214: a model request the operating system has no thread for fails with that reason, plain
+    /// and streamed, and reaches no endpoint. Started with `std::thread::spawn`, it ended the app.
+    #[test]
+    fn a_request_without_a_thread_fails_with_why() {
+        let (worker, seen) = scripted_worker(vec![(200, json!({}))]);
+        let request = || HttpRequest { method: "POST", url: "http://localhost:1/v1".into(), headers: Vec::new(), body: None, timeout_s: 30 };
+        let plain = crate::worker::refused(|| worker.send(request()));
+        assert!(plain.is_err_and(|e| e.contains("failed to spawn thread")));
+        let stream = super::super::backend::http_stream_fallback(worker.cfg.http.clone());
+        let streamed = crate::worker::refused(|| worker.send_stream(&stream, StreamKind::OpenAiChat, request()));
+        assert!(streamed.is_err_and(|e| e.contains("failed to spawn thread")));
+        assert!(seen.lock().unwrap().is_empty(), "no request was sent");
     }
 
     #[test]
@@ -5596,5 +5699,189 @@ mod tests {
         );
         assert_eq!(anth_history[4]["content"][0]["content"][1]["source"]["data"], test_png_base64(2));
         assert_eq!(anth_history[6]["content"][0]["content"][1]["source"]["data"], test_png_base64(3));
+    }
+
+    #[test]
+    fn openrouter_and_anthropic_model_detection_matches_only_expected_targets() {
+        assert!(is_openrouter("https://openrouter.ai/api/v1"));
+        assert!(is_openrouter("https://OPENROUTER.AI/api/v1/"));
+        assert!(is_openrouter("https://api.openrouter.ai/v1"));
+        assert!(!is_openrouter("https://api.openai.com/v1"));
+        assert!(!is_openrouter("http://localhost:11434/v1"));
+        assert!(!is_openrouter("https://notopenrouter.ai/v1"));
+        assert!(!is_openrouter("https://example.com/openrouter.ai/v1"));
+
+        assert!(is_anthropic_model("anthropic/claude-haiku-5.5"));
+        assert!(is_anthropic_model("anthropic/claude-sonnet-4.5:thinking"));
+        assert!(is_anthropic_model("claude-opus-4-6"));
+        assert!(is_anthropic_model("provider/claude-3.5-sonnet"));
+        assert!(!is_anthropic_model("openai/gpt-4o"));
+        assert!(!is_anthropic_model("google/gemini-2.5-pro"));
+        assert!(!is_anthropic_model("deepseek/deepseek-chat"));
+        assert!(!is_anthropic_model(""));
+    }
+
+    #[test]
+    fn prompt_cache_control_sent_only_for_anthropic_and_openrouter_claude() {
+        let run_turn = |protocol: Protocol, base_url: &str, model: &str| -> Value {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let log = seen.clone();
+            let http: HttpFn = Arc::new(move |r: &HttpRequest| {
+                if r.method == "GET" {
+                    return Ok((200, b"{\"data\":[]}".to_vec()));
+                }
+                log.lock().unwrap().push(serde_json::from_slice(r.body.as_deref().unwrap_or(b"null")).unwrap());
+                let resp = match protocol {
+                    Protocol::OpenAi => json!({"choices": [{"message": {"role": "assistant", "content": "Ok."}}]}),
+                    Protocol::Anthropic => json!({"content": [{"type": "text", "text": "Ok."}]}),
+                };
+                Ok((200, resp.to_string().into_bytes()))
+            });
+            let cfg = ApiConfig {
+                name: "CacheTest".into(),
+                protocol,
+                base_url: base_url.into(),
+                model: model.into(),
+                allow_insecure_http: false,
+                key: Some("sk-k".into()),
+                http,
+                http_stream: None,
+                request_timeout_s: 300,
+                reasoning_effort: String::new(),
+                openai_responses: false,
+            };
+            let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+            let mut b = ApiBackend::start(cfg, ctx).unwrap();
+            b.prompt(&[PromptPart::Text("hi".into())]);
+            wait_for_turn(&mut b);
+            b.shutdown(true);
+            seen.lock().unwrap().remove(0)
+        };
+
+        let expected = json!({"type": "ephemeral"});
+        let anth = run_turn(Protocol::Anthropic, "https://api.anthropic.com/v1", "claude-sonnet-4-6");
+        assert_eq!(anth["cache_control"], expected);
+
+        let or_claude = run_turn(Protocol::OpenAi, "https://openrouter.ai/api/v1", "anthropic/claude-haiku-5.5");
+        assert_eq!(or_claude["cache_control"], expected);
+
+        let or_openai = run_turn(Protocol::OpenAi, "https://openrouter.ai/api/v1", "openai/gpt-4o");
+        assert!(or_openai.get("cache_control").is_none(), "{or_openai}");
+
+        let ollama = run_turn(Protocol::OpenAi, "http://localhost:11434/v1", "claude-local");
+        assert!(ollama.get("cache_control").is_none(), "{ollama}");
+
+        let direct_openai = run_turn(Protocol::OpenAi, "https://api.openai.com/v1", "gpt-4o");
+        assert!(direct_openai.get("cache_control").is_none(), "{direct_openai}");
+    }
+
+    #[test]
+    fn prompt_cache_control_falls_back_when_endpoint_rejects_field() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let log = seen.clone();
+        let http: HttpFn = Arc::new(move |r: &HttpRequest| {
+            if r.method == "GET" {
+                return Ok((200, b"{\"data\":[]}".to_vec()));
+            }
+            let body: Value = serde_json::from_slice(r.body.as_deref().unwrap_or(b"null")).unwrap();
+            let has_cc = body.get("cache_control").is_some();
+            log.lock().unwrap().push(body);
+            if has_cc {
+                return Ok((400, json!({"error": {"message": "Unknown field: cache_control"}}).to_string().into_bytes()));
+            }
+            Ok((200, json!({"choices": [{"message": {"role": "assistant", "content": "Ok."}}]}).to_string().into_bytes()))
+        });
+        let cfg = ApiConfig {
+            name: "FallbackTest".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model: "anthropic/claude-haiku-5.5".into(),
+            allow_insecure_http: false,
+            key: Some("sk-k".into()),
+            http,
+            http_stream: None,
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+        };
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        b.prompt(&[PromptPart::Text("first".into())]);
+        let events = wait_for_turn(&mut b);
+        assert!(events.iter().any(|e| matches!(e, Event::Text { text, .. } if text == "Ok.")), "{events:?}");
+        b.prompt(&[PromptPart::Text("second".into())]);
+        wait_for_turn(&mut b);
+        // Switching models re-enables cache_control probing for the newly chosen model.
+        b.set_model("anthropic/claude-sonnet-4-6");
+        b.prompt(&[PromptPart::Text("third".into())]);
+        wait_for_turn(&mut b);
+        b.shutdown(true);
+
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 5);
+        assert!(sent[0].get("cache_control").is_some(), "initial attempt includes cache_control");
+        assert!(sent[1].get("cache_control").is_none(), "retry strips cache_control");
+        assert!(sent[2].get("cache_control").is_none(), "subsequent turn remembers refusal");
+        assert!(sent[3].get("cache_control").is_some(), "model switch retries cache_control");
+        assert!(sent[4].get("cache_control").is_none(), "second refusal strips again");
+    }
+
+    #[test]
+    fn prompt_cache_control_sent_and_falls_back_when_streaming() {
+        use super::super::backend::HttpStreamResponse;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let log = seen.clone();
+        let http: HttpFn = Arc::new(|_| Ok((200, b"{\"data\":[]}".to_vec())));
+        let http_stream: HttpStreamFn = Arc::new(move |r: &HttpRequest, on_line: &mut dyn FnMut(&str) -> bool| {
+            let body: Value = serde_json::from_slice(r.body.as_deref().unwrap_or(b"null")).unwrap();
+            let has_cc = body.get("cache_control").is_some();
+            log.lock().unwrap().push(body);
+            if has_cc {
+                let err = json!({"error": {"message": "Extra inputs are not permitted: cache_control"}}).to_string().into_bytes();
+                return Ok(HttpStreamResponse { status: 400, content_type: "application/json".into(), streamed: false, body: err });
+            }
+            for line in [
+                r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+                "",
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                "",
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Stream ok"}}"#,
+                "",
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+                "",
+            ] {
+                if !on_line(line) {
+                    break;
+                }
+            }
+            Ok(HttpStreamResponse { status: 200, content_type: "text/event-stream".into(), streamed: true, body: Vec::new() })
+        });
+        let cfg = ApiConfig {
+            name: "StreamCacheTest".into(),
+            protocol: Protocol::Anthropic,
+            base_url: "https://api.anthropic.com/v1".into(),
+            model: "claude-sonnet-4-6".into(),
+            allow_insecure_http: false,
+            key: Some("sk-k".into()),
+            http,
+            http_stream: Some(http_stream),
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+        };
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        b.prompt(&[PromptPart::Text("hi".into())]);
+        let events = wait_for_turn(&mut b);
+        assert!(events.iter().any(|e| matches!(e, Event::Text { text, .. } if text == "Stream ok")), "{events:?}");
+        b.prompt(&[PromptPart::Text("again".into())]);
+        wait_for_turn(&mut b);
+        b.shutdown(true);
+
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert!(sent[1].get("cache_control").is_none());
+        assert!(sent[2].get("cache_control").is_none());
     }
 }

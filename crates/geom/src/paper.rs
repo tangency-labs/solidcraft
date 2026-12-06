@@ -65,7 +65,7 @@ use std::f64::consts::FRAC_PI_2;
 
 use crate::pixel_grid::{GridWindow, PixelGrid, PixelGridError};
 use crate::{Aabb2, EPS};
-use solidcore_record::{Region2, Seg2, Vec2};
+use cad_values::{Region2, Seg2, Vec2};
 
 pub mod annotate;
 pub mod clip;
@@ -122,13 +122,7 @@ impl Group {
     /// The records the group counts toward [`MAX_RECORDS`]: itself, each item, each stroke's pieces,
     /// and each loop of a fill with its pieces. Saturates rather than overflows.
     pub fn records(&self) -> usize {
-        let item = |item: &Item| match item {
-            Item::Stroke { path, .. } => path.len(),
-            Item::Fill { region } => region.loops().fold(0usize, |n, l| n.saturating_add(1).saturating_add(l.segs.len())),
-            Item::Text(run) => run.records(),
-            Item::Picture(_) => 0,
-        };
-        self.items.iter().fold(1usize, |n, i| n.saturating_add(1).saturating_add(item(i)))
+        self.items.iter().fold(1usize, |n, item| n.saturating_add(item.records()))
     }
 }
 
@@ -169,6 +163,13 @@ pub enum ObjectKind {
     Sketch,
     /// A drawing-owned sketch fill, solid or expanded hatch marks.
     Fill,
+    /// A GD&T feature control frame, with its leader to what it controls.
+    FeatureFrame,
+    /// A GD&T datum feature: its boxed letters, with the leader to its filled triangle.
+    DatumFeature,
+    /// An export's provenance stamp: the line naming the design version it was made from, drawn
+    /// only into an exported file, never on the sheet page.
+    Provenance,
 }
 
 impl ObjectKind {
@@ -192,6 +193,9 @@ impl ObjectKind {
             ObjectKind::RevisionTag => "REVISION_TAG",
             ObjectKind::Sketch => "SKETCH",
             ObjectKind::Fill => "FILL",
+            ObjectKind::FeatureFrame => "FEATURE_FRAME",
+            ObjectKind::DatumFeature => "DATUM_FEATURE",
+            ObjectKind::Provenance => "PROVENANCE",
         }
     }
 
@@ -205,7 +209,13 @@ impl ObjectKind {
             ObjectKind::SheetBorder | ObjectKind::DrawingBorder => 0,
             ObjectKind::SheetImage => 1,
             ObjectKind::View => 2,
-            ObjectKind::Dimension | ObjectKind::CentreMark | ObjectKind::CentreLine | ObjectKind::ViewLabel | ObjectKind::Balloon => 3,
+            ObjectKind::Dimension
+            | ObjectKind::CentreMark
+            | ObjectKind::CentreLine
+            | ObjectKind::ViewLabel
+            | ObjectKind::Balloon
+            | ObjectKind::FeatureFrame
+            | ObjectKind::DatumFeature => 3,
             ObjectKind::Note => match of {
                 DrawnFor::View => 3,
                 DrawnFor::Sheet => 5,
@@ -213,7 +223,7 @@ impl ObjectKind {
             ObjectKind::PartsList | ObjectKind::RevisionTable => 4,
             ObjectKind::Fill => 4,
             ObjectKind::Sketch | ObjectKind::RevisionTag => 5,
-            ObjectKind::TitleBlock => 6,
+            ObjectKind::TitleBlock | ObjectKind::Provenance => 6,
         }
     }
 }
@@ -245,6 +255,18 @@ pub enum Item {
     Text(TextRun),
     /// Pixels drawn into a rectangle.
     Picture(Picture),
+}
+
+impl Item {
+    fn records(&self) -> usize {
+        let content = match self {
+            Self::Stroke { path, .. } => path.len(),
+            Self::Fill { region } => region.loops().fold(0usize, |n, l| n.saturating_add(1).saturating_add(l.segs.len())),
+            Self::Text(run) => run.records(),
+            Self::Picture(_) => 0,
+        };
+        content.saturating_add(1)
+    }
 }
 
 /// A picture on the sheet: its pixels, named by `source`, drawn into `rect` over what is already
@@ -364,12 +386,17 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
     if condition { Ok(()) } else { Err(Invalid(message)) }
 }
 
+const RECORD_LIMIT: Invalid = Invalid("more than 100,000 groups, items, loops and pieces");
+
 struct Budget(usize);
 impl Budget {
     fn add(&mut self, n: usize) -> Result<()> {
-        const MESSAGE: &str = "more than 100,000 groups, items, loops and pieces";
-        self.0 = self.0.checked_add(n).ok_or(Invalid(MESSAGE))?;
-        require(self.0 <= MAX_RECORDS, MESSAGE)
+        self.0 = self.0.checked_add(n).filter(|&total| total <= MAX_RECORDS).ok_or(RECORD_LIMIT)?;
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        MAX_RECORDS - self.0
     }
 }
 
@@ -446,12 +473,20 @@ impl Scene {
             return Ok(Prepared { scene: Cow::Borrowed(self), clips: BTreeMap::new() });
         }
         let clips: BTreeMap<u64, Clip> = self.clips.iter().copied().collect();
+        let mut budget = Budget(0);
+        for font in &self.fonts {
+            budget.add(font.records())?;
+        }
         let mut groups = Vec::with_capacity(self.groups.len());
         for group in &self.groups {
-            match clips.get(&group.object) {
-                Some(clip) => groups.push(clip::clipped(group, clip)?),
-                None => groups.push(group.clone()),
-            }
+            let group = match clips.get(&group.object) {
+                Some(clip) => clip::clipped_in(group, clip, Some(&mut budget))?,
+                None => {
+                    budget.add(group.records())?;
+                    group.clone()
+                }
+            };
+            groups.push(group);
         }
         let cut = Scene { size_mm: self.size_mm, groups, fonts: self.fonts.clone(), clips: Vec::new() };
         cut.validate()?;

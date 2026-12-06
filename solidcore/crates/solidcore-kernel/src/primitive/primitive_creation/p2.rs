@@ -31,7 +31,7 @@
 mod access;
 mod blend;
 mod curve_sweeps;
-mod planar_path;
+pub mod planar_path;
 mod rotational;
 mod skin;
 mod taper;

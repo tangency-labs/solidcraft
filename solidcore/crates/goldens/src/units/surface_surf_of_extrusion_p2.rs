@@ -2804,11 +2804,16 @@ mod tests {
 
     /// tangency-labs/solidcraft#17720: the rows whose curve count the default from both
     /// surfaces moved, replayed through the tube certificate: each curve is one
-    /// component, except in these known rows (tangency-labs/solidcraft#18488):
-    /// - `gen0197`, `gen0401`, `gen0467`, `gen0510`: the intersector splits one component
-    ///   at a knot line of a degree-1 profile, and the pieces meet end to end on it;
-    /// - `gen0188`, `gen1119`: curves 1 and 2 end inside both domains, with an arc of their
-    ///   component in no curve between them (main leaves the same arc uncovered).
+    /// component. `gen0197`, `gen0401`, `gen0467`, `gen0510` and `gen0188` cross a
+    /// degree-1 knot line, of the profile or of the other surface, where the intersection
+    /// turns a corner: it stays one curve across it (tangency-labs/solidcraft#18488).
+    /// `gen0353`'s count did not move, but it crosses such lines too: its six curves were
+    /// four components, and are four curves.
+    ///
+    /// `gen1119` had the same gap until #22991: the extrusion's drops along that arc
+    /// settled 3e-3 to 2.3e-2 off it, where a foot within 4e-5 lies on another part of the
+    /// profile. Its curve 1 now runs the whole arc, from the extrusion's `u = 0` edge back
+    /// to it, and is certified as its own component.
     #[test]
     fn moved_count_rows_are_certified_components() {
         let each = |n: usize| -> Vec<Vec<usize>> { (0..n).map(|i| vec![i]).collect() };
@@ -2823,14 +2828,15 @@ mod tests {
             ("gen0874", each(3), vec![]),
             ("gen1055", each(1), vec![]),
             ("gen1107", each(2), vec![]),
+            ("gen1119", each(2), vec![]),
             ("gen1140", each(2), vec![]),
             ("global_cylinder_class", each(2), vec![]),
-            ("gen0197", vec![vec![0, 1]], vec![]),
-            ("gen0401", vec![vec![0, 2, 1]], vec![]),
-            ("gen0467", vec![vec![0, 1]], vec![]),
-            ("gen0510", vec![vec![0, 1]], vec![]),
-            ("gen0188", each(1), vec![1, 2]),
-            ("gen1119", each(1), vec![1, 2]),
+            ("gen0197", each(1), vec![]),
+            ("gen0401", each(1), vec![]),
+            ("gen0467", each(1), vec![]),
+            ("gen0510", each(1), vec![]),
+            ("gen0188", each(2), vec![]),
+            ("gen0353", each(4), vec![]),
         ];
         for (name, chains, open) in rows {
             let k = Kernel::default();

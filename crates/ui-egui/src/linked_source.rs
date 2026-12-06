@@ -159,6 +159,62 @@ pub(crate) fn extract(app: &mut SolveApp, component: u64) {
     });
 }
 
+/// Ask where the component's part file goes (a `.scprt` beside the design), then move its history
+/// there and link it (`component.save_part`): one step of a Linked design.
+pub(crate) fn save_part(app: &mut SolveApp, component: u64) {
+    if app.file_picker_busy() || app.file_load_holds() {
+        return;
+    }
+    let Some(name) = app.session.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()) else { return };
+    let document = app.session.doc.clone();
+    let ext = solidcraft_engine::io::PART_EXT;
+    app.pick_save(&format!("{name}.{ext}"), &[ext], move |app, path| {
+        let Some(mut path) = path else { return };
+        if !Arc::ptr_eq(&document, &app.session.doc) {
+            app.set_status(app.tr_label("ui.extract_design_changed").to_string(), true);
+            return;
+        }
+        if std::path::Path::new(&path).extension().is_none() {
+            path = format!("{path}.{ext}");
+        }
+        if let Ok(result) = app.run("component.save_part", json!({"component": component, "path": path})) {
+            report(app, &result, "ui.save_part_file_done");
+        }
+    });
+}
+
+/// Every component at the top of the design to a part file beside it (`component.split_all`),
+/// then the offer to save the design itself as the assembly file (`.scasm`): Save As, which the
+/// person may cancel to keep the design's own file.
+pub(crate) fn split_all(app: &mut SolveApp) {
+    if app.file_picker_busy() || app.file_load_holds() {
+        return;
+    }
+    let Ok(result) = app.run("component.split_all", json!({})) else { return };
+    report(app, &result, "ui.split_part_files_done");
+    let Some(assembly) = result["assembly"].as_str().map(str::to_string) else { return };
+    let name = std::path::Path::new(&assembly).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(assembly);
+    let ext = solidcraft_engine::io::ASSEMBLY_EXT;
+    app.pick_save(&name, &[ext], move |app, path| {
+        let Some(mut path) = path else { return };
+        if std::path::Path::new(&path).extension().is_none() {
+            path = format!("{path}.{ext}");
+        }
+        let _ = app.run("file.save_as", json!({"path": path}));
+    });
+}
+
+/// Why the design's components can't be split into part files now, for the greyed menu entry:
+/// the design has no file to put them beside, or no component at its top can go.
+pub(crate) fn split_refusal(app: &SolveApp) -> Option<String> {
+    let doc = &app.session.doc;
+    if app.session.path.is_none() {
+        return Some(app.tr_label("ui.split_part_files_save_first").to_string());
+    }
+    let any = doc.components.iter().any(|c| c.id != 0 && c.parent == 0 && !doc.links.contains_key(&c.id) && app.session.can_extract(c.id));
+    (!any).then(|| app.tr_label("ui.split_part_files_none").to_string())
+}
+
 /// The status line after a command: `done`, then its warnings and notices.
 fn report(app: &mut SolveApp, result: &Value, done: &str) {
     let notes: Vec<&str> =
@@ -558,8 +614,12 @@ mod tests {
     }
 
     fn answer(app: &mut SolveApp, path: Option<String>) {
-        app.services.pick_open = Some(Box::new(move |extensions| {
-            assert_eq!(extensions, &["sc", "solidcraft", "json"], "a design of any release, or a plain JSON design");
+        app.services.pick_open = Some(Box::new(move |groups| {
+            assert_eq!(
+                crate::OpenFilter::every(groups),
+                ["sc", "scprt", "scasm", "solidcraft", "json"],
+                "a design of any release, or a plain JSON design"
+            );
             let result = path.clone();
             Box::pin(async move { result })
         }));

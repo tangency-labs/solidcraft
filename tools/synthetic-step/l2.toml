@@ -1,0 +1,46 @@
+# Synthetic STEP corpus, l2 tier: the smallest file for each import outcome of the sweep.
+# Every file is written entity by entity from formulas. MIT OR Apache-2.0. Regenerate and check:
+#     python3 tools/synthetic-step/generate.py OUT --tier tools/synthetic-step/l2.toml
+# then point a run at OUT/manifest.toml (dir is relative to it).
+
+[[source]]
+name = "synthetic"
+dir = "step"
+licence = "MIT OR Apache-2.0"
+
+[[file]]
+name = "cr_mix_0059"
+source = "synthetic"
+path = "cr_mix_0059.step"
+sha256 = "fccaff0996c2e707f9eacb3800f28ad009a5b01d50713459a734d706cb672d47"
+
+[[file]]
+name = "cr_mix_0065"
+source = "synthetic"
+path = "cr_mix_0065.step"
+sha256 = "ae31ccd604a93554064296713922535021ae2b1a0cf45af8ffdc0c909f1ca4ca"
+
+[[file]]
+name = "cr_shaft_0005"
+source = "synthetic"
+path = "cr_shaft_0005.step"
+sha256 = "96c79e39c575727b41ddc9a61a431fe958b16bc78823ae39dd3b2e2f7d6b8acc"
+
+[[file]]
+name = "cr_shaft_0029"
+source = "synthetic"
+path = "cr_shaft_0029.step"
+sha256 = "3b2d75203f2ed5b65d572c6dfff68c8b61f18b7c82864506d495ec0c3110a96f"
+
+[[file]]
+name = "cr_spline_block_0024"
+source = "synthetic"
+path = "cr_spline_block_0024.step"
+sha256 = "aee08f322c85ca4f81eed5f47187439be1996329c79d077c37662cc3edbf3443"
+
+[[file]]
+name = "cr_spline_block_0026"
+source = "synthetic"
+path = "cr_spline_block_0026.step"
+sha256 = "0a44be21dc167626b3dbd823c120177769ed19b16cc7e6b41e048774fd4800a3"
+

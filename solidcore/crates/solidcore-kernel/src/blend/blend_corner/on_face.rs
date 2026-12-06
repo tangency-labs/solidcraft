@@ -198,7 +198,7 @@ fn spline_base<'a>(k: &Kernel, curve: &'a Curve) -> Result<Option<Cow<'a, BSplin
 #[derive(Clone)]
 struct Piece {
     points: Vec<Hom>,
-    depth: usize,
+    pub depth: usize,
     rounding: f64,
 }
 

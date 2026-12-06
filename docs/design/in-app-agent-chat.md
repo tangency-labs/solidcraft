@@ -170,7 +170,8 @@ Requests from that endpoint don't go to the app directly. `pump_tools` passes ea
   *Allow everything* runs what would ask (never what is refused). "Always allow" on a card
   remembers the command per agent. The agent's own ACP permission questions about SolidCraft's
   tools are answered "allow once" by the client (the gate decides), and others follow the mode
-  and the remembered answers; every automatic answer leaves an *Auto-allowed* note.
+  and the remembered answers; an automatic answer leaves nothing in the chat (only a debug log
+  line).
 - **Per-turn limit:** 24 requests that run commands (a batch counts once; reads don't count),
   set in Preferences, and 400 requests of any kind. Past it the agent is told to stop and say
   what's left.

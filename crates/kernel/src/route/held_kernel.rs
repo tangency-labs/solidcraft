@@ -16,6 +16,7 @@ static REGISTERED: RwLock<Option<Arc<dyn HeldKernel>>> = RwLock::new(None);
 
 thread_local! {
     static SCOPED: RefCell<Option<Arc<dyn HeldKernel>>> = const { RefCell::new(None) };
+    static BYPASSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Registers `kernel` for the whole program: from now on the router asks it first for the
@@ -76,8 +77,27 @@ pub fn with<R>(kernel: Arc<dyn HeldKernel>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The kernel asked first on this thread: the one [`with`] set, else the registered one.
+/// `f` run with no kernel asked first on this thread, whatever is registered or [`with`] set:
+/// for a kernel built on solidcore's own operations (the loopback) to run one without being
+/// asked for it again. The thread's earlier state comes back after, even when `f` panics.
+pub fn bypassed<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            BYPASSED.with(|b| b.set(before));
+        }
+    }
+    let _restore = Restore(BYPASSED.with(|b| b.replace(true)));
+    f()
+}
+
+/// The kernel asked first on this thread: none while [`bypassed`], else the one [`with`] set,
+/// else the registered one.
 fn active() -> Option<Arc<dyn HeldKernel>> {
+    if BYPASSED.with(std::cell::Cell::get) {
+        return None;
+    }
     SCOPED.with(|s| s.borrow().clone()).or_else(|| REGISTERED.read().unwrap_or_else(PoisonError::into_inner).clone())
 }
 

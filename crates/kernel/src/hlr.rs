@@ -46,6 +46,15 @@ pub fn hidden_lines(
     hidden_lines_on(defs, scene, view, opts, cancel, &Threads)
 }
 
+/// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`
+/// ([`solidcore_ops::hlr::silhouettes_on`]), its work on up to [`Options::threads`] [`Threads`].
+///
+/// # Errors
+/// The kernel's refusal: an invalid placement or view, a budget exceeded.
+pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -> Result<Vec<Silhouette>, HlrError> {
+    silhouettes_on(def, p, view, opts, &Threads)
+}
+
 /// A curve's accuracy on a view's paper: its deviation scaled as the view scales the curve
 /// ([`scaled`] by the paper map's scale).
 pub fn accuracy_on_paper(frame: &solidcraft_geom::drawing_view::ViewFrame, accuracy: CurveAccuracy) -> CurveAccuracy {

@@ -48,10 +48,17 @@ Older drilled presets still imply an angled bottom; older recess presets default
 Presets retain Right/Left thread direction and Full/Partial tapping independently
 of drill depth. Partial-depth expressions carry explicit source units, so recalling
 an mm preset in an inch design keeps the same physical depth. Older records without
-these options retain Right/Full defaults. A recalled preset clears an unfinished
+these options retain Right/Full defaults. A tapped preset also keeps **Modeled**, the
+**End** of a modeled thread (Square, or Fade with its standard, short or typed length)
+and a **Tap drill diameter** other than the thread's own. Typed lengths carry explicit
+units here too. Older records without these options recall a thread that is not modeled,
+a Square end and the thread's own drill. A recalled preset clears an unfinished
 Custom thread draft; saving an invalid active Custom draft reports an error instead
 of saving its last valid value. Inactive diameter and full-depth fields do not block
 saving a valid tapped preset.
+
+A clearance preset keeps the bolt size and the fit. It keeps the diameter only when it is
+not the table's for that size and fit. A counterbore also keeps its cap screw head.
 
 Unrecognized future thread options survive renaming and serialization. Recall
 rejects them before changing any Hole field, rather than silently discarding them.

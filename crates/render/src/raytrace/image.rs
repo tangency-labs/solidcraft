@@ -483,6 +483,7 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
         return Err(error(TraceError::MemoryLimit));
     }
     a.cpu_workers = Some(workers);
+    a.estimated_work_units = Some(options.budget.estimate_work(width, height, a.triangles, options, 0)?.estimated_work_units);
     Ok(a)
 }
 

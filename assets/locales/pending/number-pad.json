@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.number_pad_backspace": "Delete",
+    "ui.number_pad_cancel": "Cancel",
+    "ui.number_pad_clear": "Clear",
+    "ui.number_pad_enter": "Enter",
+    "ui.number_pad_keyboard": "Keyboard"
+  },
+  "ar": {
+    "ui.number_pad_backspace": "حذف",
+    "ui.number_pad_cancel": "إلغاء",
+    "ui.number_pad_clear": "مسح",
+    "ui.number_pad_enter": "إدخال",
+    "ui.number_pad_keyboard": "لوحة المفاتيح"
+  },
+  "de": {
+    "ui.number_pad_backspace": "Löschen",
+    "ui.number_pad_cancel": "Abbrechen",
+    "ui.number_pad_clear": "Leeren",
+    "ui.number_pad_enter": "Eingabe",
+    "ui.number_pad_keyboard": "Tastatur"
+  },
+  "he": {
+    "ui.number_pad_backspace": "מחק",
+    "ui.number_pad_cancel": "ביטול",
+    "ui.number_pad_clear": "נקה",
+    "ui.number_pad_enter": "אישור",
+    "ui.number_pad_keyboard": "מקלדת"
+  },
+  "ja": {
+    "ui.number_pad_backspace": "削除",
+    "ui.number_pad_cancel": "キャンセル",
+    "ui.number_pad_clear": "クリア",
+    "ui.number_pad_enter": "確定",
+    "ui.number_pad_keyboard": "キーボード"
+  },
+  "ko": {
+    "ui.number_pad_backspace": "삭제",
+    "ui.number_pad_cancel": "취소",
+    "ui.number_pad_clear": "지우기",
+    "ui.number_pad_enter": "입력",
+    "ui.number_pad_keyboard": "키보드"
+  },
+  "vi": {
+    "ui.number_pad_backspace": "Xóa lùi",
+    "ui.number_pad_cancel": "Hủy bỏ",
+    "ui.number_pad_clear": "Xóa",
+    "ui.number_pad_enter": "Nhập",
+    "ui.number_pad_keyboard": "Bàn phím"
+  },
+  "zh": {
+    "ui.number_pad_backspace": "删除",
+    "ui.number_pad_cancel": "取消",
+    "ui.number_pad_clear": "清除",
+    "ui.number_pad_enter": "确定",
+    "ui.number_pad_keyboard": "键盘"
+  }
+}

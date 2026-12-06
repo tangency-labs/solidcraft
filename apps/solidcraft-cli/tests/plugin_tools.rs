@@ -174,7 +174,7 @@ fn test_runs_the_packages_cases_on_the_real_host() {
     let path = package(&scratch.0, &command_manifest(), &command_component("call $box"), &[("one-box", one_box.clone())]);
     let out = scratch.0.join("out");
     let output = cli(&["plugin", "test", &path, "--json", "--out", &out.to_string_lossy()]);
-    assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
     assert_eq!(report["cases"][0]["name"], "one-box");
@@ -240,7 +240,8 @@ fn a_json_design_a_case_runs_on_is_not_read_as_a_case() {
     made.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     std::fs::write(Path::new(&path).join("tests/plate.json"), serde_json::to_vec(&*made.doc).unwrap()).unwrap();
     let output = cli(&["plugin", "test", &path, "--json"]);
-    assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+    // How it exited, code or signal (#26983): it has failed now and then with a passing report.
+    assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
     assert_eq!(report["cases"][0]["name"], "on-plate", "{report}");
@@ -286,7 +287,7 @@ fn test_user_settings_are_isolated_from_the_user_and_other_cases() {
                 .env("SOLIDCRAFT_SETTINGS_DIR", &settings)
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+            assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
             let report: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!((report["passed"].as_u64(), report["failed"].as_u64()), (Some(2), Some(0)), "{report}");
             assert_eq!(std::fs::read(&record).unwrap(), saved);
@@ -308,7 +309,7 @@ fn an_exporter_without_folder_grants_runs_default_and_explicit_cases() {
             std::fs::write(Path::new(&path).join("tests/write.json"), case.to_string()).unwrap();
         }
         let output = cli(&["plugin", "test", &path, "--json"]);
-        assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+        assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
         assert_eq!(report["cases"][0]["name"], name);

@@ -17,11 +17,25 @@ fn schemas_and_the_key_check_agree() {
         "projection",
         "source",
         "standard_views",
+        "tangent_edges",
         "template",
         "units",
     ];
     assert_keys(input_schema_for::<DrawingCreateParams>(), &create);
-    let set = ["font", "language", "line_group", "name", "projection", "revision_numbering", "units", "updates", "view_letters_reuse"];
+    let set = [
+        "font",
+        "fraction_denominator",
+        "language",
+        "length_format",
+        "line_group",
+        "name",
+        "projection",
+        "revision_numbering",
+        "tangent_edges",
+        "units",
+        "updates",
+        "view_letters_reuse",
+    ];
     assert_keys(input_schema_for::<DrawingSetParams>(), &set);
     assert_keys(input_schema_for::<TemplateListParams>(), &[]);
     assert_keys(input_schema_for::<TemplateApplyParams>(), &["dry_run", "template"]);

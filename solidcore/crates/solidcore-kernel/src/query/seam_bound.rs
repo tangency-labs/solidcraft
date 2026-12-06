@@ -1494,6 +1494,32 @@ mod tests {
             .unwrap()
     }
 
+    /// [`seam_normal_angle_within`](crate::query::continuity::seam_normal_angle_within) answers
+    /// as the full reading is compared with its limit: a plane and a surface leaning by
+    /// `atan(a + b x^2)` along the x-axis read `atan(a + b)` at `x = 1`; at or above that limit
+    /// the reading is the full one bit for bit, below it (even by a hair, the largest station
+    /// being the last one read) none, and below `atan(a)` it gives up at the first station.
+    #[test]
+    fn a_seam_reading_within_a_limit_is_the_full_reading_or_none() {
+        use crate::query::continuity::{seam_normal_angle, seam_normal_angle_within};
+        let k = Kernel::default();
+        let (a, b) = (1.0e-3_f64, 2.0e-3_f64);
+        let (flat, lean) = (leaning(0.0, 0.0), leaning(a, b));
+        let curve = crate::curve::curve::Curve::from(x_axis());
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let sides = [(&flat, 1.0), (&lean, 1.0)];
+        let full = seam_normal_angle(&k, &curve, ivl, sides).unwrap().unwrap();
+        assert!((full - det::atan(a + b)).abs() < 1e-9, "{full:e}");
+        for limit in [f64::INFINITY, 1.0, full] {
+            let within = seam_normal_angle_within(&k, &curve, ivl, sides, limit).unwrap();
+            assert_eq!(within.map(f64::to_bits), Some(full.to_bits()), "{limit:e}");
+        }
+        for limit in [full * (1.0 - 1e-9), det::atan(a) * 0.5, 0.0, f64::NAN] {
+            let within = seam_normal_angle_within(&k, &curve, ivl, sides, limit).unwrap();
+            assert_eq!(within, None, "{limit:e}");
+        }
+    }
+
     /// Two planes through the x-axis at a known angle: the enclosure holds it, tight (both
     /// planes are flat, so no piece adds anything past the stations' rounding).
     #[test]

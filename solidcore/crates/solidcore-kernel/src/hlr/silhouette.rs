@@ -54,6 +54,13 @@ pub struct SilhouetteClip {
 }
 
 impl SilhouetteClip {
+    /// An estimate of the heap the clip holds, itself included.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of::<SilhouetteClip>() + self.heights.capacity() * size_of::<[f64; 2]>()
+    }
+}
+
+impl SilhouetteClip {
     /// The strip spans from `start` to `end` along its base, and across sorted disjoint
     /// `heights` along `up`. The two directions must be perpendicular.
     #[must_use]
@@ -160,8 +167,12 @@ fn perp(a: Vec3) -> Vec3 {
 fn extent(parts: &[(&S3, &Trim)], p: Vec3, a: Vec3) -> (f64, f64) {
     parts
         .iter()
-        .flat_map(|(_, trim)| trim.chords.iter())
-        .flat_map(|(x, y)| [*x, *y])
+        .flat_map(|(_, trim)| {
+            // Every sample of the boundary: each chord's start, and each chord's end.
+            let mut points = trim.chord_starts();
+            points.extend(trim.boundary_chords().map(|(_, end)| end));
+            points
+        })
         .fold((f64::MAX, f64::MIN), |(lo, hi), q| {
             let t = (q - p).dot(a);
             (lo.min(t), hi.max(t))
@@ -349,10 +360,10 @@ pub(crate) fn inside_ranges(c: &C3, s: &S3, trim: &Trim, slack: f64) -> Vec<[f64
     let near = 0.02 * (trim.hi - trim.lo).len();
     let closest = Closest::new(c);
     ts.extend(
-        trim.chords
+        trim.chord_starts()
             .iter()
             .step_by(4)
-            .filter_map(|(q, _)| closest.param(*q).filter(|t| c.at(*t).dist(*q) <= near)),
+            .filter_map(|q| closest.param(*q).filter(|t| c.at(*t).dist(*q) <= near)),
     );
     ts.retain(|t| *t >= t0 && *t <= t1);
     ts.sort_by(f64::total_cmp);

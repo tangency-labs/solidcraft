@@ -2,8 +2,8 @@
 //! corners of a constrained rectangle, several corners at once, and radii too large for the
 //! corner (a clear error that leaves the sketch as it was).
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::CurveKind;
@@ -263,7 +263,7 @@ fn chamfer_parameter_names_preserve_existing_parameters() {
 /// The entered angle is measured toward the sharp corner, regardless of line directions.
 #[test]
 fn chamfer_angle_dimensions_follow_line_directions() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::ConstraintKind;
     for degrees in [-120f64, -90.0, -60.0, 60.0, 90.0, 120.0] {
         for reverse_a in [false, true] {
@@ -496,9 +496,9 @@ fn a_fillet_keeps_the_dimensions_of_its_corner_on_a_virtual_sharp() {
     // The virtual corner sits where the corner was, and the part keeps its size.
     let k = sk(&s);
     let vc = k.point(k.point_index(&corner).unwrap()).unwrap();
-    assert!(vc.dist(solidcore_record::Vec2::new(0.0, 100.0)) < 1e-6, "{vc:?}");
+    assert!(vc.dist(cad_values::Vec2::new(0.0, 100.0)) < 1e-6, "{vc:?}");
     let top_end = k.point(k.resolve_point("top.end").unwrap()).unwrap();
-    assert!(top_end.dist(solidcore_record::Vec2::new(-80.0, 100.0)) < 1e-6, "{top_end:?}");
+    assert!(top_end.dist(cad_values::Vec2::new(-80.0, 100.0)) < 1e-6, "{top_end:?}");
     let (lo, hi) = k.bounds().unwrap();
     assert!((hi.x - lo.x - 80.0).abs() < 1e-6 && (hi.y - lo.y - 100.0).abs() < 1e-6, "{lo:?} {hi:?}");
     // It is drawn with extension lines from both lines' ends to it.
@@ -670,7 +670,7 @@ fn a_fillet_of_two_parallel_lines_is_a_half_circle() {
         let CurveKind::Line { a, b } = k.curves[k.curve_index(id).unwrap()].kind else { panic!("a line") };
         (k.point(a).unwrap(), k.point(b).unwrap())
     };
-    let at = |p: solidcore_record::Vec2, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
+    let at = |p: cad_values::Vec2, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
     // Ten apart, the second line starting 5 in: the start end joins where both exist, at x = 5.
     for (end, cx, bulge) in [("start", 5.0, -1.0), ("end", 20.0, 1.0)] {
         let mut s = new_sketch();
@@ -726,7 +726,7 @@ fn a_fillet_of_two_parallel_lines_is_a_half_circle() {
 // Corners with a conic or a control point spline as a side (#9178)
 
 /// Distance from `q` to the nearest of the exact pieces `segs`.
-fn dist_to(segs: &[solidcore_record::Seg2], q: Vec2) -> f64 {
+fn dist_to(segs: &[cad_values::Seg2], q: Vec2) -> f64 {
     segs.iter().map(|s| s.point_at(s.closest_param(q)).dist(q)).fold(f64::INFINITY, f64::min)
 }
 
@@ -1135,7 +1135,7 @@ fn new_sketch_3d() -> Session {
 }
 
 /// The fit points of drawn 3D curve `id`.
-fn fit(s: &Session, id: &str) -> Vec<solidcore_record::Vec3> {
+fn fit(s: &Session, id: &str) -> Vec<cad_values::Vec3> {
     sk(s).wires.iter().find(|w| w.id == id).unwrap_or_else(|| panic!("no 3D curve {id}")).fit.clone()
 }
 
@@ -1148,8 +1148,8 @@ fn wires_solved(s: &Session) -> bool {
     s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.wires_ok()
 }
 
-fn near3(a: solidcore_record::Vec3, b: [f64; 3]) -> bool {
-    a.dist(solidcore_record::Vec3::new(b[0], b[1], b[2])) < 1e-6
+fn near3(a: cad_values::Vec3, b: [f64; 3]) -> bool {
+    a.dist(cad_values::Vec3::new(b[0], b[1], b[2])) < 1e-6
 }
 
 /// #21319: Fillet on two drawn 3D lines that share an end point, for a tube bend. A line from
@@ -1209,7 +1209,7 @@ fn a_fillet_rounds_the_corner_of_two_3d_lines_with_a_tangent_arc() {
 /// 10 / sin(θ/2) from the corner along the bisector, and its ends square to the lines.
 #[test]
 fn a_fillet_on_3d_lines_lies_in_the_plane_of_the_two_lines() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = new_sketch_3d();
     let c = curves(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [60, 0, 0], [90, 40, 30]]})));
     let r = run(&mut s, "sketch.fillet", json!({"a": c[1], "b": c[0], "radius": 10}));

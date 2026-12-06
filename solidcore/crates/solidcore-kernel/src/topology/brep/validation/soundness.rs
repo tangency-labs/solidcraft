@@ -158,7 +158,7 @@ pub fn standing(k: &mut Kernel, b: &mut Brep) -> Result<Standing> {
 /// # Errors
 ///
 /// Those of `input`.
-pub(crate) fn lost_manifold(
+pub fn lost_manifold(
     result_manifold: bool,
     input: impl FnOnce() -> Result<bool>,
 ) -> Result<Option<crate::error::offset::Unsoundness>> {

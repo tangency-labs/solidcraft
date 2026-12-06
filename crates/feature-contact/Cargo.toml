@@ -1,0 +1,16 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-contact"
+description = "SolidCraft contact sets: contact between flat parts, decided on their exact outlines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cad-values = { workspace = true }
+solidcraft-kernel = { workspace = true }
+solidcraft-math = { workspace = true }

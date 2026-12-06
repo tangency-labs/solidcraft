@@ -11,8 +11,8 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::Vec3;
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, vec2};
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::Ring;
 
 use crate::viewport::{Proj, projected_polygon};
@@ -300,7 +300,7 @@ fn hit(s: &Shapes, p: Pos2) -> Option<Handle> {
 }
 
 /// Millimetres per screen pixel at a point.
-fn mm_per_px(proj: &Proj, c: Vec3) -> Option<f64> {
+pub(crate) fn mm_per_px(proj: &Proj, c: Vec3) -> Option<f64> {
     let (_, view) = proj.ray(proj.to_screen(c)?);
     let u = view.any_perp().normalized()?;
     let (a, b) = (proj.to_screen(c)?, proj.to_screen(c + u)?);
@@ -311,6 +311,13 @@ fn mm_per_px(proj: &Proj, c: Vec3) -> Option<f64> {
 /// Radius shared by the triad rings and the selected-axis Rotate handle.
 pub(crate) fn ring_radius(proj: &Proj, centre: Vec3) -> Option<f64> {
     Some(mm_per_px(proj, centre)? * LEN_PX * RING)
+}
+
+/// Free to a tenth of a degree, but within a degree of a multiple of 5° it takes that multiple:
+/// any angle can be set and the round ones are easy to hit.
+pub(crate) fn sticky_angle(v: f64) -> f64 {
+    let five = snap(v, 5f64.to_radians(), false);
+    if (v - five).abs() <= 1f64.to_radians() { five } else { snap(v, 0.1f64.to_radians(), false) }
 }
 
 fn snap(v: f64, step: f64, free: bool) -> f64 {
@@ -387,6 +394,15 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
     show_mode(ui, painter, proj, id, t, step, false)
 }
 pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
+    show_with(ui, painter, proj, id, t, step, scale, false)
+}
+/// As [`show`], with rings that report the turn unsnapped, for the caller to hold its own
+/// angle at the round ones ([`sticky_angle`]).
+pub(crate) fn show_sticky_rings(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
+    show_with(ui, painter, proj, id, t, step, false, true)
+}
+#[allow(clippy::too_many_arguments)]
+fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool, sticky: bool) -> Option<Drag> {
     let tk = Tokens::get();
     ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
     let l = mm_per_px(proj, t.center)? * LEN_PX;
@@ -473,7 +489,7 @@ pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         return None;
     };
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    let r = ui.interact(Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
+    let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
     // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
     let free = crate::tool_modifiers::manipulator_free();
     if state.is_some() || r.dragged() || r.drag_started() {
@@ -553,7 +569,8 @@ pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 st.turned += d;
                 st.last = th;
             }
-            Change::Rotate { axis: i, angle: snap(st.turned, 5f64.to_radians(), free) }
+            let angle = snap(st.turned, 5f64.to_radians(), free || sticky);
+            Change::Rotate { axis: i, angle }
         }
         h => {
             let d = on_plane(proj, p, st.center, plane_normal(h)).map(|q| q - st.grab).unwrap_or(Vec3::ZERO);
@@ -690,6 +707,17 @@ mod tests {
         assert!(snapped.dot(normal).abs() < 1e-12);
         assert!(snapped.dist(along + Vec3::Z) < 1e-12);
         assert_eq!(snap_plane(delta, [along, Vec3::Z], 1.0, true), delta);
+    }
+
+    #[test]
+    fn sticky_angles_hold_the_multiples_of_five_degrees_and_take_any_other() {
+        let deg = |d: f64| (sticky_angle(d.to_radians()).to_degrees() * 1e6).round() / 1e6;
+        assert_eq!(deg(2.0), 2.0);
+        assert_eq!(deg(2.04), 2.0);
+        assert_eq!(deg(4.2), 5.0);
+        assert_eq!(deg(5.9), 5.0);
+        assert_eq!(deg(6.3), 6.3);
+        assert_eq!(deg(-29.1), -30.0);
     }
 
     #[test]

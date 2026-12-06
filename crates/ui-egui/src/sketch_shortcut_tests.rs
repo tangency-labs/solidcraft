@@ -8,7 +8,7 @@ fn tool(h: &Harness) -> Option<&str> {
     h.app.tool.as_ref().map(|t| t.cmd)
 }
 
-fn normal(h: &Harness) -> solidcore_record::Vec3 {
+fn normal(h: &Harness) -> cad_values::Vec3 {
     let active = h.app.session.active_sketch;
     h.app.session.world_state().unwrap().sketches.iter().find(|s| Some(s.feature) == active).map(|s| s.plane.normal()).unwrap_or_default()
 }
@@ -85,6 +85,31 @@ fn spline_undo_removes_pending_points_before_sketch_history() {
         assert_eq!(h.app.session.undo.len(), before.1 - 1, "history resumes once the spline is empty");
         let sketch = h.app.session.active_sketch.unwrap();
         assert!(h.app.session.model.state().sketch(sketch).unwrap().sketch.curves.is_empty());
+    }
+}
+
+/// A second click on the same spot used to be taken, and finishing the spline then refused it
+/// all: "consecutive points must differ" (#26644).
+#[test]
+fn spline_tools_ignore_a_second_click_on_the_same_point() {
+    for cmd in ["sketch.spline.fit_point", "sketch.spline.control_point"] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-20,-20],"p1":[-10,-10]})).unwrap();
+        h.settle();
+        h.step(&json!({"start":cmd})).unwrap();
+        for point in [[2, 2, 0], [8, 2, 0], [8, 2, 0], [9, 7, 0], [3, 8, 0]] {
+            h.step(&json!({"click":{"world":point}})).unwrap();
+        }
+        assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 4, "{cmd}");
+        let curves = |h: &Harness| {
+            let sketch = h.app.session.active_sketch.unwrap();
+            h.app.session.model.state().sketch(sketch).unwrap().sketch.curves.len()
+        };
+        let before = curves(&h);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.settle();
+        assert!(curves(&h) > before, "{cmd}: {:?}", h.app.status);
     }
 }
 
@@ -419,6 +444,15 @@ fn a_tools_shortcut_pressed_again_closes_it_by_default() {
     assert!(h.app.dialog.is_none(), "pressing E again closes the extrude dialog");
     crate::keymap::press(&mut h.app, "E", true);
     assert!(h.app.dialog.is_none(), "key repeat after closing does not reopen the dialog");
+    // A window with a place of its own beside the dialog closes the same way: Parameters.
+    crate::keymap::bind(&mut h.app, "parameters.change", "J", true).unwrap();
+    press(&mut h, "E");
+    press(&mut h, "J");
+    assert!(h.app.params.is_some(), "the key opens Parameters beside Extrude");
+    press(&mut h, "J");
+    assert!(h.app.params.is_none(), "pressing it again closes Parameters");
+    assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"), "and leaves Extrude open");
+    press(&mut h, "E");
     // The old way, behind the preference: pressing the key again restarts the tool.
     h.app.preferences.shortcut_again_ends_tool = false;
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -1258,4 +1292,27 @@ fn a_line_started_on_a_circle_is_drawn_and_held_on_it() {
     // position, so it is a hair off the edge.
     let start = sketch.point(a).unwrap();
     assert!((start.x - 70.0).abs() < 1e-3 && start.y.abs() < 1e-3, "the line's start is at {start:?}");
+}
+
+/// #15006: the Sketch Palette's Done button is the way out of a tool for a pen or a finger.
+/// One press keeps the Line tool's open chain and puts the tool down, where Esc takes two.
+#[test]
+fn done_button_keeps_the_chain_and_leaves_the_tool_in_one_press() {
+    let mut h = Harness::new();
+    h.app.pen_seen = true;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let sketch = h.app.session.active_sketch;
+    h.app.start("sketch.line");
+    h.settle();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [30, 10]}})).unwrap();
+    h.settle();
+    assert_eq!(tool(&h), Some("sketch.line"));
+    h.step(&json!({"click": {"handle": "sketch_palette:done"}})).unwrap();
+    h.settle();
+    assert!(tool(&h).is_none(), "one press puts the tool down");
+    assert_eq!(h.app.session.active_sketch, sketch, "and stays in the sketch");
+    let id = sketch.unwrap();
+    let curves = h.app.session.world_state().unwrap().sketches.iter().find(|s| s.feature == id).map_or(0, |s| s.sketch.curves.len());
+    assert_eq!(curves, 1, "the line drawn is kept");
 }

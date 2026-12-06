@@ -43,7 +43,7 @@ use crate::intersect::curve_class::p1::SourceReach;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::math::gamma;
-use crate::surface::normal_cone::intersection_reach;
+use crate::surface::normal_cone::{intersection_reach, seam_strip_width};
 use crate::surface::surface::Surface;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::{Brep, BrepId, EdgeId, FaceId, VertexId};
@@ -338,7 +338,11 @@ pub fn find_coincident_edge(
 /// intersection curve of `face` with the surface `crossing` is its tolerance over the
 /// sine of the two surfaces' least angle along it
 /// ([`crate::surface::normal_cone::intersection_reach`]; without `crossing` the curve is
-/// known to the query's tolerance). `None` where no edge is proved.
+/// known to the query's tolerance). Not upstream (#19680): where the seam and the curve
+/// bound a proved strip, the seam within the band of both tolerances of `crossing` all
+/// along and the two surfaces proved to cross along the curve, the seam is the curve's
+/// edge within the strip's width ([`seam_strip_width`]); no other seam widens.
+/// `None` where no edge is proved.
 ///
 /// # Errors
 ///
@@ -378,7 +382,8 @@ pub fn find_edge_proved_along(
         let edge_tol = edge_tolerance(brep, e)?.min(brep.tolerance());
         // A seam of `face` adds nothing (docs/booleans.md, "Seams and poles").
         let summed = query.tolerance + edge_tol;
-        let tol = if crate::topology::edge::face_on_both_sides(brep, e, face)? {
+        let seam = crate::topology::edge::face_on_both_sides(brep, e, face)?;
+        let tol = if seam {
             let known = if let Some(known) = reach {
                 known
             } else {
@@ -407,7 +412,7 @@ pub fn find_edge_proved_along(
             Some(ends) => ends,
             None => vertex_balls(k, brep, query)?,
         };
-        let together = query.curve.proved_together(
+        let mut together = query.curve.proved_together(
             k,
             &query.interval,
             edge_curve(brep, e)?,
@@ -415,6 +420,33 @@ pub fn find_edge_proved_along(
             tol,
             &ends,
         )?;
+        // (#19680) a seam bounding a proved strip with the curve is the curve's edge
+        // within the strip's width ([`seam_strip_width`]), wherever that is wider
+        if !together && seam {
+            let own = crate::topology::face::p2::surface(brep, face)?;
+            if let (Some(other), Some(own)) = (crossing, own) {
+                let width = seam_strip_width(
+                    k,
+                    query.curve,
+                    &query.interval,
+                    own,
+                    other,
+                    edge_curve(brep, e)?,
+                    &edge_ivl,
+                    summed,
+                )?;
+                if let Some(width) = width.filter(|w| *w > tol) {
+                    together = query.curve.proved_together(
+                        k,
+                        &query.interval,
+                        edge_curve(brep, e)?,
+                        &edge_ivl,
+                        width,
+                        &ends,
+                    )?;
+                }
+            }
+        }
         balls = Some(ends);
         if together {
             return Ok(Some(ii));

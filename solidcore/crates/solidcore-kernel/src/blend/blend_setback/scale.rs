@@ -55,14 +55,14 @@ pub struct CertifiedScale {
 }
 
 /// The modeled round and its source edge index before ordering by geometry.
-pub(crate) struct ModelRound {
-    pub(crate) index: usize,
+pub struct ModelRound {
+    pub index: usize,
     pub(crate) surface: Surface,
     pub(crate) end: f64,
 }
 
 impl ModelRound {
-    pub(crate) fn round(&self) -> Round<'_> {
+    pub fn round(&self) -> Round<'_> {
         Round {
             surface: &self.surface,
             along: SurfParamType::U,
@@ -83,7 +83,7 @@ fn compare_direction(a: Vec3, b: Vec3) -> Ordering {
 }
 
 /// Whether the corner has distinct nominal radii.
-pub(crate) fn unequal_radii(edges: &[Edge]) -> bool {
+pub fn unequal_radii(edges: &[Edge]) -> bool {
     edges.first().is_some_and(|first| {
         edges
             .iter()
@@ -93,7 +93,7 @@ pub(crate) fn unequal_radii(edges: &[Edge]) -> bool {
 
 /// `sm_SbModelRounds`: the corner's constant circular rounds, one per edge, each ending at
 /// its setback (module docs).
-pub(crate) fn model_rounds(
+pub fn model_rounds(
     faces: &[Face],
     edges: &[Edge],
     setbacks: &[f64],
@@ -338,7 +338,7 @@ pub fn certified_scale(
 /// each midpoint) until its ends are adjacent. Returns `hi`: the smallest certifying index on
 /// the grid whose neighbour below fails; monotonicity checked, not proved. From 1000 and
 /// 2000 it asks at most 10 times.
-pub(crate) fn bisect_thousandths<E>(
+pub fn bisect_thousandths<E>(
     mut lo: i32,
     mut hi: i32,
     mut certified: impl FnMut(i32) -> core::result::Result<bool, E>,

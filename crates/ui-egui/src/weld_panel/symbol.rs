@@ -1,7 +1,7 @@
 //! Live symbol shared by the panel and saved graphic, using its chosen convention (default ISO A).
 use super::*;
 use egui::{FontId, vec2};
-use solidcraft_engine::geom::weld;
+use solidcraft_feature_weld::symbol_drawing as weld;
 
 pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     use solidcraft_engine::doc::weld::{GROOVES, WeldSettings, WeldSpans};
@@ -106,7 +106,7 @@ pub(super) fn drawing(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &
 
 /// The arrow leader at the left end of the reference line, pointing down-left at the joint.
 fn add_arrow(drawing: &mut weld::Drawing, h: f64, width: f64) {
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_engine::geom::paper::Item;
     let tip = Vec2::new(-1.4 * h, -2.0 * h);
     let along = Vec2::new(-0.57, -0.82);

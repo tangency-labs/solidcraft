@@ -97,3 +97,24 @@ fn a_left_click_still_ends_the_selection() {
     h.click(pos2(400.0, 500.0), PointerButton::Primary);
     assert_eq!(h.copy(), (None, None));
 }
+
+/// Starting a new drag-selection inside the text area while another label is already selected
+/// settles and reports the newly dragged text.
+#[test]
+fn a_new_drag_selection_replaces_an_existing_selection_and_settles() {
+    let mut h = Harness::new();
+    h.select_word();
+    assert_eq!(selected_label_text(&h.ctx).as_deref(), Some("hello"));
+
+    // Drag across "second paragraph" without clicking outside first.
+    let from = pos2(h.word.x, 30.0);
+    let to = pos2(h.word.x + 110.0, 30.0);
+    h.frame(vec![Event::PointerMoved(from)]);
+    h.frame(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+    h.frame(vec![Event::PointerMoved(to)]);
+    h.frame(vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+    h.frame(vec![]);
+
+    let settled = selected_label_text(&h.ctx).expect("new drag selection settles");
+    assert!(settled.contains("second"), "{settled:?}");
+}

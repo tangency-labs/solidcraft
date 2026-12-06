@@ -70,6 +70,22 @@ fn edges_at(bytes: &[u8], at: &[[f64; 3]]) -> Vec<usize> {
         .collect()
 }
 
+/// The tolerance of the edge at index `i`, read as [`edges_at`] reads the file.
+fn edge_tolerance(bytes: &[u8], i: usize) -> f64 {
+    let mut k = Kernel::default();
+    let mut attributes = AttributeStore::default();
+    let mut records = NotifyRecords::new();
+    let mut env = TopologyEnv {
+        all_attributes: &[],
+        attributes: &mut attributes,
+        key_of: &loopuse::notify_ref,
+        records: &mut records,
+        next_key: 1 << 50,
+    };
+    let b = read_brep_from_file(&mut k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+    solidcore::topology::edge::tolerance(&b, b.edge_list()[i]).unwrap()
+}
+
 fn rounded(bytes: &[u8], at: &[[f64; 3]], r: f64) -> (usize, f64, Vec<bool>) {
     fixes();
     let edges = edges_at(bytes, at);
@@ -113,6 +129,199 @@ fn the_notched_block_s_second_rounds_meet_the_first() {
     assert_eq!(faces, 13, "13 as one blend; 15 with the smooth-vertex caps");
     assert!((v - 10_198.718_038_816).abs() <= 1e-10 * v, "{v}");
     assert_eq!(dropped, vec![false; 4]);
+}
+
+/// A 60 x 40 plate with corners of radius 8, `h` thick, and its top outline: its four sides and
+/// four corner arcs, one tangent chain (tangency-labs/solidcraft#10843: a mask's 1.1 rim with a
+/// 1.3 round round its top).
+fn rounded_plate(h: f64) -> (Body, Vec<usize>) {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let arc = |c: [f64; 2], start: f64| Curve::Arc {
+        center: [c[0], c[1], 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 8.0,
+        start,
+        end: start + FRAC_PI_2,
+    };
+    let profile = [
+        line([-22.0, -20.0], [22.0, -20.0]),
+        arc([22.0, -12.0], -FRAC_PI_2),
+        line([30.0, -12.0], [30.0, 12.0]),
+        arc([22.0, 12.0], 0.0),
+        line([22.0, 20.0], [-22.0, 20.0]),
+        arc([-22.0, 12.0], FRAC_PI_2),
+        line([-30.0, 12.0], [-30.0, -12.0]),
+        arc([-22.0, -12.0], PI),
+    ];
+    let b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        h,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let s = 8.0 * FRAC_1_SQRT_2;
+    let at: Vec<[f64; 3]> = [
+        [0.0, -20.0],
+        [30.0, 0.0],
+        [0.0, 20.0],
+        [-30.0, 0.0],
+        [22.0 + s, -12.0 - s],
+        [22.0 + s, 12.0 + s],
+        [-22.0 - s, 12.0 + s],
+        [-22.0 - s, -12.0 - s],
+    ]
+    .iter()
+    .map(|p| [p[0], p[1], h])
+    .collect();
+    let edges = edges_at(&b.to_smb(false).unwrap(), &at);
+    (b, edges)
+}
+
+/// The section a round of radius `r` takes off a right-angled edge of a wall `h` high, its
+/// area and its first moment about the wall: the region between the edge and the arc, whose
+/// distance from the wall at height `w` is `r - sqrt(r^2 - t^2)`, `t = w - h + r`, over the
+/// wall (`t >= 0`). Past `r = h` the arc runs below the wall's foot and is cut there. With
+/// `F(t) = (t sqrt(r^2 - t^2) + r^2 asin(t / r)) / 2` (the integral of `sqrt(r^2 - t^2)`) and
+/// `a = max(r - h, 0)`, the area is `r (r - a) - (pi r^2 / 4 - F(a))` and the moment half the
+/// integral of the distance squared, `2 r^2 (r - a) - (r^3 - a^3) / 3 - 2 r (pi r^2 / 4 -
+/// F(a))`.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn round_section(r: f64, h: f64) -> (f64, f64) {
+    let a = (r - h).max(0.0);
+    let f = |t: f64| (t * (r * r - t * t).sqrt() + r * r * (t / r).asin()) / 2.0;
+    let under = std::f64::consts::PI * r * r / 4.0 - f(a);
+    let area = r * (r - a) - under;
+    let moment = (2.0 * r * r * (r - a) - (r * r * r - a * a * a) / 3.0 - 2.0 * r * under) / 2.0;
+    (area, moment)
+}
+
+/// The plate `h` thick with its whole top outline rounded `r`: the sides, 2 (44 + 24) = 136
+/// long, each lose the section; the corner arcs, a whole circle of radius 8 about their axes
+/// together, lose it turned about them (Pappus: 2 pi (8 area - moment)).
+fn rounded_plate_volume(r: f64, h: f64) -> f64 {
+    use std::f64::consts::PI;
+    let (area, moment) = round_section(r, h);
+    h * (2400.0 - (4.0 - PI) * 64.0) - 136.0 * area - 2.0 * PI * (8.0 * area - moment)
+}
+
+/// tangency-labs/solidcraft#10843: the 1.1 plate's top outline rounded past its thickness in one
+/// call. Each round overflows the wall below it, whose foot is a cliff: the round is built on the
+/// walls continued and trimmed where it crosses the bottom face, so the walls go and the sharp
+/// edge moves down to the bottom (generic-blend.md §3.4). Each of the eight edges is first
+/// classified alone, and a corner arc alone, its ends running on into unrounded sides, fails in
+/// its trace (no section points, status 1001): that failure was the answer for the whole outline,
+/// "Fillet Surface Computation Failure", though the outline together builds. An edge that cannot
+/// be classified alone now goes as the first call found it, here with the others, in one pass. At
+/// 1.0 and 1.1 the round stays on the walls and builds as before. The volume is the closed form
+/// at each radius (`rounded_plate_volume`; MEASURED within 1e-15 of it).
+#[test]
+fn a_plate_s_whole_top_rounded_past_its_thickness_is_trimmed_at_its_bottom() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let h = 1.1;
+    for r in [1.0, 1.1, 1.3, 2.0] {
+        let (b, edges) = rounded_plate(h);
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(made.dropped, vec![false; 8], "r {r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        let (v, want) = (b.volume(1e-8).unwrap(), rounded_plate_volume(r, h));
+        assert!((v - want).abs() <= 1e-10 * want, "r {r}: {v}, want {want}");
+    }
+}
+
+/// The same plate's front side alone, rounded 1.3, is refused naming the radius that fits: its
+/// round would overflow the wall and run on past its ends onto the corners' cylindrical walls,
+/// which do not cut it (an open end is cut only by a plane). The largest radius that fits keeps
+/// its rail on the wall: the thickness less the fit margin (a thousand of the edge's
+/// tolerances, 0.01 here), 1.09, which builds.
+#[test]
+fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickness() {
+    use solidcore_ops::{Error, FitKind};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let h = 1.1;
+    let (b, edges) = rounded_plate(h);
+    let front = edges[0];
+    let size = match blend(&b, Blend::Round, &[front], &[1.3], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), front);
+    assert!(
+        (size - (h - margin)).abs() <= 1e-10,
+        "{size} against {}",
+        h - margin
+    );
+    blend(&b, Blend::Round, &[front], &[size], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.solid_count().unwrap(), 1);
+}
+
+/// A single corner arc on the same plate should give the usable radius when the
+/// rolling ball would carry its rail past the bottom.
+#[test]
+fn a_plate_s_corner_arc_alone_reports_the_radius_that_fits() {
+    use solidcore_ops::{Error, FitKind, RoomReason};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let h = 1.1;
+    let (b, edges) = rounded_plate(h);
+    let arc = edges[4];
+    let size = match blend(&b, Blend::Round, &[arc], &[1.3], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), arc);
+    assert!((size - (h - margin)).abs() <= 1e-12, "size {size}");
+    assert!((size - 1.09).abs() <= 1e-12, "size {size}");
+    let made = blend(&b, Blend::Round, &[arc], &[size], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.solid_count().unwrap(), 1);
+}
+
+#[test]
+fn a_bore_near_the_corner_blocks_the_wall_height_certificate() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp, Error, FitKind};
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (plate, _) = rounded_plate(1.1);
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let z = 7.4 * diagonal;
+    let bore = make_cylinder([22.0 + z, -12.0 - z, -1.0], 0.18, 3.0).unwrap();
+    let plate = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = [22.0 + 8.0 * diagonal, -12.0 - 8.0 * diagonal, 1.1];
+    let arc = edges_at(&plate.to_smb(false).unwrap(), &[corner])[0];
+    let refusal = blend(&plate, Blend::Round, &[arc], &[1.3], &[], Corners::Filled).unwrap_err();
+    if let Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        ..
+    } = refusal
+    {
+        assert!(
+            (size - 1.09).abs() > 1e-9,
+            "the cap rail meets the bore before the wall's foot sets its limit"
+        );
+    }
 }
 
 /// A round whose G^n section certificate starts with every first span unproved builds within

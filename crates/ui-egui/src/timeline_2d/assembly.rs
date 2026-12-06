@@ -434,7 +434,12 @@ pub fn paint_assembly_section(
                 if crate::ui_kit::Menu::context_active(&resp) {
                     let items = crate::dialogs_assembly::joint_menu_items(app, (joint.id, joint.kind, joint.suppressed));
                     if let Some(picked) = crate::ui_kit::Menu::context_items(&resp, &items) {
-                        crate::dialogs_assembly::run_joint_menu_item(app, &picked, (joint.id, joint.suppressed), &mut open, &mut run);
+                        if picked.id == crate::dialogs_assembly::JOINT_MENU_RENAME {
+                            // A chip has no name to edit in place: the Rename box F2 opens.
+                            crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Joint(joint.id), chip_rect.left_bottom());
+                        } else {
+                            crate::dialogs_assembly::run_joint_menu_item(app, &picked, (joint.id, joint.suppressed), &mut open, &mut run);
+                        }
                         if run.is_some() && run_targets.is_empty() {
                             run_targets = if state.selected_joints.contains(&joint.id) {
                                 app.session.doc.assembly.joints.iter().map(|j| j.id).filter(|id| state.selected_joints.contains(id)).collect()
