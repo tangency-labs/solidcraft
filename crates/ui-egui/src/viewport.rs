@@ -14343,7 +14343,7 @@ fn axis_hit(tips: &[crate::view_compass::Tip], p: Pos2) -> Option<usize> {
 }
 
 /// Dragging anywhere on the view navigator orbits about the selected origin or the camera target
-/// (or the model's visible center on the custom Navigation Cube, #26176). A stationary press
+/// (or the model's visible center on the custom Navigator, #26176). A stationary press
 /// on a tip chooses its view. Floating windows own their input over the gizmo.
 fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cube: bool) -> bool {
     if !compass_enabled(app) {
