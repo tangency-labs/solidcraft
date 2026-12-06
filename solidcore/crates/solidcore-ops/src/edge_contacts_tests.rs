@@ -590,3 +590,17 @@ fn each_body_among_several_cuts_what_the_ones_before_left_open() {
     assert_eq!(whole.len(), 1);
     assert_eq!((whole[0].t, whole[0].run), ([0.0, 1.0], front.run));
 }
+
+#[test]
+fn open_stretches_among_no_bodies_refuses_what_is_not_finite() {
+    let front = front_corner();
+    let (run, gap, air) = (front.run, front.gap, front.air);
+    let bad_point = [[f64::NAN, run[0][1], run[0][2]], run[1]];
+    let far_point = [run[0], [f64::INFINITY, run[1][1], run[1][2]]];
+    for (run, tol) in [(run, f64::NAN), (bad_point, TOL), (far_point, TOL)] {
+        assert!(matches!(
+            open_stretches_among(&[], run, gap, air, tol),
+            Err(Error::Argument)
+        ));
+    }
+}

@@ -46,7 +46,7 @@ const TEMPLATE_SAVE_CONTRACT: TypedContract<TemplateSaveParams> = TypedContract:
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.create", "Create Drawing", crate::checked!("drawing.create", create)).any_part().icon("new").doc_only().contract(&CREATE_CONTRACT).params(
-        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .json or .scdwg template file (drawing.template.save); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model) → as drawing.inspect",
+        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model) → as drawing.inspect",
     ),
     CommandSpec::new("drawing.template.apply", "Apply Drawing Template", crate::checked!("drawing.template.apply", template_apply))
         .in_drawing()
@@ -55,7 +55,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TEMPLATE_APPLY_CONTRACT)
         .output(output_schema_for::<TemplateApplyResult>)
         .params(
-            "template: a built-in's name (drawing.template.list) or a .json or .scdwg template file (drawing.template.save); dry_run?: true to answer without changing anything. Each sheet takes the paper, drawing border and title block of the template's sheet in its place (its last for sheets past its own); text typed over a cell stays while the new block has a text cell of that name. Nothing moves → changed: [{sheet, paper, border, title_block, lost: [cells whose typed text is dropped]}] for each sheet that changes, outside: the views on a restyled sheet that fall outside its drawing space or over its title block (as drawing.sheet.set lists them), dry_run. One undo step, none when nothing changes.",
+            "template: a built-in's name (drawing.template.list) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); dry_run?: true to answer without changing anything. Each sheet takes the paper, drawing border and title block of the template's sheet in its place (its last for sheets past its own); text typed over a cell stays while the new block has a text cell of that name. Nothing moves → changed: [{sheet, paper, border, title_block, lost: [cells whose typed text is dropped]}] for each sheet that changes, outside: the views on a restyled sheet that fall outside its drawing space or over its title block (as drawing.sheet.set lists them), dry_run. One undo step, none when nothing changes.",
         ),
     CommandSpec::new("drawing.template.save", "Save as Drawing Template", crate::checked!("drawing.template.save", template_save))
         .in_drawing()
@@ -65,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TEMPLATE_SAVE_CONTRACT)
         .output(output_schema_for::<TemplateSaveResult>)
         .params(
-            "path: a .scdwg file (a .json path gets a .scdwg file beside it with the same stem) → {path: the file written, bytes, renamed_from?: the requested .json path}. Saves the open drawing as a template with its sheets, borders, title blocks with their logos and plain-text overrides, sheet notes and sketches with fills, table layouts and symbol definitions, projection, units, language, tangent edges, revision numbering, and drawing properties. It clears the drawing number, sources, views with everything in them (notes, dimensions, balloons, placed symbols, GD&T frames and datum features), placed images, revision rows, table row overrides, and the component each sheet documents. A parts list reads the current design's root when a drawing is created from the template. drawing.create and drawing.template.apply accept the template file. A drawing made from the template gets its own copy.",
+            "path: a .scdwgt file (a .json or .scdwg path gets a .scdwgt file beside it with the same stem) → {path: the file written, bytes, renamed_from?: the requested .json or .scdwg path}. Saves the open drawing as a template with its sheets, borders, title blocks with their logos and plain-text overrides, sheet notes and sketches with fills, table layouts and symbol definitions, projection, units, language, tangent edges, revision numbering, and drawing properties. It clears the drawing number, sources, views with everything in them (notes, dimensions, balloons, placed symbols, GD&T frames and datum features), placed images, revision rows, table row overrides, and the component each sheet documents. A parts list reads the current design's root when a drawing is created from the template. drawing.create and drawing.template.apply accept the template file. A drawing made from the template gets its own copy.",
         ),
     CommandSpec::new("drawing.template.list", "List Drawing Templates", crate::checked!("drawing.template.list", template_list))
         .any_part()
@@ -147,7 +147,7 @@ fn text<'a>(cmd: &str, p: &'a Value, key: &str) -> Result<Option<&'a str>> {
 /// The design's drawing `p.drawing` names, refused as `cmd`: by its id (drawing.list) first, else
 /// by a name only one drawing has, as a sheet is named. A name two drawings share is refused,
 /// naming their ids.
-fn named(cmd: &str, s: &Session, p: &Value) -> Result<u64> {
+pub(super) fn named(cmd: &str, s: &Session, p: &Value) -> Result<u64> {
     let given = str_(p, "drawing").ok_or_else(|| bad(cmd, "`drawing` must be a drawing's id or name (drawing.list)"))?;
     if let Some(d) = ids::decode(given).and_then(|id| s.doc.drawing(id)) {
         return Ok(d.id);
@@ -315,7 +315,7 @@ fn template_named(cmd: &str, from: &str) -> Result<Drawing> {
         return made.map_err(|e| bad(cmd, e.to_string()));
     }
     if !template_path(from) {
-        return Err(bad(cmd, format!("no template `{from}`: a built-in's name (drawing.template.list) or a .json or .scdwg template file")));
+        return Err(bad(cmd, format!("no template `{from}`: a built-in's name (drawing.template.list) or a .scdwgt, .scdwg or .json template file")));
     }
     // A container holds its images beside the record, up to a design file's size.
     let bytes = solidcraft_io::vfs::read(from, solidcraft_io::MAX_DESIGN_BYTES).map_err(|e| bad(cmd, format!("template `{from}`: {e}")))?;
@@ -330,9 +330,10 @@ fn template_named(cmd: &str, from: &str) -> Result<Drawing> {
     read.map_err(|e| bad(cmd, format!("template `{from}`: {e}")))
 }
 
-/// Whether `path` can be a template file's: a .json or .scdwg file, at most [`MAX_PATH_BYTES`] long.
+/// Whether `path` can be a template file's: a .scdwgt template, a .scdwg drawing (a template is a
+/// drawing container without views) or a .json template file, at most [`MAX_PATH_BYTES`] long.
 fn template_path(path: &str) -> bool {
-    path.len() <= MAX_PATH_BYTES && (json_path(path) || solidcraft_io::is_drawing_path(path))
+    path.len() <= MAX_PATH_BYTES && (json_path(path) || solidcraft_io::is_template_path(path))
 }
 
 fn json_path(path: &str) -> bool {
@@ -341,11 +342,14 @@ fn json_path(path: &str) -> bool {
 
 fn template_save(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "drawing.template.save";
-    let asked = text(cmd, p, "path")?.filter(|path| template_path(path)).ok_or_else(|| bad(cmd, "`path` must be a .json or .scdwg file"))?;
-    // A template is one container file, its images (a logo) parts of it, never text. A .json name,
-    // as templates had, gets the container beside it with the same stem; the reply names it.
-    let path =
-        if json_path(asked) { Path::new(asked).with_extension(solidcraft_io::DRAWING_EXT).to_string_lossy().into_owned() } else { asked.to_string() };
+    let asked = text(cmd, p, "path")?
+        .filter(|path| template_path(path))
+        .ok_or_else(|| bad(cmd, "`path` must be a .scdwgt file (or a .json or .scdwg name, saved as .scdwgt beside it)"))?;
+    // A template is one .scdwgt container file, its images (a logo) parts of it, never text. A .json
+    // name, as templates had, or a .scdwg (drawing) name gets the .scdwgt file beside it with the
+    // same stem; the reply names it.
+    let current = Path::new(asked).extension().is_some_and(|e| e.eq_ignore_ascii_case(solidcraft_io::TEMPLATE_EXT));
+    let path = if current { asked.to_string() } else { Path::new(asked).with_extension(solidcraft_io::TEMPLATE_EXT).to_string_lossy().into_owned() };
     solidcraft_io::vfs::check(&path).map_err(|e| EngineError::Other(e.to_string()))?;
     let made = template::from_drawing(s.drawing(cmd)?).map_err(|e| bad(cmd, e.to_string()))?;
     let bytes = solidcraft_io::write_drawing_container(&made).map_err(|e| bad(cmd, e.to_string()))?;

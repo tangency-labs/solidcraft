@@ -4497,3 +4497,39 @@ fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
     let vol_join = volume(&s_join, "Base");
     assert!((vol_join - (base_vol + sum_vol)).abs() < 1e-4, "join volume {vol_join} vs {}", base_vol + sum_vol);
 }
+
+/// #22139: the lower plate meets the upper one at z = 0, with its first sketch corner
+/// shifted by 2e-5 mm in both directions. The original public sketch/extrude path must
+/// join them, including the first extrusion's rebuilt operand, as one closed body.
+#[test]
+fn joining_thin_plates_with_a_slightly_shifted_corner_builds() {
+    let mut s = Session::default();
+    let d = 2e-5;
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Top sketch"})),
+        ("sketch.line", json!({"points": [[0, 0], [70, 0], [70, 35], [0, 35], [0, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 0.3, "operation": "new", "name": "Top", "body_name": "Plate"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, -0.6], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Lower sketch"})),
+        ("sketch.line", json!({"points": [[d, d], [70, 0], [70, 35], [0, 35], [d, d]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 0.6, "operation": "join", "name": "Lower"})),
+    ] {
+        let result = s.execute(command, &params);
+        assert!(result.is_ok(), "{command}: {result:?}");
+    }
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Plate").unwrap().body;
+    let validity = body.validity();
+    assert!(validity.is_empty(), "{validity:?}");
+
+    // Shoelace removes d*(70+35)/2 from the lower rectangle's area. The plates'
+    // interiors do not overlap, so their volumes add. Use measure's documented
+    // 1e-8 relative integration accuracy (kernel/src/measure.rs), not a fitted bound.
+    let expected = 70.0 * 35.0 * 0.3 + (70.0 * 35.0 - d * (70.0 + 35.0) / 2.0) * 0.6;
+    let got = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((got - expected).abs() <= 1e-8 * expected, "volume {got} vs {expected}");
+}

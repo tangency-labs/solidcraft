@@ -119,6 +119,25 @@ pub struct PreparedBodies {
     found: Vec<(FoundOf, Arc<hlr::Drawing>)>,
 }
 
+/// What a sheet keeps between drawings, by kind, in the order it lets go of them when it keeps too
+/// much ([`PreparedBodies::shrink`]): what is quickest to make again for the bytes it holds goes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptKind {
+    /// What finds the lines of the bodies' meshes: welding and sorting them again is quick.
+    Index,
+    /// The bodies' meshes.
+    Meshes,
+    /// The bodies prepared for `hlr`: preparing a section's cut bodies again takes longest.
+    Prepared,
+    /// What `hlr` drew of scenes: a scale change draws from it at once, and it is small.
+    Found,
+}
+
+impl KeptKind {
+    /// Every kind, in the order a sheet lets go of them.
+    pub(crate) const ALL: [KeptKind; 4] = [KeptKind::Index, KeptKind::Meshes, KeptKind::Prepared, KeptKind::Found];
+}
+
 /// Which hidden-line drawing a view asks `hlr` for: the scene's bodies in its order (each by its
 /// index among the state's bodies, the index of the body its geometry is prepared from, and where
 /// it is from that one, in bits), prepared with their tangent edges left out or not, seen along the
@@ -212,6 +231,33 @@ impl PreparedBodies {
             .map(hlr::Prepared::heap_bytes)
             .chain(self.bodies.values().filter_map(|body| body.as_ref().ok().map(Group::edge_bytes)))
             .fold(0usize, usize::saturating_add)
+    }
+
+    /// The heap what is kept of `kind` holds once these rest.
+    pub(crate) fn kept_bytes(&self, kind: KeptKind) -> usize {
+        match kind {
+            KeptKind::Index => self.body_meshes.index.bytes(),
+            KeptKind::Meshes => self.body_meshes.bytes(),
+            KeptKind::Prepared => self.retained_body_bytes(),
+            KeptKind::Found => self.found.iter().map(|(_, drawing)| found_bytes(drawing)).fold(0, usize::saturating_add),
+        }
+    }
+
+    /// Lets go of what is kept of `kind` until it holds at most `most` bytes: the oldest meshes,
+    /// indexes and scenes first, and the prepared bodies all at once (their edge flags stay while
+    /// they fit, as [`PreparedBodies::rest`] keeps them).
+    pub(crate) fn shrink(&mut self, kind: KeptKind, most: usize) {
+        match kind {
+            KeptKind::Index => self.body_meshes.index.trim(most),
+            KeptKind::Meshes => self.body_meshes.trim(most),
+            KeptKind::Prepared => self.rest_within(most),
+            KeptKind::Found => {
+                let mut bytes = self.kept_bytes(KeptKind::Found);
+                while bytes > most && !self.found.is_empty() {
+                    bytes = bytes.saturating_sub(found_bytes(&self.found.remove(0).1));
+                }
+            }
+        }
     }
 
     /// Retained HLR work, counted across the section caches as well as within each one.
@@ -679,6 +725,20 @@ fn shown_as(visibility: Visibility, covered: bool, hidden: bool, covered_count: 
     }
 }
 
+/// The heap a scene `hlr` drew holds: its lines, each line's pieces, each piece's geometry, and the
+/// faces it left out. Each is counted at its capacity and its element's size.
+fn found_bytes(drawing: &hlr::Drawing) -> usize {
+    fn buffer<T>(items: &Vec<T>) -> usize {
+        items.capacity().saturating_mul(std::mem::size_of::<T>())
+    }
+    drawing
+        .lines
+        .iter()
+        .map(|line| line.pieces.iter().map(|piece| buffer(&piece.geometry)).fold(buffer(&line.pieces), usize::saturating_add))
+        .fold(buffer(&drawing.lines), usize::saturating_add)
+        .saturating_add(buffer(&drawing.unsupported))
+}
+
 /// Every body still drawn exact that `which` names sent to the mesh: `hlr` couldn't draw them.
 fn refuse(exact: &mut Exact, which: impl Fn(usize) -> bool) {
     for (_, d) in exact.drawn.iter_mut().enumerate().filter(|(i, d)| d.is_ok() && which(*i)) {
@@ -1003,6 +1063,27 @@ mod tests {
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
     use super::*;
+
+    /// A kept scene counts every buffer it holds, at its capacity: its lines, their pieces, each
+    /// piece's geometry and the faces it left out (#27018's review). An empty one holds none.
+    #[test]
+    fn a_kept_scene_counts_its_pieces_geometry() {
+        use std::mem::size_of;
+        assert_eq!(found_bytes(&hlr::Drawing::default()), 0);
+        let piece = |n: usize| hlr::Piece {
+            t: [0., 1.],
+            visibility: Visibility::Visible,
+            covered: false,
+            geometry: Vec::with_capacity(n),
+            accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 },
+        };
+        let line = hlr::Line { placement: 0, source: Source::Edge { edge: 0, tangent: false }, pieces: vec![piece(3), piece(5)] };
+        let drawing = hlr::Drawing { lines: vec![line], ..hlr::Drawing::default() };
+        let geometry = drawing.lines[0].pieces.iter().map(|p| p.geometry.capacity()).sum::<usize>();
+        // A segment holds two points at least.
+        let at_least = size_of::<hlr::Line>() + 2 * size_of::<hlr::Piece>() + geometry * 2 * size_of::<[f64; 2]>();
+        assert!(found_bytes(&drawing) >= at_least, "{} against {at_least}", found_bytes(&drawing));
+    }
 
     /// A prepare cancelled before its body is whole keeps nothing, so the next view prepares the body
     /// itself and draws it exact; a body prepared is lent by its index among the state's bodies.

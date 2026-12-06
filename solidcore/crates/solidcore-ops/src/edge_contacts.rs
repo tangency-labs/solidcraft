@@ -165,15 +165,7 @@ impl Body {
         air: [f64; 3],
         tol: f64,
     ) -> Result<Vec<OpenStretch>> {
-        let finite = |p: [f64; 3]| p.iter().all(|x| x.is_finite());
-        if !(tol.is_finite()
-            && tol > 0.0
-            && run.iter().all(|&p| finite(p))
-            && finite(air)
-            && gap.iter().all(|g| g.is_finite()))
-        {
-            return Err(Error::Argument);
-        }
+        check_stretch_args(run, gap, air, tol)?;
         let run = run.map(point);
         let air = point(air);
         let open = with_body("open_stretches", self, |k, b| {
@@ -300,7 +292,8 @@ pub fn contacts(
 /// none when one of them stands on all of it. The bodies are only read.
 ///
 /// # Errors
-/// As [`Body::open_stretches`].
+/// As [`Body::open_stretches`]: [`Error::Argument`] for a `tol` that is not finite and positive
+/// or a coordinate or gap that is not finite, also when `others` is empty.
 pub fn open_stretches_among(
     others: &[&Body],
     run: [[f64; 3]; 2],
@@ -308,6 +301,7 @@ pub fn open_stretches_among(
     air: [f64; 3],
     tol: f64,
 ) -> Result<Vec<OpenStretch>> {
+    check_stretch_args(run, gap, air, tol)?;
     let mut pieces = vec![OpenStretch {
         t: [0.0, 1.0],
         run,
@@ -336,6 +330,22 @@ pub fn open_stretches_among(
 )]
 fn along(s: f64, e: f64, t: f64) -> f64 {
     s + t * (e - s)
+}
+
+/// [`Error::Argument`] for a `tol` that is not finite and positive or a coordinate or gap that is
+/// not finite: the arguments [`Body::open_stretches`] and [`open_stretches_among`] take.
+fn check_stretch_args(run: [[f64; 3]; 2], gap: [f64; 2], air: [f64; 3], tol: f64) -> Result<()> {
+    let finite = |p: [f64; 3]| p.iter().all(|x| x.is_finite());
+    if tol.is_finite()
+        && tol > 0.0
+        && run.iter().all(|&p| finite(p))
+        && finite(air)
+        && gap.iter().all(|g| g.is_finite())
+    {
+        Ok(())
+    } else {
+        Err(Error::Argument)
+    }
 }
 
 /// Each id's first place in `list`.
