@@ -2793,8 +2793,13 @@ fn by_nesting(
             if !seen.insert((key, runs_forward(t))) {
                 continue;
             }
-            if let Some((me, forward)) = present.get(&key) {
-                ways.push((*me, *forward == runs_forward(t)));
+            // A facet the passes split or moved is gone: a facet over its corners now is a new
+            // one (a hole's fill may lay one, either way round), and does not take its vote
+            // (a review case on #26759); the facet votes through its pieces alone.
+            if !split_into.contains_key(&key) {
+                if let Some((me, forward)) = present.get(&key) {
+                    ways.push((*me, *forward == runs_forward(t)));
+                }
                 continue;
             }
             for (whole, piece) in split_into.get(&key).into_iter().flatten() {
@@ -3169,7 +3174,17 @@ fn by_nesting(
                 Some(Err(Some(holders))) => {
                     let mut sum = Some(0i64);
                     for h in holders {
+                        // given looking out, it looks out wherever it lies: its way is known
+                        if given_votes.get(*h).is_some_and(|v| *v > 0) {
+                            sum = sum.map(|w| w.saturating_add(1));
+                            continue;
+                        }
                         match placed.get(h) {
+                            // a holder whose place could not be told (a shell round it met
+                            // again, or a probe that decided nothing) keeps the way it was
+                            // given, which says nothing of where this one lies (a review case
+                            // on #26759: two shells on one surface, each round the other)
+                            Some((None, _)) => sum = None,
                             Some((_, out)) => {
                                 sum = sum.map(|w| w.saturating_add(if *out { 1 } else { -1 }));
                             }

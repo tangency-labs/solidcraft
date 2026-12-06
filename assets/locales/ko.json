@@ -1639,7 +1639,7 @@
   "cmd.file_copy": "디자인 파일 복사",
   "cmd.file_export": "내보내기",
   "cmd.file_gerber_files": "PCB 파일",
-  "cmd.file_insert_gerber": "PCB 삽입 (Gerber)",
+  "cmd.file_insert_gerber": "PCB 삽입",
   "cmd.file_insert_mesh": "메시 삽입",
   "cmd.file_insert_step": "STEP 삽입",
   "cmd.file_move": "디자인 파일 이동",

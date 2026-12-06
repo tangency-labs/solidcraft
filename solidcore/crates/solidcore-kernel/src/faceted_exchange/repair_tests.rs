@@ -542,6 +542,79 @@ fn shells_round_a_shell_are_placed_before_it_in_any_order() {
 }
 
 #[test]
+fn a_fill_over_a_split_facet_s_corners_does_not_take_its_vote() {
+    // A review case on #26759: a flat tetrahedron A-B-C-M in a box, M 0.7 µm off the edge A-B
+    // and off the plane of A-B-C. The facet A-B-C was given and split at M into A-M-C and
+    // M-B-C, which run its way; a facet over A-B-C is laid again (a hole's fill), the other
+    // way round. The given facet votes through its pieces alone: they run the way the shell
+    // looks out, so it stays a solid. Read off the new facet over its corners, the vote was
+    // the other way, and the tetrahedron was made a cavity.
+    let (mut points, box_tris) = cuboid([-5.0; 3], [15.0; 3]);
+    let base = points.len() as u32;
+    let (a, b, c, m) = (base, base + 1, base + 2, base + 3);
+    points.extend([
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [5.0, 0.0007, 0.0007],
+    ]);
+    let mut tetra = vec![[a, b, c], [a, m, b], [b, m, c], [c, m, a]];
+    if volume(&points, &tetra) < 0.0 {
+        for t in &mut tetra {
+            t.swap(1, 2);
+        }
+    }
+    let solid = volume(&points, &tetra);
+    // The facet given over A-B-C runs against the face the shell has there now (the fill),
+    // so its pieces run with the faces A-M-C and M-B-C of the shell.
+    let fill = tetra[0];
+    let given_abc = [fill[0], fill[2], fill[1]];
+    let splits = split_records(given_abc, a, b, &[m]);
+    for (_, piece) in &splits {
+        assert!(
+            tetra.iter().any(|t| sorted_tri(*t) == sorted_tri(*piece)
+                && runs_forward(*t) == runs_forward(*piece)),
+            "{piece:?} runs with the shell"
+        );
+    }
+    let mut given = box_tris.clone();
+    given.push(given_abc);
+    let mut tris = box_tris.clone();
+    tris.extend(&tetra);
+    by_nesting(&points, &mut tris, &given, &splits, NEVER).unwrap();
+    let v = volume(&points, &tris);
+    let expected = 8000.0 + solid;
+    assert!((v - expected).abs() < 1e-9, "{v} vs {expected}");
+}
+
+#[test]
+fn two_shells_on_one_surface_keep_the_way_they_were_given_in_either_order() {
+    // A review case on #26759: two cubes over the same corners' places (each its own
+    // corners), both given looking in. Each lies round the other, so neither can be placed,
+    // and each keeps the way it was given, whichever is looked at first. Taking the first
+    // one met again as placed, looking in, turned the other out.
+    for order in [false, true] {
+        let (mut points, first) = cuboid([0.0; 3], [10.0; 3]);
+        let (second_points, second) = cuboid([0.0; 3], [10.0; 3]);
+        let base = points.len() as u32;
+        points.extend(second_points);
+        let second: Vec<Tri> = second.iter().map(|t| t.map(|c| c + base)).collect();
+        let flip = |t: &Tri| [t[0], t[2], t[1]];
+        let mut given: Vec<Tri> = Vec::new();
+        if order {
+            given.extend(second.iter().map(flip));
+            given.extend(first.iter().map(flip));
+        } else {
+            given.extend(first.iter().map(flip));
+            given.extend(second.iter().map(flip));
+        }
+        let mut tris = given.clone();
+        by_nesting(&points, &mut tris, &given, &[], NEVER).unwrap();
+        assert!(tris == given, "a cube was turned (second first {order})");
+    }
+}
+
+#[test]
 fn a_closed_cavity_stays_a_cavity() {
     // Every edge has two facets, so the cavity is a closed shell of its own, looking into it.
     let (mut points, mut triangles) = cuboid([0.0; 3], [10.0; 3]);
