@@ -7,6 +7,7 @@ use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{EmbossFace, apply_point, mat_inverse, mat_mul};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::SketchPlane;
 
 use crate::params::{bad, str_, vec3};
 use crate::{Result, Session};
@@ -46,10 +47,20 @@ pub(super) fn face_normal_in(s: &Session, p: Vec3, body: Option<&str>) -> Option
 
 /// The outward normal of face `f` of body `name` in `st` from the face's exact plane, as the
 /// kernel gives it: `Some(None)` for a curved face, which the display mesh's first triangle gave
-/// a normal too. `None` for a mesh body, which has no exact faces, or no body of that name.
+/// a normal too. A blend or a revolution the kernel finds flat (a disc a record keeps as a
+/// revolution) is a plane, as New Sketch's picker takes it (`Body::sketch_plane_of_face`).
+/// `None` for a mesh body, which has no exact faces, for no body of that name, and when the
+/// kernel stopped before it decided: the face's triangles answer then, as they did before.
 fn exact_plane_normal(st: &solidcraft_doc::ModelState, name: &str, f: u32) -> Option<Option<Vec3>> {
     let b = st.body(name)?;
-    (!b.body.is_mesh()).then(|| b.body.planar_face(f as usize).map(|plane| plane.normal()))
+    if b.body.is_mesh() {
+        return None;
+    }
+    match b.body.sketch_plane_of_face(f as usize) {
+        SketchPlane::Flat(plane) => Some(Some(plane.normal())),
+        SketchPlane::NotFlat => Some(None),
+        SketchPlane::Undecided => None,
+    }
 }
 
 /// Is a face `d` from a point near enough to hold it: within a thousandth of the body's

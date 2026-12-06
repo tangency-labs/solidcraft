@@ -18,6 +18,7 @@ impl Modelling for Solidcore {
             Primitive::Cylinder { base, axis, radius, height } => crate::build::cylinder(base, axis, radius, height),
             Primitive::Sphere { center, radius } => crate::build::sphere(center, radius),
             Primitive::Torus { center, major, minor } => crate::build::torus(center, major, minor),
+            Primitive::Wedge { corner, size, top_x, top_z } => crate::build::wedge(corner, size, top_x, top_z),
         }
     }
 

@@ -16,6 +16,7 @@ layer that needs another layer's job calls that layer; it never carries its own 
 |---|---|---|---|---|
 | Kernel | `solidcore`, a facade over `solidcore-kernel` | Bodies, curves and surfaces, and every computation on them: build, evaluate, measure, intersect, fit | **build:** skin, sweep, blend, fillet, offset, booleans, trim, sew, curves and surfaces from control points and knots; **evaluate:** points, derivatives, normals, curvature, frames, normal sections, projection; **measure:** distance, angle, area, volume, mass properties, continuity across an edge (gap, normal angle, curvature difference); **intersect:** curve/surface, surface/surface, ray/body; **fit:** knot insertion and removal, degree elevation, Greville, interpolation, approximation, constrained fits (an edge row matched to a target at G0/G1/G2); **check** | anything app-specific: defaults, command shapes, UI, and a feature's own maths (below) |
 | Neutral values | `cad-values` | Plain values no kernel owns: `Vec2`, `Vec3`, `Plane`, `Seg2`, `Loop2`, `Region2` (the record re-exports them under its own paths) | points, sketch planes, profiles; serde | any maths; any kernel or record type |
+| Failure | `solidcore-failure` | The plain data of a failure, shared by the kernel, ops and the applications' kernel interface | `ErrorKind` (the stable kinds, with the registry of their codes), `Response` | any maths; any kernel or record type |
 | Record | `solidcore-record` | Geometry as data | `Brep`, `Surface`, `Curve`; serde; structural validation (counts, indices, finite numbers); the neutral STEP model and its parser | any maths |
 | Convert | `solidcore-convert` | The one record ↔ kernel conversion, used by ops and tess | record `Surface`, `Curve`, `Curve2`, `Frame`, `Plane`, `Vec3` to the kernel's values and back, field by field | any maths |
 | Ops | `solidcore-ops` | The modelling API both apps call: every workflow operation as a sequence of kernel calls, converting through `solidcore-convert` | the align command (picks the edges and the order, calls the kernel's constrained fit); the edge-continuity check (picks sample parameters and tolerances, calls the kernel's continuity measure, compares and reports); CV-curve editing (defaults, calls the kernel's constructor); comb values (calls curvature and normal, scales for display); importing a file (parses into the record, then calls the kernel to build, sew and heal) | any geometric quantity computed itself (see below) |
@@ -74,12 +75,13 @@ Allowed edges between workspace crates (`layers.toml`, checked by `cargo xtask l
 
 ```
 cad-values         -> (none: serde only)
+solidcore-failure  -> (none)
 solidcore-record   -> cad-values (no geometry crate)
 solidcore          -> the kernel's own crates (re-exports only, no code)
 solidcore-offset   -> solidcore-blend, solidcore-sweep, solidcore-kernel
 solidcore-blend    -> solidcore-sweep, solidcore-kernel
 solidcore-sweep    -> solidcore-kernel
-solidcore-kernel   -> (none of the others)
+solidcore-kernel   -> solidcore-failure
 solidcore-convert  -> solidcore, solidcore-record
 solidcore-ops      -> solidcore, solidcore-record, solidcore-convert
 solidcore-tess     -> solidcore, solidcore-record, solidcore-convert

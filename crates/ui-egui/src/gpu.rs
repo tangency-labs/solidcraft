@@ -55,11 +55,15 @@ pub(crate) fn paint_background_picture(app: &mut crate::SolveApp, painter: &egui
         let picture = BackgroundPicture { path: path.clone(), decoded: Default::default(), texture: None };
         let (path, slot, repaint) = (path.clone(), picture.decoded.clone(), ctx.clone());
         let limit = ctx.input(|i| i.max_texture_side) as u32;
-        std::thread::spawn(move || {
+        let spawned = crate::worker::spawn("background picture", move || {
             let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| decode_background(&bytes, limit));
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
             repaint.request_repaint();
         });
+        // No thread to read it on: reported like a picture that can't be read, not a crash.
+        if let Err(e) = spawned {
+            *picture.decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(e.to_string()));
+        }
         picture
     });
     let done = picture.decoded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -1159,6 +1163,25 @@ impl OffscreenFrames {
 
 #[cfg(test)]
 mod tests {
+    /// #26214: a background picture the operating system has no thread to read is reported like
+    /// one that can't be read, in the same frame, and only once. Started with `std::thread::spawn`, it
+    /// ended the app.
+    #[test]
+    fn a_background_picture_without_a_thread_reads_as_unreadable() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.background_image = "background.png".into();
+        let ctx = egui::Context::default();
+        let painter = egui::Painter::new(ctx, egui::LayerId::background(), egui::Rect::EVERYTHING);
+        crate::worker::refused(|| super::paint_background_picture(&mut app, &painter, egui::Rect::EVERYTHING));
+        let Some((text, _, error)) = &app.status else { panic!("no status: the failure went unreported") };
+        assert!(*error && text.contains("failed to spawn thread"), "{text}");
+        // The next frame keeps that picture: no other thread is asked for, and nothing is reported
+        // again (a second refusal would say so a second time).
+        app.status = None;
+        crate::worker::refused(|| super::paint_background_picture(&mut app, &painter, egui::Rect::EVERYTHING));
+        assert_eq!(app.status, None, "a later frame asked for another thread");
+    }
+
     /// The web app drew its scene at 1x whatever Graphics said (#11622). It now takes its sample
     /// count by the desktop's rule: the saved choice where the browser's device draws it, else
     /// the default it supports, and 1x on WebGL, where Graphics offers 1x alone.

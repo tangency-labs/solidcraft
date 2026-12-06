@@ -23,8 +23,8 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 
 use super::CommandSpec;
 use super::design_link::{
-    LinkState, absolute, check_component_cycles, component_cycle_error, inside_design_folder, link_presence, link_target, read_linked_file,
-    real_file, resolve, same_file, stored,
+    CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, inside_design_folder,
+    link_presence, link_target, read_linked_file, real_file, resolve, same_file, stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -1323,7 +1323,7 @@ fn read_step_once(
     let probe = DesignLink { step_names: Some(step_names.to_string()), ..Default::default() };
     let ((_, feature, ..), _, _) = source_bodies(file, &bytes, &probe, mode, validation, false, false).map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
-    Ok((name, kind, body_names, invisible, warnings, import, FileDigests::of(&bytes, false)))
+    Ok((name, kind, body_names, invisible, warnings, import, FileDigests::of_with_whole(&bytes, false, true)))
 }
 
 /// [`left_out_bodies`] for a linked STEP file at `file`: read again as Update Links reads it
@@ -1367,7 +1367,7 @@ fn read_once(
         design_bodies_reusing(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, false, true)
             .map_err(|e| e.to_string())?;
     let solidcraft_io::StepFeature { name, kind, body_names, invisible, warnings, import } = feature;
-    Ok((name, kind, body_names, invisible, warnings, import, faces, FileDigests::of(&bytes, false), meshes, repair_notes))
+    Ok((name, kind, body_names, invisible, warnings, import, faces, FileDigests::of_with_whole(&bytes, false, true), meshes, repair_notes))
 }
 
 /// The bodies of a linked design: its name, the Import feature that holds its solids and the
@@ -1394,11 +1394,152 @@ struct SourceProperties {
     folder: Vec<String>,
 }
 
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded O(1) `HashMap`-indexed LRU cache used by [`READS`] and [`DIGESTS`].
+struct LruCache<K, V> {
+    capacity: usize,
+    map: std::collections::HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self { capacity, map: std::collections::HashMap::new(), nodes: Vec::new(), free: Vec::new(), head: None, tail: None }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    fn peek(&self, key: &K) -> Option<&V> {
+        let &idx = self.map.get(key)?;
+        self.nodes.get(idx).and_then(Option::as_ref).map(|node| &node.value)
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let &idx = self.map.get(key)?;
+        self.move_to_front(idx);
+        self.nodes.get(idx).and_then(Option::as_ref).map(|node| &node.value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(&idx) = self.map.get(&key) {
+            if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+                node.value = value;
+            }
+            self.move_to_front(idx);
+            return;
+        }
+        let idx = if self.map.len() >= self.capacity {
+            let Some(evict_idx) = self.tail else {
+                return;
+            };
+            self.detach(evict_idx);
+            if let Some(old) = self.nodes.get_mut(evict_idx).and_then(Option::take) {
+                self.map.remove(&old.key);
+            }
+            evict_idx
+        } else if let Some(slot) = self.free.pop() {
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(None);
+            slot
+        };
+        self.map.insert(key.clone(), idx);
+        if let Some(slot) = self.nodes.get_mut(idx) {
+            *slot = Some(LruNode { key, value, prev: None, next: None });
+        }
+        self.attach_front(idx);
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let Some((prev, next)) = self.nodes.get(idx).and_then(Option::as_ref).map(|node| (node.prev, node.next)) else {
+            return;
+        };
+        if let Some(p) = prev {
+            if let Some(node) = self.nodes.get_mut(p).and_then(Option::as_mut) {
+                node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(node) = self.nodes.get_mut(n).and_then(Option::as_mut) {
+                node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn attach_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(node) = self.nodes.get_mut(h).and_then(Option::as_mut) {
+                node.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.attach_front(idx);
+    }
+}
+
 /// What a linked file last gave, by the file: digests of its bytes, of the STEP text it gave and
 /// of its face names, and that read's warnings and source properties. Update Links evaluates
-/// a file again only when its bytes or the linked bodies changed since (#5606). Bounded, oldest first out.
-static READS: Mutex<Vec<LinkRead>> = Mutex::new(Vec::new());
+/// a file again only when its bytes or the linked bodies changed since (#5606). Bounded LRU.
+static READS: std::sync::OnceLock<Mutex<LruCache<LinkReadKey, LinkRead>>> = std::sync::OnceLock::new();
 const READS_SIZE: usize = 256;
+
+fn reads_cache() -> &'static Mutex<LruCache<LinkReadKey, LinkRead>> {
+    READS.get_or_init(|| Mutex::new(LruCache::new(READS_SIZE)))
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LinkReadKey {
+    file: PathBuf,
+    configuration: Option<SelectedConfiguration>,
+    step_names: Option<String>,
+    step_mode: StepImportMode,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SelectedConfiguration {
@@ -1419,10 +1560,6 @@ fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
 }
 
 struct LinkRead {
-    file: PathBuf,
-    configuration: Option<SelectedConfiguration>,
-    step_names: Option<String>,
-    step_mode: StepImportMode,
     bytes: u64,
     step: u64,
     faces: u64,
@@ -1535,21 +1672,14 @@ fn unchanged_read(
     faces: u64,
     meshes: &[MeshData],
 ) -> Option<(Vec<String>, Vec<SourceProperties>, solidcraft_doc::Metadata, Vec<String>)> {
-    let file = absolute(file);
-    let reads = READS.lock().ok()?;
-    reads
-        .iter()
-        .find(|r| {
-            r.file == file
-                && r.configuration == configuration
-                && r.step_names.as_deref() == step_names
-                && r.step_mode == step_mode
-                && r.bytes == bytes
-                && r.step == step
-                && r.faces == faces
-                && r.meshes == meshes
-        })
-        .map(|r| (r.warnings.iter().chain(&r.repair_notes).cloned().collect(), r.properties.clone(), r.metadata.clone(), r.body_names.clone()))
+    let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let mut reads = reads_cache().lock().ok()?;
+    let r = reads.get(&key)?;
+    if r.bytes == bytes && r.step == step && r.faces == faces && r.meshes == meshes {
+        Some((r.warnings.iter().chain(&r.repair_notes).cloned().collect(), r.properties.clone(), r.metadata.clone(), r.body_names.clone()))
+    } else {
+        None
+    }
 }
 
 fn read_was_remembered(
@@ -1559,16 +1689,8 @@ fn read_was_remembered(
     step_mode: StepImportMode,
     bytes: u64,
 ) -> bool {
-    let file = absolute(file);
-    READS.lock().ok().is_some_and(|reads| {
-        reads.iter().any(|r| {
-            r.file == file
-                && r.configuration == configuration
-                && r.step_names.as_deref() == step_names
-                && r.step_mode == step_mode
-                && r.bytes == bytes
-        })
-    })
+    let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    reads_cache().lock().ok().is_some_and(|reads| reads.peek(&key).is_some_and(|r| r.bytes == bytes))
 }
 
 fn import_source_digest(step: &str, records: Option<&solidcraft_kernel::ImportRecords>) -> u64 {
@@ -1598,27 +1720,22 @@ fn remember_read_parts(
     meshes: &[MeshData],
 ) {
     let FeatureKind::Import { step, records, .. } = kind else { return };
-    let file = absolute(file);
-    let Ok(mut reads) = READS.lock() else { return };
-    reads.retain(|r| r.file != file || r.configuration != configuration || r.step_names.as_deref() != step_names || r.step_mode != step_mode);
-    if reads.len() >= READS_SIZE {
-        reads.remove(0);
-    }
-    reads.push(LinkRead {
-        file,
-        configuration,
-        step_names: step_names.map(str::to_string),
-        step_mode,
-        bytes,
-        step: import_source_digest(step, records.as_deref()),
-        faces: digest(faces),
-        warnings: warnings.to_vec(),
-        repair_notes: repair_notes.to_vec(),
-        properties: properties.to_vec(),
-        metadata: metadata.clone(),
-        meshes: meshes.to_vec(),
-        body_names: body_names.to_vec(),
-    });
+    let key = LinkReadKey { file: absolute(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let Ok(mut reads) = reads_cache().lock() else { return };
+    reads.insert(
+        key,
+        LinkRead {
+            bytes,
+            step: import_source_digest(step, records.as_deref()),
+            faces: digest(faces),
+            warnings: warnings.to_vec(),
+            repair_notes: repair_notes.to_vec(),
+            properties: properties.to_vec(),
+            metadata: metadata.clone(),
+            meshes: meshes.to_vec(),
+            body_names: body_names.to_vec(),
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1694,6 +1811,61 @@ fn check_link_candidate(file: &Path, own: Option<&str>, bytes: &[u8]) -> Result<
     }
 }
 
+type FileReadKey = (PathBuf, Option<std::ffi::OsString>);
+type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests, u64), (String, Option<Vec<String>>)>;
+
+/// Phase 2A reader for `update_links`: reads `file` once, queries/populates [`DIGESTS`] (keyed by
+/// `(path, stamp, bytes_hash)`), uses single-pass ZIP inspection on a cache miss to extract both
+/// outgoing link paths and the authored content SHA-256 without opening the container twice,
+/// skips whole-file SHA-256 unless `need_whole` or non-design bytes require it, and runs cycle
+/// detection through the shared [`CycleWalkCache`].
+fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool, cycle_cache: &CycleWalkCache) -> FileReadResult {
+    let abs = absolute(file);
+    let pre_generation = digests_cache().lock().ok().map(|cache| cache.generation);
+    let pre_stamp = solidcraft_io::vfs::design_path_stamp(&abs.to_string_lossy(), own);
+    let bytes = read_link(file, own, false).map_err(link_failure)?;
+    let bytes_hash = digest(bytes.as_slice());
+    let (link_paths, sha256) = match lookup_cached_for_bytes(&abs, own, false, bytes_hash, need_whole, pre_generation, pre_stamp) {
+        Some(DigestBytesLookup::Hit { digests, link_paths: Some(paths), .. }) => (Some(paths), digests),
+        Some(DigestBytesLookup::Hit { digests, link_paths: None, generation, stamp }) => {
+            let paths = solidcraft_io::read_design_link_paths_bytes(&bytes).ok();
+            if let Some(parsed) = paths.as_ref() {
+                store_cached_entry(
+                    abs,
+                    false,
+                    generation,
+                    DigestEntry { stamp, bytes_hash, digests: digests.clone(), link_paths: Some(parsed.clone()) },
+                );
+            }
+            (paths, digests)
+        }
+        Some(DigestBytesLookup::Miss { generation, stamp }) => {
+            let (paths_res, content_res) = solidcraft_io::inspect_design_links_and_content_sha256(&bytes);
+            let paths = paths_res.ok();
+            let content = content_res.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}"));
+            let digests = FileDigests::from_content_and_bytes(content, &bytes, need_whole);
+            if let Some(stamp) = stamp
+                && (paths.is_some() || digests.content.is_some() || !solidcraft_io::is_design_path(&abs.to_string_lossy()))
+            {
+                store_cached_entry(abs, false, generation, DigestEntry { stamp, bytes_hash, digests: digests.clone(), link_paths: paths.clone() });
+            }
+            (paths, digests)
+        }
+        None => {
+            let (paths_res, content_res) = solidcraft_io::inspect_design_links_and_content_sha256(&bytes);
+            let paths = paths_res.ok();
+            let content = content_res.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}"));
+            let digests = FileDigests::from_content_and_bytes(content, &bytes, need_whole);
+            (paths, digests)
+        }
+    };
+    // A design's links must not lead back to this design: the link then keeps its bodies.
+    if let Some(paths) = link_paths {
+        let _ = check_component_cycles_cached(own, file, paths, cycle_cache).map_err(link_failure)?;
+    }
+    Ok((std::sync::Arc::new(bytes), sha256, bytes_hash))
+}
+
 /// Read a configuration selector before any I/O. An explicit null follows the saved state.
 fn configuration_key<'a>(p: &'a Value, default: Option<u64>, cmd: &str) -> Result<Option<RowKey<'a>>> {
     match p.get("configuration") {
@@ -1733,31 +1905,58 @@ fn content_fingerprint(bytes: &[u8]) -> Option<String> {
 
 /// What a linked file's bytes say of it now. A link keeps one of the two, by the version it was
 /// saved with: older links keep the whole file's digest, newer ones the content fingerprint.
+///
+/// When `content` is `Some`, `whole` is computed lazily only if a legacy (non-`content-v1:`)
+/// digest comparison actually requests it. When `content` is `None`, `whole` is always `Some`.
 #[derive(Clone, Debug, PartialEq)]
 struct FileDigests {
     /// `None` for an importer's file, a STEP file, or a design that can't be read.
     content: Option<String>,
-    whole: String,
+    /// Whole-file SHA-256; `Some` whenever `content` is `None` or a legacy digest was requested.
+    whole: Option<String>,
 }
 
 impl FileDigests {
+    fn from_content_and_bytes(content: Option<String>, bytes: &[u8], need_whole: bool) -> Self {
+        let whole = if content.is_none() || need_whole { Some(DesignLink::file_digest(bytes)) } else { None };
+        FileDigests { content, whole }
+    }
+
     /// The digests of `bytes`; `any`: an importer's file, which has no content fingerprint.
     fn of(bytes: &[u8], any: bool) -> Self {
-        FileDigests { content: if any { None } else { content_fingerprint(bytes) }, whole: DesignLink::file_digest(bytes) }
+        Self::of_with_whole(bytes, any, false)
+    }
+
+    /// [`Self::of`], computing the legacy whole-file SHA-256 immediately when `need_whole` is set.
+    fn of_with_whole(bytes: &[u8], any: bool, need_whole: bool) -> Self {
+        let content = if any { None } else { content_fingerprint(bytes) };
+        Self::from_content_and_bytes(content, bytes, need_whole)
     }
 
     /// What a link made now keeps.
     fn current(&self) -> &str {
-        self.content.as_deref().unwrap_or(&self.whole)
+        self.content.as_deref().or(self.whole.as_deref()).unwrap_or("")
     }
 
-    /// The digest of the version `kept` was saved with, to compare it with.
-    fn against(&self, kept: &str) -> &str {
-        if kept.starts_with(CONTENT_DIGEST_PREFIX) { self.current() } else { &self.whole }
+    fn has_whole(&self) -> bool {
+        self.whole.is_some()
+    }
+
+    /// The digest of the version `kept` was saved with, to compare it with. `None` only when
+    /// `kept` is a legacy whole-file digest and `whole` was deferred.
+    fn against(&self, kept: &str) -> Option<&str> {
+        if kept.starts_with(CONTENT_DIGEST_PREFIX) { Some(self.current()) } else { self.whole.as_deref() }
     }
 
     fn matches(&self, kept: &str) -> bool {
-        self.against(kept) == kept
+        self.against(kept) == Some(kept)
+    }
+
+    fn matches_with_bytes(&self, kept: &str, bytes: &[u8]) -> bool {
+        match self.against(kept) {
+            Some(now) => now == kept,
+            None => DesignLink::file_digest(bytes) == kept,
+        }
     }
 }
 
@@ -1852,80 +2051,145 @@ fn keep_param(p: &Value, default: tree::Keep, cmd: &str) -> Result<tree::Keep> {
     }
 }
 
-/// Linked files' digests as [`file_digests`] last worked them out, by file and whether it is an
-/// importer's, with the time and size the file had then, paired with a generation bumped on every
-/// save invalidation so an overlapping read cannot repopulate a stale entry. Bounded, oldest first
-/// out.
-type DigestEntry = (PathBuf, bool, (std::time::SystemTime, u64), FileDigests);
-static DIGESTS: Mutex<(u64, Vec<DigestEntry>)> = Mutex::new((0, Vec::new()));
-const DIGESTS_SIZE: usize = 256;
+/// Linked files' digests as [`file_digests`] or `update_links` last worked them out, by file and
+/// whether it is an importer's, with the time, size and byte-hash the file had then, paired with a
+/// generation bumped on every save invalidation so an overlapping read cannot repopulate a stale
+/// entry. Bounded LRU.
+#[derive(Clone)]
+struct DigestEntry {
+    stamp: (std::time::SystemTime, u64),
+    bytes_hash: u64,
+    digests: FileDigests,
+    /// Cached [`solidcraft_io::read_design_link_paths_bytes`] result (`Some(paths)` only when
+    /// parsing succeeded; `None` when not yet parsed or when inspection failed).
+    link_paths: Option<Vec<String>>,
+}
+
+struct DigestCache {
+    generation: u64,
+    entries: LruCache<(PathBuf, bool), DigestEntry>,
+}
+
+static DIGESTS: std::sync::OnceLock<Mutex<DigestCache>> = std::sync::OnceLock::new();
+const DIGESTS_SIZE: usize = 2048;
+
+fn digests_cache() -> &'static Mutex<DigestCache> {
+    DIGESTS.get_or_init(|| Mutex::new(DigestCache { generation: 0, entries: LruCache::new(DIGESTS_SIZE) }))
+}
 
 enum DigestLookup {
     Hit(FileDigests),
     Miss { generation: u64, stamp: Option<(std::time::SystemTime, u64)> },
 }
 
-fn lookup_cached_sha256(file: &Path, own: Option<&str>, any: bool) -> Option<DigestLookup> {
-    let digests = DIGESTS.lock().ok()?;
-    let generation = digests.0;
+enum DigestBytesLookup {
+    Hit { digests: FileDigests, link_paths: Option<Vec<String>>, generation: u64, stamp: (std::time::SystemTime, u64) },
+    Miss { generation: u64, stamp: Option<(std::time::SystemTime, u64)> },
+}
+
+fn lookup_cached_sha256(file: &Path, own: Option<&str>, any: bool, need_whole: bool) -> Option<DigestLookup> {
+    let mut cache = digests_cache().lock().ok()?;
+    let generation = cache.generation;
     let stamp = solidcraft_io::vfs::design_path_stamp(&file.to_string_lossy(), own);
     if let Some(stamp) = stamp
-        && let Some(known) = digests.1.iter().find(|(f, a, s, _)| *f == file && *a == any && *s == stamp).map(|(_, _, _, d)| d.clone())
+        && let Some(entry) = cache.entries.get(&(file.to_path_buf(), any))
+        && entry.stamp == stamp
+        && (!need_whole || entry.digests.has_whole())
     {
-        return Some(DigestLookup::Hit(known));
+        return Some(DigestLookup::Hit(entry.digests.clone()));
     }
     Some(DigestLookup::Miss { generation, stamp })
 }
 
-fn store_cached_sha256(file: PathBuf, any: bool, generation: u64, stamp: Option<(std::time::SystemTime, u64)>, digest: &FileDigests) {
-    if let (Some(stamp), Ok(mut digests)) = (stamp, DIGESTS.lock())
-        && digests.0 == generation
+fn lookup_cached_for_bytes(
+    file: &Path,
+    own: Option<&str>,
+    any: bool,
+    bytes_hash: u64,
+    need_whole: bool,
+    pre_generation: Option<u64>,
+    pre_stamp: Option<(std::time::SystemTime, u64)>,
+) -> Option<DigestBytesLookup> {
+    let mut cache = digests_cache().lock().ok()?;
+    let generation = cache.generation;
+    let post_stamp = solidcraft_io::vfs::design_path_stamp(&file.to_string_lossy(), own);
+    let publish_stamp = match (pre_generation, pre_stamp, post_stamp) {
+        (Some(pre_gen), Some(before), Some(after)) if pre_gen == generation && before == after => Some(before),
+        _ => None,
+    };
+    if let Some(stamp) = publish_stamp
+        && let Some(entry) = cache.entries.get(&(file.to_path_buf(), any))
+        && entry.stamp == stamp
+        && entry.bytes_hash == bytes_hash
+        && (!need_whole || entry.digests.has_whole())
     {
-        digests.1.retain(|(f, a, _, _)| !(*f == file && *a == any));
-        if digests.1.len() >= DIGESTS_SIZE {
-            digests.1.remove(0);
+        return Some(DigestBytesLookup::Hit { digests: entry.digests.clone(), link_paths: entry.link_paths.clone(), generation, stamp });
+    }
+    Some(DigestBytesLookup::Miss { generation, stamp: publish_stamp })
+}
+
+fn store_cached_entry(file: PathBuf, any: bool, generation: u64, mut entry: DigestEntry) {
+    if let Ok(mut cache) = digests_cache().lock()
+        && cache.generation == generation
+    {
+        let key = (file, any);
+        if let Some(existing) = cache.entries.peek(&key)
+            && existing.stamp == entry.stamp
+            && existing.bytes_hash == entry.bytes_hash
+        {
+            if entry.digests.whole.is_none() {
+                entry.digests.whole.clone_from(&existing.digests.whole);
+            }
+            if entry.link_paths.is_none() {
+                entry.link_paths.clone_from(&existing.link_paths);
+            }
         }
-        digests.1.push((file, any, stamp, digest.clone()));
+        cache.entries.insert(key, entry);
     }
 }
 
-fn compute_file_sha256(file: &Path, own: Option<&str>, any: bool) -> Option<FileDigests> {
+fn compute_file_sha256(file: &Path, own: Option<&str>, any: bool, need_whole: bool) -> Option<(FileDigests, u64)> {
     #[cfg(test)]
     FILE_HASH_COMPUTED.with(|n| n.set(n.get() + 1));
-    Some(FileDigests::of(&read_link(file, own, any).ok()?, any))
+    let bytes = read_link(file, own, any).ok()?;
+    let bytes_hash = digest(bytes.as_slice());
+    Some((FileDigests::of_with_whole(&bytes, any, need_whole), bytes_hash))
 }
 
 /// The digests of the file at `file` now, `None` when it can't be read. `component.links` asks
 /// each time a tab is shown, so a file is read again only when its time or size changed since;
 /// the browser build keeps no times and reads it each time.
-fn file_digests(file: &Path, own: Option<&str>, any: bool) -> Option<FileDigests> {
+fn file_digests(file: &Path, own: Option<&str>, any: bool, need_whole: bool) -> Option<FileDigests> {
     let file = absolute(file);
-    let (generation, stamp) = match lookup_cached_sha256(&file, own, any)? {
+    let (generation, stamp) = match lookup_cached_sha256(&file, own, any, need_whole)? {
         DigestLookup::Hit(known) => return Some(known),
         DigestLookup::Miss { generation, stamp } => (generation, stamp),
     };
-    let digests = compute_file_sha256(&file, own, any)?;
-    store_cached_sha256(file, any, generation, stamp, &digests);
+    let (digests, bytes_hash) = compute_file_sha256(&file, own, any, need_whole)?;
+    if let Some(stamp) = stamp {
+        store_cached_entry(file, any, generation, DigestEntry { stamp, bytes_hash, digests: digests.clone(), link_paths: None });
+    }
     Some(digests)
 }
 
 /// What a link made from the file at `file` now keeps as its digest, `None` when it can't be read.
 pub(super) fn file_sha256(file: &Path, own: Option<&str>, any: bool) -> Option<String> {
-    file_digests(file, own, any).map(|d| d.current().to_string())
+    file_digests(file, own, any, false).map(|d| d.current().to_string())
 }
 
 /// The digest of the file at `file` now in the version `kept` was saved with, to compare with it.
 pub(super) fn file_sha256_against(file: &Path, own: Option<&str>, any: bool, kept: &str) -> Option<String> {
-    file_digests(file, own, any).map(|d| d.against(kept).to_string())
+    let need_whole = !kept.starts_with(CONTENT_DIGEST_PREFIX);
+    file_digests(file, own, any, need_whole).and_then(|d| d.against(kept).map(str::to_string))
 }
 
 #[cfg(test)]
 static FILE_DIGEST_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn clear_file_digests() {
-    if let Ok(mut digests) = DIGESTS.lock() {
-        digests.0 = digests.0.wrapping_add(1);
-        digests.1.clear();
+    if let Ok(mut cache) = digests_cache().lock() {
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.entries.clear();
     }
 }
 
@@ -2220,7 +2484,7 @@ fn evaluate_parsed_design(
     let path = file.map(|f| f.display().to_string());
     let outside = READING.with(|reading| reading.borrow().outside);
     let design_name = doc.name.clone();
-    let (mut part, nested_repairs) = Session::opened_at_validating_with_repairs(doc, saved.as_ref(), path.as_deref(), validation);
+    let (mut part, nested_repairs) = Session::opened_at_validating_with_repairs_no_provenance(doc, saved.as_ref(), path.as_deref(), validation);
     load_warnings.extend(nested_repairs.into_iter().map(|note| format!("{design_name}: {note}")));
     if READING.with(|reading| reading.borrow().outside) != outside {
         // Part of the design would pass for the whole of it.
@@ -2490,6 +2754,9 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                     .flatten()
                     .flat_map(|normal| [normal.x, normal.y, normal.z])
                     .collect(),
+                // The placed body's diagonals name the same vertices as its triangles, so the
+                // link keeps them and the copy draws the same edges (#26924).
+                fan_diagonals: body.body.fan_diagonals().unwrap_or_default().iter().flat_map(|d| d.iter().copied()).collect(),
             };
             Some((body, mesh))
         })
@@ -3446,8 +3713,9 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                 // reading: a design changed since the link last read it would change every other
                 // occurrence of it too, which only Update Links does.
                 let file = resolve(s.path.as_deref(), &link.path);
-                let now = FileDigests::of(&read_link(&file, s.path.as_deref(), false)?, false);
-                if link.file_sha256.as_deref().is_some_and(|kept| !now.matches(kept)) {
+                let bytes = read_link(&file, s.path.as_deref(), false)?;
+                let now = FileDigests::of(&bytes, false);
+                if link.file_sha256.as_deref().is_some_and(|kept| !now.matches_with_bytes(kept, &bytes)) {
                     return Err(bad(
                         cmd,
                         "the linked design has changed since this design last read it: Update Links (component.update_links) first, then insert the flexible occurrence",
@@ -4173,30 +4441,34 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
-    // Phase 2A: deduplicate and read/hash unique non-importer files in parallel.
-    let mut file_jobs: Vec<((PathBuf, Option<std::ffi::OsString>), PathBuf)> = Vec::new();
-    let mut seen_files = std::collections::HashSet::new();
+    // Phase 2A: deduplicate and read/hash/cycle-check unique non-importer files in parallel.
+    struct FileReadJob {
+        key: FileReadKey,
+        file: PathBuf,
+        need_whole: bool,
+    }
+    let mut file_jobs: Vec<FileReadJob> = Vec::new();
+    let mut seen_files: std::collections::HashMap<FileReadKey, usize> = std::collections::HashMap::new();
     for target in &targets {
-        if let TargetLink::Native { file, canonical, .. } = target {
+        if let TargetLink::Native { file, canonical, link, .. } = target {
             let key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
-            if seen_files.insert(key.clone()) {
-                file_jobs.push((key, file.clone()));
+            let need_whole = link.file_sha256.as_deref().is_some_and(|k| !k.starts_with(CONTENT_DIGEST_PREFIX));
+            if let Some(&idx) = seen_files.get(&key) {
+                if let Some(job) = file_jobs.get_mut(idx) {
+                    job.need_whole |= need_whole;
+                }
+            } else {
+                seen_files.insert(key.clone(), file_jobs.len());
+                file_jobs.push(FileReadJob { key, file: file.clone(), need_whole });
             }
         }
     }
-    let read_results = map_link_work(&file_jobs, |(_, file)| {
-        // A design's links must not lead back to this design: the link then keeps its bodies.
-        let bytes = read_link_checked(file, own.as_deref()).map_err(link_failure)?;
-        let sha256 = FileDigests::of(&bytes, false);
-        let bytes_hash = digest(bytes.as_slice());
-        Ok::<_, (String, Option<Vec<String>>)>((std::sync::Arc::new(bytes), sha256, bytes_hash))
-    });
-    type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests, u64), (String, Option<Vec<String>>)>;
-    let mut file_reads: std::collections::HashMap<(PathBuf, Option<std::ffi::OsString>), FileReadResult> =
-        std::collections::HashMap::with_capacity(file_jobs.len());
-    for ((key, _), result) in file_jobs.into_iter().zip(read_results) {
+    let cycle_cache = CycleWalkCache::default();
+    let read_results = map_link_work(&file_jobs, |job| read_and_inspect_native_link(&job.file, own.as_deref(), job.need_whole, &cycle_cache));
+    let mut file_reads: std::collections::HashMap<FileReadKey, FileReadResult> = std::collections::HashMap::with_capacity(file_jobs.len());
+    for (job, result) in file_jobs.into_iter().zip(read_results) {
         let entry = result.unwrap_or_else(|| Err(("linked file read failed".to_string(), None)));
-        file_reads.insert(key, entry);
+        file_reads.insert(job.key, entry);
     }
 
     // Phase 2B: check per-link `unchanged_read` cache and deduplicate unique sources that need evaluation.
@@ -4213,7 +4485,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         // has not recorded the properties it inherited (made before they were) is read again too.
         let keep = tree::Keep::of(link.tree.as_ref());
         let structured = keep.structure();
-        let same_bytes = link.file_sha256.as_deref().is_some_and(|kept| sha256.matches(kept));
+        let same_bytes = link.file_sha256.as_deref().is_some_and(|kept| sha256.matches_with_bytes(kept, bytes));
         let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some()));
         let kept_faces = s.doc.feature(link.feature).filter(|_| cacheable && (!structured || same_bytes)).map(|f| digest(f.link_faces.as_slice()));
         if let Some(known) = kept_faces.and_then(|faces| {
@@ -6336,37 +6608,66 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
     }
 
     // Deduplicate SHA-256 checks per unique resolved `(absolute_path, any)` and hash uncached files in parallel.
-    let mut seen_digests = std::collections::HashSet::new();
-    let mut digests_map: std::collections::HashMap<(PathBuf, bool), Option<FileDigests>> = std::collections::HashMap::new();
-    let mut uncached: Vec<(PathBuf, bool, u64, Option<(std::time::SystemTime, u64)>)> = Vec::new();
+    let mut need_whole_map: std::collections::HashMap<(PathBuf, bool), bool> = std::collections::HashMap::new();
+    let mut digest_keys: Vec<(PathBuf, bool)> = Vec::new();
     for entry in &entries {
         let ListEntry::LookUp { shown, abs, any, kept_sha256, .. } = entry else { continue };
         if kept_sha256.is_none() || statuses.get(shown).is_none_or(|(found, _)| *found != Some(true)) {
             continue;
         }
-        if !seen_digests.insert((abs.clone(), *any)) {
-            continue;
+        let needs = kept_sha256.as_deref().is_some_and(|k| !k.starts_with(CONTENT_DIGEST_PREFIX));
+        let key = (abs.clone(), *any);
+        match need_whole_map.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut existing) => {
+                *existing.get_mut() |= needs;
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(needs);
+                digest_keys.push(key);
+            }
         }
-        match lookup_cached_sha256(abs, own, *any) {
+    }
+    struct UncachedDigest {
+        abs: PathBuf,
+        any: bool,
+        need_whole: bool,
+        generation: u64,
+        stamp: Option<(std::time::SystemTime, u64)>,
+    }
+    let mut digests_map: std::collections::HashMap<(PathBuf, bool), Option<FileDigests>> = std::collections::HashMap::new();
+    let mut uncached: Vec<UncachedDigest> = Vec::new();
+    for (abs, any) in digest_keys {
+        let need_whole = need_whole_map.get(&(abs.clone(), any)).copied().unwrap_or(false);
+        match lookup_cached_sha256(&abs, own, any, need_whole) {
             Some(DigestLookup::Hit(known)) => {
-                digests_map.insert((abs.clone(), *any), Some(known));
+                digests_map.insert((abs, any), Some(known));
             }
             Some(DigestLookup::Miss { generation, stamp }) => {
-                uncached.push((abs.clone(), *any, generation, stamp));
+                uncached.push(UncachedDigest { abs, any, need_whole, generation, stamp });
             }
             None => {
-                digests_map.insert((abs.clone(), *any), None);
+                digests_map.insert((abs, any), None);
             }
         }
     }
     if !uncached.is_empty() {
-        let computed = map_link_work(&uncached, |(abs, any, _, _)| compute_file_sha256(abs, own, *any));
-        for ((abs, any, generation, stamp), digest) in uncached.into_iter().zip(computed) {
-            let digest = digest.flatten();
-            if let Some(d) = &digest {
-                store_cached_sha256(abs.clone(), any, generation, stamp, d);
-            }
-            digests_map.insert((abs, any), digest);
+        let computed = map_link_work(&uncached, |item| compute_file_sha256(&item.abs, own, item.any, item.need_whole));
+        for (item, outcome) in uncached.into_iter().zip(computed) {
+            let digest = match outcome.flatten() {
+                Some((d, bytes_hash)) => {
+                    if let Some(stamp) = item.stamp {
+                        store_cached_entry(
+                            item.abs.clone(),
+                            item.any,
+                            item.generation,
+                            DigestEntry { stamp, bytes_hash, digests: d.clone(), link_paths: None },
+                        );
+                    }
+                    Some(d)
+                }
+                None => None,
+            };
+            digests_map.insert((item.abs, item.any), digest);
         }
     }
 
@@ -6438,7 +6739,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                 let current = kept_sha256
                     .as_ref()
                     .filter(|_| found == Some(true))
-                    .and_then(|kept| digests_map.get(&(abs, any)).cloned().flatten().map(|d| d.against(kept).to_string()));
+                    .and_then(|kept| digests_map.get(&(abs, any)).cloned().flatten().and_then(|d| d.against(kept).map(str::to_string)));
                 let changed = current.as_ref().zip(kept_sha256.as_ref()).map(|(now, kept)| now != kept);
                 // A link opened without its bodies has read nothing of its file yet.
                 let changed = if found == Some(true) && is_left_out { Some(true) } else { changed };
@@ -10274,6 +10575,467 @@ mod tests {
         let ok = run(&mut s, "component.link_mode", json!({"component": comp, "structure": true}));
         assert_eq!(ok["subcomponents"], 1);
         assert!(s.doc.links[&comp].tree.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lru_cache_eviction_and_over_256_entry_hits_for_digests_and_reads() {
+        // Verify exact O(1) LRU eviction and promotion on a small bounded cache.
+        let mut small = LruCache::new(2);
+        small.insert("a".to_string(), 1usize);
+        small.insert("b".to_string(), 2usize);
+        assert_eq!(small.peek(&"a".to_string()), Some(&1)); // peek must not promote "a"
+        small.insert("c".to_string(), 3usize);
+        assert_eq!(small.peek(&"a".to_string()), None, "peek did not promote oldest entry");
+        assert_eq!(small.get(&"b".to_string()), Some(&2)); // get promotes "b" over "c"
+        small.insert("d".to_string(), 4usize);
+        assert_eq!(small.peek(&"c".to_string()), None, "LRU entry c evicted after promoting b");
+        assert_eq!(small.peek(&"b".to_string()), Some(&2));
+        assert_eq!(small.peek(&"d".to_string()), Some(&4));
+        assert_eq!(small.len(), 2);
+
+        // Verify capacity-1 edge case and in-place value update.
+        let mut one = LruCache::new(1);
+        one.insert(1usize, 10usize);
+        one.insert(1usize, 20usize);
+        assert_eq!(one.get(&1usize), Some(&20));
+        one.insert(2usize, 30usize);
+        assert_eq!(one.peek(&1usize), None);
+        assert_eq!(one.get(&2usize), Some(&30));
+
+        // Verify READS stays bounded at 256 entries with O(1) LRU eviction while DIGESTS keeps >= 2048 entries.
+        const { assert!(READS_SIZE == 256 && DIGESTS_SIZE >= 2048) };
+        let dir = std::env::temp_dir().join(format!("solidcraft-lru-over-256-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry_count = 320usize;
+
+        // Deterministic capacity-256 O(1) LRU eviction and promotion check.
+        let mut bounded = LruCache::new(READS_SIZE);
+        for i in 0..entry_count {
+            bounded.insert(i, i);
+        }
+        assert_eq!(bounded.len(), READS_SIZE);
+        let oldest_kept = entry_count - READS_SIZE;
+        assert_eq!(bounded.peek(&0), None, "entries older than READS_SIZE must be evicted");
+        assert_eq!(bounded.get(&oldest_kept), Some(&oldest_kept), "promote oldest surviving entry");
+        bounded.insert(entry_count, entry_count);
+        assert_eq!(bounded.peek(&oldest_kept), Some(&oldest_kept), "promoted entry must survive eviction");
+        assert_eq!(bounded.peek(&(oldest_kept + 1)), None, "next LRU entry must be evicted");
+
+        let step_kind = FeatureKind::Import {
+            file: "part.step".into(),
+            step: "ISO-10303-21;\nEND-ISO-10303-21;".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        let step_digest = import_source_digest("ISO-10303-21;\nEND-ISO-10303-21;", None);
+        let empty_faces = digest::<[Vec<String>]>(&[]);
+        for i in 0..entry_count {
+            let p = dir.join(format!("read_{i}.sc"));
+            remember_read_parts(
+                &p,
+                None,
+                None,
+                StepImportMode::default(),
+                i as u64 + 1,
+                &step_kind,
+                &[format!("Body{i}")],
+                &[],
+                &[],
+                &[],
+                &[],
+                &solidcraft_doc::Metadata::default(),
+                &[],
+            );
+        }
+        // Entry 0 (oldest of 320 > READS_SIZE) must be evicted; newest entry must hit READS.
+        let first_read = dir.join("read_0.sc");
+        let last_read = dir.join(format!("read_{}.sc", entry_count - 1));
+        assert!(!read_was_remembered(&first_read, None, None, StepImportMode::default(), 1), "entry 0 must be evicted beyond READS_SIZE=256");
+        assert!(read_was_remembered(&last_read, None, None, StepImportMode::default(), entry_count as u64));
+        assert!(
+            unchanged_read(&last_read, None, None, StepImportMode::default(), entry_count as u64, step_digest, empty_faces, &[]).is_some(),
+            "newest entry must hit READS"
+        );
+
+        // Exercise DIGESTS >256 entries + lazy whole-file SHA-256 + Phase 2A population.
+        let sample = dir.join("sample.sc");
+        save_box(&sample, 10.0);
+        let sample_bytes = std::fs::read(&sample).unwrap();
+        let lazy = FileDigests::of(&sample_bytes, false);
+        assert!(lazy.current().starts_with(CONTENT_DIGEST_PREFIX));
+        assert!(!lazy.has_whole(), "modern design digest must defer whole-file SHA-256");
+        let legacy_digest = DesignLink::file_digest(&sample_bytes);
+        assert!(lazy.matches_with_bytes(lazy.current(), &sample_bytes));
+        assert!(lazy.matches_with_bytes(&legacy_digest, &sample_bytes));
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_file_digests();
+        let generation = digests_cache().lock().unwrap().generation;
+        let fake_stamp = (std::time::UNIX_EPOCH, 1234u64);
+        for i in 0..entry_count {
+            let p = absolute(&dir.join(format!("digest_{i}.sc")));
+            store_cached_entry(
+                p,
+                false,
+                generation,
+                DigestEntry { stamp: fake_stamp, bytes_hash: i as u64, digests: lazy.clone(), link_paths: Some(Vec::new()) },
+            );
+        }
+        {
+            let mut cache = digests_cache().lock().unwrap();
+            assert!(cache.entries.len() >= entry_count);
+            let first_key = (absolute(&dir.join("digest_0.sc")), false);
+            assert!(cache.entries.get(&first_key).is_some(), "entry 0 must remain cached in DIGESTS beyond 256 entries");
+        }
+
+        // Verify Phase 2A populates DIGESTS and a following `component.links` performs 0 uncached hashes,
+        // while a legacy digest comparison upgrades the cached entry with `whole`.
+        clear_file_digests();
+        let mut host = Session::default();
+        run(&mut host, "component.insert_design", json!({"path": &sample, "name": "Part"}));
+        clear_file_digests();
+        run(&mut host, "component.update_links", json!({}));
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let listed = run(&mut host, "component.links", json!({}));
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "Phase 2A should warm DIGESTS for component.links: {listed}");
+        assert_eq!(file_sha256_against(&sample, None, false, &legacy_digest).as_deref(), Some(legacy_digest.as_str()));
+        drop(_digest_guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_link_inspection_is_not_cached_as_empty_and_retries_cycle_check() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-failed-inspect-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_file_digests();
+
+        // 1. A corrupt `.sc` file whose inspection fails must NOT be cached as known-empty `link_paths`.
+        let corrupt = dir.join("corrupt.sc");
+        std::fs::write(&corrupt, b"{not a valid design").unwrap();
+        let cycle_cache = CycleWalkCache::default();
+        let _ = read_and_inspect_native_link(&corrupt, None, false, &cycle_cache).unwrap();
+        {
+            let cache = digests_cache().lock().unwrap();
+            let entry = cache.entries.peek(&(absolute(&corrupt), false));
+            assert!(entry.is_none_or(|e| e.link_paths.is_none()), "failed inspection must never cache link_paths");
+        }
+
+        // 2. When DIGESTS holds an entry with `link_paths: None` (e.g. from `file_digests` or a
+        // prior failed inspection), `read_and_inspect_native_link` must re-parse link paths and
+        // still catch a cycle back to `root.sc`.
+        let root = dir.join("root.sc");
+        let part = dir.join("part.sc");
+        let mut root_doc = Document::new("Root");
+        root_doc.links.insert(1, DesignLink { path: "part.sc".into(), ..Default::default() });
+        std::fs::write(&root, solidcraft_io::write_design_container(&root_doc).unwrap()).unwrap();
+        let mut part_doc = Document::new("Part");
+        part_doc.links.insert(1, DesignLink { path: "root.sc".into(), ..Default::default() });
+        std::fs::write(&part, solidcraft_io::write_design_container(&part_doc).unwrap()).unwrap();
+
+        let root_str = root.to_string_lossy().into_owned();
+        let part_abs = absolute(&part);
+        let part_bytes = std::fs::read(&part).unwrap();
+        let part_hash = digest(part_bytes.as_slice());
+
+        assert!(file_digests(&part, Some(&root_str), false, false).is_some());
+        {
+            let cache = digests_cache().lock().unwrap();
+            let entry = cache.entries.peek(&(part_abs.clone(), false)).unwrap();
+            assert!(entry.link_paths.is_none());
+        }
+        let err = read_and_inspect_native_link(&part, Some(&root_str), false, &CycleWalkCache::default()).unwrap_err();
+        assert!(err.1.is_some(), "expected LinkCycle after re-parsing uncached link_paths, got {err:?}");
+        {
+            let cache = digests_cache().lock().unwrap();
+            let entry = cache.entries.peek(&(part_abs.clone(), false)).unwrap();
+            assert_eq!(entry.link_paths.as_deref(), Some(&["root.sc".to_string()][..]));
+        }
+
+        // 3. Mismatched pre-read generation or stamp must prevent publishing to DIGESTS.
+        let current_gen = digests_cache().lock().unwrap().generation;
+        let current_stamp = solidcraft_io::vfs::design_path_stamp(&part_abs.to_string_lossy(), Some(&root_str));
+        assert!(current_stamp.is_some());
+        assert!(matches!(
+            lookup_cached_for_bytes(&part_abs, Some(&root_str), false, part_hash, false, Some(current_gen.wrapping_sub(1)), current_stamp),
+            Some(DigestBytesLookup::Miss { stamp: None, .. })
+        ));
+        assert!(matches!(
+            lookup_cached_for_bytes(&part_abs, Some(&root_str), false, part_hash, false, Some(current_gen), Some((std::time::UNIX_EPOCH, 0))),
+            Some(DigestBytesLookup::Miss { stamp: None, .. })
+        ));
+
+        drop(_digest_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_whole_file_digest_uses_read_buffer_without_second_disk_read() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-legacy-digest-buffer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part = dir.join("part.sc");
+        let asm = dir.join("asm.sc");
+        save_box(&part, 10.0);
+        let part_bytes = std::fs::read(&part).unwrap();
+        let legacy_digest = DesignLink::file_digest(&part_bytes);
+        assert!(!legacy_digest.starts_with(CONTENT_DIGEST_PREFIX));
+
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": &part, "name": "Part0"}));
+        run(&mut s, "component.insert_design", json!({"path": &part, "name": "Part1", "translate": [40, 0, 0]}));
+        for link in s.doc_mut().links.values_mut() {
+            link.file_sha256 = Some(legacy_digest.clone());
+        }
+        run(&mut s, "file.save", json!({"path": &asm, "linked_bodies": false}));
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. Opening a design with left-out bodies and legacy whole-file digests must compare
+        // against the original read buffer without falling back to `file_sha256_against`.
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": &asm}));
+        assert_eq!(reply["errors"], 0, "{reply}");
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "left-out open must not re-read disk for legacy digests");
+        let changed_warnings = reply["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w.as_str().is_some_and(|text| text.contains("changed since this design was saved")))
+            .count();
+        assert_eq!(changed_warnings, 0, "matching legacy digest should not warn as changed: {reply}");
+
+        // 2. `update_links` Phase 2A with a legacy whole-file digest must compute `whole` from the
+        // buffer it already read (0 `FILE_HASH_COMPUTED`) and warm `DIGESTS` with `whole: Some`.
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let updated = run(&mut opened, "component.update_links", json!({}));
+        assert_eq!(updated["failed"], json!([]), "{updated}");
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "update_links must not re-read disk for legacy digests");
+        assert_eq!(file_sha256_against(&part, None, false, &legacy_digest).as_deref(), Some(legacy_digest.as_str()));
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "Phase 2A should warm DIGESTS with whole-file SHA-256");
+
+        drop(_digest_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_cycle_walk_cache_parity_on_diamond_and_cyclic_graphs() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-cycle-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_links_doc = |path: &Path, links: &[&str]| {
+            let mut doc = Document::new("Node");
+            for (idx, link) in links.iter().enumerate() {
+                doc.links.insert(idx as u64 + 1, DesignLink { path: (*link).to_string(), ..Default::default() });
+            }
+            std::fs::write(path, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        };
+
+        // 1. Acyclic diamond DAG: top -> sub_0..sub_7 -> mid -> (leaf_0, leaf_1, missing.sc).
+        let top = dir.join("top.sc");
+        let leaf0 = dir.join("leaf_0.sc");
+        let leaf1 = dir.join("leaf_1.sc");
+        let mid = dir.join("mid.sc");
+        write_links_doc(&leaf0, &[]);
+        write_links_doc(&leaf1, &[]);
+        write_links_doc(&mid, &["leaf_0.sc", "leaf_1.sc", "missing.sc"]);
+        let subs: Vec<PathBuf> = (0..8usize)
+            .map(|i| {
+                let p = dir.join(format!("sub_{i}.sc"));
+                write_links_doc(&p, &["mid.sc"]);
+                p
+            })
+            .collect();
+        let sub_names: Vec<String> = (0..8usize).map(|i| format!("sub_{i}.sc")).collect();
+        let sub_refs: Vec<&str> = sub_names.iter().map(String::as_str).collect();
+        write_links_doc(&top, &sub_refs);
+        let root = top.to_string_lossy().into_owned();
+
+        let cache = CycleWalkCache::default();
+        for sub in &subs {
+            let paths = vec!["mid.sc".to_string()];
+            let expected = check_component_cycles(Some(&root), sub, paths.clone()).unwrap();
+            let actual = check_component_cycles_cached(Some(&root), sub, paths, &cache).unwrap();
+            assert_eq!(actual, expected);
+            assert!(actual);
+        }
+        // Only mid.sc, leaf_0.sc, leaf_1.sc, and missing.sc should be touched once across all 8 walks.
+        assert!(cache.disk_reads() <= 4, "expected diamond descendants to be read once, got {} disk reads", cache.disk_reads());
+
+        // 2. Cyclic diamond: mid.sc links back to top.sc -> every sub_k must report the exact same cycle.
+        write_links_doc(&mid, &["leaf_0.sc", "top.sc"]);
+        let cyclic_cache = CycleWalkCache::default();
+        for sub in &subs {
+            let paths = vec!["mid.sc".to_string()];
+            let expected = check_component_cycles(Some(&root), sub, paths.clone()).unwrap_err();
+            let actual = check_component_cycles_cached(Some(&root), sub, paths, &cyclic_cache).unwrap_err();
+            assert_eq!(actual.to_string(), expected.to_string());
+            match (&actual, &expected) {
+                (EngineError::LinkCycle { paths: a }, EngineError::LinkCycle { paths: e }) => assert_eq!(a, e),
+                _ => panic!("expected LinkCycle, got {actual:?} vs {expected:?}"),
+            }
+        }
+        // `mid.sc` and `leaf_0.sc` read at most once from disk even across 8 cyclic walks.
+        assert!(cyclic_cache.disk_reads() <= 2, "expected cyclic diamond reads <= 2, got {}", cyclic_cache.disk_reads());
+
+        // 3. Internal cycle with escape to root: a -> (b, top), b -> a.
+        // Walking sub_a -> a -> b must NOT poison `b` as safe before `a` discovers `top`, so a
+        // sibling walk `sub_b -> b` must still catch the cycle `top -> sub_b -> b -> a -> top`.
+        let node_a = dir.join("node_a.sc");
+        let node_b = dir.join("node_b.sc");
+        let sub_a = dir.join("sub_a.sc");
+        let sub_b = dir.join("sub_b.sc");
+        write_links_doc(&node_a, &["node_b.sc", "top.sc"]);
+        write_links_doc(&node_b, &["node_a.sc"]);
+        write_links_doc(&sub_a, &["node_a.sc"]);
+        write_links_doc(&sub_b, &["node_b.sc"]);
+
+        let escape_cache = CycleWalkCache::default();
+        for (sub, first) in [(&sub_a, "node_a.sc"), (&sub_b, "node_b.sc")] {
+            let paths = vec![first.to_string()];
+            let expected = check_component_cycles(Some(&root), sub, paths.clone()).unwrap_err();
+            let actual = check_component_cycles_cached(Some(&root), sub, paths, &escape_cache).unwrap_err();
+            match (&actual, &expected) {
+                (EngineError::LinkCycle { paths: a }, EngineError::LinkCycle { paths: e }) => assert_eq!(a, e),
+                _ => panic!("expected LinkCycle for {sub:?}, got {actual:?} vs {expected:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "manual A/B benchmark for #27254 single-pass ZIP inspection and shared cycle cache"]
+    fn bench_update_links_single_pass_zip_ab() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-bench-27254-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a realistic diamond assembly: 16 top-level sub-assemblies sharing a 12-part
+        // library sub-assembly, each `.sc` carrying an authoritative STEP payload blob.
+        let step_payload: String = (0..1500usize).map(|i| format!("#{i}=CARTESIAN_POINT('',({i}.0,0.0,0.0));\n")).collect();
+        let write_payload_doc = |path: &Path, name: &str, links: &[String]| {
+            let mut doc = Document::new(name);
+            doc.add_feature(
+                FeatureKind::Import {
+                    file: format!("{name}.step"),
+                    step: step_payload.clone().into(),
+                    components: Vec::new(),
+                    skip: Vec::new(),
+                    records: None,
+                    body_index: None,
+                },
+                None,
+            )
+            .unwrap();
+            for (idx, link) in links.iter().enumerate() {
+                doc.links.insert(idx as u64 + 1, DesignLink { path: link.clone(), ..Default::default() });
+            }
+            std::fs::write(path, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        };
+
+        let mut leaf_names = Vec::new();
+        for i in 0..12usize {
+            let name = format!("lib_leaf_{i}.sc");
+            write_payload_doc(&dir.join(&name), &format!("LibLeaf{i}"), &[]);
+            leaf_names.push(name);
+        }
+        let lib_mid = dir.join("lib_mid.sc");
+        write_payload_doc(&lib_mid, "LibMid", &leaf_names);
+
+        let mut subs = Vec::new();
+        let mut sub_names = Vec::new();
+        for i in 0..16usize {
+            let name = format!("sub_{i}.sc");
+            let path = dir.join(&name);
+            write_payload_doc(&path, &format!("Sub{i}"), &["lib_mid.sc".to_string()]);
+            subs.push(path);
+            sub_names.push(name);
+        }
+        let top = dir.join("top.sc");
+        write_payload_doc(&top, "Top", &sub_names);
+        let root = top.to_string_lossy().into_owned();
+
+        // Baseline (BEFORE): per-file multi-pass ZIP inspection (read_design_link_paths_bytes +
+        // uncached check_component_cycles + design_content_sha256 + eager DesignLink::file_digest).
+        let run_before = || -> Vec<(String, u64)> {
+            subs.iter()
+                .map(|sub| {
+                    let bytes = read_link(sub, Some(&root), false).unwrap();
+                    let _ = check_link_candidate(sub, Some(&root), &bytes).unwrap();
+                    let content = content_fingerprint(&bytes);
+                    let whole = DesignLink::file_digest(&bytes);
+                    let current = content.unwrap_or(whole);
+                    (current, digest(bytes.as_slice()))
+                })
+                .collect()
+        };
+
+        // Optimized (AFTER): single-pass inspect_design_links_and_content_sha256 + lazy
+        // FileDigests (no whole-file SHA-256) + shared CycleWalkCache (cold DIGESTS each round so
+        // this directly isolates the single-pass ZIP + lazy whole + shared cycle-walk speedup).
+        let run_after_cold = || -> Vec<(String, u64)> {
+            let cycle_cache = CycleWalkCache::default();
+            subs.iter()
+                .map(|sub| {
+                    let bytes = read_link(sub, Some(&root), false).unwrap();
+                    let (paths_res, content_res) = solidcraft_io::inspect_design_links_and_content_sha256(&bytes);
+                    if let Ok(paths) = paths_res {
+                        let _ = check_component_cycles_cached(Some(&root), sub, paths, &cycle_cache).unwrap();
+                    }
+                    let content = content_res.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}"));
+                    let digests = FileDigests::from_content_and_bytes(content, &bytes, false);
+                    (digests.current().to_string(), digest(bytes.as_slice()))
+                })
+                .collect()
+        };
+
+        // Parity check before timing.
+        let expected = run_before();
+        let actual = run_after_cold();
+        assert_eq!(actual, expected, "single-pass + shared cycle cache must match multi-pass baseline bit-for-bit");
+
+        let mut before_times = Vec::new();
+        let mut after_times = Vec::new();
+        let rounds = 9usize;
+        for round in 0usize..rounds {
+            if round.is_multiple_of(2usize) {
+                let t0 = std::time::Instant::now();
+                let b = std::hint::black_box(run_before());
+                before_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                let t1 = std::time::Instant::now();
+                let a = std::hint::black_box(run_after_cold());
+                after_times.push(t1.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(a, b);
+            } else {
+                let t1 = std::time::Instant::now();
+                let a = std::hint::black_box(run_after_cold());
+                after_times.push(t1.elapsed().as_secs_f64() * 1000.0);
+                let t0 = std::time::Instant::now();
+                let b = std::hint::black_box(run_before());
+                before_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(a, b);
+            }
+        }
+        before_times.sort_by(f64::total_cmp);
+        after_times.sort_by(f64::total_cmp);
+        let before_ms = before_times[rounds / 2];
+        let after_ms = after_times[rounds / 2];
+        let speedup = before_ms / after_ms.max(1e-9);
+        eprintln!("bench_update_links_single_pass_zip_ab: before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.2}x");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

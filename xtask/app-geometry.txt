@@ -741,7 +741,6 @@ crates/geom/src/mesh.rs:Mesh::circular_rim cross,dot,normalized,tangent_chain
 crates/geom/src/mesh.rs:Mesh::crease_corner_normals cross,dot,normalized,triangles
 crates/geom/src/mesh.rs:Mesh::crosses_except triangles
 crates/geom/src/mesh.rs:Mesh::inside_index cross,dot,triangles
-crates/geom/src/mesh.rs:Mesh::mass_properties cross,dot,triangles
 crates/geom/src/mesh.rs:Mesh::measure cross,dot,triangles
 crates/geom/src/mesh.rs:Mesh::ray_crossings triangles
 crates/geom/src/mesh.rs:Mesh::tangent_chain dot,normalized
