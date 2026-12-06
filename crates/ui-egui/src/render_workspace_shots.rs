@@ -45,6 +45,7 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
     let queue_label = tr!("render.batch_status", running = &queue.running.to_string(), waiting = &queue.waiting.to_string());
     let (mut hide, mut start, mut save, mut chosen, mut size) = (false, false, false, None, None);
     let mut pause = None;
+    let mut render_all = false;
     let mut visible = Vec::new();
     let controls = |ui: &mut egui::Ui| {
         if inline {
@@ -54,12 +55,26 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
         }
         let response = ui_kit::completion_text(ui, &queue_label, false);
         crate::scenario::publish_rect("render:shots:queue", response.rect);
-        let response = ui_kit::icon_label_action(ui, tr!(app, "render.image_start"), Some("play"), ready.is_ok(), true);
+        let response = ui_kit::icon_label_action(ui, tr!(app, "render.children.render_shot"), Some("play"), ready.is_ok(), true);
         let response = if let Err(reason) = &ready { response.backing_on_disabled_hover_text(reason) } else { response };
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         crate::scenario::publish_target("render:shots:render", response.rect);
         start = response.clicked();
         pause = super::ribbon::pause_control(app, ui);
+        let batch = ui_kit::compact_dropdown_menu(ui, "render_shots_actions", "⋯", |ui| {
+            let ready = super::job_ready(app, "render.batch");
+            let action = ui_kit::button(ui, tr!(app, "render.shots_render_all"), ui_kit::Button::Enabled(ready.is_ok()));
+            crate::scenario::publish_target("render:shots:render-all", action.rect);
+            render_all = action.clicked();
+            if let Err(reason) = ready {
+                action.backing_on_disabled_hover_text(reason);
+            }
+        });
+        let actions = tr!(app, "render.shots_actions");
+        batch.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), actions));
+        let batch = batch.backing_on_hover_text(actions);
+        crate::panel_runtime::register_content_focus(ui.ctx(), &batch);
+        crate::scenario::publish_target("render:shots:actions", batch.rect);
         let response = ui_kit::compact_dropdown_menu(ui, "render_shots_size", &size_label, |ui| {
             for (label, width, height) in SIZE_PRESETS {
                 let text = format!("{label} · {width} × {height}");
@@ -80,7 +95,14 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
         crate::scenario::publish_rect("render:shots:status", response.rect);
     };
     let choices = |ui: &mut egui::Ui| {
-        let response = ui.add_enabled_ui(super::setups::snapshot(app).is_ok(), |ui| ui_kit::add_choice(ui, tr!(app, "render.shots_save"))).inner;
+        let label = tr!(app, "render.shots_new");
+        let enabled = super::setups::snapshot(app).is_ok();
+        let width = ui.available_width().min(ui.clip_rect().right() - ui.cursor().left());
+        let response = if ui_kit::icon_label_width(ui, label, Some("plus"), false) > width {
+            ui.add_enabled_ui(enabled, |ui| ui_kit::add_choice(ui, label)).inner
+        } else {
+            ui_kit::icon_label_action(ui, label, Some("plus"), enabled, false)
+        };
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         crate::scenario::publish_target("render:shots:save", response.rect);
         save = response.clicked();
@@ -137,6 +159,9 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
         && let Err(error) = super::ribbon::perform_pause(app, paused)
     {
         app.set_status(error, true);
+    }
+    if render_all {
+        app.start("render.batch");
     }
     if save {
         app.start("render.settings.set");

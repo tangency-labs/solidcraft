@@ -8723,6 +8723,25 @@ fn render_results_batch_fixture() -> Harness {
 }
 
 #[test]
+fn shots_overflow_render_all_uses_the_existing_batch_owner() {
+    let mut h = render_results_batch_fixture();
+    h.app.render_workspace.view.live_paused = true;
+    h.app.render_workspace.view.draft.width = 128;
+    h.app.render_workspace.view.draft.height = 128;
+    h.app.render_workspace.view.dirty = true;
+    h.frames(3);
+    assert!(crate::scenario::rect_of("render:shots:render").is_some());
+    assert!(crate::scenario::rect_of("render:shots:render-all").is_none());
+    assert!(h.app.session.render_queue_state().job.is_none());
+    h.step(&json!({"click":{"handle":"render:shots:actions"}})).unwrap();
+    assert!(h.app.session.render_queue_state().job.is_none(), "opening the menu must not render");
+    h.step(&json!({"click":{"handle":"render:shots:render-all"}})).unwrap();
+    let queue = h.app.session.render_queue_state();
+    assert_eq!((queue.running, queue.waiting), (1, 2));
+    assert!(queue.job.is_some());
+}
+
+#[test]
 fn output_section_all_shots_use_pointer_queue_actions_and_keep_saved_camera_policy() {
     let kind = "output";
     let target = "render:output:section-all-shots";
