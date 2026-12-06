@@ -4440,6 +4440,32 @@ fn views_drawn_beside_the_window_prepare_each_body_once() {
     assert_eq!(drawn(&mut s), [(1, 1), (0, 1)]);
 }
 
+/// After a change to the design, a section view cuts and prepares again only the bodies the change
+/// made anew: a body the change left as it was takes its earlier cut, the same cut body, so what was
+/// prepared of it is kept. The cuts are the same as cutting every body again.
+#[test]
+fn a_section_view_prepares_again_only_the_bodies_a_change_made_anew() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "A", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 30, 0], "body_name": "B", "operation": "new"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let section = add_full_section(&mut s, front, 10.0);
+    // Per view, the bodies it prepared.
+    let prepared = |s: &mut Session| -> std::collections::BTreeMap<u64, usize> {
+        extract(s, sheet).unwrap();
+        while let Some(job) = begin(s) {
+            assert!(finish(s, job.run()));
+        }
+        extract(s, sheet).unwrap().views.iter().filter_map(|view| view.stats.map(|stats| (view.view, stats.prepared))).collect()
+    };
+    assert_eq!(prepared(&mut s)[&section], 2, "the section prepares both cut bodies once");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "25 mm"}));
+    assert_eq!(prepared(&mut s)[&section], 1, "only the box the change made anew is cut and prepared again");
+    let d = s.drawing("test").unwrap().clone();
+    assert_eq!(bytes(&as_shown(&mut s, &d, sheet).unwrap().scene), bytes(&built(&s, sheet).scene), "the same as cutting every body again");
+}
+
 /// A command that reads a sheet the window has drawn draws no view again (#25781): it takes each
 /// view as its job drew it, and its scene is the built one, byte for byte. A view whose scale
 /// changed since is drawn for the read, and kept, so the next read draws none.
