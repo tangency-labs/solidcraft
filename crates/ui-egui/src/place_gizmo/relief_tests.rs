@@ -67,3 +67,20 @@ fn the_marker_moves_the_image_and_the_grip_turns_it() {
     h.settle();
     assert!(["90 deg", "-90 deg", "270 deg"].contains(&angle(&h).as_str()), "turned a quarter: {}", angle(&h));
 }
+
+/// A new relief hides its body on OK. Edited, its marker still drags across that body, which stays
+/// hidden in the design.
+#[test]
+fn the_marker_moves_an_edited_image_across_the_body_it_hid() {
+    let mut h = plate();
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none() && !h.app.session.body_visible("Plate"), "made, and its body hidden");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.settle();
+    h.step(&json!({"drag": [{"handle": "relief:position"}, {"world": [50, 30, 10]}], "steps": 12})).unwrap();
+    h.settle();
+    assert!(centre(&h).dist(Vec3::new(50.0, 30.0, 10.0)) < 0.5, "dragged across the face: {:?}", centre(&h));
+    assert!(!h.app.session.body_visible("Plate"));
+}

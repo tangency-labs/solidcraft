@@ -881,8 +881,9 @@ pub struct Dialog {
     pub error: Option<String>,
     /// Editing an existing feature (its id, and the timeline marker to restore afterwards).
     pub editing: Option<(u64, Option<usize>)>,
-    /// Hidden face-profile sources shown only for this editor's lifetime. Visibility itself is
-    /// unchanged, so OK, Cancel, failed apply and replacing the dialog cannot leak an override.
+    /// Hidden face-profile sources, and the body an edited image relief stands on, shown only for
+    /// this editor's lifetime. Visibility itself is unchanged, so OK, Cancel, failed apply and
+    /// replacing the dialog cannot leak an override.
     pub(crate) edit_source_bodies: Vec<String>,
     /// Values at the start of a face manipulator gesture, discarded when the drag ends.
     face_drag: Option<std::sync::Arc<transform_face::DragStart>>,
@@ -13394,6 +13395,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 _ => break,
             }
         }
+    }
+    // A relief hid the body it stands on (OK does, for a new one): its marker is dragged across
+    // that body, so it can be picked while the preview stands in for it.
+    if matches!(f.kind, FeatureKind::ImageRelief { .. })
+        && let Some(Sel::Face { body, .. }) = d.inputs.first().and_then(|i| i.items.first()).cloned()
+        && (!s.body_visible(&body) || s.display_opacity(&body) <= 0.0)
+    {
+        d.edit_source_bodies.push(body);
     }
     // The name the feature gave its body, if it gave one: shown in Body Name, kept on OK.
     if body_name_slot(&d.kind).is_some()
