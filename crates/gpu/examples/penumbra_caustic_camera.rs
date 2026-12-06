@@ -3,11 +3,15 @@
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_gpu::wavefront;
-use solidcraft_render::job::{CancelToken, CpuHost, ErrorCode, JobError, JobId};
+use solidcraft_render::job::{CpuHost, JobId};
+#[cfg(target_os = "linux")]
+use solidcraft_render::job::{CancelToken, ErrorCode, JobError};
 #[cfg(target_os = "linux")]
 #[path = "penumbra_caustic_camera/oidn_preview_backend.rs"]
 mod oidn_preview_backend;
-use std::{error::Error, fs, path::Path, sync::Arc, time::Duration};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::{error::Error, fs, sync::Arc, time::Duration};
 
 #[cfg(target_os = "linux")]
 fn write_preview_rgba(path: &Path, pixels: &[[f32; 4]]) -> std::io::Result<()> {
@@ -32,7 +36,7 @@ fn filter_if_useful(
     executable: &Path,
 ) -> solidcraft_render::job::Result<Vec<[f32; 4]>> {
     cancel.check()?;
-    if !preview.has_resolvable_rgb_variation() { return Ok(preview.master().to_vec()); }
+    if !matte_shadow::has_resolvable_rgb_variation(preview.master()) { return Ok(preview.master().to_vec()); }
     preview.protected_derivative(cancel, |size, raw| {
         oidn_preview_backend::filter(executable, size, raw, || cancel.is_cancelled())
             .map_err(|e| JobError::new(ErrorCode::Internal, format!("OIDN preview failed: {e}")))
@@ -157,7 +161,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(target_os = "linux")]
     if let Some(executable) = std::env::var_os("PENUMBRA_OIDN_PREVIEW_BIN") {
         let cancel = CancelToken::default();
-        assert!(!matched.has_resolvable_rgb_variation(), "flat control unexpectedly varies");
+        assert!(!matte_shadow::has_resolvable_rgb_variation(matched.master()), "flat control unexpectedly varies");
         let bypassed = filter_if_useful(&matched, &cancel, Path::new("/penumbra-test/does-not-exist"))?;
         assert_eq!(bypassed, immutable);
         fs::write(out.join("oidn-flat-bypass.json"), b"{\"backend_skipped\":true,\"master_exact\":true}\n")?;
