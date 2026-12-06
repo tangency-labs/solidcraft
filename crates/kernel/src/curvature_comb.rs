@@ -108,6 +108,20 @@ pub fn edge_middle(body: &Body, edge: usize) -> Result<Option<Vec3>> {
     })
 }
 
+/// How far the middle of edge `edge` of `body` lies from `other`: the exact distance to `other`'s
+/// nearest face however far it lies, as solidcore-ops measures it
+/// ([`solidcore_ops::Body::edge_middle_nearest_distance`]). `None` for an edge that is not there,
+/// or a mesh body on either side.
+pub fn edge_middle_offset(body: &Body, edge: usize, other: &Body) -> Result<Option<f64>> {
+    let (Some(form), Some(other_form)) = (body.ops_body(), other.ops_body()) else { return Ok(None) };
+    let ((ops, order), (other_ops, other_order)) = (&*form, &*other_form);
+    match ops.edge_middle_nearest_distance(order, edge, other_ops, other_order) {
+        Ok(d) => Ok(d),
+        Err(solidcore_ops::Error::Argument) => Ok(None),
+        Err(e) => Err(KernelError::Failed(format!("edge middle offset: {e}"))),
+    }
+}
+
 /// Edge `edge`'s curve, and its nearest of [`PICK_SAMPLES`] + 1 even samples to `at` (how far, and
 /// which). `None` for a periodic face's own seam, a degenerate edge (a pole), or a curve that does
 /// not evaluate.

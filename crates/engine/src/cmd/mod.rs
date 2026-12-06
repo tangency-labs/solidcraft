@@ -20,6 +20,7 @@ macro_rules! planned {
     };
 }
 
+pub(crate) mod annotation;
 pub mod assembly_stability;
 mod board_import;
 mod board_layers;
@@ -37,10 +38,11 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
-mod component_clone;
+pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod construct;
 mod construct_auto;
+mod control_net;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
 mod dogbone;
@@ -107,9 +109,12 @@ pub use construct::picked_plane_refs;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;
+pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
+pub use drawing_dimension::Outline as DrawingOutline;
+pub use drawing_dimension::outline as drawing_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
@@ -177,7 +182,7 @@ pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
 pub use file::use_step_import_store;
 pub use frame::member_section_view;
-pub use frame_end_plate::{end_plate_refusal, end_plate_refusals};
+pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
 pub use gears::gear_diameters;
 pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
@@ -795,6 +800,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
+    v.extend(control_net::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
@@ -837,6 +843,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
+    v.extend(annotation::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());

@@ -8,6 +8,10 @@ use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
 use crate::{EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
 
+/// What [`Body::nearest_in_section`] finds: the faces' points and their distance, or why there
+/// are none (solidcore-ops' own).
+pub use solidcore_ops::section_nearest::SectionNearest;
+
 #[path = "planar_regularize.rs"]
 mod planar_regularize;
 #[path = "planar_sources.rs"]
@@ -754,6 +758,8 @@ fn same_shared<T: PartialEq>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync
 /// canonical order) and at least one face. A solid's faces bound material; a surface body's lie
 /// in open shells.
 pub(crate) fn solid_record(record: Brep) -> Result<Brep> {
+    #[cfg(test)]
+    path_counts::SOLID_RECORD.with(|c| c.set(c.get() + 1));
     // The record validator exposes its reason as a static string. Identify the
     // ceiling check here so pattern evaluation can give advice for that failure.
     solidcore_ops::record_check::validate_built(&record).map_err(|e| match e.0 {
@@ -764,6 +770,23 @@ pub(crate) fn solid_record(record: Brep) -> Result<Brep> {
         return Err(KernelError::Failed("empty result".into()));
     }
     Ok(record)
+}
+
+/// Counts of the work an import of linked bodies does ([`Body::own_record_and_body`]), for the
+/// tests that pin them: a count, not a time. Per thread, so tests do not mix.
+#[cfg(test)]
+pub(crate) mod path_counts {
+    use std::cell::Cell;
+    thread_local! {
+        /// Calls of [`super::solid_record`].
+        pub(crate) static SOLID_RECORD: Cell<usize> = const { Cell::new(0) };
+        /// Clones of a [`super::Brep`] made on the import path.
+        pub(crate) static BREP_CLONES: Cell<usize> = const { Cell::new(0) };
+    }
+    /// The two counts (record checks, record clones), then both back to zero.
+    pub(crate) fn take() -> (usize, usize) {
+        (SOLID_RECORD.with(|c| c.replace(0)), BREP_CLONES.with(|c| c.replace(0)))
+    }
 }
 
 /// The record of no solid: only the infinite region.
@@ -1032,6 +1055,36 @@ impl Body {
     /// record says.
     pub fn from_record(record: Brep) -> Result<Body> {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
+    }
+
+    /// The body of `record`, which MUST already have passed [`solid_record`] unchanged: it is not
+    /// checked again. Only [`Body::own_record_and_body`] calls it, with a copy of the record of a
+    /// body that is ready (a ready record was checked when its body was made).
+    fn from_validated_record(record: Brep) -> Body {
+        Body::made(Body::bare(record, None))
+    }
+
+    /// A copy of this body's record, and the body [`Body::from_record`] makes of another copy of
+    /// it (nothing else set: no colour, paint, face sources or unchecked faces), as a linked
+    /// design is imported as records. The copies are equal to the bit to the record read.
+    ///
+    /// The check [`solid_record`] makes is skipped when this body's record is ready
+    /// ([`RecordCell::Ready`], not a mesh body): every ready record of a body that has faces was
+    /// checked when its body was made (`Body::bare` is called only after `solid_record`, and the
+    /// record is immutable behind its `Arc`), and the check only reads the record (it neither
+    /// normalizes nor caches), so a second one over the same bits can only say the same. A record
+    /// moved lazily or held by another kernel has not been checked as it is, so it is checked as
+    /// before.
+    pub(crate) fn own_record_and_body(&self) -> Result<(Brep, Body)> {
+        let record = self.record();
+        #[cfg(test)]
+        path_counts::BREP_CLONES.with(|c| c.set(c.get() + 2));
+        let (kept, owned) = (record.clone(), record.clone());
+        let body = match self.record {
+            RecordCell::Ready(_) if !self.is_mesh() => Body::from_validated_record(owned),
+            _ => Body::from_record(owned)?,
+        };
+        Ok((kept, body))
     }
 
     /// [`Body::from_record`] as solidcore holds it, whatever kernel the build holds the bodies
@@ -1947,6 +2000,26 @@ impl Body {
             }
             Ok(made) => Ok(self.ops.keep(made, releases)),
         }
+    }
+
+    /// [`Body::ops_body`] for a look that need not keep the form: the form the body holds, or one
+    /// made from the record for the caller alone and let go with it, so a body asked once (a
+    /// boolean's result looked over for creases that turn) still holds the record alone until a
+    /// use asks for a form (#19629). None where [`Body::ops_body`] gives none, or the record is
+    /// not converted now.
+    pub(crate) fn ops_body_unkept(&self) -> Option<OpsForm> {
+        if let Some(own) = self.own() {
+            return own.ops_body_unkept();
+        }
+        if self.is_mesh() || self.ops.refusal().is_some() {
+            return None;
+        }
+        if let Some(form) = self.ops.get() {
+            return Some(form);
+        }
+        solidcraft_smlib::start();
+        let fast = self.unchecked_faces();
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)).ok().map(std::sync::Arc::new)
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
@@ -3690,7 +3763,7 @@ impl Body {
     pub fn point_within_face_outline(&self, face_index: usize, point: Vec3, tolerance: f64) -> Result<Option<Vec3>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
-        if face_index >= self.record.faces.len() {
+        if face_index >= self.face_count() {
             return Ok(None);
         }
         match body.point_within_face_outline(order, face_index, [point.x, point.y, point.z], tolerance) {
@@ -4177,6 +4250,38 @@ impl Body {
         let (body, order) = &*form;
         let c = body.closest_to_point(order, faces, edges, p).map_err(|e| ops_failure("closest to a point", e))?;
         Ok(c.map(members_closest))
+    }
+
+    /// The nearest points of face `face` of this body and face `other_face` of `other` held to
+    /// the plane through `origin` square to `along` (a section across a path at `origin`), and
+    /// their distance: each face's exact nearest point slid along the face back into that plane,
+    /// by turns until the distance stops shrinking by more than `tol`
+    /// ([`solidcore_ops::section_nearest::faces_nearest_in_section`]). A face sloping along
+    /// `along` does not draw the points out of the plane, as [`Body::closest_to_point`]'s would.
+    /// A face that does not reach the plane, and a distance not settled to `tol`, are said so
+    /// ([`SectionNearest`]), never reported as a distance.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for an index past either body's faces, an `origin` or `along`
+    /// that is not finite, a zero `along`, a `tol` that is not finite and positive, and a face
+    /// with no normal at a point (a pole, an apex) or no side that faces out, as
+    /// [`Body::face_normal_at`] gives them; [`KernelError::Failed`] for a mesh body and the
+    /// kernel's failure.
+    pub fn nearest_in_section(
+        &self,
+        face: usize,
+        other: &Body,
+        other_face: usize,
+        origin: [f64; 3],
+        along: [f64; 3],
+        tol: f64,
+    ) -> Result<SectionNearest> {
+        use solidcore_ops::section_nearest::{SectionFace, faces_nearest_in_section};
+        const WHAT: &str = "nearest points in a section";
+        let mine = self.exact_form(WHAT)?;
+        let theirs = other.exact_form(WHAT)?;
+        let faces = [SectionFace { body: &mine.0, order: &mine.1, face }, SectionFace { body: &theirs.0, order: &theirs.1, face: other_face }];
+        faces_nearest_in_section(faces, origin, along, tol).map_err(|e| section_failure(WHAT, e))
     }
 
     /// The closest points of edge `edge` of `other` (over its interval) and faces `faces` and
@@ -4982,7 +5087,59 @@ pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
     }
 }
 
+/// [`Body::nearest_in_section`]'s errors: a face's normal refused as [`Body::face_normal_at`]
+/// refuses it (no normal there, a pole or an apex; no side that faces out) is
+/// [`KernelError::Invalid`], as it was when the caller read the normals itself; the rest as
+/// [`ops_failure`].
+fn section_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Degenerate => KernelError::Invalid(format!("{what}: the face has no normal at that point")),
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("{what}: the face has no side that faces out: {why}")),
+        e => ops_failure(what, e),
+    }
+}
+
 /// solidcore-ops' closest points, field for field.
 fn members_closest(c: solidcore_ops::measure::MembersClosest) -> solidcraft_kernel_api::MembersClosest {
     solidcraft_kernel_api::MembersClosest { distance: c.distance, from: c.from, to: c.to }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    /// A pole or an apex refused by the normal query reaches the caller as `Invalid`, as
+    /// `Body::face_normal_at` gives it; an argument refused stays `Invalid`, a failure `Failed`.
+    #[test]
+    fn a_normal_refused_in_a_section_is_invalid_as_the_face_normal_gives_it() {
+        let what = "nearest points in a section";
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Degenerate), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Unsupported("material on both sides")), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
+        assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
+    }
+
+    /// Two boxes' faces parallel to the section and off it are said not to reach it; a zero or
+    /// not finite direction and a tolerance that is not finite and positive are `Invalid`.
+    #[test]
+    fn a_section_the_faces_do_not_reach_or_cannot_be_read_is_refused() {
+        let face_at = |b: &Body, x: f64| {
+            (0..b.face_count())
+                .find(|&f| b.face_square_level(f, [1.0, 0.0, 0.0].into(), [x, 0.0, 0.0].into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap()
+        };
+        let a = crate::box_solid(Vec3::new(0.0, -5.0, -5.0), Vec3::new(1.0, 5.0, 5.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(2.0, -5.0, -5.0), Vec3::new(3.0, 5.0, 5.0)).unwrap();
+        let (fa, fb) = (face_at(&a, 1.0), face_at(&b, 2.0));
+        let section = |origin: [f64; 3], along: [f64; 3], tol: f64| a.nearest_in_section(fa, &b, fb, origin, along, tol);
+        assert_eq!(section([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1e-9).unwrap(), SectionNearest::OffSection);
+        // across the gap at y = 0: the faces' points 1 apart
+        match section([1.5, 0.0, 0.0], [0.0, 1.0, 0.0], 1e-9).unwrap() {
+            SectionNearest::Found { gap, .. } => assert!((gap - 1.0).abs() < 1e-9, "{gap}"),
+            other => panic!("{other:?}"),
+        }
+        for (along, tol) in [([0.0; 3], 1e-9), ([f64::NAN, 0.0, 0.0], 1e-9), ([1.0, 0.0, 0.0], f64::INFINITY), ([1.0, 0.0, 0.0], 0.0)] {
+            assert!(matches!(section([1.5, 0.0, 0.0], along, tol), Err(KernelError::Invalid(_))), "{along:?} {tol}");
+        }
+    }
 }

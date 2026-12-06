@@ -929,3 +929,51 @@ fn the_context_menu_edits_a_constraint_in_constrain() {
     };
     assert_eq!(loaded, Some(mate), "Edit Constraint opens Constrain on the constraint");
 }
+
+/// #27039: a joint the solve leaves out (its face gone) carries the error mark of a failed
+/// feature on its Browser row and its History tile, a folded Joints folder and joint group carry
+/// it too, and the joints that still hold carry none. Undo mends the joint and the marks go.
+#[test]
+fn a_joint_in_error_is_marked_in_the_browser_and_the_history() {
+    let mut h = harness();
+    let b = h.app.session.doc.components.iter().find(|c| c.name == "B").unwrap().id;
+    let box_b = h.app.session.doc.features.iter().find(|f| f.component == b).unwrap().id;
+    let marks = |of: &str| ["error", "warning"].map(|kind| crate::scenario::handle_at(&format!("status:{kind}:{of}")).is_some());
+    assert_eq!(marks("Hinge"), [false, false], "a healthy joint has no mark");
+
+    // Hinge's face on B goes with B's box.
+    h.app.run("timeline.suppress", json!({"feature": box_b})).unwrap();
+    h.frames(3);
+    let why = h.app.session.joint_issues().errors.get(&id(&h, "Hinge")).cloned().unwrap_or_default();
+    assert!(why.contains("no longer exists"), "{:?}", h.app.session.joint_issues());
+    assert_eq!(marks("Hinge"), [true, false], "Hinge's row is marked in error");
+    assert_eq!(marks("timeline-joint:Hinge"), [true, false], "and its History tile");
+    assert_eq!(marks("Glue"), [false, false], "Glue still holds");
+    assert_eq!(marks("timeline-joint:Glue"), [false, false]);
+    let tip = crate::dialogs_assembly::joint_status_tip(&h.app, id(&h, "Hinge"), "Hinge", "Revolute joint", "").unwrap();
+    assert!(tip.error.as_deref().is_some_and(|e| e.contains("no longer exists")), "the tooltip says why: {tip:?}");
+    assert!(tip.head.contains("Hinge"), "{tip:?}");
+
+    // Folded, the root Joints folder and the History's joint group carry the mark.
+    // The placements' own Joints folders (closed, so marked too) go with the placements' rows.
+    h.app.preferences.browser_components_open = false;
+    h.frames(3);
+    assert_eq!(marks("Joints"), [false, false], "the open root Joints folder shows its rows' marks, not its own");
+    let start_open = crate::browser::rows_start_open(&h.app);
+    crate::browser::toggle(&mut h.app, "c0/joints", start_open);
+    h.frames(3);
+    assert!(!crate::browser::is_open(&h.app, "c0/joints", start_open));
+    assert_eq!(marks("Joints"), [true, false], "the folded Joints folder is marked");
+    assert_eq!(h.call("ui.prefs", json!({"history_group_joints": true}))["ok"], true);
+    h.frames(3);
+    let grouped = crate::scenario::handles("status:error:").into_iter().any(|(handle, _)| handle.starts_with("status:error:timeline:joints"));
+    assert!(grouped, "the folded joint group is marked: {:?}", crate::scenario::handles("status:"));
+
+    // A suppressed joint is left out on purpose: no mark.
+    assert_eq!(crate::dialogs_assembly::joint_status(&h.app, id(&h, "Hinge"), true), None);
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
+    assert!(crate::scenario::handles("status:error:").is_empty(), "every mark goes: {:?}", crate::scenario::handles("status:"));
+}
