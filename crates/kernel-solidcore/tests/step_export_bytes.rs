@@ -17,6 +17,9 @@
 //!
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
+// The adapter's own tests and examples, written against the router's name for it.
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+
 use solidcore_record::Vec3;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, cylinder, measure, step_export_bodies, step_export_products, step_import};
 

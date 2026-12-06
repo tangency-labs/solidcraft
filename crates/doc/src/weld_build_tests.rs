@@ -137,6 +137,31 @@ fn a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record() {
     assert_eq!(bodies[0].lumps().unwrap().len(), 1);
 }
 
+/// T264: a pair of face picks across the clearance names its corner only when they are the
+/// corner's two faces: one side of the tab and the plate's top builds, a second pair both on the
+/// plate's top is refused rather than taken for whichever corner has that face.
+#[test]
+fn a_fillet_across_a_gap_refuses_a_pair_of_picks_on_one_face() {
+    let plate =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0]);
+    let side = [10.0, 0.0, 1.5];
+    let (p, q) = ([15.0, 0.0, 0.0], [0.0, 8.0, 0.0]);
+    let good = [face("tab", face_at(&tab, [1.0, 0.0, 0.0], side), side), face("plate", face_at(&plate, UP, p), p)];
+    let one_face = [face("plate", face_at(&plate, UP, p), p), face("plate", face_at(&plate, UP, q), q)];
+    let parts = [("tab", &tab), ("plate", &plate)];
+    let fillet = |line: Vec<WeldPick>| {
+        saved("fillet", &[("z", 2.5)], vec![("line", line)], |s| {
+            s.face = "flat".into();
+            s.size_by_leg = true;
+        })
+    };
+    assert!(build_weld(&fillet(good.to_vec()), &parts).is_ok());
+    assert!(build_weld(&fillet(good.iter().chain(&one_face).cloned().collect()), &parts).is_err());
+}
+
 #[test]
 fn a_butt_weld_between_two_plates_builds_from_its_record() {
     let build = |there: bool| {

@@ -4,6 +4,9 @@
 //! came a rounding short of a whole turn, the cylinder's NURBS form started a quarter early and
 //! its last quarter was off the form: the tube measured 14 % over.
 
+// The adapter's own tests and examples, written against the router's name for it.
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+
 use solidcore_record::Vec3;
 use solidcraft_kernel::{BoolOp, boolean, cylinder, measure_mass, step_export, step_import};
 
