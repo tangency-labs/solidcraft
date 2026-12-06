@@ -56,7 +56,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::difference;
 use super::mend::outward;
 use super::mesh::{weld_mapped, Mesh, Refusal};
-use crate::math::det;
+use crate::math::{det, Vec3};
+use crate::mesh_reduce::volume::triangle_solid_angle;
 
 type V3 = [f64; 3];
 type Tri = [u32; 3];
@@ -334,9 +335,9 @@ fn keep_whole(
 const WINDING_POLL: u64 = 4096;
 
 /// How many times the closed, outward `triangles` over `points` wind round `at`: 1 inside the
-/// material, 0 outside or in a cavity (the solid angle each facet spans from `at`, summed over
-/// a full turn; A. van Oosterom, J. Strackee, "The Solid Angle of a Plane Triangle", IEEE
-/// TBME 1983). `cancelled` is asked as it goes; `checks` counts the facets seen.
+/// material, 0 outside or in a cavity (the solid angle each facet spans from `at`
+/// ([`triangle_solid_angle`]), summed over a full turn). `cancelled` is asked as it goes;
+/// `checks` counts the facets seen.
 fn winding(
     points: &[V3],
     triangles: &[Tri],
@@ -353,11 +354,10 @@ fn winding(
         let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
             continue;
         };
-        let (a, b, c) = (sub(*a, at), sub(*b, at), sub(*c, at));
-        let (la, lb, lc) = (dot(a, a).sqrt(), dot(b, b).sqrt(), dot(c, c).sqrt());
-        let over = dot(a, cross(b, c));
-        let under = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
-        sum += 2.0 * det::atan2(over, under);
+        let triangle = [*a, *b, *c].map(Vec3::from);
+        // A facet that `at` lies on adds nothing: `at` is the middle of a held piece, which
+        // reads as inside only when the rest of the mesh winds round it.
+        sum += triangle_solid_angle(triangle, Vec3::from(at)).unwrap_or(0.0);
     }
     Ok(sum / (4.0 * std::f64::consts::PI))
 }

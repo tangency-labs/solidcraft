@@ -1642,4 +1642,64 @@ mod tests {
         assert_eq!(plain.value().to_bits(), old_volume.to_bits());
         assert_eq!(certified.value().to_bits(), old_volume.to_bits());
     }
+
+    #[test]
+    fn triangle_solid_angle_is_an_octant_from_the_corner_and_none_on_the_triangle() {
+        use crate::math::Vec3;
+        use volume::triangle_solid_angle as angle;
+        let pi = std::f64::consts::PI;
+        // The octant's face seen from the origin, behind its normal: an eighth of the sphere.
+        let octant = [
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(0., 0., 1.),
+        ];
+        let behind = angle(octant, Vec3::new(0., 0., 0.)).unwrap_or(f64::NAN);
+        assert!((behind - pi / 2.).abs() < 1e-12, "{behind}");
+        let front = angle(octant, Vec3::new(1., 1., 1.)).unwrap_or(f64::NAN);
+        assert!(front < 0. && front > -2. * pi, "{front}");
+        // A triangle in z = 0: contact inside, on the rim and at a corner has no angle; a point
+        // beside it in its plane sees it edge-on.
+        let flat = [
+            Vec3::new(0., 0., 0.),
+            Vec3::new(2., 0., 0.),
+            Vec3::new(0., 2., 0.),
+        ];
+        assert_eq!(angle(flat, Vec3::new(0.5, 0.5, 0.)), None);
+        assert_eq!(angle(flat, Vec3::new(1., 0., 0.)), None);
+        assert_eq!(angle(flat, Vec3::new(0., 0., 0.)), None);
+        assert_eq!(angle(flat, Vec3::new(3., 3., 0.)), Some(0.));
+        // A slanted triangle's edge midpoint is on it, though the rounded angle formula's
+        // denominator comes out 1.1e-13 there, not 0 (#27143 review).
+        let slanted = [
+            Vec3::new(5., 7., -2.),
+            Vec3::new(4., -8., 4.),
+            Vec3::new(1., -6., 5.),
+        ];
+        assert_eq!(angle(slanted, Vec3::new(4.5, -0.5, 1.)), None);
+        assert_eq!(angle(slanted, Vec3::new(6., 22., -8.)), Some(0.));
+        // A triangle with no area is a segment: on it, beside it on its line, beside it in a plane.
+        let needle = [
+            Vec3::new(0., 0., 0.),
+            Vec3::new(2., 2., 2.),
+            Vec3::new(1., 1., 1.),
+        ];
+        assert_eq!(angle(needle, Vec3::new(0.5, 0.5, 0.5)), None);
+        assert_eq!(angle(needle, Vec3::new(3., 3., 3.)), Some(0.));
+        assert_eq!(angle(needle, Vec3::new(0., 1., 0.)), Some(0.));
+        // Just off the triangle's middle, nearly a half sphere, by side.
+        let above = angle(flat, Vec3::new(0.5, 0.5, 1e-9)).unwrap_or(f64::NAN);
+        let below = angle(flat, Vec3::new(0.5, 0.5, -1e-9)).unwrap_or(f64::NAN);
+        assert!(
+            above < -2. * pi + 1e-6 && below > 2. * pi - 1e-6,
+            "{above} {below}"
+        );
+        // Each face of a tetrahedron turned out sums to a full turn from a point inside it.
+        let [o, x, y, z] = [Vec3::new(0., 0., 0.), octant[0], octant[1], octant[2]];
+        let faces = [[o, y, x], [o, x, z], [o, z, y], [x, y, z]];
+        let inside = Vec3::new(0.2, 0.2, 0.2);
+        let turns = volume::winding_number(faces, inside);
+        assert!((turns - 1.).abs() < 1e-12, "{turns}");
+        assert!(volume::winding_number(faces, Vec3::new(2., 2., 2.)).abs() < 1e-12);
+    }
 }
