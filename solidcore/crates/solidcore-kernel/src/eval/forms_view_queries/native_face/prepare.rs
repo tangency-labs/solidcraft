@@ -280,9 +280,9 @@ fn surface_tiles(
             }
             let first = rows.first().ok_or("missing Form surface rows")?;
             let u_basis =
-                enclosure::Extraction::spans(knots[0], degree[0], count[0], domain[0], remaining)?;
+                enclosure::Extraction::spans(&knots[0], degree[0], count[0], domain[0], remaining)?;
             let v_basis =
-                enclosure::Extraction::spans(knots[1], degree[1], count[1], domain[1], remaining)?;
+                enclosure::Extraction::spans(&knots[1], degree[1], count[1], domain[1], remaining)?;
             let mut tiles = Vec::new();
             let mut tile_controls = 0usize;
             for (u_index, u) in first.iter().enumerate() {
