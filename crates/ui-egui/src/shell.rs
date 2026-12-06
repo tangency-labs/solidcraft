@@ -179,7 +179,16 @@ pub(crate) fn workspace_content(app: &SolveApp, content: Rect) -> Rect {
 }
 
 /// Keep bottom readouts above the current shared-host bottom panels and the status bar.
-pub(crate) fn bottom_readout_rect(app: &SolveApp, mut viewport: Rect) -> Rect {
+pub(crate) fn bottom_readout_rect(app: &SolveApp, viewport: Rect) -> Rect {
+    bottom_readout(app, viewport, None)
+}
+
+/// [`bottom_readout_rect`] for a card over `column` (x range): only bottom panels under it count.
+pub(crate) fn bottom_readout_under(app: &SolveApp, viewport: Rect, column: egui::Rangef) -> Rect {
+    bottom_readout(app, viewport, Some(column))
+}
+
+fn bottom_readout(app: &SolveApp, mut viewport: Rect, column: Option<egui::Rangef>) -> Rect {
     use solidcraft_engine::panels::Zone;
     let gap = Tokens::get().space_8;
     // The status bar is window chrome along the bottom edge, so a readout pinned to the view's
@@ -190,6 +199,9 @@ pub(crate) fn bottom_readout_rect(app: &SolveApp, mut viewport: Rect) -> Rect {
     let Some(frame) = app.universal_panel_frame() else { return viewport };
     for section in &frame.layout.sections {
         let bounds = crate::panel_runtime::egui_rect(section.outer);
+        if column.is_some_and(|column| bounds.right() <= column.min || bounds.left() >= column.max) {
+            continue;
+        }
         let is_bottom_history = section.zone == Zone::Floating && section.instance.0 == "history" && bounds.center().y >= viewport.center().y;
         if (section.zone == Zone::Bottom || is_bottom_history) && bounds.intersect(viewport).is_positive() {
             viewport.max.y = within(bounds.top() - gap, viewport.top(), viewport.bottom());

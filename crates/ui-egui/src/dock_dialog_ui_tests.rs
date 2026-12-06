@@ -236,3 +236,108 @@ fn a_dragged_dialog_is_forgotten_when_the_next_opens_on_the_next_frame() {
         }
     }
 }
+
+fn tall_hole_dialog(mode: Option<crate::ui_kit::LayoutMode>) -> crate::scenario::Harness {
+    use serde_json::json;
+    let mut h = crate::scenario::Harness::new();
+    if let Some(mode) = mode {
+        h.call("ui.set", json!({"layout": mode}));
+    }
+    h.call("ui.resize", json!({"width": 1400.0, "height": 700.0}));
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,40]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Base","distance":10})).unwrap();
+    h.call("ui.view", json!({"view": "fit"}));
+    h.step(&json!({"start":"solid.hole"})).unwrap();
+    let viewport = h.app.viewport.rect.unwrap();
+    let at = crate::viewport::projection(&h.app, viewport).to_screen(solidcore_record::Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    if let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Hole { kind, opts, .. }, .. }) = h.app.dialog.as_mut() {
+        *kind = 1;
+        opts.tapped = true;
+    }
+    h.frames(10);
+    h
+}
+
+#[test]
+fn a_tall_operation_dialog_ends_above_history_and_scrolls() {
+    use serde_json::json;
+    let mut h = tall_hole_dialog(None);
+    let history = h.app.shell.history.expect("History is shown");
+    let dialog = h.app.viewport.dialog_rect.unwrap();
+    assert!(dialog.bottom() <= history.top(), "the dialog {dialog:?} ends above History {history:?}");
+    let ok = crate::scenario::rect_of("dialog:ok").expect("OK");
+    assert!(dialog.contains_rect(ok), "OK {ok:?} is inside the dialog {dialog:?}");
+    assert!(ok.bottom() <= history.top(), "OK {ok:?} is above History {history:?}");
+    let body = crate::scenario::rect_of("dialog:body:viewport").expect("the body");
+    let content = crate::scenario::count_of("dialog:body:content_height").unwrap();
+    assert!(f64::from(body.height()) < content, "the body {body:?} scrolls its {content} px of rows");
+    let features = h.app.session.doc.features.len();
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(2);
+    for _ in 0..500 {
+        if h.app.applying.is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "OK closes the dialog");
+    assert_eq!(h.app.session.doc.features.len(), features + 1, "OK adds the hole");
+}
+
+#[test]
+fn a_dialog_dragged_to_just_above_history_keeps_its_ok() {
+    use serde_json::json;
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = tall_hole_dialog(Some(mode));
+        let history = h.app.shell.history.expect("History is shown");
+        let title = crate::scenario::handle_at("dialog:title").unwrap();
+        let top = h.app.viewport.dialog_rect.unwrap().top();
+        let to = history.top() - 30.0 + (title.y - top);
+        h.call("ui.drag", json!({"x0": title.x, "y0": title.y, "x1": title.x, "y1": to, "steps": 10}));
+        h.frames(6);
+        let dialog = h.app.viewport.dialog_rect.unwrap();
+        assert!(dialog.top() < history.top(), "{mode:?}: the dialog's top {dialog:?} is above History {history:?}");
+        assert!(history.top() - dialog.top() < 150.0, "{mode:?}: the top {dialog:?} is inside the chrome band above History {history:?}");
+        let ok = crate::scenario::rect_of("dialog:ok").expect("OK");
+        assert!(dialog.contains_rect(ok), "{mode:?}: OK {ok:?} is inside the dialog {dialog:?}");
+    }
+}
+
+#[test]
+fn a_history_beside_the_dialog_does_not_shorten_it() {
+    use serde_json::json;
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.resize", json!({"width": 1400.0, "height": 700.0}));
+    h.app
+        .run_panel_command(
+            "panel.move",
+            &json!({
+                "target": {"type": "instance", "id": "history"},
+                "destination": {"type": "new_section", "section": "test-left-history", "index": 0,
+                    "location": {"type": "floating", "origin": {"x": 20, "y": 400}}, "size": {"width": 400, "height": 240}}
+            }),
+        )
+        .unwrap();
+    h.frames(4);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,40]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Base","distance":10})).unwrap();
+    h.step(&json!({"start":"solid.hole"})).unwrap();
+    if let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Hole { kind, opts, .. }, .. }) = h.app.dialog.as_mut() {
+        *kind = 1;
+        opts.tapped = true;
+    }
+    h.frames(10);
+    let history = h.app.shell.history.expect("History is shown");
+    let dialog = h.app.viewport.dialog_rect.unwrap();
+    assert!(history.right() < dialog.left(), "History {history:?} is beside the dialog {dialog:?}");
+    assert!(dialog.bottom() > history.top(), "the dialog {dialog:?} is not cut at History's top {history:?}");
+    let ok = crate::scenario::rect_of("dialog:ok").expect("OK");
+    assert!(dialog.contains_rect(ok), "OK {ok:?} is inside the dialog {dialog:?}");
+}
