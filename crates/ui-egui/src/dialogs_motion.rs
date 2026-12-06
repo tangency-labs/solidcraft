@@ -687,15 +687,20 @@ struct StudyInputs {
     model_params: Vec<solidcraft_engine::doc::motion::StudyParamKey>,
 }
 
+/// A study command's parameters (or why there are none), as [`study_params_now`] shares them.
+type StudyParams = Arc<Result<Value, String>>;
+
 thread_local! {
     /// The last parameters [`study_params_now`] made, with what they were made from and their generation.
-    static STUDY_PARAMS: std::cell::RefCell<Option<(StudyInputs, Result<Value, String>, u64)>> = const { std::cell::RefCell::new(None) };
+    static STUDY_PARAMS: std::cell::RefCell<Option<(StudyInputs, StudyParams, u64)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// [`study_params`] for the open dialog, made again only when its inputs or the design change.
 /// The dialog asks at every frame, twice, and freezing the units of every key point costs a
 /// lexer pass each: on a study with many keys that took a quarter of a frame while it played.
-/// Also returns a generation that changes whenever the parameters may have.
+/// Also returns a generation that changes whenever the parameters may have. They are shared, not
+/// copied: a large study's parameters took a tenth of the dialog to clone, drop and format at
+/// every frame.
 fn study_params_now(
     s: &Session,
     name: &str,
@@ -704,7 +709,7 @@ fn study_params_now(
     tracks: &[Track],
     configs: &[solidcraft_engine::doc::motion::StudyConfigKey],
     model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
-) -> (Result<Value, String>, u64) {
+) -> (StudyParams, u64) {
     let design = (s.design_token(), Arc::as_ptr(&s.doc) as usize);
     let same = |m: &StudyInputs, design: &(craft_plugin::DesignToken, usize)| {
         m.design == *design
@@ -722,7 +727,7 @@ fn study_params_now(
         {
             return (out.clone(), *generation);
         }
-        let out = study_params(s, name, study, steps, tracks, configs, model_params);
+        let out = Arc::new(study_params(s, name, study, steps, tracks, configs, model_params));
         let generation = memo.as_ref().map_or(0, |(_, _, g)| g + 1);
         let inputs = StudyInputs {
             design,
@@ -1345,8 +1350,8 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         host.request_frame_after(std::time::Duration::ZERO);
     }
     // The chart and the collision check, by the timeline.
-    let (study_now, _) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
-    plot::rows(app, host, analysis, &study_now, step, playing, total, inputs);
+    let (study_now, generation) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
+    plot::rows(app, host, analysis, (&study_now, generation), step, playing, total, inputs);
     // Each keyed joint value owns a track card and its strip of keyframes.
     let now = step.round() as u32;
     let mut remove: Option<usize> = None;
@@ -1429,9 +1434,10 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     }
     // Show the pose at this step (again when the step, the keys, or the design change).
     let (params, generation) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
+    let params = params.as_ref().as_ref().map_err(Clone::clone);
     if export {
         match &params {
-            Ok(p) => export_animation(app, p.clone(), name),
+            Ok(p) => export_animation(app, (*p).clone(), name),
             Err(e) => *error = Some(e.clone()),
         }
     }
@@ -1447,7 +1453,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     if *shown != Some((u64::from(now), key)) {
         if !configs.is_empty() || !model_params.is_empty() {
             end_frames(app, preview);
-            match params.and_then(|p| study_model_preview(app, &p, configs, model_params, now, preview)) {
+            match params.and_then(|p| study_model_preview(app, p, configs, model_params, now, preview)) {
                 Ok(frame) => {
                     restore(app, saved);
                     app.session.pending_poses = None;
@@ -1463,7 +1469,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             }
             // The moves from before the dialog showed anything (it keeps them in `saved`).
             let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
-            match params.and_then(|p| study_pose(app, &p, generation, now, total, base, &mut preview.copy)) {
+            match params.and_then(|p| study_pose(app, p, generation, now, total, base, &mut preview.copy)) {
                 // Without poses of their own (no flexible subassembly): a frame of a drag.
                 Ok((m, None)) if app.session.pending_poses.is_none() && show_as_frame(app, saved, preview, &m) => {
                     *error = None;
@@ -2385,13 +2391,14 @@ mod tests {
         }];
         let now = |s: &Session, tracks: &[Track]| study_params_now(s, "Study1", None, "60", tracks, &[], &[]);
         let (first, g) = now(&s, &tracks);
-        assert_eq!(first, study_params(&s, "Study1", None, "60", &tracks, &[], &[]));
-        assert_eq!(now(&s, &tracks), (first.clone(), g), "the same inputs and design");
+        assert_eq!(*first, study_params(&s, "Study1", None, "60", &tracks, &[], &[]));
+        let (again, g_again) = now(&s, &tracks);
+        assert!(Arc::ptr_eq(&again, &first) && g_again == g, "the same inputs and design: the same parameters, shared");
 
         tracks[0].points[1].1 = "45 deg".into();
         let (moved, g2) = now(&s, &tracks);
         assert_ne!(g2, g, "a key changed");
-        assert_eq!(moved.unwrap()["keys"][0]["points"][1][1], "45 deg");
+        assert_eq!(moved.as_ref().as_ref().unwrap()["keys"][0]["points"][1][1], "45 deg");
 
         s.execute("parameters.add", &json!({"name": "turn", "expression": "30 deg"})).unwrap();
         let (_, g3) = now(&s, &tracks);

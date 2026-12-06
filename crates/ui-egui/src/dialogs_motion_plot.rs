@@ -157,13 +157,13 @@ pub fn collision_bands(v: &Value) -> Vec<[f64; 2]> {
 }
 
 /// The analysis rows by a study's timeline: `study` is the study command's parameters (or why
-/// there are none yet), `step` the step shown (a click on the chart or a collision moves it).
+/// there are none yet) with their generation (`study_params_now`), `step` the step shown (a click on the chart or a collision moves it).
 #[allow(clippy::too_many_arguments)]
 pub fn rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
     a: &mut Analysis,
-    study: &Result<Value, String>,
+    study: (&Result<Value, String>, u64),
     step: &mut f64,
     playing: &mut bool,
     total: u32,
@@ -180,7 +180,7 @@ fn collision_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
     a: &mut Analysis,
-    study: &Result<Value, String>,
+    (study, generation): (&Result<Value, String>, u64),
     step: &mut f64,
     playing: &mut bool,
     inputs: &[SelInput],
@@ -202,8 +202,9 @@ fn collision_rows(
         json!({"contact_sets": a.among == 1})
     };
     let token = app.session.design_token();
-    let check = study.as_ref().ok().map(|st| (st.clone(), among));
-    let key = key_of((&check, &token.document_id, &token.revision));
+    // By the parameters' generation: formatting a large study's parameters took a tenth of the
+    // dialog at every frame.
+    let key = key_of((study.is_ok(), generation, &among, &token.document_id, &token.revision));
     if a.collisions.as_ref().is_some_and(|(k, _)| *k != key) {
         a.collisions = None;
     }
@@ -240,15 +241,15 @@ fn collision_rows(
         progress = tr!("dialog.computing", seconds = &format!("{seconds:.0}"));
         fields.push(Field::hint("collision_progress", &progress));
     } else {
-        fields.push(Field::action("check_collisions", "Check collisions", check.is_some(), &mut run).target("motion:check"));
+        fields.push(Field::action("check_collisions", "Check collisions", study.is_ok(), &mut run).target("motion:check"));
     }
     host.show([Field::section("motion_collisions", "Collisions", true, fields)]);
     if checking && cancelled {
         a.check = None;
     }
-    if run && let Some((st, p)) = check {
+    if run && let Ok(st) = study {
         a.collisions = None;
-        a.check = Some(start_check(app, &st, p, key));
+        a.check = Some(start_check(app, st, among, key));
     }
     match a.collisions.as_ref().map(|(_, r)| r) {
         Some(Ok(v)) => {
@@ -336,7 +337,7 @@ fn plot_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
     a: &mut Analysis,
-    study: &Result<Value, String>,
+    (study, generation): (&Result<Value, String>, u64),
     step: &mut f64,
     playing: &mut bool,
     total: u32,
@@ -364,12 +365,12 @@ fn plot_rows(
             Field::expr("duration", "Duration", &mut a.duration, "motion.duration_hint"),
         ]);
         let token = s.design_token();
-        let params = study.clone().and_then(|st| plot_params(s, what, &st, &a.duration, inputs).map(|p| (st, p)));
-        let key = key_of((&params, &token.document_id, &token.revision));
+        let params = study.as_ref().map_err(Clone::clone).and_then(|st| plot_params(s, what, st, &a.duration, inputs).map(|p| (st, p)));
+        let key = key_of((generation, params.as_ref().map(|(_, p)| p), &token.document_id, &token.revision));
         if a.plot.as_ref().is_none_or(|(k, _)| *k != key) {
             let r = params.and_then(|(st, mut p)| {
                 let mut sc = s.scratch();
-                p["study"] = super::scratch_study(&mut sc, &st)?;
+                p["study"] = super::scratch_study(&mut sc, st)?;
                 sc.execute("motion.plot", &p).map_err(|e| e.to_string())
             });
             a.plot = Some((key, r));
