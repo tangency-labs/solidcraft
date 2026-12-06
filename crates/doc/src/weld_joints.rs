@@ -34,7 +34,7 @@
 //! Curved faces and curved edges are not searched yet (tubes, pipes, bent sheet), and a mesh part
 //! has no joints.
 
-use solidcraft_geom::prelude::*;
+use solidcraft_feature_weld::run;
 use solidcraft_kernel::{Body, Result, api::record::Vec3, flush_edges};
 
 use crate::weld::{WeldPick, WeldSettings};
@@ -219,11 +219,8 @@ pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Resul
     let Some(mut joint) = found else {
         return Ok(None);
     };
-    if let Some([s, e]) = settings.stretch {
-        let [a, b]: [Vec3; 2] = joint.path.map(Vec3::from);
-        let gap = |t: f64| joint.gap[0] + t * (joint.gap[1] - joint.gap[0]);
-        joint.path = [a.lerp(b, s).into(), a.lerp(b, e).into()];
-        joint.gap = [gap(s), gap(e)];
+    if let Some(stretch) = settings.stretch {
+        (joint.path, joint.gap) = run::cut(joint.path, joint.gap, stretch);
     }
     Ok(Some(joint))
 }
@@ -235,16 +232,10 @@ pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Resul
 /// decides it lies on the face as bounded ([`Body::point_lies_on_face`], exact); None when no such
 /// point does, or the kernel fails.
 fn point_beside(part: &Body, face: usize, joint: &FoundJoint, tol: f64) -> Option<[f64; 3]> {
-    let [a, b]: [Vec3; 2] = joint.path.map(Vec3::from);
-    let middle = a.lerp(b, 0.5);
-    let gap = 0.5 * (joint.gap[0] + joint.gap[1]).abs();
-    let reach = gap + tol;
-    let mut tries = vec![middle];
-    if let Some(side) = solidcraft_feature_weld::run::across(joint.path, joint.air).map(Vec3::from) {
-        tries.extend([middle + side * gap, middle - side * gap]);
-    }
+    let (tries, off) = run::beside(joint.path, joint.gap, joint.air);
+    let reach = off + tol;
     tries.into_iter().find_map(|p| {
-        let dropped = part.point_lies_on_face(face, p, reach).ok()??;
+        let dropped = part.point_lies_on_face(face, Vec3::from(p), reach).ok()??;
         part.point_lies_on_face(face, dropped, tol).ok()?.map(Into::into)
     })
 }
@@ -318,7 +309,7 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
                     pieces = kept;
                 }
                 for (path, gap) in pieces {
-                    let stretch = solidcraft_feature_weld::run::fractions(joint.path, path, tol);
+                    let stretch = run::fractions(joint.path, path, tol);
                     out.push(PickedJoint { parts: [i, j], joint: FoundJoint { path, gap, ..joint.clone() }, stretch, contact });
                 }
             }

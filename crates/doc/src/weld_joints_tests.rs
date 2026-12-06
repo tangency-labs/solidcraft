@@ -5,6 +5,7 @@
 //! welds on every found joint, their picks on their faces, each finding its own joint again.
 
 use solidcore_record::Vec3;
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{affine, box_solid, transform_matrix};
 
 use super::*;
