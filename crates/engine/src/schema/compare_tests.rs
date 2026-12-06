@@ -67,11 +67,13 @@ fn a_comparison_replies_with_its_schema() {
     matches(&run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)", "color": false, "tolerence": 1})), true);
 }
 
-/// A `color` string in the published schema carries the same pattern the handler checks.
+/// A `color` string in the published schema carries the pattern of every command colour
+/// (`ColorParam`'s), which is what the handler's `color_param` reads.
 #[test]
 fn the_color_string_has_a_pattern() {
     let schema = serde_json::to_string(&input_schema_for::<CompareParams>()).unwrap();
-    assert!(schema.contains(r"^\\s*#?[0-9a-fA-F]{6}\\s*$"), "{schema}");
+    let pattern = serde_json::to_string(&crate::schema::appearance::color_pattern()).unwrap();
+    assert!(schema.contains(&pattern), "{schema}");
 }
 
 /// `measure_regions` (#24537): anything but a boolean or null is refused the same way by the

@@ -1,5 +1,6 @@
 //! Colours as text, once: `#rrggbb`, or `#rrggbbaa` with a straight (not premultiplied) alpha, as CSS Color 4 and 3MF
-//! write them. Theme files, the colour field, 3MF files and appearance replies all read and write through here.
+//! write them. Theme files, the colour field, 3MF files, appearance replies and command colours all read and write
+//! through here.
 //!
 //! The digits are checked before they are read: `u8::from_str_radix` alone would take a leading `+` (`"+f"` is 15).
 //! Nothing is trimmed: a text field keeps a space as typed, and a file reader trims first if its format allows it.
