@@ -91,9 +91,9 @@ pub struct PickedJoint {
     /// run [`find_joints`] gives for the two parts alone. None: the whole run.
     pub stretch: Option<[f64; 2]>,
     /// Where the joint's two faces meet in more than one run (a wall's edge crossing a hole in the
-    /// face it stands on): which of those runs this is, counted from 0 in [`find_joints`]' order.
-    /// None where they meet once.
-    pub contact: Option<usize>,
+    /// face it stands on): `[place, runs]`, which of those runs this is, counted from 0 in
+    /// [`find_joints`]' order, and how many there are. None where they meet once.
+    pub contact: Option<[usize; 2]>,
 }
 
 /// Why [`welds_on_joints`] gave a found joint no weld.
@@ -190,9 +190,10 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
 /// [`find_joints`] between them on the two picked faces, cut to the weld's `stretch` (the gap at
 /// the cut ends read along the run's, straight between its ends on planar faces). Where the two
 /// faces meet more than once (a wall's edge crossing a hole in the face it stands on), the run the
-/// weld's `contact` names; a weld that names none there is refused (None) rather than given one,
-/// and so is a `contact` past the runs there are now. None also when the picks are not two faces
-/// in the weld type's group or the parts no longer meet on those faces.
+/// weld's `contact` names. A weld that names none there is refused (None) rather than given one,
+/// and so is one whose faces no longer meet in as many runs as it saved: a run gone (or added)
+/// would shift the places, so the weld is never moved onto another run. None also when the picks
+/// are not two faces in the weld type's group or the parts no longer meet on those faces.
 ///
 /// # Errors
 /// The kernel's failure reading a face or an edge.
@@ -213,7 +214,7 @@ pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Resul
         .collect();
     let found = match (runs.len(), settings.contact) {
         (1, None) => runs.into_iter().next(),
-        (_, Some(i)) => runs.into_iter().nth(i),
+        (n, Some([i, of])) if n == of => runs.into_iter().nth(i),
         _ => None,
     };
     let Some(mut joint) = found else {
@@ -294,7 +295,8 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
             let pair = find_joints([a, b], reach)?;
             for (n, joint) in pair.iter().enumerate() {
                 let same = |k: &FoundJoint| k.faces == joint.faces;
-                let contact = (pair.iter().filter(|k| same(k)).count() > 1).then(|| pair.iter().take(n).filter(|k| same(k)).count());
+                let runs = pair.iter().filter(|k| same(k)).count();
+                let contact = (runs > 1).then(|| [pair.iter().take(n).filter(|k| same(k)).count(), runs]);
                 let mut pieces = vec![(joint.path, joint.gap)];
                 for (k, other) in parts.iter().enumerate() {
                     if k == i || k == j || other.is_mesh() {
