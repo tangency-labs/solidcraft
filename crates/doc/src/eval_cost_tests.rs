@@ -1154,6 +1154,105 @@ fn add_imported_part(doc: &mut Document, part_name: &str, body_name: &str, origi
     (comp, id)
 }
 
+/// Past the naming depth limit (a model whose bodies were named through more than
+/// [`crate::naming::MAX_DEPTH`] features, as a large design's are by the end of its timeline), an
+/// edit that changes the design's components reads no import's file ahead when the import's change
+/// is kept: the key it is read ahead by holds the naming depth, as the key it is replayed by does.
+/// (Deleting a part of a design of 2,300 features read every later STEP import ahead, and the
+/// timeline then replayed each one.)
+#[test]
+fn imports_past_the_naming_limit_are_not_read_ahead_for_nothing() {
+    let mut doc = Document::new("past the naming limit");
+    // Each block's body is named one feature deeper than the deepest before it.
+    for i in 0..crate::naming::MAX_DEPTH {
+        block(&mut doc, &format!("Spacer{i}"), Vec3::new(0.0, -20.0 - 3.0 * i as f64, 0.0), [2.0, 2.0, 2.0]);
+    }
+    let (comp_a, _) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(initial.imports_read, 3, "{initial:?}");
+    let before_b = &model.results[model.results.len() - 3].state;
+    assert!(crate::naming::past_limit(before_b), "the imports stand past the naming limit");
+
+    // PartA goes: the design's components change, so nothing is taken as the last evaluation left
+    // it, and PartB and PartC replay their kept changes without their files being read again.
+    doc.remove_component_tree(comp_a).unwrap();
+    // Two cores at least, so the work ahead of the timeline runs on any machine.
+    let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.imports_read, 0, "PartB and PartC replay: {work:?}");
+    assert_eq!(work.imports_prefetched, 0, "and are not read ahead for nothing: {work:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
+/// Inserting a STEP file past the naming limit, as `file.insert_step` does: the import is added and
+/// read, then its body is given its component, which changes the design's body-to-component
+/// overrides, so the next evaluation takes nothing as the last one left it. Every import, the new
+/// one too, then replays its kept change, and no file is read ahead for nothing. (Each STEP insert
+/// into a design of some 2,300 features took 3 to 4.5 minutes.)
+#[test]
+fn an_insert_past_the_naming_limit_reads_no_import_ahead() {
+    let mut doc = Document::new("insert past the naming limit");
+    for i in 0..crate::naming::MAX_DEPTH {
+        block(&mut doc, &format!("Spacer{i}"), Vec3::new(0.0, -20.0 - 3.0 * i as f64, 0.0), [2.0, 2.0, 2.0]);
+    }
+    add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+
+    let (comp_d, _) = add_imported_part(&mut doc, "PartD", "BlockD", 60.0, 10.0);
+    let added = counted(|| model.evaluate(&doc));
+    assert_eq!(added.imports_read, 1, "only PartD's file is read: {added:?}");
+    assert!(crate::naming::past_limit(&model.results[model.results.len() - 2].state), "PartD stands past the naming limit");
+
+    doc.body_components.insert("BlockD".into(), comp_d);
+    // Two cores at least, so the work ahead of the timeline runs on any machine.
+    let placed = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(placed.imports_read, 0, "every import replays its kept change: {placed:?}");
+    assert_eq!(placed.imports_prefetched, 0, "and none is read ahead for nothing: {placed:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
+/// An import's change is held for its feature, outside the bounded changes, and the read-ahead
+/// finds it there: deleting a part before two imports reads neither file ahead. (It read both on
+/// other threads and waited for them, and the timeline then replayed each held change.)
+#[test]
+fn an_import_held_for_its_feature_is_not_read_ahead() {
+    let mut doc = Document::new("held imports");
+    let (comp_a, _) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+    let mut model = Model::new();
+    let initial = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(initial.imports_read, 3, "{initial:?}");
+    assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 3, "each import is held for its feature");
+
+    // PartA goes: PartB and PartC move up the timeline, so neither is taken as the last evaluation
+    // left it, and both replay their held changes without their files being read again.
+    doc.remove_component_tree(comp_a).unwrap();
+    // Two cores at least, so the work ahead of the timeline runs on any machine.
+    let work = counted(|| super::parallel::with_cores(2, || model.evaluate(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.imports_read, 0, "PartB and PartC replay: {work:?}");
+    assert_eq!(work.imports_prefetched, 0, "and are not read ahead for nothing: {work:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&model), import_snapshot(&fresh));
+}
+
 /// Snapshot of a model's bodies (name, cache key, owning component, quantized volume, face names)
 /// and threads for verifying cached replay matches fresh evaluation identically.
 fn import_snapshot(model: &Model) -> (Vec<(String, u64, u64, i64, Vec<String>)>, Vec<ThreadInfo>) {
@@ -2041,6 +2140,7 @@ fn shared_imported_mesh_inputs_keep_payload_identity_and_invalidate_replacements
                     triangles: Arc::from([0, 1, 2]),
                     color: None,
                     corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
                 }],
             },
             None,
@@ -2087,6 +2187,7 @@ fn mesh_import_reuses_the_validated_body_only_for_its_input_arrays() {
         positions: vec![0., 0., 0., 1., 0., 0., 0., 1., 0.].into(),
         triangles: vec![0, 1, 2].into(),
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
         color: None,
     };
     let mut doc = Document::default();
@@ -2333,6 +2434,7 @@ fn comparing_a_copied_mesh_does_not_read_its_shared_arrays() {
         triangles: Arc::from([0, 1, 2]),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     let copy = mesh.clone();
     assert!(copy == mesh, "a copy shares the arrays and is the same mesh without reading them");
@@ -2349,6 +2451,8 @@ fn comparing_a_copied_mesh_does_not_read_its_shared_arrays() {
     assert!(equal == finite, "equal values in other arrays are the same mesh");
     let flipped = MeshData { triangles: Arc::from([0, 2, 1]), ..finite.clone() };
     assert!(flipped != finite);
+    let marked = MeshData { fan_diagonals: Arc::from([0, 1]), ..finite.clone() };
+    assert!(marked != finite, "fan diagonals are part of the mesh");
 }
 
 /// `blocks` boxes, each its own body, in component `comp`, then a cut box without targets
@@ -2939,6 +3043,240 @@ fn a_cut_still_runs_where_its_tool_touches_grazes_or_meets_a_curved_face() {
     assert_eq!(work.cut, 1);
     assert!(volume(&work.model, &dome) < whole - 1.0, "the drill cuts into the dome");
     assert!(work.kept.is_empty());
+}
+
+/// A hole at points of a sketch of its component that names the body it cuts reads that sketch,
+/// that body and the bodies about its axes, which its tools are sized by and cleared around
+/// ([`super::hole_axis_reads`]): a change before it to a body away from every axis leaves it as it
+/// was, and one to a body in a counterbore's column or to the body it cuts drills it again. Every
+/// hole was drilled again after any change before it, 17 s of one delete on a design of 24 holes.
+#[test]
+fn a_hole_at_sketch_points_keeps_its_result_when_a_body_away_from_it_changes() {
+    let mut doc = Document::new("Holes");
+    block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 4.0]);
+    let plate = doc.features[0].id;
+    block(&mut doc, "Far", Vec3::new(60.0, 60.0, 0.0), [5.0; 3]);
+    let far = doc.features[1].id;
+    // Over the plate, 1 mm above it, inside the column of the first hole's counterbore.
+    block(&mut doc, "Near", Vec3::new(8.0, -2.0, 5.0), [2.0, 4.0, 2.0]);
+    let near = doc.features[2].id;
+    let mut sk = Sketch::new();
+    let first = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    let second = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+    let ids = vec![sk.points[first].id.clone(), sk.points[second].id.clone()];
+    let top = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "4 mm".into() };
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: top, sketch: sk }, Some("Points")).unwrap();
+    let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5",
+        "hole": {"type": "counterbore", "cb_diameter": "10", "cb_depth": "2"},
+        "points": {"sketch": sketch, "ids": ids},
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole_kind, Some("Holes")).unwrap();
+    doc.feature_mut(hole).unwrap().participants = vec!["Plate".into()];
+    // Each body's name, volume and face names, and each feature's warning, to compare with what a
+    // fresh evaluation makes.
+    type Shape = (Vec<(String, i64, Vec<String>)>, Vec<Option<String>>);
+    let shape = |m: &Model| -> Shape {
+        let bodies = m
+            .state()
+            .bodies
+            .iter()
+            .map(|b| (b.name.clone(), (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64, (*crate::naming::face_names(b)).clone()))
+            .collect();
+        (bodies, m.results.iter().map(|r| r.warning.clone()).collect())
+    };
+    let fresh = |doc: &Document| {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        shape(&m)
+    };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    let solid = 40.0 * 40.0 * 4.0;
+    let cut = 2.0 * std::f64::consts::PI * (5.0 * 5.0 * 2.0 + 2.5 * 2.5 * 2.0);
+    let volume = |m: &Model| kernel::measure(&m.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!((volume(&model) - (solid - cut)).abs() < 1e-4 * solid, "two counterbored holes through the plate: {}", volume(&model));
+    let before = model.state_before(hole);
+    let reads = doc.feature(hole).unwrap().reads(&doc, &BTreeMap::new(), &before).expect("the hole knows what it reads");
+    let names: Vec<&str> = reads.bodies.iter().map(|&i| before.bodies[i].name.as_str()).collect();
+    assert_eq!(names, ["Plate", "Near"], "the body it cuts and the body in a counterbore's column, not Far");
+    assert_eq!(reads.sketches, [sketch]);
+
+    // The block away from both holes grows: the block alone is built again.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(far).unwrap().kind {
+        *length = "8".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the far block");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The block in a counterbore's column changes: the block and the holes.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(near).unwrap().kind {
+        *length = "1.5".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the near block and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The plate they cut grows: the plate and the holes.
+    if let FeatureKind::Box { width, .. } = &mut doc.feature_mut(plate).unwrap().kind {
+        *width = "44".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the plate and the holes");
+    assert!((volume(&model) - (40.0 * 44.0 * 4.0 - cut)).abs() < 1e-4 * solid, "{}", volume(&model));
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // A point of the sketch moves: the sketch and the holes.
+    doc.sketch_mut(sketch).unwrap().points[second].pos = Vec2::new(-12.0, 3.0);
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the sketch and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // A hole that names no body it cuts may cut any body: it is drilled again after any change.
+    // (The far block takes a length it has not had before: at one it had, it would replay the
+    // change it made then and count as kept.)
+    doc.feature_mut(hole).unwrap().participants.clear();
+    model.evaluate(&doc);
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(far).unwrap().kind {
+        *length = "6".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the far block and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+}
+
+/// A hole at points of a sketch on a plane tilted to every world axis knows what it reads too: its
+/// axes run square to no world axis, and the bodies about them are those whose exact boxes, grown
+/// by its widest diameter, an axis line passes through ([`super::hole_axis_reads`]). Read only
+/// across the world axes they ran square to, such holes were drilled again after any change before
+/// them.
+#[test]
+fn a_hole_tilted_to_every_world_axis_keeps_its_result_when_a_body_away_from_it_changes() {
+    let mut doc = Document::new("Tilted holes");
+    block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 4.0]);
+    let plate = doc.features[0].id;
+    block(&mut doc, "Far", Vec3::new(60.0, 60.0, 0.0), [5.0; 3]);
+    let far = doc.features[1].id;
+    // Through the plate's top face, its normal (1, 2, 6) / sqrt(41): x along the face, y = n × x.
+    let (s5, s205) = (5f64.sqrt(), 205f64.sqrt());
+    let tilted =
+        Plane { origin: Vec3::new(0.0, 0.0, 4.0), x: Vec3::new(2.0 / s5, -1.0 / s5, 0.0), y: Vec3::new(6.0 / s205, 12.0 / s205, -5.0 / s205) };
+    let mut sk = Sketch::new();
+    let first = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    let second = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+    let ids = vec![sk.points[first].id.clone(), sk.points[second].id.clone()];
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Custom { plane: tilted }, sketch: sk }, Some("Points")).unwrap();
+    let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5",
+        "points": {"sketch": sketch, "ids": ids},
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole_kind, Some("Holes")).unwrap();
+    doc.feature_mut(hole).unwrap().participants = vec!["Plate".into()];
+    // Each body's name, volume and face names, and each feature's warning, to compare with what a
+    // fresh evaluation makes.
+    type Shape = (Vec<(String, i64, Vec<String>)>, Vec<Option<String>>);
+    let shape = |m: &Model| -> Shape {
+        let bodies = m
+            .state()
+            .bodies
+            .iter()
+            .map(|b| (b.name.clone(), (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64, (*crate::naming::face_names(b)).clone()))
+            .collect();
+        (bodies, m.results.iter().map(|r| r.warning.clone()).collect())
+    };
+    let fresh = |doc: &Document| {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        shape(&m)
+    };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let volume = |m: &Model| kernel::measure(&m.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!(volume(&model) < 40.0 * 40.0 * 4.0 - 1.0, "the holes cut the plate: {}", volume(&model));
+    let before = model.state_before(hole);
+    let reads = doc.feature(hole).unwrap().reads(&doc, &BTreeMap::new(), &before).expect("the tilted hole knows what it reads");
+    let names: Vec<&str> = reads.bodies.iter().map(|&i| before.bodies[i].name.as_str()).collect();
+    assert_eq!(names, ["Plate"], "the body it cuts, not Far");
+
+    // The block away from both holes grows: the block alone is built again.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(far).unwrap().kind {
+        *length = "8".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the far block");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The plate they cut grows: the plate and the holes.
+    if let FeatureKind::Box { width, .. } = &mut doc.feature_mut(plate).unwrap().kind {
+        *width = "44".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the plate and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+}
+
+/// A hole at points of a sketch reads the bodies about its axes in every component, as its tools
+/// meet them, not only those of its own component: a block of another part away from its axes
+/// changing leaves it as it was, and the same block moved into an axis drills it again. In an
+/// assembly of many parts, every hole was drilled again after a change to any part (#27072).
+#[test]
+fn a_hole_at_sketch_points_reads_the_bodies_of_other_parts_about_its_axes() {
+    let mut doc = Document::new("Holes in parts");
+    let part = doc.add_component(Some("Plate part"), 0).unwrap();
+    let other = doc.add_component(Some("Block part"), 0).unwrap();
+    block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 4.0]);
+    block(&mut doc, "Block", Vec3::new(60.0, 60.0, 0.0), [5.0; 3]);
+    let (plate, moved) = (doc.features[0].id, doc.features[1].id);
+    doc.feature_mut(plate).unwrap().component = part;
+    doc.feature_mut(moved).unwrap().component = other;
+    let mut sk = Sketch::new();
+    let first = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    let second = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+    let ids = vec![sk.points[first].id.clone(), sk.points[second].id.clone()];
+    let top = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "4 mm".into() };
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: top, sketch: sk }, Some("Points")).unwrap();
+    doc.feature_mut(sketch).unwrap().component = part;
+    let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5",
+        "points": {"sketch": sketch, "ids": ids},
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole_kind, Some("Holes")).unwrap();
+    doc.feature_mut(hole).unwrap().component = part;
+    doc.feature_mut(hole).unwrap().participants = vec!["Plate".into()];
+    let fresh = |doc: &Document| full_eval_snapshot(&cold_model(doc));
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    let read_names = |model: &Model, doc: &Document| -> Vec<String> {
+        let before = model.state_before(hole);
+        let reads = doc.feature(hole).unwrap().reads(doc, &BTreeMap::new(), &before).expect("the hole knows what it reads");
+        reads.bodies.iter().map(|&i| before.bodies[i].name.clone()).collect()
+    };
+    assert_eq!(read_names(&model, &doc), ["Plate"], "the body it cuts, not the other part's block away from it");
+
+    // The other part's block grows away from the holes: the block alone is built again.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(moved).unwrap().kind {
+        *length = "8".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the other part's block");
+    assert_eq!(full_eval_snapshot(&model), fresh(&doc));
+
+    // The block moves over the first hole, inside its drill's width: the block and the holes.
+    if let FeatureKind::Box { corner, length, width, height, .. } = &mut doc.feature_mut(moved).unwrap().kind {
+        *corner = point_expr(Vec3::new(4.0, -1.0, 6.0));
+        (*length, *width, *height) = ("2".into(), "2".into(), "2".into());
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the block and the holes");
+    assert_eq!(full_eval_snapshot(&model), fresh(&doc));
+    assert_eq!(read_names(&model, &doc), ["Plate", "Block"], "the other part's block on an axis is read");
 }
 
 /// A cylinder body named `name` standing on `base` along Z.
@@ -4534,6 +4872,7 @@ fn targeted_holes_and_their_copies_classify_only_the_plate() {
         triangles: [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     doc.add_feature(FeatureKind::MeshImport { file: "reference.stl".into(), meshes: vec![reference] }, Some("Reference")).unwrap();
     let plate = doc
@@ -4733,6 +5072,7 @@ fn imported_meshes() -> Document {
             triangles: [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].into(),
             color: Some([0.2, 0.4, 0.6]),
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         })
         .collect();
     let id = doc.add_feature(FeatureKind::MeshImport { file: "tetrahedra.stl".into(), meshes }, Some("Meshes")).unwrap();
@@ -9505,7 +9845,7 @@ fn adding_unrelated_component_keeps_eval_cache_warm() {
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     // Confirm the Hole feature exercises the `EvalKey::whole` path (`reads == None`).
-    assert!(doc.feature(hole_f).unwrap().reads(&doc, &model.state_before(hole_f)).is_none());
+    assert!(doc.feature(hole_f).unwrap().reads(&doc, &BTreeMap::new(), &model.state_before(hole_f)).is_none());
 
     // Add a new unrelated component (as `component.create` / `parts.insert` does).
     let _fastener = doc.add_component(Some("M5x10 BHCS"), 0).unwrap();

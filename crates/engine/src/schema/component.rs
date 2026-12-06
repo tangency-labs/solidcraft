@@ -2450,6 +2450,34 @@ pub struct BodyEdgeLinesResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Draw mesh bodies with or without their triangles' sides as faint lines.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyTriangleEdgesParams {
+    /// The mesh body, by name. Give this or `bodies`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several mesh bodies, by name. Give this or `body`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// `true` (the default) draws each side of the bodies' triangles as a faint line, in every
+    /// visual style and with their edge lines hidden too; `false` draws only their outlines.
+    #[serde(default)]
+    pub show: Option<bool>,
+}
+
+/// What `body.triangle_edges` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyTriangleEdgesResult {
+    /// The bodies set.
+    pub bodies: Vec<String>,
+    /// Whether they now draw their triangle edges.
+    pub show: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `body.collision` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BodyCollisionResult {

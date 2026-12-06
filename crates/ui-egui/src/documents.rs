@@ -869,7 +869,7 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // Closing several tabs, quitting, or a "save changes?" for this tab goes through them, and a
     // save then must not wait for a read: what they missed waits for their return.
     // An assembly reading its links for a part edited in place takes them all up once it is done.
-    if !app.docs.save_prompt_busy() && crate::edit_in_place::refreshing_assembly(app).is_none() {
+    if !app.docs.save_prompt_busy() && crate::edit_in_place::refreshing_assembly(app).is_none() && !app.edit_in_place.rolling_back() {
         crate::linked_source::update_changed(app);
     }
     crate::edit_in_place::attach(app);
@@ -2122,6 +2122,41 @@ pub(crate) fn edits_mut(app: &mut SolveApp) -> Vec<&mut crate::edit_in_place::Pa
     let mut edits: Vec<_> = app.docs.slots.iter_mut().flatten().filter_map(|s| s.edit_in_place.as_mut()).collect();
     edits.extend(app.edit_in_place.active.as_mut());
     edits
+}
+
+/// The active edit in place for the open design saved at `path`, shown or in the background.
+pub(crate) fn edit_at<'a>(app: &'a SolveApp, path: &str) -> Option<&'a crate::edit_in_place::PartContext> {
+    if app.session.path.as_deref().is_some_and(|p| same_path(p, path)) {
+        return app.edit_in_place.active.as_ref();
+    }
+    app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path))).and_then(|s| s.edit_in_place.as_ref())
+}
+
+/// Whether the open design saved at `path` has an open dialog, sketch, tool, pending edit or background job.
+pub(crate) fn slot_busy_at(app: &SolveApp, path: &str) -> bool {
+    if app.session.path.as_deref().is_some_and(|p| same_path(p, path)) {
+        return app.dialog.is_some()
+            || app.applying.is_some()
+            || app.editing_state.is_some()
+            || app.pending_feature_edit.is_some()
+            || app.tool.is_some()
+            || app.session.active_sketch.is_some()
+            || app.params.is_some()
+            || app.design_properties.is_some()
+            || app.deferred.is_some()
+            || !app.deferred_queue.is_empty()
+            || app.delete_check.is_some();
+    }
+    app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path))).is_some_and(|slot| {
+        slot.session.active_sketch.is_some()
+            || slot.pending_feature_edit.is_some()
+            || slot.work.dialog.is_some()
+            || slot.work.editing_state.is_some()
+            || slot.work.tool.is_some()
+            || slot.work.params.is_some()
+            || slot.work.design_properties.is_some()
+            || slot.jobs.is_busy()
+    })
 }
 
 /// The open design saved at `path` read every link again without an error, from the files as

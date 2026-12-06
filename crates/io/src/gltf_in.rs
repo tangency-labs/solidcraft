@@ -792,6 +792,7 @@ impl<'d> Reader<'d, '_, '_> {
                 triangles: triangles.iter().flatten().copied().collect(),
                 color: look.as_ref().map(Look::rgb),
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             });
             self.looks.push(look);
             self.plan.bodies.push(slot);
