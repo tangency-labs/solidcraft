@@ -2952,11 +2952,13 @@ fn remove_topological_in(
                 delete_vertex(k, b, vertex, Some(env))?;
                 continue;
             }
+            // Not upstream: a vertex on the keep list stays whatever the test finds, so it is
+            // not tested (the test drops points onto the surfaces of the faces around it).
+            if keep_vertices.is_some_and(|keep| keep.contains(&vertex)) {
+                continue;
+            }
             if crate::error::ignored(vertex::is_topological_vertex(k, b, vertex))?.unwrap_or(false)
             {
-                if keep_vertices.is_some_and(|keep| keep.contains(&vertex)) {
-                    continue;
-                }
                 if joins.is_some() {
                     if !join_vertex_without_growth(k, b, vertex, env)? {
                         return Ok(false);

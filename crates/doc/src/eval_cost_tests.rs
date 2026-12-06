@@ -533,6 +533,61 @@ fn placed_imports(parts: usize) -> Document {
     doc
 }
 
+/// Every placement of a part is measured from the part's one measure, moved (#27247: measuring
+/// 1,936 placements of one plate integrated it 1,936 times, 14 s): volume, area and counts the
+/// part's, the centre of mass moved by the placement, the box the placement's own. The figures
+/// are those of each placed copy integrated on its own.
+#[test]
+fn placements_of_a_part_are_measured_from_its_one_measure() {
+    let mut doc = placed_imports(1);
+    let comp = doc.occurrences[0].component;
+    for k in 1..6 {
+        let turn = rigid(Vec3::new(40.0 * k as f64, -15.0, 3.0), Vec3::ZERO, Vec3::new(0.3, 0.2, 1.0), 0.4 * k as f64);
+        doc.add_occurrence(comp, 0, turn).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    let world = world_state(&doc, &model.state()).unwrap();
+    assert_eq!(world.bodies.len(), 12, "two bodies, six placements");
+    let (measured, work) = measure(|| world.bodies.iter().map(|b| b.measure().unwrap()).collect::<Vec<_>>());
+    assert_eq!(work.measures, 2, "each of the part's two bodies is integrated once");
+    for (b, m) in world.bodies.iter().zip(&measured) {
+        let own = kernel::measure(&b.body).unwrap();
+        assert!((m.volume - own.volume).abs() <= 1e-9 * own.volume, "{}: {} vs {}", b.name, m.volume, own.volume);
+        assert!((m.area - own.area).abs() <= 1e-9 * own.area, "{}: {} vs {}", b.name, m.area, own.area);
+        assert!(m.centroid.dist(own.centroid) <= 1e-9, "{}: {:?} vs {:?}", b.name, m.centroid, own.centroid);
+        assert_eq!((m.bbox.min, m.bbox.max), (own.bbox.min, own.bbox.max), "{}", b.name);
+        assert_eq!((m.faces, m.edges, m.vertices, m.shells, &m.merged), (own.faces, own.edges, own.vertices, own.shells, &own.merged));
+    }
+}
+
+/// A placement whose matrix passes as the identity keeps its body as it is, so it measures as
+/// that body: its centre is not moved by the matrix's rounding-sized turn (9e-13 rad here, which
+/// would shift a centre 1e5 mm out by about 1e-7 mm).
+#[test]
+fn a_placement_kept_as_it_is_measures_as_its_unmoved_body() {
+    let far = Vec3::new(1e5, 0.0, 0.0);
+    let source = ModelBody::new("Far".into(), kernel::box_solid(far, far + Vec3::new(10.0, 20.0, 30.0)).unwrap(), 1);
+    let nearly = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 9e-13);
+    assert!(crate::is_identity(&nearly) && nearly != crate::IDENTITY);
+    let placed = PlacedBodies::default().placed(&source, &nearly, "Far (placed)".into()).unwrap();
+    assert!(placed.body.same(&source.body), "kept as it is");
+    assert_eq!(placed.measure().unwrap().centroid, source.measure().unwrap().centroid);
+}
+
+/// A mesh body's placements measure themselves: a rigid motion does not carry a mesh's measure
+/// (an open triangle's centre is its box's centre, and a position no triangle uses is in its
+/// box but not in its measure), so a placed open mesh is measured as it stands.
+#[test]
+fn placements_of_a_mesh_measure_themselves() {
+    let positions = [Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(5.0, 5.0, 5.0)];
+    let source = ModelBody::new("Open".into(), kernel::mesh_body(&positions, &[[0, 1, 2]]).unwrap(), 1);
+    let turn = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_4);
+    let placed = kernel::place_matrix(&source.body, turn).unwrap();
+    assert!(super::placed_mesh::PlacedMeasure::new(&source, &placed, &turn).is_none());
+}
+
 #[test]
 fn deleting_an_imported_component_reuses_only_matching_pinned_slots() {
     let mut doc = placed_imports(1);
@@ -3043,6 +3098,240 @@ fn a_cut_still_runs_where_its_tool_touches_grazes_or_meets_a_curved_face() {
     assert_eq!(work.cut, 1);
     assert!(volume(&work.model, &dome) < whole - 1.0, "the drill cuts into the dome");
     assert!(work.kept.is_empty());
+}
+
+/// A hole at points of a sketch of its component that names the body it cuts reads that sketch,
+/// that body and the bodies about its axes, which its tools are sized by and cleared around
+/// ([`super::hole_axis_reads`]): a change before it to a body away from every axis leaves it as it
+/// was, and one to a body in a counterbore's column or to the body it cuts drills it again. Every
+/// hole was drilled again after any change before it, 17 s of one delete on a design of 24 holes.
+#[test]
+fn a_hole_at_sketch_points_keeps_its_result_when_a_body_away_from_it_changes() {
+    let mut doc = Document::new("Holes");
+    block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 4.0]);
+    let plate = doc.features[0].id;
+    block(&mut doc, "Far", Vec3::new(60.0, 60.0, 0.0), [5.0; 3]);
+    let far = doc.features[1].id;
+    // Over the plate, 1 mm above it, inside the column of the first hole's counterbore.
+    block(&mut doc, "Near", Vec3::new(8.0, -2.0, 5.0), [2.0, 4.0, 2.0]);
+    let near = doc.features[2].id;
+    let mut sk = Sketch::new();
+    let first = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    let second = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+    let ids = vec![sk.points[first].id.clone(), sk.points[second].id.clone()];
+    let top = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "4 mm".into() };
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: top, sketch: sk }, Some("Points")).unwrap();
+    let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5",
+        "hole": {"type": "counterbore", "cb_diameter": "10", "cb_depth": "2"},
+        "points": {"sketch": sketch, "ids": ids},
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole_kind, Some("Holes")).unwrap();
+    doc.feature_mut(hole).unwrap().participants = vec!["Plate".into()];
+    // Each body's name, volume and face names, and each feature's warning, to compare with what a
+    // fresh evaluation makes.
+    type Shape = (Vec<(String, i64, Vec<String>)>, Vec<Option<String>>);
+    let shape = |m: &Model| -> Shape {
+        let bodies = m
+            .state()
+            .bodies
+            .iter()
+            .map(|b| (b.name.clone(), (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64, (*crate::naming::face_names(b)).clone()))
+            .collect();
+        (bodies, m.results.iter().map(|r| r.warning.clone()).collect())
+    };
+    let fresh = |doc: &Document| {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        shape(&m)
+    };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    let solid = 40.0 * 40.0 * 4.0;
+    let cut = 2.0 * std::f64::consts::PI * (5.0 * 5.0 * 2.0 + 2.5 * 2.5 * 2.0);
+    let volume = |m: &Model| kernel::measure(&m.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!((volume(&model) - (solid - cut)).abs() < 1e-4 * solid, "two counterbored holes through the plate: {}", volume(&model));
+    let before = model.state_before(hole);
+    let reads = doc.feature(hole).unwrap().reads(&doc, &BTreeMap::new(), &before).expect("the hole knows what it reads");
+    let names: Vec<&str> = reads.bodies.iter().map(|&i| before.bodies[i].name.as_str()).collect();
+    assert_eq!(names, ["Plate", "Near"], "the body it cuts and the body in a counterbore's column, not Far");
+    assert_eq!(reads.sketches, [sketch]);
+
+    // The block away from both holes grows: the block alone is built again.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(far).unwrap().kind {
+        *length = "8".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the far block");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The block in a counterbore's column changes: the block and the holes.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(near).unwrap().kind {
+        *length = "1.5".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the near block and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The plate they cut grows: the plate and the holes.
+    if let FeatureKind::Box { width, .. } = &mut doc.feature_mut(plate).unwrap().kind {
+        *width = "44".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the plate and the holes");
+    assert!((volume(&model) - (40.0 * 44.0 * 4.0 - cut)).abs() < 1e-4 * solid, "{}", volume(&model));
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // A point of the sketch moves: the sketch and the holes.
+    doc.sketch_mut(sketch).unwrap().points[second].pos = Vec2::new(-12.0, 3.0);
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the sketch and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // A hole that names no body it cuts may cut any body: it is drilled again after any change.
+    // (The far block takes a length it has not had before: at one it had, it would replay the
+    // change it made then and count as kept.)
+    doc.feature_mut(hole).unwrap().participants.clear();
+    model.evaluate(&doc);
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(far).unwrap().kind {
+        *length = "6".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the far block and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+}
+
+/// A hole at points of a sketch on a plane tilted to every world axis knows what it reads too: its
+/// axes run square to no world axis, and the bodies about them are those whose exact boxes, grown
+/// by its widest diameter, an axis line passes through ([`super::hole_axis_reads`]). Read only
+/// across the world axes they ran square to, such holes were drilled again after any change before
+/// them.
+#[test]
+fn a_hole_tilted_to_every_world_axis_keeps_its_result_when_a_body_away_from_it_changes() {
+    let mut doc = Document::new("Tilted holes");
+    block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 4.0]);
+    let plate = doc.features[0].id;
+    block(&mut doc, "Far", Vec3::new(60.0, 60.0, 0.0), [5.0; 3]);
+    let far = doc.features[1].id;
+    // Through the plate's top face, its normal (1, 2, 6) / sqrt(41): x along the face, y = n × x.
+    let (s5, s205) = (5f64.sqrt(), 205f64.sqrt());
+    let tilted =
+        Plane { origin: Vec3::new(0.0, 0.0, 4.0), x: Vec3::new(2.0 / s5, -1.0 / s5, 0.0), y: Vec3::new(6.0 / s205, 12.0 / s205, -5.0 / s205) };
+    let mut sk = Sketch::new();
+    let first = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    let second = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+    let ids = vec![sk.points[first].id.clone(), sk.points[second].id.clone()];
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Custom { plane: tilted }, sketch: sk }, Some("Points")).unwrap();
+    let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5",
+        "points": {"sketch": sketch, "ids": ids},
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole_kind, Some("Holes")).unwrap();
+    doc.feature_mut(hole).unwrap().participants = vec!["Plate".into()];
+    // Each body's name, volume and face names, and each feature's warning, to compare with what a
+    // fresh evaluation makes.
+    type Shape = (Vec<(String, i64, Vec<String>)>, Vec<Option<String>>);
+    let shape = |m: &Model| -> Shape {
+        let bodies = m
+            .state()
+            .bodies
+            .iter()
+            .map(|b| (b.name.clone(), (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64, (*crate::naming::face_names(b)).clone()))
+            .collect();
+        (bodies, m.results.iter().map(|r| r.warning.clone()).collect())
+    };
+    let fresh = |doc: &Document| {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        shape(&m)
+    };
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let volume = |m: &Model| kernel::measure(&m.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!(volume(&model) < 40.0 * 40.0 * 4.0 - 1.0, "the holes cut the plate: {}", volume(&model));
+    let before = model.state_before(hole);
+    let reads = doc.feature(hole).unwrap().reads(&doc, &BTreeMap::new(), &before).expect("the tilted hole knows what it reads");
+    let names: Vec<&str> = reads.bodies.iter().map(|&i| before.bodies[i].name.as_str()).collect();
+    assert_eq!(names, ["Plate"], "the body it cuts, not Far");
+
+    // The block away from both holes grows: the block alone is built again.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(far).unwrap().kind {
+        *length = "8".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the far block");
+    assert_eq!(shape(&model), fresh(&doc));
+
+    // The plate they cut grows: the plate and the holes.
+    if let FeatureKind::Box { width, .. } = &mut doc.feature_mut(plate).unwrap().kind {
+        *width = "44".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the plate and the holes");
+    assert_eq!(shape(&model), fresh(&doc));
+}
+
+/// A hole at points of a sketch reads the bodies about its axes in every component, as its tools
+/// meet them, not only those of its own component: a block of another part away from its axes
+/// changing leaves it as it was, and the same block moved into an axis drills it again. In an
+/// assembly of many parts, every hole was drilled again after a change to any part (#27072).
+#[test]
+fn a_hole_at_sketch_points_reads_the_bodies_of_other_parts_about_its_axes() {
+    let mut doc = Document::new("Holes in parts");
+    let part = doc.add_component(Some("Plate part"), 0).unwrap();
+    let other = doc.add_component(Some("Block part"), 0).unwrap();
+    block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 4.0]);
+    block(&mut doc, "Block", Vec3::new(60.0, 60.0, 0.0), [5.0; 3]);
+    let (plate, moved) = (doc.features[0].id, doc.features[1].id);
+    doc.feature_mut(plate).unwrap().component = part;
+    doc.feature_mut(moved).unwrap().component = other;
+    let mut sk = Sketch::new();
+    let first = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    let second = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+    let ids = vec![sk.points[first].id.clone(), sk.points[second].id.clone()];
+    let top = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "4 mm".into() };
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: top, sketch: sk }, Some("Points")).unwrap();
+    doc.feature_mut(sketch).unwrap().component = part;
+    let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5",
+        "points": {"sketch": sketch, "ids": ids},
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole_kind, Some("Holes")).unwrap();
+    doc.feature_mut(hole).unwrap().component = part;
+    doc.feature_mut(hole).unwrap().participants = vec!["Plate".into()];
+    let fresh = |doc: &Document| full_eval_snapshot(&cold_model(doc));
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    let read_names = |model: &Model, doc: &Document| -> Vec<String> {
+        let before = model.state_before(hole);
+        let reads = doc.feature(hole).unwrap().reads(doc, &BTreeMap::new(), &before).expect("the hole knows what it reads");
+        reads.bodies.iter().map(|&i| before.bodies[i].name.clone()).collect()
+    };
+    assert_eq!(read_names(&model, &doc), ["Plate"], "the body it cuts, not the other part's block away from it");
+
+    // The other part's block grows away from the holes: the block alone is built again.
+    if let FeatureKind::Box { length, .. } = &mut doc.feature_mut(moved).unwrap().kind {
+        *length = "8".into();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the other part's block");
+    assert_eq!(full_eval_snapshot(&model), fresh(&doc));
+
+    // The block moves over the first hole, inside its drill's width: the block and the holes.
+    if let FeatureKind::Box { corner, length, width, height, .. } = &mut doc.feature_mut(moved).unwrap().kind {
+        *corner = point_expr(Vec3::new(4.0, -1.0, 6.0));
+        (*length, *width, *height) = ("2".into(), "2".into(), "2".into());
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 2, "the block and the holes");
+    assert_eq!(full_eval_snapshot(&model), fresh(&doc));
+    assert_eq!(read_names(&model, &doc), ["Plate", "Block"], "the other part's block on an axis is read");
 }
 
 /// A cylinder body named `name` standing on `base` along Z.
@@ -9611,7 +9900,7 @@ fn adding_unrelated_component_keeps_eval_cache_warm() {
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     // Confirm the Hole feature exercises the `EvalKey::whole` path (`reads == None`).
-    assert!(doc.feature(hole_f).unwrap().reads(&doc, &model.state_before(hole_f)).is_none());
+    assert!(doc.feature(hole_f).unwrap().reads(&doc, &BTreeMap::new(), &model.state_before(hole_f)).is_none());
 
     // Add a new unrelated component (as `component.create` / `parts.insert` does).
     let _fastener = doc.add_component(Some("M5x10 BHCS"), 0).unwrap();

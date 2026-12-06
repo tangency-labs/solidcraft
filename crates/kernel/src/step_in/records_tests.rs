@@ -798,3 +798,188 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
     let err = crate::watch::watching(watch, || super::records_import_with_workers(&combined, 4)).unwrap_err();
     assert!(err.to_string().contains("cancel"), "{err}");
 }
+
+/// `records_from_bodies` as it was before #27257: the record cloned, then cloned again and checked
+/// again by [`crate::Body::from_record`]. The reference the parity and count tests compare to.
+fn old_records_from_bodies(entries: &[super::NativeRecordBody<'_>]) -> (Vec<RecordBody>, Vec<crate::Body>) {
+    use std::sync::Arc;
+    let (mut records, mut made) = (Vec::new(), Vec::new());
+    for (k, entry) in entries.iter().enumerate() {
+        let brep = entry.body.record().clone();
+        crate::body::path_counts::BREP_CLONES.with(|c| c.set(c.get() + 2));
+        let face_count = brep.faces.len();
+        let face_origin: Vec<u64> = (0..face_count as u64).collect();
+        let sheet = brep.regions.len() <= 1 || entry.body.is_surface();
+        let color = entry.body.color().map(|c| c.map(super::unit));
+        let paint = entry.body.paint().cloned();
+        let item = k as u64 + 1;
+        let sources: Vec<_> =
+            face_origin.iter().map(|f| Some(crate::FaceSource::Imported { item, face: f + 1, payload_sha256: None, producer: None })).collect();
+        let unchecked: Vec<usize> = entry.body.unchecked_faces().into_iter().filter(|f| *f < face_count).collect();
+        let body = crate::Body::from_record(brep.clone()).unwrap().with_color(color).with_face_sources(Some(Arc::new(sources)));
+        let body = match &paint {
+            Some(paint) => body.with_paint(Some(super::body_paint(paint, &face_origin))),
+            None => body,
+        };
+        let body = body.with_unchecked_faces(unchecked.clone());
+        records.push(RecordBody {
+            name: entry.name.clone(),
+            path: vec!["Part".to_string()],
+            instance: None,
+            color,
+            paint,
+            hidden: false,
+            placement: None,
+            brep: Some(brep),
+            face_origin,
+            mesh: None,
+            copy_of: None,
+            sheet,
+            unchecked_faces: unchecked,
+        });
+        made.push(body);
+    }
+    (records, made)
+}
+
+/// Bodies of different kinds for #27257: a box, a drilled and rounded block, a coloured and
+/// painted body, bodies a STEP file of the repository gives, and one placed (lazily moved).
+fn imported_parity_bodies() -> Vec<(String, crate::Body)> {
+    use solidcore_record::Vec3;
+    let mut out: Vec<(String, crate::Body)> = Vec::new();
+    let bx = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    out.push(("box".into(), bx.clone()));
+    let rounded = crate::fillet(&bx, &[Vec3::new(20.0, 0.0, 0.0), Vec3::new(0.0, 15.0, 0.0)], 2.0).unwrap();
+    let tool = crate::cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 4.0, 22.0).unwrap();
+    let drilled = crate::boolean(&rounded, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+    let tool2 = crate::cylinder(Vec3::new(8.0, 8.0, -1.0), Vec3::Z, 2.0, 22.0).unwrap();
+    let drilled = crate::boolean(&drilled, &tool2, crate::BoolOp::Cut).unwrap().unwrap();
+    out.push(("drilled_and_rounded".into(), drilled));
+    let paint = crate::Paint {
+        opacity: 0.75,
+        faces: vec![crate::FacePaint { face: 2, color: [0.1, 0.5, 0.9], opacity: 0.5, name: Some("Accent".into()) }],
+        name: Some("ShellBlue".into()),
+        layer: None,
+    };
+    out.push(("coloured".into(), bx.clone().with_color(Some([0.2, 0.4, 0.6]))));
+    out.push(("painted".into(), bx.clone().with_color(Some([0.9, 0.1, 0.3])).with_paint(Some(paint))));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
+    for part in ["plate_100_holes", "grooved_shaft", "washer", "cylinder_nurbs"] {
+        let text = std::fs::read_to_string(dir.join(format!("{part}.step"))).unwrap();
+        let imp = step_import(&text).unwrap();
+        for (i, b) in imp.bodies.into_iter().enumerate().filter(|(_, b)| b.refused.is_none()) {
+            out.push((format!("{part}#{i}"), b.body));
+        }
+    }
+    let placed = crate::transform_matrix(&bx, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -7.0, 11.0, 1.0]]).unwrap();
+    out.push(("placed".into(), placed));
+    out
+}
+
+/// The record and body made from a body's own record are equal to the bit to what the previous
+/// path made, whatever the body (#27257).
+#[test]
+fn own_record_and_body_is_bit_identical_to_the_double_clone_and_check() {
+    let bodies = imported_parity_bodies();
+    assert!(bodies.len() >= 8, "{} bodies", bodies.len());
+    for (name, src) in &bodies {
+        let old_record = src.record().clone();
+        let old_body = crate::Body::from_record(old_record.clone()).unwrap();
+        let (record, body) = src.own_record_and_body().unwrap();
+        assert_eq!(record, old_record, "{name}: record");
+        assert_eq!(serde_json::to_string(&record).unwrap(), serde_json::to_string(&old_record).unwrap(), "{name}: record bytes");
+        assert_eq!(body.record(), old_body.record(), "{name}: body record");
+        assert_eq!(serde_json::to_string(body.record()).unwrap(), serde_json::to_string(old_body.record()).unwrap(), "{name}: body bytes");
+        assert_eq!(body.size.to_bits(), old_body.size.to_bits(), "{name}: size");
+        assert_eq!(body.holds_kernel_form(), old_body.holds_kernel_form(), "{name}: kernel form");
+        assert_eq!((body.color(), body.paint(), body.face_sources(), body.unchecked_faces()), (None, None, None, Vec::new()), "{name}: bare");
+        assert_ne!(body.solid_id(), src.solid_id(), "{name}: own allocation");
+    }
+}
+
+/// `records_from_bodies` gives the same records and bodies as before, colour, paint, face sources
+/// and unchecked faces included (#27257).
+#[test]
+fn records_from_bodies_matches_the_previous_path_exactly() {
+    let mut named = imported_parity_bodies();
+    // Faces the source body names unchecked travel as before (those inside its face count).
+    let (_, last) = named.last().cloned().unwrap();
+    named.push(("unchecked".into(), last.with_unchecked_faces(vec![0, 99])));
+    let entries: Vec<_> = named.iter().map(|(n, b)| super::NativeRecordBody { name: n.clone(), body: b }).collect();
+    let (old_records, old_bodies) = old_records_from_bodies(&entries);
+    let (new_records, imp) = super::records_from_bodies("Part", &entries).unwrap();
+    assert_eq!(new_records.bodies.len(), old_records.len());
+    for ((name, _), ((new, old), (new_body, old_body))) in
+        named.iter().zip(new_records.bodies.iter().zip(&old_records).zip(imp.bodies.iter().map(|i| &i.body).zip(&old_bodies)))
+    {
+        assert_eq!(new, old, "{name}: RecordBody");
+        assert_eq!(serde_json::to_string(new).unwrap(), serde_json::to_string(old).unwrap(), "{name}: RecordBody bytes");
+        assert_eq!(new_body.record(), old_body.record(), "{name}: record");
+        assert_eq!(new_body.size.to_bits(), old_body.size.to_bits(), "{name}: size");
+        assert_eq!(new_body.color(), old_body.color(), "{name}: colour");
+        assert_eq!(new_body.paint(), old_body.paint(), "{name}: paint");
+        assert_eq!(new_body.face_sources(), old_body.face_sources(), "{name}: face sources");
+        assert_eq!(new_body.unchecked_faces(), old_body.unchecked_faces(), "{name}: unchecked faces");
+    }
+}
+
+/// Counts, not times: before, a ready body's import cloned its record twice and checked it once;
+/// now it clones twice (the record and the body are two owners) and checks nothing again. A body
+/// whose record is not ready is checked as before (#27257).
+#[test]
+fn records_from_bodies_checks_a_ready_record_once_not_again() {
+    let bodies = imported_parity_bodies();
+    let mut ready = 0;
+    for (name, src) in &bodies {
+        let entries = [super::NativeRecordBody { name: name.clone(), body: src }];
+        crate::body::path_counts::take();
+        let _ = old_records_from_bodies(&entries);
+        let before = crate::body::path_counts::take();
+        let _ = super::records_from_bodies("Part", &entries).unwrap();
+        let after = crate::body::path_counts::take();
+        assert_eq!(before, (1, 2), "{name}: before (record checks, record clones)");
+        if matches!(src.record, crate::body::RecordCell::Ready(_)) {
+            assert_eq!(after, (0, 2), "{name}: after");
+            ready += 1;
+        } else {
+            assert_eq!(after, (1, 2), "{name}: a record not ready is checked as before");
+        }
+    }
+    assert!(ready >= 8 && ready < bodies.len(), "{ready} ready of {}", bodies.len());
+}
+
+/// A and B: the old path and the new one on the same bodies, times printed (profiling profile,
+/// never release). `cargo test -p solidcraft-kernel --lib --profile profiling -- --ignored
+/// import_path_bench --nocapture`
+#[test]
+#[ignore = "bench: prints times"]
+fn import_path_bench() {
+    let bodies = imported_parity_bodies();
+    let ready: Vec<_> = bodies.iter().filter(|(_, b)| matches!(b.record, crate::body::RecordCell::Ready(_))).collect();
+    let rounds = 200;
+    let time = |f: &dyn Fn(&crate::Body)| {
+        let mut per_round = Vec::new();
+        for _ in 0..rounds {
+            let t = std::time::Instant::now();
+            for (_, b) in &ready {
+                f(b);
+            }
+            per_round.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        per_round.sort_by(f64::total_cmp);
+        per_round[per_round.len() / 2]
+    };
+    for pass in 0..2 {
+        let a = time(&|b| {
+            let r = b.record().clone();
+            std::hint::black_box((r.clone(), crate::Body::from_record(r).unwrap()));
+        });
+        let n = time(&|b| {
+            std::hint::black_box(b.own_record_and_body().unwrap());
+        });
+        println!(
+            "pass {pass}: A (clone, clone, check) {a:.3} ms  B (clone, clone) {n:.3} ms  per round of {} bodies, median of {rounds}",
+            ready.len()
+        );
+    }
+}
