@@ -30,7 +30,7 @@
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
-use crate::weld::WeldSettings;
+use crate::weld::{WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
@@ -58,7 +58,7 @@ const FACE_HEIGHT: f64 = 1.0;
 /// A surfacing row's overlap when the weld gives none: half a bead (Q197).
 const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
-const TOUCH: f64 = 0.05;
+pub(crate) const TOUCH: f64 = 0.05;
 /// How far along a spot's line into the stack its sheets are looked for when none is picked (mm).
 const STACK_REACH: f64 = 10.0;
 /// How far under a plug's hole, down the hole from its rim, the part below may be when it is not
@@ -169,6 +169,89 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
         built.notices.push(WeldNotice::PassesNotShown);
     }
     Ok(built)
+}
+
+/// Builds weld `record` as [`build_weld`] does, then gives it the all-around mark where it runs
+/// closed round its joint (T326; the panel feedback on #21664: all-around is added by itself): a
+/// fillet, butt or edge weld whose every bead is a ring ([`rings`]), as round a rod standing on a
+/// plate or round a pocket's floor. The mark goes in its settings and its saved symbol, unless the
+/// user keeps it off ([`WeldSettings::all_around_kept_off`]). A weld made and a weld rebuilt from
+/// its record both come here. A mark once set stays when the weld no longer runs closed.
+///
+/// # Errors
+/// As [`build_weld`]'s; the record is then left as it was.
+pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let built = build_weld(&record.settings, parts)?;
+    let along_a_joint = ["fillet", "butt", "edge"].contains(&record.settings.weld_type.as_str());
+    if along_a_joint && !record.settings.all_around_kept_off && rings(&built.bodies) {
+        record.settings.all_around = true;
+        if let Some(symbol) = &mut record.symbol {
+            symbol.all_round = true;
+        }
+    }
+    Ok(built)
+}
+
+/// Whether `bodies` are rings: there is a face shell, and each has a hole through it (genus 1 or
+/// more). Read from the topology alone ([`Body::topology`]) by Euler–Poincaré: one closed shell of
+/// genus `g` has `V − E + F − (L − F) = 2 − 2g`, `L` its faces' loops (an annular face has two), so
+/// `g ≥ 1` where `V + 2F ≤ E + L`. A shell is the faces joined through the edges they share.
+fn rings(bodies: &[Body]) -> bool {
+    use solidcraft_kernel::topology::TopoLoop;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut any = false;
+    for body in bodies {
+        let t = body.topology();
+        let mut shell: Vec<usize> = (0..t.face_count()).collect();
+        for e in 0..t.edge_count() {
+            for pair in t.edge_faces(e).windows(2) {
+                if pair.iter().any(|&f| f >= shell.len()) {
+                    return false;
+                }
+                let (a, b) = (root(&mut shell, pair[0]), root(&mut shell, pair[1]));
+                shell[a] = b;
+            }
+        }
+        // per shell: its vertices, its edges, how many faces and how many loops
+        let mut counts: BTreeMap<usize, (BTreeSet<u32>, BTreeSet<u32>, usize, usize)> = BTreeMap::new();
+        for f in 0..shell.len() {
+            let Some(loops) = t.face_loops(f) else {
+                return false;
+            };
+            let (vertices, edges, faces, loop_count) = counts.entry(root(&mut shell, f)).or_default();
+            *faces += 1;
+            *loop_count += loops.len();
+            for l in loops {
+                match l {
+                    TopoLoop::Edges(run) => {
+                        for (e, _) in run {
+                            edges.insert(e);
+                            vertices.extend(t.edge_vertices(e as usize).into_iter().flatten());
+                        }
+                    }
+                    TopoLoop::Vertex(v) => {
+                        vertices.insert(v);
+                    }
+                }
+            }
+        }
+        for (vertices, edges, faces, loop_count) in counts.values() {
+            if vertices.len() + 2 * faces > edges.len() + loop_count {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+/// The face `f`'s shell in `shell` (each face pointing on to one of its shell, a root to itself).
+fn root(shell: &mut [usize], mut f: usize) -> usize {
+    while shell[f] != f {
+        shell[f] = shell[shell[f]];
+        f = shell[f];
+    }
+    f
 }
 
 /// One edge or face pick, read: the part (its place in `parts`), its record index, the point

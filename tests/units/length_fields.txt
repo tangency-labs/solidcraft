@@ -527,6 +527,7 @@ inspect.classify_points .face<FaceRef>.point Point3
 inspect.classify_points .points[] Point3
 inspect.continuity .edges[]<EdgePick> Point3
 inspect.control_net .faces[] Point3
+inspect.control_net_check .face Point3
 inspect.curvature_comb .edges[] Point3
 inspect.curvature_comb .faces[] Point3
 inspect.isocurve .faces[] Point3

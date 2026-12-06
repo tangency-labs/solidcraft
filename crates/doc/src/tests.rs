@@ -87,7 +87,8 @@ mod weld_tests {
             assert!(bad.validate().is_err(), "{field}={value}");
         }
         // T50: every butt root, and a backing strip's face only with a backing root on a butt weld
-        let face = crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3) };
+        let face =
+            crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3), name: None };
         for root in crate::weld::ROOTS {
             let mut butt = settings.clone();
             (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), (*root).into());
@@ -4287,6 +4288,7 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         None,
@@ -4365,6 +4367,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         None,

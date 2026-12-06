@@ -1481,7 +1481,8 @@ fn agent_http_stream(
 fn easyprint_upload(name: &str, bytes: Vec<u8>, done: std::sync::mpsc::Sender<Result<String, String>>) {
     use solidcraft_engine::easyprint;
     let name = name.to_string();
-    std::thread::spawn(move || {
+    let refused = done.clone();
+    let spawned = std::thread::Builder::new().name("easyprint upload".into()).spawn(move || {
         let (content_type, body) = easyprint::multipart(&name, &bytes);
         let request = solidcraft_ui_egui::agent_chat::backend::HttpRequest {
             method: "POST",
@@ -1492,6 +1493,10 @@ fn easyprint_upload(name: &str, bytes: Vec<u8>, done: std::sync::mpsc::Sender<Re
         };
         let _ = done.send(agent_http(&request).and_then(|(status, body)| easyprint::parse_import_response(status, &body)));
     });
+    // No thread to upload on: answer the failure now, or the upload would wait forever.
+    if let Err(e) = spawned {
+        let _ = refused.send(Err(e.to_string()));
+    }
 }
 
 /// Secrets in the system keychain: API keys (service "SolidCraft agent chat", one entry per

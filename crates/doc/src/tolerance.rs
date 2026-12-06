@@ -138,7 +138,7 @@ impl Tolerance {
     }
 }
 
-fn valid_fit(class: &str) -> bool {
+pub fn valid_fit(class: &str) -> bool {
     // The longest accepted code is two ASCII letters and a two-digit grade.
     // Refuse hostile strings before allocating or scanning their contents.
     if class.len() > 4 {
@@ -368,6 +368,12 @@ fn dimension_deviation(deviation: f64, kind: expr::Kind, style: &DimensionStyle)
         shown.text = "0".into();
     }
     Ok(shown)
+}
+
+/// Format upper and lower limit values with shared decimal precision in `style`'s units.
+pub(crate) fn format_limits_pair(upper: f64, lower: f64, kind: expr::Kind, style: &DimensionStyle) -> Result<(String, String)> {
+    let (upper, lower) = dimension_pair(upper, lower, kind, style)?;
+    Ok((upper.text, lower.text))
 }
 
 /// Pad already-rounded fractions to their shared precision without rounding again.

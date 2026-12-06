@@ -315,6 +315,7 @@ inspect.classify_points           exact read query: crates/engine/src/schema/ins
 inspect.colored_components        display: component colours
 inspect.compare_picture           display analysis: a picture compared with the outline
 inspect.control_net               display of a read query: crates/engine/src/cmd/control_net_tests.rs
+inspect.control_net_check         exact read query: crates/engine/src/cmd/control_net_tests.rs, crates/engine/src/schema/control_net_tests.rs, solidcore-kernel nurbs::net_check and solidcore-ops surface_cvs tests
 inspect.curvature_map             display analysis: shading
 inspect.environment_map           display analysis: shading
 inspect.fastener_rationalize      read-only query: tested in crates/engine/src/cmd/fastener_rationalize_tests.rs
