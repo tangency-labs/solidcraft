@@ -2,7 +2,8 @@
 //! 6 along its 40 mm side. Touching, a gap within the silent band, a gap past it (legs grown by
 //! the whole gap), a gap past the standard's limit (ISO 5817 level D; AWS's 5 mm), an overlap,
 //! a leg off its face, a notch under a leg; volumes against (legs² / 2) × 40; the parts
-//! unchanged; the weld moving and turning with the parts (T216).
+//! unchanged; the weld moving and turning with the parts (T216); a tab through a slot welded
+//! round on top in one piece, its corners wrapped (T264).
 
 use std::f64::consts::SQRT_2;
 
@@ -167,4 +168,44 @@ fn the_weld_moves_and_turns_with_the_parts() {
     let inside = [4.0 + 8.0 / 3.0, 0.0, 8.0 / 3.0];
     assert_eq!(before.body.classify_point(Vec3::from(inside)).unwrap(), PointClass::Inside);
     assert_eq!(after.body.classify_point(Vec3::from(affine::apply_point(&m, inside))).unwrap(), PointClass::Inside);
+}
+
+/// A 20 × 6 tab through a 6 mm plate, 3 mm out on top, the slot `c` wider all round.
+fn tab_in_slot(c: f64) -> [Body; 2] {
+    let plate = cuboid([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]);
+    let slot = cuboid([-10.0 - c, -3.0 - c, -7.0], [10.0 + c, 3.0 + c, 1.0]);
+    [boolean(&plate, &slot, BoolOp::Cut).unwrap().unwrap(), cuboid([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0])]
+}
+
+/// The legs-2.5 triangle along the tab's four sides on top (6 + 6 + 20 + 20 long), and at each of its
+/// four corners the triangle turned a quarter round the tab's upright edge (Pappus: π/2 × area
+/// 3.125 × its centroid 2.5/3 out): 162.5 + 16.362_461_737_446_84.
+const RING: f64 = 178.862_461_737_446_84;
+
+#[test]
+fn a_tab_through_a_slot_is_welded_round_on_top_in_one_piece() {
+    // T264: touching, and across a clearance within the silent band, the four beads on the plate's
+    // top are one ring wrapped round the tab's corners; the parts unchanged.
+    for c in [0.0, 0.3] {
+        let p = tab_in_slot(c);
+        let (ra, rb) = (p[0].record().clone(), p[1].record().clone());
+        let top: Vec<FoundJoint> =
+            find_joints([&p[0], &p[1]], DEFAULT_REACH_MM).unwrap().into_iter().filter(|j| j.path.iter().all(|q| q[2].abs() < 1e-6)).collect();
+        assert_eq!(top.len(), 4, "clearance {c}: {top:?}");
+        let w = fillet_weld_between_joints([&p[0], &p[1]], &top, 2.5, &flat(), &iso(), Level::C).unwrap();
+        let v = validity(&w.body);
+        assert!(v.record.is_ok() && matches!(v.smlib, Some(SmlibCheck::Valid)), "clearance {c}: {v:?}");
+        let got = w.body.volume_at(1e-9).unwrap();
+        assert!((got - RING).abs() <= 1e-6 * RING, "clearance {c}: volume {got} against {RING}");
+        assert_eq!(w.body.lumps().unwrap().len(), 1, "clearance {c}: one piece");
+        assert!(w.notices.is_empty(), "clearance {c}: {:?}", w.notices);
+        assert_eq!((p[0].record(), p[1].record()), (&ra, &rb), "clearance {c}: a part changed");
+    }
+    // one joint alone is the bead fillet_weld_between builds
+    let p = tab_in_slot(0.3);
+    let side = find_joints([&p[0], &p[1]], DEFAULT_REACH_MM).unwrap().into_iter().find(|j| j.path.iter().all(|q| q[2].abs() < 1e-6)).unwrap();
+    let one = fillet_weld_between_joints([&p[0], &p[1]], std::slice::from_ref(&side), 2.5, &flat(), &iso(), Level::C).unwrap();
+    let alone = fillet_weld_between([&p[0], &p[1]], &side, 2.5, &flat(), &iso(), Level::C).unwrap();
+    assert!((one.body.volume_at(1e-9).unwrap() - alone.body.volume_at(1e-9).unwrap()).abs() < 1e-9);
+    assert!(matches!(fillet_weld_between_joints([&p[0], &p[1]], &[], 2.5, &flat(), &iso(), Level::C), Err(FilletRefusal::Invalid(_))));
 }

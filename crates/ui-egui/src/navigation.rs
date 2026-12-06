@@ -10,9 +10,9 @@
 //! canvases must call `navigation::handle` rather than reading drags or the wheel themselves;
 //! `hand_rolled_camera_input_is_rejected` fails when they do.
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::points::{centroid_and_mean_radius, point_displacement, point_distance};
 use solidcraft_viewport::Camera;
@@ -847,6 +847,50 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
     app.session.camera = request;
     app.viewport.orbit_free = free;
     app.viewport.spin = spin;
+}
+
+/// The drag under way in a camera view drawn in the same frame as the model view (the Endplate
+/// Connector's sketch), swapped in round its navigation: neither view takes up the other's drag,
+/// nor ends it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ViewDrag {
+    button_nav: Option<crate::viewport::ButtonNav>,
+    primary_nav: Option<NavMode>,
+    modifier_nav: Option<(NavMode, Pos2)>,
+    right_drag: bool,
+    zoom_shortcut_drag: bool,
+    form_shift_press: bool,
+    orbit_from: Option<OrbitFrom>,
+    orbit_flip: Option<bool>,
+    orbit_roll: Option<bool>,
+    orbit_pivot: Option<Vec3>,
+    orbit_pivot_at: Option<Pos2>,
+    orbit_mark: Option<Vec3>,
+    cursor_wrap: Option<egui::Vec2>,
+}
+
+impl ViewDrag {
+    /// A drag of this view's is under way: its button still down, or let go this frame.
+    pub(crate) fn active(&self) -> bool {
+        self.button_nav.is_some() || self.primary_nav.is_some() || self.right_drag || self.zoom_shortcut_drag || self.orbit_from.is_some()
+    }
+
+    pub(crate) fn swap(&mut self, app: &mut SolveApp) {
+        let v = &mut app.viewport;
+        std::mem::swap(&mut self.button_nav, &mut v.button_nav);
+        std::mem::swap(&mut self.primary_nav, &mut v.primary_nav);
+        std::mem::swap(&mut self.modifier_nav, &mut v.modifier_nav);
+        std::mem::swap(&mut self.right_drag, &mut v.right_drag);
+        std::mem::swap(&mut self.zoom_shortcut_drag, &mut v.zoom_shortcut_drag);
+        std::mem::swap(&mut self.form_shift_press, &mut v.form_shift_press);
+        std::mem::swap(&mut self.orbit_from, &mut v.orbit_from);
+        std::mem::swap(&mut self.orbit_flip, &mut v.orbit_flip);
+        std::mem::swap(&mut self.orbit_roll, &mut v.orbit_roll);
+        std::mem::swap(&mut self.orbit_pivot, &mut v.orbit_pivot);
+        std::mem::swap(&mut self.orbit_pivot_at, &mut v.orbit_pivot_at);
+        std::mem::swap(&mut self.orbit_mark, &mut v.orbit_mark);
+        std::mem::swap(&mut self.cursor_wrap, &mut v.cursor_wrap);
+    }
 }
 
 /// Navigation runs before tool dialogs. Keep a middle press's clipboard side effects out of
@@ -7602,7 +7646,7 @@ mod view_key_tests {
     /// sketch's own normal (X × Z, along -Y here), its +X points to the screen's right.
     #[test]
     fn a_sketch_look_at_under_a_frame_keeps_its_x_to_the_right() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_viewport::{Camera, ViewFrame};
         let f = ViewFrame::new(Vec3::Z, -Vec3::Y).unwrap();
         let cam = Camera { frame: Some(f), ..Default::default() }.looking_from(-Vec3::Y);

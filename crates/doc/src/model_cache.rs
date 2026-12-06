@@ -2111,7 +2111,7 @@ fn cache_adopted_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::Sketch;
 
     /// A failing sketch's lost projections read back as they were saved, so a design opened
