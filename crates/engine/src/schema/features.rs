@@ -1529,7 +1529,7 @@ pub enum MoveResult {
 /// A pattern direction, as `features::pattern_rect` reads `dir1` and `dir2` (`params::vec3`):
 /// `[x, y, z]` or `{x, y, z}` of finite numbers, with the handler's message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PatternDir(pub solidcore_record::Vec3);
+pub struct PatternDir(pub cad_values::Vec3);
 
 impl<'de> Deserialize<'de> for PatternDir {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -2083,14 +2083,14 @@ pub struct DraftParams {
 const MAX_THREAD_FACES: usize = 1024;
 
 /// The handler's reading of one Thread face pick: a point, or an object with a `point`.
-fn thread_point(v: &Value) -> Option<solidcore_record::Vec3> {
+fn thread_point(v: &Value) -> Option<cad_values::Vec3> {
     crate::params::vec3(v).or_else(|| v.get("point").and_then(crate::params::vec3))
 }
 
 /// Thread's `face`: a point on a cylindrical face, `[x, y, z]`, `{x, y, z}` or `{point}`, read as
 /// the handler reads it, with its message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ThreadFacePoint(pub solidcore_record::Vec3);
+pub struct ThreadFacePoint(pub cad_values::Vec3);
 
 impl<'de> Deserialize<'de> for ThreadFacePoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
