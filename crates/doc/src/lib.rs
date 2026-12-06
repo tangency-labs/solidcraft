@@ -185,6 +185,7 @@ pub mod weld_spot;
 pub mod weld_stake;
 pub mod weld_stud;
 pub mod weld_surfacing;
+pub mod weld_symbol_place;
 pub mod weld_tack;
 pub mod weld_tolerance;
 

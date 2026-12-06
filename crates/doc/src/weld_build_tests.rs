@@ -26,7 +26,7 @@ fn saved(weld_type: &str, size: &[(&str, f64)], picks: Vec<(&str, Vec<WeldPick>)
         ..WeldSettings::default()
     };
     edit(&mut settings);
-    let record = WeldRecord { id: 1, number: 1, label: None, settings, symbol: None };
+    let record = WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None };
     let back: WeldRecord = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
     back.settings
 }
