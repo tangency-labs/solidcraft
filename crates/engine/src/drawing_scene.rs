@@ -4380,6 +4380,9 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     if let Some(sp) = section_prepared {
         cache.section_prepared.keep(ticket.view, *sp);
     }
+    // What came back stays within what the sheet keeps, also when it was the last view to draw
+    // (a sheet with none waiting asks [`next`] nothing more).
+    cache.keep_within(SHEET_KEPT_BYTES);
     cache.serial = cache.serial.wrapping_add(1);
     let serial = cache.serial;
     // Its last pictures show, stale, until they are drawn again.
