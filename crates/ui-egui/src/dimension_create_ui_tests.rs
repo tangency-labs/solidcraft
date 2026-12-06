@@ -3435,7 +3435,7 @@ fn orientation_chip_shows_below_ribbon_for_linear_targets_and_hides_for_circles_
     h.app.run("sketch.circle.center", json!({"center": [60, 0], "radius": 8})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 120.0;
-    h.app.cam.target = solidcore_record::Vec3::new(30.0, 10.0, 0.0);
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(30.0, 10.0, 0.0);
     h.settle();
 
     // Outside the Dimension tool: no chip.
@@ -3485,7 +3485,7 @@ fn default_auto_orientation_preserves_cursor_inference_and_resets_between_dimens
     let mut h = line([30.0, 40.0]);
     h.app.home.open = false;
     h.app.cam.distance = 220.0;
-    h.app.cam.target = solidcore_record::Vec3::new(35.0, 25.0, 0.0);
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(35.0, 25.0, 0.0);
     h.settle();
 
     assert_eq!(h.app.preferences.dimension_orientation, crate::prefs::DimensionOrientation::Auto);
@@ -3537,7 +3537,7 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
     h.app.run("sketch.line", json!({"points": [[50, 0], [70, 1]], "ids": ["l2"], "infer": false, "connect": false})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 240.0;
-    h.app.cam.target = solidcore_record::Vec3::new(35.0, 25.0, 0.0);
+    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(35.0, 25.0, 0.0);
     h.settle();
 
     let line_ends = |h: &Harness, id: &str| {
