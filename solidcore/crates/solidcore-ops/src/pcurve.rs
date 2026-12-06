@@ -86,7 +86,7 @@ pub fn complete_periodic_seams_noted(
     ),
     PeriodicSeamError,
 > {
-    use solidcore_convert::brep::{to_kernel, to_record};
+    use solidcore_convert::brep::{to_kernel_enclosing_first, to_record};
     use solidcore_record::brep::Loop;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -122,8 +122,8 @@ pub fn complete_periodic_seams_noted(
         return Ok((None, None));
     }
     let mut kernel = solidcore::Kernel::default();
-    let (mut body, order) =
-        to_kernel(&mut kernel, record, true).map_err(PeriodicSeamError::Conversion)?;
+    let (mut body, order) = to_kernel_enclosing_first(&mut kernel, record, true)
+        .map_err(PeriodicSeamError::Conversion)?;
     let mut origins: BTreeMap<_, _> = order
         .faces
         .iter()

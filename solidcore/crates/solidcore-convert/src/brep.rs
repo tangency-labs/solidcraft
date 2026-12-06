@@ -217,6 +217,39 @@ pub fn to_kernel(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<(Brep, Or
     to_kernel_with_bare_uses(k, record, trusted, &[])
 }
 
+/// Like [`to_kernel`], keeping each region's shell order as `record` lists it without running
+/// [`solidcore::topology::brep::enclosing::put_enclosing_shells_first`] ray-cast containment
+/// tests.
+///
+/// The record's regions are taken to list their enclosing shell first, as the record defines it
+/// (`Region::shells[0]`) and as [`to_record`] writes it. A record whose first shell does not
+/// geometrically enclose the others gives a body that fails `AssertValid` test 12, so a caller
+/// that checks validity, casts rays, or passes the body on without knowing the shell order should
+/// use [`to_kernel`]. For an untrusted record (`trusted == false`), the healer may still change
+/// the body.
+///
+/// # Errors
+///
+/// As [`to_kernel`], except containment-test errors from
+/// [`solidcore::topology::brep::enclosing::put_enclosing_shells_first`] (such as
+/// `MAX_CONTAINMENT_TESTS` or ray-classification failures) are not produced.
+pub fn to_kernel_enclosing_first(
+    k: &mut Kernel,
+    record: &r::Brep,
+    trusted: bool,
+) -> R<(Brep, Order)> {
+    ordered(build(k, record, trusted, &[], &[], false)?)
+}
+
+fn ordered((b, order): (Brep, Option<Order>)) -> R<(Brep, Order)> {
+    match order {
+        Some(order) => Ok((b, order)),
+        None => Err(Unsupported::NotYet(
+            "the healer changed the record's topology, so its record order is not known",
+        )),
+    }
+}
+
 /// The record built as the kernel's body, as [`to_kernel`], without its record order: an
 /// untrusted record whose topology the healer changed is its healed body.
 ///
@@ -224,7 +257,7 @@ pub fn to_kernel(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<(Brep, Or
 ///
 /// As [`to_kernel`], except for the healer's changes.
 pub fn to_kernel_body(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<Brep> {
-    build(k, record, trusted, &[], &[]).map(|(b, _)| b)
+    build(k, record, trusted, &[], &[], true).map(|(b, _)| b)
 }
 
 /// [`to_kernel`] of a record whose blend faces `unchecked` (record face indices, sorted) were
@@ -241,12 +274,7 @@ pub fn to_kernel_unchecked(
     trusted: bool,
     unchecked: &[usize],
 ) -> R<(Brep, Order)> {
-    match build(k, record, trusted, &[], unchecked)? {
-        (b, Some(order)) => Ok((b, order)),
-        (_, None) => Err(Unsupported::NotYet(
-            "the healer changed the record's topology, so its record order is not known",
-        )),
-    }
+    ordered(build(k, record, trusted, &[], unchecked, true)?)
 }
 
 /// [`to_kernel`], the uses `bare` names (each `(face, loop, position)`, sorted) going without
@@ -264,12 +292,7 @@ pub fn to_kernel_with_bare_uses(
     trusted: bool,
     bare: &[(u32, u32, u32)],
 ) -> R<(Brep, Order)> {
-    match build(k, record, trusted, bare, &[])? {
-        (b, Some(order)) => Ok((b, order)),
-        (_, None) => Err(Unsupported::NotYet(
-            "the healer changed the record's topology, so its record order is not known",
-        )),
-    }
+    ordered(build(k, record, trusted, bare, &[], true)?)
 }
 
 /// The body, and its record order unless the healer changed its topology. The kernel makes
@@ -284,6 +307,7 @@ fn build(
     trusted: bool,
     bare: &[(u32, u32, u32)],
     unchecked: &[usize],
+    order_shells: bool,
 ) -> R<(Brep, Option<Order>)> {
     record
         .validate_built()
@@ -348,7 +372,9 @@ fn build(
             && b.edge_list() == order.edges.as_slice()
             && b.vertex_list() == order.vertices.as_slice()
     };
-    put_enclosing_shells_first(k, &mut b)?;
+    if order_shells {
+        put_enclosing_shells_first(k, &mut b)?;
+    }
     // the body is assembled field by field, so its cached topology (each face's shell, each
     // loop's edges) was never derived; rebuilt last, as `Body::from_smb` does before handing out
     b.refresh_cached_topology();
