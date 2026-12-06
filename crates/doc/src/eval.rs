@@ -23256,12 +23256,25 @@ fn source_tools(
     Ok(tools)
 }
 
-/// The tools of cut `src` of a pattern or mirror, where it made them and named as its own faces,
-/// to cut again before its copies when the copies of an earlier join of the same pattern or mirror
-/// (their boxes `joined`, `None` where one has none) may have filled in what it cut (#23564). The
-/// copies come after the cut in the model, but a copy of the join stands for the join, which came
-/// before the cut: a post patterned about its own axis, with a slot cut in its wall, kept only the
-/// copies' slots. `None` when no tool's box meets a join copy's, for holes and ribs, which are
+/// A copy that a join of a pattern or mirror has joined, with its box (`None`: not known).
+struct JoinedCopy {
+    bounds: Option<solidcraft_geom::Aabb3>,
+    copy: Traced,
+}
+
+/// Less than this (mm³) of a cut tool inside a join copy is a touch, not material the copy put
+/// back into the cut.
+const REFILL_MIN_VOLUME: f64 = 1e-6;
+
+/// The tools to cut again before the copies of cut `src` of a pattern or mirror, where the
+/// copies of an earlier join of the same pattern or mirror (`joined`) filled in what it cut
+/// (#23564). The copies come after the cut in the model, but a copy of the join stands for the
+/// join, which came before the cut: a post patterned about its own axis, with a slot cut in its
+/// wall, kept only the copies' slots. Each tool is the part of one of the cut's own tools, built
+/// where it made them, inside one join copy, its faces named as the cut's. Only that material
+/// goes: features after the cut that the pattern copies too, such as a fillet on the cut's edges,
+/// keep what they added to the original (#27418). `None` when no join copy overlaps a tool (a
+/// copy that only touches the cut's opening put nothing back), for holes and ribs, which are
 /// built at each spot, and for a Form, whose tool is the one it saved.
 fn refilled_cut_tools(
     doc: &Document,
@@ -23269,7 +23282,7 @@ fn refilled_cut_tools(
     st: &ModelState,
     inputs: &ReplayInputs<'_>,
     src: &Feature,
-    joined: &[Option<solidcraft_geom::Aabb3>],
+    joined: &[JoinedCopy],
     sources: Option<&SourceStates>,
     separate: bool,
 ) -> Result<Option<Vec<Traced>>> {
@@ -23279,15 +23292,38 @@ fn refilled_cut_tools(
     let _frames = ToolFrames::install(doc, src, st);
     // A tool the cut cannot build again here leaves the cut as it was made: the copies still cut.
     let Ok(tools) = source_tools(doc, vals, st, inputs, src, sources, separate) else { return Ok(None) };
-    let meets = |t: &Traced| match tool_cut_box(&t.body, 0.0) {
-        Some(b) => joined.iter().any(|j| j.as_ref().is_none_or(|j| j.meets(&b))),
-        None => true,
-    };
-    if !tools.iter().any(meets) {
+    let mut refilled = Vec::new();
+    for tool in tools {
+        let bounds = tool_cut_box(&tool.body, 0.0);
+        let meeting = joined.iter().filter(|j| match (&bounds, &j.bounds) {
+            (Some(b), Some(j)) => j.meets(b),
+            _ => true,
+        });
+        for j in meeting {
+            match kernel::boolean(&tool.body, &j.copy.body, BoolOp::Intersect) {
+                Ok(None) => {}
+                Ok(Some(inside)) => {
+                    if kernel::measure_mass(&inside).is_ok_and(|m| m.volume > REFILL_MIN_VOLUME) {
+                        refilled.push(Traced::step(inside, &[&tool, &j.copy]));
+                    }
+                }
+                // A cancelled rebuild stops here, and is not taken for a part not found.
+                Err(e) if kernel::watch::cancelled() => return Err(e.into()),
+                // Where the part inside a copy cannot be found, the whole tool is cut again: the
+                // cut's own opening stays, as it did before #27418.
+                Err(e) => {
+                    log::debug!("pattern: cutting {} again with its whole tool: {e}", src.name);
+                    refilled.push(tool.clone());
+                    break;
+                }
+            }
+        }
+    }
+    if refilled.is_empty() {
         return Ok(None);
     }
     // Not remembered by the cut's recipe: the body it cuts is not the one the cut was made in.
-    Ok(Some(tools.into_iter().map(|t| t.rebuilt(src.id).with_recipe(None)).collect()))
+    Ok(Some(refilled.into_iter().map(|t| t.rebuilt(src.id).with_recipe(None)).collect()))
 }
 
 /// Exact box of a cut tool, grown by twice its tolerance plus `extra_tol`: tools whose boxes are
@@ -24012,8 +24048,8 @@ fn replay_planned(
     };
 
     let mut pending: Option<ReplayCutBatch<'_>> = None;
-    // The boxes of the copies joins of `plan` have joined so far (`None`: not known).
-    let mut joined: Vec<Option<solidcraft_geom::Aabb3>> = Vec::new();
+    // The copies joins of `plan` have joined so far, each with its box (`None`: not known).
+    let mut joined: Vec<JoinedCopy> = Vec::new();
     for (src, mats, placement_count) in &plan {
         if track_identity {
             record(&mut previous, &mut produced, st);
@@ -24410,7 +24446,7 @@ fn replay_planned(
             sources,
         )?;
         if op == Operation::Join {
-            joined.extend(built.copies.iter().map(|t| tool_cut_box(&t.body, 0.0)));
+            joined.extend(built.copies.iter().map(|t| JoinedCopy { bounds: tool_cut_box(&t.body, 0.0), copy: t.clone() }));
         }
         if can_batch && !built.copies.is_empty() {
             let fits_pending = pending.as_ref().is_some_and(|batch| batch.copies.len() + built.copies.len() <= batch_limit);
