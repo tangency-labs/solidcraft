@@ -455,7 +455,8 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
         return Ok((outer, faces));
     }
     // each edge's middle, exact on its curve, and its exact distance from the other plate
-    let offsets: Vec<f64> = (0..adjacency.len()).map(|e| edge_offset(body, e, other)).collect();
+    let offset_of = |e: usize| solidcraft_kernel::edge_middle_offset(body, e, other).ok().flatten().unwrap_or(f64::INFINITY);
+    let offsets: Vec<f64> = (0..adjacency.len()).map(offset_of).collect();
     let offset = |e: usize| offsets.get(e).copied().unwrap_or(f64::INFINITY);
     let edges_of = |f: usize| adjacency.iter().enumerate().filter(move |(_, (fs, _))| fs.iter().any(|&g| g as usize == f));
     // how far a face reaches from the other plate: its farthest edge's middle
@@ -496,12 +497,6 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
 /// How far `p` is from `body`.
 fn distance(body: &Body, p: [f64; 3]) -> f64 {
     body.nearest_face(p.into()).map_or(f64::INFINITY, |(d, _)| d)
-}
-
-/// How far the middle of edge `edge` of `body`, on the edge's own curve, lies from `other`, both
-/// exact; infinite for an edge with no middle.
-fn edge_offset(body: &Body, edge: usize, other: &Body) -> f64 {
-    solidcraft_kernel::edge_middle(body, edge).ok().flatten().map_or(f64::INFINITY, |m| distance(other, m.into()))
 }
 
 /// What a spot's or a seam's process makes of it (ISO 4063).
