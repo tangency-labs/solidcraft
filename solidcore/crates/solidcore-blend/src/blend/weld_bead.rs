@@ -52,7 +52,7 @@
 //! A toe past its flat face where the face runs on over a round (an edge break, a sheet's bend:
 //! tangent to it, circular in the section and the same all along a straight joint) is not
 //! refused: the leg goes on over the round, its toe on it at the leg's straight distance from
-//! the root, on a bead with no corner and square ends ([`carried_beads`]).
+//! the root, on a flat bead with no corner and square ends ([`carried_beads`]).
 //!
 //! The bead never trims or changes the body (#15132).
 //!
@@ -1484,7 +1484,9 @@ fn planar_and_foot(
                 foot.sort_unstable();
             }
             // a toe off its face: built by [`beads_together`], which carries a toe over a round
-            // (T201); where it does not build, the planar bead's refusal stands
+            // (T201). Where it does not build: its own error where that is the kernel's
+            // (cancelled, a defect) or a toe of another joint than the planar bead named (that
+            // joint carried, this one blocks); else the planar bead's refusal stands
             Err(refused) if toe_off_face(&refused) => {
                 let (_, ps, _, pj) = pick(&planar);
                 let square = [BeadEnd::Square; 2];
@@ -1501,7 +1503,14 @@ fn planar_and_foot(
                     &[],
                 ) {
                     Ok(bead) => bodies.push(bead),
-                    Err(stop) if stop.is_cancelled() => return Err(stop),
+                    Err(stop) if stop.is_cancelled() || is_defect(&stop) => return Err(stop),
+                    Err(other)
+                        if toe_off_face(&other)
+                            && other.failure().map(|f| f.site.edge)
+                                != refused.failure().map(|f| f.site.edge) =>
+                    {
+                        return Err(other)
+                    }
                     Err(_) => return Err(refused),
                 }
             }
@@ -1644,19 +1653,18 @@ fn beads_together(
         };
         if let Err(refused) = toes {
             // a toe off its flat face over a round (an edge break, a bend): carried over it
-            // where nothing else shapes the bead (no corner, square ends); else the refusal
-            let plain = behind.is_empty()
-                && past.is_empty()
-                && square.is_empty()
+            // where nothing else shapes this joint's bead (no wall cut, not carried past, no
+            // corner at either end, square ends); where the carry declines, the refusal. An
+            // error of the carry itself is this call's
+            let plain = behind.get(i).is_none_or(Vec::is_empty)
+                && past.get(i).is_none_or(|by| by.iter().all(|&b| b <= 0.0))
+                && square.get(i).is_none_or(|&[a, b]| !a && !b)
                 && ends == [BeadEnd::Square; 2];
             if plain && toe_off_face(&refused) {
-                match carried_beads(k, parts, joint, &blend, legs, sagitta, &spans) {
-                    Ok(Some(beads)) => {
-                        carried.extend(beads);
-                        continue;
-                    }
-                    Err(stop) if stop.is_cancelled() => return Err(stop),
-                    _ => {}
+                if let Some(beads) = carried_beads(k, parts, joint, &blend, legs, sagitta, &spans)?
+                {
+                    carried.extend(beads);
+                    continue;
                 }
             }
             return Err(refused);
@@ -1777,14 +1785,19 @@ fn toe_off_face(refused: &SolidError) -> bool {
     )
 }
 
+/// Whether `error` is the kernel's own fault ([`BlendFailure::Defect`]), not a refusal of
+/// the request.
+fn is_defect(error: &SolidError) -> bool {
+    matches!(
+        error.failure().map(|f| &f.reason),
+        Some(crate::error::Reason::Blend(BlendFailure::Defect { .. }))
+    )
+}
+
 /// How many steps of its angle the round under a carried toe is checked at, at each station:
 /// each point found on the round's face shows the round circular there. A check's density,
 /// not derived from the faces.
 const ROUND_STEPS: u32 = 8;
-
-/// How many steps a carried bead's face is checked clear of its faces and rounds at
-/// ([`carried_beads`]). A check's density, not derived from the faces.
-const FACE_STEPS: u32 = 32;
 
 /// The round a carried toe lies on, in the section's plane, as offsets from the root.
 #[derive(Debug, Clone, Copy)]
@@ -2022,16 +2035,70 @@ fn arc_between(centre: Point3, radius: f64, from: Point3, to: Point3) -> Result<
     )?))
 }
 
-/// The bead of `joint` ([`beads_together`]'s, its foot blend `blend`) at `legs` and `sagitta`
-/// along `spans`, square at each span's ends, where a toe runs off its flat face over a round
-/// (T201: an edge break, a sheet's bend): the leg goes on over the round, its toe on it at the
-/// leg's straight distance from the root ([`carried_toe`]), and the bead lies on the face and
-/// the round up to it. Built as its section swept along the joint, one body per span: the
-/// root, each leg's strip and round, and the bead's face between the toes (the chord, or the
-/// arc at the sagitta), the face's own definition not kept. `None` where it does not apply: a
-/// joint not straight between two planes, a toe neither on its face nor on a round
-/// ([`carried_toe`]), no toe carried, or a bead face that would cut into a round or a face.
-/// Every part is left as it came in.
+/// Whether the chord `[p0, p1]` (offsets from the root in the section's plane) stays clear of
+/// the part under `toe`, its face leaving the root along `u` with the bead on the side of `m`:
+/// on the bead's side of the flat strip (within `tol`) wherever it is over the strip, and
+/// outside the round's circle (by `tol`) wherever it is past where the round leaves the face.
+/// Exact over the whole chord: the strip's side is linear along it, the circle's inside
+/// quadratic.
+fn chord_clear([p0, p1]: [Vec3; 2], toe: &CarriedToe, [u, m]: [Vec3; 2], tol: f64) -> bool {
+    let chord = p1 - p0;
+    // how far past where the round leaves the face a point of the chord is, along u: linear,
+    // `past_start + past_rate * t` at `t` (0 at p0, 1 at p1); over the strip where it is <= 0
+    let (past_start, past_rate) = match toe.round {
+        Some(round) => (p0.dot(u) - round.from.dot(u), chord.dot(u)),
+        None => (-1.0, 0.0),
+    };
+    // where it crosses from strip to round, inside the chord (a rate of 0 crosses nowhere: the
+    // quotient is infinite or not a number, and filtered out)
+    let cross = Some(-past_start / past_rate).filter(|&t| t > 0.0 && t < 1.0);
+    // the strip's side is linear along the chord: its least over the strip is at an end
+    for t in [0.0, 1.0].into_iter().chain(cross) {
+        if past_start + past_rate * t <= 0.0 && (p0 + chord * t).dot(m) < -tol {
+            return false;
+        }
+    }
+    let Some(round) = toe.round else {
+        return true;
+    };
+    // inside the circle shrunk by tol where |p0 - centre + t chord|^2 < (radius - tol)^2: a
+    // quadratic in t, below 0 between its two roots
+    let inner = round.radius - tol;
+    let offset = p0 - round.centre;
+    let square = chord.dot(chord);
+    if inner <= 0.0 || square <= 0.0 {
+        return true;
+    }
+    let linear = 2.0 * offset.dot(chord);
+    let constant = offset.dot(offset) - inner * inner;
+    let discriminant = linear * linear - 4.0 * square * constant;
+    if discriminant <= 0.0 {
+        return true;
+    }
+    let spread = discriminant.sqrt();
+    let mut lo = ((-linear - spread) / (2.0 * square)).max(0.0);
+    let mut hi = ((-linear + spread) / (2.0 * square)).min(1.0);
+    // and past where the round leaves the face
+    if past_rate > 0.0 {
+        lo = lo.max(-past_start / past_rate);
+    } else if past_rate < 0.0 {
+        hi = hi.min(-past_start / past_rate);
+    } else if past_start <= 0.0 {
+        return true;
+    }
+    lo >= hi
+}
+
+/// The bead of `joint` ([`beads_together`]'s, its foot blend `blend`) at `legs`, flat
+/// (`sagitta` 0), along `spans`, square at each span's ends, where a toe runs off its flat
+/// face over a round (T201: an edge break, a sheet's bend): the leg goes on over the round,
+/// its toe on it at the leg's straight distance from the root ([`carried_toe`]), and the bead
+/// lies on the face and the round up to it. Built as its section swept along the joint, one
+/// body per span: the root, each leg's strip and round, and the bead's face, the chord between
+/// the toes. `None` where it does not apply: a curved bead face (a nonzero `sagitta`: its swept
+/// wall would have no blend definition), a joint not straight between two planes, a toe
+/// neither on its face nor on a round ([`carried_toe`]), no toe carried, or a chord that would
+/// cut into a round or a face ([`chord_clear`]). Every part is left as it came in.
 ///
 /// # Errors
 ///
@@ -2046,6 +2113,11 @@ fn carried_beads(
     sagitta: f64,
     spans: &[BeadSpan],
 ) -> Result<Option<Vec<Brep>>> {
+    // a curved bead face over a round would be a swept wall with no blend definition of its
+    // own: not carried, refused as before
+    if sagitta != 0.0 {
+        return Ok(None);
+    }
     let (curve, interval) = joint.curve(parts)?;
     let start = curve.evaluate_point(k, interval.min())?;
     let end = curve.evaluate_point(k, interval.max())?;
@@ -2112,33 +2184,12 @@ fn carried_beads(
     if t0.round.is_none() && t1.round.is_none() {
         return Ok(None);
     }
-    // the bead's face between the toes, at the joint's start
-    let arc = (sagitta != 0.0)
-        .then(|| {
-            BeadArc::new(
-                start + t0.at,
-                start + t1.at,
-                dir,
-                (t0.at + t1.at) * 0.5,
-                sagitta,
-            )
-        })
-        .transpose()?;
-    // and clear of each face and round: on the bead's side of each flat strip, outside each
-    // round past where it leaves its face
-    let clear = |p: Vec3, toe: &CarriedToe, [u, m]: [Vec3; 2]| match toe.round {
-        Some(r) if p.dot(u) > r.from.dot(u) => (p - r.centre).length() >= r.radius - tol,
-        _ => p.dot(m) >= -tol,
-    };
-    for step in 0..=FACE_STEPS {
-        let s = f64::from(step) / f64::from(FACE_STEPS);
-        let p = match &arc {
-            Some(arc) => arc.point(arc.turn * s) - start,
-            None => t0.at + (t1.at - t0.at) * s,
-        };
-        if !clear(p, &t0, frame0) || !clear(p, &t1, frame1) {
-            return Ok(None);
-        }
+    // the bead's face, the chord between the toes, clear of each face and round over its
+    // whole length (exactly: the chord is a line, the round a circle)
+    if !chord_clear([t0.at, t1.at], &t0, frame0, tol)
+        || !chord_clear([t0.at, t1.at], &t1, frame1, tol)
+    {
+        return Ok(None);
     }
     // swept counter-clockwise about the sweep, as the planar bead's ([`Frame::sweep`])
     let ccw = t0.at.cross(t1.at).dot(dir) > 0.0;
@@ -2162,21 +2213,10 @@ fn carried_beads(
             None => curves.push(Curve::from(create_line_segment(root, root + t0.at)?)),
         }
         // the bead's face to the second toe
-        curves.push(match &arc {
-            Some(arc) => {
-                let mut placement = Axis2Placement::default();
-                placement.set_canonical(arc.centre + dir * base, arc.x, arc.y)?;
-                Curve::from(BSplineCurve::create_circle_segment(
-                    3,
-                    &placement,
-                    arc.radius,
-                    0.0,
-                    arc.turn.to_degrees(),
-                    NurbCircleParam::Quadratic,
-                )?)
-            }
-            None => Curve::from(create_line_segment(root + t0.at, root + t1.at)?),
-        });
+        curves.push(Curve::from(create_line_segment(
+            root + t0.at,
+            root + t1.at,
+        )?));
         // and back along the second leg to the root
         match t1.round {
             Some(r) => {

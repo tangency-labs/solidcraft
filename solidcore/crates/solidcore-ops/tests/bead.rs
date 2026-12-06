@@ -970,7 +970,9 @@ fn a_leg_past_a_rounded_edge_runs_on_over_the_round() {
             [PointClass::Inside, PointClass::Inside, PointClass::Outside],
             "{name}"
         );
-        // 10 up the web reaches past the round (at most sqrt(3^2 + 8^2) = 8.54 from the root)
+        // 10 up the web reaches past the round (at most sqrt(3^2 + 8^2) = 8.54 from the root):
+        // refused with the leg that fits on the flat side, 5 (the halving's bracket and the
+        // face's tolerance below it), which builds
         let past = weld_among(
             &parts,
             &[Placed::Meet(meet([10.0, LEG]))],
@@ -978,7 +980,26 @@ fn a_leg_past_a_rounded_edge_runs_on_over_the_round() {
             &[],
             [End::Square; 2],
         );
-        assert!(past.is_err(), "{name}: a leg past the round was built");
+        let Err(Error::TooLarge {
+            size,
+            kind: FitKind::Leg,
+            ..
+        }) = past
+        else {
+            panic!(
+                "{name}: a leg past the round gave {:?}",
+                past.map(|_| "a bead")
+            )
+        };
+        assert!((5.0 - 1e-4..=5.0).contains(&size), "{name}: fits at {size}");
+        weld_among(
+            &parts,
+            &[Placed::Meet(meet([size, LEG]))],
+            0.0,
+            &[],
+            [End::Square; 2],
+        )
+        .unwrap_or_else(|e| panic!("{name}: the leg that fits, {size}: {e:?}"));
         assert_eq!(
             [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()],
             before,
@@ -997,6 +1018,25 @@ fn a_leg_past_a_rounded_edge_runs_on_over_the_round() {
         "one part: {v} against {want}"
     );
     assert_eq!(t.to_smb(false).unwrap(), before, "the part changed");
+    // a batch: that joint carries, and a second, at the foot of a sharp-topped web 4 high asked
+    // for legs of 10, blocks: the refusal is the second's, with its own fit (4), not the first's
+    // flat side (5)
+    let short = make_box([80.0, 0.0, 10.0], [5.0, LENGTH, 4.0]).unwrap();
+    let two = union_all(vec![base(), rounded_web(), short]).unwrap();
+    let a = edge_at(&two, [45.0, 50.0, 10.0]);
+    let b = edge_at(&two, [80.0, 50.0, 10.0]);
+    match beads(
+        &[&two],
+        &[joint(0, a, [LEG, LEG]), joint(0, b, [10.0, 10.0])],
+        0.0,
+    ) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Leg,
+            ..
+        }) => assert!((4.0 - 1e-4..=4.0).contains(&size), "batch: fits at {size}"),
+        got => panic!("batch: {:?}", got.map(|_| "a bead")),
+    }
 }
 
 /// Q286 with the parts moved (T216): two webs, separate parts, stand on a base and meet in a
