@@ -60,6 +60,7 @@ solidcraft-engine = { path = "crates/engine" }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
+solidcraft-ui-intent = { path = "crates/ui-intent" }
 solidcraft-ui-kit = { path = "crates/ui-kit" }
 # The app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values
 solidcraft-panel-layout = { path = "crates/panel-layout" }
