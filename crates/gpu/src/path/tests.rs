@@ -2515,7 +2515,7 @@ fn path_pipelines_compile_one_at_a_time() {
 }
 
 #[test]
-fn viewport_path_backends_keep_windows_on_its_selected_backend() {
+fn viewport_path_backends_let_a_hardware_dx12_window_open_a_vulkan_or_dx12_path_device() {
     for backend in [wgpu::Backend::Gl, wgpu::Backend::Vulkan] {
         let allowed = viewport_path_backends(backend, wgpu::DeviceType::DiscreteGpu, true);
         assert_eq!(allowed, wgpu::Backends::from(backend));
