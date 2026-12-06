@@ -218,6 +218,17 @@ pub(super) fn transverse_box_evidence(
     // exterior vertex crosses the box boundary. A flat common support is
     // not this class; the axis bounds test conservatively refuses any
     // possibly overlapping coplanar footprint.
+    // The box certificate supplies nondegenerate outward face triangles.
+    // These are the exact packed coordinates; widening is lossless.
+    let support_planes: Vec<_> = support
+        .iter()
+        .map(|&face| {
+            let axis = (0..3)
+                .find(|&k| face[0][k] == face[1][k] && face[0][k] == face[2][k])
+                .expect("certified box face");
+            (axis, face[0][axis], face.map(|p| v(p.map(f64::from))))
+        })
+        .collect();
     let mut crossing = 0;
     for vertices in shell {
         cancel.check()?;
@@ -233,6 +244,22 @@ pub(super) fn transverse_box_evidence(
             return Err(scene_error(
                 "Penumbra curved contact refuses a shared support plane",
             ));
+        }
+        // An independent one-sided vertex/edge contact still has ambiguous
+        // ownership even if another facet proves a transverse crossing.
+        // On an axis-aligned plane the side comparisons are exact. Use the
+        // adaptive predicates only for the face-footprint test (Shewchuk,
+        // 1997), so a coplanar extension of the plane is not a contact.
+        for &(axis, plane, support_face) in &support_planes {
+            let signs = vertices.map(|p| (p[axis] < plane, p[axis] > plane));
+            if signs.contains(&(false, false))
+                && !(signs.contains(&(true, false)) && signs.contains(&(false, true)))
+                && forbidden_contact(vertices.map(|p| v(p.map(f64::from))), support_face, false)
+            {
+                return Err(scene_error(
+                    "Penumbra curved contact refuses a tangent point or edge on the support",
+                ));
+            }
         }
         let inside = |p: [f32; 3]| (0..3).all(|k| p[k] > lo[k] + 0.001 && p[k] < hi[k] - 0.001);
         let outside = |p: [f32; 3]| (0..3).any(|k| p[k] < lo[k] - 0.001 || p[k] > hi[k] + 0.001);
@@ -637,8 +664,34 @@ mod tests {
                 .message
                 .contains("shared support plane")
         );
-        let grazing = [[[0., 1., 1.], [-1., 1., 1.], [0., 3., 1.]]];
-        assert!(transverse_box_evidence(grazing, &box_faces, eye, lo, hi, &c).is_err());
+        let grazing = [[0., 1., 1.], [-1., 1., 1.], [0., 3., 1.]];
+        let tangent = [[0., 1., 1.], [-1., 1., 1.], [-1., 1.5, 1.]];
+        let tangent_inside = [[0., 1., 1.], [1., 1., 1.], [1., 1.5, 1.]];
+        for one_sided in [grazing, tangent, tangent_inside] {
+            for facets in [[one_sided, crossing[0]], [crossing[0], one_sided]] {
+                assert!(
+                    transverse_box_evidence(facets, &box_faces, eye, lo, hi, &c)
+                        .unwrap_err()
+                        .message
+                        .contains("tangent point or edge"),
+                );
+            }
+        }
+        let outside_footprint = [[0., 3., 1.], [-1., 1., 1.], [-1., 1.5, 1.]];
+        let mut reversed_support = box_faces;
+        reversed_support.reverse();
+        assert_eq!(
+            transverse_box_evidence(
+                [crossing[0], outside_footprint],
+                &reversed_support,
+                eye,
+                lo,
+                hi,
+                &c,
+            )
+            .unwrap(),
+            1,
+        );
         assert!(transverse_box_evidence(crossing, &box_faces[..11], eye, lo, hi, &c).is_err());
 
         let to_f64 = |t: [[f32; 3]; 3]| t.map(|p| p.map(f64::from));
