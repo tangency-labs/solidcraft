@@ -337,8 +337,10 @@ struct Scope {
 /// inside it.
 fn shareable(s: &Session, c: u64) -> bool {
     let doc = &s.doc;
-    doc.links.get(&c).is_some_and(|l| l.tree.is_none() && !l.path.trim().is_empty())
-        && !doc.parts.contains_key(&c)
+    doc.links.get(&c).is_some_and(|link| {
+        // A link can follow its file's structure even while that file has no children.
+        !link.path.trim().is_empty() && link.tree.as_ref().is_none_or(|tree| *tree == Default::default())
+    }) && !doc.parts.contains_key(&c)
         && !doc.components.iter().any(|k| k.parent == c)
         && !doc.occurrences.iter().any(|o| o.parent == c)
         && super::kept_component_refusal(s, c).is_none()
@@ -520,22 +522,18 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
                 },
             ));
         }
-        let goes_along = owners.get(&b.name).is_some_and(|c| along.contains(c));
-        if (owned || goes_along) && b.body.is_mesh() {
+        let shared_owner = owners.get(&b.name).copied().filter(|c| along.contains(c));
+        if (owned || shared_owner.is_some()) && b.body.is_mesh() {
             return Err(bad(cmd, format!("mesh body {} can't be linked", b.name)));
         }
         if owned {
             bodies.insert(b.name.clone());
-        } else if goes_along {
+        } else if let Some(owner) = shared_owner {
             // Built by the link's own Import feature: a body changed by a feature here stays here
             if !along_features.contains(&b.feature) {
                 return Err(bad(
                     cmd,
-                    format!(
-                        "body {} of linked part {} is changed in this design, so it can't go with {name}",
-                        b.name,
-                        part_name(owners[&b.name], &b.name)
-                    ),
+                    format!("body {} of linked part {} is changed in this design, so it can't go with {name}", b.name, part_name(owner, &b.name)),
                 ));
             }
             along_bodies.insert(b.name.clone());
@@ -1013,22 +1011,33 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     // No mesh bodies: `scope` refuses a component that holds one.
     let ((_, sf, faces, _, properties, _, _), _) = session_bodies(&part, &shown, false, false)?;
     // The link has a body per piece: a body in pieces keeps its name on the first
-    let mut solids: Vec<String> = Vec::new();
+    let mut solids = Vec::new();
+    let mut shared = Vec::new();
     for b in part.world_state()?.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let pieces = b.body.lumps()?.len().max(1);
-        solids.extend((1..=pieces).map(|n| if n == 1 { b.name.clone() } else { format!("{} ({n})", b.name) }));
+        let copy = sc.along.contains(&b.component);
+        for n in 1..=pieces {
+            shared.push(copy);
+            solids.push(if n == 1 { b.name.clone() } else { format!("{} ({n})", b.name) });
+        }
     }
     let state = s.model.state();
-    // The bodies of linked parts that went along are here too, under the names the new design
-    // gives them: the link's take the next free ones
+    let mut body_names = sc.bodies.clone();
     if !sc.along_bodies.is_empty() {
-        let mut taken: BTreeSet<String> = state.bodies.iter().filter(|b| !sc.bodies.contains(&b.name)).map(|b| b.name.clone()).collect();
-        for n in &mut solids {
-            if taken.contains(n.as_str()) {
-                let base = solidcraft_doc::disambiguated_body_name_base(n).unwrap_or(n).to_string();
-                *n = (2..).map(|i| format!("{base} ({i})")).find(|c| !taken.contains(c)).unwrap_or(base);
+        // A shared placement becomes another body in the new Import. Preserve every existing
+        // body's name, including names needed by features later in the assembly timeline.
+        let preferred: BTreeSet<_> = solids.iter().cloned().collect();
+        let mut taken: BTreeSet<_> = state.bodies.iter().map(|b| b.name.clone()).collect();
+        taken.extend(solids.iter().zip(&shared).filter(|(_, copy)| !**copy).map(|(n, _)| n.clone()));
+        for (name, _) in solids.iter_mut().zip(shared).filter(|(_, copy)| *copy) {
+            if !taken.insert(name.clone()) {
+                let base = solidcraft_doc::disambiguated_body_name_base(name).unwrap_or(name);
+                *name = (2usize..)
+                    .map(|i| format!("{base} ({i})"))
+                    .find(|n| !preferred.contains(n) && taken.insert(n.clone()))
+                    .ok_or_else(|| bad(CMD, "no free name for the shared part's body"))?;
             }
-            taken.insert(n.clone());
+            body_names.insert(name.clone());
         }
     }
     let before = Before::take(s)?;
@@ -1077,7 +1086,7 @@ pub(super) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
             feature: id,
             path,
             file: shown,
-            bodies: sc.bodies.iter().cloned().collect(),
+            bodies: body_names.into_iter().collect(),
             notices,
             warnings,
             copies,
@@ -2567,6 +2576,40 @@ mod tests {
         assert!(err.contains("Block is placed inside Holder and elsewhere") && err.contains("extract Block to a file of its own first"), "{err}");
         assert_eq!(serde_json::to_value(&*asm.doc).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_inserted_leaf_keeps_its_link_and_does_not_take_a_siblings_body_name() {
+        let dir = folder("inserted-shared-leaf");
+        let block = dir.join("Block.sc");
+        let child_dir = dir.join("parts");
+        std::fs::create_dir(&child_dir).unwrap();
+        let holder_file = child_dir.join("Holder.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Bolt"}));
+        run(&mut part, "file.save", json!({"path":block}));
+
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path":block,"structure":true}))["component"].as_u64().unwrap();
+        let holder = run(&mut s, "component.create", json!({"name":"Holder"}))["component"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"component":linked,"translate":[30,0,0]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.reparent", json!({"occurrence":copy,"parent":holder}));
+        run(&mut s, "component.create", json!({"name":"Plate","parent":holder}));
+        run(&mut s, "solid.box", json!({"length":60,"width":5,"height":2,"body_name":"Bolt (2)"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        run(&mut s, "file.save", json!({"path":dir.join("asm.sc")}));
+        let before = shapes(&s);
+        let out = run(&mut s, "component.extract", json!({"component":holder,"path":holder_file}));
+        assert_eq!(shapes(&s), before);
+        assert_eq!(volumes(&s)["Bolt (2)"], 600_000, "the existing name still belongs to the plate");
+        assert_eq!(volumes(&s)["Bolt (3)"], 1_000_000, "the extra bolt takes the free name");
+        assert_eq!(out["bodies"], json!(["Bolt (2)", "Bolt (3)"]));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path":holder_file}));
+        assert_eq!(link_files(&mut reopened)["Block"], link_files(&mut s)["Block"]);
+        assert!(reopened.doc.links[&linked].tree.is_some(), "the link still follows its source's structure");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A linked part defined inside the component and placed outside it too stays in this design,
