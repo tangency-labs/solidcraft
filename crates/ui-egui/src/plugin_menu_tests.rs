@@ -4652,8 +4652,8 @@ fn importer_menu_picks_first_only_when_its_manifest_says_file_first_and_cancel_o
     let mut h = crate::scenario::Harness::new();
     h.app.plugin_menu.listed = vec![listed("sample", vec![file_first_entry()])];
     h.app.plugin_menu.loaded = true;
-    h.app.services.pick_open = Some(Box::new(|extensions| {
-        assert_eq!(extensions, &["smp"]);
+    h.app.services.pick_open = Some(Box::new(|groups| {
+        assert_eq!(crate::OpenFilter::every(groups), ["smp"]);
         Box::pin(std::future::ready(None))
     }));
     open_entry(&mut h.app, 0, 0);
