@@ -15324,6 +15324,21 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
         {
             continue;
         }
+        // Per-face clearance (#2974): when a distant feature (such as cylindrical lugs 15 mm away)
+        // lifts the whole body's box above the entry plane, check each face individually before
+        // running a 3D intersection boolean. When every face is proved clear of the run-on column
+        // above `2 * slack` and a point inside that upper column classifies outside the body, the
+        // column holds no material of this body.
+        let plane_limit = 2.0 * slack;
+        if top > plane_limit
+            && let Some(cbox) = column_box
+            && b.body.faces_clear_above_plane_in_box(o, n, reach, top, cbox, plane_limit, slack)
+        {
+            let probe = o + n * (0.5 * (plane_limit + top));
+            if matches!(b.body.classify_point(probe), Ok(kernel::PointClass::Outside)) {
+                continue;
+            }
+        }
         // The same in the hole's frame, where the box is tight about its axis: a convex face (a
         // radial hole into a round bar) has all its body below the face's plane. Much cheaper
         // than the intersect below; unknown goes on to it. Along a world axis the exact box's
@@ -15343,6 +15358,8 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
         // The piece(s) of the body in the column and how high each piece's lowest point is.
         let mut reentry_floor = f64::INFINITY;
         let found = |reentry_floor: &mut f64| -> Result<Vec<(Body, f64)>> {
+            #[cfg(test)]
+            cost_tests::count(|c| c.run_on_intersects += 1);
             let Some(piece) = kernel::boolean(&b.body, &column, BoolOp::Intersect)? else { return Ok(Vec::new()) };
             // The body being drilled, around the entry point: drilled as before. The entry point
             // lies on the face, or just inside the body under a curved face's rim: the entry face's
