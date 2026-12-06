@@ -786,6 +786,70 @@ fn host_save_completion_preserves_disk_needs_save_after_switching_to_original_ro
 }
 
 #[test]
+fn finish_edit_waits_for_existing_manual_browser_save_before_restoring_row() {
+    let mut f = assembly("config-browser-manual-save-busy");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<Result<(), String>>>();
+    let tx = std::sync::Mutex::new(tx);
+    f.app.services.persist_design = Some(Box::new(move |_path, _bytes| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        tx.lock().unwrap().send(done_tx).unwrap();
+        done_rx
+    }));
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    // Start a manual browser save of Long, then request Finish before the host completes it.
+    crate::toolbar::save(&mut f.app);
+    let done_tx = rx.try_recv().expect("manual host save started");
+    let err = finish_with(&mut f.app, true).unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"), "must not activate Short while manual save is pending");
+    assert!(f.app.edit_in_place.finish_after_save.is_none());
+
+    // Completing the manual Long save must retain disk_needs_save on context.restore.
+    done_tx.send(Ok(())).unwrap();
+    settle(&mut f.app);
+    assert!(f.app.edit_in_place.active.is_some());
+    assert!(context(&f.app).restore.as_ref().is_some_and(|r| r.disk_needs_save));
+}
+
+#[test]
+fn saved_state_reentry_refuses_when_original_row_was_deleted() {
+    let mut f = assembly("config-reenter-deleted-restore-row");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    let saved_comp =
+        f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 200, 0]})).unwrap()["component"].as_u64().unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    f.app.run("config.row", json!({"name": "Short", "delete": true})).unwrap();
+
+    // prepare rejects Saved-state re-entry cleanly instead of losing the restore record.
+    crate::documents::switch(&mut f.app, 0);
+    let err = enter(&mut f.app, saved_comp, None, false).unwrap_err();
+    assert!(err.contains("Could not restore"), "{err}");
+
+    // Even if attach runs with a staged Saved-state context, it retains the prior restore context
+    // and reports the missing restore target rather than dropping restore.
+    let (mut ctx, _) = prepare(&mut f.app, f.plate, None, false).unwrap();
+    ctx.configuration = None;
+    f.app.edit_in_place.pending = Some(ctx);
+    assert!(crate::documents::reuse_path(&mut f.app, &f.plate_file.to_string_lossy()).unwrap());
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert!(f.app.status.as_ref().is_some_and(|(s, _, is_err)| *is_err && s.contains("Could not restore")), "{:?}", f.app.status);
+    crate::documents::switch(&mut f.app, 1);
+    assert!(context(&f.app).restore.is_some(), "prior restore record must remain intact");
+}
+
+#[test]
 fn a_linked_component_is_edited_in_place_and_finish_editing_updates_the_assembly() {
     let mut f = assembly("finish");
     double_click_component(&mut f.app, json!({"component": f.plate}));

@@ -244,6 +244,8 @@ fn busy(app: &SolveApp) -> bool {
     app.file_picker_busy()
         || app.file_load.busy()
         || app.saving.is_some()
+        || crate::save_job::host_pending(app, app.session.uid)
+        || app.session.path.as_deref().is_some_and(|p| crate::save_job::host_path_pending(app, p))
         || app.edit_in_place.finish_after_save.as_deref().is_some_and(|p| crate::save_job::host_path_pending(app, p))
         || app.edit_in_place.refreshing()
         || app.deferred.is_some()
@@ -522,12 +524,22 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
                     return Err(tr!(lang, "ui.edit_in_place_configuration_unmatched", name = &file_name(&part)));
                 }
             }
-        } else if let Some(orig) = existing_restore.map(|r| &r.target)
-            && let Some((restore_id, _)) = restore_target(&existing.doc, orig)
-            && !on_matching_row(&existing.doc, restore_id)
-            && (existing.is_dirty() || crate::documents::slot_busy_at(app, &part))
-        {
-            return Err(tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&part)));
+        } else if let Some(orig) = existing_restore.map(|r| &r.target) {
+            let restore_id = match validate_target_row(&existing.doc, &part, orig.id, orig.identity, lang) {
+                Ok(row) => row.id,
+                Err(reason) => {
+                    return Err(tr!(
+                        lang,
+                        "ui.edit_in_place_configuration_restore_failed",
+                        configuration = &orig.name,
+                        name = &file_name(&part),
+                        error = &reason
+                    ));
+                }
+            };
+            if !on_matching_row(&existing.doc, restore_id) && (existing.is_dirty() || crate::documents::slot_busy_at(app, &part)) {
+                return Err(tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&part)));
+            }
         }
     }
     if !ask {
@@ -666,9 +678,21 @@ pub(crate) fn attach(app: &mut SolveApp) {
             }
             app.open_meshing = None;
         }
-    } else if let Some(prev) = old_restore
-        && let Some((restore_id, restore_name)) = restore_target(&app.session.doc, &prev.target)
-    {
+    } else if let Some(prev) = old_restore {
+        let (restore_id, restore_name) = match validate_target_row(&app.session.doc, &context.part, prev.target.id, prev.target.identity, lang) {
+            Ok(row) => (row.id, row.name.clone()),
+            Err(reason) => {
+                let error = tr!(
+                    lang,
+                    "ui.edit_in_place_configuration_restore_failed",
+                    configuration = &prev.target.name,
+                    name = &file_name(&context.part),
+                    error = &reason
+                );
+                fail_attach(app, &context, old, error);
+                return;
+            }
+        };
         if !on_matching_row(&app.session.doc, restore_id) {
             if app.session.is_dirty() || working(app) {
                 let error = tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&context.part));
