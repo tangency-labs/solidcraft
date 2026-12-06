@@ -106,7 +106,9 @@ use crate::intersect::surface_drop_curve::SurfaceDropCurve;
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::intersect::surface_tracer::tracer_surface_cache;
 use crate::kernel::Kernel;
-use crate::math::{max2, rad_to_deg, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
+use crate::math::{
+    max2, rad_to_deg, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE,
+};
 use crate::nurbs::b_spline_curve::{BSplineCurve, ControlPointForm};
 use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::knots::Side;
@@ -757,6 +759,7 @@ impl DropPt {
         // radius of curvature `along^2 / (6 * across)`. Keep the traced tangents whenever
         // `across` exceeds 1% of the boundary UV tolerance and flattening would induce a
         // curvature radius below `1e-4` of the along-axis domain extent (Test #13's cusp scale).
+        // Apply that radius estimate only when `along` exceeds the parameter zero for its axis.
         let h = end.t - start.t;
         let would_cusp_monotone_crossing =
             |c0: f64,
@@ -779,7 +782,10 @@ impl DropPt {
                     return false;
                 }
                 let across = (c3 - c0).abs();
-                across > 1e-2 * tol && along * along < 6.0 * across * (along_dom * 1e-4)
+                let along_zero = EFF_ZERO_PARAM * (1.0 + along_dom);
+                along > along_zero
+                    && across > 1e-2 * tol
+                    && along * along < 6.0 * across * (along_dom * 1e-4)
             };
         let mono_u = would_cusp_monotone_crossing(
             start.uv_pd[0].x,
