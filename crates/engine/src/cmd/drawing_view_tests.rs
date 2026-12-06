@@ -4190,7 +4190,7 @@ fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
         .groups
         .iter()
         .flat_map(|group| &group.items)
-        .filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None })
+        .filter_map(|item| if let solidcraft_geom::paper::Item::Text(run) = item { Some(run.text.clone()) } else { None })
         .collect();
     for english in ["SCALE", "Scale", "Unless stated"] {
         assert!(!words.iter().any(|word| word.contains(english)), "{english} printed in English: {words:?}");
@@ -6643,7 +6643,8 @@ fn a_turned_view_turns_its_box_and_what_lines_up_with_it_is_placed_apart() {
     for (given, kept) in kept_cases {
         edit_view(&mut s, top, json!({"rotation": given}));
         assert_eq!(saved(&s, top).rotation, kept, "{given}");
-        let text = s.drawing("test").unwrap().label_text(top).unwrap_or_default();
+        let d = s.drawing("test").unwrap();
+        let text = d.label_text(top, &|words| crate::paper_words::resolve(&d.language, words)).unwrap_or_default();
         assert!(!text.contains(" 0°") && !text.contains("360°"), "{given}: {text}");
     }
     let why = edit_refused(&mut s, top, json!({"rotation": "30"}));
