@@ -180,4 +180,3 @@ pub fn certify_prism_triangles(triangles: &[[V3; 3]]) -> Option<Prism> {
     }
     Prism::from_extrusion(source, sweep)
 }
-

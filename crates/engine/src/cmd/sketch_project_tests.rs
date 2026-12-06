@@ -185,6 +185,51 @@ fn a_singly_placed_bodys_projections_keep_following_pending_moves() {
     }
 }
 
+/// Whether a picked body is singly placed agrees with counting `Document::placements` (#24011):
+/// pattern copies behind the timeline marker are not placements, and the deepest path the walk
+/// gives (`MAX_PLACEMENT_DEPTH + 1` occurrences) is one.
+#[test]
+fn a_singly_placed_component_is_counted_as_the_placement_walk_counts_it() {
+    let by_walk = |doc: &solidcraft_doc::Document, c: u64| doc.placements().iter().filter(|(p, ..)| *p == c).take(2).count() == 1;
+
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Unit"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Unit"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    let feature = pattern["feature"].as_u64().unwrap();
+    let copy = pattern["occurrences"][0].as_u64().unwrap();
+    let unit = s.doc.occurrences.iter().find(|o| o.id == copy).unwrap().component;
+    assert!(!by_walk(&s.doc, unit));
+    assert!(!super::is_singly_placed(&s.doc, unit));
+    let marker = s.doc.feature_index(feature).unwrap();
+    run(&mut s, "timeline.roll_to", json!({"position": marker}));
+    assert!(by_walk(&s.doc, unit), "the rolled-back copy is not a placement");
+    assert!(super::is_singly_placed(&s.doc, unit), "the rolled-back copy is not a placement");
+
+    // A chain of nested components `levels` deep, its last component also placed in the root.
+    for levels in [solidcraft_doc::MAX_PLACEMENT_DEPTH, solidcraft_doc::MAX_PLACEMENT_DEPTH + 1, solidcraft_doc::MAX_PLACEMENT_DEPTH + 2] {
+        let levels = levels as u64;
+        let mut doc = solidcraft_doc::Document::default();
+        let occurrence = |id: u64, component: u64, parent: u64| solidcraft_doc::Occurrence {
+            id,
+            component,
+            parent,
+            name: format!("O{id}"),
+            transform: solidcraft_doc::IDENTITY,
+            base_transform: None,
+            grounded: false,
+            bom_type: None,
+            expressed_moves: Vec::new(),
+        };
+        for component in 1..=levels {
+            doc.occurrences.push(occurrence(1000 + component, component, component - 1));
+        }
+        doc.occurrences.push(occurrence(5000, levels, 0));
+        assert_eq!(super::is_singly_placed(&doc, levels), by_walk(&doc, levels), "a chain {levels} deep");
+    }
+}
+
 #[test]
 fn manual_projection_captures_the_requested_coincident_body_producer() {
     let mut s = Session::default();
@@ -5103,4 +5148,109 @@ fn multi_loop_projected_face_follows_large_batch_parameter_jump() {
         let expected = size * 0.5 + 4.0;
         assert!((mx - expected).abs() < 1e-3 && (my - expected).abs() < 1e-3, "size={size}: max={max:?}");
     }
+}
+
+/// Include 3D Geometry keeps off-plane faces, body vertices, and other sketches' points in 3D
+/// space rather than flattening them onto the sketch plane, while coplanar references stay on the
+/// plane (#25287). Rebuilding after a parametric resize and breaking a 3D point link both keep
+/// valid 3D geometry.
+#[test]
+fn include_3d_keeps_off_plane_faces_vertices_and_sketch_points_in_3d_space() {
+    use solidcraft_kernel::api::Vec3;
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "100 mm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": "h"}));
+
+    // A source sketch on XY (z = 0) with a standalone point.
+    let src_sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let src_pt = run(&mut s, "sketch.point", json!({"point": [25, 35]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Target sketch on XY offset 150 mm: Include 3D Geometry on the +X face, a corner vertex, and
+    // the source sketch's point must keep all three at their true 3D coordinates, not z = 150.
+    let dst_sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 150}))["sketch"].as_u64().unwrap();
+    let face_link = run(&mut s, "sketch.include_3d", json!({"refs": [{"face": [100, 50, 50], "body": "Body1"}]}))["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let vertex_link = run(&mut s, "sketch.include_3d", json!({"refs": [{"vertex": [0, 100, 100], "body": "Body1"}]}))["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sk_pt_link = run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": src_sketch, "point": src_pt}]}))["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    {
+        let st = s.model.state();
+        let sk = &st.sketch(dst_sketch).unwrap().sketch;
+        // None of the three off-plane references was flattened onto the z = 150 sketch plane.
+        assert!(sk.curves.is_empty(), "off-plane face must not flatten into planar curves: {:?}", sk.curves);
+        assert_eq!(sk.points.len(), 1, "only origin in 2D points: {:?}", sk.points);
+
+        // The +X face has 4 boundary edges spanning z = 0..100 at x = 100, with exact curves.
+        let face_wires = sk.link_wires(&face_link);
+        assert_eq!(face_wires.len(), 4, "expected 4 3D wires for the +X face");
+        let z_min = face_wires.iter().flat_map(|i| &sk.wires[*i].pts).map(|p| p.z).fold(f64::INFINITY, f64::min);
+        let z_max = face_wires.iter().flat_map(|i| &sk.wires[*i].pts).map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!((z_min - 0.0).abs() < 1e-6 && (z_max - 100.0).abs() < 1e-6, "face wires z range [{z_min}, {z_max}]");
+        assert!(face_wires.iter().all(|i| !sk.wires[*i].exact.is_empty()), "included face wires keep exact curves");
+
+        // The body vertex stays at (0, 100, 100) as a 1-point linked wire.
+        let v_wires = sk.link_wires(&vertex_link);
+        assert_eq!(v_wires.len(), 1);
+        assert_eq!(sk.wires[v_wires[0]].pts.len(), 1);
+        assert!(sk.wires[v_wires[0]].pts[0].dist(Vec3::new(0.0, 100.0, 100.0)) < 1e-6, "{:?}", sk.wires[v_wires[0]].pts);
+
+        // The other sketch's point stays at (25, 35, 0) as a 1-point linked wire.
+        let p_wires = sk.link_wires(&sk_pt_link);
+        assert_eq!(p_wires.len(), 1);
+        assert_eq!(sk.wires[p_wires[0]].pts.len(), 1);
+        assert!(sk.wires[p_wires[0]].pts[0].dist(Vec3::new(25.0, 35.0, 0.0)) < 1e-6, "{:?}", sk.wires[p_wires[0]].pts);
+        sk.validate_wires().unwrap();
+    }
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Reopen from JSON and resize the box: named face and named vertex refreshes must stay in 3D
+    // space and track the new height h = 120 mm.
+    let saved = s.doc.to_json();
+    let mut reopened = Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), ..Default::default() };
+    reopened.refresh();
+    run(&mut reopened, "parameters.change", json!({"changes": {"h": "120 mm"}}));
+    {
+        let st = reopened.model.state();
+        let sk = &st.sketch(dst_sketch).unwrap().sketch;
+        assert!(sk.curves.is_empty(), "named face refresh must stay 3D");
+        let face_wires = sk.link_wires(&face_link);
+        assert_eq!(face_wires.len(), 4);
+        let z_max = face_wires.iter().flat_map(|i| &sk.wires[*i].pts).map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!((z_max - 120.0).abs() < 1e-6, "refreshed face z_max = {z_max}");
+        let v_wires = sk.link_wires(&vertex_link);
+        assert_eq!(v_wires.len(), 1);
+        assert!(sk.wires[v_wires[0]].pts[0].dist(Vec3::new(0.0, 100.0, 120.0)) < 1e-6, "{:?}", sk.wires[v_wires[0]].pts);
+    }
+
+    // Breaking the link on a 1-point linked wire turns it into a valid free 3D point.
+    run(&mut reopened, "sketch.edit", json!({"sketch": dst_sketch}));
+    run(&mut reopened, "sketch.break_link", json!({"link": vertex_link}));
+    {
+        let st = reopened.model.state();
+        let sk = &st.sketch(dst_sketch).unwrap().sketch;
+        sk.validate_wires().unwrap();
+        assert!(
+            sk.wires.iter().any(|w| w.link.is_none() && w.pts.len() == 1 && w.fit.len() == 1 && w.pts[0].dist(Vec3::new(0.0, 100.0, 120.0)) < 1e-6),
+            "broken 3D vertex link should become a free 3D point: {:?}",
+            sk.wires
+        );
+    }
+    run(&mut reopened, "sketch.finish", json!({}));
+
+    // Coplanar face and in-plane vertex stay 2D planar on the sketch plane.
+    let coplanar = run(&mut reopened, "sketch.create", json!({"plane": "XY", "offset": 120}))["sketch"].as_u64().unwrap();
+    run(&mut reopened, "sketch.include_3d", json!({"refs": [{"face": [50, 50, 120], "body": "Body1"}]}));
+    let st = reopened.model.state();
+    let sk = &st.sketch(coplanar).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 4, "coplanar face stays 2D planar");
+    assert!(sk.wires.is_empty(), "coplanar face needs no 3D wires");
 }

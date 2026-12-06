@@ -31,7 +31,9 @@ use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3, PI};
 use solidcore::nurbs::b_spline_surface::SurfParamType;
+use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
+use solidcore::primitive::api_surface_ops::create_offset_surface;
 use solidcore::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
 use solidcore::surface::procedural_blend::exact::ExactClass;
 use solidcore::surface::procedural_blend::record::SupportRecord;
@@ -548,6 +550,192 @@ fn the_conic_pair_rounds_are_their_definitions() {
         checked.iter().all(|(c, _)| *c == ExactClass::ConicPair),
         "{checked:?}"
     );
+}
+
+/// The breakpoints of a knot vector.
+fn breakpoints(knots: &[f64]) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    for &x in knots {
+        if out.last().is_none_or(|l| *l < x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// The breakpoints of a B-spline surface in u and in v.
+fn spans(s: &Surface) -> [Vec<f64>; 2] {
+    let SurfaceKind::BSpline(bs) = s.kind() else {
+        panic!("a {:?} is no B-spline", s.kind());
+    };
+    let nurb = bs.gw_nurb().unwrap();
+    [breakpoints(nurb.u_knots()), breakpoints(nurb.v_knots())]
+}
+
+/// `round`, an exact round of radius `FILLET`, offset by `d` is the round of the moved radius
+/// by its definition: a rational B-spline over the round's own spans, where an offset
+/// surface's net is fitted with as many spans as its tolerance asks for; of the round's
+/// class, its radius `FILLET + d` or `FILLET - d` (the round's normal points away from the
+/// ball's centre or at it; to 1e-12, the rounding the round's own radius is recorded with),
+/// re-certified at a bound of 0, and the same through its record;
+/// and at every parameter the round's point moved `d` along the round's unit normal
+/// `S_u x S_v`, to the rounding of evaluating both at the part's size (coordinates up to 25:
+/// 1e-12 is 180 ulps of them). Returns the moved radius.
+fn assert_offsets_as_its_round(k: &Kernel, round: &Surface, class: ExactClass, d: f64) -> f64 {
+    let off = create_offset_surface(k, round, d).unwrap();
+    assert!(
+        matches!(off.kind(), SurfaceKind::BSpline(bs) if bs.is_rational()),
+        "d {d}: the offset is a {:?}",
+        off.kind()
+    );
+    assert_eq!(spans(&off), spans(round), "d {d}: the round's own spans");
+    let blend = off.procedural_blend().unwrap();
+    assert!(matches!(blend.net(), BlendNet::Exact(_)));
+    assert_eq!(blend.bound(), 0.0);
+    assert_eq!(blend.recertify(k).unwrap(), 0.0, "d {d}");
+    let exact = blend.exact().unwrap();
+    assert_eq!(exact.class(), class, "d {d}");
+    let moved = exact.radius();
+    assert!(
+        ((moved - FILLET).abs() - d.abs()).abs() <= 1e-12,
+        "d {d}: the moved radius {moved}"
+    );
+    let rec = exact_to_record(k, &off).unwrap();
+    let json = serde_json::to_string(&rec).unwrap();
+    let back = exact_rebuild(k, &serde_json::from_str(&json).unwrap()).unwrap();
+    assert_eq!(exact_to_record(k, &back).unwrap(), rec, "d {d}");
+    assert_eq!(surface_bits(k, &off), surface_bits(k, &back), "d {d}");
+    let worst = off_the_moved_points(k, round, &off, d);
+    assert!(
+        worst < 1e-12,
+        "d {d}: the offset is {worst:e} off the round's points moved along its normal"
+    );
+    moved
+}
+
+/// The farthest `off` is, over a 21 x 21 grid of the parameters of `round`, from the round's
+/// point moved `d` along the round's unit normal `S_u x S_v`.
+fn off_the_moved_points(k: &Kernel, round: &Surface, off: &Surface, d: f64) -> f64 {
+    let dom = round.natural_uv_domain_with_nurb(k).unwrap();
+    let mut worst = 0.0_f64;
+    for i in 0..=20 {
+        for j in 0..=20 {
+            let uv = dom.evaluate(f64::from(i) / 20.0, f64::from(j) / 20.0);
+            let e = round
+                .evaluate(k, uv, 1, 1, EvaluateFlags::default())
+                .unwrap();
+            let n = e[1][0].cross(e[0][1]).unitize().unwrap();
+            let want = e[0][0] + n * d;
+            worst = worst.max(off.evaluate_point(k, uv).unwrap().distance(want));
+        }
+    }
+    worst
+}
+
+/// The least distance from `x` to the closed curve `spine` over `[0, 2 pi]` (a 2048 grid,
+/// then golden section), as [`off_spine`] measures it.
+fn spine_distance(spine: &dyn Fn(f64) -> Point3, x: Point3) -> f64 {
+    let n = 2048;
+    let dist = |t: f64| x.distance(spine(t));
+    let h = 2.0 * PI / f64::from(n);
+    let mut best = 0;
+    for m in 1..n {
+        if dist(f64::from(m) * h) < dist(f64::from(best) * h) {
+            best = m;
+        }
+    }
+    let (mut lo, mut hi) = (f64::from(best) * h - h, f64::from(best) * h + h);
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    for _ in 0..80 {
+        let (m1, m2) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if dist(m1) < dist(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    dist(0.5 * (lo + hi))
+}
+
+/// tangency-labs/solidcraft#25065: the offset of a round on a conic spine is the round of the
+/// moved radius about the same centre line, a net of the round's own spans. It was the
+/// offset surface of the round's net, with no NURBS form, which a shell then fitted with a
+/// net of hundreds of spans. The peg's r1 rim rounds (a plane and a cylinder at a slant)
+/// offset by 0.25 either way, by half the radius inward and by twice the radius outward
+/// (the ball's centre is on the side the smaller radius names): each offset is its round
+/// ([`assert_offsets_as_its_round`]), and every point of it lies at the moved radius from
+/// the closed-form spine, the ellipse the round's own centre runs on. Offset outward by the
+/// peg's radius and half again, the peg's cylinder is gone: the offset stays the offset
+/// surface of the net, without a definition, and is not refused.
+#[test]
+fn the_offset_of_a_conic_round_is_the_round_of_the_moved_radius() {
+    let (spine, _, _) = plate_and_peg_round(30f64.to_radians());
+    let (k, b, _, _) = plate_and_peg(true);
+    let mut seen = 0;
+    for f in b.faces().ids() {
+        let s = face::surface(&b, f).unwrap().unwrap();
+        if s.procedural_blend().and_then(|p| p.exact()).is_none() {
+            continue;
+        }
+        seen += 1;
+        // which way the round's normal runs: the offset by +0.25 has the radius 1.25 or 0.75
+        let tau = assert_offsets_as_its_round(&k, s, ExactClass::Conic, 0.25) - FILLET;
+        let tau = tau.signum();
+        for d in [-0.25, -0.5 * tau, 2.0 * tau] {
+            let moved = assert_offsets_as_its_round(&k, s, ExactClass::Conic, d);
+            assert!(
+                (moved - (FILLET + tau * d)).abs() <= 1e-12,
+                "d {d}: the moved radius {moved}"
+            );
+            let off = create_offset_surface(&k, s, d).unwrap();
+            let dom = off.natural_uv_domain_with_nurb(&k).unwrap();
+            for i in 0..=6 {
+                for j in 0..=6 {
+                    let uv = dom.evaluate(f64::from(i) / 6.0, f64::from(j) / 6.0);
+                    let x = off.evaluate_point(&k, uv).unwrap();
+                    let from_spine = spine_distance(&spine, x);
+                    assert!(
+                        (from_spine - moved).abs() < 1e-12,
+                        "d {d}: {from_spine} from the spine, not {moved}"
+                    );
+                }
+            }
+        }
+        // grown by more than the peg's radius, the round's ball touches the peg's cylinder
+        // shrunk by as much, onto its axis and past it: no round of the moved radius is
+        // defined there, and the offset is the offset surface of the round's net, with no
+        // definition, the round's points moved along its normal all the same
+        let d = (R + 0.5) * tau;
+        let off = create_offset_surface(&k, s, d).unwrap();
+        assert!(matches!(off.kind(), SurfaceKind::OffsetSurface(_)));
+        assert!(off.procedural_blend().and_then(|p| p.exact()).is_none());
+        let worst = off_the_moved_points(&k, s, &off, d);
+        assert!(worst < 1e-12, "past the peg: {worst:e}");
+    }
+    assert_eq!(seen, 2, "the rim's two rounds");
+}
+
+/// tangency-labs/solidcraft#25065: the same for the conic-pair class, the round where the
+/// tilted cone leaves the pole: its offset by 0.25 either way is its round of the moved
+/// radius ([`assert_offsets_as_its_round`]).
+#[test]
+fn the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius() {
+    let (k, b, _, _) = pole_and_cone(true);
+    let mut seen = 0;
+    for f in b.faces().ids() {
+        let s = face::surface(&b, f).unwrap().unwrap();
+        if s.procedural_blend().and_then(|p| p.exact()).is_none() {
+            continue;
+        }
+        seen += 1;
+        let out = assert_offsets_as_its_round(&k, s, ExactClass::ConicPair, 0.25);
+        let back = assert_offsets_as_its_round(&k, s, ExactClass::ConicPair, -0.25);
+        assert!(
+            (out + back - 2.0 * FILLET).abs() <= 1e-12,
+            "one radius grows, the other shrinks: {out} and {back}"
+        );
+    }
+    assert_eq!(seen, 2, "the conic's two rounds");
 }
 
 /// tangency-labs/solidcraft#14000, #15037: a boss r5 standing 10 out of a 40 x 40 x 10 block

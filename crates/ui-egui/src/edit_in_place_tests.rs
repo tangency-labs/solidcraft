@@ -318,6 +318,45 @@ fn a_part_already_open_is_reused_and_stays_open() {
 }
 
 #[test]
+fn finish_edit_waits_for_the_browser_to_save_an_already_open_part() {
+    let mut f = assembly("browser-finish");
+    f.app.preferences.update_changed_links = false;
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    crate::documents::open_tab(&mut f.app, opened).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(!context(&f.app).opened);
+    f.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+
+    let (started, writes) = std::sync::mpsc::channel();
+    f.app.services.persist_design = Some(Box::new(move |path, bytes| {
+        let (done, result) = std::sync::mpsc::channel();
+        started.send((path, bytes, done)).unwrap();
+        result
+    }));
+
+    finish(&mut f.app);
+    let (path, bytes, done) = writes.try_recv().unwrap();
+    assert_eq!(std::path::Path::new(&path), f.plate_file);
+    tick(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file) && f.app.session.is_dirty());
+    assert!(f.app.edit_in_place.finish_after_save.is_some(), "Finish Edit must wait for the browser's write");
+
+    std::fs::write(&path, bytes).unwrap();
+    done.send(Ok(())).unwrap();
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.folder.join("case.solidcraft")));
+    assert!(f.app.edit_in_place.active.is_none());
+    assert_eq!(f.app.docs.count(), 2, "the already-open part's tab stays");
+    assert!((volume(&f.app) - 8000.0).abs() < 1e-6);
+    let saved = crate::documents::session_at(&f.app, &path).unwrap();
+    assert!(!saved.is_dirty());
+    assert!((volume_of(saved, "") - 7000.0).abs() < 1e-6);
+}
+
+#[test]
 fn a_turned_placement_draws_the_assembly_turned_the_other_way() {
     let mut f = assembly("turned");
     // A quarter turn about Z through the plate's origin
@@ -1101,4 +1140,49 @@ fn german_edit_in_place_statuses_keep_a_stitch_diagnostic_assembly_name() {
     let status = said(&f.app);
     assert_eq!(status, tr!(language, "ui.edit_in_place_assembly_closed", name = sentence));
     assert!(!status.contains(&stitch), "{status}");
+}
+
+#[test]
+fn multi_level_edit_in_place_guards_cycles_and_cross_assembly_conflicts() {
+    let folder = std::env::temp_dir().join(format!("solidcraft-eip-multilevel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let leaf_file = folder.join("leaf.solidcraft");
+    let sub_file = folder.join("sub_assy.solidcraft");
+    let root_file = folder.join("root_assy.solidcraft");
+    let other_file = folder.join("other_assy.solidcraft");
+    save_box(&leaf_file, [10.0, 10.0, 10.0], false);
+
+    let mut sub = Session::default();
+    let leaf_in_sub = sub.execute("component.insert_design", &json!({"path": leaf_file})).unwrap()["component"].as_u64().unwrap();
+    sub.execute("file.save", &json!({"path": sub_file, "overwrite": true})).unwrap();
+
+    let mut other = Session::default();
+    let leaf_in_other = other.execute("component.insert_design", &json!({"path": leaf_file})).unwrap()["component"].as_u64().unwrap();
+    other.execute("file.save", &json!({"path": other_file, "overwrite": true})).unwrap();
+
+    let mut app = SolveApp::new(Session::default(), Default::default());
+    let sub_in_root = app.run("component.insert_design", json!({"path": sub_file})).unwrap()["component"].as_u64().unwrap();
+    app.run("file.save", json!({"path": root_file, "overwrite": true})).unwrap();
+
+    // Level 1: root_assy -> sub_assy.
+    double_click_component(&mut app, json!({"component": sub_in_root}));
+    settle(&mut app);
+    assert!(showing(&app, &sub_file));
+    assert!(app.edit_in_place.active.is_some());
+
+    // Self-reference guard: cannot edit sub_assy inside itself even via prepare/enter.
+    // Level 2: sub_assy -> leaf.
+    double_click_component(&mut app, json!({"component": leaf_in_sub}));
+    settle(&mut app);
+    assert!(showing(&app, &leaf_file));
+    assert_eq!(app.docs.count(), 3);
+
+    // Cross-assembly conflict: another assembly tab cannot hijack leaf while sub_assy holds Edit in Place on leaf.
+    crate::documents::open_tab(&mut app, other).unwrap();
+    assert!(showing(&app, &other_file));
+    let err = enter(&mut app, leaf_in_other, None, false).unwrap_err();
+    assert!(err.contains("already being edited in place"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&folder);
 }

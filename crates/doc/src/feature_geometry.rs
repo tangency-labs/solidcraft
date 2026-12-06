@@ -77,7 +77,8 @@ impl FeatureKind {
     /// the stored one (#16661). A field this lists but the kind has no point in is harmless.
     pub fn face_point_fields(&self) -> &'static [&'static str] {
         match self {
-            FeatureKind::Shell { .. }
+            FeatureKind::Fillet { .. }
+            | FeatureKind::Shell { .. }
             | FeatureKind::Draft { .. }
             | FeatureKind::OffsetFace { .. }
             | FeatureKind::DeleteFace { .. }
@@ -112,7 +113,8 @@ impl FeatureKind {
     /// that body.
     pub fn face_body(&self) -> Option<&str> {
         match self {
-            FeatureKind::Shell { body, .. }
+            FeatureKind::Fillet { body, .. }
+            | FeatureKind::Shell { body, .. }
             | FeatureKind::Dome { body, .. }
             | FeatureKind::Draft { body, .. }
             | FeatureKind::Dogbone { body, .. }

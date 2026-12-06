@@ -406,7 +406,10 @@ for `appearance.assign`, the command the Appearance dialog runs — the picture 
 window would show with the same appearance assigned.
 
 `--tool NAME` is the common case in one option: that body solid in the tool colour, every
-other body see-through around it. `--section z=27` cuts the model at a plane so the inside
+other body see-through around it. NAME may also be a part inserted with `parts.insert` or
+`file.insert_step`, or one of its placements, named by the name that insert was given: the
+bodies inside it are the ones drawn, so a build-step picture can point at "motor screw 1"
+without knowing the body name inside it. `--section z=27` cuts the model at a plane so the inside
 shows, as `inspect.section` does: an axis and the world coordinate to cut at, `,flip` to keep
 the other side, `XY`, `XZ` or `YZ` for a plane through the origin, or the command's own JSON.
 
@@ -434,6 +437,17 @@ its `--out` and `--save` files, because the bodies lack what those features shou
 feature's `error` in `timeline`, and then exits with status 1 for the same reason and lists the
 failing features on stderr; `eval --allow-errors` exits with status 0, for a design you are
 inspecting because it fails.
+
+A body the kernel cannot measure is left out of every total, so the totals are not the whole part:
+with no other body they read as an empty part, and with a body that does measure they hold that
+body's share alone. `run` and `eval` name those bodies on stderr and exit with status 1, as they do
+for a failing feature; `eval` names a failing feature and an unmeasurable body together when a
+design has both. The JSON is unchanged: `run`'s measurement report still lists them in
+`unmeasured_bodies`, each with a `reason`, and each one still carries its own `error` in `bodies`;
+`eval`'s report gives the bodies, so there you read that `error` on the body itself.
+`--allow-errors` exits with status 0 for a design you are checking despite that. A body that is
+simply open, enclosing no volume, is not one of these: it is counted in
+`total.open_bodies_skipped` and the run succeeds.
 
 A mesh `--out` that cannot mesh one body still writes the others. Each body left out is named
 on its own line on stderr, with the reason, even with `--quiet`.
