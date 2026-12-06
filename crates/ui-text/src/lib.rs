@@ -243,9 +243,22 @@ impl Catalog {
 /// Id prefixes of messages the interface reads only by id, never by their English text.
 ///
 /// Their words have a narrower meaning than the same English label elsewhere: the weld
-/// panel's "Fillet" is a fillet weld, its "Arc" a welding arc. As label candidates they
-/// sort after `ui.fillet` and `ui.arc` and took their place (#24054).
-const READ_BY_ID_ONLY: &[&str] = &["ui.weld."];
+/// panel's "Fillet" is a fillet weld, its "Arc" a welding arc (#24054), `ui.fit_close` is
+/// a hole clearance fit rather than a Close button, `ui.cell_grid.web` is cell wall width
+/// rather than the Web command, `ui.properties.frame` / `render.stage_frame` are coordinate
+/// or stage frames rather than camera framing, `ui.tab_slot.layout` / `ui.drawing_panel.layout`
+/// are sub-section layouts rather than the Layout tab, and `update.button` is the app updater
+/// rather than a document update action.
+const READ_BY_ID_ONLY: &[&str] = &[
+    "ui.weld.",
+    "ui.fit_",
+    "ui.cell_grid.web",
+    "ui.properties.frame",
+    "render.stage_frame",
+    "ui.tab_slot.layout",
+    "ui.drawing_panel.layout",
+    "update.button",
+];
 
 /// The installed catalogs, and the English one among them.
 struct Installed {

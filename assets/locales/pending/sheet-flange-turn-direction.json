@@ -1,0 +1,26 @@
+{
+  "en": {
+    "sheet.flange.turn_direction": "Turns"
+  },
+  "ar": {
+    "sheet.flange.turn_direction": "اتجاه الثني"
+  },
+  "de": {
+    "sheet.flange.turn_direction": "Biegerichtung"
+  },
+  "he": {
+    "sheet.flange.turn_direction": "כיוון כיפוף"
+  },
+  "ja": {
+    "sheet.flange.turn_direction": "曲げ方向"
+  },
+  "ko": {
+    "sheet.flange.turn_direction": "굽힘 방향"
+  },
+  "vi": {
+    "sheet.flange.turn_direction": "Hướng uốn"
+  },
+  "zh": {
+    "sheet.flange.turn_direction": "折弯方向"
+  }
+}
