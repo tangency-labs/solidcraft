@@ -129,6 +129,10 @@ pub struct WeldSettings {
     pub different_halves: bool,
     pub field_weld: bool,
     pub all_around: bool,
+    /// The user keeps the all-around mark off: a weld that runs closed round its joint does not get
+    /// it by itself ([`crate::weld_build::build_record`], T326). Left out of the file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_around_kept_off: bool,
     pub passes_shown: bool,
     /// The pass layout shown when `passes_shown` is on: passes per layer, root first (none: one
     /// pass). Fillet, butt, edge, plug and surfacing welds only ([`crate::weld_passes`]).
@@ -210,6 +214,7 @@ impl Default for WeldSettings {
             different_halves: false,
             field_weld: false,
             all_around: false,
+            all_around_kept_off: false,
             passes_shown: false,
             passes: Vec::new(),
             penetration_shown: false,

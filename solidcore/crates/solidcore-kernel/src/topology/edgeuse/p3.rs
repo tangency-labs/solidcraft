@@ -743,6 +743,15 @@ pub fn fit_tolerance(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
             if measured_faces.contains(&face) {
                 continue;
             }
+            // (a round's rail on its round: the net's certified bound, never kept in the memo,
+            // whose key does not hold the trim or the tolerances it is taken under)
+            if let Some(rail) = eu1::blend_rail_gap(k, b, eu)? {
+                measured_faces.insert(face);
+                if rail.gap_3d > gap {
+                    gap = rail.gap_3d;
+                }
+                continue;
+            }
             let base = if let Some(d) = edge_digest {
                 d
             } else {

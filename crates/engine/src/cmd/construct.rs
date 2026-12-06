@@ -156,7 +156,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_along_path")
         .contract(&PLANE_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (an edge path runs along its whole tangent chain; default false); name? The plane is square to the path there"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (an edge path runs along its whole tangent chain; default false); orientation?: \"across\" | \"along\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge); name?"),
     CommandSpec::new("construct.plane.perpendicular", "Perpendicular Plane", crate::checked!("construct.plane.perpendicular", plane_perpendicular)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_perpendicular")
@@ -560,7 +560,13 @@ fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
     let path = geo(s, p.get("path"), cmd, "path")?;
     let t = t_param(s, p, cmd)?;
     let chain = chain_param(p, cmd)?;
-    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t, chain })
+    let lie_along = match p.get("orientation") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(o)) if o == "across" => false,
+        Some(Value::String(o)) if o == "along" => true,
+        Some(_) => return Err(bad(cmd, "`orientation` must be \"across\" or \"along\"")),
+    };
+    plane(s, p, PlaneRef::AlongPath { path: Box::new(path), t, chain, lie_along })
 }
 
 fn plane_perpendicular(s: &mut Session, p: &Value) -> Result<Value> {
