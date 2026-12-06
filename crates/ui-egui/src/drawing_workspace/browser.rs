@@ -398,7 +398,10 @@ pub(super) fn show_attention(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             ui.separator();
             super::panels::pending(ui, solidcraft_ui_text::tr_label("Check Drawing"));
-            super::panels::pending(ui, solidcraft_ui_text::tr_label("Update"));
+            if !repaired && ui_kit::button(ui, solidcraft_ui_text::tr_label("Update"), ui_kit::Button::Normal).clicked() {
+                super::update_from_attention(app);
+                return;
+            }
             if !repaired
                 && snapshot.dimensions_needing_attention() == 0
                 && !snapshot.held

@@ -1,27 +1,30 @@
-//! Read-only bridge between engine drawing commands and the status controller.
-//! It does not own drawing state and never executes update or repair commands.
+//! Bridge between drawing status, saved record locations and the explicit update action.
 use crate::drawing_status_controller::DrawingStatusController;
-use serde_json::json;
+use serde_json::{Value, json};
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::ids::encode;
+use std::collections::BTreeMap;
 
-/// Refresh a complete status snapshot. Invalidates previous responses first, so
-/// an error cannot leave old information looking current.
+/// Refresh with one read-only engine command. Locations are already in the saved drawing:
+/// each dimension names its view, and each view names its sheet.
 pub fn refresh(session: &mut Session, controller: &mut DrawingStatusController) -> Result<(), String> {
     let generation = controller.invalidate();
     let status = session.execute("drawing.status", &json!({})).map_err(|error| error.to_string())?;
-    // Refresh is synchronous: no other status request can invalidate this
-    // generation between the engine call and accepting its result.
-    // The controller retains generation checks for callers that may receive
-    // delayed inspection results, but this path needs no unreachable error.
-    controller.accept_status(generation, status);
-    let request = controller.pending_inspections();
-    let mut results = std::collections::BTreeMap::new();
-    for dimension in request.inspect_ids {
-        let result = session.execute("drawing.dimension.inspect", &json!({"dimension": dimension})).map_err(|error| error.to_string());
-        results.insert(dimension, result);
-    }
-    controller.accept_inspections(request.generation, results);
+    let drawing = session.drawing("drawing.status").map_err(|error| error.to_string())?;
+    let views: BTreeMap<_, _> = drawing.views.iter().map(|view| (view.id, view.sheet)).collect();
+    let locations = drawing
+        .dimensions
+        .iter()
+        .filter_map(|dimension| views.get(&dimension.view).map(|sheet| (encode(dimension.id), (encode(dimension.view), encode(*sheet)))))
+        .collect();
+    controller.accept_status(generation, status, &locations);
     Ok(())
+}
+
+/// Use the host command path only on an explicit Update click. The result is a request
+/// to draw the views, not proof that they are already current.
+pub(crate) fn request_update(run: impl FnOnce(&str, Value) -> Result<Value, String>) -> Result<(), String> {
+    run("drawing.update", json!({})).map(|_| ())
 }
 
 #[cfg(test)]
@@ -32,11 +35,22 @@ mod tests {
     fn failed_refresh_does_not_keep_a_previous_snapshot() {
         let mut session = Session::default();
         let mut controller = DrawingStatusController::default();
-        // An empty session may reject drawing.status; either way a refresh
-        // must not invent a dimension requiring attention.
-        let _ = refresh(&mut session, &mut controller);
-        if let Some(snapshot) = controller.snapshot() {
-            assert!(snapshot.dimensions.is_empty());
-        }
+        controller.accept_status(0, json!({"dimensions":[{"dimension":"old","status":"lost"}]}), &BTreeMap::new());
+        assert!(refresh(&mut session, &mut controller).is_err());
+        assert!(controller.snapshot().is_none());
+    }
+
+    #[test]
+    fn explicit_update_uses_the_host_command_and_propagates_errors() {
+        let mut calls = Vec::new();
+        assert_eq!(
+            request_update(|id, params| {
+                calls.push((id.to_owned(), params));
+                Ok(json!({"waiting":2}))
+            }),
+            Ok(())
+        );
+        assert_eq!(calls, vec![("drawing.update".to_owned(), json!({}))]);
+        assert_eq!(request_update(|_, _| Err("update refused".into())), Err("update refused".into()));
     }
 }

@@ -18,19 +18,23 @@ pub fn selected_geometry(selection: &[Sel]) -> Result<(String, Value), String> {
     }
 }
 
+/// A saved dimension kind is a single tagged object. Unknown or malformed kinds are never guessed.
+fn reference_kind(inspection: &Value) -> Option<(&str, &Value)> {
+    let kind = inspection.get("record")?.get("kind")?.as_object()?;
+    if kind.len() != 1 {
+        return None;
+    }
+    let (name, fields) = kind.iter().next()?;
+    Some((name.as_str(), fields))
+}
+
 /// Allowed reference slots come from the saved dimension kind, never from a guess.
 /// The engine validates the chosen slot and pick again on confirmation.
 pub fn reference_slots(inspection: &Value) -> Vec<String> {
-    let Some(kind) = inspection.get("record").and_then(|r| r.get("kind")).and_then(Value::as_object) else {
+    let Some((name, fields)) = reference_kind(inspection) else {
         return Vec::new();
     };
-    if kind.len() != 1 {
-        return Vec::new();
-    }
-    let Some((name, fields)) = kind.iter().next() else {
-        return Vec::new();
-    };
-    match name.as_str() {
+    match name {
         "linear" | "angle" | "silhouettes" | "faces" => vec!["a".into(), "b".into()],
         "length" | "radial" => vec!["edge".into()],
         "cylinder" | "sphere" | "cone" => vec!["face".into()],
@@ -39,13 +43,63 @@ pub fn reference_slots(inspection: &Value) -> Vec<String> {
             .and_then(Value::as_array)
             .map(|points| (0..points.len()).map(|index| index.to_string()).collect())
             .unwrap_or_default(),
+        "baseline" | "ordinate" => {
+            let (Some(_), Some(targets)) = (fields.get("origin").and_then(Value::as_object), fields.get("targets").and_then(Value::as_array)) else {
+                return Vec::new();
+            };
+            std::iter::once("origin".to_owned()).chain((0..targets.len()).map(|index| index.to_string())).collect()
+        }
         _ => Vec::new(),
+    }
+}
+
+/// Mirror the engine's slot geometry contract; the actual repair still validates the pick.
+fn slot_pick_kind(kind: &str, slot: &str) -> Option<&'static str> {
+    let numbered = slot.parse::<usize>().is_ok_and(|n| n.to_string() == slot);
+    match (kind, slot) {
+        ("linear", "a" | "b") => Some("corner"),
+        ("angle", "a" | "b") | ("length" | "radial", "edge") => Some("edge"),
+        ("silhouettes" | "faces", "a" | "b") | ("cylinder" | "sphere" | "cone", "face") => Some("face"),
+        ("baseline" | "ordinate", "origin") => Some("corner"),
+        ("chain" | "baseline" | "ordinate", _) if numbered => Some("corner"),
+        _ => None,
+    }
+}
+
+/// The viewport currently captures edges and faces, not a corner pick.
+fn can_use_selected_geometry(kind: &str, slot: &str) -> bool {
+    matches!(slot_pick_kind(kind, slot), Some("edge" | "face"))
+}
+
+fn slot_label(kind: &str, slot: &str) -> String {
+    if slot == "origin" {
+        return solidcraft_ui_text::tr("ui.drawing_repair.slot_origin").to_owned();
+    }
+    if let Ok(index) = slot.parse::<usize>() {
+        let key = if kind == "chain" { "ui.drawing_repair.slot_point" } else { "ui.drawing_repair.slot_target" };
+        return solidcraft_ui_text::format(key, &[("number", &index.saturating_add(1).to_string())]);
+    }
+    if matches!(slot, "a" | "b") {
+        let number = if slot == "a" { "1" } else { "2" };
+        let key = match slot_pick_kind(kind, slot) {
+            Some("corner") => "ui.drawing_repair.slot_corner",
+            Some("edge") => "ui.drawing_repair.slot_edge_number",
+            Some("face") => "ui.drawing_repair.slot_face_number",
+            _ => return solidcraft_ui_text::tr("ui.drawing_repair.choose").to_owned(),
+        };
+        return solidcraft_ui_text::format(key, &[("number", number)]);
+    }
+    match slot_pick_kind(kind, slot) {
+        Some("edge") => solidcraft_ui_text::tr("ui.drawing_repair.slot_edge").to_owned(),
+        Some("face") => solidcraft_ui_text::tr("ui.drawing_repair.slot_face").to_owned(),
+        _ => solidcraft_ui_text::tr("ui.drawing_repair.choose").to_owned(),
     }
 }
 
 #[derive(Default)]
 pub struct RepairUiState {
     dimension: Option<String>,
+    kind: String,
     slot: String,
     slots: Vec<String>,
     candidates: Vec<Value>,
@@ -102,12 +156,9 @@ pub fn eligible(status: &str) -> bool {
     matches!(status, "lost" | "ambiguous")
 }
 
-// Only filter slots whose geometry type is unambiguous here. The engine still validates every pick.
-pub(crate) fn candidate_matches_slot(slot: &str, candidate: &Value) -> bool {
-    match slot {
-        "edge" | "face" => candidate.as_object().is_some_and(|obj| obj.len() == 1 && obj.contains_key(slot)),
-        _ => candidate.is_object(),
-    }
+/// Offer only the geometry type required by this dimension kind and slot.
+pub(crate) fn candidate_matches_slot(kind: &str, slot: &str, candidate: &Value) -> bool {
+    slot_pick_kind(kind, slot).is_some_and(|pick| candidate.as_object().is_some_and(|obj| obj.len() == 1 && obj.contains_key(pick)))
 }
 
 /// Returns true only after a successful mutation. Caller must invalidate/refresh status.
@@ -141,6 +192,7 @@ pub fn show(
             state.slot.clear();
             match run("drawing.dimension.inspect", serde_json::json!({"dimension": dim.id})) {
                 Ok(inspection) => {
+                    state.kind = reference_kind(&inspection).map(|(name, _)| name.to_owned()).unwrap_or_default();
                     state.slots = reference_slots(&inspection);
                     if state.slots.len() == 1 {
                         state.slot = state.slots[0].clone();
@@ -156,9 +208,6 @@ pub fn show(
                         .into_iter()
                         .filter(|candidate| candidate.is_object())
                         .collect();
-                    if state.candidates.is_empty() {
-                        state.message = Some(solidcraft_ui_text::tr("ui.drawing_repair.no_candidates").into());
-                    }
                 }
                 Err(error) => state.message = Some(solidcraft_ui_text::format("ui.drawing_repair.inspect_failed", &[("error", &error)])),
             }
@@ -168,45 +217,51 @@ pub fn show(
         ui.separator();
         ui.strong(solidcraft_ui_text::format("ui.drawing_repair.title", &[("id", &display_name(&id))]));
         ui.label(solidcraft_ui_text::tr("ui.drawing_repair.instructions"));
-        ui.label(solidcraft_ui_text::tr("ui.drawing_repair.alternative"));
-        if ui_kit::button(ui, solidcraft_ui_text::tr("ui.drawing_repair.use_selected"), ui_kit::Button::Normal).clicked() {
-            match selected_geometry(selection) {
-                Ok((slot, pick)) => {
-                    if state.slots.contains(&slot) {
-                        state.slot = slot;
-                    } else if state.slots.len() == 1 {
-                        state.slot = state.slots[0].clone();
-                    }
-                    state.candidates = vec![pick];
-                    state.candidate_index = 0;
-                    state.awaiting_confirmation = false;
-                    state.message = None;
-                }
-                Err(error) => {
-                    state.awaiting_confirmation = false;
-                    state.message = Some(error);
-                }
-            }
-        }
         if state.slots.len() > 1 {
-            let caption = if state.slot.is_empty() { solidcraft_ui_text::tr("ui.drawing_repair.choose").to_owned() } else { state.slot.clone() };
+            let caption = if state.slot.is_empty() {
+                solidcraft_ui_text::tr("ui.drawing_repair.choose").to_owned()
+            } else {
+                slot_label(&state.kind, &state.slot)
+            };
             ui_kit::dropdown_menu(ui, "drawing_repair_slot", &caption, |ui| {
                 for slot in &state.slots {
-                    if ui_kit::list_picker(ui, slot, slot, state.slot == *slot).clicked() {
+                    let label = slot_label(&state.kind, slot);
+                    if ui_kit::list_picker(ui, slot, &label, state.slot == *slot).clicked() {
                         state.slot = slot.clone();
                         state.awaiting_confirmation = false;
+                        state.message = None;
                         ui.close();
                     }
                 }
             });
         } else if !state.slot.is_empty() {
-            ui.label(solidcraft_ui_text::format("ui.drawing_repair.reference", &[("slot", &state.slot)]));
+            ui.label(solidcraft_ui_text::format("ui.drawing_repair.reference", &[("slot", &slot_label(&state.kind, &state.slot))]));
+        }
+        if can_use_selected_geometry(&state.kind, &state.slot) {
+            ui.label(solidcraft_ui_text::tr("ui.drawing_repair.alternative"));
+            if ui_kit::button(ui, solidcraft_ui_text::tr("ui.drawing_repair.use_selected"), ui_kit::Button::Normal).clicked() {
+                state.awaiting_confirmation = false;
+                match selected_geometry(selection) {
+                    Ok((_, pick)) if candidate_matches_slot(&state.kind, &state.slot, &pick) => {
+                        // Preserve engine suggestions; selecting a viewport pick must not destroy candidates for other slots.
+                        state.candidate_index = state.candidates.iter().position(|candidate| candidate == &pick).unwrap_or_else(|| {
+                            state.candidates.push(pick);
+                            state.candidates.len() - 1
+                        });
+                        state.message = None;
+                    }
+                    Ok(_) => state.message = Some(solidcraft_ui_text::tr("ui.drawing_repair.wrong_geometry").into()),
+                    Err(error) => state.message = Some(error),
+                }
+            }
+        } else if slot_pick_kind(&state.kind, &state.slot) == Some("corner") {
+            ui.label(solidcraft_ui_text::tr("ui.drawing_repair.corner_only"));
         }
         let compatible: Vec<_> = state
             .candidates
             .iter()
             .enumerate()
-            .filter(|(_, candidate)| candidate_matches_slot(&state.slot, candidate))
+            .filter(|(_, candidate)| candidate_matches_slot(&state.kind, &state.slot, candidate))
             .map(|(index, _)| index)
             .collect();
         if !compatible.contains(&state.candidate_index) {
@@ -214,6 +269,9 @@ pub fn show(
                 state.candidate_index = first;
             }
             state.awaiting_confirmation = false;
+        }
+        if compatible.is_empty() && !state.slot.is_empty() {
+            ui.label(solidcraft_ui_text::tr("ui.drawing_repair.no_candidates"));
         }
         if !compatible.is_empty() && !state.slot.is_empty() {
             let Some(candidate) = state.candidates.get(state.candidate_index) else { return false };
@@ -289,6 +347,13 @@ mod tests {
             assert_eq!(reference_slots(&inspection), expected);
         }
         assert_eq!(reference_slots(&json!({"record":{"kind":{"chain":{"points":[{},{},{}]}}}})), vec!["0", "1", "2"]);
+        for kind in ["baseline", "ordinate"] {
+            let point = json!({"body":"Plate","origin_feature":1,"edges":["edge-a","edge-b"]});
+            let inspection = json!({"record":{"kind":{(kind): {"origin":point,"targets":[point,point],"direction":"horizontal"}}}});
+            assert_eq!(reference_slots(&inspection), vec!["origin", "0", "1"], "{kind}");
+            assert!(reference_slots(&json!({"record":{"kind":{(kind): {"targets":[point]}}}})).is_empty());
+            assert!(reference_slots(&json!({"record":{"kind":{(kind): {"origin":point,"targets":{}}}}})).is_empty());
+        }
         assert!(reference_slots(&json!({"record":{}})).is_empty());
         assert!(reference_slots(&json!({"record":{"kind":{"unknown":{}}}})).is_empty());
         assert!(reference_slots(&json!({"record":{"kind":{"linear":{},"radial":{}}}})).is_empty());
@@ -306,14 +371,55 @@ mod tests {
         assert!(selected_geometry(&[]).is_err());
     }
     #[test]
-    fn candidate_types_match_unambiguous_slots() {
+    fn candidate_types_match_every_supported_dimension_slot() {
         let edge = json!({"edge":{"body":"Plate","index":0}});
         let face = json!({"face":{"body":"Plate","index":4}});
-        assert!(candidate_matches_slot("edge", &edge));
-        assert!(!candidate_matches_slot("edge", &face));
-        assert!(candidate_matches_slot("face", &face));
-        assert!(!candidate_matches_slot("face", &edge));
-        assert!(candidate_matches_slot("a", &edge));
+        let corner = json!({"corner":[1,2,3]});
+        for (kind, slot, expected) in [
+            ("linear", "a", "corner"),
+            ("linear", "b", "corner"),
+            ("angle", "a", "edge"),
+            ("angle", "b", "edge"),
+            ("length", "edge", "edge"),
+            ("radial", "edge", "edge"),
+            ("faces", "a", "face"),
+            ("faces", "b", "face"),
+            ("silhouettes", "a", "face"),
+            ("silhouettes", "b", "face"),
+            ("cylinder", "face", "face"),
+            ("sphere", "face", "face"),
+            ("cone", "face", "face"),
+            ("chain", "0", "corner"),
+            ("chain", "2", "corner"),
+            ("baseline", "origin", "corner"),
+            ("baseline", "0", "corner"),
+            ("ordinate", "origin", "corner"),
+            ("ordinate", "1", "corner"),
+        ] {
+            for (pick_kind, pick) in [("edge", &edge), ("face", &face), ("corner", &corner)] {
+                assert_eq!(candidate_matches_slot(kind, slot, pick), pick_kind == expected, "{kind}/{slot}/{pick_kind}");
+            }
+            assert_eq!(can_use_selected_geometry(kind, slot), expected != "corner", "{kind}/{slot}");
+            assert!(!candidate_matches_slot(kind, slot, &json!({"edge":{}, "face":{}})));
+        }
+        for (kind, slot) in [("unknown", "a"), ("linear", ""), ("radial", "face"), ("chain", "01"), ("chain", "origin")] {
+            assert!(!can_use_selected_geometry(kind, slot));
+            for pick in [&edge, &face, &corner] {
+                assert!(!candidate_matches_slot(kind, slot, pick));
+            }
+        }
+    }
+
+    #[test]
+    fn slot_labels_describe_the_geometry_and_numbered_targets() {
+        assert_eq!(slot_label("linear", "a"), solidcraft_ui_text::format("ui.drawing_repair.slot_corner", &[("number", "1")]));
+        assert_eq!(slot_label("angle", "b"), solidcraft_ui_text::format("ui.drawing_repair.slot_edge_number", &[("number", "2")]));
+        assert_eq!(slot_label("faces", "b"), solidcraft_ui_text::format("ui.drawing_repair.slot_face_number", &[("number", "2")]));
+        assert_eq!(slot_label("chain", "0"), solidcraft_ui_text::format("ui.drawing_repair.slot_point", &[("number", "1")]));
+        assert_eq!(slot_label("baseline", "origin"), solidcraft_ui_text::tr("ui.drawing_repair.slot_origin"));
+        assert_eq!(slot_label("ordinate", "1"), solidcraft_ui_text::format("ui.drawing_repair.slot_target", &[("number", "2")]));
+        assert_eq!(slot_label("radial", "edge"), solidcraft_ui_text::tr("ui.drawing_repair.slot_edge"));
+        assert_eq!(slot_label("cone", "face"), solidcraft_ui_text::tr("ui.drawing_repair.slot_face"));
     }
     #[test]
     fn candidate_labels_use_display_names_without_changing_world_keys() {
@@ -366,6 +472,7 @@ mod tests {
     fn cancel_clears_selection_and_confirmation() {
         let mut state = RepairUiState {
             dimension: Some("d".into()),
+            kind: "radial".into(),
             slot: "edge".into(),
             slots: vec!["edge".into()],
             candidates: vec![serde_json::json!({"edge":{"body":"b","index":1}})],
@@ -375,6 +482,7 @@ mod tests {
         };
         state.clear();
         assert!(state.dimension.is_none());
+        assert!(state.kind.is_empty());
         assert!(!state.awaiting_confirmation);
         assert!(state.candidates.is_empty());
     }

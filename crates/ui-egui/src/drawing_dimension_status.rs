@@ -1,4 +1,4 @@
-//! Read-only M1-A projection of drawing.status and drawing.dimension.inspect.
+//! Read-only projection of drawing.status enriched with saved drawing locations.
 //! No drawing command, update, repair or persistence mutation is performed here.
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,12 +19,11 @@ pub struct DimensionItem {
     pub status: String,
     pub why: Option<String>,
     pub out_of_date: bool,
-    pub inspect_error: Option<String>,
 }
 
 impl DimensionItem {
     pub fn needs_attention(&self) -> bool {
-        self.out_of_date || !matches!(self.status.as_str(), "ok" | "overridden") || self.inspect_error.is_some()
+        self.out_of_date || !matches!(self.status.as_str(), "ok" | "overridden")
     }
 }
 
@@ -42,23 +41,13 @@ impl DrawingAttention {
     pub fn dimensions_needing_attention(&self) -> usize {
         self.dimensions.iter().filter(|d| d.needs_attention()).count()
     }
-    /// An ID is returned only when inspect is needed to map it to a view/sheet.
-    pub fn dimensions_to_inspect(&self) -> Vec<&str> {
-        self.dimensions.iter().filter(|d| d.view.is_none()).map(|d| d.id.as_str()).collect()
-    }
-    /// Attach a previously fetched inspect result. Unknown/missing views remain unknown.
-    pub fn with_inspections(mut self, inspections: &BTreeMap<String, Result<Value, String>>) -> Self {
-        let sheets: BTreeMap<_, _> = self.views.iter().map(|v| (v.id.as_str(), v.sheet.as_str())).collect();
+    /// Locations come from the saved dimension and view records, never from an inspect.
+    /// Unknown or missing records remain unnamed rather than guessing from order.
+    pub fn with_locations(mut self, locations: &BTreeMap<String, (String, String)>) -> Self {
         for dim in &mut self.dimensions {
-            match inspections.get(&dim.id) {
-                Some(Ok(value)) => {
-                    let view = value.get("view").and_then(Value::as_str).map(str::to_owned);
-                    dim.sheet = view.as_deref().and_then(|id| sheets.get(id).copied()).map(str::to_owned);
-                    dim.view = view;
-                    dim.inspect_error = None;
-                }
-                Some(Err(error)) => dim.inspect_error = Some(error.clone()),
-                None => {}
+            if let Some((view, sheet)) = locations.get(&dim.id) {
+                dim.view = Some(view.clone());
+                dim.sheet = Some(sheet.clone());
             }
         }
         self
@@ -100,7 +89,6 @@ pub fn from_status(status: &Value) -> DrawingAttention {
                 status: d.get("status")?.as_str()?.to_owned(),
                 why: d.get("why").and_then(Value::as_str).map(str::to_owned),
                 out_of_date: d.get("out_of_date").and_then(Value::as_bool).unwrap_or(false),
-                inspect_error: None,
             })
         })
         .collect();
@@ -119,13 +107,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn lost_and_stale_count_once_and_map_by_inspected_view() {
+    fn lost_and_stale_count_once_and_map_by_saved_location() {
         let status = json!({"views":[{"view":"v1","sheet":"s1","status":"current"},{"view":"v2","sheet":"s2","status":"current"}],"dimensions":[{"dimension":"d1","status":"lost","why":"missing edge","out_of_date":true},{"dimension":"d1","status":"lost","out_of_date":true},{"dimension":"d2","status":"ok"}],"waiting":0});
         let a = from_status(&status);
         assert_eq!(a.dimensions_needing_attention(), 1);
         assert_eq!(a.dimensions.len(), 2);
-        let map = BTreeMap::from([("d1".into(), Ok(json!({"view":"v2"}))), ("d2".into(), Ok(json!({"view":"v1"})))]);
-        let a = a.with_inspections(&map);
+        let map = BTreeMap::from([("d1".into(), ("v2".into(), "s2".into())), ("d2".into(), ("v1".into(), "s1".into()))]);
+        let a = a.with_locations(&map);
         assert_eq!(a.dimensions[0].sheet.as_deref(), Some("s2"));
         assert_eq!(a.dimensions[1].sheet.as_deref(), Some("s1"));
     }
@@ -142,14 +130,12 @@ mod tests {
     }
 
     #[test]
-    fn inspect_failure_and_unknown_view_never_guess_sheet() {
+    fn missing_saved_dimension_never_guesses_a_location() {
         let a = from_status(&json!({"views":[{"view":"v","sheet":"s","status":"current"}],"dimensions":[{"dimension":"d","status":"ambiguous"}]}));
-        let a = a.with_inspections(&BTreeMap::from([("d".into(), Err("inspect unavailable".into()))]));
+        let a = a.with_locations(&BTreeMap::from([("other".into(), ("v".into(), "s".into()))]));
+        assert_eq!(a.dimensions[0].view, None);
         assert_eq!(a.dimensions[0].sheet, None);
         assert!(a.dimensions[0].needs_attention());
-        let a = a.with_inspections(&BTreeMap::from([("d".into(), Ok(json!({"view":"gone"})))]));
-        assert_eq!(a.dimensions[0].view.as_deref(), Some("gone"));
-        assert_eq!(a.dimensions[0].sheet, None);
     }
 }
 
@@ -218,9 +204,15 @@ mod w23a_engine_integration_tests {
         assert_eq!(lost.status, "lost", "{engine_status}");
         assert!(lost.needs_attention());
         assert!(attention.dimensions_needing_attention() >= 1);
-        let inspected = command(&mut session, "drawing.dimension.inspect", json!({"dimension": dimension}));
-        assert_eq!(inspected["status"], "lost");
-        let enriched = attention.with_inspections(&BTreeMap::from([(id.to_owned(), Ok(inspected))]));
-        assert!(enriched.dimensions.iter().find(|item| item.id == id).unwrap().view.is_some());
+        let mut controller = crate::drawing_status_controller::DrawingStatusController::default();
+        crate::drawing_status_engine::refresh(&mut session, &mut controller).unwrap();
+        let enriched = controller.snapshot().unwrap();
+        let record = session.drawing("test").unwrap();
+        let sheet = solidcraft_engine::doc::ids::encode(record.views[0].sheet);
+        for item in &enriched.dimensions {
+            assert_eq!(item.view.as_deref(), view.as_str());
+            assert_eq!(item.sheet.as_deref(), Some(sheet.as_str()));
+        }
+        assert_eq!(enriched.dimensions.iter().find(|item| item.id == id).unwrap().status, "lost");
     }
 }

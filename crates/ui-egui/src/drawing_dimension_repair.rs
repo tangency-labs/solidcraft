@@ -10,7 +10,7 @@ pub struct RepairSelection {
 }
 
 fn valid_slot(slot: &str) -> bool {
-    matches!(slot, "a" | "b" | "edge" | "face") || slot.parse::<usize>().is_ok_and(|n| n.to_string() == slot)
+    matches!(slot, "a" | "b" | "edge" | "face" | "origin") || slot.parse::<usize>().is_ok_and(|n| n.to_string() == slot)
 }
 
 fn contains_path_key(value: &Value) -> bool {
@@ -63,6 +63,16 @@ mod tests {
         assert!(prepare("d", "lost", "edge", json!({})).is_err());
         assert!(prepare("d", "lost", "edge", json!({"edge":{},"face":{}})).is_err());
         assert!(prepare("d", "lost", "edge", json!({"edge":{"path":[1]}})).is_err());
+    }
+    #[test]
+    fn set_repair_sends_origin_by_name_and_targets_by_index() {
+        let pick = json!({"corner":[0,0,0]});
+        for (slot, expected) in [("origin", json!("origin")), ("0", json!(0)), ("1", json!(1))] {
+            let request = prepare("d", "lost", slot, pick.clone()).unwrap();
+            assert_eq!(slot_payload(&request.slot), expected);
+            assert_eq!(request.pick, pick);
+        }
+        assert!(prepare("d", "lost", "01", pick).is_err());
     }
     #[test]
     fn path_values_are_allowed_and_numeric_slots_are_numbers() {

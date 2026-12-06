@@ -75,9 +75,6 @@ fn state(d: &DimensionItem) -> String {
 }
 
 fn reason(d: &DimensionItem) -> String {
-    if let Some(error) = &d.inspect_error {
-        return fmt("ui.drawing_attention.inspection_failed", &[("error", error)]);
-    }
     if let Some(why) = &d.why
         && !why.trim().is_empty()
     {
@@ -155,7 +152,7 @@ mod tests {
     fn unresolved_names_do_not_show_encoded_identifiers() {
         let snapshot = from_status(&json!({"views":[{"view":"encoded-view","sheet":"encoded-sheet","status":"current"}],
             "dimensions":[{"dimension":"encoded-dimension","status":"lost"}]}))
-        .with_inspections(&BTreeMap::from([("encoded-dimension".into(), Ok(json!({"view":"encoded-view"})))]));
+        .with_locations(&BTreeMap::from([("encoded-dimension".into(), ("encoded-view".into(), "encoded-sheet".into()))]));
         let list = rows(&snapshot);
         assert_eq!(list[0].id, tr("ui.drawing_attention.dimension"));
         assert_eq!(list[0].location, tr("ui.drawing_attention.unknown"));
@@ -178,11 +175,10 @@ mod tests {
     }
 
     #[test]
-    fn inspection_error_is_visible_without_claiming_repair() {
-        let mut snapshot = from_status(&json!({"dimensions":[{"dimension":"d","status":"ambiguous"}]}));
-        snapshot.dimensions[0].inspect_error = Some("not available".to_owned());
+    fn an_ambiguous_reference_keeps_its_engine_reason() {
+        let snapshot = from_status(&json!({"dimensions":[{"dimension":"d","status":"ambiguous","why":"two references"}]}));
         let list = rows(&snapshot);
-        assert_eq!(list[0].reason, fmt("ui.drawing_attention.inspection_failed", &[("error", "not available")]));
+        assert_eq!(list[0].reason, "two references");
         assert_eq!(list[0].state, format!("⚠ {}", tr("ui.drawing_attention.ambiguous")));
     }
 }

@@ -35,6 +35,13 @@ struct StatusFrameKey {
     scene_working: Option<bool>,
 }
 
+impl StatusFrameKey {
+    /// A scene redraw may refresh status, but it does not invalidate a repair choice.
+    fn repair_context_changed(self, previous: Option<Self>, drawing_changed: bool) -> bool {
+        drawing_changed || previous.is_none_or(|old| (self.revision, self.undo_len, self.redo_len) != (old.revision, old.undo_len, old.redo_len))
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     previous_tab: Option<String>,
@@ -90,11 +97,30 @@ pub struct State {
     repair_ui: crate::drawing_repair_ui::RepairUiState,
 }
 
-pub(crate) fn invalidate_status(app: &mut SolveApp) {
+fn invalidate_status_snapshot(app: &mut SolveApp) {
     app.drawing_workspace.status_controller.invalidate();
     app.drawing_workspace.status_dirty = true;
     app.drawing_workspace.status_error = None;
+}
+
+pub(crate) fn invalidate_status(app: &mut SolveApp) {
+    invalidate_status_snapshot(app);
     app.drawing_workspace.repair_ui.clear();
+}
+
+/// The explicit Update action only releases deferred drawing updates. Do not mark the
+/// sheet current or clear an in-progress repair: the next status refresh reads the engine.
+fn update_from_attention(app: &mut SolveApp) -> bool {
+    match crate::drawing_status_engine::request_update(|id, params| app.run(id, params)) {
+        Ok(()) => {
+            invalidate_status_snapshot(app);
+            true
+        }
+        Err(error) => {
+            app.set_status(error, true);
+            false
+        }
+    }
 }
 
 fn refresh_status_if_needed(app: &mut SolveApp) {
@@ -115,7 +141,10 @@ fn refresh_status_if_needed(app: &mut SolveApp) {
     {
         return;
     }
-    app.drawing_workspace.repair_ui.clear();
+    let drawing_changed = app.drawing_workspace.status_drawing_id != drawing_id;
+    if key.repair_context_changed(app.drawing_workspace.status_frame_key, drawing_changed) {
+        app.drawing_workspace.repair_ui.clear();
+    }
     app.drawing_workspace.status_drawing_id = drawing_id;
     app.drawing_workspace.status_frame_key = Some(key);
     app.drawing_workspace.status_dirty = false;
@@ -726,7 +755,14 @@ pub(crate) fn show_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(crate) fn show_attention_overlay(app: &mut SolveApp, ui: &mut egui::Ui) {
     // D07: status belongs to the sheet workspace, not the Browser tree.
     // Keep the repair UI and its engine command path in the same overlay.
-    if app.session.drawing("drawing.inspect").is_ok() {
+    if app.session.drawing("drawing.inspect").is_err() {
+        if app.drawing_workspace.status_drawing_id.take().is_some() {
+            invalidate_status(app);
+            app.drawing_workspace.status_frame_key = None;
+        }
+        return;
+    }
+    {
         let rect = ui.max_rect();
         refresh_status_if_needed(app);
         let ctx = ui.ctx().clone();
@@ -1468,10 +1504,45 @@ mod tests {
         assert_ne!(base, super::StatusFrameKey { scene_working: Some(false), ..base });
         assert_ne!(base, super::StatusFrameKey { undo_len: 4, ..base });
         assert_ne!(base, super::StatusFrameKey { redo_len: 1, ..base });
+        assert!(!super::StatusFrameKey { scene_generation: Some(2), ..base }.repair_context_changed(Some(base), false));
+        assert!(!super::StatusFrameKey { scene_working: Some(false), ..base }.repair_context_changed(Some(base), false));
+        assert!(!base.repair_context_changed(Some(base), false));
+        assert!(super::StatusFrameKey { revision: 2, ..base }.repair_context_changed(Some(base), false));
+        assert!(super::StatusFrameKey { undo_len: 4, ..base }.repair_context_changed(Some(base), false));
+        assert!(super::StatusFrameKey { redo_len: 1, ..base }.repair_context_changed(Some(base), false));
+        assert!(base.repair_context_changed(Some(base), true));
+        assert!(base.repair_context_changed(None, false));
     }
 
     use super::*;
     use crate::scenario::Harness;
+
+    #[test]
+    fn attention_update_releases_deferred_drawing_without_adding_undo() {
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let sheet = h.app.session.drawing("test").unwrap().sheets[0].id;
+        let sheet_name = solidcraft_engine::doc::ids::encode(sheet);
+        h.app.run("drawing.scene", serde_json::json!({"sheet":sheet_name})).unwrap();
+        h.app.run("drawing.set", serde_json::json!({"updates":"deferred"})).unwrap();
+        // Edit the actual model while preserving the open drawing.
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        let feature = h.app.session.doc.features[0].id;
+        h.app.run("timeline.edit", serde_json::json!({"feature":feature.to_string(),"set":{"length":60}})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        refresh_status_if_needed(&mut h.app);
+        assert!(h.app.drawing_workspace.status_controller.snapshot().unwrap().held);
+        let undo = h.app.session.undo.len();
+        assert!(update_from_attention(&mut h.app));
+        assert!(h.app.drawing_workspace.status_controller.snapshot().is_none(), "never display a stale snapshot as current");
+        refresh_status_if_needed(&mut h.app);
+        assert!(!h.app.drawing_workspace.status_controller.snapshot().unwrap().held);
+        h.app.run("drawing.scene", serde_json::json!({"sheet":sheet_name})).unwrap();
+        refresh_status_if_needed(&mut h.app);
+        let status = h.app.run("drawing.status", serde_json::json!({})).unwrap();
+        assert_eq!(status["views"][0]["status"], "current");
+        assert_eq!(h.app.session.undo.len(), undo, "update is not an edit");
+    }
 
     #[test]
     fn inline_sheet_object_editors_finish_the_previous_sketch_at_entry() {
@@ -2798,8 +2869,8 @@ mod repair_through_the_browser {
         h.frames(4);
         assert!(h.widget("Review repair").is_some(), "repair panel opens");
         assert_eq!(h.app.session.undo.len(), undo_before, "opening repair must not mutate drawing");
-        if Some(candidate_index) != candidates.iter().position(|pick| crate::drawing_repair_ui::candidate_matches_slot("edge", pick)) {
-            let first = candidates.iter().position(|pick| crate::drawing_repair_ui::candidate_matches_slot("edge", pick)).unwrap();
+        if Some(candidate_index) != candidates.iter().position(|pick| crate::drawing_repair_ui::candidate_matches_slot("radial", "edge", pick)) {
+            let first = candidates.iter().position(|pick| crate::drawing_repair_ui::candidate_matches_slot("radial", "edge", pick)).unwrap();
             h.step(&serde_json::json!({"widget":crate::drawing_repair_ui::candidate_option_label(first, &candidates[first], &std::collections::BTreeMap::new())})).unwrap();
             h.frames(2);
             h.step(&serde_json::json!({"widget":crate::drawing_repair_ui::candidate_option_label(candidate_index, &pick, &std::collections::BTreeMap::new())})).unwrap();
