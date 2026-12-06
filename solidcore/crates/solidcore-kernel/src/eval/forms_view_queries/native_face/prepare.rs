@@ -279,9 +279,18 @@ fn surface_tiles(
                 rows.push(spans);
             }
             let first = rows.first().ok_or("missing Form surface rows")?;
+            let u_basis =
+                enclosure::Extraction::spans(knots[0], degree[0], count[0], domain[0], remaining)?;
+            let v_basis =
+                enclosure::Extraction::spans(knots[1], degree[1], count[1], domain[1], remaining)?;
             let mut tiles = Vec::new();
             let mut tile_controls = 0usize;
             for (u_index, u) in first.iter().enumerate() {
+                let basis = u_basis
+                    .get(u_index)
+                    .filter(|b| b.range == u.parameter)
+                    .ok_or("missing native Form U extraction span")?;
+                let bounds_columns = basis.columns(net, remaining)?;
                 let mut columns = Vec::new();
                 for i in 0..=degree[0] {
                     spend(remaining, knots[1].len() + rows.len())?;
@@ -329,7 +338,11 @@ fn surface_tiles(
                         return Err("invalid Form surface coefficients".into());
                     }
                     let uv = [u.parameter, v.parameter];
-                    let bounds = enclosure::ChartSpan::new(net, uv)?.controls(uv, remaining)?;
+                    let bounds = v_basis
+                        .get(v_index)
+                        .filter(|b| b.range == v.parameter)
+                        .ok_or("missing native Form V extraction span")?
+                        .tile(&bounds_columns, remaining)?;
                     tiles.push(Tile {
                         degree,
                         uv,

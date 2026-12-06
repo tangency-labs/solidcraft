@@ -70,40 +70,6 @@ impl<'a> ChartSpan<'a> {
         Ok(Self { net, ends })
     }
 
-    /// The (i,j)th homogeneous Bernstein ordinate is the symmetric polar form
-    /// with i high U arguments and j high V arguments. Computing these from
-    /// the original knot span includes extraction and end-restriction rounding.
-    pub(super) fn controls(&self, uv: [[f64; 2]; 2], work: &mut usize) -> Result<Vec<Control>> {
-        let [p, q] = self.net.degree();
-        let [u, v] = self.ends;
-        let [nu, _] = self.net.count();
-        let [ku, kv] = self.net.knots();
-        let count = (p + 1) * (q + 1);
-        spend(work, 8 * count * ((p + 1) * (p + 1) + (q + 1) * (q + 1)))?;
-        let mut result = vec![[Interval::ZERO; 4]; count];
-        for i in 0..=p {
-            let mut rows = Vec::new();
-            for j in v - q..=v {
-                let start = j * nu + u - p;
-                let source = self
-                    .net
-                    .ctrl()
-                    .get(start..=start + p)
-                    .ok_or("missing Form source row")?;
-                let row = source.iter().map(|h| h.map(Interval::point)).collect();
-                rows.push(de_boor(row, ku, u, |level| {
-                    [if level > p - i { uv[0][1] } else { uv[0][0] }; 2]
-                })?);
-            }
-            for (j, out) in result.iter_mut().skip(i).step_by(p + 1).enumerate() {
-                *out = de_boor(rows.clone(), kv, v, |level| {
-                    [if level > q - j { uv[1][1] } else { uv[1][0] }; 2]
-                })?;
-            }
-        }
-        Ok(result)
-    }
-
     pub(super) fn bounds(&self, uv: [[f64; 2]; 2], remaining: &mut usize) -> Result<[Interval; 3]> {
         let rows = self.u_rows(uv[0], remaining)?;
         self.v_bounds(rows, uv[1], remaining)
@@ -143,6 +109,141 @@ impl<'a> ChartSpan<'a> {
         let result = [x, y, z].map(|v| v.div(w));
         if w.lo <= 0.0 || result.iter().any(|v| !v.is_finite()) {
             return Err("native Form join rational bound is unresolved".into());
+        }
+        Ok(result)
+    }
+}
+
+/// The Bernstein extraction rows depend only on this axis's knot span. Applying
+/// the same rows to every native control line avoids rebuilding the blossom at
+/// every (u,v) coefficient of every tile.
+pub(super) struct Extraction {
+    pub(super) range: [f64; 2],
+    start: usize,
+    weights: Vec<Vec<Interval>>,
+}
+
+impl Extraction {
+    pub(super) fn spans(
+        knots: &[f64],
+        degree: usize,
+        count: usize,
+        [low, high]: [f64; 2],
+        work: &mut usize,
+    ) -> Result<Vec<Self>> {
+        let mut spans = Vec::new();
+        for (k, pair) in knots.windows(2).enumerate().take(count).skip(degree) {
+            let &[a, b] = pair else {
+                return Err("missing Form extraction span".into());
+            };
+            let range = [a.max(low), b.min(high)];
+            if range[0] >= range[1] {
+                continue;
+            }
+            let n = degree + 1;
+            let mut weights = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut row = Vec::with_capacity(n);
+                // Evaluate the blossom of the identity basis, four scalar
+                // basis functions at a time using the same homogeneous evaluator.
+                for block in (0..n).step_by(4) {
+                    spend(work, 8 * n * n)?;
+                    let identity = (0..n)
+                        .map(|j| {
+                            std::array::from_fn(|lane| {
+                                Interval::point(f64::from(j == block + lane))
+                            })
+                        })
+                        .collect();
+                    let out = de_boor(identity, knots, k, |level| {
+                        [if level > degree - i {
+                            range[1]
+                        } else {
+                            range[0]
+                        }; 2]
+                    })?;
+                    row.extend(out.into_iter().take(n - block));
+                }
+                weights.push(row);
+            }
+            spans.push(Self {
+                range,
+                start: k - degree,
+                weights,
+            });
+        }
+        Ok(spans)
+    }
+
+    fn apply(&self, source: &[Control], work: &mut usize) -> Result<Vec<Control>> {
+        let n = self.weights.len();
+        let source = source
+            .get(self.start..self.start + n)
+            .ok_or("missing Form extraction source row")?;
+        spend(work, n * (4 * n + 1))?;
+        let anchor = *source.first().ok_or("empty Form extraction source")?;
+        let hull = source
+            .iter()
+            .copied()
+            .fold(anchor, |a, b| zip(a, b, Interval::hull));
+        let relative: Vec<_> = source
+            .iter()
+            .map(|&h| zip(h, anchor, Interval::sub))
+            .collect();
+        let mut output = Vec::with_capacity(n);
+        for weights in &self.weights {
+            // The basis is nonnegative and sums to one. Translate by a source
+            // coefficient before summing so a large common world offset does
+            // not amplify the uncertainty of the weights.
+            let mut value = anchor;
+            let mut active = None;
+            let mut unique = true;
+            for ((&w, delta), &point) in weights.iter().zip(&relative).zip(source) {
+                if w.hi == 0. {
+                    continue;
+                }
+                unique &= active.is_none();
+                active = Some(point);
+                value = zip(value, *delta, |v, d| v.add(w.mul(d)));
+            }
+            output.push(if unique {
+                active.ok_or("empty Form extraction basis support")?
+            } else {
+                zip(value, hull, |v, h| v.intersect(h).unwrap_or(h))
+            });
+        }
+        Ok(output)
+    }
+
+    pub(super) fn columns(&self, net: &Nurbs, work: &mut usize) -> Result<Vec<Vec<Control>>> {
+        let [nu, nv] = net.count();
+        let mut columns: Vec<_> = self
+            .weights
+            .iter()
+            .map(|_| Vec::with_capacity(nv))
+            .collect();
+        for row in net.ctrl().chunks_exact(nu) {
+            spend(work, row.len())?;
+            let source: Vec<_> = row.iter().map(|h| h.map(Interval::point)).collect();
+            for (column, h) in columns.iter_mut().zip(self.apply(&source, work)?) {
+                column.push(h);
+            }
+        }
+        Ok(columns)
+    }
+
+    pub(super) fn tile(&self, columns: &[Vec<Control>], work: &mut usize) -> Result<Vec<Control>> {
+        let nu = columns.len();
+        let mut result = vec![[Interval::ZERO; 4]; nu * self.weights.len()];
+        for (i, column) in columns.iter().enumerate() {
+            for (out, h) in result
+                .iter_mut()
+                .skip(i)
+                .step_by(nu)
+                .zip(self.apply(column, work)?)
+            {
+                *out = h;
+            }
         }
         Ok(result)
     }
