@@ -515,7 +515,9 @@ fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64,
         .drawing_workspace
         .dimension_hover
         .take()
-        .filter(|h| h.sheet == sheet && h.revision == revision && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX);
+        // A miss is not kept: the view under the pointer may be drawn since, and picking again
+        // draws nothing ([`drawing_scene::line_shown_at`]).
+        .filter(|h| h.sheet == sheet && h.revision == revision && h.hit.is_some() && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX);
     let hover = kept.unwrap_or_else(|| Hover { sheet, revision, at: point, hit: pick(app, sheet, point, band, false).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.dimension_hover = Some(hover);

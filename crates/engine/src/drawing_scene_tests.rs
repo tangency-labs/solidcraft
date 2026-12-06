@@ -1206,6 +1206,16 @@ fn a_line_picked_under_the_pointer_draws_no_view() {
     assert!(!extract(&mut s, sheet).unwrap().stale.is_empty());
     assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "a click draws the view first");
     assert!(s.drawing_scenes.projections > projections);
+    // A drawing held until it is updated keeps the lines it shows, for a click and under the
+    // pointer alike, as nothing will draw it meanwhile.
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [300, 200, 0], "operation": "new"}));
+    let d = s.drawing("test").unwrap().clone();
+    assert!(super::held(&s, &d), "the test needs a held drawing");
+    assert!(line_shown_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "held: the line it shows, under the pointer");
+    assert!(line_at(&mut s, sheet, centre, 50.0).unwrap().is_some(), "held: the line it shows, for a click");
 }
 
 /// The window's sheet never waits for the search for a font to fall back to: a title block text in
