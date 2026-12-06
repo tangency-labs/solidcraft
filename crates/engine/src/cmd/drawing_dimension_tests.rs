@@ -1769,7 +1769,11 @@ fn an_overall_size_reads_to_the_tangent_of_a_spherical_cap() {
     let added = added.unwrap();
     let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
     reads(&read, 7.0, "7.00");
-    assert_eq!(read["exact"], json!(true), "{read}");
+    // The view centres the cap's outline at (200, 150) at 1:1. The tangent is half the
+    // 7 mm width to its right, at mid-height, and the extension line starts a gap above it.
+    let tangent_start = Vec2::new(200.0 + 7.0 / 2.0, 150.0 + GAP_MM);
+    let extensions = layout_lines(&read, "extension_lines");
+    assert!(extensions.iter().any(|line| line.first().is_some_and(|start| start.dist(tangent_start) < 1e-9)), "{read}");
 }
 
 /// A cone's base is the only flat face square to its height.
