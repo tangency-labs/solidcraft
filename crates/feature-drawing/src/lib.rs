@@ -13,6 +13,7 @@ pub mod polyline_thin;
 pub mod round_reach;
 pub mod section_reach;
 pub mod stroke_runs;
+pub mod view_break;
 
 /// Why a drawing helper refuses its input: the helper and the reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

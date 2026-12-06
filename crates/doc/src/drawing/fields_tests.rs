@@ -380,6 +380,7 @@ fn a_sheets_scale_is_the_one_its_base_views_share() {
             settings,
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         })
@@ -412,6 +413,7 @@ fn a_sheets_scale_is_the_one_its_base_views_share() {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         })
@@ -453,6 +455,7 @@ fn a_view_at_a_scale_of_its_own_leaves_the_sheet_its_main_scale() {
             reference_shown_percent: 0.0,
             label: None,
             centre_marks: None,
+            breaks: None,
             rotation: 0.0,
         })
     };

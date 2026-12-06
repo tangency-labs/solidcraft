@@ -1,4 +1,4 @@
-//! Stateless W36 preview contracts. These are not persistent drawing records.
+//! Inputs and replies for previewing and saving drawing view breaks.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +8,45 @@ pub struct BreakBand {
     pub start: f64,
     pub end: f64,
     pub gap_mm: f64,
+}
+
+/// Replace the parallel breaks on one saved view. An empty list clears them.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewBreakParams {
+    pub view: super::drawing_view::ViewIdParam,
+    /// Direction of the cut lines, counterclockwise in the original view plane.
+    pub angle_rad: f64,
+    #[serde(default = "horizontal_axis")]
+    pub shortening_axis: [f64; 2],
+    /// Positions in model mm along the cut normal. Each gap is measured on paper.
+    #[schemars(length(max = 64))]
+    pub breaks: Vec<BreakBand>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewBreakResult {
+    pub view: String,
+    pub count: usize,
+    pub shortening_mm: f64,
+}
+
+/// The breaks a saved view owns, in the same coordinates as the editing command.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SavedBreaks {
+    pub angle_rad: f64,
+    pub shortening_axis: [f64; 2],
+    pub breaks: Vec<BreakBand>,
+}
+
+impl From<&solidcraft_doc::drawing::view::ViewBreaks> for SavedBreaks {
+    fn from(value: &solidcraft_doc::drawing::view::ViewBreaks) -> Self {
+        Self {
+            angle_rad: value.line_angle,
+            shortening_axis: value.shortening_axis,
+            breaks: value.bands.iter().map(|b| BreakBand { start: b.start, end: b.end, gap_mm: b.gap_mm }).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
