@@ -3565,9 +3565,41 @@ fn apply_in_order_with_size(
     let conflicts = if conflicts.is_empty() { conflict_probe(sk, new) } else { conflicts };
     let conflicts = if conflicts.is_empty() { direction_conflicts(sk, new) } else { conflicts };
     if !conflicts.is_empty() {
-        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", conflicts.join(", "))));
+        let names: Vec<String> =
+            conflicts.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
+        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names.join(", "))));
     }
     Err(bad(cmd, "that conflicts with the sketch: neither entity can move to satisfy it (they are fixed or fully constrained)"))
+}
+
+/// One constraint named for a refusal: its id and, in brackets, the name of its type and the
+/// entities it holds — "k4 (Vertical on `br.start` and `B.center`)". A list of bare ids left
+/// people to work out for themselves which constraint was in the way, and a Tangent refused
+/// against nine of them read as a bug in Tangent itself (#18474).
+///
+/// The name is [`ConstraintKind::name`], the one the glyphs, the sketch report and
+/// `sketch.glyphs` already show, so the person can find the constraint on screen. The ids are
+/// backticked, as ids in prose are elsewhere, so an id that reads like message text stays one
+/// unit: a sketch read from a file may carry any id at all.
+pub(super) fn named(sk: &Sketch, c: &solidcraft_sketch::Constraint) -> String {
+    let (points, curves) = c.kind.indices();
+    let mut held: Vec<&str> = points
+        .iter()
+        .filter_map(|i| sk.points.get(*i).map(|p| p.id.as_str()))
+        .chain(curves.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.as_str())))
+        .collect();
+    // An offset dimension holds the curve it drives by id rather than by index, so `indices`
+    // reports none for it.
+    if let ConstraintKind::OffsetDistance { output, .. } = &c.kind {
+        held.push(output);
+    }
+    let name = c.kind.name();
+    let quoted = |ids: &[&str]| ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ");
+    match held.split_last() {
+        None => format!("{} ({name})", c.id),
+        Some((last, [])) => format!("{} ({name} on `{last}`)", c.id),
+        Some((last, rest)) => format!("{} ({name} on {} and `{last}`)", c.id, quoted(rest)),
+    }
 }
 
 /// The sketch with the free geometry joined to the point of a just-added MidPoint (one of
