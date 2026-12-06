@@ -1549,6 +1549,32 @@ mod tests {
         assert_eq!(japanese.text("ui.weld.type.fillet"), "すみ肉");
     }
 
+    /// Narrow panel-specific keys read by id must not override generic English-text labels
+    /// (Close, Web, Frame, Layout, Update), and sheet-metal flange bend direction keeps its
+    /// own message separate from fillet turns.
+    #[test]
+    fn narrow_panel_words_do_not_replace_generic_labels() {
+        install();
+        let japanese = Locale::for_language("ja");
+        assert_eq!(japanese.label("Close"), japanese.text("ui.close"));
+        assert_ne!(japanese.label("Close"), japanese.text("ui.fit_close"));
+        assert_eq!(japanese.label("Web"), japanese.text("cmd.solid_web"));
+        assert_ne!(japanese.label("Web"), japanese.text("ui.cell_grid.web"));
+        assert_eq!(japanese.label("Frame"), japanese.text("render.ribbon_frame"));
+        assert_ne!(japanese.label("Frame"), japanese.text("ui.properties.frame"));
+        assert_ne!(japanese.label("Frame"), japanese.text("render.stage_frame"));
+        assert_eq!(japanese.label("Layout"), japanese.text("app_bar.layout"));
+        assert_ne!(japanese.label("Layout"), japanese.text("ui.tab_slot.layout"));
+        assert_eq!(japanese.label("Update"), japanese.text("plugin_update.update"));
+        assert_ne!(japanese.label("Update"), japanese.text("update.button"));
+        // Each narrow key still translates when read by its own id.
+        assert_eq!(japanese.text("ui.fit_close"), "1級（小）");
+        assert_eq!(japanese.text("ui.cell_grid.web"), "壁の厚さ");
+        assert_eq!(japanese.text("ui.properties.frame"), "基準座標系");
+        assert_eq!(japanese.text("sheet.flange.turn_direction"), "曲げ方向");
+        assert_eq!(Locale::for_language("en").text("sheet.flange.turn_direction"), "Turns");
+    }
+
     /// "Quantity" is the number of instances in the pattern dialogs and the plotted value in the
     /// motion study (#6538): each meaning has its own entry, and the label is the count.
     #[test]
@@ -2419,6 +2445,7 @@ mod tests {
         KitCall { name: "toggle_icon", args: &[2], id: false, trim: &[] },
         // table.rs
         KitCall { name: "Column::new", args: &[0], id: false, trim: &[] },
+        KitCall { name: "plus_button", args: &[1], id: false, trim: &[] },
         KitCall { name: ".add_prompt", args: &[1, 2], id: false, trim: &[] },
         // every `Window`, `Confirm` and `Panel` action row ends in the kit footer
         KitCall { name: ".actions", args: &[0, 1, 2], id: false, trim: &[] },

@@ -5,7 +5,7 @@
 //! joint between parts [`angle_between`]). The parts are only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-pub use solidcore_ops::bead::{Between, End, Meet, Placed, Run, Size};
+pub use solidcore_ops::bead::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size};
 use solidcore_record::Vec3;
 
 use crate::body::Body;
@@ -130,4 +130,16 @@ pub fn meet_angle(parts: &[&Body], meet: &Meet) -> Result<Option<f64>> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
     guard(WHAT, || solidcore_ops::bead::meet_angle(&pairs, meet).map_err(kernel_error))
+}
+
+/// [`meet_angle`]'s angle with the joints of `meet` cut short where a part ends (an edge longer
+/// than the face it lies on: the bead stops at the part's end), or `None` where the faces meet
+/// along no edge of either.
+///
+/// # Errors
+/// As [`meet_angle`]'s.
+pub fn meet_read(parts: &[&Body], meet: &Meet) -> Result<Option<MeetRead>> {
+    let forms = forms_of(parts)?;
+    let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
+    guard(WHAT, || solidcore_ops::bead::meet_read(&pairs, meet).map_err(kernel_error))
 }

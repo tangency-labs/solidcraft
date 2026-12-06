@@ -2159,11 +2159,7 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    let imp = StepReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index)?.finish_shared()?;
-    if let Some((store, stored_key)) = stored {
-        store::keep_when_checked(store, stored_key, &imp);
-    }
-    Ok(imp)
+    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, stored)?.finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -2274,7 +2270,14 @@ pub fn step_import(text: &str) -> Result<StepImport> {
 
 fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
-    StepReading::with_workers(text, workers)?.finish()
+    let heal = crate::heals_tolerance_defects();
+    let stored = store::find(text, None, heal);
+    if let Some((store, stored_key)) = &stored
+        && let Some(imp) = store::load(store.as_ref(), stored_key)
+    {
+        return imp.settled();
+    }
+    LiveReading::with_selection_mode(text, workers, workers <= 1, None, stored)?.finish()
 }
 
 /// [`step_import`] without SMLib's check of the parts, so without the heal of those it fails:
@@ -2282,7 +2285,8 @@ fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
 /// as the exact shape it is). A part SMLib refuses outright still says so.
 pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
-    let mut reading = StepReading::with_workers(text, parallel::workers())?;
+    let workers = parallel::workers();
+    let mut reading = LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)?;
     reading.rd.check_parts = false;
     reading.finish()
 }
@@ -2292,7 +2296,18 @@ pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
 /// parses the file and walks its structure, each [`StepReading::step`] converts the next few
 /// solids into bodies, and [`StepReading::finish_shared`] gives the import, cached as
 /// [`step_import_shared`] would, so a command reading the same text next finds it read.
+/// When the same STEP text is already cached in memory or in the persistent import store,
+/// [`StepReading::new`] and [`StepReading::new_selection`] reuse it immediately.
 pub struct StepReading {
+    state: ReadingState,
+}
+
+enum ReadingState {
+    Cached(Arc<StepImport>),
+    Live(Box<LiveReading>),
+}
+
+struct LiveReading {
     rd: Reader,
     tree: Vec<StepNode>,
     /// Whether the file had one root product before a body was selected.
@@ -2305,30 +2320,93 @@ pub struct StepReading {
     single: bool,
     /// Heal the parts the checks fail ([`crate::heals_tolerance_defects`] when the read began).
     heal: bool,
+    /// Installed import store and key to populate once checks end.
+    stored: Option<(Arc<dyn ImportStore>, String)>,
 }
 
 impl StepReading {
-    /// Parse `text` and walk it; the solids are converted by [`Self::step`].
+    /// Parse `text` and walk it (or reuse a cached import); the solids are converted by [`Self::step`].
     pub fn new(text: &str) -> Result<StepReading> {
-        Self::with_workers(text, parallel::workers())
+        Self::new_selection(text, None)
     }
 
-    fn with_workers(text: &str, workers: usize) -> Result<StepReading> {
-        Self::with_workers_mode(text, workers, workers <= 1)
+    #[cfg(test)]
+    fn with_workers(text: &str, workers: usize) -> Result<LiveReading> {
+        LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)
     }
 
     /// As [`Self::new`], converting only the body occurrence `body_index` names when one is given
     /// (see [`step_import_selection_shared`]).
     pub fn new_selection(text: &str, body_index: Option<usize>) -> Result<StepReading> {
+        if crate::watch::cancelled() {
+            return Err(crate::watch::cancelled_error("STEP import"));
+        }
+        let (key, heal) = (text_key(text, body_index), crate::heals_tolerance_defects());
+        if let Some(imp) = recent(key, heal) {
+            return Ok(StepReading { state: ReadingState::Cached(imp) });
+        }
+        let stored = store::find(text, body_index, heal);
+        if let Some((store, stored_key)) = &stored
+            && let Some(imp) = store::load(store.as_ref(), stored_key)
+        {
+            let imp = Arc::new(imp);
+            remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
+            return Ok(StepReading { state: ReadingState::Cached(imp) });
+        }
         let workers = parallel::workers();
-        Self::with_selection_mode(text, workers, workers <= 1, body_index)
+        Ok(StepReading { state: ReadingState::Live(Box::new(LiveReading::with_selection_mode(text, workers, workers <= 1, body_index, stored)?)) })
     }
 
-    fn with_workers_mode(text: &str, workers: usize, single: bool) -> Result<StepReading> {
-        Self::with_selection_mode(text, workers, single, None)
+    /// Convert the next solid (or batch of solids); false once all are converted (or the
+    /// watch cancelled the import).
+    ///
+    /// With no worker threads, the steps after the last conversion check the parts in SMLib, one
+    /// part a step ([`checks`]); with them, [`Self::finish_shared`] leaves the checks running.
+    pub fn step(&mut self) -> bool {
+        match &mut self.state {
+            ReadingState::Cached(_) => false,
+            ReadingState::Live(live) => live.step(),
+        }
     }
 
-    fn with_selection_mode(text: &str, workers: usize, single: bool, body_index: Option<usize>) -> Result<StepReading> {
+    /// Solids converted, of the solids to convert.
+    pub fn progress(&self) -> (usize, usize) {
+        match &self.state {
+            ReadingState::Cached(imp) => {
+                let n = imp.bodies.len().max(1);
+                (n, n)
+            }
+            ReadingState::Live(live) => live.progress(),
+        }
+    }
+
+    /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
+    /// done: what the check found is in its warnings, after the read's own.
+    pub fn finish(self) -> Result<StepImport> {
+        match self.state {
+            ReadingState::Cached(imp) => (*imp).clone().settled(),
+            ReadingState::Live(live) => live.finish(),
+        }
+    }
+
+    /// The import, cached for the next read of the same text, with SMLib's check of its parts
+    /// still running ([`ImportReport::checks`]; in the steps before, with no worker threads).
+    pub fn finish_shared(self) -> Result<Arc<StepImport>> {
+        match self.state {
+            ReadingState::Cached(imp) => Ok(imp),
+            ReadingState::Live(live) => live.finish_shared(),
+        }
+    }
+}
+
+impl LiveReading {
+    fn with_selection_mode(
+        text: &str,
+        workers: usize,
+        single: bool,
+        body_index: Option<usize>,
+        stored: Option<(Arc<dyn ImportStore>, String)>,
+    ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
         let key = text_key(text, body_index);
         let watch = crate::watch::current();
@@ -2430,7 +2508,7 @@ impl StepReading {
             rd.solid_items = 1;
             tree.retain_mut(|node| retain_step_body(node, index));
         }
-        Ok(StepReading {
+        Ok(LiveReading {
             rd,
             tree,
             source_single_root,
@@ -2439,6 +2517,7 @@ impl StepReading {
             small: text.len() <= KEEP_SMALL_BYTES,
             single,
             heal: crate::heals_tolerance_defects(),
+            stored,
         })
     }
 
@@ -2447,7 +2526,7 @@ impl StepReading {
     ///
     /// With no worker threads, the steps after the last conversion check the parts in SMLib, one
     /// part a step ([`checks`]); with them, [`Self::finish_shared`] leaves the checks running.
-    pub fn step(&mut self) -> bool {
+    fn step(&mut self) -> bool {
         let _span = solidcraft_profile::span("import", "step.convert_batch");
         if self.rd.convert_next(self.single) {
             return true;
@@ -2462,15 +2541,20 @@ impl StepReading {
     }
 
     /// Solids converted, of the solids to convert.
-    pub fn progress(&self) -> (usize, usize) {
+    fn progress(&self) -> (usize, usize) {
         (self.rd.converted, self.rd.plan.len())
     }
 
     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
     /// done: what the check found is in its warnings, after the read's own.
-    pub fn finish(self) -> Result<StepImport> {
+    fn finish(mut self) -> Result<StepImport> {
+        let stored = self.stored.take();
         let over = solidcraft_smlib::stop::current();
-        self.finish_checking(over)?.settled()
+        let imp = self.finish_checking(over)?;
+        if let Some((store, stored_key)) = stored {
+            store::keep_when_checked(store, stored_key, &imp);
+        }
+        imp.settled()
     }
 
     /// The import, once [`Self::step`] has converted every solid, with SMLib's check of its parts
@@ -2574,10 +2658,13 @@ impl StepReading {
 
     /// The import, cached for the next read of the same text, with SMLib's check of its parts
     /// still running ([`ImportReport::checks`]; in the steps before, with no worker threads).
-    pub fn finish_shared(self) -> Result<Arc<StepImport>> {
-        let (key, small, heal) = (self.key, self.small, self.heal);
+    fn finish_shared(mut self) -> Result<Arc<StepImport>> {
+        let (key, small, heal, stored) = (self.key, self.small, self.heal, self.stored.take());
         let imp = Arc::new(self.finish_checking(None)?);
         remember(key, heal, &imp, small);
+        if let Some((store, stored_key)) = stored {
+            store::keep_when_checked(store, stored_key, &imp);
+        }
         Ok(imp)
     }
 }
