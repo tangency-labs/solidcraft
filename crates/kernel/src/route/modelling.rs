@@ -350,7 +350,7 @@ fn held_make_each(
 /// `op` on a body the registered kernel holds ([`super::held_kernel`]), made by that kernel and
 /// held by it, with its history renumbered and checked over `[body]`. `None` when no kernel is
 /// registered, it does not hold the body, or it does not take the operation: solidcore runs it.
-fn held_one(
+pub(crate) fn held_one(
     body: &Body,
     op: OpKind,
     ask: impl FnOnce(
@@ -361,9 +361,15 @@ fn held_one(
     held_one_with(body, op, |k, h| ask(k, h).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
 }
 
+/// Whether `body` is held by the registered kernel that is active, so [`held_one`] asks that
+/// kernel for an operation on it (a caller checks its inputs first then, as solidcore's would).
+pub(crate) fn held_by_active(body: &Body) -> bool {
+    body.held_body().is_some_and(|held| super::held_kernel::active_backend() == Some(held.backend()))
+}
+
 /// [`held_one`] for an operation that also gives back what it says of its inputs (`T`: the
 /// picks a fillet left out, say).
-fn held_one_with<T>(
+pub(crate) fn held_one_with<T>(
     body: &Body,
     op: OpKind,
     ask: impl FnOnce(
