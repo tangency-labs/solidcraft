@@ -17,6 +17,7 @@ mod features;
 mod i18n;
 mod icons;
 mod kernel_cases;
+mod kernel_compare;
 mod kernel_corpus;
 mod kernel_coupling;
 mod kernel_ladder;
@@ -128,6 +129,11 @@ commands:
                   that kernel, the loopback's or the probe's feature), results in DIR (default
                   target/kernel-cases-NAME) with each case's kernel and fallbacks to solidcore, and
                   no report; --strict: a case that passes with any fallback is `fallback` instead
+  kernel-compare DIR DIR...
+                  kernel-cases runs on several kernels (their DIRs, the reference first) joined into
+                  one table: per area and kernel, pass / refused / failed / fell back and the median
+                  seconds of the passes, then the cases whose status differs from the reference's;
+                  into target/kernel-compare/table.md and table.json
   perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
                   the speed and quality gate before pushing, as CI runs it: the rig areas this change
                   reaches (CI's plan, from the files changed since REF, default upstream/main), and the
@@ -272,6 +278,7 @@ fn main() -> ExitCode {
         Some("typescript") => typescript::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
         Some("kernel-cases") => kernel_cases::run(&rest),
+        Some("kernel-compare") => kernel_compare::run(&rest),
         Some("perf") => kernel_perf::run_local(&rest),
         Some("known-failing") => known_failing::run(&root(), &rest),
         Some("oracle") => cmd_oracle(rest.iter().position(|a| *a == "--cli").and_then(|i| rest.get(i + 1)).copied()),
