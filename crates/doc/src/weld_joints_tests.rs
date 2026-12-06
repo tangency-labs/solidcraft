@@ -343,7 +343,8 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
 fn a_weld_on_one_of_two_contacts_of_the_same_faces_finds_its_own_again() {
     // The wall's front edge crosses a hole in the base's top face at x 16..24 (CodeRabbit on
     // #26879): the same two faces meet twice, 76 and 36 mm long, each whole, so no stretch tells
-    // their welds apart; each weld's picks find its own contact again.
+    // their welds apart. Each weld saves which run it is on, and finds it again, also with both
+    // parts moved and turned (T216; CodeRabbit on #26930); a weld naming no run there is refused.
     let hole = solidcraft_kernel::cylinder(Vec3::new(20.0, 10.0, -15.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 20.0).unwrap();
     let block = cuboid([-60.0, -60.0, -10.0], [60.0, 60.0, 0.0]);
     let base = solidcraft_kernel::boolean(&block, &hole, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
@@ -359,12 +360,30 @@ fn a_weld_on_one_of_two_contacts_of_the_same_faces_finds_its_own_again() {
     l.sort_by(f64::total_cmp);
     close(l[0], 36.0);
     close(l[1], 76.0);
+    let mut contacts: Vec<Option<usize>> = front.iter().map(|&i| joints[i].contact).collect();
+    contacts.sort();
+    assert_eq!(contacts, [Some(0), Some(1)]);
+    assert!(joints.iter().enumerate().all(|(i, j)| front.contains(&i) || j.contact.is_none()), "{joints:?}");
+    let m = affine::rotation([7.0, -3.0, 11.0], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
+    let (base_m, wall_m) = (transform_matrix(&base, m).unwrap(), transform_matrix(&wall, m).unwrap());
     let welds = welds_of("fillet", &joints, &parts, &["Base", "Wall"]);
     for i in front {
         let (_, w) = welds.welds.iter().find(|(j, _)| *j == i).unwrap();
-        assert_eq!(w.stretch, None);
+        assert_eq!((w.stretch, w.contact), (None, joints[i].contact));
         picks_on_their_faces(w, "line", &parts, &["Base", "Wall"]);
         let saved: WeldSettings = serde_json::from_value(serde_json::to_value(w).unwrap()).unwrap();
+        assert_eq!(&saved, w);
         assert_eq!(joint_of(&saved, [&base, &wall], DEFAULT_REACH_MM).unwrap().as_ref(), Some(&joints[i].joint));
+        // Moved and turned together: the same run, moved.
+        let moved = joint_of(&saved, [&base_m, &wall_m], DEFAULT_REACH_MM).unwrap().unwrap();
+        for (p, q) in joints[i].joint.path.iter().zip(moved.path) {
+            let want = affine::apply_point(&m, *p);
+            assert!(Vec3::from(want).dist(Vec3::from(q)) < 1e-6, "{want:?} against {q:?}");
+        }
+        // Naming no run where the faces meet twice: refused, not given one of them.
+        let unnamed = WeldSettings { contact: None, ..saved.clone() };
+        assert_eq!(joint_of(&unnamed, [&base, &wall], DEFAULT_REACH_MM).unwrap(), None);
+        let gone = WeldSettings { contact: Some(2), ..saved };
+        assert_eq!(joint_of(&gone, [&base, &wall], DEFAULT_REACH_MM).unwrap(), None);
     }
 }
