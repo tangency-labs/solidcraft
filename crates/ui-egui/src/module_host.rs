@@ -43,7 +43,7 @@ impl Host for DesktopHost<'_> {
         for module in &frame.modules {
             // Classic placement until the layout catalogue supplies bands (D4, PR-28).
             match module.role {
-                Role::StatusLine => self.status_rect = Some(status_line::show(self.ui, module, sink)),
+                Role::StatusLine => self.status_rect = Some(status_line::show(self.ui, module, sink, &status_spoken)),
                 role if self.state.unplaced.insert(role) => log::warn!("UI role {role:?}: no placement yet"),
                 _ => {}
             }
@@ -84,5 +84,14 @@ impl SolveApp {
         if let Some(ms) = report.repaint_after_ms {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(ms));
         }
+    }
+}
+
+/// The status line's accessible names, as the status bar has always spoken them.
+fn status_spoken(node: &str, shown: &str) -> Option<String> {
+    match node {
+        "status/units" => Some(solidcraft_ui_text::format("browser.units", &[("units", shown)])),
+        "status/navigation" => Some(solidcraft_ui_text::format("status.navigation", &[("mapping", shown)])),
+        _ => None,
     }
 }
