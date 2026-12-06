@@ -2473,7 +2473,7 @@ impl TouchNavigation {
         });
         let events: Vec<egui::Event> = promoted.chain(own).collect();
         let mut ended_last = false;
-        let mut lifted_pair = None;
+        let mut lifted_pair: Option<[egui::Pos2; 2]> = None;
         let mut replaced = false;
         for event in &events {
             let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { continue };
@@ -2534,6 +2534,11 @@ impl TouchNavigation {
                     {
                         if pos.is_finite() {
                             if let Some((_, _, at)) = self.contacts.first_mut() {
+                                *at = *pos;
+                            }
+                            if let Some(index) = before.iter().position(|(d, t, _)| d == device_id && t == id)
+                                && let Some(at) = lifted_pair.as_mut().and_then(|pair| pair.get_mut(index))
+                            {
                                 *at = *pos;
                             }
                             ended_last = true;
@@ -6262,6 +6267,42 @@ mod tests {
                     (app.settled_cam().roll + std::f64::consts::FRAC_PI_2).abs() < 1e-6,
                     "movement before a same-frame lift reaches the selected snap: prior {prior_motion}, both {both}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn touchscreen_twist_uses_both_terminal_positions_for_a_same_frame_lift() {
+        use crate::prefs::TouchTwistSnap;
+        use egui::TouchPhase::{End, Start};
+        for snap in [TouchTwistSnap::Off, TouchTwistSnap::Ninety] {
+            for degrees in [0.0_f64, 50.0] {
+                for reverse in [false, true] {
+                    let ctx = crate::fonts::test_context();
+                    let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+                    app.cam.set_view(solidcraft_viewport::StandardView::Front);
+                    app.preferences.touchscreen_navigation = true;
+                    app.preferences.touch_twist_turns = true;
+                    app.preferences.touch_twist_snap = snap;
+                    let mut time = 0.0;
+                    touchscreen_frame(&mut app, &ctx, pointer(300.0, 300.0, None), &mut time, true);
+                    let mut events = pointer(300.0, 300.0, Some(true));
+                    events.extend([finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)]);
+                    touchscreen_frame(&mut app, &ctx, events, &mut time, true);
+                    let (sin, cos) = degrees.to_radians().sin_cos();
+                    let a = (300.0 - 100.0 * cos as f32, 400.0 + 100.0 * sin as f32);
+                    let b = (300.0 + 100.0 * cos as f32, 400.0 - 100.0 * sin as f32);
+                    let mut ends = vec![finger(1, End, a.0, a.1), finger(2, End, b.0, b.1)];
+                    if reverse {
+                        ends.reverse();
+                    }
+                    touchscreen_frame(&mut app, &ctx, ends, &mut time, true);
+                    let expected = if snap == TouchTwistSnap::Ninety && degrees != 0.0 { 90.0_f64 } else { degrees };
+                    assert!(
+                        (app.settled_cam().roll + expected.to_radians()).abs() < 1e-6,
+                        "both terminal positions define the lift twist: snap {snap:?}, degrees {degrees}, reverse {reverse}"
+                    );
+                }
             }
         }
     }
