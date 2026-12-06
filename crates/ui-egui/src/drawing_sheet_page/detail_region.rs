@@ -6,7 +6,6 @@
 //! ([`ObjectKind::ViewLabel`] with a boundary) on its parent.
 use egui::{CursorIcon, PointerButton, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     doc::{
@@ -19,6 +18,7 @@ use solidcraft_engine::{
     drawing_scene::SheetObject,
     geom::{Aabb2, paper::ObjectKind},
 };
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
 use super::OnScreen;
