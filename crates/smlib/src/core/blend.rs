@@ -448,6 +448,7 @@ fn blend_call(
         Turn::Mitre => solidcore_ops::Turn::Mitre,
         Turn::Swept => solidcore_ops::Turn::Swept,
         Turn::Auto => solidcore_ops::Turn::Auto,
+        Turn::MitreFirst => solidcore_ops::Turn::MitreFirst,
     };
     let each_turns: Vec<solidcore_ops::EdgeTurn> = if edge_turns.is_empty() {
         Vec::new()

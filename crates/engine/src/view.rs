@@ -281,9 +281,9 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 }
 
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
-/// joints and moves place them, and the sketches the view draws (not ones used by a feature,
-/// hidden ones, or ones in hidden components). What Home, Fit and the orbit pivot frame. A model
-/// that cannot be placed is the error.
+/// joints and moves place them, the sketches the view draws (not ones used by a feature,
+/// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
+/// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
     bounds_by(s, true, |body| body.mesh_bounds())
 }
@@ -319,6 +319,13 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
     }
     for c in shown_point_clouds(s) {
         for p in c.world_corners().into_iter().flatten() {
+            b.add(p);
+        }
+    }
+    // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
+    // broken anchor is not drawn, and stays out.
+    for (_, points) in s.shown_routes() {
+        for p in points {
             b.add(p);
         }
     }
@@ -1352,17 +1359,21 @@ fn build_scene(
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
+        let mut all_faces_opaque: Option<bool> = None;
         let face_colors = if selected || s.colored_components.is_some() {
             Vec::new()
         } else {
             let mut out = Vec::new();
+            let mut opaque = true;
             for (f, l) in s.doc.face_colors(body) {
+                opaque &= l.opacity >= 0.999;
                 // A face with a look of its own takes that look's finish; a see-through one is
                 // drawn as glass, without one.
                 let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
                 let surface = if l.opacity * f64::from(shown) >= f64::from(solidcraft_viewport::SEE_THROUGH) { surface } else { None };
                 out.push((f as u32, Rgb(l.color[0], l.color[1], l.color[2]), surface));
             }
+            all_faces_opaque = Some(opaque);
             out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
@@ -1390,6 +1401,7 @@ fn build_scene(
             // A Thickness analysis's values, measured at this mesh's positions.
             values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
                 .then(|| s.thickness_map(body))
+                .flatten()
                 .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
                 .map(|m| m.values.clone()),
             motion_slot,
@@ -1399,7 +1411,7 @@ fn build_scene(
             && thread_budget.available()
             && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
-            && s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999)
+            && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
             for (a, b) in crate::cosmetic_threads::segments_with_budget(body, &mesh, &st.threads, &mut thread_budget) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
@@ -2041,6 +2053,31 @@ mod tests {
         let (scene, tracked) = capture(&s);
         assert!(tracked.is_none(), "a route may change shape, so it cannot be frozen in the animation's first scene");
         assert!(scene.lines.iter().any(|line| line.on_top && line.points == [Vec3::new(0.0, 0.0, 24.0), Vec3::new(10.0, 0.0, 24.0)]));
+    }
+
+    /// Home and Fit frame the healthy routes the view draws too: a route reaching past the
+    /// bodies is inside the fitted view, and one whose anchor broke stays out, as it is
+    /// not drawn.
+    #[test]
+    fn bounds_frame_the_healthy_routes_the_view_draws() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("component.create", &json!({"name": "Guide"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        s.execute(
+            "route.create",
+            &json!({"name": "Far", "anchors": [{"occurrence": "Guide:1", "point": [2000, 0, 3]}, {"occurrence": "Guide:1", "point": [2010, 0, 3]}]}),
+        )
+        .unwrap();
+        let far = bounds(&s).unwrap();
+        assert_eq!(far.max.x, 2010.0, "both healthy routes are framed: {far:?}");
+        let guide = s.doc.occurrences.iter().find(|o| o.name == "Guide:1").unwrap().id;
+        s.execute("selection.delete", &json!({"occurrences": [guide]})).unwrap();
+        let broken = bounds(&s).unwrap();
+        assert_eq!(broken.max.x, 1010.0, "the broken-anchor route is not drawn, so it does not stretch the frame: {broken:?}");
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:

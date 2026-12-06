@@ -39,7 +39,9 @@
 //! 2. at an interior knot point within the UV tolerance of a boundary, in the coordinate
 //!    across it, upstream's move (both neighbours onto the knot's coordinate: an exact
 //!    isoline, collinear through the knot) is made when its bound fits what is left of the
-//!    budget of both spans;
+//!    budget of both spans — except where the knot lies strictly inside the domain and both
+//!    traced neighbours stay inside the domain strictly on opposite sides of the knot (an
+//!    oblique monotone crossing, which flattening would bend into an S-cusp);
 //! 3. otherwise the polygon is made collinear through the knot again, C1 with the knots'
 //!    spacing (`(B - K) h_prev = (K - A) h_next` in that coordinate), by moving one
 //!    neighbour onto the line through the knot and the other neighbour: the one of the two
@@ -427,8 +429,9 @@ pub fn fix_boundary_curves_bounded(
     let traced = ctrl_poly.to_vec();
 
     // 0. upstream's fix-up, kept where every span it moved is proved within the budget, or
-    // proved at all where the trace already left the tolerance (a negative budget); the
-    // largest of those bounds is counted (module docs)
+    // proved at all where the trace already left the tolerance (a negative budget), and it
+    // does not flatten a strictly monotone in-domain crossing at an interior knot into an
+    // S-bend; the largest of those bounds is counted (module docs)
     let mut upstream = traced.clone();
     let upstream_changed = fix_boundary_curves(&mut upstream, uv_domain, uv_tol_x, uv_tol_y)?;
     let limit = if bound.proved_span.get() {
@@ -438,12 +441,14 @@ pub fn fix_boundary_curves_bounded(
     } else {
         bound.budget
     };
-    if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
-        for (p, q) in ctrl_poly.iter_mut().zip(upstream) {
-            *p = q;
+    if !flattens_monotone_crossing(&traced, &upstream, uv_domain) {
+        if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
+            for (p, q) in ctrl_poly.iter_mut().zip(upstream) {
+                *p = q;
+            }
+            bound.spent.set(bound.spent.get().max(spent));
+            return Ok(upstream_changed);
         }
-        bound.spent.set(bound.spent.get().max(spent));
-        return Ok(upstream_changed);
     }
 
     let mut changed = false;
@@ -551,6 +556,72 @@ fn polygon_bound(
     Ok(Some(spent))
 }
 
+/// Whether flattening both neighbours of interior knot `k_pt` (`prev_span = [_, _, a_pt, k_pt]`,
+/// `next_span = [k_pt, b_pt, _, _]`) onto `k_pt`'s coordinate along `axis` would bend a strictly
+/// monotone in-domain crossing into a cusp-scale curve.
+///
+/// Moving `a_pt` onto `k_pt` across `axis` adds `6 * |kc - a|` to the previous cubic span's
+/// second derivative at the knot, inducing a curvature radius of `3 * da_along^2 / (2 * |kc - a|)`
+/// (and symmetrically `3 * db_along^2 / (2 * |b - kc|)` on the next span). A crossing whose
+/// induced radius falls below `1e-4` of the along-axis domain extent (Test #13's cusp scale)
+/// is kept from flattening; gentle isolines and sub-tolerance numerical drift are not.
+fn flattening_would_cusp(
+    prev_span: [Point3; 4],
+    next_span: [Point3; 4],
+    axis: Axis,
+    dom: &Extent2d,
+) -> bool {
+    let (lo, hi) = (dom.min(), dom.max());
+    let (l, h, along_axis, along_dom) = match axis {
+        Axis::U => (lo.x, hi.x, Axis::V, hi.y - lo.y),
+        Axis::V => (lo.y, hi.y, Axis::U, hi.x - lo.x),
+    };
+    if !(along_dom.is_finite() && along_dom > 0.0) {
+        return false;
+    }
+    let [_, _, a_pt, k_pt] = prev_span;
+    let [_, b_pt, _, _] = next_span;
+    let (a, kc, b) = (coord(a_pt, axis), coord(k_pt, axis), coord(b_pt, axis));
+    let monotone_in_domain =
+        l < kc && kc < h && l <= a && a <= h && l <= b && b <= h && (kc - a) * (b - kc) > 0.0;
+    if !monotone_in_domain {
+        return false;
+    }
+    let cusp_scale = along_dom * 1e-4;
+    let da_along = (coord(k_pt, along_axis) - coord(a_pt, along_axis)).abs();
+    let db_along = (coord(b_pt, along_axis) - coord(k_pt, along_axis)).abs();
+    let a_move = (kc - a).abs();
+    let b_move = (b - kc).abs();
+    3.0 * da_along * da_along < 2.0 * a_move * cusp_scale
+        || 3.0 * db_along * db_along < 2.0 * b_move * cusp_scale
+}
+
+/// Whether `moved` flattened at least one interior knot of `traced` where doing so would bend a
+/// strictly monotone in-domain crossing into a cusp-scale curve ([`flattening_would_cusp`]).
+fn flattens_monotone_crossing(traced: &[Point3], moved: &[Point3], dom: &Extent2d) -> bool {
+    let num_spans = traced.len() / 3;
+    for ii in 1..num_spans {
+        let idx = 3 * ii;
+        let (Some(prev_span), Some(next_span)) = (span_of(traced, ii - 1), span_of(traced, ii))
+        else {
+            continue;
+        };
+        let (Some(&ma), Some(&mk), Some(&mb)) =
+            (moved.get(idx - 1), moved.get(idx), moved.get(idx + 1))
+        else {
+            continue;
+        };
+        for axis in [Axis::U, Axis::V] {
+            if flattening_would_cusp(prev_span, next_span, axis, dom)
+                && (coord(ma, axis) == coord(mk, axis) || coord(mb, axis) == coord(mk, axis))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The four control points of span `s`.
 fn span_of(poly: &[Point3], s: usize) -> Option<[Point3; 4]> {
     match poly.get(3 * s..3 * s + 4) {
@@ -605,13 +676,16 @@ fn fix_interior(
         out
     };
 
-    // 2. upstream's move: both neighbours onto the knot's coordinate
-    let flat_a = fits(old_prev, with(prev_span, 2, kc))?;
-    let flat_b = fits(old_next, with(next_span, 1, kc))?;
-    if flat_a.is_some() && flat_b.is_some() {
-        set(ctrl_poly, this_pt - 1, kc)?;
-        set(ctrl_poly, this_pt + 1, kc)?;
-        return Ok(());
+    // 2. upstream's move: both neighbours onto the knot's coordinate, except where doing so
+    // would bend a strictly monotone in-domain crossing into a cusp-scale curve
+    if !flattening_would_cusp(prev_span, next_span, axis, dom) {
+        let flat_a = fits(old_prev, with(prev_span, 2, kc))?;
+        let flat_b = fits(old_next, with(next_span, 1, kc))?;
+        if flat_a.is_some() && flat_b.is_some() {
+            set(ctrl_poly, this_pt - 1, kc)?;
+            set(ctrl_poly, this_pt + 1, kc)?;
+            return Ok(());
+        }
     }
 
     // 3. collinear through the knot again, C1 with the knots' spacing
@@ -1054,5 +1128,67 @@ mod tests {
         let b = plane(1.0, 1.0, 1e-5);
         let mut p = poly(0, (0.45, 0.1), (0.5, 0.0), (0.55, 0.1));
         assert!(bounded(&mut p, &[0.0, 1.0], &DOM, &b).is_err());
+    }
+
+    /// An interior knot strictly inside the domain whose traced neighbours stay inside the
+    /// domain strictly on opposite sides (an oblique monotone departure or arrival within
+    /// `uv_tol` of a boundary) is never flattened where doing so would induce a cusp-scale
+    /// bend, even when the budget would cover upstream's flatten; a gentle isoline with tiny
+    /// monotone drift and a boundary turn at the same knot still flatten as upstream.
+    #[test]
+    fn a_monotone_in_domain_crossing_is_not_flattened() {
+        for side in 0..4 {
+            // Short oblique crossing whose flattened curvature radius is well below 2e-4:
+            // knot at 2e-7 inside the boundary, neighbours at 0.0 and 4e-7, along step 1e-6.
+            let b = plane(1.0, 1.0, 1e-2);
+            let mut p = poly(side, (0.5 - 1e-6, 0.0), (0.5, 2e-7), (0.5 + 1e-6, 4e-7));
+            let traced = p.clone();
+            let mut upstream = p.clone();
+            assert!(fix_boundary_curves(&mut upstream, &DOM, TOL, TOL).expect("upstream"));
+            assert_ne!(
+                upstream, traced,
+                "side {side}: upstream flattens the monotone crossing"
+            );
+            let _ = fix(&mut p, &[0.0, 1.0, 2.0], &b);
+            assert_eq!(
+                p, traced,
+                "side {side}: bounded fix-up must preserve a cusp-scale monotone crossing"
+            );
+            assert!(!b.refused(), "side {side}");
+
+            // Gentle isoline with tiny monotone drift (large flattened curvature radius):
+            // still flattened as upstream.
+            let b_iso = plane(1.0, 1.0, 1e-2);
+            let mut iso: Vec<Point3> = [
+                (0.1, 0.0),
+                (0.25, 0.0),
+                (0.4, 1e-12),
+                (0.5, 2e-12),
+                (0.6, 3e-12),
+                (0.75, 4e-12),
+                (0.9, 4e-12),
+            ]
+            .iter()
+            .map(|&(x, y)| map(side, x, y))
+            .collect();
+            let mut iso_up = iso.clone();
+            assert!(fix_boundary_curves(&mut iso_up, &DOM, TOL, TOL).expect("upstream"));
+            assert!(fix(&mut iso, &[0.0, 1.0, 2.0], &b_iso));
+            assert_eq!(
+                iso, iso_up,
+                "side {side}: gentle monotone isoline still flattens"
+            );
+
+            // Boundary turn (both neighbours on the same side of the knot): still flattened.
+            let b_turn = plane(1.0, 1.0, 1e-2);
+            let mut turn = poly(side, (0.45, 4e-7), (0.5, 2e-7), (0.55, 4e-7));
+            let mut turn_up = turn.clone();
+            assert!(fix_boundary_curves(&mut turn_up, &DOM, TOL, TOL).expect("upstream"));
+            assert!(fix(&mut turn, &[0.0, 1.0, 2.0], &b_turn));
+            assert_eq!(
+                turn, turn_up,
+                "side {side}: non-monotone turn still flattens"
+            );
+        }
     }
 }

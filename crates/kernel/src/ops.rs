@@ -71,8 +71,19 @@ pub fn apart(a: &Body, b: &Body) -> Result<bool> {
     {
         return Ok(false);
     }
-    let grown = |x: &Body| x.exact_bounds().map(|bb| bb.inflated(2.0 * x.tolerance()));
-    Ok(!grown(a)?.meets(&grown(b)?))
+    let (ba, exact_a) = a.conservative_bounds()?;
+    let (bb, exact_b) = b.conservative_bounds()?;
+    let ga = ba.inflated(2.0 * a.tolerance());
+    let gb = bb.inflated(2.0 * b.tolerance());
+    if !ga.meets(&gb) {
+        return Ok(true);
+    }
+    if exact_a && exact_b {
+        return Ok(false);
+    }
+    let ga = if exact_a { ga } else { a.exact_bounds()?.inflated(2.0 * a.tolerance()) };
+    let gb = if exact_b { gb } else { b.exact_bounds()?.inflated(2.0 * b.tolerance()) };
+    Ok(!ga.meets(&gb))
 }
 
 /// A boolean's result with what its operands' faces stood for carried over: regularization
@@ -159,50 +170,156 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
         if any_two_meet(&inner_boxes) {
             return Ok(None);
         }
-        let cold = bodies.iter().filter(|b| !b.has_cached_bounds()).count();
-        let boxes: Vec<solidcraft_geom::Aabb3> = if cold > 1 {
-            crate::par::map_on_threads(bodies, 16, |b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance())))
+        // Copies of one template share a single `source_bounds` cell; only fan out on threads when
+        // more than one distinct bounds cell still needs SMLib measurement.
+        let distinct_cold = {
+            let mut seen = std::collections::HashSet::new();
+            for b in bodies {
+                if let Some(k) = b.cold_bounds_key() {
+                    seen.insert(k);
+                    if seen.len() > 1 {
+                        break;
+                    }
+                }
+            }
+            seen.len()
+        };
+        let mut entries: Vec<(solidcraft_geom::Aabb3, bool)> = if distinct_cold > 1 {
+            crate::par::map_on_threads(bodies, 16, |b| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact)))
                 .into_iter()
                 .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into()))))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            bodies.iter().map(|b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance()))).collect::<Result<Vec<_>>>()?
+            bodies.iter().map(|b| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact))).collect::<Result<Vec<_>>>()?
         };
-        if any_two_meet(&boxes) {
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        if any_two_meet_pairs(&entries, &mut candidates) {
             return Ok(None);
+        }
+        if !candidates.is_empty() {
+            // Only conservative (rotated-template) boxes overlapped: upgrade just those bodies to
+            // exact tight bounds and re-check the colliding pairs.
+            let mut to_upgrade: Vec<usize> = Vec::new();
+            for &(i, j) in &candidates {
+                if !entries[i].1 {
+                    to_upgrade.push(i);
+                }
+                if !entries[j].1 {
+                    to_upgrade.push(j);
+                }
+            }
+            to_upgrade.sort_unstable();
+            to_upgrade.dedup();
+            if to_upgrade.len() > 1 {
+                let upgraded: Vec<solidcraft_geom::Aabb3> = crate::par::map_on_threads(&to_upgrade, 16, |&idx| {
+                    let b = &bodies[idx];
+                    b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance()))
+                })
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into()))))
+                .collect::<Result<Vec<_>>>()?;
+                for (idx, bb) in to_upgrade.into_iter().zip(upgraded) {
+                    entries[idx] = (bb, true);
+                }
+            } else {
+                for idx in to_upgrade {
+                    let b = &bodies[idx];
+                    entries[idx] = (b.exact_bounds()?.inflated(2.0 * b.tolerance()), true);
+                }
+            }
+            if candidates.iter().any(|&(i, j)| entries[i].0.meets(&entries[j].0)) {
+                return Ok(None);
+            }
         }
         join_apart(bodies)
     })
 }
 
-/// A box of points guaranteed to lie on B-rep body `x`: its vertices and sampled interior points
-/// on its curved edges, so cylinders/revolved solids whose vertices all sit on one seam line
-/// still have a full 3D inner box. Strictly inside the body's exact box.
+/// A box of points guaranteed to lie on B-rep body `x`: its vertices, exact world-space extrema
+/// of full-circle/full-ellipse edges (regardless of seam angle), and sampled interior points on
+/// its other curved edges, so cylinders/revolved solids whose vertices all sit on one seam line
+/// still have a full 3D inner box. Strictly inside the body's exact box, and reads pending lazy
+/// rigid moves directly from their source record without materializing the moved record.
 pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
     use solidcore_record::brep::Curve;
-    let rec = x.kernel_record();
+    let target = x.own().unwrap_or(x);
+    let (rec, motion) = match target.record.lazy().filter(|_| target.record.pending()) {
+        Some(lazy) => (lazy.source(), Some(lazy.motion())),
+        None => (x.kernel_record(), None),
+    };
+    let map_point = |p: [f64; 3]| -> Vec3 {
+        crate::body::v3(match motion {
+            Some(m) => m.point(p),
+            None => p,
+        })
+    };
+    let map_dir = |d: [f64; 3]| -> Vec3 {
+        crate::body::v3(match motion {
+            Some(m) => m.direction(d),
+            None => d,
+        })
+    };
     let mut b = solidcraft_geom::Aabb3::EMPTY;
     for v in &rec.vertices {
-        b.add(crate::body::v3(v.point));
+        let p = map_point(v.point);
+        if p.is_finite() {
+            b.add(p);
+        }
     }
     let samples: u32 = if rec.edges.len() <= 256 { 8 } else { 4 };
     for e in &rec.edges {
-        if !matches!(e.parameters(), Curve::Line { .. })
-            && let Ok(eval) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters())
-        {
-            let [t0, t1] = e.interval;
-            if t0.is_finite() && t1.is_finite() {
-                for i in 1..samples {
-                    if let Some(p) = eval.point(t0 + (t1 - t0) * f64::from(i) / f64::from(samples))
-                        && p.is_finite()
-                    {
-                        b.add(p);
+        let [t0, t1] = e.interval;
+        if !(t0.is_finite() && t1.is_finite()) {
+            continue;
+        }
+        match e.parameters() {
+            Curve::Line { .. } => {}
+            Curve::Circle { frame, radius } if (t1 - t0).abs() >= std::f64::consts::TAU - 1e-6 => {
+                add_full_conic_extrema(&mut b, map_point(frame.origin), map_dir(frame.x_axis) * *radius, map_dir(frame.y_axis) * *radius);
+            }
+            Curve::Ellipse { frame, radii } if (t1 - t0).abs() >= std::f64::consts::TAU - 1e-6 => {
+                add_full_conic_extrema(&mut b, map_point(frame.origin), map_dir(frame.x_axis) * radii[0], map_dir(frame.y_axis) * radii[1]);
+            }
+            curve => {
+                if let Ok(eval) = solidcraft_geom::brep::eval::CurveEval::new(curve) {
+                    for i in 1..samples {
+                        if let Some(p) = eval.point(t0 + (t1 - t0) * f64::from(i) / f64::from(samples)) {
+                            let p = map_point([p.x, p.y, p.z]);
+                            if p.is_finite() {
+                                b.add(p);
+                            }
+                        }
                     }
                 }
             }
         }
     }
     (!b.is_empty()).then_some(b)
+}
+
+/// Add the exact world-space X/Y/Z extremum points of a full circle or ellipse
+/// `p(θ) = o + u cos θ + v sin θ` to `b`. Every added point lies on the curve itself.
+fn add_full_conic_extrema(b: &mut solidcraft_geom::Aabb3, o: Vec3, u: Vec3, v: Vec3) {
+    for (a, c) in [(u.x, v.x), (u.y, v.y), (u.z, v.z)] {
+        let m = a.abs().max(c.abs());
+        let len = if m == 0.0 || !m.is_finite() {
+            m
+        } else {
+            let (x, y) = (a / m, c / m);
+            m * (x * x + y * y).sqrt()
+        };
+        if len > 1e-12 && len.is_finite() {
+            let d = u * (a / len) + v * (c / len);
+            let p1 = o + d;
+            let p2 = o - d;
+            if p1.is_finite() {
+                b.add(p1);
+            }
+            if p2.is_finite() {
+                b.add(p2);
+            }
+        }
+    }
 }
 
 /// [`inner_box`] grown by twice the body's record tolerance (as its exact box is in [`apart`] and
@@ -225,6 +342,30 @@ fn any_two_meet(boxes: &[solidcraft_geom::Aabb3]) -> bool {
             }
             if a.meets(b) {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+/// Sweep `entries` (`(grown_box, is_exact)`) along x. Returns `true` immediately when two exact
+/// boxes meet; otherwise records every meeting pair involving at least one conservative box in
+/// `non_exact_pairs` and returns `false`.
+fn any_two_meet_pairs(entries: &[(solidcraft_geom::Aabb3, bool)], non_exact_pairs: &mut Vec<(usize, usize)>) -> bool {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&i, &j| entries.get(i).map(|e| e.0.min.x).unwrap_or(0.0).total_cmp(&entries.get(j).map(|e| e.0.min.x).unwrap_or(0.0)));
+    for (k, &i) in order.iter().enumerate() {
+        let Some(&(a, exact_a)) = entries.get(i) else { continue };
+        for &j in order.iter().skip(k + 1) {
+            let Some(&(b, exact_b)) = entries.get(j) else { continue };
+            if b.min.x > a.max.x {
+                break;
+            }
+            if a.meets(&b) {
+                if exact_a && exact_b {
+                    return true;
+                }
+                non_exact_pairs.push((i, j));
             }
         }
     }
