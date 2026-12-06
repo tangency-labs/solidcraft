@@ -307,6 +307,27 @@ pub(crate) fn refuses(checks: impl ExactSizeIterator<Item = solidcraft_smlib::Re
     format!("SMLib's check refuses the result{whose}")
 }
 
+/// SMLib's test of a surface whose control net doubles back on itself.
+const FOLD_TEST: &str = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts";
+
+/// `detail`, the check of a step's result, with what it means when the result keeps a surface
+/// that folds back on itself ([`FOLD_TEST`]) and an operand (`checks`, as [`refuses`] takes
+/// them) already fails the same test: the operand folds through itself, as a sweep round a bend
+/// tighter than its profile does, and the fold is in what the step kept. A fold that lies
+/// outside the other body (inside a hole, or in open space) a cut leaves out, and the surface
+/// it kept is trimmed back to its face before the check (`solidcore_ops::boolean`), so it never
+/// comes here. Any other refusal is `detail` as it is.
+pub(crate) fn with_fold_note(detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> String {
+    let operand_folds = checks.iter().any(|c| c.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST)));
+    if !(detail.contains(FOLD_TEST) && operand_folds) {
+        return detail.to_string();
+    }
+    format!(
+        "{}\nAn operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.",
+        detail.trim_end()
+    )
+}
+
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where
 /// the values or the owner start; `None` when a line says something else than a test failed
 /// (its `N failed tests:` header and "AssertValid skipped" lines apart).
@@ -469,6 +490,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
             if inherited(&detail, &checks) || body.is_some_and(|b| inherited_untouched_curve_cusps(b, &detail, &checks)) {
                 return Ok(());
             }
+            let detail = with_fold_note(&detail, &checks);
             Err(KernelError::Failed(format!("{what}: {}: {detail}", refuses(checks.into_iter()))))
         }
     }

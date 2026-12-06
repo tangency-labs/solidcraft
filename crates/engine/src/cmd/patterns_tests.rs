@@ -8195,3 +8195,21 @@ fn pattern_copies_of_a_floating_seed_float_with_it() {
     assert_eq!(d["moved"], json!(false), "a floating chain does not move: {d}");
     assert_eq!(d["unconnected"], json!("Rig:1"), "{d}");
 }
+
+#[test]
+fn rectangular_pattern_zero_direction_gives_clear_error() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"}));
+    let err1 =
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Seed"], "dir1": [0, 0, 0], "count1": 2, "spacing1": 15})).unwrap_err().to_string();
+    assert!(err1.contains("first pattern direction must be non-zero and finite"), "{err1}");
+
+    let err2 = s
+        .execute(
+            "solid.pattern.rectangular",
+            &json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15, "dir2": [0, 0, 0], "count2": 2, "spacing2": 15}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err2.contains("second pattern direction must be non-zero and finite"), "{err2}");
+}

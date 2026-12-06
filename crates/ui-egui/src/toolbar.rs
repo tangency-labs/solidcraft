@@ -4,6 +4,9 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use egui::{Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
+use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, StateOverlay, command_state, ribbon_pressed};
+#[cfg(test)]
+use solidcraft_engine::cmd::state::{PERSISTENT_COMMANDS, persistent_command};
 
 use crate::ribbon::{self, BUTTON_MIN_WIDTH, ButtonSize, GROUP_HEIGHT, ICON_GROUP_HEIGHT};
 use crate::{SolveApp, app_bar};
@@ -123,23 +126,17 @@ fn open_window(app: &SolveApp, id: &str) -> Option<&'static OpenWindow> {
     OPEN_WINDOWS.iter().find(|w| w.commands.contains(&id) && (w.open)(app))
 }
 
-/// Whether command `id`'s tool, dialog or window is open now. Several can be: the tool or
-/// command dialog, and each window of [`OPEN_WINDOWS`] beside it.
-fn command_open(app: &SolveApp, id: &str) -> bool {
-    running_command(app).as_deref() == Some(id) || open_window(app, id).is_some()
+fn state_overlay(app: &SolveApp) -> StateOverlay {
+    StateOverlay {
+        running: running_command(app),
+        open: OPEN_WINDOWS.iter().filter(|w| (w.open)(app)).flat_map(|w| w.commands.iter().map(|id| (*id).to_owned())).collect(),
+    }
 }
 
-/// Whether the toolbar shows command `id` pressed: its tool, dialog or window is open, or it
-/// turned on the view analysis on now (one at a time, `Session::active_analysis`), its tool
-/// running or not.
+/// Query the engine with the same live facts supplied to the ribbon.
+#[cfg(test)]
 pub(crate) fn shows_pressed(app: &SolveApp, id: &str) -> bool {
-    command_open(app, id) || app.session.active_analysis() == Some(id)
-}
-
-/// [`shows_pressed`] for a ribbon button: a command with a persistent effect is pressed only while
-/// its tool runs, since `persistent_ribbon_pressed` alone decides how its effect is shown.
-fn ribbon_shows_pressed(app: &SolveApp, id: &str) -> bool {
-    if persistent_available(app, id) { running_command(app).as_deref() == Some(id) } else { shows_pressed(app, id) }
+    command_state(&app.session, &state_overlay(app), id).pressed
 }
 
 /// An application-bar chip for something on offer (Update) at the right of `span` (the bar's free
@@ -597,6 +594,12 @@ pub enum FileAction {
     New,
     /// Make a drawing of the open design and show its first sheet in Drawing.
     NewDrawing,
+    /// A new design saved as a part (`.scprt`): Linked design.
+    NewPart,
+    /// A new design saved as an assembly (`.scasm`): Linked design.
+    NewAssembly,
+    /// Pick a part or assembly file and keep a new drawing of it in a drawing file (`.scdwg`).
+    NewDrawingFile,
     /// Pick a design or an exchange file to open.
     Open,
     /// Save the active design, asking for a path when needed.
@@ -683,6 +686,9 @@ impl FileAction {
         match self {
             Self::New => crate::documents::new_design(app),
             Self::NewDrawing => new_drawing(app),
+            Self::NewPart => crate::new_linked::new_part(app),
+            Self::NewAssembly => crate::new_linked::new_assembly(app),
+            Self::NewDrawingFile => crate::new_linked::new_drawing_file(app),
             Self::Open => app.pick_open(|app, path| {
                 if let Some(path) = path {
                     app.open_chosen_file(&path);
@@ -772,6 +778,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
     // The icon `drawing.create` itself uses.
     rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
+    // Linked design: parts, assemblies and drawings in files of their own.
+    rows.push(row("new_part", tr!(app, "ui.new_part"), "", "new", FileAction::NewPart.enabled(app)));
+    rows.push(row("new_assembly", tr!(app, "ui.new_assembly"), "", "new", FileAction::NewAssembly.enabled(app)));
+    rows.push(row("new_drawing_file", &format!("{}…", tr!(app, "ui.new_drawing_file")), "", "new", FileAction::NewDrawingFile.enabled(app)));
     rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
     let mut recent: Vec<Item> = app
         .home
@@ -967,6 +977,9 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "ui.appBarCustomize" => app.start(id),
         "new" => FileAction::New.run(app),
         "new_drawing" => FileAction::NewDrawing.run(app),
+        "new_part" => FileAction::NewPart.run(app),
+        "new_assembly" => FileAction::NewAssembly.run(app),
+        "new_drawing_file" => FileAction::NewDrawingFile.run(app),
         "open" => FileAction::Open.run(app),
         "clear_recent" => FileAction::ClearRecent.run(app),
         "file.insert_step" => FileAction::Command("file.insert_step").run(app),
@@ -1075,13 +1088,54 @@ pub fn save_all(app: &mut SolveApp) {
 }
 
 pub(crate) fn save_as(app: &mut SolveApp) {
-    save_as_with_extension(app, solidcraft_engine::io::DESIGN_EXT);
+    // Drawing shows a drawing kept in a drawing file of its own: Save As writes that file anew.
+    if crate::drawing_workspace::active(app)
+        && let Some(id) = app.session.open_drawing
+        && let Some(file) = app.session.drawing_files.get(&id).cloned()
+    {
+        save_drawing_file_as(app, id, &file);
+        return;
+    }
+    save_as_with_extension(app, own_design_extension(app));
+}
+
+/// The extension Save As offers: the open file's own when it is one a design is saved as today
+/// (`.sc`, `.scprt` or `.scasm`, which hold the same design), a new part's or assembly's
+/// (`Session::save_extension`), else `.sc`.
+fn own_design_extension(app: &SolveApp) -> &'static str {
+    let own = app.session.path.as_deref().and_then(|path| std::path::Path::new(path).extension()).and_then(|e| e.to_str());
+    let fresh = if app.session.path.is_none() { app.session.save_extension } else { None };
+    solidcraft_engine::io::SAVED_DESIGN_EXTS
+        .iter()
+        .copied()
+        .find(|ext| own.or(fresh).is_some_and(|own| own.eq_ignore_ascii_case(ext)))
+        .unwrap_or(solidcraft_engine::io::DESIGN_EXT)
+}
+
+/// Save As for a drawing kept in the drawing file `file`: a new `.scdwg` the drawing is kept in
+/// from then on (`drawing.save_file`); the design and the old file stay as they are.
+fn save_drawing_file_as(app: &mut SolveApp, id: u64, file: &str) {
+    let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| app.session.save_as_name());
+    let name = format!("{stem}.{}", solidcraft_engine::io::DRAWING_EXT);
+    app.pick_save(&name, &[solidcraft_engine::io::DRAWING_EXT], move |app, path| {
+        let Some(path) = path else { return };
+        let params = json!({"path": path, "drawing": solidcraft_engine::doc::ids::encode(id)});
+        match app.run("drawing.save_file", params) {
+            Ok(saved) => {
+                let written = saved["path"].as_str().unwrap_or(&path).to_string();
+                app.home.add_recent(&written);
+                let name = std::path::Path::new(&written).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(written);
+                app.set_localized_status(tr!(app, "drawing.file_saved", name = &name), false);
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    });
 }
 
 /// Save As offering a copy's name ("Bracket copy"), so the file it is a copy of is kept.
 pub(crate) fn save_copy(app: &mut SolveApp) {
     let name = tr!("document.copy_name", name = &app.session.save_as_name());
-    save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+    save_as_named(app, &name, own_design_extension(app));
 }
 
 /// Save As offers the open file's own name, not the name stored in the design (#8329).
@@ -1106,7 +1160,7 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
         return;
     }
     let name = format!("{name}.{extension}");
-    app.pick_save(&name, &[solidcraft_engine::io::DESIGN_EXT, "json"], |app, path| {
+    app.pick_save(&name, &solidcraft_engine::io::formats::DESIGN_SAVE_EXTS, |app, path| {
         // A save under way answers a closing tab when it ends.
         if let Some(path) = path
             && {
@@ -1274,39 +1328,14 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value) {
     app.set_localized_status(line, false);
 }
 
-/// Commands opt into persistent presentation; the engine status list remains the only truth.
-const PERSISTENT_COMMANDS: &[&str] = &[
-    "inspect.accessibility",
-    "inspect.continuity",
-    "inspect.curvature_map",
-    "inspect.draft",
-    "inspect.environment_map",
-    "inspect.overhang",
-    "inspect.section",
-    "inspect.thickness",
-    "inspect.zebra",
-];
-
-/// Component Colors is a plain on/off display setting: it shows pressed like the effects above,
-/// but is no status item (nothing to clear with Esc), so it stays out of the list.
-const COMPONENT_COLORS: &str = "inspect.colored_components";
-
-fn persistent_command(id: &str) -> bool {
-    PERSISTENT_COMMANDS.contains(&id) || id == COMPONENT_COLORS
-}
-
 fn persistent_available(app: &SolveApp, id: &str) -> bool {
-    persistent_command(id) && (id != "inspect.section" || app.preferences.viewport_section_status)
+    state::persistent_available(id, app.preferences.viewport_section_status)
 }
 
 pub(crate) fn persistent_pressed(app: &SolveApp, id: &str) -> bool {
     app.preferences.persistent_ribbon_pressed
         && persistent_available(app, id)
-        && if id == COMPONENT_COLORS {
-            app.session.colored_components.is_some()
-        } else {
-            app.session.status_items().iter().any(|item| item.command == id)
-        }
+        && command_state(&app.session, &StateOverlay::default(), id).checked == Some(true)
 }
 
 /// The text a ribbon button's width is measured from. A command's is its own label, as the
@@ -1780,7 +1809,8 @@ struct RibbonPanels {
 }
 
 impl RibbonPanels {
-    fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter, running: Option<String>) -> Self {
+    fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, lists: &[PanelList], painter: &egui::Painter) -> Self {
+        let overlay = state_overlay(app);
         let labels = app.preferences.ribbon_labels;
         let open_menu = ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")));
         let panels = lists
@@ -1814,7 +1844,8 @@ impl RibbonPanels {
                         icon: if selected.id == "sketch.finish" { "finish" } else { info.icon },
                         size,
                         enabled: can_start(app, selected),
-                        pressed: ribbon_shows_pressed(app, selected.id) && !(persistent && app.preferences.persistent_ribbon_pressed),
+                        pressed: ribbon_pressed(&app.session, &overlay, selected.id, app.preferences.viewport_section_status)
+                            && !(persistent && app.preferences.persistent_ribbon_pressed),
                         // The buttons that leave the sketch or the edit never show pressed; a
                         // tool pinned into their group does.
                         exit: finish
@@ -1845,7 +1876,7 @@ impl RibbonPanels {
                         icon: info.icon,
                         size: ButtonSize { width: 0.0, min_width: 0.0 },
                         enabled: can_start(app, c),
-                        pressed: ribbon_shows_pressed(app, c.id),
+                        pressed: ribbon_pressed(&app.session, &overlay, c.id, app.preferences.viewport_section_status),
                         exit: false,
                         persistent: false,
                         disabled: info.disabled_reason,
@@ -1858,8 +1889,7 @@ impl RibbonPanels {
                     .into_iter()
                     .map(|c| {
                         let info = crate::render_workspace::interactive_command_info(app, c);
-                        let checked =
-                            (persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed).then(|| persistent_pressed(app, c.id));
+                        let checked = info.state.checked.filter(|_| persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed);
                         let mut item = ui_kit::Item::action(c.id, info.label, info.icon)
                             .key(&crate::keymap::display_starting(app, c.id).unwrap_or_default())
                             .on_if(can_start(app, c));
@@ -1915,7 +1945,7 @@ impl RibbonPanels {
             panels,
             plugins,
             exit,
-            running: if app.preferences.ribbon_reveal { running } else { None },
+            running: if app.preferences.ribbon_reveal { overlay.running } else { None },
             small_icons: app.preferences.ribbon_small_icons,
         }
     }
@@ -2156,8 +2186,6 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         }
         // Panels.
         let tab = app.ui.tab.clone();
-        // The command whose tool or dialog is open right now, shown pressed in the toolbar.
-        let running = running_command(app);
         // The command the search points out (#7287): a preview while a result is hovered, or the
         // short pulse after starting one.
         let now = ui.input(|i| i.time);
@@ -2215,7 +2243,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             ribbon::text(ui, at, tr!(app, "ui.toolbar_tabs_hidden"), t.font_body, t.text_dim, false);
             crate::scenario::publish_handle("ribbon:tabs_hidden", at);
         }
-        let panels = RibbonPanels::new(app, ui, &tab, &lists, &painter, running.clone());
+        let panels = RibbonPanels::new(app, ui, &tab, &lists, &painter);
         let more_tip = solidcraft_ui_text::tr_label("More toolbar panels");
         let accent = crate::workspace::tab_accent(&t, &tab);
         let mut row = panels.row(accent, labels, reveal.as_ref().map(|r| ribbon::Reveal { id: r.id, preview: r.preview, strength: pulse }), more_tip);
@@ -2258,7 +2286,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         for d in &mut out.buttons {
             let deferred = d.deferred.take();
             if let Some(b) = panels.plugin_button(d) {
-                let _ = d.response.clone().backing_on_hover_text(&b.name);
+                let _ = plugin_tooltip(app, d.response.clone(), b);
                 if d.split.as_ref().is_some_and(|arrow| arrow.clicked()) {
                     out.actions.push(ribbon::Action::Run { id: b.id.clone(), rect: d.whole, place: ribbon::Place::Button });
                 }
@@ -2607,18 +2635,14 @@ struct RowData {
     hint: bool,
 }
 
-fn dropdown_checkable(app: &SolveApp, id: &str) -> bool {
-    id == "view.shots_strip" || (persistent_available(app, id) && app.preferences.persistent_ribbon_pressed)
-}
-
 impl RowData {
     fn new(app: &SolveApp, c: &'static solidcraft_engine::CommandSpec) -> Self {
         let info = crate::render_workspace::interactive_command_info(app, c);
         let label = app.tr_command(c.id, info.label).to_string();
         let checked = if c.id == "view.shots_strip" {
-            Some(app.preferences.render_shots_strip)
+            command_state(&app.session, &state_overlay(app), c.id).checked
         } else {
-            dropdown_checkable(app, c.id).then(|| persistent_pressed(app, c.id))
+            info.state.checked.filter(|_| persistent_available(app, c.id) && app.preferences.persistent_ribbon_pressed)
         };
         let shortcut = crate::keymap::display_starting(app, c.id).unwrap_or_default();
         // A disabled row says why; a documented command also shows its help (#2758).
@@ -2846,6 +2870,28 @@ fn menu_drop(
 /// where present; other commands intentionally show only their name and registered shortcut.
 /// The command's icon in a ribbon tooltip.
 const TOOLTIP_ICON: f32 = 32.0;
+
+/// A plugin command's tooltip, laid out as a built-in command's: its icon and name, then its
+/// description (left out with the tool descriptions, Preferences › Layout › Tooltips). A button
+/// without a description (a group's) keeps its name alone.
+fn plugin_tooltip(app: &SolveApp, response: egui::Response, button: &crate::plugin_menu::RibbonButton) -> egui::Response {
+    let Some(description) = button.description.as_deref().filter(|_| app.preferences.ribbon_help) else {
+        return response.backing_on_hover_text(&button.name);
+    };
+    response.backing_on_hover_ui(|ui| {
+        let t = Tokens::get();
+        let name_width = ui.painter().layout_no_wrap(button.name.clone(), crate::ui_kit::type_face::semibold(t.font_heading), t.text).size().x;
+        ui.set_width(280.0_f32.max(TOOLTIP_ICON + 8.0 + name_width + 12.0));
+        ui.horizontal(|ui| {
+            let (icon, _) = ui.allocate_exact_size(vec2(TOOLTIP_ICON, TOOLTIP_ICON), Sense::hover());
+            crate::icons::paint_icon(ui.painter(), icon, &button.icon, 1.0);
+            ui.add_space(4.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(name_width, 20.0), Sense::hover());
+            ribbon::text(ui, rect.center(), &button.name, t.font_heading, t.text, true);
+        });
+        ui.add(egui::Label::new(description).wrap());
+    })
+}
 
 fn ribbon_tooltip(app: &SolveApp, response: egui::Response, command: &solidcraft_engine::CommandSpec, disabled: Option<&str>) -> egui::Response {
     if let Some(hint) = persistent_hint(app, command, disabled.is_none() && response.enabled() && command.info(&app.session).enabled) {
@@ -3242,8 +3288,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
         return;
     }
-    // The Browser search is a view filter, not a design editor. Undo and Redo
-    // must reach the design even while that field has the keyboard (#24744).
+    // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension
+    // box shows a live preview value with no local text edits yet. Undo and Redo must reach the
+    // design even while one of those fields has the keyboard (#24744, #26206).
     if !popup_owner
         && !inline_editor
         && !chat_owner
@@ -3254,7 +3301,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         && design_shown(app)
         && !crate::drawing_workspace::active(app)
         && !crate::render_workspace::active(app)
-        && crate::browser_search::field_focused(ctx)
+        && (crate::browser_search::field_focused(ctx) || crate::sketch_dims::unlocked_box_focused(app, ctx))
     {
         let presses = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect::<Vec<_>>());
         let mut handled = Vec::new();
@@ -3536,6 +3583,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
                     crate::dialogs::cancel(app);
+                } else if crate::thickness_job::cancel(app) {
+                    // A Thickness analysis measuring beside the window stops (T-4815), once
+                    // nothing in front takes the press; the bodies it measured stay coloured.
+                    app.last_escape = None;
                 } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
                     app.last_escape = None;
                 } else if app.session.has_selection() || app.session.active_sketch.is_none() {
@@ -4004,7 +4055,10 @@ mod header_report_tests {
         FileAction::Save.run(&mut h.app);
         h.frames(3);
         h.settle();
-        assert_eq!(offered.borrow().last().map(|(n, e)| (n.as_str(), e.clone())), Some(("Bracket.sc", vec!["sc".to_string(), "json".to_string()])));
+        assert_eq!(
+            offered.borrow().last().map(|(n, e)| (n.as_str(), e.clone())),
+            Some(("Bracket.sc", ["sc", "scprt", "scasm", "json"].map(String::from).to_vec()))
+        );
         assert!(h.dir.join("Bracket.sc").is_file(), "a new design is saved as .sc");
 
         // A design from an earlier release.
@@ -4028,6 +4082,17 @@ mod header_report_tests {
         let name = offered.borrow().last().map(|(n, _)| n.clone()).unwrap();
         assert!(name.ends_with(".sc"), "Save As offers .sc: {name}");
         assert!(h.dir.join(&name).is_file() && old.is_file(), "Save As leaves the .solidcraft file as it was");
+
+        // A part file's Save As keeps its type: the same design, saved as a part again.
+        let part = h.dir.join("Part copy.scprt");
+        std::fs::copy(h.dir.join(&name), &part).unwrap();
+        h.app.run("doc.open", json!({"path": part.to_string_lossy()})).unwrap();
+        FileAction::SaveAs.run(&mut h.app);
+        h.frames(3);
+        h.settle();
+        let name = offered.borrow().last().map(|(n, _)| n.clone()).unwrap();
+        assert!(name.ends_with(".scprt"), "Save As offers the part's own type: {name}");
+        assert!(h.app.session.path.as_deref().is_some_and(|p| p.ends_with(".scprt")));
     }
 
     #[test]
@@ -6365,7 +6430,7 @@ mod app_bar_tests {
         let examine = |h: &crate::scenario::Harness| {
             let mut result = None;
             crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
-                let data = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter(), None);
+                let data = RibbonPanels::new(&h.app, ui, "MODEL", &[], ui.painter());
                 let plugin = data.plugins.as_ref().expect("plugins stay accessible on the Model tab");
                 result = Some((
                     plugin.buttons.iter().map(|b| b.id.clone()).collect::<Vec<_>>(),
