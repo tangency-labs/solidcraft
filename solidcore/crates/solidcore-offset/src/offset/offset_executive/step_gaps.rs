@@ -59,6 +59,12 @@ const OP: &str = "offset::offset_executive::step_gaps";
 /// The gap search's passes per face (the fork's `lGuard`).
 const MAX_GAP_PASSES: usize = 64;
 
+/// Whether pass number `passes` (from 1) of a face's gap search is past the limit: the limit
+/// bounds the passes that close something, so one more pass is allowed, to find nothing left.
+fn gap_passes_exceeded(passes: usize) -> bool {
+    passes > MAX_GAP_PASSES + 1
+}
+
 /// The fraction of a gap's tolerance below which the bound on its straight bridge's distance
 /// from the face stops tightening (the scale `curve_surface_gap_bound_within` asks for: a
 /// hundredth of the tolerance the bound is held to).
@@ -306,7 +312,7 @@ impl OffsetExecutive {
     /// [`crate::error::offset::OffsetFailure::LoopGapEndsAmbiguous`] for a gap both or neither
     /// end of which is at the vertex,
     /// [`crate::error::offset::OffsetFailure::LoopGapPassLimit`] for a face still searched
-    /// after [`MAX_GAP_PASSES`] passes, and
+    /// after [`MAX_GAP_PASSES`] passes that each closed something, and
     /// [`crate::error::offset::OffsetFailure::SplitAtEdgeEnd`] where the bridged edge is not
     /// split at the joint (each a defect of the search, `SM_ERR`);
     /// [`crate::error::offset::OffsetFailure::LoopGapUncertified`] where the straight
@@ -638,7 +644,7 @@ impl OffsetExecutive {
             while closed {
                 closed = false;
                 passes += 1;
-                if passes > MAX_GAP_PASSES {
+                if gap_passes_exceeded(passes) {
                     // one gap closed per pass: a face with this many gaps or more, or a gap
                     // not really closed found again; either is the search's limit, a defect
                     return Err(gap_failure(
@@ -655,6 +661,22 @@ impl OffsetExecutive {
                 'loops: for lu in loopuses {
                     let eus = eu::loopuse_edgeuses(b, lu)?;
                     for (kk, &this) in eus.iter().enumerate() {
+                        // (solidcraft#25963) an edge the local operation shrank to within
+                        // its vertices' tolerance closed to a point, as at a gap below
+                        if self.operation() == OffsetOperation::LocalOperation
+                            && self.squeeze_shrunk_edge(
+                                kernel,
+                                original,
+                                b,
+                                f,
+                                this,
+                                notifications,
+                                closed_edges,
+                            )?
+                        {
+                            closed = true;
+                            break 'loops;
+                        }
                         // the next use round the loop (the first after the last)
                         let next = *eus
                             .get(kk + 1)
@@ -1561,6 +1583,85 @@ impl OffsetExecutive {
             .with_kernel_env(kernel, |kernel, env| squeeze_edge(kernel, b, env, e, at))?;
         closed_edges.push((face, across));
         Ok(true)
+    }
+
+    /// (solidcraft#25963) In a local operation, edge use `u` of offset face `f` whose edge
+    /// the operation shrank to nothing the body can hold: its two vertices are distinct and
+    /// within the edge's tolerance of each other (the larger of the edge's and its vertices'),
+    /// its curve is straight to that tolerance, and the input edge it is the offset of was
+    /// longer than that between two distinct vertices. A moved face that passes a hair (the
+    /// sketch solver's rounding) above or below a kept edge's end, where it would have
+    /// closed a wall exactly, cuts the wall's side edges there and leaves them that short.
+    /// The edge closed to a point as at the exact closure, where the gap's vertex reaches
+    /// the edge's other end (`close_loop_gap`): it is squeezed out (`squeeze_closed_edge`)
+    /// and `close_loop_gaps` checks that a face closed to nothing with it, refusing it
+    /// otherwise. Returns whether it squeezed.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the curve query and `squeeze_closed_edge`.
+    #[allow(clippy::too_many_arguments)]
+    fn squeeze_shrunk_edge(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        u: EdgeuseId,
+        notifications: &mut OffsetNotifications<'_>,
+        closed_edges: &mut Vec<(FaceId, Option<(EdgeId, FaceId)>)>,
+    ) -> Result<bool> {
+        let e = eu::edge(b, u)?.ok_or_else(|| null("edge use without edge"))?;
+        let start = edgeuse_vertex(b, u)?;
+        let end = edgeuse_vertex(b, required_mate(b, u)?)?;
+        if start == end {
+            return Ok(false);
+        }
+        let (p, q) = (b.vertex(start)?, b.vertex(end)?);
+        let tol = max2(b.edge(e)?.tolerance, max2(p.tolerance, q.tolerance));
+        let at = p.point;
+        // NaN refuses: a distance that is not finite is no closed edge
+        let close = q.point.distance(at) <= tol;
+        if !close {
+            return Ok(false);
+        }
+        let Some(e0) = self.original_edge(original, b, u)? else {
+            return Ok(false);
+        };
+        let ends0: Vec<VertexId> = edge::vertices(original, e0, None)?
+            .into_iter()
+            .flatten()
+            .collect();
+        let [a0, b0] = ends0[..] else {
+            return Ok(false);
+        };
+        let (p0, q0) = (original.vertex(a0)?, original.vertex(b0)?);
+        let tol0 = max2(
+            original.edge(e0)?.tolerance,
+            max2(p0.tolerance, q0.tolerance),
+        );
+        let longer = p0.point.distance(q0.point) > tol0;
+        if a0 == b0 || !longer {
+            return Ok(false);
+        }
+        let trimmed = edge::create_trimmed_nurbs_curve(kernel, b, e)?
+            .ok_or_else(|| null("edge without NURBS curve"))?;
+        if !squeezes_to_its_vertex(&trimmed, tol)? {
+            return Ok(false);
+        }
+        self.squeeze_closed_edge(
+            kernel,
+            original,
+            b,
+            f,
+            u,
+            e,
+            true,
+            at,
+            tol,
+            notifications,
+            closed_edges,
+        )
     }
 
     /// `SplitEdgesAtStepCorners` (fork 7ff0a94, the WR-530 addendum's step walls, local
@@ -4096,6 +4197,20 @@ mod tests {
             assert_eq!(site.face.map(TargetFace::id), Some(input_face));
             assert_eq!(site.at, Some(point));
         }
+    }
+
+    /// Review of #26541 (CodeRabbit): the limit bounds the passes that close something. A
+    /// face that closes in exactly `MAX_GAP_PASSES` passes needs one more pass, to see that
+    /// nothing is left, and that pass is not refused; only a pass past it that closes
+    /// something again is.
+    #[test]
+    fn a_face_closed_in_the_last_allowed_pass_is_not_refused_for_the_pass_that_checks_it() {
+        assert!(!gap_passes_exceeded(MAX_GAP_PASSES), "the last closing pass");
+        assert!(
+            !gap_passes_exceeded(MAX_GAP_PASSES + 1),
+            "the pass that finds nothing left"
+        );
+        assert!(gap_passes_exceeded(MAX_GAP_PASSES + 2));
     }
 
     #[test]
