@@ -2132,10 +2132,13 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         }
         let render = crate::render_workspace::active(app);
         let drawing = crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app);
+        let animation = crate::animation_workspace::active(app);
         let plugin_workspace = app.plugin_workspaces.active_label();
         let switcher = app_bar::Switcher {
             name: if let Some((name, _)) = plugin_workspace.as_ref() {
                 name
+            } else if animation {
+                tr!(app, "tab_strip.workspace_animation")
             } else if render {
                 tr!(app, "ui.render")
             } else if drawing {
@@ -2146,6 +2149,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             caption: tr!(app, "ui.ribbon_workspace"),
             icon: if let Some((_, icon)) = plugin_workspace.as_ref() {
                 icon
+            } else if animation {
+                "ws_animate"
             } else if render {
                 "ws_render"
             } else if drawing {
