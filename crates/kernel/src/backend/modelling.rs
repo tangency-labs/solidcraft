@@ -18,6 +18,7 @@ impl Modelling for Solidcore {
             Primitive::Cylinder { base, axis, radius, height } => crate::build::cylinder(base, axis, radius, height),
             Primitive::Sphere { center, radius } => crate::build::sphere(center, radius),
             Primitive::Torus { center, major, minor } => crate::build::torus(center, major, minor),
+            Primitive::Wedge { corner, size, top_x, top_z } => crate::build::wedge(corner, size, top_x, top_z),
         }
     }
 
@@ -135,6 +136,10 @@ impl Modelling for Solidcore {
             None => crate::helix::sweep_helix(plane, region, h.origin, h.axis, h.pitch, h.turns),
             Some(law) => crate::helix::sweep_helix_radial(plane, region, h.origin, h.axis, h.pitch, h.turns, law, h.continuous_flanks),
         }
+    }
+
+    fn swept_volume(&self, body: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+        crate::swept_volume::swept_volume(body, motion)
     }
 
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {

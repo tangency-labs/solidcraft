@@ -117,6 +117,10 @@ impl FilletSession<'_> {
             || !exec.fan_split_points.is_empty()
             || objects.second_base.is_some()
             || objects.turns == TurnChoice::Swept
+            || objects
+                .edge_turns
+                .iter()
+                .any(|&(_, _, t, _)| t == TurnChoice::Swept)
             || objects.roll_over_classify
             || !objects.roll_over_ends.is_empty()
             || objects.chamfer_corner.is_some()

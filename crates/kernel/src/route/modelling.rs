@@ -32,6 +32,13 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
     primitive(&Primitive::Torus { center, major, minor })
 }
 
+/// The wedge of the axis-aligned box `size` from `corner`. Its face at y = `size.y` spans x in
+/// `top_x` and z in `top_z`, each `[low, high]` measured from `corner`; a span past the box flares
+/// that face outward, and a collapsed span makes it an edge ([`Primitive::Wedge`]).
+pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Result<Body> {
+    primitive(&Primitive::Wedge { corner, size, top_x, top_z })
+}
+
 fn primitive(p: &Primitive) -> Result<Body> {
     if let Some(held) = super::held_kernel::run(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
         let body = Body::held(held);
@@ -91,7 +98,7 @@ fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
 
 /// Another kernel's primitive with the history and construction sources solidcore gives its own:
 /// a cylinder's wall and caps, a sphere's or torus's faces swept from its one profile segment. A
-/// box keeps what came back.
+/// box or a wedge keeps what came back.
 #[cfg(feature = "backend-occt")]
 fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
     match *p {
@@ -100,7 +107,7 @@ fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
             crate::smlib_sweeps::name_cylinder(body, &c.plane, c.lo, c.hi, &c.region)
         }
         Primitive::Sphere { .. } | Primitive::Torus { .. } => crate::smlib_sweeps::name_revolved_primitive(body),
-        Primitive::Box { .. } => Ok(body),
+        Primitive::Box { .. } | Primitive::Wedge { .. } => Ok(body),
     }
 }
 
@@ -685,6 +692,18 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
     }
 }
 
+/// [`split_faces_with_map`], except that a listed face the tool misses is left whole and named
+/// in the third value instead of refusing the split; a tool that misses them all is refused. A
+/// body a held kernel keeps is split as by [`split_faces_with_map`], every listed face or none.
+pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    if let Some(made) = held_one(body, OpKind::Split, |k, h| k.split_faces(h, &body.held_face_ids(faces)?, &held_tool(tool, h)?)) {
+        return made.and_then(|b| split_map(&b).map(|map| (b, map, Vec::new())));
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::splitface::split_faces_where_crossed(body, faces, tool),
+    }
+}
+
 /// [`split_faces_with_map`] without the map.
 pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Body> {
     split_faces_with_map(body, faces, tool).map(|(b, _)| b)
@@ -995,4 +1014,10 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
     match which(OpKind::Loft) {
         Which::Solidcore => Solidcore.loft_to_point(plane, lp, apex, rails, fit),
     }
+}
+
+/// Everything `b` passes through as `motion` carries it (its swept volume): solidcore's, the only
+/// kernel that builds it.
+pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    Solidcore.swept_volume(b, motion)
 }

@@ -31,7 +31,6 @@ const LEN: usize = (XORD + 1) * (XORD + 2) / 2;
 const CURVE_TM_ORD: usize = 4;
 const MAX_CURVE_SPANS: usize = 256;
 const MAX_V_KNOTS: usize = 64;
-const MAX_START_CELLS: usize = 65_536;
 const MAX_REFINE_STEPS: usize = 2_048;
 const MAX_CELL_DEPTH: u32 = 16;
 const UV_CLOSURE_REL_LIMIT: f64 = 1e-4;
@@ -896,6 +895,7 @@ struct FastWork {
     alive: Vec<bool>,
     heap: BinaryHeap<(u64, Reverse<usize>)>,
     fixed: Ivl,
+    max_cells: usize,
 }
 
 impl FastWork {
@@ -930,7 +930,7 @@ impl FastWork {
     }
 
     fn push(&mut self, mut it: Cell) -> Option<()> {
-        if self.items.len() >= MAX_START_CELLS + MAX_REFINE_STEPS * 2 {
+        if self.items.len() >= self.max_cells {
             return None;
         }
         let (enc, split_t) = match it.kind {
@@ -1255,12 +1255,13 @@ fn strip_side_length(repr: &FaceRepr, nc: &NurbsCurve, t0: f64, t1: f64) -> Opti
     len.is_finite().then_some(len)
 }
 
-/// Fast, certified volume-sign enclosure for closed shell `shell` of `record`.
+/// Fast, certified volume-sign enclosure for closed shell `shell` of `record`, bounded to at most
+/// `max_cells` total enclosure cells (seeding and refinement combined).
 ///
 /// Returns `Some(true)` only when a certified interval enclosure proves the volume positive,
-/// `Some(false)` only when it proves the volume negative, and `None` when inconclusive or
-/// unsupported so callers fall back to the full certified enclosure.
-pub(crate) fn fast_shell_volume_positive(record: &Brep, shell: usize) -> Option<bool> {
+/// `Some(false)` only when it proves the volume negative, and `None` when inconclusive,
+/// unsupported, or over `max_cells` so callers fall back to the full certified enclosure.
+pub(crate) fn fast_shell_volume_positive(record: &Brep, shell: usize, max_cells: usize) -> Option<bool> {
     let Shell::Faces { faces: shell_faces, wires } = record.shells.get(shell)? else {
         return None;
     };
@@ -1451,6 +1452,7 @@ pub(crate) fn fast_shell_volume_positive(record: &Brep, shell: usize) -> Option<
         alive: Vec::new(),
         heap: BinaryHeap::new(),
         fixed,
+        max_cells,
     };
 
     for (idx, prep) in preps.iter().enumerate() {

@@ -3759,6 +3759,17 @@ fn keep_trim_covered(
     {
         return Ok(());
     }
+    // "Certify geometry" off (`Kernel::uncertified`): an edited trim whose sampled distance from
+    // the edge curve is within half the tolerance raises nothing, and is not proved. Twice what
+    // is seen is the distance taken, as the setting takes a blend's sampled error (#25181). A
+    // trim seen past half the tolerance, or not sampled, is proved as with the setting on, so
+    // every raise is still the proved one; a raise never lowers a tolerance either way.
+    if k.uncertified() {
+        let seen = sampled_trim_gap(k, b, eu, held_curve(b, holder)?)?;
+        if seen.is_some_and(|seen| 2.0 * seen <= tolerance) {
+            return Ok(());
+        }
+    }
     let fit = crate::topology::edgeuse::p3::fit_tolerance(k, b, e)?;
     let bound = {
         let trim = held_curve(b, holder)?;
@@ -3799,6 +3810,79 @@ fn keep_trim_covered(
         crate::topology::edge::set_tolerance(b, e, bound, true, true)?;
     }
     Ok(())
+}
+
+/// How many equal pieces of its edge's interval [`sampled_trim_gap`] samples a trim at.
+const TRIM_GAP_SAMPLES: u32 = 32;
+
+/// The most Newton steps [`sampled_trim_gap`] takes toward the edge curve's point nearest each
+/// sample.
+const TRIM_GAP_STEPS: usize = 6;
+
+/// Not upstream: the largest distance seen from the image of `trim` (a UV trim of `eu`, on its
+/// edge's parameter) on the surface of `eu`'s face to `eu`'s edge curve, at the ends of
+/// [`TRIM_GAP_SAMPLES`] equal pieces of the edge's interval: at each, the least distance from
+/// the trim's point to the curve's points that Newton steps from the same parameter reach within
+/// the interval (MEASURED, not a bound: at least the true distance at that sample, which each
+/// point of the curve bounds from above, and nothing between the samples). For
+/// [`keep_trim_covered`] with "Certify geometry" off. `None` without an edge, face, surface or
+/// curve, or where an evaluation fails.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; the kernel's unported and cancelled statuses.
+fn sampled_trim_gap(k: &Kernel, b: &Brep, eu: EdgeuseId, trim: &Curve) -> Result<Option<f64>> {
+    let (Some(e), Some(fu)) = (eu1::edge(b, eu)?, eu1::faceuse(b, eu)?) else {
+        return Ok(None);
+    };
+    let Some(f) = eu1::faceuse_face(b, fu)? else {
+        return Ok(None);
+    };
+    let rec = b.edge(e)?;
+    let (Some(curve), Some(surface)) = (rec.curve.as_ref(), b.face(f)?.surface.as_ref()) else {
+        return Ok(None);
+    };
+    // (evaluated without its owner, as the proof evaluates it: not trimmed to the face)
+    let mut surface = surface.clone_for_evaluation()?;
+    let _ = surface.set_owner(None::<ObjectRef>);
+    let ivl = rec.interval;
+    let trim_ivl = trim.natural_interval();
+    let mut most = 0.0_f64;
+    for i in 0..=TRIM_GAP_SAMPLES {
+        k.check_cancelled(OP)?;
+        let t = ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES));
+        let seen = (|| -> Result<f64> {
+            let w = trim.evaluate_point(k, trim_ivl.clamp_value(t))?;
+            let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+            let mut s = t;
+            let mut least = f64::INFINITY;
+            for _ in 0..TRIM_GAP_STEPS {
+                let d = curve.evaluate(k, s, 2, false, false)?;
+                let (Some(&c), Some(&c1), Some(&c2)) = (d.first(), d.get(1), d.get(2)) else {
+                    break;
+                };
+                let r = c - p;
+                least = least.min(r.length());
+                let slope = c1.dot(c1) + r.dot(c2);
+                if !(slope.is_finite() && slope > 0.0) {
+                    break;
+                }
+                let next = ivl.clamp_value(s - r.dot(c1) / slope);
+                if !next.is_finite() || next == s {
+                    break;
+                }
+                s = next;
+            }
+            Ok(least)
+        })();
+        match seen {
+            Ok(d) if d.is_finite() => most = most.max(d),
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            // (a distance not finite, or an evaluation that failed: not sampled)
+            Ok(_) | Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(most))
 }
 
 /// `sm_FindBestUVCurve`: of the candidate UV curves (`None` entries skipped) with their
@@ -4662,6 +4746,86 @@ mod tests {
         assert!(fixed);
         let after = held_curve(&b, eu).unwrap().clone();
         (before, after, same, at_vertex)
+    }
+
+    /// With "Certify geometry" off, a trim's sampled distance from its edge is what the trim
+    /// shows: none for a box's own trims, which lie on their edges.
+    #[test]
+    fn a_sampled_trim_gap_sees_what_the_trim_shows() {
+        let k = &Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(
+            &mut Kernel::default(),
+            Point3::ZERO,
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let mut seen_any = false;
+        for eu in b.edgeuses().ids() {
+            let Ok((Some(trim), _)) = eu1::uv_trim_curve(&b, eu) else {
+                continue;
+            };
+            let seen = sampled_trim_gap(k, &b, eu, trim).unwrap().unwrap();
+            assert!(seen < 1e-9, "a box's own trim is on its edge: {seen:e}");
+            seen_any = true;
+        }
+        assert!(seen_any);
+    }
+
+    /// With "Certify geometry" off, `fix_uv_trim_curves` closing a trim's overshoot past its
+    /// vertex (1e-3, far past the 1e-5 tolerance, and 1e-6, within it) leaves the edge tolerance
+    /// the certified fix leaves, bit for bit.
+    #[test]
+    fn an_uncertified_trim_fix_keeps_the_tolerance_the_proof_keeps() {
+        use crate::nurbs::math::CPoint;
+        let fix = |certify: bool, gap: f64| {
+            let k = &mut Kernel::default();
+            k.certify_geometry = certify;
+            let mut b =
+                crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            let eu = b
+                .edgeuses()
+                .ids()
+                .find(|&e| matches!(eu1::uv_trim_curve(&b, e), Ok((Some(_), Some(h))) if h == e))
+                .unwrap();
+            let prev = eu1::cw_edgeuse(&b, eu).unwrap().unwrap();
+            let vu = eu1::vertexuse(&b, eu).unwrap().unwrap();
+            let v = b.vertexuse(vu).unwrap().vertex.unwrap();
+            let f = eu1::face(&b, eu).unwrap().unwrap();
+            let dom = uv_domain(&b, f).unwrap();
+            let ivl = held_curve(&b, eu).unwrap().natural_interval();
+            let (t0, t1) = (ivl.min(), ivl.max());
+            let same = eu1::orientation(&b, eu).unwrap() == OrientType::Same;
+            let (tv, tf) = if same { (t0, t1) } else { (t1, t0) };
+            let at_vertex = held_curve(&b, eu).unwrap().evaluate_point(k, tv).unwrap();
+            let far = held_curve(&b, eu).unwrap().evaluate_point(k, tf).unwrap();
+            let dir = (at_vertex - far) * (1.0 / at_vertex.distance(far));
+            let overshoot = at_vertex + dir * gap;
+            let (start, end) = if same {
+                (overshoot, far)
+            } else {
+                (far, overshoot)
+            };
+            let pw: Vec<CPoint> = [0.0, 0.25, 0.75, 1.0]
+                .iter()
+                .map(|&s| {
+                    let p = start + (end - start) * s;
+                    CPoint::new(p.x, p.y, 0.0, 1.0)
+                })
+                .collect();
+            let dt = t1 - t0;
+            let u = [t0, t0, t0 + dt / 3.0, t0 + 2.0 * dt / 3.0, t1, t1];
+            *held_curve_mut(&mut b, eu).unwrap() =
+                Curve::from(BSplineCurve::from_data(2, 3, 5, 1, &pw, &u).unwrap());
+            assert!(fix_uv_trim_curves(k, &mut b, eu, prev, v, 1e-5, gap, &dom).unwrap());
+            let e = eu1::edge(&b, eu).unwrap().unwrap();
+            b.edge(e).unwrap().tolerance.to_bits()
+        };
+        for gap in [1e-3, 1e-6] {
+            assert_eq!(fix(false, gap), fix(true, gap), "gap {gap:e}");
+        }
     }
 
     /// #959/#570 (WR-255): closing a corner's UV gap moves only the trim's end control

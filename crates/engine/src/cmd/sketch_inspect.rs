@@ -1,8 +1,8 @@
 //! Inspection: curvature combs and minimum radius on sketch curves, model edges and faces;
 //! centre of mass of bodies.
 
+use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&CENTER_CONTRACT)
         .output(output_schema_for::<CentersOfMass>)
-        .params("bodies?: [names] (default all): the centre of mass (uniform density) of each and of all together, from the exact mass properties `inspect.measure` takes → center, volume, bodies: [{body, center, volume}], skipped: [{body, reason}] (bodies that enclose no volume or could not be measured)"),
+        .params("bodies?: [names] (default all): the centre of mass of each body and of all together (weighted by each body's material density), from the exact mass properties `inspect.measure` takes → center, volume, bodies: [{body, center, volume}], skipped: [{body, reason}] (bodies that enclose no volume or could not be measured)"),
 ];
 
 /// Curvature (signed, 1/mm) and unit normal of a segment at `t`.
@@ -467,7 +467,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     // The world state, as Measure reads: placed occurrences where they are, each placement once.
     let st = s.world_state()?;
     let mut out = Vec::new();
-    let (mut vol, mut moment) = (0.0, Vec3::ZERO);
+    let (mut vol, mut mass, mut moment) = (0.0, 0.0, Vec3::ZERO);
     let mut skipped = Vec::new();
     // Each body's exact mass properties, as `inspect.measure` takes them: a body that encloses no
     // volume (a surface body, an open mesh) or that cannot be measured has no centre of mass.
@@ -476,8 +476,16 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             skipped.push(SkippedBody { body: b.name.clone(), reason: "it encloses no volume".into() });
             continue;
         }
-        let m = match b.measure() {
-            Ok(m) if m.volume.is_finite() && m.centroid.is_finite() => m,
+        // Volume and centre alone: the topology counts a full measure adds are not wanted here,
+        // and on curved faces counting them can take as long as the integration (#24991). A
+        // full measure already worked out is read back.
+        let measured = if b.has_cached_measure() {
+            b.measure().map(|m| (m.volume, m.centroid))
+        } else {
+            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid))
+        };
+        let (volume, centroid) = match measured {
+            Ok((v, c)) if v.is_finite() && c.is_finite() => (v, c),
             Ok(_) => {
                 skipped.push(SkippedBody { body: b.name.clone(), reason: "its measure is not finite".into() });
                 continue;
@@ -487,9 +495,11 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        vol += m.volume;
-        moment += m.centroid * m.volume;
-        out.push(BodyCenter { body: b.name.clone(), center: m.centroid.into(), volume: m.volume });
+        let body_mass = volume * s.doc.density(b.definition_name());
+        vol += volume;
+        mass += body_mass;
+        moment += centroid * body_mass;
+        out.push(BodyCenter { body: b.name.clone(), center: centroid.into(), volume });
     }
     if out.is_empty() {
         return Err(bad(
@@ -501,7 +511,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             },
         ));
     }
-    let c = if vol.abs() > 1e-300 { moment / vol } else { Vec3::ZERO };
+    let c = if mass.abs() > 1e-300 { moment / mass } else { Vec3::ZERO };
     reply(cmd, CentersOfMass { center: c.into(), volume: vol, bodies: out, skipped, param_warnings: Vec::new() })
 }
 
@@ -547,7 +557,7 @@ mod tests {
     /// options, a sketch curve keeps its own sketch, and `clear` turns the analysis off.
     #[test]
     fn added_combs_share_one_scale_and_clear_turns_them_off() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let mut s = Session::default();
         s.execute("solid.cylinder", &json!({"radius": 5, "height": 10})).unwrap();
         s.execute("solid.cylinder", &json!({"base": [40, 0, 0], "radius": 10, "height": 10})).unwrap();
@@ -692,6 +702,24 @@ mod tests {
         for bad in [json!(0), json!(-1), json!(1000), json!("2")] {
             assert!(s.execute("inspect.curvature_comb", &json!({"faces": [[6, 0, 15]], "length": bad})).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn center_of_mass_reads_the_same_with_or_without_a_full_measure() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"corner": [1, 2, 3], "length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+        // Volume and centre alone, nothing measured before.
+        let first = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block"]})).unwrap();
+        // By hand: the corner plus half of each side, and 10 × 20 × 30.
+        for (k, want) in [6.0, 12.0, 18.0].into_iter().enumerate() {
+            assert!((first["center"][k].as_f64().unwrap() - want).abs() < 1e-9, "{k}: {first}");
+        }
+        assert!((first["volume"].as_f64().unwrap() - 6000.0).abs() < 1e-9, "{first}");
+        // After a full measure (with the topology counts) the centre reads that measure back: the
+        // same numbers, bit for bit.
+        s.execute("inspect.measure", &json!({"bodies": ["Block"]})).unwrap();
+        let again = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block"]})).unwrap();
+        assert_eq!(first, again);
     }
 
     #[test]
@@ -843,7 +871,7 @@ mod tests {
         let spline = face["face"].as_u64().unwrap() as u32;
         for c in curve_points(&r) {
             for q in &c {
-                let p = solidcore_record::Vec3::new(q[0], q[1], q[2]);
+                let p = cad_values::Vec3::new(q[0], q[1], q[2]);
                 // On that face (within the display mesh's sag), within its extent, clear of the hole.
                 let d = mesh
                     .triangles
@@ -898,5 +926,49 @@ mod tests {
             .clone();
         let r = s.execute("inspect.center_of_mass", &json!({"bodies": [copy]})).unwrap();
         assert!((at(&r, 1) - 305.0).abs() < 1e-6, "{r}");
+    }
+
+    /// Multi-body `inspect.center_of_mass` weights each body by its assigned material density
+    /// (matching `component.properties`), including placed occurrence copies.
+    #[test]
+    fn center_of_mass_weights_bodies_by_material_density() {
+        let mut s = Session::default();
+        for (c, p) in [
+            ("material.create", json!({"name": "Light", "density_g_cm3": 2.0})),
+            ("material.create", json!({"name": "Heavy", "density_g_cm3": 8.0})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "LightBox"})),
+            ("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "HeavyBox"})),
+            ("material.assign", json!({"bodies": ["LightBox"], "material": "Light"})),
+            ("material.assign", json!({"bodies": ["HeavyBox"], "material": "Heavy"})),
+        ] {
+            s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        let at = |r: &Value, k: usize| r["center"][k].as_f64().unwrap();
+        let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+        // Equal volumes at x=5 (rho=2) and x=105 (rho=8) => mass-weighted x = (5*2 + 105*8) / 10 = 85.
+        assert!((at(&r, 0) - 85.0).abs() < 1e-6, "expected mass-weighted x=85, got {r}");
+        assert!((at(&r, 1) - 5.0).abs() < 1e-6 && (at(&r, 2) - 5.0).abs() < 1e-6, "{r}");
+        let props = s.execute("component.properties", &json!({"component": "root"})).unwrap();
+        for k in 0..3 {
+            let want = props["total"]["center_of_mass"][k].as_f64().unwrap();
+            assert!((at(&r, k) - want).abs() < 1e-9, "{k}: {r} vs {props}");
+        }
+
+        // A placed copy inherits its definition body's material density too.
+        for (c, p) in [
+            ("component.create", json!({"name": "Weight"})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Slug"})),
+            ("material.assign", json!({"bodies": ["Slug"], "material": "Heavy"})),
+            ("component.activate", json!({"component": "root"})),
+            ("occurrence.copy", json!({"component": "Weight", "translate": [0, 100, 0]})),
+        ] {
+            s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        }
+        let r = s.execute("inspect.center_of_mass", &json!({})).unwrap();
+        let props = s.execute("component.properties", &json!({"component": "root"})).unwrap();
+        for k in 0..3 {
+            let want = props["total"]["center_of_mass"][k].as_f64().unwrap();
+            assert!((at(&r, k) - want).abs() < 1e-9, "with copy dim {k}: {r} vs {props}");
+        }
     }
 }

@@ -196,6 +196,16 @@ pub fn revolve(plane: &Plane, regions: &[Region2], axis_origin: Vec2, axis_dir: 
     revolve_regions(plane, regions, axis_origin, axis_dir, angle, RevolveProfile::AsDrawn)
 }
 
+/// The solid of revolution about the line through `at` along `dir` of the profile `pts`, each point
+/// as (distance from the axis, height above `at` against `dir`). Nothing when no solid can be made.
+pub fn revolve_about_axis(at: Vec3, dir: Vec3, pts: &[[f64; 2]]) -> Vec<Body> {
+    let up = -dir;
+    let Some(plane) = Plane::new(at, up.any_perp(), up) else { return Vec::new() };
+    let pts: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap_or_default()
+}
+
 /// [`revolve`] for bodies that are final (new bodies, not a boolean's tools), with each planar
 /// face whole (#726): SMLib's revolution makes one face of each profile segment and of each
 /// cap, so this is [`revolve`].
@@ -431,6 +441,28 @@ pub fn box_solid(a: Vec3, b: Vec3) -> Result<Body> {
         return Err(KernelError::Failed("box role count".into()));
     }
     Ok(body.with_face_sources(Some(std::sync::Arc::new(certified))))
+}
+
+/// The wedge of the axis-aligned box `size` from `corner`: its face at y = `size.y` spans x in
+/// `top_x` and z in `top_z` (`[low, high]`, from `corner`; a span past the box flares the face),
+/// built of exact planes by the kernel ([`solidcore_ops::make_wedge`]).
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a number that is not finite, a size not above zero, a span not
+/// ordered, or both spans collapsed (an apex); [`KernelError::Failed`] for a body the kernel
+/// could not finish.
+pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "wedge");
+    // A refusal is the kernel's own words, which name the routine that refused.
+    let refused = |e: solidcore_ops::Error| match e {
+        e @ (solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument) => KernelError::Invalid(e.to_string()),
+        e => KernelError::Failed(format!("wedge: {e}")),
+    };
+    crate::guard("wedge", || {
+        let made = solidcore_ops::make_wedge([corner.x, corner.y, corner.z], [size.x, size.y, size.z], top_x, top_z).map_err(refused)?;
+        let (record, _) = made.to_record().map_err(refused)?;
+        Body::from_record(record)
+    })
 }
 
 /// Where primitives start their circles (radians from the frame's x axis).
