@@ -11,17 +11,15 @@ use solidcore_record::brep::Brep;
 use solidcraft_kernel_api::{Backend, BackendError, BackendId, ExactBody, ExactExported, Exported, OpKind, Support};
 
 mod affine;
-mod cell_grid;
 mod curves;
+mod developables;
 mod dxf;
 pub(crate) mod exchange;
 mod foot_blend;
-mod frames;
 mod hatch;
-mod hole_stacks;
 mod lines;
-mod mesh;
 mod modelling;
+mod nets;
 #[cfg(feature = "backend-occt")]
 mod occt;
 mod planar;
@@ -33,11 +31,9 @@ mod query;
 mod regions;
 mod runtime;
 mod sections;
-mod shaft_spline;
 mod tessellate;
 mod threads;
 mod topology;
-mod tube_cope;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -105,7 +101,7 @@ impl From<KernelError> for BackendError {
             KernelError::Repair(r) => BackendError::Failed(r.to_string()),
             KernelError::Heal(h) => BackendError::Failed(h.to_string()),
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
-            KernelError::WallFolds { op, largest } => BackendError::Invalid(crate::fold_words(&op, &largest)),
+            KernelError::WallFolds { op, largest, at } => BackendError::Invalid(crate::fold_words(&op, &largest, &at)),
             KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
         }
     }
