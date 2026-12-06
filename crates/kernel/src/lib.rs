@@ -582,6 +582,7 @@ pub use route::thicken;
 pub use route::threads;
 pub use route::torus;
 pub use route::transform_face;
+pub use route::wedge;
 pub use route::which;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
