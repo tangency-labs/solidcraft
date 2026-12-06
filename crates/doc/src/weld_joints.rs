@@ -18,6 +18,10 @@
 //! Two plates set edge to edge (a box corner) have two joints along the one line, the inside and
 //! the outside corner; each is found once, not once from each plate's edge.
 //!
+//! An inside corner the two parts close within the reach is no joint: a tab through a slot with
+//! clearance has its upright edges in the slot against the slot's ends, but the clearance round
+//! them is no room for a weld; only the tab's sides on the plate's faces are found (T264).
+//!
 //! [`find_joints`] sees two parts. [`find_joints_among`] takes every part picked and cuts each
 //! run where another of them stands on it (a plate standing in a wall's corner on a base, a
 //! gusset), so no run goes through a third part, and says which stretch of the run is kept.
@@ -26,8 +30,9 @@
 //! (T265: weld all found joints), its picks the joint's two faces and its stretch the one kept.
 //!
 //! The search is the kernel's (`solidcore::query::edge_contacts`, through
-//! [`Body::side_edges`], [`Body::edges_on_faces`] and [`flush_edges`]): this module only names
-//! what it finds, as apps compute no geometry.
+//! [`Body::side_edges`], [`Body::edges_on_faces`], [`flush_edges`] and
+//! [`Body::open_stretches`]): this module only names what it finds and asks the kernel about a
+//! run set off its corner, as apps compute no geometry.
 //!
 //! # Not covered
 //!
@@ -251,7 +256,8 @@ fn point_beside(part: &Body, face: usize, joint: &FoundJoint, tol: f64) -> Optio
 
 /// The joints between `parts[0]` and `parts[1]`, as placed, no farther apart than `reach` mm.
 /// Inside corners first (part 0's edges, then part 1's), then flush joints. A corner found along
-/// an edge of each part (two plates edge to edge) is given once, from part 0's edge. A mesh part,
+/// an edge of each part (two plates edge to edge) is given once, from part 0's edge. An inside
+/// corner's run is cut where the parts close its space within `reach` of its faces. A mesh part,
 /// or a `reach` that is not finite and at least 0, has none.
 ///
 /// # Errors
@@ -271,7 +277,9 @@ pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
             if found.iter().any(|f: &FoundJoint| f.faces == [rising, on]) {
                 continue;
             }
-            found.push(FoundJoint { kind: JointKind::InsideCorner, faces: [on, rising], edge: (x, j.edge), path: j.run, gap: j.gap, air: j.air });
+            for (path, gap) in open_corner(parts, j.run, j.gap, j.air, reach, tol)? {
+                found.push(FoundJoint { kind: JointKind::InsideCorner, faces: [on, rising], edge: (x, j.edge), path, gap, air: j.air });
+            }
         }
     }
     for j in flush_edges(&sides[0], &sides[1], reach, tol) {
@@ -326,6 +334,35 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
         }
     }
     Ok(out)
+}
+
+/// The stretches of an inside corner's run `corner` whose space the two parts leave open: the run
+/// moved into the corner ([`run::off_corner`]) and cut where either part takes it
+/// ([`Body::open_stretches`]), then moved back. A corner the parts close within `reach` of its
+/// faces, such as a tab's edge in the clearance of the slot it goes through, is no place for a
+/// weld. All of the run when `reach` is no more than `tol` (nothing to look past).
+fn open_corner(
+    parts: [&Body; 2],
+    corner: [[f64; 3]; 2],
+    gap: [f64; 2],
+    air: [f64; 3],
+    reach: f64,
+    tol: f64,
+) -> Result<Vec<([[f64; 3]; 2], [f64; 2])>> {
+    if reach <= tol {
+        return Ok(vec![(corner, gap)]);
+    }
+    let mut pieces = vec![(run::off_corner(corner, air, reach, false), gap)];
+    for part in parts {
+        let mut kept = Vec::new();
+        for (path, gap) in pieces {
+            for open in part.open_stretches(path, gap, air, tol)? {
+                kept.push((open.run, open.gap));
+            }
+        }
+        pieces = kept;
+    }
+    Ok(pieces.into_iter().map(|(path, gap)| (run::off_corner(path, air, reach, true), gap)).collect())
 }
 
 /// The tolerance points are tested at: the coarsest of the parts' own.
