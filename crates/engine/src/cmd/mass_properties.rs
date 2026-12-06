@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
 /// Unit-density mass properties of a closed body for its inertia, the source chosen by the body's
 /// kind: a body the kernel integrates gets the tensor integrated on its exact surfaces with the
 /// volume ([`solidcraft_kernel::measure_inertia`]), so a round body's moments are as accurate as
-/// its mass (#27197), and a body far from the origin keeps its digits; a mesh body, or another
+/// its mass (#27197); a mesh body, or another
 /// kernel's body, its welded display mesh's ([`solidcraft_io::mass_properties`]), `None` when that
 /// mesh does not close. A failed exact integration is an error, never a fall back to the mesh.
 pub(crate) fn inertia_properties(body: &solidcraft_kernel::Body) -> std::result::Result<Option<solidcraft_geom::MassProperties>, String> {
