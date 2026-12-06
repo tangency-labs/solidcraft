@@ -167,6 +167,7 @@ impl StraightPreview {
             points: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            routes: None,
             report: None,
             tapered: Vec::new(),
             grown: None,
