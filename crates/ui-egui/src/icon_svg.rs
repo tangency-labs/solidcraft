@@ -110,8 +110,12 @@ mod tests {
     fn command_artwork_resolves_and_construct_methods_are_distinct() {
         let specs = solidcraft_engine::command_specs();
         for command in &specs {
-            if let Some(candidate) = solidcraft_engine::cmd::drawing_pending_icon(command.id) {
-                assert!(command.planned.is_some(), "{} must remain explicitly planned", command.id);
+            if let Some(candidate) = solidcraft_engine::cmd::drawing_icon(command.id) {
+                if solidcraft_engine::cmd::drawing_pending_icon(command.id).is_some() {
+                    assert!(command.planned.is_some(), "{} must remain explicitly planned", command.id);
+                } else {
+                    assert!(command.planned.is_none(), "{} has an executable Drawing command", command.id);
+                }
                 assert_eq!(command.icon, candidate, "{} uses its Drawing artwork", command.id);
                 assert!(!resolve(candidate).placeholder, "{}: missing review draft {candidate}", command.id);
             } else {
@@ -126,10 +130,20 @@ mod tests {
     }
 
     #[test]
+    fn break_view_uses_its_drawing_artwork_as_an_implemented_command() {
+        let command = solidcraft_engine::find_command("drawing.view.break").unwrap();
+        assert!(command.planned.is_none());
+        assert_eq!(command.icon, "drawing_view_break");
+        assert_eq!(solidcraft_engine::cmd::drawing_icon(command.id), Some(command.icon));
+        assert_eq!(solidcraft_engine::cmd::drawing_pending_icon(command.id), None);
+        assert!(!resolve(command.icon).placeholder);
+    }
+
+    #[test]
     fn pending_drawing_artwork_renders_at_review_sizes_in_both_themes() {
         let mut candidates = std::collections::HashSet::new();
         for command in solidcraft_engine::command_specs() {
-            let Some(candidate) = solidcraft_engine::cmd::drawing_pending_icon(command.id) else { continue };
+            let Some(candidate) = solidcraft_engine::cmd::drawing_icon(command.id) else { continue };
             assert!(candidates.insert(candidate), "distinct Drawing operations need distinct artwork: {candidate}");
             let resolved = resolve(candidate);
             assert_eq!(resolved.master, candidate, "review draft must have an original master");
