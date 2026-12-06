@@ -44,7 +44,7 @@ TYPES = [
       "u_min", "u_max", "v_min", "v_max", "w_min", "w_max", "u_interval", "v_interval",
       "w_interval", "set_u_interval", "set_v_interval", "set_min_max", "set_min_max_coords",
       "set_u_min", "set_u_max", "set_v_min", "set_v_max", "boundary_types", "is_bounded",
-      "span_along", "meets_ray"}),
+      "span_along", "meets_ray", "ray_entry"}),
     ("geom/extent2d.rs", "Extent2d", "solidcore::geom::extent2d::Extent2d",
      {"new", "from_bounds", "init", "is_init", "set_min_max", "set_min_max_coords",
       "set_u_interval", "set_v_interval", "set_u_min", "set_u_max", "set_v_min", "set_v_max",
@@ -68,6 +68,8 @@ FREE = [
     ("geom/vector3d.rs", "solidcore::geom::vector3d", set()),
     ("math.rs", "solidcore::math",
      {"is_infinite_param", "max2", "min2", "max3", "min3", "max4", "min4"}),
+    # the transcendental functions every crate calls in place of the f64 methods
+    ("math/det.rs", "solidcore::math::det", set()),
     ("nurbs/geom.rs", "solidcore::nurbs::geom", set()),
     ("geom/certified.rs", "solidcore::geom::certified", {"above"}),
     ("geom/geom_utility/p1.rs", "solidcore::geom::geom_utility::p1", set()),

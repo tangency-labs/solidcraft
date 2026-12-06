@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{CompareParams, Comparison};
 use crate::Session;
@@ -11,7 +12,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<CompareParams>(), &["a", "b", "color", "max_points", "max_regions", "spacing", "tolerance"]);
+    assert_keys(input_schema_for::<CompareParams>(), &["a", "b", "color", "max_points", "max_regions", "measure_regions", "spacing", "tolerance"]);
 }
 
 /// The handler reads the numbers and the colours before it looks for the bodies, so each of
@@ -71,4 +72,38 @@ fn a_comparison_replies_with_its_schema() {
 fn the_color_string_has_a_pattern() {
     let schema = serde_json::to_string(&input_schema_for::<CompareParams>()).unwrap();
     assert!(schema.contains(r"^\\s*#?[0-9a-fA-F]{6}\\s*$"), "{schema}");
+}
+
+/// `measure_regions` (#24537): anything but a boolean or null is refused the same way by the
+/// handler and in strict mode, before the bodies are looked for; true, false and null are good
+/// calls, and a reply without the cuts still matches the output schema.
+#[test]
+fn measure_regions_is_a_boolean() {
+    assert_strict_keeps_todays_errors(&[
+        ("inspect.compare", json!({"measure_regions": "no"})),
+        ("inspect.compare", json!({"measure_regions": 0})),
+        ("inspect.compare", json!({"measure_regions": [false]})),
+    ]);
+    let schema = output_schema_for::<Comparison>();
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "B"}));
+    for flag in [json!(true), json!(false), Value::Null] {
+        let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "B", "measure_regions": flag.clone()}));
+        let schema = schema.as_value();
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert!(r.get("param_warnings").is_none(), "{r}");
+        let measured = r["regions"][0]["measured_by"].as_str();
+        assert_eq!(measured, Some(if flag == false { "not measured" } else { "boolean" }), "{flag}: {r}");
+    }
+}
+
+/// `MeasuredBy::Sampled` serializes as `"sampled"` and matches the output schema.
+#[test]
+fn sampled_measured_by_matches_the_output_schema() {
+    let schema = output_schema_for::<super::MeasuredBy>();
+    let schema = schema.as_value();
+    let sampled = serde_json::to_value(super::MeasuredBy::Sampled).unwrap_or_default();
+    assert_eq!(sampled, json!("sampled"));
+    assert!(conforms(schema, schema, &sampled), "{sampled} doesn't match {schema}");
 }

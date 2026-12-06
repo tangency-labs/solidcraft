@@ -4,18 +4,25 @@
 //! same whatever the order of the picks, mirrored when the parts swap (also off the world axes),
 //! signed by the toe on an outer face that is not convex, along the axis of a round groove, the
 //! parts only read, and a plate not straight along the joint (naming its wall), an outer face that
-//! is no plane, a right outer face off the arrow side, square to the left one or turned 45° or more
+//! is no plane, a right outer face off the arrow side or turned back over the groove by 45° or more
 //! (on and off the world axes), a round groove whose walls are no cylinders and faces past the
-//! direction search's budget refused; the weld filling a Y groove and a round groove flat (their
-//! volumes in closed form), a fill the groove cannot take refused with the size that builds; parts
-//! of different length, a gap that steps along the joint and a plate whose ends lean (both, or one
-//! with the other square) refused with the stretches that keep one section, each of which builds on
-//! its own; a wall whose runs never overlap refused as never whole; a wall with a hole or a notch
-//! refused as interrupted; a square end read in two pieces and a stretch asked a hair past its ends
-//! still built as they should; two halves of one circle not taken for one section; a pick off the
-//! chain refused naming it; the fill's notes and refusals in weld words (ISO 6520-1 no. 511 as a
-//! warning on the weld face, no. 515 on the root side, full penetration). Ported from the second groove PR's first slice (solidcore `weld::groove::joint`,
-//! never pushed) onto ops reads, now through the kernel interface (#18500).
+//! direction search's budget refused, and a right outer face square to the left one read as a
+//! corner and filled (on and off the world axes); the weld filling a Y groove and a round groove
+//! flat (their volumes in closed form), a fill the groove cannot take refused with the size that
+//! builds; parts of different length, a gap that steps along the joint and a plate whose ends lean
+//! (both, or one with the other square) refused with the stretches that keep one section, each of
+//! which builds on its own; a wall whose runs never overlap refused as never whole; a wall with a
+//! hole or a notch refused as interrupted; a square end read in two pieces and a stretch asked a
+//! hair past its ends still built as they should; two halves of one circle not taken for one
+//! section; a pick off the chain refused naming it; the fill's notes and refusals in weld words
+//! (ISO 6520-1 no. 511 as a warning on the weld face, no. 515 on the root side, full penetration).
+//! Plates not level filled from toe to toe with a notice past ISO 5817 level B, plates of
+//! different thickness with none; square ends touching with a step no groove, the mark following
+//! the step; a wall drawn with a draft built with one section within the drift tolerance and lofted
+//! past it with a notice, a plate a little off straight read as drifting; a weld that follows its
+//! parts when they move (T202, T203, T216).
+//! Ported from the second groove PR's first slice (solidcore `weld::groove::joint`, never pushed)
+//! onto ops reads, now through the kernel interface (#18500).
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -23,6 +30,9 @@ use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, Contour, extrude_planar_regions};
 
 use super::*;
+
+#[path = "weld_groove_t_corner_tests.rs"]
+mod t_corner;
 
 /// A plate: the polygon `corners` (x, y, counter-clockwise) swept 120 along z.
 fn plate(corners: &[(f64, f64)]) -> Body {
@@ -240,23 +250,22 @@ fn an_i_groove_takes_its_direction_from_a_wall_and_its_outer_face() {
     assert!(near(Vec3::new(n[0], n[1], n[2]), [0.0, 0.0, 1.0]), "{frame:?}");
 }
 
+/// T203: an I groove whose left plate is swept along a direction 0.01 rad off the right one's. No
+/// direction runs both walls straight, so one wall is set aside as drifting (1.2 mm over the 120):
+/// the right one, and the joint runs along the left plate.
 #[test]
-fn a_plate_not_straight_along_the_joint_is_refused() {
-    // an I groove whose left plate is swept along a direction 0.01 rad off the right one's
+fn a_plate_a_little_off_straight_along_the_joint_has_the_other_wall_read_as_drifting() {
     let (c, s) = (0.01_f64.cos(), 0.01_f64.sin());
     let tilted = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(c, 0.0, s), y: Vec3::new(0.0, 1.0, 0.0) };
     let left = swept(&tilted, &[(-40.0, 0.0), (-40.0, -6.0), (-1.0, -6.0), (-1.0, 0.0)]);
     let right = plate(&[(1.0, 0.0), (1.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
     let (lf, rf) = (facing(&left, [c, 0.0, s]), facing(&right, [-1.0, 0.0, 0.0]));
     assert_eq!((lf.len(), rf.len()), (1, 1));
-    let got = joint(&[left, right], [&lf, &rf]).unwrap_err();
-    // no direction runs both walls straight; the wall named is the one that strays from the
-    // first direction tried, the cross product of a wall's normal and the outer faces'
-    let named = [
-        GrooveRefusal::GrooveFaceNotStraight { part: JointPart::Left, face: lf[0] },
-        GrooveRefusal::GrooveFaceNotStraight { part: JointPart::Right, face: rf[0] },
-    ];
-    assert!(named.contains(&got), "{got:?}");
+    let frame = joint(&[left, right], [&lf, &rf]).unwrap();
+    // along the left plate's sweep, x × y of `tilted`: (-s, 0, c), either way
+    let n = normal(&frame);
+    let along = |sign: f64| (n[0] + sign * s).abs() < 1e-6 && n[1].abs() < 1e-6 && (n[2] - sign * c).abs() < 1e-6;
+    assert!(along(1.0) || along(-1.0), "{frame:?}");
 }
 
 #[test]
@@ -273,34 +282,40 @@ fn a_right_outer_face_off_the_arrow_side_is_refused() {
     assert_eq!(got, GrooveRefusal::OuterFaceWrongSide { part: JointPart::Right, face: facing(&right, down)[0] });
 }
 
-/// brett19's point 3 on #22033 review 5: a right outer face square to the left one (a corner joint,
-/// not covered here) is refused whatever the rounding, on the world axes and off them (the plane of
-/// [`a_joint_off_the_world_axes_takes_its_plane_and_mirrors_within_the_allowance`]). The right
-/// plate stands below the joint: its top is its groove face, its side facing away from the left
-/// plate its outer face.
+/// brett19's point 3 on #22033 review 5, at a corner: a right outer face square to the left one is
+/// read as a corner joint's whatever the rounding, on the world axes and off them (the plane of
+/// [`a_joint_off_the_world_axes_takes_its_plane_and_mirrors_within_the_allowance`]): the frame is
+/// the left plate's, and the weld fills the groove (brett19's point 8 on #22504). A lying plate 8
+/// thick, its square end at x = 0, on an upright plate 8 thick whose top is beveled 45° from its
+/// outer face x = 8 down to the lying plate's corner: the triangle (0, 0), (8, 0), (0, -8), 32 mm²
+/// over 120.
 #[test]
-fn a_right_outer_face_square_to_the_left_one_is_refused_on_and_off_the_world_axes() {
+fn a_right_outer_face_square_to_the_left_one_is_read_as_a_corner_on_and_off_the_world_axes() {
     let r5 = 5.0_f64.sqrt();
     let off = Plane { origin: Vec3::new(3.0, -2.0, 7.0), x: Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0), y: Vec3::new(-1.0 / r5, 2.0 / r5, 0.0) };
+    let h = 0.5_f64.sqrt();
     for plane in [Plane::XY, off] {
         let (ex, ey) = (plane.x, plane.y);
         let world = |a: f64, b: f64| [a * ex.x + b * ey.x, a * ex.y + b * ey.y, a * ex.z + b * ey.z];
-        let left = swept(&plane, &[(-40.0, 0.0), (-40.0, -6.0), (-1.0, -6.0), (-1.0, 0.0)]);
-        let right = swept(&plane, &[(1.0, -40.0), (7.0, -40.0), (7.0, 0.0), (1.0, 0.0)]);
-        let (lf, rf) = (facing(&left, world(1.0, 0.0)), facing(&right, world(0.0, 1.0)));
+        let left = swept(&plane, &[(-40.0, 0.0), (-40.0, -8.0), (0.0, -8.0), (0.0, 0.0)]);
+        let right = swept(&plane, &[(0.0, -48.0), (8.0, -48.0), (8.0, 0.0), (0.0, -8.0)]);
+        let (lf, rf) = (facing(&left, world(1.0, 0.0)), facing(&right, world(-h, h)));
         assert_eq!((lf.len(), rf.len()), (1, 1), "{lf:?} {rf:?}");
-        let side = world(1.0, 0.0);
-        let got = frame_of([pick_up(&left, &lf, world(0.0, 1.0)), pick_up(&right, &rf, side)]).unwrap_err();
-        assert_eq!(got, GrooveRefusal::OuterFaceWrongSide { part: JointPart::Right, face: facing(&right, side)[0] });
+        let picks = [pick_up(&left, &lf, world(0.0, 1.0)), pick_up(&right, &rf, world(1.0, 0.0))];
+        let frame = joint_frame([&picks[0], &picks[1]]).unwrap();
+        let (x, y) = (world(1.0, 0.0), world(0.0, 1.0));
+        assert!(near(frame.x, x) && near(frame.y, y), "{frame:?}");
+        let volume = groove_weld([&picks[0], &picks[1]], &flat()).unwrap().body.volume_at(1e-9).unwrap();
+        assert!((volume - 32.0 * 120.0).abs() <= 1e-6 * volume, "{volume}");
     }
 }
 
 /// brett19's point A on #22033 review 6: a right plate turned up from the left one about its toe, so
-/// the plates meet at 180° less the turn, on the world axes and off them. At 40° it is a butt
-/// joint; at 45° (two equal components, decided by the margin, not the rounding) and at 50° it is
-/// refused as a corner joint, not as a face off the arrow side.
+/// the plates meet at 180° less the turn and its outer face faces back over the groove, on the
+/// world axes and off them. At 40° it is a butt joint; at 45° (two equal components, decided by
+/// the margin, not the rounding) and at 50° it is refused as a face off the arrow side.
 #[test]
-fn a_right_outer_face_turned_45_degrees_or_more_is_refused_as_a_corner_on_and_off_the_world_axes() {
+fn a_right_outer_face_turned_back_45_degrees_or_more_is_refused_on_and_off_the_world_axes() {
     let r5 = 5.0_f64.sqrt();
     let off = Plane { origin: Vec3::new(3.0, -2.0, 7.0), x: Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0), y: Vec3::new(-1.0 / r5, 2.0 / r5, 0.0) };
     for plane in [Plane::XY, off] {
@@ -322,7 +337,7 @@ fn a_right_outer_face_turned_45_degrees_or_more_is_refused_as_a_corner_on_and_of
             }
             let got = got.unwrap_err();
             assert_eq!(got, GrooveRefusal::OuterFaceWrongSide { part: JointPart::Right, face: facing(&right, up)[0] }, "{degrees}");
-            assert!(got.to_string().contains("a corner joint, not built yet"), "{got}");
+            assert!(got.to_string().contains("turned back over the groove"), "{got}");
         }
     }
 }
@@ -807,4 +822,489 @@ fn two_halves_of_one_circle_are_not_one_section() {
     let (upper, lower) = (half(0.0), half(std::f64::consts::PI));
     assert!(!same(&upper, &lower, 1e-9));
     assert!(same(&upper, &upper, 1e-9) && same(&upper, &reversed(&upper), 1e-9));
+}
+
+// ---- no groove modelled ----
+
+/// Two plates 6 thick edge to edge, the right one `gap` off the left, and each one's square end.
+fn square_butt(gap: f64) -> ([Body; 2], [Vec<usize>; 2]) {
+    let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
+    let right = plate(&[(gap, 0.0), (gap, -6.0), (40.0, -6.0), (40.0, 0.0)]);
+    let faces = [facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0])];
+    ([left, right], faces)
+}
+
+#[test]
+fn plates_edge_to_edge_have_no_groove_and_a_seam_mark_on_each_side() {
+    let (parts, faces) = square_butt(0.0);
+    let got = weld(&parts, &faces, &flat()).unwrap_err();
+    let GrooveRefusal::NoGroove(no) = got else {
+        panic!("not NoGroove: {got:?}");
+    };
+    let (top, under) = (no.arrow, no.other.expect("a seam under the plates"));
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    // the seam on the surface at the left toe, and under the plates 6 below it
+    assert!(close(top.at.x, 0.0) && close(top.at.y, 0.0) && close(top.normal.y, 1.0) && close(top.thickness, 6.0), "{top:?}");
+    assert!(close(under.at.x, 0.0) && close(under.at.y, -6.0) && close(under.normal.y, -1.0) && close(under.thickness, 6.0), "{under:?}");
+    // the default marks: 6 wide (the plates' thickness), 0.2 high, along the whole joint
+    for (seam, [y0, y1]) in [(top, [0.0, MARK_HEIGHT]), (under, [-6.0 - MARK_HEIGHT, -6.0])] {
+        let mark = no.mark(&seam, seam.mark_width(), MARK_HEIGHT).unwrap();
+        let volume = mark.volume_at(1e-9).unwrap();
+        assert!((volume - 6.0 * MARK_HEIGHT * 120.0).abs() <= 1e-6 * volume, "{volume}");
+        let (lo, hi) = bounds(&mark);
+        let want = ([-3.0, y0, 0.0], [3.0, y1, 120.0]);
+        assert!(lo.iter().zip(want.0).chain(hi.iter().zip(want.1)).all(|(&a, b)| (a - b).abs() < 1e-6), "{lo:?} {hi:?}");
+    }
+    // plates over 10 thick get a mark 5 wide; a mark of no width is refused
+    assert!(close(Seam { thickness: 12.0, ..top }.mark_width(), 5.0));
+    assert!(matches!(no.mark(&top, 0.0, MARK_HEIGHT), Err(GrooveRefusal::Invalid(_))));
+}
+
+#[test]
+fn plates_just_apart_are_a_sliver() {
+    let zone = zone();
+    let (parts, faces) = square_butt(1.5 * zone);
+    let got = weld(&parts, &faces, &flat()).unwrap_err();
+    assert!(matches!(got, GrooveRefusal::Sliver { gap } if (gap - 1.5 * zone).abs() <= 0.01 * zone), "{got:?} (zone {zone})");
+}
+
+/// brett19's point 1 on #22504: a 12 mm plate against a 6 mm one, tops flush and square ends
+/// touching, and a lying plate's square end against an upright plate's side, tops flush. Each is
+/// no groove, its seam on the tops, but with no seam under it: the thicker plate, or the upright,
+/// runs on below the root, where that seam's mark would go into it. Both orders.
+#[test]
+fn no_groove_beside_a_thicker_plate_or_an_upright_has_no_seam_under_it() {
+    let thick = plate(&[(-40.0, 0.0), (-40.0, -12.0), (0.0, -12.0), (0.0, 0.0)]);
+    let thin = plate(&[(0.0, 0.0), (0.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
+    let lying = plate(&[(-40.0, 0.0), (-40.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
+    let upright = plate(&[(0.0, -48.0), (8.0, -48.0), (8.0, 0.0), (0.0, 0.0)]);
+    let (right, left) = ([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+    let (tf, nf, lf, uf) = (facing(&thick, right), facing(&thin, left), facing(&lying, right), facing(&upright, left));
+    assert_eq!((tf.len(), nf.len(), lf.len(), uf.len()), (1, 1, 1, 1));
+    let (t, n, l, u) = (pick(&thick, &tf), pick(&thin, &nf), pick(&lying, &lf), pick(&upright, &uf));
+    for (name, picks) in [("thick, thin", [&t, &n]), ("thin, thick", [&n, &t]), ("lying, upright", [&l, &u]), ("upright, lying", [&u, &l])] {
+        let got = groove_weld(picks, &flat()).unwrap_err();
+        let GrooveRefusal::NoGroove(no) = got else {
+            panic!("{name}: not NoGroove: {got:?}");
+        };
+        let top = no.arrow;
+        assert!(top.at.x.abs() < 1e-9 && top.at.y.abs() < 1e-9 && (top.thickness - 6.0).abs() < 1e-9, "{name}: {top:?}");
+        assert_eq!(no.other, None, "{name}");
+    }
+}
+
+/// CodeRabbit on #22504: the left plate of [`square_butt`] with a rib 1 deep under it, 1 to 2
+/// from the joint, inside the default mark (6 wide, 3 each side). The undersides beside the root
+/// are flat out to the mark's edges, but the mark would go into the rib: no seam under the root.
+#[test]
+fn a_rib_under_a_plate_inside_the_mark_leaves_no_seam_under_the_root() {
+    let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (-2.0, -6.0), (-1.5, -7.0), (-1.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
+    let right = plate(&[(0.0, 0.0), (0.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
+    let (lf, rf) = (facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0]));
+    assert_eq!((lf.len(), rf.len()), (1, 1), "{lf:?} {rf:?}");
+    let (l, r) = (pick(&left, &lf), pick(&right, &rf));
+    for picks in [[&l, &r], [&r, &l]] {
+        let got = groove_weld(picks, &flat()).unwrap_err();
+        let GrooveRefusal::NoGroove(no) = got else {
+            panic!("not NoGroove: {got:?}");
+        };
+        assert_eq!(no.other, None);
+    }
+}
+
+/// CodeRabbit on #22504: the left plate's square end split into two coplanar faces at 2 deep,
+/// both picked, against the right plate's one: the walls coincide, so no groove, with both seams.
+#[test]
+fn a_square_end_split_into_coplanar_faces_still_has_no_groove() {
+    let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (0.0, -6.0), (0.0, -2.0), (0.0, 0.0)]);
+    let right = plate(&[(0.0, 0.0), (0.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
+    let (lf, rf) = (facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0]));
+    assert_eq!((lf.len(), rf.len()), (2, 1), "{lf:?} {rf:?}");
+    let got = weld(&[left, right], &[lf, rf], &flat()).unwrap_err();
+    let GrooveRefusal::NoGroove(no) = got else {
+        panic!("not NoGroove: {got:?}");
+    };
+    assert!(no.arrow.at.x.abs() < 1e-9 && no.arrow.at.y.abs() < 1e-9 && no.other.is_some(), "{no:?}");
+}
+
+/// CodeRabbit on #22504: `apart` joins lines that carry straight on, and tells two arcs with the
+/// same ends, centre and radius apart by the way they turn: the halves of one circle around a
+/// hole (each bowing into its own plate) are not one wall; the same arc is.
+#[test]
+fn walls_apart_join_straight_lines_and_tell_the_halves_of_a_circle_apart() {
+    let tol = zone() * ALLOWANCE;
+    let whole = [line((0.0, 0.0), (0.0, -6.0))];
+    let split = [line((0.0, 0.0), (0.0, -2.0)), line((0.0, -2.0), (0.0, -6.0))];
+    assert_eq!(apart(&whole, &split, tol), Some(0.0));
+    // a wall that turns is not joined
+    let turned = [line((0.0, 0.0), (0.0, -2.0)), line((0.0, -2.0), (1.0, -6.0))];
+    assert!(apart(&whole, &turned, tol).is_none_or(|gap| gap > 0.5), "{:?}", apart(&whole, &turned, tol));
+    // from the toe (0, 0) down to the root (0, -6) about (0, -3): through (-3, -3), and through (3, -3)
+    let into_left = arc((0.0, -3.0), 3.0, FRAC_PI_2, std::f64::consts::PI);
+    let into_right = arc((0.0, -3.0), 3.0, FRAC_PI_2, -std::f64::consts::PI);
+    assert_eq!(apart(&[into_left], &[into_right], tol), None);
+    assert_eq!(apart(&[into_left], &[into_left], tol), Some(0.0));
+}
+
+/// CodeRabbit on #22504: the rib of [`a_rib_under_a_plate_inside_the_mark_leaves_no_seam_under_the_root`]
+/// only over the last 0.04 of the joint (z from 119.96 to 120), joined to the left plate: still
+/// inside the mark, so still no seam under the root.
+#[test]
+fn a_rib_inside_the_mark_only_at_the_joint_s_end_leaves_no_seam_under_the_root() {
+    let plain = plate(&[(-40.0, 0.0), (-40.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
+    let end = Plane { origin: Vec3::new(0.0, 0.0, 119.96), ..Plane::XY };
+    let rib = swept_by(&end, &[(-2.0, -6.0), (-1.5, -7.0), (-1.0, -6.0)], 0.04);
+    let left = solidcraft_kernel::boolean(&plain, &rib, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+    let right = plate(&[(0.0, 0.0), (0.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
+    let (lf, rf) = (facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0]));
+    assert_eq!((lf.len(), rf.len()), (1, 1), "{lf:?} {rf:?}");
+    let (l, r) = (pick(&left, &lf), pick(&right, &rf));
+    for picks in [[&l, &r], [&r, &l]] {
+        let got = groove_weld(picks, &flat()).unwrap_err();
+        let GrooveRefusal::NoGroove(no) = got else {
+            panic!("not NoGroove: {got:?}");
+        };
+        assert_eq!(no.other, None);
+    }
+}
+
+/// CodeRabbit on #22504: the rib of [`a_rib_under_a_plate_inside_the_mark_leaves_no_seam_under_the_root`]
+/// only 0.04 deep (a fifth of the mark's height), between the points where the undersides are read
+/// flat: still inside the mark, so still no seam under the root.
+#[test]
+fn a_shallow_rib_inside_the_mark_leaves_no_seam_under_the_root() {
+    let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (-2.0, -6.0), (-1.5, -6.04), (-1.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
+    let right = plate(&[(0.0, 0.0), (0.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
+    let (lf, rf) = (facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0]));
+    assert_eq!((lf.len(), rf.len()), (1, 1), "{lf:?} {rf:?}");
+    let (l, r) = (pick(&left, &lf), pick(&right, &rf));
+    for picks in [[&l, &r], [&r, &l]] {
+        let got = groove_weld(picks, &flat()).unwrap_err();
+        let GrooveRefusal::NoGroove(no) = got else {
+            panic!("not NoGroove: {got:?}");
+        };
+        assert_eq!(no.other, None);
+    }
+}
+
+/// CodeRabbit on #22504: the shallow rib of [`a_shallow_rib_inside_the_mark_leaves_no_seam_under_the_root`]
+/// (1 wide, 0.04 deep) only over the joint's last 0.005, joined to the left plate: a rib that small
+/// inside the mark still leaves no seam under the root.
+#[test]
+fn a_tiny_rib_inside_the_mark_at_the_joint_s_end_leaves_no_seam_under_the_root() {
+    let plain = plate(&[(-40.0, 0.0), (-40.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
+    let end = Plane { origin: Vec3::new(0.0, 0.0, 119.995), ..Plane::XY };
+    let rib = swept_by(&end, &[(-2.0, -6.0), (-1.5, -6.04), (-1.0, -6.0)], 0.005);
+    let left = solidcraft_kernel::boolean(&plain, &rib, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+    let right = plate(&[(0.0, 0.0), (0.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
+    let (lf, rf) = (facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0]));
+    assert_eq!((lf.len(), rf.len()), (1, 1), "{lf:?} {rf:?}");
+    let (l, r) = (pick(&left, &lf), pick(&right, &rf));
+    for picks in [[&l, &r], [&r, &l]] {
+        let got = groove_weld(picks, &flat()).unwrap_err();
+        let GrooveRefusal::NoGroove(no) = got else {
+            panic!("not NoGroove: {got:?}");
+        };
+        assert_eq!(no.other, None);
+    }
+}
+
+// ---- groove extras: plates not level (T202), walls a little off straight (T203), moved parts (T216) ----
+
+/// The Y groove of [`y_groove`] with the right plate `drop` lower (higher where negative).
+fn y_groove_dropped(drop: f64) -> ([Body; 2], [Vec<usize>; 2]) {
+    let t = 30.0_f64.to_radians().tan();
+    let top = 0.5 + 7.0 * t;
+    let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-0.5, -8.0), (-0.5, -7.0), (-top, 0.0)]);
+    let right = plate(&[(top, -drop), (0.5, -7.0 - drop), (0.5, -8.0 - drop), (40.0, -8.0 - drop), (40.0, -drop)]);
+    let lf = [facing(&left, unit(1.0, t)), facing(&left, [1.0, 0.0, 0.0])].concat();
+    let rf = [facing(&right, unit(-1.0, t)), facing(&right, [-1.0, 0.0, 0.0])].concat();
+    assert_eq!((lf.len(), rf.len()), (2, 2), "{lf:?} {rf:?}");
+    ([left, right], [lf, rf])
+}
+
+/// The notes of a weld that speak of linear misalignment.
+fn offset_notes(notes: &[WeldNote]) -> Vec<&WeldNote> {
+    notes.iter().filter(|n| n.text.contains("ISO 6520-1 no. 507")).collect()
+}
+
+/// T202: butt plates not level are filled from toe to toe, from the higher toe down to the lower
+/// plate's underside; a notice says where the offset is past ISO 5817 level B (0.8 mm on 8 mm
+/// plates), never a warning. The depth s runs from the lower plate's surface (Q59), and blended
+/// toes are built on the two levels (T142, #23749).
+#[test]
+fn plates_not_level_are_filled_toe_to_toe_with_a_notice_past_iso_5817_level_b() {
+    for (drop, notice) in [(0.6, false), (2.0, true), (-2.0, true)] {
+        let (parts, faces) = y_groove_dropped(drop);
+        let before: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+        let got = weld(&parts, &faces, &flat()).unwrap();
+        let (lo, hi) = bounds(&got.body);
+        assert!((hi[1] - (-drop).max(0.0)).abs() < 1e-6 && (lo[1] - (-8.0 + (-drop).min(0.0))).abs() < 1e-6, "{drop}: {lo:?} {hi:?}");
+        let notes = got.notes();
+        let offset = offset_notes(&notes);
+        assert_eq!(offset.len(), usize::from(notice), "{drop}: {notes:?}");
+        if let Some(note) = offset.first() {
+            assert!(note.text.contains("offset by 2.00 mm") && note.text.contains("0.80 mm for plates 8.00 mm thick") && !note.warning, "{note:?}");
+        }
+        let after: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+        assert_eq!(after, before);
+    }
+    let (parts, faces) = y_groove_dropped(2.0);
+    // s = 4 from the lower plate's surface, 2 below the left one's
+    let partial = FillOptions { depth: Some(4.0), ..flat() };
+    let (lo, _) = bounds(&weld(&parts, &faces, &partial).unwrap().body);
+    assert!((lo[1] + 6.0).abs() < 1e-6, "{lo:?}");
+    // blended toes on plates at two levels (T142, #23749): built, over the flat face and the upper toe
+    let blended = FillOptions { face: Contour::ConvexBlended { height: 1.0, overlap: 2.0 }, ..flat() };
+    let got = weld(&parts, &faces, &blended).unwrap();
+    let flush = weld(&parts, &faces, &flat()).unwrap();
+    let (volume, flat_volume) = (got.body.volume_at(1e-9).unwrap(), flush.body.volume_at(1e-9).unwrap());
+    let (_, hi) = bounds(&got.body);
+    assert!(volume > flat_volume && hi[1] > 1e-6, "{volume} {flat_volume} {hi:?}");
+}
+
+/// T202: plates of different thickness (8 and 10, an I groove with a gap of 1) whose tops are 1 apart
+/// get no misalignment notice: ISO 5817 measures from the centrelines unless otherwise specified,
+/// and the model specifies where they sit.
+#[test]
+fn plates_of_different_thickness_get_no_misalignment_notice() {
+    let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-0.5, -8.0), (-0.5, 0.0)]);
+    let right = plate(&[(0.5, -1.0), (0.5, -11.0), (40.0, -11.0), (40.0, -1.0)]);
+    let faces = [facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0])];
+    let got = weld(&[left, right], &faces, &flat()).unwrap();
+    assert!(offset_notes(&got.notes()).is_empty(), "{:?}", got.notes());
+}
+
+/// T202, Q214: square ends touching with a step between them are no groove. The arrow side's mark
+/// lies on each plate's own surface and climbs the step at 45° (its section the two strips, 6 wide
+/// in all, and the triangle the slope adds, step² / 2); no seam under the plates, whose undersides
+/// step too; a notice past level B (0.6 mm on 6 mm plates).
+#[test]
+fn square_ends_touching_with_a_step_are_no_groove_their_mark_following_it() {
+    for (step, notice) in [(-0.4, false), (0.4, false), (-1.0, true)] {
+        let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
+        let right = plate(&[(0.0, step), (0.0, step - 6.0), (40.0, step - 6.0), (40.0, step)]);
+        let faces = [facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0])];
+        let got = weld(&[left, right], &faces, &flat()).unwrap_err();
+        let GrooveRefusal::NoGroove(no) = got else {
+            panic!("{step}: not NoGroove: {got:?}");
+        };
+        assert!((no.arrow.step - step).abs() < 1e-9 && (no.arrow.thickness - 6.0).abs() < 1e-9 && no.other.is_none(), "{no:?}");
+        let mark = no.mark(&no.arrow, no.arrow.mark_width(), MARK_HEIGHT).unwrap();
+        let volume = mark.volume_at(1e-9).unwrap();
+        let want = 120.0 * (6.0 * MARK_HEIGHT + step * step / 2.0);
+        assert!((volume - want).abs() <= 1e-6 * want, "{step}: {volume} != {want}");
+        let (lo, hi) = bounds(&mark);
+        assert!((lo[0] + 3.0).abs() < 1e-6 && (hi[0] - 3.0).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
+        assert!((lo[1] - step.min(0.0)).abs() < 1e-6 && (hi[1] - (step.max(0.0) + MARK_HEIGHT)).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
+        let offset = offset_notes(&no.notes);
+        assert_eq!(offset.len(), usize::from(notice), "{step}: {:?}", no.notes);
+        if let Some(note) = offset.first() {
+            assert!(note.text.contains("offset by 1.00 mm") && note.text.contains("0.60 mm for plates 6.00 mm thick"), "{note:?}");
+        }
+    }
+}
+
+/// CodeRabbit on #24129: square ends on one line that do not touch (the right plate 1 mm above
+/// the left one's top) are apart, not a step: no groove is not what they get.
+#[test]
+fn square_ends_on_one_line_apart_are_not_a_step() {
+    let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (0.0, -6.0), (0.0, 0.0)]);
+    let right = plate(&[(0.0, 7.0), (0.0, 1.0), (40.0, 1.0), (40.0, 7.0)]);
+    let faces = [facing(&left, [1.0, 0.0, 0.0]), facing(&right, [-1.0, 0.0, 0.0])];
+    let got = weld(&[left, right], &faces, &flat());
+    assert!(!matches!(got, Err(GrooveRefusal::NoGroove(_))), "{got:?}");
+}
+
+/// The right plate of [`y_groove`] drawn with a draft: swept along a direction tilted by `a` about
+/// y, then cut square at z = 0 and z = 120, so its bevel and root face drift `120 tan a` across
+/// the joint (T203); at z its points stand `x / cos a + z tan a` along x. The plate and its groove
+/// faces (bevel, then root face).
+fn drafted_right(a: f64) -> (Body, Vec<usize>) {
+    let t = 30.0_f64.to_radians().tan();
+    let top = 0.5 + 7.0 * t;
+    let (c, s) = (a.cos(), a.sin());
+    let tilted = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(c, 0.0, -s), y: Vec3::new(0.0, 1.0, 0.0) };
+    let pts: Vec<Vec2> = [(top, 0.0), (0.5, -7.0), (0.5, -8.0), (40.0, -8.0), (40.0, 0.0)].iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let prism = extrude_planar_regions(&tilted, &[Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() }], -10.0, 140.0).unwrap();
+    let block = plate(&[(0.0, 1.0), (0.0, -9.0), (50.0, -9.0), (50.0, 1.0)]);
+    let right = boolean(&prism, &block, BoolOp::Intersect).unwrap().unwrap();
+    let close = |n: [f64; 3]| {
+        (0..right.record().faces.len())
+            .filter(|&f| right.face_plane_normal(f).unwrap().is_some_and(|m| m.value.iter().zip(n).all(|(a, b)| (a - b).abs() < 0.05)))
+            .collect::<Vec<_>>()
+    };
+    let faces = [close(unit(-1.0, t)), close([-1.0, 0.0, 0.0])].concat();
+    assert_eq!(faces.len(), 2, "{faces:?}");
+    (right, faces)
+}
+
+/// The groove section's area of [`y_groove`] with its right wall where [`drafted_right`] puts it at
+/// z: moved `x (1 / cos a - 1) + z tan a` along x at each point x of it.
+fn drafted_area(a: f64, z: f64) -> f64 {
+    let t = 30.0_f64.to_radians().tan();
+    let top = 0.5 + 7.0 * t;
+    // ∫ x dy over the right wall: the bevel from x = top down to 0.5 over 7, the root face at 0.5 over 1
+    let wall = 3.5 * (top + 0.5) + 0.5;
+    8.0 + 49.0 * t + (1.0 / a.cos() - 1.0) * wall + 8.0 * z * a.tan()
+}
+
+/// T203: a right plate whose bevel drifts 1.2 mm over the 120 (within the 1.6 mm of [`DRIFT`]) is
+/// built with one section, the one in the middle of the joint, with no notice.
+#[test]
+fn a_wall_drawn_with_a_draft_within_the_tolerance_is_built_with_one_section() {
+    let a = 0.01_f64.atan();
+    let ([left, _], [lf, _]) = y_groove();
+    let (right, rf) = drafted_right(a);
+    let got = weld(&[left, right], &[lf, rf], &flat()).unwrap();
+    assert!(got.notes().is_empty(), "{:?}", got.notes());
+    let volume = got.body.volume_at(1e-9).unwrap();
+    let want = 120.0 * drafted_area(a, 60.0);
+    assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
+    let (lo, hi) = bounds(&got.body);
+    let top = 0.5 + 7.0 * 30.0_f64.to_radians().tan();
+    assert!(lo[2].abs() < 1e-6 && (hi[2] - 120.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    assert!((lo[0] + top).abs() < 1e-6 && (hi[0] - (top / a.cos() + 60.0 * a.tan())).abs() < 1e-6, "{lo:?} {hi:?}");
+}
+
+/// T203, Q215: a bevel drifting 4 mm over the 120, past [`DRIFT`]: the weld is lofted between the
+/// fills at its two ends and follows the wall, with a notice naming the face and its drift. Its
+/// section grows evenly along the joint, so its volume is the middle section's times 120.
+#[test]
+fn a_wall_drifting_past_the_tolerance_is_lofted_end_to_end_with_a_notice() {
+    let a = (4.0_f64 / 120.0).atan();
+    let ([left, _], [lf, _]) = y_groove();
+    let (right, rf) = drafted_right(a);
+    let got = weld(&[left, right], &[lf, rf.clone()], &flat()).unwrap();
+    let notes = got.notes();
+    assert!(notes.iter().any(|n| n.text.contains("of the Right part drifts 4.00 mm") && !n.warning), "{notes:?}");
+    assert!(rf.iter().any(|f| notes.iter().any(|n| n.text.starts_with(&format!("face {f} ")))), "{notes:?}");
+    let volume = got.body.volume_at(1e-9).unwrap();
+    let want = 120.0 * drafted_area(a, 60.0);
+    assert!((volume - want).abs() <= 1e-4 * want, "{volume} != {want}");
+    let (_, hi) = bounds(&got.body);
+    let top = 0.5 + 7.0 * 30.0_f64.to_radians().tan();
+    assert!((hi[0] - (top / a.cos() + 120.0 * a.tan())).abs() < 1e-6 && (hi[2] - 120.0).abs() < 1e-6, "{hi:?}");
+}
+
+/// T216: parts turned and moved together give the weld turned and moved with them (the same body
+/// within 1e-6 of its volume), the picks by record index as the app keeps them.
+#[test]
+fn a_groove_weld_follows_its_parts_when_they_move() {
+    let (parts, faces) = y_groove();
+    let outer = [facing(&parts[0], UP)[0], facing(&parts[1], UP)[0]];
+    let before = weld(&parts, &faces, &flat()).unwrap();
+    let moved =
+        |b: &Body| solidcraft_kernel::transform(b, Vec3::new(10.0, -5.0, 3.0), Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 1.0, 1.0), 0.7).unwrap();
+    let parts_moved = [moved(&parts[0]), moved(&parts[1])];
+    let picks = [
+        GroovePick { part: &parts_moved[0], faces: &faces[0], outer: outer[0] },
+        GroovePick { part: &parts_moved[1], faces: &faces[1], outer: outer[1] },
+    ];
+    let after = groove_weld([&picks[0], &picks[1]], &flat()).unwrap();
+    let want = moved(&before.body);
+    let volume = want.volume_at(1e-9).unwrap();
+    for (a, b) in [(&after.body, &want), (&want, &after.body)] {
+        let left = boolean(a, b, BoolOp::Cut).unwrap().map_or(0.0, |rest| rest.volume_at(1e-9).unwrap());
+        assert!(left <= 1e-6 * volume, "{left} of {volume}");
+    }
+}
+
+// ---- a groove on a backing strip (T50) ----
+
+/// A 60° V with no root face and a gap 4 on 8 mm plates, and each one's bevel.
+fn v_on_backing() -> ([Body; 2], [Vec<usize>; 2]) {
+    let top = 2.0 + 8.0 * 30.0_f64.to_radians().tan();
+    let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-2.0, -8.0), (-top, 0.0)]);
+    let right = plate(&[(top, 0.0), (2.0, -8.0), (40.0, -8.0), (40.0, 0.0)]);
+    let t = 30.0_f64.to_radians().tan();
+    let faces = [facing(&left, unit(1.0, t)), facing(&right, unit(-1.0, t))];
+    assert_eq!((faces[0].len(), faces[1].len()), (1, 1), "{faces:?}");
+    ([left, right], faces)
+}
+
+/// A strip 6 thick under the plates, from `x0` to `x1`, `length` long, and its face up.
+fn strip(x0: f64, x1: f64, length: f64) -> (Body, usize) {
+    let strip = swept_by(&Plane::XY, &[(x0, -14.0), (x1, -14.0), (x1, -8.0), (x0, -8.0)], length);
+    let up = facing(&strip, UP)[0];
+    (strip, up)
+}
+
+fn on_backing(parts: &[Body; 2], faces: &[Vec<usize>; 2], backing: Backing<'_>, options: &FillOptions) -> Result<GrooveWeld> {
+    groove_weld_on_backing([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], options, backing)
+}
+
+/// The V filled flat through the gap down to the strip: the gap 4 by 8 and the two bevels' 8 by
+/// 8 tan 30° halves, over 120; none of it inside the strip.
+#[test]
+fn a_groove_on_a_backing_strip_is_filled_through_to_it() {
+    let (parts, faces) = v_on_backing();
+    let (bar, face) = strip(-15.0, 15.0, 120.0);
+    let got = on_backing(&parts, &faces, Backing { part: &bar, face }, &flat()).unwrap();
+    let volume = got.body.volume_at(1e-9).unwrap();
+    let want = 120.0 * (32.0 + 64.0 * 30.0_f64.to_radians().tan());
+    assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
+    let inside = boolean(&got.body, &bar, BoolOp::Intersect).unwrap().map_or(0.0, |b| b.volume_at(1e-9).unwrap());
+    assert!(inside <= 1e-6 * want, "{inside}");
+}
+
+/// A strip narrower than the gap, shorter than the joint, or picked by its face away from the
+/// plates is not under the root; a depth or a T joint is no groove on a strip.
+#[test]
+fn a_backing_strip_not_under_the_root_is_refused() {
+    let (parts, faces) = v_on_backing();
+    let narrow = strip(-1.5, 1.5, 120.0);
+    let short = strip(-15.0, 15.0, 100.0);
+    let wide = strip(-15.0, 15.0, 120.0);
+    let under = facing(&wide.0, [0.0, -1.0, 0.0])[0];
+    for (bar, face) in [(&narrow.0, narrow.1), (&short.0, short.1), (&wide.0, under)] {
+        let got = on_backing(&parts, &faces, Backing { part: bar, face }, &flat()).unwrap_err();
+        assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face });
+    }
+    let backing = Backing { part: &wide.0, face: wide.1 };
+    let deep = FillOptions { depth: Some(4.0), ..flat() };
+    assert!(matches!(on_backing(&parts, &faces, backing, &deep), Err(GrooveRefusal::Invalid(_))));
+    assert!(matches!(on_backing(&parts, &faces, Backing { face: 999, ..backing }, &flat()), Err(GrooveRefusal::Invalid(_))));
+}
+
+/// CodeRabbit on #24131: a strip in the gap, from the roots up to y = -6, picked by its face
+/// down at the roots' level (both roots on it, but it faces away from the groove), and a strip
+/// whose face is a cylinder through both roots rising into the gap, are refused.
+#[test]
+fn a_backing_face_facing_away_or_curved_is_refused() {
+    let (parts, faces) = v_on_backing();
+    let inside = plate(&[(-2.0, -8.0), (2.0, -8.0), (2.0, -6.0), (-2.0, -6.0)]);
+    let down = facing(&inside, [0.0, -1.0, 0.0])[0];
+    let r = 8.0_f64.sqrt();
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let outline = Loop2 {
+        segs: vec![
+            arc((0.0, -10.0), r, quarter, 2.0 * quarter),
+            line((-2.0, -8.0), (-2.0, -14.0)),
+            line((-2.0, -14.0), (2.0, -14.0)),
+            line((2.0, -14.0), (2.0, -8.0)),
+        ],
+    };
+    let round = swept_loop(&Plane::XY, outline, 120.0);
+    let crown = (0..round.record().faces.len()).find(|&f| round.face_plane_normal(f).unwrap().is_none()).unwrap();
+    for (bar, face) in [(&inside, down), (&round, crown)] {
+        let got = on_backing(&parts, &faces, Backing { part: bar, face }, &flat()).unwrap_err();
+        assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face });
+    }
+}
+
+/// CodeRabbit on #24131: the drafted right plate of [`drafted_right`] (its root drifting from
+/// x = 0.5 to about 4.5 over the 120, past [`DRIFT`]) on a strip out to x = 3.5 has its middle
+/// roots on the strip but its root at z = 120 off it: refused. A strip out to x = 10 takes it.
+#[test]
+fn a_backing_strip_under_a_drifting_root_at_only_one_end_is_refused() {
+    let a = (4.0_f64 / 120.0).atan();
+    let ([left, _], [lf, _]) = y_groove();
+    let (right, rf) = drafted_right(a);
+    let (parts, faces) = ([left, right], [lf, rf]);
+    let short = strip(-5.0, 3.5, 120.0);
+    let got = on_backing(&parts, &faces, Backing { part: &short.0, face: short.1 }, &flat()).unwrap_err();
+    assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face: short.1 });
+    let wide = strip(-5.0, 10.0, 120.0);
+    assert!(on_backing(&parts, &faces, Backing { part: &wide.0, face: wide.1 }, &flat()).is_ok());
 }

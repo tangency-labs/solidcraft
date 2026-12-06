@@ -99,7 +99,7 @@ fn box_tool_at(x: f64) -> Traced {
 fn a_box_end_fits_flat_on_a_box_side() {
     let (m, end, toward, middle) = box_member();
     let tool = box_tool_at(300.0);
-    let fitted = fit_end(&m, end, toward, middle, &[&tool], "m").unwrap();
+    let fitted = fit_end(&m, end, toward, middle, &[&tool], 0.0, "m").unwrap();
     let b = fitted.body.exact_bounds().unwrap();
     // Flat on the tool's side: no wedge left in its corner radii.
     assert!((b.max.x - 280.0).abs() < 1e-6, "{b:?}");
@@ -116,8 +116,8 @@ fn a_round_end_is_fishmouthed() {
     let (tl, tr) = (Vec3::new(0.0, 400.0, 0.0), Vec3::new(600.0, 400.0, 0.0));
     let top = fit_tool(&square_to(tr, tl), &tube, -20.0, 620.0, &[], 0.0).unwrap();
     let middle = Vec3::new(18.5, 200.0, 0.0);
-    let fitted = fit_end(&left, Vec3::ZERO, -Vec3::Y, middle, &[&bottom, &top], "left").unwrap();
-    let fitted = fit_end(&fitted, tl, Vec3::Y, middle, &[&bottom, &top], "left").unwrap();
+    let fitted = fit_end(&left, Vec3::ZERO, -Vec3::Y, middle, &[&bottom, &top], 0.0, "left").unwrap();
+    let fitted = fit_end(&fitted, tl, Vec3::Y, middle, &[&bottom, &top], 0.0, "left").unwrap();
     let b = fitted.body.exact_bounds().unwrap();
     // The tips reach the cross tubes' centrelines at their sides.
     assert!(b.min.y.abs() < 1e-3 && (b.max.y - 400.0).abs() < 1e-3, "{b:?}");
@@ -129,7 +129,7 @@ fn a_round_end_is_fishmouthed() {
 fn a_far_tool_leaves_the_end_alone() {
     let (m, end, toward, middle) = box_member();
     let tool = box_tool_at(800.0);
-    let fitted = fit_end(&m, end, toward, middle, &[&tool], "m").unwrap();
+    let fitted = fit_end(&m, end, toward, middle, &[&tool], 0.0, "m").unwrap();
     assert!(fitted.body.same(&m.body));
     assert!(rel(volume(&fitted), tube_area() * 320.0) < MEASURED);
 }
@@ -138,7 +138,7 @@ fn a_far_tool_leaves_the_end_alone() {
 fn a_member_wholly_inside_a_tool_is_cut_away() {
     let (m, end, toward, middle) = box_member();
     let tool = fit_tool(&square_to(Vec3::new(-50.0, 0.0, 0.0), Vec3::new(400.0, 0.0, 0.0)), &box_tube(), 0.0, 450.0, &[], 0.0).unwrap();
-    let e = fit_end(&m, end, toward, middle, &[&tool], "m").unwrap_err();
+    let e = fit_end(&m, end, toward, middle, &[&tool], 0.0, "m").unwrap_err();
     assert!(e.to_string().contains("the member on line `m` was cut away completely"), "{e}");
 }
 
@@ -150,7 +150,7 @@ fn an_oblique_tool_crossing_mid_span_leaves_the_member_whole() {
     let tool = fit_tool(&square_to(a, b), &box_tube(), 0.0, a.dist(b), &[], 0.0).unwrap();
     let tb = tool.body.exact_bounds().unwrap();
     assert!(tb.min.x < 600.0 && tb.max.x > 600.0 && tb.min.y < 0.0 && tb.max.y > 0.0, "the tool's box covers the end: {tb:?}");
-    let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], "m").unwrap();
+    let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], 0.0, "m").unwrap();
     assert!(fitted.body.same(&m.body));
     assert!(rel(volume(&fitted), tube_area() * 600.0) < MEASURED);
 }
@@ -169,7 +169,7 @@ fn an_x_brace_crossing_does_not_cut_the_brace() {
     let (x, _) = frame::member_axes(toward, 0.0, frame::UpAxis::Z).unwrap();
     // In the wall at the brace's middle, where the other diagonal crosses it.
     let middle = (a + b) * 0.5 + x * 18.5;
-    let fitted = fit_end(&brace, b, toward, middle, &[&other, &side], "brace").unwrap();
+    let fitted = fit_end(&brace, b, toward, middle, &[&other, &side], 0.0, "brace").unwrap();
     let (got, was) = (fitted.body.exact_bounds().unwrap(), brace.body.exact_bounds().unwrap());
     // The start and the crossing are untouched; the end stops flat on the side's near face.
     assert!(got.min.dist(was.min) < 1e-6, "{got:?} vs {was:?}");
@@ -202,7 +202,9 @@ fn auto_groups_sharing_a_point_fit_across() {
     let drawn: Vec<usize> = (0..segs.len()).collect();
     let built = {
         let plan = crate::frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &[]).unwrap();
-        crate::eval::frame_member::auto_members(&segs, &box_tube(), (&placed, &|_, _| None), plan, (Some(Vec3::X), &drawn), false, 0.0).unwrap().0
+        crate::eval::frame_member::auto_members(&segs, &box_tube(), (&placed, &|_, _| None), plan, (Some(Vec3::X), &drawn), (false, false), 0.0)
+            .unwrap()
+            .0
     };
     let bounds = |m: usize| built[m].as_ref().unwrap().body.exact_bounds().unwrap();
     // The rectangle, laid first (its 600 is the longest tube), makes the origin's corner: a butt of r1 (600) and r4
@@ -248,7 +250,7 @@ fn a_fitted_ends_clip_faces_are_named_for_the_zone() {
     let d = Vec3::new(3.0_f64.to_radians().cos(), 3.0_f64.to_radians().sin(), 0.0);
     let (a, b) = (Vec3::X * 600.0 - d * 1000.0, Vec3::X * 600.0 + d * 200.0);
     let tool = fit_tool(&square_to(a, b), &box_tube(), 0.0, a.dist(b), &[], 0.0).unwrap();
-    let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], "m").unwrap();
+    let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], 0.0, "m").unwrap();
     let lineage = fitted.lineage.as_ref().unwrap();
     // The operands whose faces are named as the zone's, and a face of the fitted member that comes from one.
     let zone: Vec<usize> = (0..lineage.operands.len())
@@ -275,4 +277,27 @@ fn a_grown_tool_stands_off_by_the_gap() {
     // The real shape grows too, its radii kept: its round corners 6 + 2 out.
     let coped = coped_tool(&square_to(a, b), &box_tube(), 0.0, 400.0, &[cut], 2.0).unwrap();
     assert!(rel(volume(&coped), (44.0 * 44.0 - (4.0 - PI) * 64.0) * 302.0) < MEASURED, "{}", volume(&coped));
+}
+
+/// A 150 × 75 channel, its web 6 and flanges 9 thick, its root radius `root`.
+fn channel(root: f64) -> Vec<Region2> {
+    section(serde_json::json!({"kind": "channel", "height": 150, "width": 75, "web": 6, "flange": 9, "root_radius": root}))
+}
+
+#[test]
+fn a_gap_wider_than_a_channels_root_radius_grows_it_as_if_its_inside_corners_were_sharp() {
+    // Grown by 10, a root fillet of radius 5 would turn inside out. Once the gap reaches the radius, the fillet's fill
+    // lies at least the gap from where the grown sides meet, so the grown tool is the sharp-cornered channel's grown.
+    let (a, b) = (Vec3::new(300.0, -200.0, 0.0), Vec3::new(300.0, 200.0, 0.0));
+    let tool = |root: f64, gap: f64| fit_tool(&square_to(a, b), &channel(root), 0.0, 400.0, &[], gap).unwrap();
+    let (plain, rounded, sharp) = (tool(5.0, 0.0), tool(5.0, 10.0), tool(0.0, 10.0));
+    let (p, g) = (plain.body.exact_bounds().unwrap(), rounded.body.exact_bounds().unwrap());
+    for (lo, hi, glo, ghi) in [(p.min.x, p.max.x, g.min.x, g.max.x), (p.min.z, p.max.z, g.min.z, g.max.z)] {
+        assert!((glo - (lo - 10.0)).abs() < 1e-9 && (ghi - (hi + 10.0)).abs() < 1e-9, "{p:?} grown {g:?}");
+    }
+    assert!(rel(volume(&rounded), volume(&sharp)) < MEASURED, "{} against {}", volume(&rounded), volume(&sharp));
+    // Worked out: the sharp channel grown by 10 is a 95 × 170 rectangle (its outside corners mitred) less the slot
+    // between the flanges, 69 deep (75 less the web 6, the open side moved out as far as the web face) and 112 wide
+    // (150 less two flanges of 9, less the gap on each side): 16150 − 7728 = 8422 mm² over 400.
+    assert!(rel(volume(&rounded), 8422.0 * 400.0) < MEASURED, "{}", volume(&rounded));
 }

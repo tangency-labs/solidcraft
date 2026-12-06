@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use serde::Serialize;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_color::srgb;
 use solidcraft_geom::pixel_grid::{MAX_SIDE_PX, PixelGrid};
+use solidcraft_kernel_api::record::{Plane, Vec2, Vec3};
 
 use super::{CancelToken, ErrorCode, ImageRequest, JobError, Phase, Progress, Result};
 use crate::{FaceAppearance, ProductScene, RenderFormat, RenderMode, RenderOperation, RenderRequest};
@@ -189,6 +189,8 @@ pub(crate) fn admit_raytrace_source(
         dimensions.1,
         request.raytrace.as_ref().map(super::RaytraceOptions::camera_sampling).transpose()?.flatten(),
     )?;
+    let defaults = super::RaytraceOptions::default();
+    budget.validate_camera_samples(dimensions.0, dimensions.1, request.raytrace.as_ref().unwrap_or(&defaults))?;
     validate_request(request)?;
     let limits = budget.limits();
     let source =

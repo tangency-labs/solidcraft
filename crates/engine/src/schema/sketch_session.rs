@@ -38,7 +38,7 @@ use super::check::{located, whole};
 use super::frame::SketchSolve;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
-use super::types::{LengthExpr, Point2, Point3, PointExpr3, present};
+use super::types::{Direction3, LengthExpr, Move2, Point2, Point3, PointExpr3, present};
 use crate::params;
 
 /// The words of `sketch.create`'s refusals, as `plane_frame` and `flip_param` give them.
@@ -263,9 +263,11 @@ impl JsonSchema for SketchPlane {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         let origin = generator.subschema_for::<PointExpr3>();
         plane_schema(
             &point,
+            &direction,
             json!({"anyOf": [origin, {"type": "null"}]}),
             "A plane: XY, XZ or YZ (or Top, Front or Right; any case), a construction plane's name or feature id, a picked planar face {\"face\": [x, y, z], \"body\"?, \"index\"?, \"path\"?, \"fixed\"?}, or an explicit plane {\"origin\"?, \"x_dir\", \"y_dir\"}: two directions [x, y, z] that aren't parallel and an origin in mm, each coordinate a number or a length expression (default: the origin); an origin with parameters in it is kept, and the sketch follows them.",
         )
@@ -581,7 +583,9 @@ pub struct DeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
-    /// What to delete: curve, point, constraint, wire or link ids.
+    /// What to delete: curve, point, constraint, wire, link or group ids. A group's id, or its
+    /// axis line, ungroups the group (its curves stay); deleting a group's last member deletes
+    /// the group and its axis.
     #[serde(default, deserialize_with = "entities", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "EntityIds")]
     pub entities: Option<EntityIds>,
@@ -620,12 +624,12 @@ fn detach_point_required(schema: &mut Schema) {
     require(schema, "point");
 }
 
-fn opt_offset_point<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Point2>, D::Error> {
+fn opt_offset_point<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Move2>, D::Error> {
     let v = Value::deserialize(d)?;
     if v.is_null() {
         return Ok(None);
     }
-    params::vec2(&v).map(|p| Some(Point2(p))).ok_or_else(|| refuse("`offset` must be [dx, dy]"))
+    params::move2(&v).map(|p| Some(Move2(p))).ok_or_else(|| refuse("`offset` must be [dx, dy]"))
 }
 
 /// Detach a sketch curve from a shared or coincident point, placing its detached endpoint at an
@@ -643,8 +647,8 @@ pub struct DetachPointParams {
     pub point: Option<String>,
     /// Optional 2D nudge [dx, dy] in sketch coordinates (mm) for the detached endpoint.
     #[serde(default, deserialize_with = "opt_offset_point", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point2")]
-    pub offset: Option<Point2>,
+    #[schemars(with = "Move2")]
+    pub offset: Option<Move2>,
     /// Optional scalar distance (mm) to nudge the detached endpoint inward along the real curve
     /// (capped at half the curve's exact arc length). Used when `offset` is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1205,6 +1209,38 @@ pub enum OptionsReply {
         /// The sketch's solve; null when it was not solved again.
         sketch: Option<SketchSolve>,
     },
+}
+
+// ---------------------------------------------------------------------------------------------
+// sketch.set_color
+
+/// Give a sketch a colour of its own, or take it away (#18115). While the sketch is not being
+/// edited, its finished curves take the colour in the view and its icon in the Timeline and
+/// Browser is drawn in it; projected, lost, construction, centreline and locked curves, and every
+/// curve while the sketch is edited, keep the theme's colours. The colour is saved with the
+/// design and nothing is evaluated again. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetColorParams {
+    /// The sketch. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// The colour, `"#rrggbb"` or `[r, g, b]` (0–255). `null`, or left out, takes the sketch's
+    /// own colour away: it is drawn in the theme's colours again.
+    #[serde(default)]
+    pub color: Option<crate::schema::appearance::ColorParam>,
+}
+
+/// What `sketch.set_color` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetColorResult {
+    /// The sketch, by feature id.
+    pub sketch: u64,
+    /// Its own colour now, as red, green and blue; null when it has none.
+    pub color: Option<[u8; 3]>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------------------------

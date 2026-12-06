@@ -1,7 +1,8 @@
 //! Sketch interaction tests: dimension placement, Fix/Unfix, the construction toggle, and
 //! which entity moves when a two-entity constraint is applied.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{DimFrame, Sketch, dim_frame, dim_layout};
 
@@ -2490,6 +2491,76 @@ fn sketch_below_a_solid() -> (Session, u64) {
 }
 
 #[test]
+fn finishing_a_sketch_reports_only_features_that_worked_when_it_was_opened() {
+    for in_place in [false, true] {
+        let (mut s, id) = sketch_below_a_solid();
+        let edit = if in_place { json!({"sketch": id, "restore_marker": false}) } else { json!({"sketch": id}) };
+        run(&mut s, "sketch.edit", edit.clone());
+        run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+        let finish = run(&mut s, "sketch.finish", json!({}));
+        let extrusion = s.model.results.iter().find(|result| result.name == "Extrude1").unwrap();
+        let error = extrusion.error.as_deref().expect("the open rectangle cannot be extruded");
+        assert_eq!(finish["failing"], json!([{"feature": "Extrude1", "error": error}]));
+        assert_eq!(finish["profiles"], 0);
+
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+        let restored = run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(restored["failing"], finish["failing"]);
+        assert_eq!(s.doc.marker, None);
+
+        run(&mut s, "sketch.edit", edit);
+        let unchanged = run(&mut s, "sketch.finish", json!({}));
+        assert!(unchanged.get("failing").is_none(), "the extrusion had already failed: {unchanged}");
+    }
+}
+
+#[test]
+fn finishing_a_sketch_opened_on_a_worker_reports_failures_and_keeps_the_undo_boundary() {
+    let (mut s, id) = sketch_below_a_solid();
+    let before = s.doc.clone();
+    let steps = s.undo.len();
+    let mut worker = s.scratch();
+    run(&mut worker, "sketch.edit", json!({"sketch": id}));
+    run(&mut worker, "sketch.delete", json!({"entities": ["l1"]}));
+    s.accept_computed(worker).unwrap();
+
+    let mut worker = s.scratch();
+    run(&mut worker, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+    s.accept_computed(worker).unwrap();
+    let finish = run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(finish["failing"][0]["feature"], "Extrude1");
+    assert_eq!(s.doc.marker, None);
+    assert_eq!(s.undo.len(), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn reentering_a_sketch_on_a_worker_keeps_the_original_failure_baseline_and_marker() {
+    for in_place in [false, true] {
+        let (mut s, id) = sketch_below_a_solid();
+        let edit = if in_place { json!({"sketch": id, "restore_marker": false}) } else { json!({"sketch": id}) };
+        run(&mut s, "sketch.edit", edit);
+        run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+        let mut worker = s.scratch();
+        run(&mut worker, "sketch.edit", json!({"sketch": id}));
+        assert_eq!(worker.doc.marker, s.doc.marker);
+
+        let mut cancelled = worker.scratch();
+        run(&mut cancelled, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+        run(&mut cancelled, "sketch.cancel", json!({}));
+        assert_eq!(cancelled.doc.sketch(id).unwrap(), s.doc.sketch(id).unwrap(), "Cancel keeps the deletion made before the worker entered");
+        assert_eq!(cancelled.doc.marker, None);
+
+        s.accept_computed(worker).unwrap();
+        let finish = run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.doc.marker, None);
+        assert_eq!(finish["failing"][0]["feature"], "Extrude1");
+    }
+}
+
+#[test]
 fn finishing_a_temporary_sketch_edit_at_the_undo_limit_keeps_the_original_design() {
     let (mut s, id) = sketch_below_a_solid();
     for i in 0..crate::MAX_UNDO {
@@ -3014,4 +3085,100 @@ fn move_points_refuses_a_near_that_two_points_answer() {
     run(&mut s, "sketch.point", json!({"point": [10, 0], "connect": false}));
     let e = s.execute("sketch.move_points", &json!({"moves": [{"near": [10, 0], "to": [12, 0]}]})).unwrap_err().to_string();
     assert!(e.contains("as close"), "{e}");
+}
+
+/// A failed Save As renames history twice. The failed command must restore the same
+/// Arc graph as the entry that Cancel and Finish use, not only equal document values.
+fn failed_save_keeps_temporary_sketch_history(finish: bool) {
+    for command in ["file.save", "file.save_as"] {
+        for writer_error in ["compression", "write"] {
+            let (mut s, id) = sketch_below_a_solid();
+            let dir = std::env::temp_dir().join(format!("solidcraft-failed-sketch-save-{}-{command}-{writer_error}-{finish}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            run(&mut s, "file.save_as", json!({"path":dir.join("Borrowed.solidcraft").to_string_lossy()}));
+            assert_eq!(s.doc.name, "Borrowed");
+            assert!(!s.user_named, "the fixture uses a borrowed file name");
+            let entry_document = s.doc.to_json();
+            run(&mut s, "sketch.edit", json!({"sketch":id,"restore_marker":null}));
+            assert_eq!(s.sketch_entry.as_ref().unwrap().restore_marker, Some(None));
+            for y in [20, 30] {
+                run(&mut s, "sketch.line", json!({"points":[[0,y],[10,y]]}));
+            }
+            // Retain an actual redo snapshot with its own historical SketchEntry as well.
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.redo.len(), 1);
+            let anchored = |s: &Session| {
+                let entry = s.sketch_entry.as_ref().unwrap();
+                let top = entry.undo_len.checked_sub(1).and_then(|i| s.undo.get(i)).unwrap();
+                std::sync::Arc::ptr_eq(&top.doc, entry.undo_top.as_ref().unwrap())
+            };
+            assert!(anchored(&s), "the entry is genuinely anchored before the failed save");
+            let before = s.doc.to_json();
+            let history = (s.undo.len(), s.redo.len());
+            let path = s.path.clone();
+            let dirty = s.is_dirty();
+            // An ordinary command failure still restores the pre-call entry and document.
+            assert!(s.execute("sketch.line", &json!({"points":[[0,0]]})).is_err());
+            assert_eq!(s.doc.to_json(), before);
+            assert!(anchored(&s));
+            let target = if writer_error == "write" {
+                let missing = dir.join("missing-dir");
+                assert!(!missing.exists());
+                missing.join("Changed.solidcraft")
+            } else {
+                dir.join("Changed.solidcraft")
+            };
+            let mut params = json!({"path":target.to_string_lossy()});
+            if writer_error == "compression" {
+                params["compression"] = json!("invalid");
+            }
+            let error = s.execute(command, &params).unwrap_err();
+            if writer_error == "compression" {
+                assert!(error.to_string().contains("compression"), "{error}");
+            }
+            assert!(!target.exists(), "a refused save writes no target file");
+            assert_eq!(s.doc.to_json(), before, "{command}/{writer_error}: failed save keeps the borrowed name and edit");
+            assert_eq!((s.undo.len(), s.redo.len()), history);
+            assert_eq!(s.path, path);
+            assert_eq!(s.is_dirty(), dirty);
+            let same_anchor = anchored(&s);
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
+            if finish {
+                run(&mut s, "sketch.finish", json!({}));
+                assert_eq!((s.active_sketch, s.doc.marker), (None, None));
+                assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(
+                    s.doc.to_json(),
+                    entry_document,
+                    "{command}/{writer_error}: one Undo takes back the complete edit (anchor survived: {same_anchor})"
+                );
+                assert_eq!(s.active_sketch, None);
+                run(&mut s, "edit.redo", json!({}));
+                assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
+            } else {
+                let result = s.execute("sketch.cancel", &json!({}));
+                assert!(result.is_ok(), "{command}/{writer_error}: Cancel still reaches the edit entry (anchor survived: {same_anchor}): {result:?}");
+                assert_eq!(s.doc.to_json(), entry_document);
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(s.active_sketch, Some(id));
+                assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
+                run(&mut s, "edit.redo", json!({}));
+                assert_eq!(s.doc.to_json(), entry_document);
+            }
+            assert!(same_anchor, "the failed save restores real alias identity, not only equal values");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[test]
+fn failed_save_keeps_temporary_sketch_cancel_and_undo_redo() {
+    failed_save_keeps_temporary_sketch_history(false);
+}
+
+#[test]
+fn failed_save_keeps_temporary_sketch_finish_as_one_undo() {
+    failed_save_keeps_temporary_sketch_history(true);
 }

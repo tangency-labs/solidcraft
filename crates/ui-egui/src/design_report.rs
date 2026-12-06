@@ -74,7 +74,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let title = solidcraft_ui_text::tr_label("Inspect Design");
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_design_report"), "inspect", title)
         .fields()
-        .actions("", solidcraft_ui_text::tr("ui.close"), None)
+        .actions("", tr!("ui.close"), None)
         .show(ctx, true, |ui| match &r.result {
             Err(e) => {
                 ui_kit::text(ui, e, ui_kit::Text::Error("error"));

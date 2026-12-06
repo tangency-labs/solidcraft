@@ -3,9 +3,9 @@
 //! outline's pieces tidied. The values are the record's (`solidcore_record::projection`), so the
 //! application holds no kernel type.
 
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Brep, Curve};
-use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlaneRelation, Projection};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
 
 use crate::Backend;
 
@@ -58,6 +58,17 @@ pub trait Projections: Backend {
     fn project_arcs(&self, source: &Plane, target: &Plane, arcs: &[Seg2], max_coord: f64) -> Result<Option<Vec<Projection>>, ProjectionRefused>;
     /// Pieces read in `target` classified into sketch geometry, splines past `limit` points split.
     fn classify_pieces(&self, target: &Plane, pieces: &[PlanarPiece], limit: usize, max_coord: f64) -> Result<Vec<Projection>, ProjectionRefused>;
+    /// [`Projections::classify_pieces`] where the merge of each spline piece is paid from `nets`,
+    /// the budget a caller that reads many edges of one body starts at `NET_WORK`; a spline the
+    /// budget cannot pay is classified as it was read, not refused.
+    fn classify_pieces_within(
+        &self,
+        target: &Plane,
+        pieces: &[PlanarPiece],
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> Result<Vec<Projection>, ProjectionRefused>;
     /// The part `interval` of `curve` (ends `ends`, `forward` or reversed) read exactly in `plane`
     /// to `tol`, spending at most `work` steps; `None` where it isn't read exactly.
     fn project_curve(
@@ -69,6 +80,21 @@ pub trait Projections: Backend {
         plane: &Plane,
         tol: f64,
         work: &mut usize,
+    ) -> Option<Vec<PlanarPiece>>;
+    /// [`Projections::project_curve`] where a big net (more than 4096 controls) draws on `nets`,
+    /// a budget the caller starts at `NET_WORK` and shares among every read of one body; the
+    /// plain form reads no big net.
+    #[allow(clippy::too_many_arguments)]
+    fn project_curve_within(
+        &self,
+        curve: &Curve,
+        interval: [f64; 2],
+        forward: bool,
+        ends: [Vec3; 2],
+        plane: &Plane,
+        tol: f64,
+        work: &mut usize,
+        nets: &mut usize,
     ) -> Option<Vec<PlanarPiece>>;
     /// The part `interval` of `curve` lying in `plane` as sketch geometry; `None` where it isn't
     /// read exactly.
@@ -93,6 +119,18 @@ pub trait Projections: Backend {
         limit: usize,
         max_coord: f64,
     ) -> Result<Option<Vec<Projection>>, ProjectionRefused>;
+    /// [`Projections::projected_edge`] where the edge's big net (more than 4096 controls) draws
+    /// on `nets` (see [`Projections::project_curve_within`]).
+    fn projected_edge_within(
+        &self,
+        body: &Brep,
+        plane: &Plane,
+        index: usize,
+        tol: f64,
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> Result<Option<Vec<Projection>>, ProjectionRefused>;
     /// The projected pieces of one stretch of an edge, tidied: a point (an edge seen end on)
     /// dropped, a conic spline as its conic spans, a conic seen edge on as its line, circular
     /// conics as arcs of their circle, joined.
@@ -106,4 +144,7 @@ pub trait Projections: Backend {
     fn meet_at_shared_ends(&self, geom: Vec<OutlinePiece>, gap: f64) -> Vec<OutlinePiece>;
     /// The pieces, those that coincide within `tol` drawn once.
     fn drop_coincident(&self, geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece>;
+    /// `spline` cut exactly, in order along it, at its interior knot nearest each of `at` within
+    /// `tol` times (1 + its size); `None` when none of them cuts it.
+    fn split_spline_at(&self, spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused>;
 }

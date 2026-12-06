@@ -37,6 +37,7 @@ fn noted() -> (Drawing, [u64; 3]) {
         reference_shown_percent: 0.0,
         centre_marks: None,
         label: None,
+        rotation: 0.0,
     })]);
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
     let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
@@ -51,6 +52,7 @@ fn noted() -> (Drawing, [u64; 3]) {
             cap_mm: None,
             align: None,
             branches: Vec::new(),
+            hardware: None,
         })]);
     }
     d.validate().unwrap();
@@ -119,7 +121,8 @@ fn edge_branch() -> Value {
 fn a_notes_branches_save_by_name_and_read_back() {
     let (mut d, [_, on_view, on_edge]) = noted();
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
-    let point = ModelPoint { body: "Bolt".into(), origin_feature: 4, edges: vec!["a".into(), "b".into()], centre: false, path: vec![] };
+    let point =
+        ModelPoint { body: "Bolt".into(), origin_feature: 4, edges: vec!["a".into(), "b".into()], centre: false, end_of_first: None, path: vec![] };
     let at = d.notes.index_of(on_edge).unwrap();
     Arc::make_mut(d.notes.get_mut(at).unwrap()).branches = vec![Branch::Corner(point), Branch::Edge(edge)];
     d.validate().unwrap();

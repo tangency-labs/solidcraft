@@ -1,6 +1,7 @@
 // Exact occurrence workflows through the same commands used by the Browser.
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -3682,4 +3683,74 @@ fn a_body_look_on_a_mesh_in_a_component_replaces_the_look_on_its_one_face() {
     let block = world.body("Block").unwrap();
     assert_eq!(s.doc.face_colors(block).iter().map(|(_, l)| l.color).collect::<Vec<_>>(), [[0, 255, 0]], "a solid keeps its face look");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Total closed-body volume of the assembly, mm³, as `assembly.mass_properties` counts it.
+fn assembly_volume(s: &mut Session) -> f64 {
+    let r = run(s, "assembly.mass_properties", json!({}));
+    r["occurrences"].as_array().unwrap().iter().flat_map(|o| o["bodies"].as_array().unwrap().iter()).filter_map(|b| b["volume_mm3"].as_f64()).sum()
+}
+
+/// #23999: Disable turns a placement and everything inside it off without taking it out of the
+/// assembly: its bodies are still there (and visible), still counted in mass and the bill of
+/// materials, and selected as before; only the view draws them see-through and lets a click
+/// through their faces. It is saved with the design, undone, and every path is checked first.
+#[test]
+fn disabling_a_placement_keeps_it_in_the_assembly_and_undoes() {
+    let mut s = Session::default();
+    // A 10 mm cube part, a 2 × 3 × 4 mm block inside it as a sub-part, and a 5 mm cube beside.
+    let (_, parent) = created(&mut s, "Parent");
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    let (_, child) = created(&mut s, "Child");
+    run(&mut s, "solid.box", json!({"length":2,"width":3,"height":4}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let (_, other) = created(&mut s, "Other");
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let body = |s: &Session, path: &[u64]| s.occurrence_bodies(path, false).unwrap()[0].clone();
+    let (parent_body, child_body, other_body) = (body(&s, &[parent]), body(&s, &[parent, child]), body(&s, &[other]));
+    let volume = 1000.0 + 24.0 + 125.0;
+    assert!((assembly_volume(&mut s) - volume).abs() < 1e-6);
+    let parts = run(&mut s, "assembly.bom", json!({}))["total_occurrences"].clone();
+    let undo = s.undo.len();
+
+    let r = run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":false}));
+    assert_eq!((r["enabled"].clone(), r["changed"].clone(), r["disabled_occurrences"].clone()), (json!(false), json!(1), json!([[parent]])));
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    assert!(s.occurrence_disabled(&[parent]) && !s.occurrence_disabled(&[parent, child]), "the child's own state is untouched");
+    assert!(!s.occurrence_enabled(&[parent, child]), "but its parent turns it off");
+    assert!(s.body_disabled(&parent_body) && s.body_disabled(&child_body) && !s.body_disabled(&other_body));
+    assert_eq!(s.disabled_bodies().len(), 2);
+    // Still in the assembly: shown, weighed and counted as before.
+    assert!(s.body_visible(&parent_body) && s.body_visible(&child_body));
+    assert!((assembly_volume(&mut s) - volume).abs() < 1e-6, "a disabled part keeps its mass");
+    assert_eq!(run(&mut s, "assembly.bom", json!({}))["total_occurrences"], parts);
+    // Selection is unchanged: the disabled part's body and placement still select.
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":parent_body},{"type":"occurrence","path":[parent]}]}));
+    assert_eq!(s.selection.len(), 2);
+    // The design saves it, and asking again changes nothing.
+    assert_eq!(crate::as_saved(&s.doc, &s.visibility, &Default::default()).visibility.disabled_occurrences, vec![vec![parent]]);
+    run(&mut s, "occurrence.enable", json!({"paths":[[other]],"enabled":false}));
+    let steps = s.undo.len();
+    let again = run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":false}));
+    assert_eq!(again["changed"], 0);
+    assert_eq!(s.visibility.disabled_occurrences, vec![vec![parent], vec![other]], "kept in its place");
+    assert_eq!(s.undo.len(), steps, "no undo step");
+    run(&mut s, "occurrence.enable", json!({"paths":[[other]],"enabled":true}));
+    assert_eq!(s.visibility.disabled_occurrences, vec![vec![parent]]);
+
+    // A bad path is refused before anything changes.
+    assert!(s.execute("occurrence.enable", &json!({"paths":[[other],[987654]],"enabled":false})).is_err());
+    assert!(s.execute("occurrence.enable", &json!({"paths":[],"enabled":false})).is_err());
+    assert!(s.execute("occurrence.enable", &json!({"paths":[[other]]})).is_err());
+    assert!(s.occurrence_enabled(&[other]));
+
+    run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":true}));
+    assert!(s.visibility.disabled_occurrences.is_empty() && !s.body_disabled(&child_body));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.body_disabled(&child_body), "undo turns it off again");
+    while s.undo.len() > undo {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(s.visibility.disabled_occurrences.is_empty(), "back to before the first Disable");
 }

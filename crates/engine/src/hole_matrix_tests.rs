@@ -16,8 +16,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -465,6 +466,24 @@ fn cases() -> Vec<Case> {
             vec![spot([20.0, 15.0, 0.0], UP, 20.0, None)],
         )
         .faces(2),
+        Case::new(
+            "type/countersink-head-clearance/blind",
+            block(),
+            hole(json!({"position": [20, 15, 20], "depth": 10, "type": "countersink", "cs_diameter": 12, "head_clearance": "1.5 mm"})),
+            cyl(6.0, 1.5) + csink(6.0, r).0 + cyl(r, 10.0 - 1.5 - csink(6.0, r).1),
+            r,
+            vec![spot([20.0, 15.0, 20.0], DOWN, 10.0, Some(10.0))],
+        )
+        .faces(4),
+        Case::new(
+            "type/countersink-head-clearance/through-bottom",
+            block(),
+            hole(json!({"position": [20, 15, 0], "type": "countersink", "cs_diameter": 12, "head_clearance": "1.5 mm"})),
+            cyl(6.0, 1.5) + csink(6.0, r).0 + cyl(r, 20.0 - 1.5 - csink(6.0, r).1),
+            r,
+            vec![spot([20.0, 15.0, 0.0], UP, 20.0, None)],
+        )
+        .faces(3),
         Case::new(
             "type/tapped-m6/blind",
             block(),
@@ -1229,4 +1248,252 @@ fn a_hole_a_hair_inside_a_spline_extrusions_edge_is_cut() {
         assert!(removed < last, "wall {wall}: moved out, the hole takes less ({removed} after {last})");
         last = removed;
     }
+}
+
+/// #17908: a Through All hole with a countersink on both sides takes the bore and two cones, the
+/// far one cut back into the plate from the face the hole comes out of.
+#[test]
+fn a_through_hole_takes_a_countersink_on_the_far_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let (before, _) = measure(&mut s).unwrap();
+    let p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.4, "type": "countersink", "cs_diameter": 13, "cs_angle": 90, "far": "same"});
+    run(&mut s, "solid.hole", p).unwrap();
+    let r = 3.2;
+    let (cs, h) = csink(6.5, r);
+    let (after, _) = measure(&mut s).unwrap();
+    let want = 2.0 * cs + cyl(r, 10.0 - 2.0 * h);
+    assert!(close(before - after, want, cs), "{} taken, want {want}", before - after);
+    // Both rims are open, the plate's middle beside the bore is not.
+    assert!(!solid_at(&s, Vec3::new(20.0 + 6.0, 20.0, 9.8)), "the near countersink");
+    assert!(!solid_at(&s, Vec3::new(20.0 + 6.0, 20.0, 0.2)), "the far countersink");
+    assert!(solid_at(&s, Vec3::new(20.0 + 3.5, 20.0, 5.0)), "the plate beside the bore");
+    // It is saved: the hole keeps its far seat.
+    let f = s.doc.features.last().unwrap();
+    assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { far: Some(solidcraft_doc::HoleSeat::Countersink { .. }), .. }), "{:?}", f.kind);
+}
+
+/// #17908: a plain hole drilled To Object on the face it comes out of takes a far counterbore
+/// there, as Through All does.
+#[test]
+fn a_hole_to_its_exit_face_takes_a_far_counterbore() {
+    for to in [None, Some(json!([20, 20, 0]))] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+        let (before, _) = measure(&mut s).unwrap();
+        let mut p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "far": {"type": "counterbore", "cb_diameter": 11, "cb_depth": 3}});
+        if let Some(to) = &to {
+            p["to"] = to.clone();
+        }
+        run(&mut s, "solid.hole", p).unwrap();
+        let (after, _) = measure(&mut s).unwrap();
+        let want = cyl(5.5, 3.0) + cyl(3.0, 7.0);
+        assert!(close(before - after, want, want), "to {to:?}: {} taken, want {want}", before - after);
+        assert!(!solid_at(&s, Vec3::new(25.0, 20.0, 2.9)), "to {to:?}: the far counterbore");
+        assert!(solid_at(&s, Vec3::new(25.0, 20.0, 3.1)), "to {to:?}: the counterbore's floor");
+    }
+}
+
+/// #17908: a far seat goes where the hole comes out for the last time along its axis: through two
+/// plates with a gap between them, on the lower plate's underside, not the upper plate's.
+#[test]
+fn a_far_seat_goes_on_the_last_face_the_hole_comes_out_of() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Lower"})).unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 15], "operation": "new", "body_name": "Upper"}))
+        .unwrap();
+    let p = json!({"position": [20, 20, 20], "direction": [0, 0, -1], "diameter": 6, "far": {"type": "countersink", "cs_diameter": 12}});
+    run(&mut s, "solid.hole", p).unwrap();
+    assert!(!solid_at(&s, Vec3::new(25.5, 20.0, 0.2)), "the lower plate's underside is countersunk");
+    assert!(solid_at(&s, Vec3::new(25.5, 20.0, 15.2)), "the upper plate's underside is left whole");
+    assert!(!solid_at(&s, Vec3::new(20.0, 20.0, 17.0)), "the upper plate is drilled");
+}
+
+/// #17908: each copy of a patterned hole seats on its own far face: a copy through the thicker
+/// half of a stepped plate is counterbored at that half's underside, not at the depth of the
+/// first hole's.
+#[test]
+fn patterned_far_seats_follow_each_copys_own_exit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "name": "Thin"})).unwrap();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [30, 0, -10], "operation": "join", "name": "Step"})).unwrap();
+    let p = json!({"position": [10, 10, 10], "direction": [0, 0, -1], "diameter": 6, "far": {"type": "counterbore", "cb_diameter": 11, "cb_depth": 3}, "name": "H"});
+    run(&mut s, "solid.hole", p).unwrap();
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "name": "Row"})).unwrap();
+    assert!(!solid_at(&s, Vec3::new(14.5, 10.0, 1.5)), "the first hole's far counterbore");
+    assert!(!solid_at(&s, Vec3::new(44.5, 10.0, -8.5)), "the copy's far counterbore, at its own exit");
+    assert!(solid_at(&s, Vec3::new(44.5, 10.0, 1.5)), "the copy has no counterbore at the first hole's depth");
+}
+
+/// #17908: a far seat on a hole that never comes out is refused, and so are far seats the command
+/// can't read.
+#[test]
+fn a_far_seat_is_refused_where_the_hole_does_not_come_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let blind = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 5, "far": {"type": "counterbore", "cb_diameter": 11, "cb_depth": 2}});
+    let e = run(&mut s, "solid.hole", blind).unwrap_err();
+    assert!(e.contains("far-side seat"), "{e}");
+    for far in [json!("same"), json!({"type": "spotface"}), json!(true), json!({"type": "counterbore", "cb_diameter": 11})] {
+        let p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "far": far});
+        assert!(run(&mut s, "solid.hole", p).is_err(), "far {far} is taken");
+    }
+    // Too narrow or too deep for the hole.
+    for far in [json!({"type": "counterbore", "cb_diameter": 5, "cb_depth": 2}), json!({"type": "counterbore", "cb_diameter": 11, "cb_depth": 12})] {
+        let p = json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "far": far});
+        assert!(run(&mut s, "solid.hole", p).is_err(), "far {far} is taken");
+    }
+}
+
+/// #17908: a far seat comes out of the bodies the hole cuts. A hole aimed at the upper of two
+/// plates seats on the upper plate's underside; the lower plate, further along its axis but not
+/// cut, gives it no far face and stays whole.
+#[test]
+fn a_far_seat_comes_out_of_the_bodies_the_hole_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Lower"})).unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 15], "operation": "new", "body_name": "Upper"}))
+        .unwrap();
+    let lower = body_volume(&mut s, "Lower");
+    let p = json!({"position": [20, 20, 20], "direction": [0, 0, -1], "diameter": 6, "targets": ["Upper"], "far": {"type": "countersink", "cs_diameter": 12}});
+    run(&mut s, "solid.hole", p).unwrap();
+    assert!(!solid_at(&s, Vec3::new(25.5, 20.0, 15.2)), "the upper plate's underside is countersunk");
+    assert!((body_volume(&mut s, "Lower") - lower).abs() < 1e-6, "the lower plate is left whole");
+}
+
+/// #17908: a patterned hole with a far seat whose copy misses the part is a miss, as it is
+/// without a seat: the pattern builds, and the copy that does reach the plate has its seat.
+#[test]
+fn a_pattern_copy_with_a_far_seat_that_misses_the_part_is_only_a_miss() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let p = json!({"position": [5, 10, 10], "direction": [0, 0, -1], "diameter": 3, "far": {"type": "counterbore", "cb_diameter": 6, "cb_depth": 2}, "name": "H"});
+    run(&mut s, "solid.hole", p).unwrap();
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"})).unwrap();
+    assert!(!solid_at(&s, Vec3::new(17.5, 10.0, 1.0)), "the copy on the plate has its far counterbore");
+    assert!(solid_at(&s, Vec3::new(17.5, 10.0, 2.5)), "the far counterbore's floor");
+}
+
+#[test]
+fn countersink_head_clearance_geometry_validation_edit_undo_and_roundtrip() {
+    let make_block = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s
+    };
+    let r = 3.0;
+    let rc = 6.0;
+    let (cs_vol, cs_len) = csink(rc, r);
+    let blind_want = |hc: f64| cyl(rc, hc) + cs_vol + cyl(r, 10.0 - hc - cs_len);
+    let thru_want = |hc: f64| cyl(rc, hc) + cs_vol + cyl(r, 20.0 - hc - cs_len);
+
+    // Blind countersink with head clearance: cylindrical access pocket above the cone.
+    let mut s = make_block();
+    let (v0, _) = measure(&mut s).unwrap();
+    let mut p = json!({
+        "position": [20, 15, 20],
+        "diameter": 6,
+        "depth": 10,
+        "type": "countersink",
+        "cs_diameter": 12,
+        "cs_angle": "90 deg",
+        "head_clearance": "2 mm",
+        "name": "H"
+    });
+    run(&mut s, "solid.hole", p.clone()).unwrap();
+    let (v1, _) = measure(&mut s).unwrap();
+    assert!(close(v0 - v1, blind_want(2.0), v0), "blind removed {}, want {}", v0 - v1, blind_want(2.0));
+    assert!(!solid_at(&s, Vec3::new(25.5, 15.0, 19.0)), "inside cylindrical head clearance pocket");
+    assert!(solid_at(&s, Vec3::new(26.5, 15.0, 19.0)), "outside cylindrical head clearance pocket");
+    assert!(!solid_at(&s, Vec3::new(24.5, 15.0, 17.0)), "inside countersink cone below pocket");
+    assert!(solid_at(&s, Vec3::new(25.5, 15.0, 17.0)), "outside countersink cone");
+    assert!(!solid_at(&s, Vec3::new(22.0, 15.0, 12.0)), "inside bore");
+    assert!(solid_at(&s, Vec3::new(20.0, 15.0, 9.5)), "below blind bottom");
+
+    // Round-trip serialization preserves head_clearance and rebuilt geometry.
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"head_clearance\""), "design saves head_clearance");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let (v_reopened, _) = measure(&mut reopened).unwrap();
+    assert!(close(v0 - v_reopened, blind_want(2.0), v0), "reopened volume mismatch");
+    assert!(!solid_at(&reopened, Vec3::new(25.5, 15.0, 19.0)), "reopened keeps head clearance pocket");
+
+    // Through-all countersink with head clearance.
+    let mut thru = make_block();
+    let mut p_thru = p.clone();
+    p_thru.as_object_mut().unwrap().remove("depth");
+    run(&mut thru, "solid.hole", p_thru).unwrap();
+    let (v_thru, _) = measure(&mut thru).unwrap();
+    assert!(close(v0 - v_thru, thru_want(2.0), v0), "through removed {}, want {}", v0 - v_thru, thru_want(2.0));
+    assert!(!solid_at(&thru, Vec3::new(25.5, 15.0, 19.0)), "through keeps pocket");
+    assert!(!solid_at(&thru, Vec3::new(22.0, 15.0, 0.5)), "through exits bottom");
+    assert!(solid_at(&thru, Vec3::new(23.5, 15.0, 0.5)), "material beside exit");
+
+    // Zero and null head_clearance match a plain countersink; null omits the key in JSON.
+    let mut zero = make_block();
+    p["head_clearance"] = json!("0 mm");
+    run(&mut zero, "solid.hole", p.clone()).unwrap();
+    let (v_zero, _) = measure(&mut zero).unwrap();
+    assert!(close(v0 - v_zero, blind_want(0.0), v0), "zero head clearance matches plain countersink");
+
+    let mut null_hc = make_block();
+    p["head_clearance"] = Value::Null;
+    run(&mut null_hc, "solid.hole", p.clone()).unwrap();
+    let (v_null, _) = measure(&mut null_hc).unwrap();
+    assert!(close(v0 - v_null, blind_want(0.0), v0), "null head clearance matches plain countersink");
+    assert!(!null_hc.doc.to_json().contains("\"head_clearance\""), "null omits head_clearance");
+
+    // Refusals: hc >= depth, negative, malformed, and non-countersink types.
+    let refusal = |params: &Value| {
+        let mut s = make_block();
+        let err = s.execute("solid.hole", params).err().map(|e| e.to_string()).unwrap_or_default();
+        let failed = s.doc.features.last().and_then(|f| s.model.result(f.id)).and_then(|r| r.error.clone()).unwrap_or_default();
+        format!("{err}{failed}")
+    };
+    for too_deep in [json!("10 mm"), json!("12 mm")] {
+        p["head_clearance"] = too_deep.clone();
+        let msg = refusal(&p);
+        assert!(msg.contains("shallower than the hole"), "hc {too_deep}: {msg}");
+    }
+    p["head_clearance"] = json!("-1 mm");
+    assert!(!refusal(&p).is_empty(), "negative head_clearance refused");
+    for bad in [json!("30 deg"), json!(true), json!([]), json!("")] {
+        p["head_clearance"] = bad.clone();
+        assert!(!refusal(&p).is_empty(), "bad head_clearance {bad} refused");
+    }
+    p["head_clearance"] = json!("1 mm");
+    for other_type in ["simple", "drilled", "counterbore"] {
+        let mut q = json!({"position": [20, 15, 20], "diameter": 6, "depth": 10, "type": other_type, "head_clearance": "1 mm"});
+        if other_type == "counterbore" {
+            q["cb_diameter"] = json!(12);
+            q["cb_depth"] = json!(3);
+        }
+        let msg = refusal(&q);
+        assert!(msg.contains("head_clearance needs type: countersink"), "{other_type}: {msg}");
+    }
+
+    // Parameter edit + undo/redo, and feature edit + undo/redo.
+    let mut ep = make_block();
+    run(&mut ep, "parameters.add", json!({"name": "hc", "expression": "1.5 mm"})).unwrap();
+    p["head_clearance"] = json!("hc");
+    run(&mut ep, "solid.hole", p).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(1.5), v0), "param initial 1.5 mm");
+    run(&mut ep, "parameters.change", json!({"name": "hc", "expression": "3.5 mm"})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(3.5), v0), "param edited 3.5 mm");
+    run(&mut ep, "edit.undo", json!({})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(1.5), v0), "undo restores 1.5 mm");
+    run(&mut ep, "edit.redo", json!({})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(3.5), v0), "redo restores 3.5 mm");
+
+    run(
+        &mut ep,
+        "timeline.edit",
+        json!({"feature": "H", "set": {"hole": {"type": "countersink", "cs_diameter": "12", "cs_angle": "90 deg", "head_clearance": "2.5 mm"}}}),
+    )
+    .unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(2.5), v0), "timeline.edit updates head_clearance");
+    run(&mut ep, "edit.undo", json!({})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(3.5), v0), "undo restores param expression");
+    run(&mut ep, "edit.redo", json!({})).unwrap();
+    assert!(close(v0 - measure(&mut ep).unwrap().0, blind_want(2.5), v0), "redo restores timeline.edit");
 }

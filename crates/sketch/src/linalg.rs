@@ -112,22 +112,44 @@ pub fn rref(a: &mut Mat, tol: f64) -> Vec<usize> {
 /// [`rref`], adding its multiply-adds to `ops`; `None` (the matrix part reduced) once `ops`
 /// passes `budget`.
 pub fn rref_counted(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64) -> Option<Vec<usize>> {
+    reduce(a, tol, ops, budget, false)
+}
+
+/// Reduce using the strongest remaining pivot for 2D sketch diagnostics. Taking a small
+/// pivot solely because its column comes first can amplify finite-difference noise and make
+/// a dependent constraint look independent. Keep the original column indices so the result
+/// still describes the same sketch variables.
+fn reduce_for_analysis(a: &mut Mat, tol: f64) -> Vec<usize> {
+    reduce(a, tol, &mut 0.0, f64::INFINITY, true).unwrap_or_default()
+}
+
+fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) -> Option<Vec<usize>> {
     let mut pivots = Vec::new();
     let mut row = 0;
-    for col in 0..a.cols {
+    for next in 0..a.cols {
         if row >= a.rows {
             break;
         }
+        // Previous pivot columns are zero below their pivot rows.
+        let first = if strongest { 0 } else { next };
+        let end = if strongest { a.cols } else { next + 1 };
         let mut piv = row;
-        let mut best = a.get(row, col).abs();
-        for r in row + 1..a.rows {
-            let v = a.get(r, col).abs();
-            if v > best {
-                best = v;
-                piv = r;
+        let mut col = first;
+        let mut best = if strongest { 0.0 } else { a.get(row, first).abs() };
+        for r in row..a.rows {
+            for c in first..end {
+                let v = a.get(r, c).abs();
+                if v > best {
+                    best = v;
+                    piv = r;
+                    col = c;
+                }
             }
         }
         if !(best > tol) {
+            if strongest {
+                break;
+            }
             continue;
         }
         a.swap_rows(row, piv);
@@ -171,9 +193,56 @@ pub fn rref_counted(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64) -> Option
 /// For each column of `j`: is that variable fixed by the constraints (zero in every null-space
 /// vector)? Also returns the rank.
 pub fn determined_vars(j: &Mat, tol: f64) -> (Vec<bool>, usize) {
-    let mut a = j.clone();
-    let pivots = rref(&mut a, tol);
-    determined_from(&a, pivots, tol)
+    Reduced::of(j, tol).determined()
+}
+
+/// A matrix reduced once for analysis (strongest pivot first, as [`determined_vars`] reduces
+/// it), read for what its null space fixes and moves.
+pub struct Reduced {
+    a: Mat,
+    pivots: Vec<usize>,
+    tol: f64,
+}
+
+impl Reduced {
+    /// `j` reduced with pivot tolerance `tol`.
+    pub fn of(j: &Mat, tol: f64) -> Reduced {
+        let mut a = j.clone();
+        let pivots = reduce_for_analysis(&mut a, tol);
+        Reduced { a, pivots, tol }
+    }
+
+    /// [`determined_vars`] of the matrix.
+    pub fn determined(&self) -> (Vec<bool>, usize) {
+        determined_from(&self.a, self.pivots.clone(), self.tol)
+    }
+
+    /// The null space read on the columns `cols`: per free column, the entries on `cols` of the
+    /// null vector that is 1 there (as [`Reduced::determined`] reads them), leaving out those
+    /// that are zero on all of `cols`.
+    pub fn null_on(&self, cols: &[usize]) -> Vec<Vec<f64>> {
+        let mut row_of = vec![None; self.a.cols];
+        for (r, c) in self.pivots.iter().enumerate() {
+            if let Some(slot) = row_of.get_mut(*c) {
+                *slot = Some(r);
+            }
+        }
+        let mut out = Vec::new();
+        for f in (0..self.a.cols).filter(|c| row_of.get(*c).is_some_and(Option::is_none)) {
+            let v: Vec<f64> = cols
+                .iter()
+                .map(|&c| match row_of.get(c).copied().flatten() {
+                    _ if c == f => 1.0,
+                    Some(r) => -self.a.get(r, f),
+                    None => 0.0,
+                })
+                .collect();
+            if v.iter().any(|e| *e != 0.0) {
+                out.push(v);
+            }
+        }
+        out
+    }
 }
 
 /// One vector of `j`'s null space that mixes all of it: the sum of the null-space basis vectors
@@ -183,7 +252,7 @@ pub fn determined_vars(j: &Mat, tol: f64) -> (Vec<bool>, usize) {
 /// column rank.
 pub fn null_mix(j: &Mat, tol: f64, weight: impl Fn(usize) -> f64) -> (Vec<f64>, usize) {
     let mut a = j.clone();
-    let pivots = rref(&mut a, tol);
+    let pivots = reduce_for_analysis(&mut a, tol);
     let mut n = vec![0.0; a.cols];
     let free = (0..a.cols).filter(|c| !pivots.contains(c));
     for (k, f) in free.enumerate() {

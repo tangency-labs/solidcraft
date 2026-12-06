@@ -1,9 +1,9 @@
 //! Keyboard-authored intent must survive stage transitions and later model edits.
 use crate::scenario::Harness;
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{ConstraintKind, CurveKind};
+use solidcraft_kernel::api::record::Vec2;
 
 fn start(command: &str) -> Harness {
     let mut h = Harness::new();
@@ -228,8 +228,8 @@ fn edge_polygon_takes_a_typed_side_length_and_side_count() {
     assert!(sides.iter().all(|l| (l - 12.0).abs() < 1e-6), "{sides:?}");
     // The first side runs from the first click towards the cursor.
     let CurveKind::Line { a, b } = sketch.curves[0].kind else { panic!("expected the first side") };
-    assert!(sketch.points[a].pos.dist(solidcore_record::Vec2::new(0.0, 0.0)) < 1e-6);
-    assert!(sketch.points[b].pos.dist(solidcore_record::Vec2::new(12.0, 0.0)) < 1e-6);
+    assert!(sketch.points[a].pos.dist(solidcraft_kernel::api::record::Vec2::new(0.0, 0.0)) < 1e-6);
+    assert!(sketch.points[b].pos.dist(solidcraft_kernel::api::record::Vec2::new(12.0, 0.0)) < 1e-6);
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn the_arc_end_pick_snaps_to_a_point_under_the_value_box() {
         h.app.run("sketch.construction", json!({"curves":["l1"]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 60.0;
-        h.app.cam.target = solidcore_record::Vec3::new(0.0, 5.0, 0.0);
+        h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(0.0, 5.0, 0.0);
         h.settle();
         h.step(&json!({"start":command})).unwrap();
         for p in picks {
@@ -343,7 +343,7 @@ fn a_center_point_arc_takes_three_clicks_without_enter() {
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 60.0;
-        h.app.cam.target = solidcore_record::Vec3::new(0.0, 0.0, 0.0);
+        h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0);
         h.settle();
         h.step(&json!({"start":"sketch.arc.center_point"})).unwrap();
         h.step(&json!({"click":{"world":[0, 0, 0]}})).unwrap();
@@ -651,4 +651,44 @@ fn enter_places_a_typed_line_while_the_window_is_not_focused() {
     let lengths: Vec<_> =
         sketch.curves.iter().filter_map(|c| c.kind.ends()).filter_map(|(a, b)| Some(sketch.point(a)?.dist(sketch.point(b)?))).collect();
     assert!(lengths.iter().any(|length| (length - 20.0).abs() < 1e-6), "a line 20 long is placed: {lengths:?}");
+}
+
+/// Over `--control`, sending `ui.click` then `ui.text` then `ui.key Enter` commits the sketch
+/// shape with the typed dimension without requiring an intermediate `ui.move` (#23137).
+#[test]
+fn control_channel_ui_key_enter_confirms_sketch_line() {
+    use crate::control::ControlRequest;
+
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.call_queued("ui.view", json!({"view": "top"}));
+    h.call_queued("ui.start", json!({"command": "sketch.line"}));
+    let s2s = h.call_queued("ui.sketchToScreen", json!({"points": [[0.0, 0.0]]})).0;
+    let x = s2s["result"][0][0].as_f64().unwrap();
+    let y = s2s["result"][0][1].as_f64().unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+
+    let send_no_settle = |h: &mut Harness, method: &str, params: serde_json::Value| {
+        let (req, reply_rx) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        h.frame();
+        reply_rx.try_recv().expect("must reply in 1 frame")
+    };
+
+    send_no_settle(&mut h, "ui.click", json!({"x": x, "y": y}));
+    send_no_settle(&mut h, "ui.text", json!({"text": "20"}));
+    send_no_settle(&mut h, "ui.key", json!({"key": "Enter"}));
+
+    // Step frames to drain synthetic event queue and commit the line
+    h.frames(3);
+
+    let st = h.app.session.world_state().unwrap();
+    let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 1, "a line must be placed");
+    assert!(
+        constraints(&h).iter().any(|k| matches!(k, ConstraintKind::Length { value, .. } if (*value - 20.0).abs() < 1e-6)),
+        "must have length 20 constraint"
+    );
 }
