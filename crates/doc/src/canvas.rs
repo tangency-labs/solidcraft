@@ -2,8 +2,8 @@
 //! The image file travels inside the design, as a part of the container of its own, so it
 //! reopens without the original. The design holds its bytes, never text.
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::PlaneRef;

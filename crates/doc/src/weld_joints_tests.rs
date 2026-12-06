@@ -5,7 +5,7 @@
 //! welds on every found joint, their picks on their faces, each finding its own joint again; a tab
 //! through a slot, no corner found in the clearance.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{BoolOp, affine, boolean, box_solid, transform_matrix};
 
