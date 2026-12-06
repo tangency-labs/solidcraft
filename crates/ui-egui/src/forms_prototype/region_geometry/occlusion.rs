@@ -3,7 +3,7 @@
 use super::super::{context, controls, live_cad};
 use crate::{SolveApp, viewport::Proj};
 use solidcraft_engine::geom::{Mesh, MeshIndex, Vec3Geom as _, bspline::HPoint};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
