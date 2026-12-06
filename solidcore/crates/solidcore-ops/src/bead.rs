@@ -597,6 +597,8 @@ pub struct MeetRead {
     pub angle: f64,
     /// The joints found that are cut short where a part ends, in the joints' order.
     pub cut_short: Vec<CutShort>,
+    /// The first joint's start and end, in the order its spans count from.
+    pub ends: [[f64; 3]; 2],
 }
 
 /// The angle of `meet` ([`meet_angle`]) and the joints of it cut short where a part ends, or
@@ -624,11 +626,32 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
             return Ok(Ok(None));
         };
         let cut_short = found.iter().filter_map(|(_, cut)| *cut).collect();
-        match angle_of(k, &refs, first) {
-            Ok(angle) => Ok(Ok(Some(MeetRead { angle, cut_short }))),
+        let read = angle_of(k, &refs, first)
+            .and_then(|angle| joint_ends(k, first).map(|ends| (angle, ends)));
+        match read {
+            Ok((angle, ends)) => Ok(Ok(Some(MeetRead {
+                angle,
+                cut_short,
+                ends,
+            }))),
             Err(e) => first_refused(k, &refs, e),
         }
     })?
+}
+
+/// The start and the end of the kernel's joint `joint` (a [`BeadJoint::Faces`]) over its own
+/// interval.
+fn joint_ends(k: &Kernel, joint: &BeadJoint) -> solidcore::Result<[[f64; 3]; 2]> {
+    let BeadJoint::Faces { joint, .. } = joint else {
+        return Err(SolidError::invalid_input(
+            "meet_read",
+            "a joint between two parts",
+        ));
+    };
+    let interval = joint.natural_interval();
+    let a = joint.evaluate_point(k, interval.min())?;
+    let b = joint.evaluate_point(k, interval.max())?;
+    Ok([[a.x, a.y, a.z], [b.x, b.y, b.z]])
 }
 
 /// The kernel's joints for `meet` on `parts` (the copies `copies`, with their orders), each with

@@ -30,7 +30,7 @@
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
-use crate::weld::{WeldRecord, WeldSettings};
+use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
@@ -156,16 +156,40 @@ type Result<T> = std::result::Result<T, WeldBuildRefusal>;
 /// [`WeldBuildRefusal::NoSize`] for a size the type needs, [`WeldBuildRefusal::NotBuiltYet`] for
 /// what no builder takes yet; the builder's refusal otherwise.
 pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    Ok(build(settings, parts)?.0)
+}
+
+/// [`build_weld`], saving in `settings` the start its intermittent lengths chose afresh (T345): a
+/// `start` pick, the face of a part at the joint's end they start from, which follows its part by
+/// name ([`crate::weld_follow`]) so the lengths keep their end through rebuilds and moves.
+///
+/// # Errors
+/// As [`build_weld`]'s; `settings` is then left as it was.
+pub(crate) fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let (built, start) = build(settings, parts)?;
+    if let Some(start) = start {
+        settings.picks.insert("start".to_owned(), vec![start]);
+    }
+    Ok(built)
+}
+
+/// [`build_weld`], and the `start` pick a fillet's intermittent lengths chose afresh.
+fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let s = settings;
     let level = level(s);
+    let mut start = None;
     let mut built = match s.weld_type.as_str() {
-        "fillet" => fillet(s, parts, level)?,
+        "fillet" => {
+            let (built, chosen) = fillet(s, parts, level)?;
+            start = chosen;
+            built
+        }
         "butt" => {
             let mut built = butt(s, parts)?;
             if s.spans.is_some() {
                 built.notices.push(WeldNotice::SpansNotShown);
             }
-            return Ok(built);
+            return Ok((built, None));
         }
         "spot" => spot(s, parts)?,
         "seam" => seam(s, parts)?,
@@ -182,7 +206,7 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
     if s.spans.is_some() && s.weld_type != "fillet" {
         built.notices.push(WeldNotice::SpansNotShown);
     }
-    Ok(built)
+    Ok((built, start))
 }
 
 /// Builds weld `record` as [`build_weld`] does, then gives it the all-around mark where it runs
@@ -195,7 +219,7 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
 /// # Errors
 /// As [`build_weld`]'s; the record is then left as it was.
 pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
-    let built = build_weld(&record.settings, parts)?;
+    let built = build_saving_start(&mut record.settings, parts)?;
     let along_a_joint = ["fillet", "butt", "edge"].contains(&record.settings.weld_type.as_str());
     if along_a_joint && !record.settings.all_around_kept_off && rings(&built.bodies) {
         record.settings.all_around = true;
@@ -349,9 +373,14 @@ fn contour(s: &WeldSettings) -> Contour {
     }
 }
 
-fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
-    // intermittent lengths, from the joint's start (T345)
+/// A fillet weld, and the `start` pick its intermittent lengths chose afresh.
+fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    // intermittent lengths, from the end of the joint the saved start's face touches (T345)
     let row = s.spans.as_ref().map(|r| Row { count: r.count, length: r.length_mm, pitch: r.pitch_mm });
+    let start = match row {
+        Some(_) => picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index)),
+        None => None,
+    };
     let line = picked(s, "line", parts)?;
     let mut picks = Vec::new();
     let mut first_face = None;
@@ -398,13 +427,29 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
         other_side: s.side == "other",
         spans: Vec::new(),
         row,
+        start,
         ends: [end; 2],
         family: Family::of(&s.symbol_standard),
         level,
     };
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
-        Ok(f) => Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }),
+        Ok(f) => {
+            // the start chosen, as a face pick on its part, named when the weld follows its parts
+            let start = f.start.and_then(|st| {
+                let (name, _) = parts[*order.get(st.part)?];
+                Some(WeldPick {
+                    point: None,
+                    edge: None,
+                    face: Some(st.at),
+                    body: Some(name.to_owned()),
+                    index: Some(st.face),
+                    name: None,
+                    from_edges: None,
+                })
+            });
+            Ok((BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }, start))
+        }
         // two parts apart, one joint picked: the fillet across the gap between them (flat faces
         // only for now); the gap builder takes one joint, so more picks keep the refusal
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 && one_pick => {
@@ -424,7 +469,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
             };
             let options = FillOptions { face: contour(s), second_face: None, depth: None };
             let f = fillet_weld_between(pair, joint, legs, &options, s, level)?;
-            Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::FilletApart).collect() })
+            Ok((BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::FilletApart).collect() }, None))
         }
         Err(e) => Err(e.into()),
     }

@@ -424,6 +424,58 @@ fn an_intermittent_fillet_on_one_part_builds_and_its_lengths_stop_at_the_joint_s
     );
 }
 
+/// T345: the first time an intermittent fillet builds from its record it saves where its lengths
+/// start, a `start` pick: a face at one end of the joint (the web's foot, at y = -20 or 20) that
+/// does not reach the other. Built again, the record keeps it; on the parts turned, moved and read
+/// back, with that start moved along, the record keeps it too and the weld is the one here moved.
+#[test]
+fn an_intermittent_fillet_saves_where_its_lengths_start_and_keeps_it_when_the_parts_move() {
+    let spans = WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 };
+    let record = |settings: WeldSettings| WeldRecord { id: 1, number: 1, label: None, settings, symbol: None };
+    let [web, base] = web_on_base(false);
+    let mut here = record(intermittent(&web, &base, ["web", "base"], spans.clone(), false));
+    let first = super::build_record(&mut here, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    let start = here.settings.picks.get("start").cloned().unwrap_or_else(|| panic!("no start saved: {:?}", here.settings.picks));
+    let [pick] = start.as_slice() else { panic!("one start: {start:?}") };
+    let p = pick.face.unwrap_or_else(|| panic!("a face pick: {pick:?}"));
+    assert!((p[0] + 4.0).abs() < 1e-6 && (p[1].abs() - 20.0).abs() < 1e-6 && (p[2] - 8.0).abs() < 1e-6, "at an end of the foot: {p:?}");
+    super::build_record(&mut here, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(here.settings.picks.get("start"), Some(&start), "built again");
+
+    let [web2, base2] = web_on_base(true);
+    let (name, end) = (pick.body.clone().unwrap_or_default(), at(p, true));
+    let part = if name == "web" { &web2 } else { &base2 };
+    let moved = face(&name, face_at(part, dir([0.0, p[1].signum(), 0.0], true), end), end);
+    let mut there = record(intermittent(&web2, &base2, ["web", "base"], spans, true));
+    there.settings.picks.insert("start".into(), vec![moved.clone()]);
+    let built = super::build_record(&mut there, &[("web", &web2), ("base", &base2)]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(there.settings.picks.get("start"), Some(&vec![moved]), "moved");
+    same_moved(&first.bodies, &built.bodies, "intermittent fillet from its saved start");
+}
+
+/// T345: a start saved at the other end of the joint lays the lengths from there: 2 lengths of 10
+/// at a pitch of 25 along the web's 40 foot (y from -20 to 20) cover y -20 to 15 from the end at
+/// y = -20, and -15 to 20 from the end at y = 20.
+#[test]
+fn an_intermittent_fillet_s_lengths_start_at_the_end_its_saved_start_touches() {
+    let [web, base] = web_on_base(false);
+    let reach = |end: f64| -> [f64; 2] {
+        let p = [0.0, end, 20.0];
+        let mut s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }, false);
+        s.picks.insert("start".into(), vec![face("web", face_at(&web, [0.0, end.signum(), 0.0], p), p)]);
+        let built = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+        built
+            .bodies
+            .iter()
+            .map(|b| b.exact_bounds().unwrap())
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], b| [lo.min(b.min.y), hi.max(b.max.y)])
+    };
+    for (end, want) in [(-20.0, [-20.0, 15.0]), (20.0, [-15.0, 20.0])] {
+        let got = reach(end);
+        assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "from y = {end}: {got:?}, not {want:?}");
+    }
+}
+
 /// T345: intermittent lengths on a fillet along two edges (both sides of the web) are refused for
 /// now, naming the fix: weld each edge on its own.
 #[test]

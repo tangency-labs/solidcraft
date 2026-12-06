@@ -1,7 +1,7 @@
 //! Welds that follow their parts (T80, #15130): a weld's face and edge picks are saved with their
 //! persistent names ([`WeldPick::name`]), and after its parts change, [`follow_weld`] finds each
 //! name again, moves the pick onto the face or edge it finds and builds the weld there through
-//! [`build_weld`], the one place that dispatches on the weld type. What comes out is the weld's
+//! [`crate::weld_build::build_weld`], the one place that dispatches on the weld type. What comes out is the weld's
 //! [`WeldStatus`]: built, no longer fitting (with the size that fits), lost, or ambiguous (a face
 //! split into pieces, offered to pick from). [`follow_document`] does it for every weld of a
 //! design on its final model, saves the followed picks back, and tells a weld whose part or face
@@ -24,7 +24,7 @@ use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::weld::{FromEdges, WeldPick, WeldSettings};
-use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_weld};
+use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_saving_start};
 use crate::weld_fusion::FusionRefusal;
 use crate::weld_seam::SeamRefusal;
 use crate::weld_spot::SpotRefusal;
@@ -74,12 +74,13 @@ pub fn follow_weld(settings: &WeldSettings, parts: &[&ModelBody]) -> FollowedWel
 /// [`follow_weld`], and the pick (as saved) whose face, edge or part was not found, when one was
 /// not.
 fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Option<Box<WeldPick>>) {
-    let now = match follow_picks_from(settings, parts) {
+    let mut now = match follow_picks_from(settings, parts) {
         Ok(now) => now,
         Err((status, pick)) => return (FollowedWeld { settings: settings.clone(), status, built: None }, Some(pick)),
     };
     let named: Vec<_> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    let followed = match build_weld(&now, &named) {
+    // a start its intermittent lengths chose afresh is saved with the picks (T345)
+    let followed = match build_saving_start(&mut now, &named) {
         Ok(built) => FollowedWeld { settings: now, status: WeldStatus::Built, built: Some(built) },
         Err(refusal) => {
             let status = match size_that_fits(&refusal) {
