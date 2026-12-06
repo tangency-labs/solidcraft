@@ -643,6 +643,11 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
             scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin
         };
         let holes = holes_beside(band, backing, bar.min(r.width() / 4.0), ui.clip_rect());
+        // The middle of the gap after the backing, where a click passes the row by: a row whose
+        // eye is at its end has none, as its backing reaches the eye.
+        if let Some(gap) = holes.iter().find(|h| h.left() >= backing.right()) {
+            solidcraft_ui_registry::publish_handle(&format!("row_gap:{handle}"), gap.center());
+        }
         let shown = r.intersect(ui.clip_rect());
         ui.data_mut(|d| {
             d.insert_temp(backing_span_id(id), (backing.left() - r.left(), backing.right() - r.left()));
