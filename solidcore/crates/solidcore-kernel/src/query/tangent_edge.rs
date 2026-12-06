@@ -3467,6 +3467,45 @@ pub fn crease_turns(
     Ok(out)
 }
 
+/// The normal `S_u x S_v` of the face of edge use `eu` at the point of its pcurve at `t`, from
+/// the face's own evaluator in f64; `None` where the use has no pcurve or face surface, or the
+/// evaluation gives fewer derivatives than asked.
+///
+/// # Errors
+///
+/// The evaluators'.
+fn surface_normal_at(k: &Kernel, b: &Brep, eu: EdgeuseId, t: f64) -> Result<Option<Vec3>> {
+    let Some(pcurve) = eu1::uv_trim_curve(b, eu)?.0 else {
+        return Ok(None);
+    };
+    let Some(f) = eu1::face(b, eu)? else {
+        return Ok(None);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(at) = pcurve.evaluate(k, t, 0, true, false)?.first().copied() else {
+        return Ok(None);
+    };
+    let uv = crate::geom::vector2d::Point2::new(at.x, at.y);
+    let d = surface.evaluate(
+        k,
+        uv,
+        1,
+        1,
+        crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags::default(),
+    )?;
+    Ok(
+        match (
+            d.get(1).and_then(|r| r.first()),
+            d.first().and_then(|r| r.get(1)),
+        ) {
+            (Some(&du), Some(&dv)) => Some(du.cross(dv)),
+            _ => None,
+        },
+    )
+}
+
 /// How far past its rounding an f64 reading of a sample must lie before
 /// [`crease_keeps_its_side`] trusts it, relative to the vectors' lengths. The interval
 /// sampler's values are the middles of enclosures a few units in the last place wide, and the
@@ -3475,16 +3514,17 @@ pub fn crease_turns(
 const SIDE_MARGIN: f64 = 1e-6;
 
 /// Whether the crease of `pair`'s edge keeps one side at every sample [`crease_turns`] takes,
-/// read cheaply in f64 first (#27245): the face use normals from [`evaluate_binormal`] and the
-/// curve's derivative, at the same parameters. `true` only where every sample is decided past
+/// read cheaply in f64 first (#27245): each face's normal `S_u x S_v` from its own evaluator at
+/// its pcurve's point ([`surface_normal_at`]), turned the way [`evaluate_binormal`]'s face use
+/// normal runs, and the curve's derivative, at the same parameters. `true` only where every sample is decided past
 /// [`SIDE_MARGIN`]: the faces part by less than `open` (the sine of the smooth angle) there,
 /// so the sampler does not count it, or the sign of `(F_a x F_c) . H` is clear and the same as
 /// at every other such sample. The interval sampler would then find no change of sign and give
 /// no turn, so it is not run. Anything else (a sample near the threshold or near a sign
 /// change, a reading that fails, a blend whose net only approximates its surface) gives
-/// `false`, and the interval sampler decides as before. The face use normals from the
-/// evaluator are the uses' `F` scaled by positive factors (`Use::read_sign` sets the sign from
-/// the same evaluator), and `H` is the derivative of edge `e`'s curve times `W^2`, so the
+/// `false`, and the interval sampler decides as before. The normals so turned are the uses' `F`
+/// scaled by positive factors (`Use::read_sign` sets `F`'s sign from the same evaluator, and
+/// the net is the face's surface), and `H` is the derivative of edge `e`'s curve times `W^2`, so the
 /// signs agree.
 ///
 /// This is a floating-point filter in front of an exact computation, as in S. Fortune and
@@ -3505,13 +3545,58 @@ fn crease_keeps_its_side(
     breaks: &[f64],
     open: f64,
 ) -> Result<bool> {
-    // a blend's net approximates its surface to a margin, which the evaluator does not share
+    // A blend's or a ball patch's net approximates its surface, which the evaluator reads
+    // instead; every other kind with a net is the B-spline surface the net is made of
+    // ([`as_b_spline`]), so the evaluator reads the same surface as the sampler.
     if pair.a.definition.is_some() || pair.c.definition.is_some() {
         return Ok(false);
+    }
+    for eu in [pair.a.eu, pair.c.eu] {
+        let approximate = eu1::face(b, eu)
+            .ok()
+            .flatten()
+            .and_then(|f| b.face(f).ok())
+            .and_then(|f| f.surface.as_ref())
+            .is_none_or(|s| {
+                matches!(
+                    s.kind(),
+                    SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
+                )
+            });
+        if approximate {
+            return Ok(false);
+        }
     }
     let options = BinormalOptions::default();
     let mut since_poll = POLL_POINTS;
     let mut seen: Option<bool> = None;
+    // each use's way: the sign turning `S_u x S_v` into the face use normal
+    // [`evaluate_binormal`] gives (as `Use::read_sign` reads `F`'s), read once at the edge's
+    // middle and trusted only where the two agree closely
+    let Ok(ivl) = edge::interval(b, e) else {
+        return Ok(false);
+    };
+    let mid = 0.5 * (ivl.min() + ivl.max());
+    let mut ways = [0.0_f64; 2];
+    for (way, eu) in ways.iter_mut().zip([pair.a.eu, pair.c.eu]) {
+        let given = match evaluate_binormal(k, b, eu, mid, false, &options) {
+            Ok(at) => at.face_normal,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(_) => return Ok(false),
+        };
+        let own = match surface_normal_at(k, b, eu, mid) {
+            Ok(Some(n)) => n,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Ok(None) | Err(_) => return Ok(false),
+        };
+        let len = given.length() * own.length();
+        let cos = given.dot(own) / len;
+        if !(len > 0.0 && cos.abs() >= SAME_SURFACE_COS) {
+            return Ok(false);
+        }
+        *way = cos.signum();
+    }
+    let [way_a, way_c] = ways;
     // a reading that fails falls back to the sampler; a cancel stops
     macro_rules! read {
         ($e:expr) => {
@@ -3530,8 +3615,13 @@ fn crease_keeps_its_side(
                 reason = "a sample's place on a piece: j <= TURN_SAMPLES = 16"
             )]
             let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
-            let fa = read!(evaluate_binormal(k, b, pair.a.eu, t, false, &options)).face_normal;
-            let fc = read!(evaluate_binormal(k, b, pair.c.eu, t, false, &options)).face_normal;
+            let (Some(fa), Some(fc)) = (
+                read!(surface_normal_at(k, b, pair.a.eu, t)),
+                read!(surface_normal_at(k, b, pair.c.eu, t)),
+            ) else {
+                return Ok(false);
+            };
+            let (fa, fc) = (fa * way_a, fc * way_c);
             let p = fa.cross(fc);
             let (la, lc) = (fa.length(), fc.length());
             let lengths = la * lc;
@@ -3638,13 +3728,17 @@ mod tests {
                         let (fa, fc) = (pair.a.f(s).unwrap(), pair.c.f(s).unwrap());
                         let Some(h) = curve_h(&cn, s) else { continue };
                         let along = dot(cross(fa, fc), h).mid();
+                        // the pre-scan's own reading: the face's S_u x S_v, turned the way the
+                        // face use normal runs
                         let opts = BinormalOptions::default();
-                        let ga = evaluate_binormal(&k, &mut b, pair.a.eu, t, false, &opts)
-                            .unwrap()
-                            .face_normal;
-                        let gc = evaluate_binormal(&k, &mut b, pair.c.eu, t, false, &opts)
-                            .unwrap()
-                            .face_normal;
+                        let mut cheap_normal = |eu| {
+                            let given = evaluate_binormal(&k, &mut b, eu, t, false, &opts)
+                                .unwrap()
+                                .face_normal;
+                            let own = surface_normal_at(&k, &b, eu, t).unwrap().unwrap();
+                            own * given.dot(own).signum()
+                        };
+                        let (ga, gc) = (cheap_normal(pair.a.eu), cheap_normal(pair.c.eu));
                         let d = curve.evaluate(&k, t, 1, true, false).unwrap();
                         let cheap = ga.cross(gc).dot(d[1]);
                         let scale = ga.length() * gc.length() * d[1].length();
