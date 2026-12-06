@@ -65,7 +65,7 @@ The STEP reader reads its own surfaces of linear extrusion and of revolution, an
 10. Raises edge and vertex tolerances to the gaps the geometry measurably has.
 11. Orients an inconsistent closed solid shell by shared-edge parity: the two physical traversals of each shared edge must oppose. This determines relative face sides.
 12. Builds the regions and puts everything in the record's canonical order.
-13. Uses the kernel's volume enclosure to turn an inward outer shell outward and an outward cavity inward, then restores canonical order if it turned a shell. After parity repair, every shell's absolute side must be certified. With consistent sides, an inconclusive cavity keeps its orientation, and an inconclusive outer shell keeps the orientation of the whole body. For a solid without voids and with consistent sides, the check uses at most 16,384 enclosure cells even when its spline nets are small.
+13. Uses the kernel's volume enclosure to turn an inward outer shell outward and an outward cavity inward, then restores canonical order if it turned a shell. After parity repair, every shell's absolute side must be certified. With consistent sides, an inconclusive cavity keeps its orientation, and an inconclusive outer shell keeps the orientation of the whole body. For a body declared as a solid without voids and with consistent sides, the check uses at most 16,384 enclosure cells even when its spline nets are small.
 14. Checks the record's structure (`record_check::validate`) and its geometry against its topology (`record_check::agreement`).
 
 The result is a `Solid`: the record, each face's and edge's origin, whether it is a sheet, the notes on what was repaired, and the faces turned over.

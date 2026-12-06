@@ -245,8 +245,8 @@ impl SurfaceEval {
     }
 }
 
-/// Most control points in one direction of a net a required orientation check takes without
-/// a cell cap: the largest a record held before the cap rose to
+/// Most control points in one direction of a net eligible for an uncapped orientation check:
+/// the largest a record held before the cap rose to
 /// [`solidcore_record::brep::MAX_SPLINE_CONTROLS`]. A shell with a bigger net (a face's
 /// surface, an edge's curve or a pcurve) is checked within [`SHELL_SIGN_CELLS`].
 const SMALL_NET: usize = 4_096;
@@ -258,7 +258,8 @@ const SMALL_NET: usize = 4_096;
 /// evaluates every one before it refines any. A block whose top is one B-spline of 4,400 x 2
 /// control points starts with 27,000 cells, some 55 µs each (a `ci` build): 1.5 s, the
 /// import's other work taking as long again; one real assembly's four such faces took 1,300 s.
-/// If the estimate ([`sign_cells_estimate`]) exceeds the cap, skip the enclosure entirely.
+/// For a shell with a large net, skip the enclosure when the estimate ([`sign_cells_estimate`])
+/// exceeds the cap.
 const SHELL_SIGN_CELLS: usize = 1 << 14;
 
 /// Control points of a curve in one direction (0 for a curve that is not a spline).
@@ -500,7 +501,9 @@ fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_net
 
     let (big, estimate) = sign_cells_estimate(record, shell);
     let bounded = big || cap_small_nets;
-    if bounded && estimate > SHELL_SIGN_CELLS {
+    // Keep the precheck for large nets. The estimate counts all controls on a curve even
+    // when the edge uses a short interval, so use the actual cell count for small nets.
+    if big && estimate > SHELL_SIGN_CELLS {
         return Err(over_budget(big, estimate));
     }
     let mut kernel = solidcore::kernel::Kernel::default();
@@ -529,8 +532,13 @@ fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_net
 
 /// The refusal of a shell whose volume sign would cost more than [`SHELL_SIGN_CELLS`].
 fn over_budget(big: bool, estimate: usize) -> Error {
-    let net = if big { format!("a net past {SMALL_NET} control points, ") } else { String::new() };
-    format!("the shell's volume sign is not certified within its work budget ({net}some {estimate} enclosure cells)")
+    if big {
+        format!(
+            "the shell's volume sign is not certified within its work budget (a net past {SMALL_NET} control points, some {estimate} enclosure cells)"
+        )
+    } else {
+        format!("the shell's volume sign is not certified within its work budget of {SHELL_SIGN_CELLS} enclosure cells")
+    }
 }
 
 /// The exact NURBS forms of the analytic kinds ([`k::form`]), over records.
