@@ -3199,12 +3199,13 @@ fn rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
 
 /// A selected, hovered or dragged object with no marks of its own, such as a view that can't be
 /// drawn, shows its box in the accent colour instead, where it is or where the drag takes it
-/// (#25425). An object with marks shows only them.
+/// (#25425). An object with marks shows only them. An object whose group is there but empty, as a
+/// view that drew nothing has, counts as having no marks: its group alone doesn't hide its box.
 #[test]
 fn a_lit_object_with_no_marks_shows_its_box() {
     let line =
         Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }], closed: false, width_mm: 0.35, pattern: None };
-    let groups = vec![Group { object: 2, kind: ObjectKind::View, items: vec![line] }];
+    let groups = vec![Group { object: 2, kind: ObjectKind::View, items: vec![line] }, Group { object: 5, kind: ObjectKind::View, items: Vec::new() }];
     let scene = Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips: Vec::new() };
     let marks = Marks::of(&scene, 1, 0.01);
     let boxed = |object: u64, min: Vec2, max: Vec2| drawing_scene::SheetObject {
