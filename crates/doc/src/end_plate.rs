@@ -20,7 +20,7 @@ const TOL: f64 = 1e-6;
 
 #[cfg(test)]
 thread_local! {
-    /// How many plates [`plate_solid`] has built on this thread.
+    /// How many plates [`plate_solid`] has built (not given again) on this thread.
     static PLATE_SOLIDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -286,9 +286,91 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
 /// the member (z = 0, the Top a person reads) to the face away from it (z = `t`, the Bottom),
 /// with its edge chamfers (`ch[1]`, the field `top` shown as Bottom Chamfer, on the outline at
 /// z = t; `ch[2]`, the field `bottom` shown as Top Chamfer, at z = 0) and hole chamfers (`ch[3]`,
-/// `ch[4]` the same way). Refuses
-/// chamfers that are negative or add up to the plate's thickness or more.
+/// `ch[4]` the same way). Refuses chamfers that are negative or add up to the plate's thickness
+/// or more. The same numbers give the same solid, so one built lately for them is given again
+/// ([`PLATES_KEPT`]): an edit evaluates every connector after it again, and a hole tool or a
+/// symmetric plate's other hand often has a plate's numbers already.
 pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
+    let key = PlateKey::of(p, holes);
+    let kept = |plates: &mut Recent<PlateKey, Body>| plates.get(|k| *k == key);
+    if let Some(body) = kept(&mut PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
+        return Ok(body);
+    }
+    let body = build_plate_solid(p, holes)?;
+    PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, body.clone());
+    Ok(body)
+}
+
+/// The most plate solids [`plate_solid`] keeps.
+const PLATES_KEPT: usize = 64;
+
+static PLATES: std::sync::Mutex<Recent<PlateKey, Body>> = std::sync::Mutex::new(Recent::new(PLATES_KEPT));
+
+/// What a plate solid is built from: every number of the plate and its holes, exactly. In tests
+/// also the thread, so tests running side by side never see each other's plates (they count the
+/// plates built).
+#[derive(PartialEq)]
+struct PlateKey {
+    bits: Vec<u64>,
+    #[cfg(test)]
+    thread: std::thread::ThreadId,
+}
+
+impl PlateKey {
+    fn of(p: &PlateNums, holes: &[HoleAt]) -> PlateKey {
+        let mut bits: Vec<u64> = [p.x0, p.x1, p.y0, p.y1, p.t, p.hole, p.slot, p.limit].iter().chain(&p.ch).map(|v| v.to_bits()).collect();
+        for h in holes {
+            bits.extend([h.x.to_bits(), h.y.to_bits(), u64::from(h.vertical)]);
+        }
+        PlateKey {
+            bits,
+            #[cfg(test)]
+            thread: std::thread::current().id(),
+        }
+    }
+}
+
+/// A few values by key, the least lately used dropped past `cap`: what the Endplate Connector
+/// keeps between evaluations ([`plate_solid`], the mating wall scans). Looked up in order, so
+/// `cap` stays small.
+pub(crate) struct Recent<K, V> {
+    items: std::collections::VecDeque<(K, V)>,
+    cap: usize,
+}
+
+impl<K, V: Clone> Recent<K, V> {
+    pub(crate) const fn new(cap: usize) -> Recent<K, V> {
+        Recent { items: std::collections::VecDeque::new(), cap }
+    }
+
+    /// The value of the first key `is` takes, now the latest used.
+    pub(crate) fn get(&mut self, is: impl Fn(&K) -> bool) -> Option<V> {
+        let i = self.items.iter().position(|(k, _)| is(k))?;
+        let item = self.items.remove(i)?;
+        let value = item.1.clone();
+        self.items.push_back(item);
+        Some(value)
+    }
+
+    /// Keeps `value` for `key`, dropping the least lately used past the cap.
+    pub(crate) fn put(&mut self, key: K, value: V) {
+        if self.cap == 0 {
+            return;
+        }
+        while self.items.len() >= self.cap {
+            self.items.pop_front();
+        }
+        self.items.push_back((key, value));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+/// [`plate_solid`], built.
+fn build_plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
     #[cfg(test)]
     PLATE_SOLIDS.set(PLATE_SOLIDS.get() + 1);
     let invalid = DocError::Invalid;
@@ -1200,6 +1282,61 @@ pub(crate) mod tests {
         assert!(v < full - 1.0, "volume {v} not less than {full}");
     }
 
+    /// Whether `a` and `b` have the same faces, in the same order, with the same edges.
+    fn same_faces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+        a.face_count() == b.face_count()
+            && a.vertex_count() == b.vertex_count()
+            && (0..a.face_count()).all(|i| a.face_edge_polylines(i) == b.face_edge_polylines(i))
+    }
+
+    #[test]
+    fn plate_solids_are_built_once_per_numbers_and_again_when_they_change() {
+        let p = PlateNums { ch: [5.0, 1.0, 1.0, 0.5, 0.5], ..nums(20.0) };
+        let holes = [at(-30.0, 50.0, true), at(30.0, -50.0, false)];
+        PLATE_SOLIDS.set(0);
+        let first = plate_solid(&p, &holes).unwrap();
+        let again = plate_solid(&p, &holes).unwrap();
+        assert_eq!(PLATE_SOLIDS.get(), 1, "the same numbers are built once");
+        assert!(again.same_shape(&first));
+        // What is given again is what a fresh build gives.
+        let fresh = build_plate_solid(&p, &holes).unwrap();
+        assert!(!fresh.same_shape(&first));
+        assert!((volume(&fresh) - volume(&first)).abs() < 1e-9 * volume(&first));
+        assert!(same_faces(&fresh, &first));
+        // Any number changed is built: the thickness, a chamfer, a hole moved, one fewer or turned.
+        PLATE_SOLIDS.set(0);
+        let changed = [
+            (PlateNums { t: 14.0, ..p }, holes.to_vec()),
+            (PlateNums { ch: [5.0, 1.0, 1.5, 0.5, 0.5], ..p }, holes.to_vec()),
+            (p, vec![holes[0], at(30.0, -40.0, false)]),
+            (p, vec![holes[0]]),
+            (p, vec![holes[0], at(30.0, -50.0, true)]),
+        ];
+        for (n, h) in &changed {
+            let b = plate_solid(n, h).unwrap();
+            assert!(!b.same_shape(&first));
+            assert!(same_faces(&b, &build_plate_solid(n, h).unwrap()));
+        }
+        assert_eq!(PLATE_SOLIDS.get(), 2 * changed.len());
+    }
+
+    #[test]
+    fn recent_keeps_the_latest_used_and_drops_the_oldest_past_its_cap() {
+        let mut r: Recent<u32, &str> = Recent::new(2);
+        r.put(1, "a");
+        r.put(2, "b");
+        assert_eq!(r.get(|k| *k == 1), Some("a"));
+        // 2 is now the least lately used.
+        r.put(3, "c");
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.get(|k| *k == 2), None);
+        assert_eq!(r.get(|k| *k == 1), Some("a"));
+        assert_eq!(r.get(|k| *k == 3), Some("c"));
+        let mut none: Recent<u32, u32> = Recent::new(0);
+        none.put(1, 1);
+        assert_eq!(none.get(|_| true), None);
+    }
+
     #[test]
     fn chamfers_adding_past_the_thickness_are_refused() {
         let err = plate_solid(&square(6.0, 6.0), &[]).unwrap_err().to_string();
@@ -1503,8 +1640,10 @@ pub(crate) mod tests {
         let fid = doc.add_feature(kind, None).unwrap();
         PLATE_SOLIDS.set(0);
         let (_, st) = run(&doc, fid);
-        // Two ends, one of each hand: an end plate and a face plate each way, never one per end.
-        assert_eq!(PLATE_SOLIDS.get(), 4);
+        // Two ends, one of each hand: an end plate and a face plate, never one per end. Neither
+        // plate has holes and each is symmetric, so its other hand has its very numbers and is
+        // given again ([`plate_solid`]), not built.
+        assert_eq!(PLATE_SOLIDS.get(), 2);
         let t = bounds(&st, "T");
         assert!((t.min.x - 22.0).abs() < 1e-6 && (t.max.x - 578.0).abs() < 1e-6, "{t:?}");
         let (ep, fp) = (bounds(&st, "EP-1.1"), bounds(&st, "EP-1.1 FP"));
