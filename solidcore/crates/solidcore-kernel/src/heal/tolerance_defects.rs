@@ -89,7 +89,7 @@ pub const MAX_EDGES: usize = 1 << 20;
 /// How far a curve may lie from a face it bounds, as a share of its edge's tolerance: SMLib
 /// holds an edge's tolerance to at least twice that gap (`SmEdgeuse::SetUVTrimCurve` raises it
 /// to twice the gap it is given).
-const GAP_SHARE: f64 = 0.5;
+pub(super) const GAP_SHARE: f64 = 0.5;
 
 /// Why an edit was not made: the proof it needs was not found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -197,7 +197,7 @@ fn invalid(what: &'static str) -> SolidError {
     SolidError::invalid_input(OP, what)
 }
 
-fn curve_of(b: &Brep, e: EdgeId) -> Result<&Curve> {
+pub(super) fn curve_of(b: &Brep, e: EdgeId) -> Result<&Curve> {
     edge::curve(b, e)?.ok_or_else(|| invalid("an edge without a curve"))
 }
 
@@ -221,12 +221,12 @@ fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
 }
 
 /// `x <= bound`, false for a NaN.
-fn within(x: f64, bound: f64) -> bool {
+pub(super) fn within(x: f64, bound: f64) -> bool {
     x <= bound
 }
 
 /// `x > 0`, false for a NaN.
-fn positive(x: f64) -> bool {
+pub(super) fn positive(x: f64) -> bool {
     x > 0.0
 }
 
@@ -405,7 +405,7 @@ fn re_ended(k: &Kernel, b: &Brep, n: EdgeId, at_start: bool, p: Point3) -> Resul
 /// The certified gap of curve `c` (over its natural interval) to each face edge `n` bounds,
 /// each within [`GAP_SHARE`] of the edge's tolerance: `Err(face, bound)` for the first that is
 /// not.
-fn face_gaps(
+pub(super) fn face_gaps(
     k: &Kernel,
     b: &Brep,
     n: EdgeId,
@@ -523,7 +523,7 @@ fn certified_neighbours(
 /// The plane of `surface` over `domain` as an affine map: its point at the domain's lower
 /// corner and its two parameter derivatives; `None` for a surface that is not a plane, or
 /// whose points at the domain's corners are not that map's (to a relative 1e-12).
-fn plane_map(
+pub(super) fn plane_map(
     k: &Kernel,
     surface: &Surface,
     domain: &Extent2d,
@@ -557,7 +557,7 @@ fn plane_map(
 /// The trim of curve `c` on a plane given as an affine map ([`plane_map`]): its control points
 /// mapped into the plane's parameters, on its own knots and weights, so the trim's points are
 /// the curve's points projected onto the plane.
-fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Result<Option<Curve>> {
+pub(super) fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Result<Option<Curve>> {
     let Some(s) = b_spline_of(c) else {
         return Ok(None);
     };
@@ -990,7 +990,7 @@ pub fn collapse_coincident_two_edge_faces(
 
 /// How close the control points of a piece are for the check to call them one point
 /// (`SmBSplineCurve` test 15's pole tolerance).
-const PIECE_POLE_TOL: f64 = ZONE_TOL_3D / 10.0;
+pub(super) const PIECE_POLE_TOL: f64 = ZONE_TOL_3D / 10.0;
 
 /// The multiplicity of the knot at `index` in `u`, and the index of its last copy: the
 /// number of knots equal to it, and the index of the first of them plus that number less one.
@@ -1008,7 +1008,7 @@ fn multiplicity(u: &[f64], index: usize) -> (usize, usize) {
 /// knots grouped by value (`==`: `-0.0` and `0.0` one value, a NaN equal to none, so its count
 /// is 0 and its last copy its own index), each one's count and the first index of its group
 /// plus that count less one. Read with [`multiplicity_in`].
-fn multiplicities(u: &[f64]) -> Vec<(usize, usize)> {
+pub(super) fn multiplicities(u: &[f64]) -> Vec<(usize, usize)> {
     let mut sorted: Vec<(f64, usize)> = u.iter().copied().zip(0..).collect();
     // `total_cmp` puts the values `==` takes as one next to each other (-0.0 just before 0.0)
     sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -1031,7 +1031,7 @@ fn multiplicities(u: &[f64]) -> Vec<(usize, usize)> {
 }
 
 /// [`multiplicity`] of the knot at `index`, read from `table` ([`multiplicities`]).
-fn multiplicity_in(table: &[(usize, usize)], index: usize) -> (usize, usize) {
+pub(super) fn multiplicity_in(table: &[(usize, usize)], index: usize) -> (usize, usize) {
     table.get(index).copied().unwrap_or((0, index))
 }
 
@@ -1044,95 +1044,13 @@ fn multiplicity_in(table: &[(usize, usize)], index: usize) -> (usize, usize) {
 /// piece's first control point stays, so the next piece starts there; the knots after it move
 /// down by its length, so the parameter stays continuous. `None` when there is no such piece.
 fn cut_one_piece(nurb: &Nurbs, rational: bool) -> Result<Option<(Curve, f64)>> {
-    let (p, u, pw) = (nurb.degree(), nurb.knots(), nurb.cpts());
-    // one weight for every control point (a polynomial curve stored rational): the curve is
-    // the Euclidean points' polynomial combination, which the bound below reads
-    let w0 = pw
-        .first()
-        .map_or(1.0, |q| if q.w == NOW { 1.0 } else { q.w });
-    if p == 0 || !positive(w0) || (rational && pw.iter().any(|q| q.w != w0)) {
-        return Ok(None);
-    }
-    let point = |q: &CPoint| {
-        if q.w == NOW {
-            Point3::new(q.x, q.y, q.z)
-        } else {
-            Point3::new(q.x / q.w, q.y / q.w, q.z / q.w)
-        }
-    };
-    let end = u.len().saturating_sub(p + 1);
-    let table = multiplicities(u);
-    // knot runs: a piece runs from the last copy of one knot value to the next value
-    let mut i = p;
-    while i < end {
-        let (_, last_a) = multiplicity_in(&table, i);
-        let Some(next) = last_a.checked_add(1) else {
-            break;
-        };
-        if next > end {
-            break;
-        }
-        let (mult_b, last_b) = multiplicity_in(&table, next);
-        let (mult_a, _) = multiplicity_in(&table, i);
-        let interior = i > p && last_b < end;
-        // a Bézier piece between two C0 joints: CPs last_a - p ..= last_a
-        if interior && mult_a == p && mult_b == p {
-            let first = last_a - p;
-            let piece = pw.get(first..=last_a).unwrap_or(&[]);
-            let q0 = piece.first().map(point);
-            let mut tiny = q0.is_some();
-            if let Some(q0) = q0 {
-                for q in piece {
-                    tiny &= bounds::points(q0, point(q))? <= PIECE_POLE_TOL;
-                }
-            }
-            if let (true, Some(q0)) = (tiny, q0) {
-                let (Some(&a), Some(&b_)) = (u.get(last_a), u.get(next)) else {
-                    break;
-                };
-                // with one positive weight the piece lies in the convex hull of its control
-                // points, all within the largest of their distances from the first
-                let mut bound = 0.0_f64;
-                let mut size = 0.0_f64;
-                for q in piece {
-                    bound = bound.max(bounds::points(q0, point(q))?);
-                    let e = point(q);
-                    size = size.max(e.x.abs() + e.y.abs() + e.z.abs());
-                }
-                // a rational point is its homogeneous one divided by its weight, each
-                // coordinate rounded once (at most half an ulp of it): two such points are
-                // farther apart than their rounded copies by at most 2 eps of their sizes,
-                // which outward-rounding 4 eps covers
-                if rational {
-                    bound += 4.0 * f64::EPSILON * size;
-                }
-                let len = b_ - a;
-                let mut cpts: Vec<CPoint> = Vec::new();
-                for (j, q) in pw.iter().enumerate() {
-                    if j <= first || j > last_a {
-                        cpts.push(*q);
-                    }
-                }
-                let mut knots: Vec<f64> = Vec::new();
-                for (j, &t) in u.iter().enumerate() {
-                    if j >= next && j <= last_b {
-                        continue;
-                    }
-                    knots.push(if j > last_b { t - len } else { t });
-                }
-                let cut = Nurbs::new(cpts, p, knots)?;
-                let curve = Curve::from(BSplineCurve::from_nurb(cut, 3, false));
-                return Ok(Some((curve, bound)));
-            }
-        }
-        i = next;
-    }
-    Ok(None)
+    super::bspline_trims::cut_one_piece_in(nurb, rational, 3, None)
 }
 
-/// Cuts the pieces of no length out of each edge's B-spline curve ([`cut_one_piece`]) when
-/// the certified bound of what the cut moves is within the edge's tolerance, then makes the
-/// edge's trims again from the new curve. Run inside an edit.
+/// Cuts the pieces of no length out of each edge's B-spline curve ([`cut_one_piece`], plus
+/// non-C0 internal poles within tolerance) and cleans degenerate 2D UV trim curves when the
+/// certified bound is within tolerance, without growing any edge or vertex tolerance. Run inside
+/// an edit.
 ///
 /// # Errors
 ///
@@ -1166,7 +1084,21 @@ pub fn cut_degenerate_pieces(
             let CurveKind::BSpline(s) = t.kind() else {
                 break;
             };
-            let Some((c, bound)) = cut_one_piece(s.nurb_ref()?, s.is_rational()?)? else {
+            let step = if let Some(res) = cut_one_piece(s.nurb_ref()?, s.is_rational()?)? {
+                Some(res)
+            } else if super::bspline_trims::curve_has_pole(k, s, 3, None)? {
+                super::bspline_trims::clean_non_c0_internal_pole(
+                    k,
+                    s,
+                    (tol - moved).max(0.0),
+                    3,
+                    None,
+                    None,
+                )?
+            } else {
+                None
+            };
+            let Some((c, bound)) = step else {
                 break;
             };
             let total = crate::geom::certified::next_up(moved + bound);
@@ -1208,6 +1140,7 @@ pub fn cut_degenerate_pieces(
             any = true;
         }
     }
+    any |= super::bspline_trims::clean_degenerate_trims(k, b, healed)?;
     Ok(any)
 }
 
