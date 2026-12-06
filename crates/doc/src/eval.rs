@@ -29322,7 +29322,9 @@ impl PlacedBodies {
         };
         let mut fresh = ModelBody::new(name, body, b.feature);
         fresh.mesh_placement = placed_mesh::PlacedMesh::new(b, m).map(Arc::new);
-        fresh.measure_placement = placed_mesh::PlacedMeasure::new(b, &fresh.body, m).map(Arc::new);
+        // The identity places the body as it is, so its measure is the definition's, unmoved.
+        let measured_by = if crate::is_identity(m) { &crate::IDENTITY } else { m };
+        fresh.measure_placement = placed_mesh::PlacedMeasure::new(b, &fresh.body, measured_by).map(Arc::new);
         Ok(fresh)
     }
 

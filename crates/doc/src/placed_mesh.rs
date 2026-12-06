@@ -337,10 +337,12 @@ pub(super) struct PlacedMeasure {
 }
 
 impl PlacedMeasure {
-    /// `None` (the placement measures itself) for a motion that is not a proper rigid one, or a
-    /// definition that is itself measured from another's.
+    /// `None` (the placement measures itself) for a motion that is not a proper rigid one, a
+    /// definition that is itself measured from another's, or a mesh body: a mesh's measure is
+    /// not carried by a motion (an open mesh's centre is its box's, and its box keeps positions
+    /// no triangle uses, which its measure leaves out).
     pub(super) fn new(source: &ModelBody, placed: &Body, transform: &crate::Mat) -> Option<Self> {
-        if !proper_rigid(transform) || source.measure_placement.is_some() {
+        if !proper_rigid(transform) || source.measure_placement.is_some() || source.body.is_mesh() {
             return None;
         }
         Some(Self { source: source.body.clone(), measured: source.measured.clone(), placed: placed.clone(), transform: *transform })
