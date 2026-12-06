@@ -5,7 +5,7 @@ use serde_json::json;
 use solidcraft_engine::{
     doc::render_settings::RenderSettings,
     panels::{Direction, Flow},
-    render::job::Phase,
+    render::job::{JobId, Phase},
 };
 use solidcraft_theme::Tokens;
 
@@ -13,6 +13,44 @@ pub(super) const SIZE_PRESETS: [(&str, u32, u32); 3] = [("HD", 1280, 720), ("Ful
 
 pub(super) fn camera_modified(app: &SolveApp, name: &str) -> bool {
     app.session.doc.render.setups.get(name).is_some_and(|setup| setup.camera != app.cam)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ImageSource {
+    Completed(JobId),
+    Provisional,
+}
+
+pub(super) fn completed_shot_job(app: &SolveApp, shot: &str) -> Option<JobId> {
+    app.session.doc.render.setups.get(shot)?;
+    // Retention is oldest first. Never substitute either the global selection or
+    // an unrelated job after eviction; only consider explicit shot associations.
+    app.render_workspace
+        .view
+        .retained
+        .iter()
+        .rev()
+        .find(|image| image.shot.as_deref() == Some(shot) && app.session.render_job_handle(image.frame.job).is_ok())
+        .map(|image| image.frame.job)
+}
+
+fn image_source(app: &SolveApp, shot: &str) -> Option<ImageSource> {
+    completed_shot_job(app, shot)
+        .map(ImageSource::Completed)
+        .or_else(|| app.render_workspace.thumbnails.has_provisional(app.session.uid, shot).then_some(ImageSource::Provisional))
+}
+
+pub(super) fn shot_menu(app: &SolveApp, shot: &str, source: Option<ImageSource>) -> [ui_kit::Item; 2] {
+    let mut delete = ui_kit::Item::action("render.shot.remove", tr!(app, "ui.delete"), "delete");
+    delete.danger = true;
+    delete.aliases.push(format!("render:shots:delete:{shot}"));
+    let mut export = ui_kit::Item::action("render.export", tr!(app, "render.export_image_label"), "export");
+    export.enabled = source.is_some();
+    export.aliases.push(format!("render:shots:export:{shot}"));
+    if source == Some(ImageSource::Provisional) {
+        export.tip = Some(tr!(app, "render.shots_export_provisional").to_string());
+    }
+    [delete, export]
 }
 
 pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, inline: bool) {
@@ -47,6 +85,8 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
     let mut pause = None;
     let mut render_all = false;
     let mut visible = Vec::new();
+    let mut delete = None;
+    let mut export = None;
     let controls = |ui: &mut egui::Ui| {
         if inline {
             let response = ui_kit::strip_toggle(ui, true, solidcraft_ui_text::tr_label("Hide Shots strip"));
@@ -127,6 +167,14 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
             if response.clicked() {
                 chosen = Some(name.clone());
             }
+            let source = image_source(app, name);
+            if let Some(picked) = ui_kit::Menu::context_items(&response, &shot_menu(app, name, source)) {
+                match picked.id.as_str() {
+                    "render.shot.remove" => delete = Some(name.clone()),
+                    "render.export" => export = source.map(|source| (name.clone(), source)),
+                    _ => {}
+                }
+            }
         }
     };
     if !inline {
@@ -168,6 +216,15 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
     }
     if let Some(name) = chosen {
         super::switch_shot(app, name);
+    }
+    if let Some(name) = delete {
+        super::inspector::shot_row_action(app, name, "render.shot.remove");
+    }
+    if let Some((name, source)) = export {
+        match source {
+            ImageSource::Completed(job) => super::export_image(app, job, false),
+            ImageSource::Provisional => super::thumbnails::export_provisional(app, &name),
+        }
     }
     if let Some((width, height)) = size {
         app.render_workspace.view.draft.width = width;

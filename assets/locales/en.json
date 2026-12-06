@@ -6181,6 +6181,7 @@
   "render.shots_actions": "More render actions",
   "render.shots_camera_changed": "Camera changed since this shot was saved",
   "render.shots_name_help": "Enter a unique name for the current shot.",
+  "render.shots_export_provisional": "Exports the saved partial render, not a finished image.",
   "render.shots_new": "New Shot",
   "render.shots_no_result": "No render yet",
   "render.shots_render_all": "Render All",

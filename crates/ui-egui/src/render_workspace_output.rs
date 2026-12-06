@@ -169,6 +169,7 @@ fn perform_action(app: &mut SolveApp, action: PendingAction) -> Result<(), Strin
         }
         PendingAction::Remove(name) => {
             app.run("render.shot.remove", json!({"name":name,"expected_revision":app.session.revision}))?;
+            app.render_workspace.thumbnails.forget_shot(app.session.uid, &name);
             if name == app.render_workspace.view.name {
                 app.render_workspace.view.name = app.session.doc.render.setups.keys().next().cloned().unwrap_or_else(|| "Studio".into());
                 setups::load(app);

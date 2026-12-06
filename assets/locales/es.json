@@ -6171,6 +6171,7 @@
   "render.shots_actions": "Más acciones de render",
   "render.shots_camera_changed": "La cámara cambió desde que se guardó esta toma",
   "render.shots_name_help": "Escribe un nombre único para la toma actual.",
+  "render.shots_export_provisional": "Exporta el render parcial guardado, no una imagen final.",
   "render.shots_new": "Nueva toma",
   "render.shots_no_result": "Sin render aún",
   "render.shots_render_all": "Renderizar todas",

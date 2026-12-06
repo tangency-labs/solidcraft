@@ -8721,6 +8721,51 @@ fn render_results_batch_fixture() -> Harness {
 }
 
 #[test]
+fn shot_card_export_uses_the_named_completed_image_and_never_the_selected_global_result() {
+    use crate::picker_test_support::{Slot, save};
+    let mut h = render_results_batch_fixture();
+    let ctx = crate::fonts::test_context();
+    let mut shots = Vec::new();
+    for (name, shade) in [("Front", 20), ("Front", 40), ("Hero", 80)] {
+        let job = completed_preview(&mut h, [shade, 30, 60]);
+        h.app.render_workspace.view.job = Some(job);
+        h.app.render_workspace.view.job_shot = Some(name.into());
+        cache_render_images(&mut h.app, &ctx);
+        shots.push(job);
+    }
+    assert_eq!(h.app.render_workspace.view.completed, Some(shots[2]));
+    assert_eq!(shots::completed_shot_job(&h.app, "Front"), Some(shots[1]));
+    assert_eq!(shots::completed_shot_job(&h.app, "Top"), None);
+    assert_eq!(shots::completed_shot_job(&h.app, "Missing"), None);
+    let menu = shots::shot_menu(&h.app, "Top", None);
+    assert_eq!([menu[0].id.as_str(), menu[1].id.as_str()], ["render.shot.remove", "render.export"]);
+    assert!(menu[0].enabled && menu[0].danger && !menu[1].enabled);
+    let provisional = shots::shot_menu(&h.app, "Top", Some(shots::ImageSource::Provisional));
+    assert!(provisional[1].enabled && provisional[1].tip.is_some());
+
+    let slot: Slot = Default::default();
+    save(&mut h.app, &slot);
+    h.frames(3);
+    let active = h.app.render_workspace.view.name.clone();
+    h.step(&json!({"click":{"handle":"render:shots:setup:Front"},"button":"right"})).unwrap();
+    assert_eq!(h.app.render_workspace.view.name, active, "opening a menu must not activate its shot");
+    assert!(h.app.session.doc.render.setups.contains_key("Front"));
+    h.step(&json!({"click":{"handle":"render:shots:export:Front"}})).unwrap();
+    crate::file_picker::tick(&mut h.app, &ctx);
+    let path = h.dir.join("front-card.png");
+    *slot.borrow_mut() = Some(Some(path.to_string_lossy().into_owned()));
+    crate::file_picker::tick(&mut h.app, &ctx);
+    let frame = h.app.session.render_job_handle(shots[1]).unwrap().frame().unwrap().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), frame.png());
+    assert_eq!(h.app.render_workspace.view.completed, Some(shots[2]));
+
+    h.step(&json!({"click":{"handle":"render:shots:setup:Front"},"button":"right"})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:delete:Front"}})).unwrap();
+    assert!(h.app.render_workspace.view.inspector.pending.is_some(), "card deletion goes through the guarded confirmation");
+    assert!(h.app.session.doc.render.setups.contains_key("Front"), "clicking Delete alone must not change the document");
+}
+
+#[test]
 fn shots_overflow_render_all_uses_the_existing_batch_owner() {
     let mut h = render_results_batch_fixture();
     h.app.render_workspace.view.live_paused = true;
