@@ -28,7 +28,9 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
             other => return Err(format!("naming-corpus: unknown argument {other}")),
         }
     }
-    let kernel = kernel.filter(|k| !k.trim().is_empty()).ok_or("usage: cargo xtask naming-corpus --kernel NAME [--loopback-operations] [--strict] [--report FILE]")?;
+    let kernel = kernel
+        .filter(|k| !k.trim().is_empty())
+        .ok_or("usage: cargo xtask naming-corpus --kernel NAME [--loopback-operations] [--strict] [--report FILE]")?;
     let feature = feature(kernel).ok_or_else(|| format!("naming-corpus: no kernel {kernel} (loopback, probe)"))?;
     if operations && kernel != "loopback" {
         return Err("naming-corpus: --loopback-operations is for --kernel loopback".into());
