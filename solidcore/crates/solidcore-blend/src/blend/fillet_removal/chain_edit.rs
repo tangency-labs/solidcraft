@@ -490,7 +490,6 @@ fn trim_inside_domain(
         return Ok(None);
     };
     let dom = surface.natural_uv_domain_with_nurb(k)?;
-    let margin = TRIM_ROUNDING * (1.0 + dom.max_dimension());
     // only a closed direction wraps round past its domain's edge
     let (closed_u, _) = surface.is_closed(k, &dom, SurfParamType::U, None, false)?;
     let (closed_v, _) = surface.is_closed(k, &dom, SurfParamType::V, None, false)?;
@@ -501,6 +500,7 @@ fn trim_inside_domain(
         if !closed {
             return Some(0.0);
         }
+        let margin = TRIM_ROUNDING * (1.0 + (dhi - dlo).abs());
         let (low, high) = (lo < dlo + margin, hi > dhi - margin);
         match (low, high) {
             (false, false) => Some(0.0),

@@ -516,7 +516,7 @@ fn lens_plan(
     else {
         return Ok(None);
     };
-    let mut sections = Vec::with_capacity(planned.len());
+    let mut sections = Vec::new();
     for (face_id, [r0, r1], [e0, e1], cross) in &planned {
         let [start0, end0] = *e0;
         let [start1, _] = *e1;
