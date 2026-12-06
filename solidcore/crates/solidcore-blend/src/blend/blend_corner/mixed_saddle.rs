@@ -1,0 +1,797 @@
+//! Mixed-convexity valence-3 corners of constant-radius rounds at or past their fold radius,
+//! built in two passes.
+//!
+//! At a valence-3 vertex where all three straight edges between planar faces are rounded
+//! with constant radii, two edges share one convexity and the same radius `r` on a shared
+//! planar face `A`, and the third edge (`odd`, square to `A`) has the opposite convexity
+//! and radius `R` (a concave vertical corner meeting two convex top rounds, or a convex
+//! vertical boss corner meeting two concave floor rounds):
+//!
+//! The exact rolling-ball geometry of the corner is a ring torus of major radius `R + r`
+//! and minor radius `r` revolved about `odd`'s cylinder axis through the exterior turn
+//! `pi - 2*theta` (where `2*theta` is the interior wedge angle between the two walls).
+//! Below `R_fold = r * sin(theta) / (1 - sin(theta))`, that torus's rail on `A` stays
+//! inside `A` and the single pass already builds the exact torus, so this planner leaves
+//! those corners untouched. At or past `R_fold`, the rail reaches or passes the original
+//! sharp vertex over the material added (or removed) by `odd`'s round; single-pass
+//! `ConcaveNByN` cannot extend `A` past its unblended vertex and either fails at equality
+//! or replaces the arc with a non-monotonic cubic interpolant and a distorted Coons patch.
+//!
+//! Building `odd` first replaces the sharp vertex on `A` with the circular arc edge of
+//! radius `R`, tangent to both edges of the pair; building the remaining edges together
+//! with that new arc edge in the second pass rolls radius `r` smoothly around `odd`'s
+//! cylinder as the exact `Circle`-class torus.
+//!
+//! Upstream: none. No recursion: the arc walk is an explicit breadth-first search bounded
+//! by the body's edge count.
+
+use crate::blend::blend_corner::mixed::leaving;
+use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::curve::curve::CurveKind;
+use crate::error::topology::TopologyFailure;
+use crate::error::{EntityRef, Result, SolidError};
+use crate::geom::attribute::{ids, Attribute, AttributeHandlers, Behavior};
+use crate::kernel::Kernel;
+use crate::math::det;
+use crate::surface::surface::SurfaceKind;
+use crate::topology::face::p2 as face2;
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+
+const OP: &str = "blend::blend_corner::mixed_saddle";
+
+/// How to build a constant-radius round selection containing mixed valence-3 corners.
+pub enum MixedSaddlePlan {
+    /// No qualifying mixed valence-3 corner: use the single-pass construction.
+    NotApplicable,
+    /// Two passes: odd-convexity vertical edges first, then remaining edges plus the new
+    /// tangent arc edges linking each pair.
+    Passes(MixedSaddlePasses),
+}
+
+/// One qualifying mixed valence-3 corner (`pair` shares `shared_face` at radius `pair_radius`,
+/// meeting `odd_pick` of the opposite convexity).
+#[derive(Debug, Clone, Copy)]
+struct SaddleCorner {
+    vertex: VertexId,
+    odd_pick: usize,
+    pair_picks: [usize; 2],
+    pair_radius: f64,
+    setback_odd: f64,
+    shared_face: FaceId,
+}
+
+/// The two-pass plan for qualifying mixed valence-3 corners.
+pub struct MixedSaddlePasses {
+    /// Original pick indices that run in pass 1 (odd-convexity edges).
+    first: Vec<(usize, EdgeId, f64)>,
+    /// Original pick indices that run in pass 2 (all remaining picked edges).
+    second: Vec<(usize, EdgeId, f64)>,
+    /// Qualifying corners whose new arc edges join each pair in pass 2.
+    corners: Vec<SaddleCorner>,
+}
+
+/// Result of preparing pass 2 after pass 1 has modified `b`.
+pub struct MixedSaddleSecondPass {
+    /// Edges for pass 2 (surviving second-pass remnants followed by new corner arcs).
+    pub edges: Vec<EdgeId>,
+    /// Radius for each edge in `edges`.
+    pub sizes: Vec<f64>,
+    /// Original pick index for each edge in `edges`, or `None` for a new corner arc.
+    pub origin_pick: Vec<Option<usize>>,
+    /// Source pick index whose turn metadata each edge in `edges` inherits.
+    pub turn_pick: Vec<usize>,
+    /// Indices in the caller's original `picked` slice consumed whole by pass 1.
+    pub dropped_picks: Vec<usize>,
+}
+
+// Temporary kernel attributes below `ids::USER_1` (`-1..=-4` are used by ops, separate_ends
+// and crossing_ends).
+const SECOND_EDGE_ID: u64 = ids::USER_1 - 5;
+const SHARED_FACE_ID: u64 = ids::USER_1 - 6;
+
+#[derive(Debug, Clone, PartialEq)]
+struct SecondEdge(usize);
+
+impl AttributeHandlers for SecondEdge {}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SharedFace(Vec<usize>);
+
+impl AttributeHandlers for SharedFace {}
+
+fn reserve<T>(vec: &mut Vec<T>, count: usize) -> Result<()> {
+    vec.try_reserve_exact(count)
+        .map_err(|_| SolidError::topology(OP, TopologyFailure::AllocationFailed))
+}
+
+fn is_plane(b: &Brep, face: FaceId) -> Result<bool> {
+    Ok(matches!(
+        face2::surface(b, face)?.map(crate::surface::surface::Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    ))
+}
+
+fn is_straight_manifold(b: &Brep, e: EdgeId) -> Result<bool> {
+    Ok(edge::is_manifold(b, e)?
+        && matches!(
+            edge::curve(b, e)?.map(crate::curve::curve::Curve::kind),
+            Some(CurveKind::Line(_))
+        ))
+}
+
+fn edge_length(b: &Brep, e: EdgeId) -> Result<Option<f64>> {
+    let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+        return Ok(None);
+    };
+    if s == t {
+        return Ok(None);
+    }
+    let ps = b.vertex(s)?.point;
+    let pt = b.vertex(t)?.point;
+    Ok(Some(ps.distance(pt)))
+}
+
+fn planar_face_pair(b: &Brep, e: EdgeId) -> Result<Option<[FaceId; 2]>> {
+    let faces = edge::faces(b, e, None)?;
+    let &[a, z] = faces.as_slice() else {
+        return Ok(None);
+    };
+    if a == z || !is_plane(b, a)? || !is_plane(b, z)? {
+        return Ok(None);
+    }
+    Ok(Some([a, z]))
+}
+
+fn shared_face_of(f1: [FaceId; 2], f2: [FaceId; 2]) -> Option<(FaceId, FaceId, FaceId)> {
+    let [a0, a1] = f1;
+    let [b0, b1] = f2;
+    if a0 == b0 && a1 != b1 {
+        Some((a0, a1, b1))
+    } else if a0 == b1 && a1 != b0 {
+        Some((a0, a1, b0))
+    } else if a1 == b0 && a0 != b1 {
+        Some((a1, a0, b1))
+    } else if a1 == b1 && a0 != b0 {
+        Some((a1, a0, b0))
+    } else {
+        None
+    }
+}
+
+// Avoid `f64::clamp`, which `scripts/ci/check_panic_sites.py` tracks as a panic site.
+#[allow(clippy::manual_clamp)]
+fn clamp_unit(x: f64) -> f64 {
+    if x < -1.0 {
+        -1.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+/// Plan two passes for a constant-radius round selection containing qualifying mixed-convexity
+/// valence-3 corners between planes.
+///
+/// # Errors
+/// Cancellation, allocation or topology/geometry query errors on `b`.
+pub fn mixed_saddle_plan(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+) -> Result<MixedSaddlePlan> {
+    if picked.len() != sizes.len() || picked.len() < 3 {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    }
+
+    // Gather all unique endpoint vertices of picked edges in deterministic order.
+    let mut vertices = Vec::new();
+    for &e in picked {
+        k.check_cancelled(OP)?;
+        let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+            continue;
+        };
+        if !vertices.contains(&s) {
+            vertices.push(s);
+        }
+        if !vertices.contains(&t) {
+            vertices.push(t);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for v in vertices {
+        k.check_cancelled(OP)?;
+        let incident = vertex::edges(b, v, None)?;
+        let &[e0, e1, e2] = incident.as_slice() else {
+            continue;
+        };
+        if e0 == e1 || e1 == e2 || e0 == e2 {
+            continue;
+        }
+        let (Some(i0), Some(i1), Some(i2)) = (
+            picked.iter().position(|&e| e == e0),
+            picked.iter().position(|&e| e == e1),
+            picked.iter().position(|&e| e == e2),
+        ) else {
+            continue;
+        };
+        let triple = [(i0, e0), (i1, e1), (i2, e2)];
+        let mut radii = [0.0_f64; 3];
+        let mut face_pairs = [[FaceId::from_index(0); 2]; 3];
+        let mut valid_triple = true;
+        for (slot, &(idx, e)) in triple.iter().enumerate() {
+            let Some(&rad) = sizes.get(idx) else {
+                valid_triple = false;
+                break;
+            };
+            if !(rad.is_finite() && rad > 0.0 && is_straight_manifold(b, e)?) {
+                valid_triple = false;
+                break;
+            }
+            let Some(fp) = planar_face_pair(b, e)? else {
+                valid_triple = false;
+                break;
+            };
+            if let (Some(r_dst), Some(f_dst)) = (radii.get_mut(slot), face_pairs.get_mut(slot)) {
+                *r_dst = rad;
+                *f_dst = fp;
+            }
+        }
+        if !valid_triple {
+            continue;
+        }
+
+        let concave = [
+            is_concave_edge(k, b, e0)?,
+            is_concave_edge(k, b, e1)?,
+            is_concave_edge(k, b, e2)?,
+        ];
+        let concave_count = concave.iter().filter(|&&c| c).count();
+        if concave_count != 1 && concave_count != 2 {
+            continue;
+        }
+        let odd_is_concave = concave_count == 1;
+        let Some(odd_slot) = concave.iter().position(|&c| c == odd_is_concave) else {
+            continue;
+        };
+        let [p0, p1] = match odd_slot {
+            0 => [1usize, 2],
+            1 => [0, 2],
+            _ => [0, 1],
+        };
+        let (
+            Some(&(odd_pick, odd_edge)),
+            Some(&(pa_pick, pa_edge)),
+            Some(&(pb_pick, pb_edge)),
+            Some(&r_odd),
+            Some(&r_a),
+            Some(&r_b),
+            Some(&f_odd),
+            Some(&f_a),
+            Some(&f_b),
+        ) = (
+            triple.get(odd_slot),
+            triple.get(p0),
+            triple.get(p1),
+            radii.get(odd_slot),
+            radii.get(p0),
+            radii.get(p1),
+            face_pairs.get(odd_slot),
+            face_pairs.get(p0),
+            face_pairs.get(p1),
+        )
+        else {
+            continue;
+        };
+
+        // The two same-convexity rounds must share one constant radius so the saddle torus
+        // between them is a single constant-radius round along the pass-1 arc.
+        if (r_a - r_b).abs() > 1e-12 * r_a.max(1.0) {
+            continue;
+        }
+        let Some((shared_face, wall_a, wall_b)) = shared_face_of(f_a, f_b) else {
+            continue;
+        };
+        if !((f_odd == [wall_a, wall_b]) || (f_odd == [wall_b, wall_a])) {
+            continue;
+        }
+
+        let dir_odd = leaving(k, b, odd_edge, v, OP)?;
+        let dir_a = leaving(k, b, pa_edge, v, OP)?;
+        let dir_b = leaving(k, b, pb_edge, v, OP)?;
+        // `odd` must stand square to `shared_face` so pass 1's cylinder meets `shared_face`
+        // in an exact circular arc perpendicular to `odd`.
+        if dir_odd.dot(dir_a).abs() > 1e-6 || dir_odd.dot(dir_b).abs() > 1e-6 {
+            continue;
+        }
+
+        let cos_2theta = clamp_unit(dir_a.dot(dir_b));
+        let half_angle = 0.5 * det::acos(cos_2theta);
+        let sin_theta = det::sin(half_angle);
+        let cos_theta = det::cos(half_angle);
+        if sin_theta <= 1e-4 || cos_theta <= 1e-4 {
+            continue;
+        }
+        // Below the fold the single pass already builds the exact torus inside `A`: leave it alone.
+        let r_fold = r_a * sin_theta / (1.0 - sin_theta);
+        if r_odd < r_fold * (1.0 - 1e-6) {
+            continue;
+        }
+        let setback_odd = r_odd * (cos_theta / sin_theta);
+        let (Some(len_a), Some(len_b)) = (edge_length(b, pa_edge)?, edge_length(b, pb_edge)?)
+        else {
+            continue;
+        };
+        // Require both pair edges to retain positive length past `odd`'s setback so pass 1
+        // leaves remnants joining the new arc edge on `shared_face`.
+        let tol = b.tolerance().max(1e-7);
+        if setback_odd + 10.0 * tol >= len_a || setback_odd + 10.0 * tol >= len_b {
+            continue;
+        }
+
+        candidates.push(SaddleCorner {
+            vertex: v,
+            odd_pick,
+            pair_picks: [pa_pick, pb_pick],
+            pair_radius: r_a,
+            setback_odd,
+            shared_face,
+        });
+    }
+
+    if candidates.is_empty() {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    }
+
+    // Filter candidate `odd` edges: every endpoint of an `odd` edge must either be a
+    // qualifying `SaddleCorner` for that `odd` edge or carry no other picked edges, and no
+    // `odd` edge may also appear in another corner's `pair_picks`.
+    let mut active_odd = vec![false; picked.len()];
+    for c in &candidates {
+        if let Some(slot) = active_odd.get_mut(c.odd_pick) {
+            *slot = true;
+        }
+    }
+    for (idx, &e) in picked.iter().enumerate() {
+        if !active_odd.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? else {
+            if let Some(slot) = active_odd.get_mut(idx) {
+                *slot = false;
+            }
+            continue;
+        };
+        let mut ok = true;
+        for v_end in [v0, v1] {
+            let is_saddle_end = candidates
+                .iter()
+                .any(|c| c.odd_pick == idx && c.vertex == v_end);
+            if is_saddle_end {
+                continue;
+            }
+            // Non-saddle end must not share the vertex with any other picked edge.
+            let inc = vertex::edges(b, v_end, None)?;
+            if inc
+                .iter()
+                .any(|&other| other != e && picked.contains(&other))
+            {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            if let Some(slot) = active_odd.get_mut(idx) {
+                *slot = false;
+            }
+        }
+    }
+    // Keep only corners whose odd edge survived and whose pair edges are not themselves
+    // scheduled for pass 1.
+    let mut corners: Vec<SaddleCorner> = candidates
+        .into_iter()
+        .filter(|c| {
+            let [p0, p1] = c.pair_picks;
+            active_odd.get(c.odd_pick).copied().unwrap_or(false)
+                && !active_odd.get(p0).copied().unwrap_or(false)
+                && !active_odd.get(p1).copied().unwrap_or(false)
+        })
+        .collect();
+    if corners.is_empty() {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    }
+
+    // If a pair edge runs between two surviving saddle corners, ensure the sum of pass-1
+    // setbacks at both ends still leaves a positive surviving remnant for pass 2.
+    let tol = b.tolerance().max(1e-7);
+    let mut used_setback = vec![0.0_f64; picked.len()];
+    for c in &corners {
+        for p in c.pair_picks {
+            if let Some(sum) = used_setback.get_mut(p) {
+                *sum += c.setback_odd;
+            }
+        }
+    }
+    let mut crowded = vec![false; picked.len()];
+    for (idx, (&e, &sum)) in picked.iter().zip(&used_setback).enumerate() {
+        if sum <= 0.0 {
+            continue;
+        }
+        let fits = edge_length(b, e)?.is_some_and(|len| sum + 10.0 * tol < len);
+        if !fits {
+            if let Some(flag) = crowded.get_mut(idx) {
+                *flag = true;
+            }
+        }
+    }
+    if crowded.iter().any(|&c| c) {
+        let mut drop_odd = vec![false; picked.len()];
+        for c in &corners {
+            let [p0, p1] = c.pair_picks;
+            if crowded.get(p0).copied().unwrap_or(false)
+                || crowded.get(p1).copied().unwrap_or(false)
+            {
+                if let Some(flag) = drop_odd.get_mut(c.odd_pick) {
+                    *flag = true;
+                }
+            }
+        }
+        corners.retain(|c| !drop_odd.get(c.odd_pick).copied().unwrap_or(false));
+    }
+    if corners.is_empty() {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    }
+
+    let mut in_first = vec![false; picked.len()];
+    for c in &corners {
+        if let Some(slot) = in_first.get_mut(c.odd_pick) {
+            *slot = true;
+        }
+    }
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    reserve(&mut first, picked.len())?;
+    reserve(&mut second, picked.len())?;
+    for (i, (&e, &s)) in picked.iter().zip(sizes).enumerate() {
+        if in_first.get(i).copied().unwrap_or(false) {
+            first.push((i, e, s));
+        } else {
+            second.push((i, e, s));
+        }
+    }
+    if first.is_empty() || second.is_empty() {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    }
+
+    Ok(MixedSaddlePlan::Passes(MixedSaddlePasses {
+        first,
+        second,
+        corners,
+    }))
+}
+
+/// Find the chain of edges in `b` connecting any vertex in `starts` to any vertex in `targets`,
+/// stepping only along edges not in `blocked` that lie between one face in `made_faces` and
+/// one face in `shared_faces`.
+fn find_arc_chain(
+    k: &Kernel,
+    b: &Brep,
+    starts: &[VertexId],
+    targets: &[VertexId],
+    made_faces: &[FaceId],
+    shared_faces: &[FaceId],
+    blocked: &[EdgeId],
+) -> Result<Vec<EdgeId>> {
+    // Gather all candidate arc edges between `made_faces` and `shared_faces`.
+    let mut arc_edges = Vec::new();
+    for &e in b.edge_list() {
+        k.check_cancelled(OP)?;
+        if blocked.contains(&e) {
+            continue;
+        }
+        let faces = edge::faces(b, e, None)?;
+        let &[f0, f1] = faces.as_slice() else {
+            continue;
+        };
+        let on_boundary = (made_faces.contains(&f0) && shared_faces.contains(&f1))
+            || (made_faces.contains(&f1) && shared_faces.contains(&f0));
+        if !on_boundary {
+            continue;
+        }
+        let (Some(u), Some(v)) = edge::start_end_vertices(b, e)? else {
+            continue;
+        };
+        if u != v {
+            arc_edges.push((e, u, v));
+        }
+    }
+
+    // Direct single-edge arc (the standard case).
+    for &(e, u, v) in &arc_edges {
+        if (starts.contains(&u) && targets.contains(&v))
+            || (starts.contains(&v) && targets.contains(&u))
+        {
+            return Ok(vec![e]);
+        }
+    }
+
+    // Multi-segment arc (e.g., split by a cylinder seam): BFS over `arc_edges`.
+    let mut visited: Vec<VertexId> = Vec::new();
+    let mut parent: Vec<Option<(usize, EdgeId)>> = Vec::new();
+    for &s in starts {
+        if !visited.contains(&s) {
+            visited.push(s);
+            parent.push(None);
+        }
+    }
+    let mut head = 0usize;
+    let mut goal_node = None;
+    let limit = arc_edges
+        .len()
+        .saturating_add(visited.len())
+        .saturating_add(1);
+    while head < visited.len() && head < limit {
+        k.check_cancelled(OP)?;
+        let Some(&cur) = visited.get(head) else {
+            break;
+        };
+        if targets.contains(&cur) && parent.get(head).copied().flatten().is_some() {
+            goal_node = Some(head);
+            break;
+        }
+        for &(e, u, v) in &arc_edges {
+            let next = if u == cur {
+                v
+            } else if v == cur {
+                u
+            } else {
+                continue;
+            };
+            if !visited.contains(&next) {
+                visited.push(next);
+                parent.push(Some((head, e)));
+            }
+        }
+        head += 1;
+    }
+
+    let Some(mut node) = goal_node else {
+        return Ok(Vec::new());
+    };
+    let mut path = Vec::new();
+    let mut steps = 0usize;
+    while let Some((prev, e)) = parent.get(node).copied().flatten() {
+        path.push(e);
+        node = prev;
+        steps += 1;
+        if steps > limit {
+            return Ok(Vec::new());
+        }
+    }
+    path.reverse();
+    Ok(path)
+}
+
+impl MixedSaddlePasses {
+    /// Pass 1 edges and their radii.
+    #[must_use]
+    pub fn first_pass(&self) -> (Vec<EdgeId>, Vec<f64>) {
+        let mut edges = Vec::new();
+        let mut sizes = Vec::new();
+        for &(_, e, s) in &self.first {
+            edges.push(e);
+            sizes.push(s);
+        }
+        (edges, sizes)
+    }
+
+    /// Tag second-pass edges and shared faces on `b` before running pass 1.
+    ///
+    /// # Errors
+    /// Cancellation or attribute attachment errors on `b`.
+    pub fn tag_before_first(&self, k: &Kernel, b: &mut Brep) -> Result<()> {
+        for &(pick_idx, e, _) in &self.second {
+            k.check_cancelled(OP)?;
+            b.add_attribute(
+                EntityRef::Edge(e),
+                Attribute::application(SECOND_EDGE_ID, Behavior::Copy, SecondEdge(pick_idx)),
+            )?;
+        }
+        let mut face_groups: Vec<(FaceId, Vec<usize>)> = Vec::new();
+        for (ci, c) in self.corners.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            if let Some((_, corners_on_face)) =
+                face_groups.iter_mut().find(|(f, _)| *f == c.shared_face)
+            {
+                corners_on_face.push(ci);
+            } else {
+                face_groups.push((c.shared_face, vec![ci]));
+            }
+        }
+        for (face, corner_indices) in face_groups {
+            k.check_cancelled(OP)?;
+            b.add_attribute(
+                EntityRef::Face(face),
+                Attribute::application(SHARED_FACE_ID, Behavior::Copy, SharedFace(corner_indices)),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Strip temporary tags after pass 1 and assemble pass 2's edges, radii, provenance
+    /// mapping, and newly created corner arc edges. Returns `Ok(None)` if a corner's pass-1
+    /// arc chain could not be located on its shared face.
+    ///
+    /// # Errors
+    /// Cancellation, allocation, attribute removal, or topology query errors on `b`.
+    pub fn prepare_second_pass(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        first_made_faces: &[FaceId],
+    ) -> Result<Option<MixedSaddleSecondPass>> {
+        let mut tagged_edges = Vec::new();
+        for &e in b.edge_list() {
+            k.check_cancelled(OP)?;
+            for (handle, attr) in b.entity_attributes(EntityRef::Edge(e)) {
+                if attr.attribute_id() != SECOND_EDGE_ID {
+                    continue;
+                }
+                if let Some(SecondEdge(pick_idx)) = attr.application_value::<SecondEdge>() {
+                    tagged_edges.push((e, handle, *pick_idx));
+                }
+            }
+        }
+        let mut tagged_faces = Vec::new();
+        for &f in b.face_list() {
+            k.check_cancelled(OP)?;
+            for (handle, attr) in b.entity_attributes(EntityRef::Face(f)) {
+                if attr.attribute_id() != SHARED_FACE_ID {
+                    continue;
+                }
+                if let Some(SharedFace(corner_indices)) = attr.application_value::<SharedFace>() {
+                    tagged_faces.push((f, handle, corner_indices.clone()));
+                }
+            }
+        }
+
+        let mut shared_faces_for: Vec<Vec<FaceId>> = vec![Vec::new(); self.corners.len()];
+        for (f, handle, corner_indices) in tagged_faces {
+            b.remove_attribute(EntityRef::Face(f), handle)?;
+            for ci in corner_indices {
+                if let Some(slot) = shared_faces_for.get_mut(ci) {
+                    if !slot.contains(&f) {
+                        slot.push(f);
+                    }
+                }
+            }
+        }
+
+        // Remove edge tags and group surviving remnants by their position in `self.second`.
+        let mut remnants: Vec<Vec<EdgeId>> = vec![Vec::new(); self.second.len()];
+        for (e, handle, pick_idx) in tagged_edges {
+            b.remove_attribute(EntityRef::Edge(e), handle)?;
+            if let Some(pos) = self.second.iter().position(|&(p, _, _)| p == pick_idx) {
+                if let Some(slot) = remnants.get_mut(pos) {
+                    if !slot.contains(&e) {
+                        slot.push(e);
+                    }
+                }
+            }
+        }
+
+        let mut edges = Vec::new();
+        let mut sizes = Vec::new();
+        let mut origin_pick = Vec::new();
+        let mut turn_pick = Vec::new();
+        let mut dropped_picks = Vec::new();
+        for (pos, &(pick_idx, _, size)) in self.second.iter().enumerate() {
+            let list = remnants.get(pos).map(Vec::as_slice).unwrap_or_default();
+            if list.is_empty() {
+                dropped_picks.push(pick_idx);
+                continue;
+            }
+            for &e in list {
+                if !edges.contains(&e) {
+                    edges.push(e);
+                    sizes.push(size);
+                    origin_pick.push(Some(pick_idx));
+                    turn_pick.push(pick_idx);
+                }
+            }
+        }
+
+        // For each qualifying corner, locate the new arc edge(s) on its shared face(s) joining
+        // the surviving remnants of `pair_picks[0]` and `pair_picks[1]`.
+        let vertices_of_pick = |b: &Brep, pick_idx: usize| -> Result<Vec<VertexId>> {
+            let mut vs = Vec::new();
+            let Some(pos) = self.second.iter().position(|&(p, _, _)| p == pick_idx) else {
+                return Ok(vs);
+            };
+            let list = remnants.get(pos).map(Vec::as_slice).unwrap_or_default();
+            for &e in list {
+                let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+                    continue;
+                };
+                if !vs.contains(&s) {
+                    vs.push(s);
+                }
+                if !vs.contains(&t) {
+                    vs.push(t);
+                }
+            }
+            Ok(vs)
+        };
+
+        for (ci, c) in self.corners.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let [p0, p1] = c.pair_picks;
+            let va = vertices_of_pick(b, p0)?;
+            let vb = vertices_of_pick(b, p1)?;
+            let shared_faces = shared_faces_for
+                .get(ci)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let arc = find_arc_chain(k, b, &va, &vb, first_made_faces, shared_faces, &edges)?;
+            if arc.is_empty() {
+                return Ok(None);
+            }
+            for e in arc {
+                if !edges.contains(&e) {
+                    edges.push(e);
+                    sizes.push(c.pair_radius);
+                    origin_pick.push(None);
+                    turn_pick.push(p0);
+                }
+            }
+        }
+
+        Ok(Some(MixedSaddleSecondPass {
+            edges,
+            sizes,
+            origin_pick,
+            turn_pick,
+            dropped_picks,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mixed_saddle_plan, MixedSaddlePlan};
+    use crate::kernel::{Kernel, KernelOptions};
+    use crate::math::Point3;
+    use crate::primitive::api_primitives::create_box;
+    use crate::topology::edge;
+
+    #[test]
+    fn all_convex_box_corner_is_not_applicable() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let v0 = b.vertex_list()[0];
+        let inc = crate::topology::vertex::edges(&b, v0, None).unwrap();
+        assert_eq!(inc.len(), 3);
+        let plan = mixed_saddle_plan(&k, &mut b, &inc, &[2.0, 2.0, 2.0]).unwrap();
+        assert!(matches!(plan, MixedSaddlePlan::NotApplicable));
+    }
+
+    #[test]
+    fn fewer_than_three_edges_or_mismatched_sizes_is_not_applicable() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let edges = b.edge_list().to_vec();
+        let two = [edges[0], edges[1]];
+        assert!(matches!(
+            mixed_saddle_plan(&k, &mut b, &two, &[1.0, 1.0]).unwrap(),
+            MixedSaddlePlan::NotApplicable
+        ));
+        let three = [edges[0], edges[1], edges[2]];
+        assert!(matches!(
+            mixed_saddle_plan(&k, &mut b, &three, &[1.0, 1.0]).unwrap(),
+            MixedSaddlePlan::NotApplicable
+        ));
+        assert!(edge::start_end_vertices(&b, edges[0]).unwrap().0.is_some());
+    }
+}

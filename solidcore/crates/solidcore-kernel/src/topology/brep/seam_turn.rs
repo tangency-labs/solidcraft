@@ -158,12 +158,59 @@ fn join_at(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, ends: &[Vertex
             Some(*z),
             k.tolerances.ang_tol_deg,
         )?;
-        if !g1 || at_a_pole(k, b, v, &fa)? {
+        if !g1 || at_a_pole(k, b, v, &fa)? || crease_closes_at(k, b, v, &fa, [*a, *z])? {
             continue;
         }
         p5::delete_topological_vertex_joining(k, b, true, Some(v), None, Some(&mut *env))?;
     }
     Ok(())
+}
+
+/// Not upstream: whether the two `faces` touch at vertex `v` (their normals there within the
+/// kernel's angular tolerance of one line) while the `edges` between them through `v` are
+/// creases, not smooth edges: two tubes mitred are tangent where the mitre's ellipse crosses
+/// the plane of their axes, its convex half meeting its concave half there. The vertex stays:
+/// the two halves are two edges, each a blend takes on its own, though their curves run on
+/// into each other. A smooth edge (faces tangent all along it, a round's side split by a seam)
+/// is joined as before. No where a normal cannot be found.
+fn crease_closes_at(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    faces: &[FaceId],
+    edges: [EdgeId; 2],
+) -> Result<bool> {
+    let [f0, f1] = *faces else {
+        return Ok(false);
+    };
+    let mut normals = Vec::with_capacity(2);
+    for f in [f0, f1] {
+        let Some(vu) = vertex::vertexuse_of_face(b, v, Some(f))? else {
+            return Ok(false);
+        };
+        let uv = crate::topology::vertexuse::compute_uv_point(k, b, vu, true)?;
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        let (_, su, sv) = surface.evaluate_1st_derivatives(k, uv, true, true)?;
+        let Ok(n) = su.cross(sv).unitize() else {
+            return Ok(false);
+        };
+        normals.push(n);
+    }
+    let [n0, n1] = normals.as_slice() else {
+        return Ok(false);
+    };
+    let sine = det::sin(k.tolerances.ang_tol_deg.to_radians());
+    if n0.cross(*n1).length() > sine {
+        return Ok(false);
+    }
+    for e in edges {
+        if edge::is_tangent_edge(k, b, e, k.tolerances.ang_tol_deg, false)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Not upstream: whether vertex `v` lies on a pole of the surface of one of `faces`. A face's

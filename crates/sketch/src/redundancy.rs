@@ -40,7 +40,8 @@ pub(super) fn block_constraint(b: &Block) -> Option<usize> {
         | Block::Frame { .. }
         | Block::FrameLength { .. }
         | Block::FrameRadius { .. }
-        | Block::Carried(_) => None,
+        | Block::Carried(_)
+        | Block::Offset(_) => None,
     }
 }
 
@@ -228,7 +229,7 @@ pub fn kind_residual(sk: &Sketch, k: &crate::ConstraintKind) -> f64 {
     let fixed =
         Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
     let on_curve = points_on_curves(sk);
-    let b = match super::touch_point(sk, k, &on_curve) {
+    let b = match super::touch_point(sk, k, &on_curve, &mut None) {
         Some(p) => Block::TangentAt(ci, k, p),
         None => Block::User(ci, k),
     };

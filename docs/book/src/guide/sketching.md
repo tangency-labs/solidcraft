@@ -440,6 +440,13 @@ requires breaking its association first. Open, nonconvex and mixed free-form cha
 their existing behavior. Break Offset Association freezes the current boundary, including
 private arc centres and construction flags, for independent editing.
 
+An offset's distance dimension can be made driven, as any other dimension
+(`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
+distance for the whole offset, and other constraints set that distance: a dimension to
+another line, or a tangency. The dimension shows the distance they set. This works for
+offsets of lines, arcs and circles. A rounded convex outline whose corners can retire, and an
+offset of a spline, ellipse or conic, keep a driving distance.
+
 Offsets of smooth ellipses, conics and splines follow their source after dimension changes,
 dragging and reopening a design. Their stored cubic spline has a whole-span normal-distance
 error bound of 0.002 mm. Singular tangents, curvature cusps, possible self-intersections and
