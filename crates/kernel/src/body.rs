@@ -1949,6 +1949,26 @@ impl Body {
         }
     }
 
+    /// [`Body::ops_body`] for a look that need not keep the form: the form the body holds, or one
+    /// made from the record for the caller alone and let go with it, so a body asked once (a
+    /// boolean's result looked over for creases that turn) still holds the record alone until a
+    /// use asks for a form (#19629). None where [`Body::ops_body`] gives none, or the record is
+    /// not converted now.
+    pub(crate) fn ops_body_unkept(&self) -> Option<OpsForm> {
+        if let Some(own) = self.own() {
+            return own.ops_body_unkept();
+        }
+        if self.is_mesh() || self.ops.refusal().is_some() {
+            return None;
+        }
+        if let Some(form) = self.ops.get() {
+            return Some(form);
+        }
+        solidcraft_smlib::start();
+        let fast = self.unchecked_faces();
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)).ok().map(std::sync::Arc::new)
+    }
+
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
     pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
         if self.is_mesh() {
@@ -2742,6 +2762,116 @@ impl Body {
             }
         }
         Ok((self.exact_bounds()?, true))
+    }
+
+    /// Whether [`Body::exact_bounds`] has a populated tight bounding box cache entry.
+    #[doc(hidden)]
+    pub fn has_cached_exact_bounds(&self) -> bool {
+        self.bounds.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    /// Whether [`crate::measure_mass`] has a populated SMLib mass-properties cache entry.
+    #[doc(hidden)]
+    pub fn has_cached_mass(&self) -> bool {
+        self.mass.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    /// Cached SMLib mass properties `(volume, area, centroid)` if already measured on this record.
+    pub(crate) fn cached_mass(&self) -> Option<(f64, f64, Vec3)> {
+        self.mass.lock().ok().and_then(|g| *g)
+    }
+
+    /// Cached tight bounding box ([`Body::exact_bounds`]) if already measured on this record.
+    pub(crate) fn cached_bounds(&self) -> Option<Aabb3> {
+        self.bounds.lock().ok().and_then(|g| *g)
+    }
+
+    /// Whether this body's cached SMLib mass properties are authoritative for [`crate::measure_mass`].
+    pub(crate) fn caches_smlib_mass(&self) -> bool {
+        !self.is_mesh() && (self.own().is_some() || self.held_body().is_none())
+    }
+
+    /// Pre-populate this body's cached mass properties and/or exact bounds from a trusted local
+    /// cache entry. Only populates empty slots and ignores non-applicable bodies (mesh or external
+    /// held kernels that measure themselves).
+    pub(crate) fn seed_cached_measure(&self, mass: Option<(f64, f64, Vec3)>, bounds: Option<Aabb3>) {
+        if self.is_mesh() {
+            return;
+        }
+        if let Some(b) = bounds
+            && b.min.is_finite()
+            && b.max.is_finite()
+            && !b.is_empty()
+        {
+            let mut slot = self.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.get_or_insert(b);
+        }
+        if let Some((volume, area, centroid)) = mass
+            && self.caches_smlib_mass()
+            && volume.is_finite()
+            && area.is_finite()
+            && area >= 0.0
+            && centroid.is_finite()
+        {
+            let mut slot = self.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.get_or_insert((volume, area, centroid));
+            if let Some(cell) = &self.volume
+                && let Ok(mut vslot) = cell.lock()
+            {
+                vslot.get_or_insert((0, volume));
+            }
+        }
+    }
+
+    /// Cached SMLib mass properties and tight bounds as exact IEEE-754 bit patterns, for local
+    /// persistent caches (`[volume, area, cx, cy, cz]` and `[min_x, min_y, min_z, max_x, max_y, max_z]`).
+    #[doc(hidden)]
+    pub fn cached_measure_bits(&self) -> (Option<[u64; 5]>, Option<[u64; 6]>) {
+        if self.is_mesh() {
+            return (None, None);
+        }
+        let mass = self
+            .caches_smlib_mass()
+            .then(|| self.cached_mass())
+            .flatten()
+            .map(|(v, a, c)| [v.to_bits(), a.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]);
+        let bounds = self
+            .cached_bounds()
+            .map(|b| [b.min.x.to_bits(), b.min.y.to_bits(), b.min.z.to_bits(), b.max.x.to_bits(), b.max.y.to_bits(), b.max.z.to_bits()]);
+        (mass, bounds)
+    }
+
+    /// Validate and seed cached mass properties and tight bounds from exact IEEE-754 bit patterns.
+    /// Returns `false` if any supplied bit pattern is non-finite, has negative area, or forms an
+    /// inverted bounding box.
+    #[doc(hidden)]
+    pub fn seed_cached_measure_bits(&self, mass_bits: Option<[u64; 5]>, bounds_bits: Option<[u64; 6]>) -> bool {
+        let mass = match mass_bits {
+            Some([v, a, cx, cy, cz]) => {
+                let (volume, area, centroid) =
+                    (f64::from_bits(v), f64::from_bits(a), Vec3::new(f64::from_bits(cx), f64::from_bits(cy), f64::from_bits(cz)));
+                if !(volume.is_finite() && area.is_finite() && area >= 0.0 && centroid.is_finite()) {
+                    return false;
+                }
+                Some((volume, area, centroid))
+            }
+            None => None,
+        };
+        let bounds = match bounds_bits {
+            Some([lx, ly, lz, hx, hy, hz]) => {
+                let (min, max) = (
+                    Vec3::new(f64::from_bits(lx), f64::from_bits(ly), f64::from_bits(lz)),
+                    Vec3::new(f64::from_bits(hx), f64::from_bits(hy), f64::from_bits(hz)),
+                );
+                if !(min.is_finite() && max.is_finite() && min.x <= max.x && min.y <= max.y && min.z <= max.z) {
+                    return false;
+                }
+                Some(Aabb3 { min, max })
+            }
+            None => None,
+        };
+        self.seed_cached_measure(mass, bounds);
+        true
     }
 
     /// The exact box of the body's faces, edges and vertices (SMLib's tight box); a mesh body's
@@ -4067,6 +4197,34 @@ impl Body {
         let (body, order) = &*form;
         let c = body.closest_to_point(order, faces, edges, p).map_err(|e| ops_failure("closest to a point", e))?;
         Ok(c.map(members_closest))
+    }
+
+    /// The nearest points of face `face` of this body and face `other_face` of `other` held to
+    /// the plane through `origin` square to `along` (a section across a path at `origin`), and
+    /// their distance: each face's exact nearest point slid along the face back into that plane,
+    /// by turns until the distance stops shrinking by more than `tol`
+    /// ([`solidcore_ops::section_nearest::faces_nearest_in_section`]). A face sloping along
+    /// `along` does not draw the points out of the plane, as [`Body::closest_to_point`]'s would.
+    /// `None` where a face has no nearest point or no normal at one.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for an index past either body's faces or a point that is not
+    /// finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn nearest_in_section(
+        &self,
+        face: usize,
+        other: &Body,
+        other_face: usize,
+        origin: [f64; 3],
+        along: [f64; 3],
+        tol: f64,
+    ) -> Result<Option<([[f64; 3]; 2], f64)>> {
+        use solidcore_ops::section_nearest::{SectionFace, faces_nearest_in_section};
+        const WHAT: &str = "nearest points in a section";
+        let mine = self.exact_form(WHAT)?;
+        let theirs = other.exact_form(WHAT)?;
+        let faces = [SectionFace { body: &mine.0, order: &mine.1, face }, SectionFace { body: &theirs.0, order: &theirs.1, face: other_face }];
+        faces_nearest_in_section(faces, origin, along, tol).map_err(|e| ops_failure(WHAT, e))
     }
 
     /// The closest points of edge `edge` of `other` (over its interval) and faces `faces` and
