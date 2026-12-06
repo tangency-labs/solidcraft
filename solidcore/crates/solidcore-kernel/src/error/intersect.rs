@@ -862,7 +862,8 @@ impl core::fmt::Display for IntersectFailure {
             ),
             Self::TraceStalled { points } => write!(
                 f,
-                "the trace's last {points} points stay within a hundred times its tolerance: it                  no longer advances along the curve"
+                "the trace's last {points} points stay within a hundred times its tolerance: it \
+                 no longer advances along the curve"
             ),
             Self::TraceTooLong { limit } => write!(
                 f,
@@ -1370,6 +1371,12 @@ pub(super) mod tests {
             assert!(!e.is_defect() && !e.is_refusal(), "{failure:?}");
             assert!(!e.to_string().is_empty());
         }
+        // one sentence, no run of spaces from a broken line continuation
+        assert_eq!(
+            F::TraceStalled { points: 200 }.to_string(),
+            "the trace's last 200 points stay within a hundred times its tolerance: it no longer \
+             advances along the curve"
+        );
         // a cache build or a through point's evaluation keeps the error it chains as its
         // cause, which decides defect or not, and its own status
         let why = "a step the kernel got wrong";
