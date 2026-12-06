@@ -58,7 +58,7 @@ const FACE_HEIGHT: f64 = 1.0;
 /// A surfacing row's overlap when the weld gives none: half a bead (Q197).
 const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
-const TOUCH: f64 = 0.05;
+pub(crate) const TOUCH: f64 = 0.05;
 /// How far along a spot's line into the stack its sheets are looked for when none is picked (mm).
 const STACK_REACH: f64 = 10.0;
 /// How far from a plug's hole the part below may be when it is not picked (mm).
