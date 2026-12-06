@@ -205,9 +205,14 @@ pub(crate) fn self_dependence(sk: &Sketch, users: &[(usize, String, String)]) ->
 
 impl Document {
     /// `vals` with the driven dimensions in `measured` at those values, and the parameters that
-    /// use them evaluated again. A parameter that had a value and fails with these is the error:
-    /// it never keeps the value it had (#23774).
-    pub(crate) fn with_driven_values(&self, vals: &BTreeMap<String, Value>, measured: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>> {
+    /// use them evaluated again. A parameter that had a value and fails with these keeps it for
+    /// now, and the failure comes back: the error, if the driven dimensions measure the same
+    /// once the sketch settles (#25097).
+    pub(crate) fn with_driven_values(
+        &self,
+        vals: &BTreeMap<String, Value>,
+        measured: &BTreeMap<String, Value>,
+    ) -> (BTreeMap<String, Value>, Option<String>) {
         let mut driven = BTreeMap::new();
         let mut unavailable = BTreeMap::new();
         for d in self.driven_params() {
@@ -223,16 +228,15 @@ impl Document {
         }
         let doc_len = expr::unit_info(self.units.trim()).filter(|(k, _)| *k == expr::Kind::Length).map_or(1.0, |(_, s)| s);
         let (mut out, errors) = expr::eval_params_with_driven(&self.param_defs(), &driven, &unavailable, doc_len);
-        if let Some((name, e)) = errors.iter().find(|(name, _)| vals.contains_key(*name)) {
-            return Err(DocError::Expr(format!("`{name}` with what the sketch's driven dimensions measure now: {e}")));
-        }
-        // What is not a parameter (the design's length unit) stays as it was.
+        let failed = errors
+            .iter()
+            .find(|(name, _)| vals.contains_key(*name))
+            .map(|(name, e)| format!("`{name}` with what the sketch's driven dimensions measure now: {e}"));
+        // What is not a parameter (the design's length unit), and what failed, stays as it was.
         for (k, v) in vals {
-            if !errors.contains_key(k) {
-                out.entry(k.clone()).or_insert(*v);
-            }
+            out.entry(k.clone()).or_insert(*v);
         }
-        Ok(out)
+        (out, failed)
     }
 
     /// After the first solve of `sk` (`report`, with `vals`): when its own dimensions use its own
@@ -259,16 +263,22 @@ impl Document {
         }
         let used: BTreeSet<&str> = users.iter().map(|(_, _, d)| d.as_str()).collect();
         let mut vals = vals.clone();
+        // An expression that failed with what the driven dimensions measured on the last pass: it
+        // may only be waiting for another one to settle, so it is the error only once they have.
+        let mut failed: Option<String> = None;
         for pass in 1..=MAX_PASSES {
             let now: BTreeMap<String, Value> = measured(sk).into_iter().filter(|(n, _)| used.contains(n.as_str())).collect();
             let stale = now.iter().any(|(n, v)| vals.get(n).is_none_or(|w| !close(w.v, v.v)));
             if !stale || !report.ok() || !report.keeps_orientation() {
-                return Ok(report);
+                return match failed {
+                    Some(e) => Err(DocError::Expr(e)),
+                    None => Ok(report),
+                };
             }
             if pass == MAX_PASSES {
                 break;
             }
-            vals = self.with_driven_values(&vals, &now)?;
+            (vals, failed) = self.with_driven_values(&vals, &now);
             let here = sk.driving_values();
             report = self.solve_sketch_once(&vals, sk, &here, None, analysis)?;
         }

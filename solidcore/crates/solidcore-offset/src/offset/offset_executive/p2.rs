@@ -1872,6 +1872,10 @@ impl OffsetExecutive {
             None
         };
         self.allocate_offset_brep(kernel, notifications)?;
+        // (not upstream, solidcraft#18252) the recesses the move covers, before any reach
+        if self.operation() == OffsetOperation::LocalOperation {
+            self.find_covered_recesses(kernel, original)?;
+        }
         let faces = bp1::faces(original, None)?;
         for id in faces {
             kernel.check_cancelled(OP_EXTENDED)?;
@@ -2172,6 +2176,8 @@ impl OffsetExecutive {
             // (not upstream, #24625) past an edge where an open face's tangent step and
             // another neighbour part, the offsets rebuilt with the step carried on
             self.rebuild_around_open_lenses(kernel, original, notifications)?;
+            // (not upstream, solidcraft#18252) the recesses the move covers, closed
+            self.rebuild_covered_recesses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
@@ -2876,6 +2882,11 @@ impl OffsetExecutive {
         extended: bool,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
+        // Not upstream (solidcraft#19904): a band the local operation's move closes
+        // (`set_eliminated_bands`) gets no offset face: its neighbours are mated across it
+        if self.operation() == OffsetOperation::LocalOperation && self.is_collapsed_face(id) {
+            return Ok(());
+        }
         let operation = if extended { OP_EXTENDED } else { OP_SOLID };
         let faceuse = select_offset_faceuse(original, id, extended, self.inset(), operation)?;
         // Not upstream: the margin this face's surface is extended by, from its edges'

@@ -1514,21 +1514,81 @@ fn saved_spline_copies(sk: &Sketch, id: &str, geom: Vec<LinkGeom>) -> Vec<LinkGe
 /// Keeping its span lets downstream offsets and profiles keep their original curve IDs.
 fn saved_numbered_arc(st: &ModelState, plane: &Plane, sk: &Sketch, link: &Link, pick: Vec3, fresh: &Resolved) -> Option<LinkGeom> {
     let [LinkGeom::Circle(center, radius)] = fresh.geom.as_slice() else { return None };
-    let [index] = sk.link_curves(&link.id)[..] else { return None };
-    let LinkGeom::Arc { c, a, b } = sk.curve_link_geom(index)? else { return None };
     let whole = crate::name_lookup::numbered_edge_whole_faces(link.edge_name.as_deref()?)?.join("|");
     let current = resolved_edge_name(st, fresh)?;
     if !crate::persistent_name::same_edge(&whole, &current) {
         return None;
     }
-    let pick = plane.to_local(pick);
+    saved_arc_on_circle(sk, link, plane.to_local(pick), *center, *radius)
+}
+
+fn saved_arc_on_circle(sk: &Sketch, link: &Link, pick: Vec2, center: Vec2, radius: f64) -> Option<LinkGeom> {
+    let [index] = sk.link_curves(&link.id)[..] else { return None };
+    let LinkGeom::Arc { c, a, b } = sk.curve_link_geom(index)? else { return None };
     let tol = 1e-8 * (1.0 + radius);
-    if radius.is_finite() && c.dist(*center) <= tol && [a, b, pick].iter().all(|p| (p.dist(c) - radius).abs() <= tol) {
+    if radius.is_finite() && c.dist(center) <= tol && [a, b, pick].iter().all(|p| (p.dist(c) - radius).abs() <= tol) {
         let start = (a - c).angle();
         let turn = |p: Vec2| ((p - c).angle() - start).rem_euclid(std::f64::consts::TAU);
         return (a.dist(b) > tol && (turn(pick) <= turn(b) || a.dist(pick) <= tol)).then_some(LinkGeom::Arc { c, a, b });
     }
     None
+}
+
+/// Old extrusions could give pieces of a round wall the wrong profile curve's name. Recover
+/// a projected arc only when its saved cap still meets a side from the same extrusion and
+/// profile, through the exact saved pick, on one full circle carrying the saved arc.
+fn recover_old_extruded_rim(
+    doc: &Document,
+    st: &ModelState,
+    plane: &Plane,
+    sk: &Sketch,
+    link: &Link,
+    source: &LinkSource,
+) -> Option<(Resolved, LinkGeom)> {
+    use crate::persistent_name::{Base, EdgeName, Role, Suffix};
+    use solidcraft_kernel::EdgeCurveKind;
+
+    let LinkSource::Edge { body, at } = source else { return None };
+    let at = *at;
+    let name = link.edge_name.as_deref()?;
+    let read = EdgeName::parse(name).ok()?;
+    let [left, right] = read.faces.as_slice() else { return None };
+    let (side, cap) = if matches!(left.base, Base::Made { role: Role::Side { .. }, .. }) { (left, right) } else { (right, left) };
+    let Base::Made { feature, role: Role::Side { profile, .. } } = &side.base else { return None };
+    if read.tie.is_some()
+        || !matches!(side.suffixes.as_slice(), [Suffix::Numbered(_)])
+        || !matches!(cap.base, Base::Made { role: Role::Top | Role::Bottom | Role::Start | Role::End, .. })
+        || !matches!(doc.feature(feature.0)?.kind, crate::FeatureKind::Extrude { operation: crate::Operation::Join, .. })
+        || !at.is_finite()
+    {
+        return None;
+    }
+    let target = st.body(body).filter(|b| !b.body.is_mesh())?;
+    let names = crate::naming::edge_name_index(target);
+    if names.find_exact(name).is_some() {
+        return None;
+    }
+    let cap = cap.stem();
+    let mut candidates = names.names.iter().enumerate().filter_map(|(edge, name)| {
+        let current = EdgeName::parse(name).ok()?;
+        let [left, right] = current.faces.as_slice() else { return None };
+        let (side, other) = if left.stem() == cap { (right, left) } else { (left, right) };
+        let Base::Made { feature: made_by, role: Role::Side { profile: current_profile, .. } } = &side.base else { return None };
+        if current.tie.is_some() || other.stem() != cap || made_by != feature || current_profile != profile || !side.suffixes.is_empty() {
+            return None;
+        }
+        let EdgeCurveKind::Circle { radius, span, .. } = target.body.edge_curve(edge)?.kind() else { return None };
+        let tol = 1e-8 * (1.0 + radius);
+        let distance = solidcraft_kernel::edge_distance(&target.body, edge, at).ok().flatten()?;
+        if (span - std::f64::consts::TAU).abs() > 1e-8 || !distance.is_finite() || distance > tol {
+            return None;
+        }
+        let resolved = resolve_named_edge(st, plane, LinkKind::Project, body, edge, at).ok()?;
+        let [LinkGeom::Circle(center, radius)] = resolved.geom.as_slice() else { return None };
+        let arc = saved_arc_on_circle(sk, link, plane.to_local(at), *center, *radius)?;
+        Some((resolved, arc))
+    });
+    candidates.next().filter(|_| candidates.next().is_none())
 }
 
 /// How far (times 1 + the spline's size) a held spline may lie from a fresh reading and still be
@@ -2851,14 +2911,22 @@ pub(crate) fn refresh_sketch_links_with(
         // An edge the link keeps by name is that edge of its body, wherever it went. When no
         // edge has the name any more no other edge is taken for it: the sketch fails.
         let mut named_edge = None;
+        let mut recovered_rim = None;
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
-            let Some((body, hit)) = locate_named_edge(st, l.kind, body, name, *at) else {
-                lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
-                continue;
-            };
-            warn.extend(hit.note(name).map(|note| format!("projected {note}")));
-            named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
+            let found = locate_named_edge(st, l.kind, body, name, *at);
+            if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
+                recovered_rim = recover_old_extruded_rim(doc, st, plane, sk, l, &source);
+            }
+            if recovered_rim.is_none() {
+                let Some((body, hit)) = found else {
+                    lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                    continue;
+                };
+                warn.extend(hit.note(name).map(|note| format!("projected {note}")));
+                named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
+            }
         }
+        let (recovered_edge, recovered_arc) = recovered_rim.map_or((None, None), |(edge, arc)| (Some(edge), Some(arc)));
         // A vertex the link keeps by name is that vertex of its body, wherever it went. When no
         // vertex has the name any more no other vertex is taken for it: the sketch fails.
         let mut named_vertex = None;
@@ -2945,6 +3013,8 @@ pub(crate) fn refresh_sketch_links_with(
                 })
         } else if let Some((body, index, at)) = named_face {
             resolve_named_face(st, plane, l.kind, &body, index, at, &skip)
+        } else if let Some(edge) = recovered_edge {
+            Ok(edge)
         } else if let Some((body, index, at, _)) = &named_edge {
             resolve_named_edge(st, plane, l.kind, body, *index, *at)
         } else if let Some((body, index, at)) = named_vertex {
@@ -2966,10 +3036,10 @@ pub(crate) fn refresh_sketch_links_with(
                 {
                     link.vertex_name = Some(name);
                 }
-                let saved_arc = match &named_edge {
+                let saved_arc = recovered_arc.or_else(|| match &named_edge {
                     Some((_, _, at, true)) if relative.is_none() && l.kind == LinkKind::Project => saved_numbered_arc(st, plane, sk, l, *at, &r),
                     _ => None,
-                };
+                });
                 // Retain the arc's saved pick. The resolved point is on the display polyline.
                 if saved_arc.is_none() {
                     sk.set_link_source(&l.id, r.source);
@@ -4098,6 +4168,11 @@ fn extruded_along(rec: &solidcore_record::brep::Brep, f: usize, n: Vec3) -> bool
     dir.cross(n).len() <= 1e-9 && pairs.iter().all(|((p, wp), (q, wq))| ((*q - *p) - step).len() <= tol && (wp - wq).abs() <= 1e-12 * wp.max(*wq))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const OUTLINE_HLR_THREADS: usize = 0;
+#[cfg(target_arch = "wasm32")]
+const OUTLINE_HLR_THREADS: usize = 1;
+
 /// The outline of a solid seen along the sketch normal, from its exact faces and edges: the
 /// stretches of its edges between a face that faces the sketch and one that does not (and of an
 /// open sheet's border where its face faces the sketch; the kernel's
@@ -4175,7 +4250,7 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     // The silhouettes of the curved faces, traced where they lie inside them.
     // Prepared once per body: every sketch that projects it, on any plane, shares it.
     let def = body.body.outline_prepared()?;
-    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: 1, ..hlr::Options::default() };
+    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
     // A free-form face hidden lines leave out is no matter when it is a straight extrusion along
     // the sketch normal (the walls of an extruded letter or spline profile): seen edge-on all
     // over, its outline is its edges, which the stretches above already hold. Falling back to the
@@ -4245,7 +4320,7 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
         return geom;
     }
     let Some(def) = body.body.outline_prepared() else { return geom };
-    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: 1, ..hlr::Options::default() };
+    let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let Ok(silhouettes) = hlr::silhouettes(def, &placed, &view, &opts) else { return geom };
@@ -5983,5 +6058,57 @@ mod projection_cache_tests {
         assert_resolved_bit_identical(&named_face2, &uncached_updated.3);
         assert_resolved_bit_identical(&face_indices2, &uncached_updated.4);
         assert_resolved_bit_identical(&anchored2, &uncached_updated.5);
+    }
+
+    #[test]
+    fn curved_body_and_face_silhouette_projections_are_deterministic() {
+        let mut doc = Document::new("deterministic silhouette projections");
+        doc.add_feature(
+            crate::FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::X),
+                radius: "5".into(),
+                height: "20".into(),
+                operation: crate::Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("Cyl1"),
+        )
+        .unwrap();
+        doc.add_feature(
+            crate::FeatureKind::Sphere {
+                center: crate::point_expr(Vec3::new(10.0, 0.0, 0.0)),
+                radius: "7".into(),
+                operation: crate::Operation::Join,
+            },
+            Some("BossSphere"),
+        )
+        .unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = state.body("Body1").unwrap();
+        let vals = BTreeMap::new();
+        let cyl_face_at = Vec3::new(1.0, 0.0, 5.0);
+        let body_src = LinkSource::Body { body: "Body1".into() };
+        let face_src = LinkSource::Face { body: "Body1".into(), at: cyl_face_at };
+
+        let first = cache_test_hooks::without_cache(|| {
+            (
+                resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &body_src).unwrap(),
+                resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &face_src).unwrap(),
+            )
+        });
+        let second = cache_test_hooks::without_cache(|| {
+            (
+                resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &body_src).unwrap(),
+                resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &face_src).unwrap(),
+            )
+        });
+        assert!(!first.0.geom.is_empty());
+        assert!(!first.1.geom.is_empty());
+        assert_resolved_bit_identical(&first.0, &second.0);
+        assert_resolved_bit_identical(&first.1, &second.1);
+        assert!(body.body.outline_prepared().is_some());
     }
 }

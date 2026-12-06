@@ -397,7 +397,7 @@ pub fn validate_pointers(
     walk: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
 ) -> Result<PointerCheck> {
-    Ok(validate_pointers_excluding(k, b, reports, level, walk, keys, true)?.0)
+    Ok(validate_pointers_excluding(k, b, reports, level, walk, keys, true, &BTreeSet::new())?.0)
 }
 
 /// [`validate_pointers`], also saying whether the geometric vertex exclusion (Test #82 for a
@@ -408,6 +408,9 @@ pub fn validate_pointers(
 /// back on itself, as upstream's `ValidatePointers` does (`N_CrvIsNotReversed` with
 /// `Fixit = TRUE`); without it the pass leaves the curve as it is and reports the end as
 /// warning 147. [`validate_pointers`], the operation, repairs; a validity check does not.
+/// `given` names the faces whose trims a check built before its passes (see the face loop
+/// of [`validate_pointers_traced`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_pointers_excluding(
     k: &Kernel,
     b: &mut Brep,
@@ -416,14 +419,26 @@ pub(crate) fn validate_pointers_excluding(
     walk: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     repair_ends: bool,
+    given: &BTreeSet<FaceId>,
 ) -> Result<(PointerCheck, bool)> {
-    validate_pointers_traced(k, b, reports, level, walk, keys, &mut true, repair_ends)
+    validate_pointers_traced(
+        k,
+        b,
+        reports,
+        level,
+        walk,
+        keys,
+        &mut true,
+        repair_ends,
+        given,
+    )
 }
 
 /// [`validate_pointers_excluding`], also clearing `faces_whole` (not upstream) when a face's
 /// `CheckFace` stopped early: then a second pass with `walk` may check a face where this one
 /// did not. Otherwise `walk` only drops tests, also for a face checked on the copy standing
 /// for the body (see the face loop below).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_pointers_traced(
     k: &Kernel,
     b: &mut Brep,
@@ -433,6 +448,7 @@ pub(crate) fn validate_pointers_traced(
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     faces_whole: &mut bool,
     repair_ends: bool,
+    given: &BTreeSet<FaceId>,
 ) -> Result<(PointerCheck, bool)> {
     if level > 4 {
         return Err(invalid("invalid assert test level"));
@@ -497,6 +513,15 @@ pub(crate) fn validate_pointers_traced(
     // the first such face), so the check's answer does not depend on whether an earlier
     // operation made them, and checking does not change the body it checks.
     //
+    // A face in `given` (#21131) is one whose trims the check built on this B-rep before its
+    // passes (`give_face_trims`, the copy standing for the body it was asked about), with the
+    // tolerance raise held. It is checked on that copy too, as it would be without its trims:
+    // checking a face reads it through its surface cache, whose trims raise the tolerances of
+    // their vertices to cover the gaps they find (`BrepCacheFace::create_uv_trim_curves`), and
+    // on this B-rep that raise would hide from the edge tests below a vertex off its edge that
+    // the check, without the trims built first, reports (Brep test 61). The copy starts with
+    // the trims, so none is built twice.
+    //
     // A face checked on that copy leaves `faces_whole` set (#21131). A second pass makes its
     // own copy from this B-rep, and its caller runs it only when this pass wrote nothing
     // to the B-rep (its write stamps, `check_with_keys_counted`). So that copy starts as this
@@ -516,7 +541,9 @@ pub(crate) fn validate_pointers_traced(
         let clean = crate::geom::check_memo::face_clean(k, f);
         let on = if clean {
             None
-        } else if crate::topology::trimming_tools::face_uv_curves_present(b, f)? {
+        } else if crate::topology::trimming_tools::face_uv_curves_present(b, f)?
+            && !given.contains(&f)
+        {
             Some(&mut *b)
         } else {
             Some(match &mut standing {
