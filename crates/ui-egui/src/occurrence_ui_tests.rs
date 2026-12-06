@@ -1488,7 +1488,9 @@ fn a_subassembly_of_parts_defined_elsewhere_can_be_isolated_and_zoomed_to() {
 
 /// Left and Right in the Browser go out of and into a placement, as in a file tree: on the open
 /// part Left first closes it, then selects the assembly holding it; Left again closes the assembly,
-/// Right opens it and Right again goes back inside, where Left comes out to the assembly once more.
+/// Right opens it and Right again goes in to its first row, the Origin folder, which selects
+/// nothing. Down goes on to the part, and Left comes out to the assembly once more. From the
+/// closed assembly Left goes on out to the design's own row, which selects nothing either.
 #[test]
 fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
     let mut h = Harness::new();
@@ -1516,13 +1518,47 @@ fn left_goes_out_to_the_assembly_holding_a_part_and_right_goes_back_in() {
     key(&mut h, "ArrowLeft");
     assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}/{inner}")).is_none(), "Left closes it: the part's row is hidden");
     assert_eq!(h.app.session.selection, assembly, "closing keeps the selection");
-    key(&mut h, "ArrowLeft");
-    assert_eq!(h.app.session.selection, assembly, "nothing holds the assembly");
     key(&mut h, "ArrowRight");
     assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}/{inner}")).is_some(), "Right opens it");
     key(&mut h, "ArrowRight");
-    assert_ne!(h.app.session.selection, assembly, "Right goes in");
-    assert!(!h.app.session.selection.is_empty());
+    assert_eq!(h.app.session.selection, assembly, "Right goes in to the Origin folder, which selects nothing");
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.session.selection, part, "Down goes on from the folder to the part");
     key(&mut h, "ArrowLeft");
     assert_eq!(h.app.session.selection, assembly, "and Left comes out again");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}/{inner}")).is_none(), "Left closes the assembly");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, assembly, "out to the design's row: the selection stays");
+    assert!(crate::scenario::handle_at(&format!("row:occurrence:{outer}")).is_some(), "the design's row stays open");
+}
+
+/// Left from a body goes out to the folder holding it and stops there, so the folder can be closed
+/// with Left again; the selection stays on the body until Left goes on out to the part.
+#[test]
+fn left_from_a_body_stops_on_its_folder_and_closes_it() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    h.app.preferences.look_at_anim = false;
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,0,0]})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.frames(3);
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    assert!(crate::scenario::handle_at("row:Body2").is_some(), "the second body's row is shown");
+    h.step(&json!({"click": {"handle": "row:Body2"}})).unwrap();
+    h.frames(2);
+    let body = h.app.session.selection.clone();
+    assert_eq!(body.len(), 1, "one body selected: {body:?}");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, body, "on the Bodies folder the body stays selected");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at("row:Body2").is_none(), "Left again closes the folder");
+    assert_eq!(h.app.session.selection, body);
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "then goes out to the part");
 }
