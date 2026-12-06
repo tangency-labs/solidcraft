@@ -2487,7 +2487,6 @@
   "document.save_selected": "שמירת הנבחרים",
   "document.tab_unsaved_changes": "שינויים שלא נשמרו",
   "document.unsaved_changes": "ב־{name} יש שינויים שלא נשמרו. ללא שמירה, הם יאבדו.",
-  "drawing.template_saved_as_scdwg": "נשמר בשם {name} (תבניות עם תמונות נשמרות כ־.scdwg)",
   "drawing_export.cancelled": "ייצוא הגיליון בוטל",
   "drawing_export.exporting": "מייצא גיליון",
   "drawing_export.progress.rows": "ציור שורות הגיליון",
