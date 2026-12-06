@@ -196,6 +196,8 @@ pub(crate) struct Layout {
     pub(crate) section: Option<String>,
     /// The heading folds the fields under it, down to the next heading.
     pub(crate) collapsible: bool,
+    /// Whether a collapsible section starts folded when the dialog opens.
+    pub(crate) section_folded: bool,
     /// The choice field whose current value is this field's unit.
     pub(crate) unit_from: Option<String>,
     /// The field's own unit, drawn while that choice has nothing chosen.
@@ -205,11 +207,13 @@ pub(crate) struct Layout {
 }
 impl Layout {
     fn read(property: &Value, collapsible: bool) -> Self {
-        use craft_plugin::layout::{HELP, SECTION, UNIT_FROM, help_url};
+        use craft_plugin::layout::{HELP, SECTION, SECTION_OPEN, UNIT_FROM, help_url};
         let text = |key: &str| property.get(key).and_then(Value::as_str).map(str::trim).map(str::to_owned);
         let section = text(SECTION);
+        let collapsible = collapsible && section.as_ref().is_some_and(|s| !s.is_empty());
         Self {
-            collapsible: collapsible && section.as_ref().is_some_and(|s| !s.is_empty()),
+            collapsible,
+            section_folded: collapsible && property.get(SECTION_OPEN).and_then(Value::as_bool) == Some(false),
             section,
             // A property name, matched exactly as the manifest check matched it.
             unit_from: property.get(UNIT_FROM).and_then(Value::as_str).map(str::to_owned),
@@ -377,6 +381,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         "x-solidcraft-defaults",
         "x-solidcraft-grant",
         craft_plugin::layout::SECTION,
+        craft_plugin::layout::SECTION_OPEN,
         craft_plugin::layout::UNIT_FROM,
         craft_plugin::layout::HELP,
     ];
@@ -537,6 +542,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
         "x-solidcraft-visible-when",
         "x-solidcraft-enabled-when",
         craft_plugin::layout::SECTION,
+        craft_plugin::layout::SECTION_OPEN,
         craft_plugin::layout::HELP,
     ];
     if p.keys().any(|k| !KEYWORDS.contains(&k.as_str())) {
@@ -3314,12 +3320,13 @@ fn body(
                         if field.visible && title.is_empty() {
                             render(ui, [ToolField::content(&format!("plugin_dialog:{}", field.key), Content::Divider)]);
                         } else if field.visible && field.layout.collapsible {
-                            let mut open = true;
+                            let default_open = !field.layout.section_folded;
+                            let mut open = default_open;
                             render(
                                 ui,
                                 [ToolField::content(
                                     &format!("section:{}", field.key),
-                                    Content::Disclosure { label: title, default_open: true, expanded: &mut open },
+                                    Content::Disclosure { label: title, default_open, expanded: &mut open },
                                 )],
                             );
                             folded = !open;
