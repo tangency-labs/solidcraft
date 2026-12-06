@@ -607,9 +607,12 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     if let [single] = own.iter().copied().collect::<Vec<_>>().as_slice() {
         occurrences.insert(*single, 0);
     }
-    if let Some(j) = source.assembly.joints.iter().find(|j| {
-        j.uses_any_occurrence(&inner) && !j.a.occurrences().chain(j.b.occurrences()).all(|o| occurrences.contains_key(&o))
-    }) {
+    if let Some(j) = source
+        .assembly
+        .joints
+        .iter()
+        .find(|j| j.uses_any_occurrence(&inner) && !j.a.occurrences().chain(j.b.occurrences()).all(|o| occurrences.contains_key(&o)))
+    {
         return Err(bad(cmd, format!("joint {} connects a part of {name} to the rest of the design", j.name)));
     }
     let mut bodies = BTreeSet::new();
