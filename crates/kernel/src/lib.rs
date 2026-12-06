@@ -537,6 +537,7 @@ pub use route::extrude_whole_sides;
 pub use route::fillet;
 pub use route::fillet_each;
 pub use route::fillet_removing;
+pub use route::fillet_removing_rolled;
 pub use route::fillet_setback;
 pub use route::hatch;
 pub use route::held_kernel;

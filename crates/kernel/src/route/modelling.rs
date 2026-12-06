@@ -488,8 +488,15 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 /// them removes whole is not rounded; a single concave round running off the flat face it rolls
 /// on carries that face on.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    fillet_removing_rolled(body, edges, radius, turn).map(|(b, gone, _)| (b, gone))
+}
+
+/// [`fillet_removing`] with the picks whose rounds stay rolled onto a sharp edge of one of their
+/// edge's faces, tangent to the other face only, where that face cannot be carried on
+/// ([`crate::blend::fillet_removing_rolled`]); another kernel names none.
+pub fn fillet_removing_rolled(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
     if let Some(made) = held_one_with(body, OpKind::Fillet, |k, h| k.fillet_removing(h, edges, radius, turn)) {
-        return made;
+        return made.map(|(b, gone)| (b, gone, Vec::new()));
     }
     #[cfg(feature = "backend-occt")]
     {
@@ -501,11 +508,11 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
             }),
             _ => Err(solidcraft_kernel_api::BackendError::Invalid("a fillet takes one body".into())),
         }) {
-            return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into()))).map(|b| (b, gone));
+            return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into()))).map(|b| (b, gone, Vec::new()));
         }
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_removing(body, edges, radius, turn),
+        Which::Solidcore => crate::blend::fillet_removing_rolled(body, edges, radius, turn),
     }
 }
 

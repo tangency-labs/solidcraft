@@ -573,21 +573,15 @@ fn ring_tab(h: f64) -> (Session, [f64; 3]) {
     (s, [13.5 * c4, 13.5 * s4, 0.0])
 }
 
-/// [`ring_tab`]'s round with keep_edge is cut by the ring's cylinders: at a distance x from the
-/// wall's plane, which passes through the ring's axis, the ring is
+/// What [`ring_tab`]'s round with keep_edge adds: it is cut by the ring's cylinders. At a distance
+/// x from the wall's plane, which passes through the ring's axis, the ring is
 /// sqrt(14^2 - x^2) - sqrt(13^2 - x^2) long, so the round adds the integral over its section
 /// (x from 0 to c - sqrt(r^2 - (r - z)^2) at height z) of that length.
-#[test]
-fn keep_edge_round_between_curved_ends() {
-    let (r, h) = (1.02_f64, 1.0_f64);
-    let (mut s, at) = ring_tab(h);
-    let joined = volume(&mut s);
-    run(&mut s, "solid.fillet", keep_edge(json!([at]), r));
-    // sum over the round's section of the ring's length at each distance from the wall
+fn ring_tab_keep_edge_added(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
     let prim = |rho: f64, x: f64| 0.5 * (x * (rho * rho - x * x).sqrt() + rho * rho * (x / rho).asin());
     let n = 20000;
-    let added: f64 = (0..n)
+    (0..n)
         .map(|i| {
             let z = h * (i as f64 + 0.5) / n as f64;
             let w = c - (r * r - (r - z) * (r - z)).sqrt();
@@ -595,7 +589,16 @@ fn keep_edge_round_between_curved_ends() {
         })
         .sum::<f64>()
         * h
-        / n as f64;
+        / n as f64
+}
+
+#[test]
+fn keep_edge_round_between_curved_ends() {
+    let (r, h) = (1.02_f64, 1.0_f64);
+    let (mut s, at) = ring_tab(h);
+    let joined = volume(&mut s);
+    run(&mut s, "solid.fillet", keep_edge(json!([at]), r));
+    let added = ring_tab_keep_edge_added(r, h);
     let got = volume(&mut s) - joined;
     assert!((got - added).abs() < 1e-5, "{got} vs {added}");
     let state = s.model.state();
@@ -603,18 +606,23 @@ fn keep_edge_round_between_curved_ends() {
 }
 
 /// [`ring_tab`]'s round with the default fit: the tab's wall ends on the ring's cylinders, so it
-/// cannot be carried on, and SMLib builds the round only rolled onto the wall's top edge. The
-/// default never keeps that round: it refuses it as 0.54.0 did, naming keep_edge, and the part
-/// stays as it was. #24737 built the rolled round for the default.
+/// cannot be carried on, and SMLib builds the round only rolled onto the wall's top edge. That
+/// round stands, as keep_edge builds it, and the warning names its edge and keep_edge. 0.54.0
+/// refused it; #24737 built it with no warning.
 #[test]
-fn a_round_past_a_low_wall_that_cannot_be_carried_on_is_refused_naming_keep_edge() {
-    let (mut s, at) = ring_tab(1.0);
+fn a_round_past_a_low_wall_that_cannot_be_carried_on_ends_on_its_top_edge_with_a_warning() {
+    let (r, h) = (1.02_f64, 1.0_f64);
+    let (mut s, at) = ring_tab(h);
     let joined = volume(&mut s);
-    let e = s.execute("solid.fillet", &concave_round(json!([at]), 1.02)).unwrap_err().to_string();
-    assert!(e.contains("a contact line leaves the face it rolls on"), "{e}");
-    assert!(e.contains("the largest radius that fits is"), "{e}");
-    assert!(e.contains("fit: keep_edge builds it rolled onto that face's edge"), "{e}");
-    assert!((volume(&mut s) - joined).abs() < 1e-9, "the part stays as it was");
+    run(&mut s, "solid.fillet", concave_round(json!([at]), r));
+    let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("the round of the edge at (12.434323, 5.257148, 0)"), "{warning}");
+    assert!(warning.contains("rolls onto the sharp edge of the face beside it"), "{warning}");
+    assert!(warning.contains("as fit: keep_edge builds it"), "{warning}");
+    let got = volume(&mut s) - joined;
+    let added = ring_tab_keep_edge_added(r, h);
+    assert!((got - added).abs() < 1e-5, "{got} vs {added}");
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
 }
 
 /// the round is cut by an opening in the floor, as the ordinary round is, not added over

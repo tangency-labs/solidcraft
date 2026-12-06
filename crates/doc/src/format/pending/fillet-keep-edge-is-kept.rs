@@ -3,8 +3,8 @@
 //! The default exact fit carries the wall's plane on and grows the top face to meet the round,
 //! as 0.55.0 builds it. It does so too for several such edges in one fillet and for a wall that
 //! ends at another low wall, the round ending flat on it, which 0.55.0 refuses; such a round
-//! whose edge shares a vertex with another picked edge, or ends on a curved face, is refused,
-//! naming `keep_edge` where that builds it. This undoes `fillet-keep-edge-reads-exact`, which read
+//! whose edge shares a vertex with another picked edge, or ends on a curved face, ends on the
+//! wall's top edge, as `keep_edge` builds it, and the feature's warning says so. This undoes `fillet-keep-edge-reads-exact`, which read
 //! `keep_edge` as the exact fit and built the edge-contact round for both. A design saved by
 //! 0.55.0 or earlier builds the same body as there. One saved with `fillet-keep-edge-reads-exact`
 //! opens with its default rounds carried on, the form the exact fit documents, not the

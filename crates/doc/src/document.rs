@@ -4191,9 +4191,9 @@ pub enum FilletStyle {
 /// its edge ending on flat faces and sharing no vertex with another picked edge, carries the
 /// wall's plane on: the top face grows to meet it, and it ends flat on the faces its edge ends
 /// on, a low wall too, one such edge or several in the fillet. Such a round whose edge ends on a
-/// curved face or shares a vertex with another picked edge `Exact` refuses, naming `KeepEdge`
-/// where that builds it, and `Reduce` reduces to the largest that fits without rolling onto the
-/// wall's top edge. `Taper` tapers it to the room beside the wall; `KeepEdge` ends it on the
+/// curved face or shares a vertex with another picked edge `Exact` ends on the wall's top edge,
+/// as `KeepEdge` builds it, and the warning says so; `Reduce` reduces it to the largest that fits
+/// without rolling onto the wall's top edge. `Taper` tapers it to the room beside the wall; `KeepEdge` ends it on the
 /// wall's top edge, tangent to the floor only, so the top face and its edge stay as they are,
 /// and rounds every other edge as usual.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -857,8 +857,8 @@ SolidCraft's default fillet builds rounds that take a face of their edge whole a
 with the switch off. Where that is refused, a single edge's round carries the face on, also with
 the switch off, as 0.54.0 did, and the faces the edge ends on too where the round runs off a low
 one; several such edges are rounded in turn where none shares a vertex with another picked edge.
-Otherwise the fillet is refused, naming `fit: keep_edge`, which keeps the edge-contact round;
-`fit: reduce` searches with the switch off (`crates/kernel/src/blend.rs`, `fillet_removing`).
+Otherwise the edge-contact round stands, as `fit: keep_edge` builds it, and the fillet's warning
+names its edges; `fit: reduce` searches with the switch off (`crates/kernel/src/blend.rs`, `fillet_removing`).
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
