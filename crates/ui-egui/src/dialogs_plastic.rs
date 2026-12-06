@@ -169,29 +169,29 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
             let fillet_hint = inherited(unit, "none");
             let has_ribs = app.session.doc.eval(ribs, ValueKind::Unitless).is_ok_and(|n| n >= 1.0);
             let mut advanced = vec![
-                Field::expr("draft", "Draft Angle", draft, &draft_hint),
-                Field::expr("fillet", "Root Fillet", fillet, &fillet_hint),
+                Field::expr("draft", "Draft Angle", draft, &draft_hint).with_unit_on_blur("deg"),
+                Field::expr("fillet", "Root Fillet", fillet, &fillet_hint).with_unit_on_blur(unit),
                 Field::expr("ribs", "Ribs", ribs, ""),
             ];
             if has_ribs {
                 advanced.extend([
-                    Field::expr("rib_thickness", "Rib Thickness", rib_thickness, unit),
-                    Field::expr("rib_length", "Rib Length", rib_length, unit),
-                    Field::expr("rib_offset", "Rib Offset", rib_offset, unit),
+                    Field::expr("rib_thickness", "Rib Thickness", rib_thickness, unit).with_unit_on_blur(unit),
+                    Field::expr("rib_length", "Rib Length", rib_length, unit).with_unit_on_blur(unit),
+                    Field::expr("rib_offset", "Rib Offset", rib_offset, unit).with_unit_on_blur(unit),
                 ]);
             }
             enter |= render(
                 host,
                 [
-                    Field::expr("diameter", "Diameter", diameter, unit),
-                    Field::expr("height", "Height", height, unit),
+                    Field::expr("diameter", "Diameter", diameter, unit).with_unit_on_blur(unit),
+                    Field::expr("height", "Height", height, unit).with_unit_on_blur(unit),
                     Field::section(
                         "boss_options",
                         "Options",
                         true,
                         vec![
-                            Field::expr("hole_diameter", "Hole Diameter", hole_diameter, &hole_hint),
-                            Field::expr("hole_depth", "Hole Depth", hole_depth, &depth_hint),
+                            Field::expr("hole_diameter", "Hole Diameter", hole_diameter, &hole_hint).with_unit_on_blur(unit),
+                            Field::expr("hole_depth", "Hole Depth", hole_depth, &depth_hint).with_unit_on_blur(unit),
                         ],
                     ),
                     Field::section("boss_advanced", "Advanced", false, advanced),
@@ -206,14 +206,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
                 [
                     Field::choice("pl_lip", "Type", &mut kind, &["Lip", "Groove"]),
                     Field::choice("pl_side", "Rim Edge", &mut side, &["Inside", "Outside"]),
-                    Field::expr("width", "Width", width, unit),
-                    Field::expr("height", "Height", height, unit),
+                    Field::expr("width", "Width", width, unit).with_unit_on_blur(unit),
+                    Field::expr("height", "Height", height, unit).with_unit_on_blur(unit),
                 ],
             );
             *groove = kind == 1;
             *outside = side == 1;
             if *groove {
-                enter |= render(host, [Field::expr("gap", "Clearance", gap, &inherited(unit, "from the rule"))]);
+                enter |= render(host, [Field::expr("gap", "Clearance", gap, &inherited(unit, "from the rule")).with_unit_on_blur(unit)]);
             }
         }
         Pl::SnapFit { hook, length, thickness, width, catch_depth, catch_length, base_height, new_body } => {
@@ -226,12 +226,12 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
             let mut op = usize::from(*new_body);
             let base_hint = inherited(unit, "at the face");
             fields.extend([
-                Field::expr("length", "Length", length, unit),
-                Field::expr("thickness", "Thickness", thickness, unit),
-                Field::expr("width", "Width", width, unit),
-                Field::expr("catch_depth", "Catch Depth", catch_depth, unit),
-                Field::expr("catch_length", "Catch Length", catch_length, unit),
-                Field::expr("base_height", "Base Height", base_height, &base_hint),
+                Field::expr("length", "Length", length, unit).with_unit_on_blur(unit),
+                Field::expr("thickness", "Thickness", thickness, unit).with_unit_on_blur(unit),
+                Field::expr("width", "Width", width, unit).with_unit_on_blur(unit),
+                Field::expr("catch_depth", "Catch Depth", catch_depth, unit).with_unit_on_blur(unit),
+                Field::expr("catch_length", "Catch Length", catch_length, unit).with_unit_on_blur(unit),
+                Field::expr("base_height", "Base Height", base_height, &base_hint).with_unit_on_blur(unit),
                 Field::choice("pl_snap_body", "Body", &mut op, &["Join", "New Body"]),
             ]);
             enter |= render(host, fields);
