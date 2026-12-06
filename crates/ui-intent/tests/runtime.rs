@@ -350,6 +350,41 @@ fn deferred_fill_and_row_window_use_the_addressed_module() {
 }
 
 #[test]
+fn fetched_row_selection_is_admitted_only_for_its_epoch() {
+    let (mut runtime, mut cx, mut host) = fixture();
+    let row = id("counter/items/6");
+    let select = Intent { node: row.clone(), ..intent(Act::Select { ids: vec![row], mode: SelectMode::Replace }, Phase::Commit) };
+    host.queue(select.clone());
+    assert_eq!(runtime.frame(&mut cx, &mut host).unroutable, std::slice::from_ref(&select));
+
+    runtime.rows(&cx, host.find(&id("counter/items")).unwrap(), 6, 2).unwrap();
+    host.queue(select.clone());
+    assert_eq!(runtime.frame(&mut cx, &mut host).handled, 1);
+    assert_eq!(cx.seen, std::slice::from_ref(&select));
+
+    let dismiss = intent(Act::Dismiss, Phase::Commit);
+    host.queue(dismiss.clone());
+    host.queue(select.clone());
+    let mut current = select.clone();
+    current.instance.instance += 1;
+    host.queue(current.clone());
+    let report = runtime.frame(&mut cx, &mut host);
+    assert_eq!(report.stale, std::slice::from_ref(&select));
+    assert_eq!(report.unroutable, [current]);
+    assert_eq!(cx.seen, [select, dismiss]);
+}
+
+#[test]
+fn filled_node_receives_intents_after_validation() {
+    let (mut runtime, mut cx, mut host) = fixture();
+    let target = runtime.fill(&cx, &ModuleId::new("counter").unwrap(), "details").unwrap();
+    let focus = Intent { node: target.id, ..intent(Act::Focus, Phase::Commit) };
+    host.queue(focus.clone());
+    assert_eq!(runtime.frame(&mut cx, &mut host).handled, 1);
+    assert_eq!(cx.seen, [focus]);
+}
+
+#[test]
 fn returned_window_must_fit_the_collection_snapshot() {
     let (mut runtime, mut cx, mut host) = fixture();
     runtime.frame(&mut cx, &mut host);
@@ -367,6 +402,9 @@ fn a_window_cannot_introduce_a_node_owned_by_another_module() {
     runtime.frame(&mut cx, &mut host);
     cx.row_badges.push(node(id("other/badge"), NodeKind::Separator));
     assert_eq!(runtime.rows(&cx, host.find(&id("counter/items")).unwrap(), 0, 1), None);
+    let row = Intent { node: id("counter/items/0"), ..intent(Act::Focus, Phase::Commit) };
+    host.queue(row.clone());
+    assert_eq!(runtime.frame(&mut cx, &mut host).unroutable, [row]);
 }
 
 #[test]
