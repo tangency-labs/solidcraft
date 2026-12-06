@@ -301,7 +301,7 @@ pub fn edge_curves(definition: &Definition, tolerance: f64, edges: &[[usize; 2]]
     if definition.hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
         return Err(invalid("remove the derived trim wall before changing its source topology"));
     }
-    let source = fitted_source(definition, tolerance)?;
+    let source = fitted_source(definition, tolerance, super::StarFit::Independent)?;
     from_source(definition, source, edges)
 }
 pub(super) fn from_source(definition: &Definition, source: FittedSource, edges: &[[usize; 2]]) -> Result<Vec<EdgeCurve>> {

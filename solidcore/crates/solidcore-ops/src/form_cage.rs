@@ -151,6 +151,40 @@ pub fn fit_cubic_tensor(
     spline_interpolation::cubic_tensor(&samples, parameters)
 }
 
+/// [`fit_cubic_tensor`] with prescribed boundary end tangents at the grid's corners
+/// (U, V) = (0, 0), (1, 0), (1, 1), (0, 1): `[c][0]` towards the next corner, `[c][1]`
+/// towards the previous one, each per unit of a boundary parameter growing away from
+/// the corner. Without tangents it is [`fit_cubic_tensor`].
+pub fn fit_cubic_tensor_with_end_tangents(
+    samples: &[Vec3],
+    parameters: &[f64],
+    tangents: &[[Option<Vec3>; 2]; 4],
+) -> solidcore::Result<spline_interpolation::Interpolated<3>> {
+    if !(4..=65).contains(&parameters.len()) || samples.len() != parameters.len() * parameters.len()
+    {
+        return Err(solidcore::SolidError::InvalidInput {
+            operation: "form cage",
+            reason: "a cubic tensor fit requires a complete bounded grid",
+        });
+    }
+    let samples = samples.iter().copied().map(vec3).collect::<Vec<_>>();
+    let tangents = tangents.map(|pair| pair.map(|t| t.map(vec3)));
+    spline_interpolation::cubic_tensor_with_end_tangents(&samples, parameters, &tangents)
+}
+
+/// End derivatives of the cubic interpolant of a boundary's samples, each per unit of a
+/// parameter growing from that end into the curve.
+pub fn cubic_end_tangents(parameters: &[f64], points: &[Vec3]) -> solidcore::Result<[Vec3; 2]> {
+    if !(4..=65).contains(&parameters.len()) || points.len() != parameters.len() {
+        return Err(solidcore::SolidError::InvalidInput {
+            operation: "form cage",
+            reason: "a boundary fit requires one sample per station",
+        });
+    }
+    let points = points.iter().copied().map(vec3).collect::<Vec<_>>();
+    spline_interpolation::cubic_end_tangents(parameters, &points).map(|t| t.map(record_vec3))
+}
+
 /// Construct exact homogeneous controls for a ruled trim strip.
 pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> solidcore::Result<Vec<[f64; 4]>> {
     kernel::ruled_strip(seam, vec3(delta))

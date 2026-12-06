@@ -200,7 +200,9 @@ impl Hierarchy {
         for level in self.depth.max(2)..=6 {
             let grids = self.patch_grids(level)?;
             let fine = self.patch_grids(level + 1)?;
-            if let Some(fit) = root_grid::fit(&grids, &fine, level, tolerance, &mut last, None)? {
+            // No common star tangents: the base cage's star points are not the evaluated
+            // surface's once leaves are deleted or refined (#24961).
+            if let Some(fit) = root_grid::fit(&grids, &fine, level, tolerance, &mut last, None, &[])? {
                 return Ok(fit);
             }
         }
