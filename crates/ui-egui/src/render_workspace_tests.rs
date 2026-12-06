@@ -2333,7 +2333,11 @@ fn host_profiles_advertise_only_installed_opaque_pbr_not_hdri_refraction_or_fina
 }
 
 fn completed_preview(h: &mut Harness, background: [u8; 3]) -> solidcraft_engine::render::job::JobId {
-    let reply = h.app.session.execute("render.start", &json!({"settings":{"width":16,"height":16,"background":background}})).unwrap();
+    completed_preview_with_camera(h, background, RenderSetup::default().camera)
+}
+
+fn completed_preview_with_camera(h: &mut Harness, background: [u8; 3], camera: Camera) -> solidcraft_engine::render::job::JobId {
+    let reply = h.app.session.execute("render.start", &json!({"settings":{"width":16,"height":16,"background":background,"camera":camera}})).unwrap();
     let job = serde_json::from_value(reply["job"].clone()).unwrap();
     let host = h.app.session.render_job_host().unwrap().clone();
     for _ in 0..100 {
@@ -8727,7 +8731,8 @@ fn shot_card_export_uses_the_named_completed_image_and_never_the_selected_global
     let ctx = crate::fonts::test_context();
     let mut shots = Vec::new();
     for (name, shade) in [("Front", 20), ("Front", 40), ("Hero", 80)] {
-        let job = completed_preview(&mut h, [shade, 30, 60]);
+        let saved_camera = h.app.session.doc.render.setups[name].camera;
+        let job = completed_preview_with_camera(&mut h, [shade, 30, 60], saved_camera);
         h.app.render_workspace.view.job = Some(job);
         h.app.render_workspace.view.job_shot = Some(name.into());
         cache_render_images(&mut h.app, &ctx);
