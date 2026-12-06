@@ -1812,10 +1812,16 @@ mod tests {
         let mut help = plugin.declarations.panels[0].clone();
         help.id = "help".into();
         help.title = "Help".into();
+        let mut notes = plugin.declarations.panels[0].clone();
+        notes.id = "notes".into();
+        notes.title = "Notes".into();
+        notes.initially_visible = false;
+        notes.default_height = Some(200.0);
         plugin.declarations.panels[0].default_height = Some(160.0);
         plugin.declarations.panels.push(help);
+        plugin.declarations.panels.push(notes);
         plugin.declarations.workspaces[0].panels =
-            [(solidcraft_engine::plugin::ui::DockZone::Right, vec!["operations".into(), "help".into()])].into();
+            [(solidcraft_engine::plugin::ui::DockZone::Right, vec!["operations".into(), "help".into(), "notes".into()])].into();
         crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
         enter(&mut h.app, "plugin:manufacture/cam").unwrap();
         h.frames(3);
@@ -1823,6 +1829,9 @@ mod tests {
         let extent = |id: &str| layout.containing(&crate::plugin_workspaces::panel_instance(&plugin, id).unwrap()).unwrap().preferred_extent;
         assert_eq!(extent("operations"), Some(160.0), "the declared height is the section's preferred height");
         assert_eq!(extent("help"), None, "a panel without the key keeps sharing the column");
+        let notes = crate::plugin_workspaces::panel_instance(&plugin, "notes").unwrap();
+        let remembered = layout.instances.iter().find(|instance| instance.id == notes).unwrap();
+        assert_eq!(remembered.memory.preferred_extent, None, "a hidden panel claims its height when it opens, not before");
     }
 
     #[test]

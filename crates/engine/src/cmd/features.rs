@@ -5843,6 +5843,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             loops: false,
             wires: Vec::new(),
             direction: None,
+            drawn_polylines: false,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
         let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
@@ -5878,6 +5879,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             loops: bool_(p, "loops").unwrap_or(false),
             wires,
             direction,
+            drawn_polylines: false,
         }
     } else {
         let plane = plane_param(s, p.get("plane"), cmd)?;
@@ -5890,6 +5892,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             loops: false,
             wires: Vec::new(),
             direction: None,
+            drawn_polylines: false,
         }
     };
     add_face_feature(&picked, s, p, kind)

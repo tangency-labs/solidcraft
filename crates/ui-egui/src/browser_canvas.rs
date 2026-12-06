@@ -4,9 +4,9 @@
 //! takes two points along an edge of the image the same way and turns the image so that edge is
 //! horizontal, vertical or at a typed angle (#11989).
 
+use cad_values::{Plane, Vec2};
 use egui::{Pos2, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -2565,7 +2565,7 @@ mod tests {
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let screen = |x| {
             let point = placement.point(super::Vec2::new(x, 20.0));
-            proj.to_screen(solidcore_record::Vec3::new(point.x, point.y, 0.0)).unwrap()
+            proj.to_screen(cad_values::Vec3::new(point.x, point.y, 0.0)).unwrap()
         };
         let first = screen(11.0);
         let second = screen(14.0);

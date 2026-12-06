@@ -89,6 +89,7 @@ mod holes;
 mod layout;
 mod meet;
 mod perforation;
+mod prune;
 pub(crate) mod refusal;
 mod sheet;
 mod slit;
