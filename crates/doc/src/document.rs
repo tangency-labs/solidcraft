@@ -5866,6 +5866,10 @@ pub struct Feature {
     /// The component the feature (and what it makes) belongs to; 0 = the root.
     #[serde(default, skip_serializing_if = "is_root")]
     pub component: u64,
+    /// The component this Extrude was made with by its New Component operation; 0 = none. Only
+    /// meaningful while it is also `component` (see `Document::component_started_by`).
+    #[serde(default, skip_serializing_if = "is_root")]
+    pub started_component: u64,
     /// For each picked edge (fillets, chamfers): where it sat in its body when picked, so it
     /// is found again when earlier edits move or resize the body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7901,6 +7905,7 @@ impl Document {
             requested_body_names: Vec::new(),
             param_names: Vec::new(),
             component,
+            started_component: 0,
             edge_refs: Vec::new(),
             edge_names: Vec::new(),
             face_names: Vec::new(),

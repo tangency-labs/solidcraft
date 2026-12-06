@@ -211,3 +211,80 @@ fn a_component_that_holds_something_else_is_kept() {
     assert_eq!(component_of(&s, "Extra"), component);
     assert_eq!(component_of(&s, "Body1"), 0);
 }
+
+#[test]
+fn a_component_made_by_hand_is_not_taken_for_new_component() {
+    let mut s = one_profile();
+    let component = run(&mut s, "component.create", json!({"name": "Hand", "activate": true}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5, "name": "E"}));
+    assert_eq!(s.doc.component_started_by(s.doc.find_feature("E").unwrap().id), None);
+    // Changing its operation leaves it where it is.
+    redefine(&mut s, "E", json!({"sketch": "Sketch1", "distance": 5, "operation": "new", "new_component": false})).unwrap();
+    assert_eq!(s.doc.find_feature("E").unwrap().component, component);
+}
+
+#[test]
+fn a_step_added_before_the_extrude_keeps_it_new_component() {
+    let mut s = one_profile();
+    let component = run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new_component", "name": "E"}))["component"].as_u64().unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    run(&mut s, "component.activate", json!({"component": component}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [50, 0, 0], "body_name": "Early"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let id = s.doc.find_feature("E").unwrap().id;
+    assert_eq!(s.doc.component_started_by(id), Some(component));
+    redefine(&mut s, "E", json!({"distance": 5, "operation": "new", "new_component": false})).unwrap();
+    assert_eq!(s.doc.find_feature("E").unwrap().component, 0);
+}
+
+#[test]
+fn leaving_keeps_a_component_that_a_joint_origin_is_on() {
+    let mut s = one_profile();
+    let component = run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new_component", "name": "E"}))["component"].as_u64().unwrap();
+    let occurrence = s.doc.occurrence_of(component).unwrap().id;
+    run(&mut s, "joint.origin", json!({"name": "Mount", "occurrence": occurrence, "point": [0, 0, 0]}));
+    redefine(&mut s, "E", json!({"distance": 5, "operation": "new", "new_component": false})).unwrap();
+    assert!(s.doc.components.iter().any(|c| c.id == component));
+    assert_eq!(s.doc.assembly.origins.len(), 1);
+}
+
+#[test]
+fn a_later_step_that_changes_only_until_a_removal_still_refuses_the_move() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [100, 0, 0], "body_name": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "name": "E", "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 20, "corner": [2, 2, -5], "operation": "cut", "name": "Slot"}));
+    run(&mut s, "solid.remove", json!({"bodies": ["Plate"], "name": "Gone"}));
+    let before = s.doc.to_json();
+    let error = redefine(&mut s, "E", json!({"distance": 5, "operation": "new_component"})).unwrap_err().to_string();
+    assert!(error.contains("Slot"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn leaving_a_turned_component_is_refused_when_only_the_turn_differs() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 5], [5, 5], [5, 10], [0, 10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let component = run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new_component", "name": "E"}))["component"].as_u64().unwrap();
+    let occurrence = s.doc.occurrence_of(component).unwrap().id;
+    let body = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Body1").unwrap().body).unwrap();
+    let drawn = body(&s);
+    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    // Half a turn about the middle of the L's box: same volume, area and box.
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "180 deg", "capture": true}));
+    let turned = body(&s).bbox;
+    let shift = [drawn.bbox.min.x - turned.min.x, drawn.bbox.min.y - turned.min.y, 0.0];
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": shift, "capture": true}));
+    let turned = body(&s);
+    assert!(close(turned.bbox.min.x, drawn.bbox.min.x) && close(turned.bbox.max.y, drawn.bbox.max.y), "{:?}", turned.bbox);
+    assert!((turned.centroid.x - drawn.centroid.x).abs() > 1.0);
+    let before = s.doc.to_json();
+    let error = redefine(&mut s, "E", json!({"distance": 5, "operation": "new", "new_component": false})).unwrap_err().to_string();
+    assert!(error.contains("moved"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}

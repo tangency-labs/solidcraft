@@ -101,9 +101,10 @@ Extrude makes goes into that one component. The **Component** box under Operatio
 default name (`Component1`, `Component2` and so on). When you edit the Extrude you can change
 between New Body and New Component. SolidCraft refuses the change when it would move a body or give
 a later feature another result, and names that feature: a later cut that names no bodies, for
-example, only reaches the bodies of its own component. An Extrude that is the first to build
-anything in a component shows New Component when you edit it. Choosing another operation takes it
-back to the parent component, and removes the component if nothing else uses it.
+example, reaches the bodies of the active component, or every body when that component has none, so
+moving a body into a new component can change what it cuts. An Extrude made with New Component shows
+it when you edit it. Choosing another operation takes it back to the parent component, and removes
+the component if nothing else uses it.
 
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly

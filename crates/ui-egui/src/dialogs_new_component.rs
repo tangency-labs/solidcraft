@@ -57,8 +57,8 @@ pub(crate) fn apply(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) ->
         return Ok(());
     }
     let new = chosen(d);
-    // Profiles and faces picked together make several extrusions, each of which would start a
-    // component of its own.
+    // Some picks (profiles with faces, faces of several bodies) make several extrusions, each of
+    // which would start a component of its own.
     if new && d.editing.is_none() && cmds.len() > 1 {
         return Err(tr!("ui.new_component_one_extrude").into());
     }

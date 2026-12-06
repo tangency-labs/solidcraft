@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::{Document, FeatureKind, Operation};
+use solidcraft_geom::Vec3Geom;
 
 use crate::params::{bad, bool_, str_};
 use crate::{EngineError, Result, Session};
@@ -55,7 +56,11 @@ pub(super) fn construct(s: &mut Session, p: &Value, build: fn(&mut Session, &Val
     let active = s.active_component;
     let path = s.active_occurrence_path.clone();
     let made = create(s, component_name(p)).and_then(|component| {
+        let first = s.doc.features.len();
         let mut reply = build(s, p)?;
+        for feature in s.doc_mut().features.iter_mut().skip(first).filter(|f| f.component == component) {
+            feature.started_component = component;
+        }
         if let Some(map) = reply.as_object_mut() {
             map.insert("component".into(), json!(component));
         }
@@ -134,6 +139,7 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
             };
             if let Some(feature) = trial.doc_mut().feature_mut(id) {
                 feature.component = component;
+                feature.started_component = component;
                 feature.profile_frame = frame;
             }
             same_model(trial, before, id, cmd, "into a new component")
@@ -142,6 +148,7 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
             let before = trial.doc.clone();
             if let Some(feature) = trial.doc_mut().feature_mut(id) {
                 feature.component = *to;
+                feature.started_component = 0;
                 feature.profile_frame = left_frame;
             }
             remove_if_unused(trial, *from)?;
@@ -152,7 +159,8 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
 }
 
 /// Removes `component` when nothing is left that refers to it: no feature or sketch, no
-/// component inside it, one placement, and no joint on that placement. Otherwise it stays.
+/// component inside it, one placement, and no joint, joint origin, contact set or exploded move
+/// on that placement. Otherwise it stays.
 fn remove_if_unused(trial: &mut Session, component: u64) -> Result<()> {
     let doc = &trial.doc;
     let placements: Vec<u64> = doc.occurrences.iter().filter(|o| o.component == component).map(|o| o.id).collect();
@@ -161,8 +169,13 @@ fn remove_if_unused(trial: &mut Session, component: u64) -> Result<()> {
         .joints
         .iter()
         .any(|j| [&j.a, &j.b].iter().any(|end| placements.contains(&end.occurrence) || end.inside.iter().any(|o| placements.contains(o))));
+    let placed = |o: u64| placements.contains(&o);
+    let referred = doc.assembly.origins.iter().any(|o| o.origin.occurrences().any(placed))
+        || doc.assembly.contact_sets.iter().any(|set| set.occurrences.iter().any(|o| placed(*o)))
+        || doc.assembly.exploded.iter().any(|view| view.moves.iter().any(|(o, _)| placed(*o)));
     let used = placements.len() > 1
         || jointed
+        || referred
         || doc.features.iter().any(|f| f.component == component)
         || doc.components.iter().any(|c| c.parent == component)
         || doc.occurrences.iter().any(|o| o.parent == component);
@@ -198,56 +211,90 @@ fn same_bodies(a: &Session, b: &Session) -> Result<bool> {
             (Ok(x), Ok(y)) => {
                 let corners =
                     |m: &solidcraft_kernel::BodyMeasure| [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z, m.bbox.max.x, m.bbox.max.y, m.bbox.max.z];
-                if !close(x.volume, y.volume) || !close(x.area, y.area) || !corners(&x).iter().zip(corners(&y)).all(|(x, y)| close(*x, y)) {
+                let centre = |m: &solidcraft_kernel::BodyMeasure| [m.centroid.x, m.centroid.y, m.centroid.z];
+                if !close(x.volume, y.volume)
+                    || !close(x.area, y.area)
+                    || !corners(&x).iter().zip(corners(&y)).all(|(x, y)| close(*x, y))
+                    || !centre(&x).iter().zip(centre(&y)).all(|(x, y)| close(*x, y))
+                    || !same_vertices(&body.body, &other.body)
+                {
                     return Ok(false);
                 }
             }
-            (Err(_), Err(_)) => {}
+            // A body that can't be measured can't be shown to be unchanged.
+            _ if body.body.same_shape(&other.body) => {}
             _ => return Ok(false),
         }
     }
     Ok(true)
 }
 
-/// Refuses the ownership change from `before` to `trial` when the model differs: a later feature
-/// that now fails, or a body with another shape or place. The refusal names the first feature
-/// that differs.
+/// Whether the two bodies have their exact vertices in the same places: bodies with the same
+/// volume, area, centre and box can still be turned differently.
+fn same_vertices(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+    let points = |body: &solidcraft_kernel::Body| {
+        let mut points: Vec<_> = (0..body.vertex_count()).filter_map(|i| body.vertex_point(i)).collect();
+        points.sort_by(|p, q| p.x.total_cmp(&q.x));
+        points
+    };
+    let (a, mut b) = (points(a), points(b));
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().all(|p| {
+        let reach = 1e-6 * p.x.abs().max(p.y.abs()).max(p.z.abs()).max(1.0);
+        let from = b.partition_point(|q| q.x < p.x - reach);
+        let found = b.iter().skip(from).take_while(|q| q.x <= p.x + reach).position(|q| p.distance(*q) <= 2.0 * reach);
+        found.map(|i| b.remove(from + i)).is_some()
+    })
+}
+
+/// Refuses the ownership change from `before` to `trial` when the model differs after any step
+/// from the edited feature on: a feature that now fails, or a body with another shape or place,
+/// even one a later step removes. The refusal names the first step that differs.
 fn same_model(trial: &mut Session, before: std::sync::Arc<Document>, id: u64, cmd: &str, moving: &str) -> Result<()> {
     trial.refresh();
-    let old = built(trial, before.clone(), None);
-    let new = built(trial, trial.doc.clone(), None);
-    let broken = new
-        .doc
-        .features
-        .iter()
-        .find(|f| new.model.result(f.id).is_some_and(|r| r.error.is_some()) && old.model.result(f.id).is_none_or(|r| r.error.is_none()));
-    if broken.is_none() && same_bodies(&old, &new)? {
-        return Ok(());
-    }
-    let name = |feature: u64| new.doc.feature(feature).map(|f| f.name.clone()).unwrap_or_default();
-    let mut culprit = broken.map(|f| f.id);
-    if culprit.is_none() {
-        let start = new.doc.feature_index(id).unwrap_or(0);
-        for (index, feature) in new.doc.features.iter().enumerate().skip(start) {
-            let marker = Some(index + 1);
-            if !same_bodies(&built(trial, before.clone(), marker), &built(trial, trial.doc.clone(), marker))? {
-                culprit = Some(feature.id);
-                break;
+    let after = trial.doc.clone();
+    let start = after.feature_index(id).unwrap_or(0);
+    // The history marker at each step from the edited one, then the whole timeline.
+    let markers = (start..after.features.len()).map(|index| Some(index + 1)).chain([None]);
+    let mut old = built(trial, before.clone(), Some(start + 1));
+    let mut new = built(trial, after.clone(), Some(start + 1));
+    for marker in markers {
+        for (session, doc) in [(&mut old, &before), (&mut new, &after)] {
+            if session.doc.marker != marker {
+                session.doc = doc.clone();
+                session.doc_mut().marker = marker;
+                session.refresh();
             }
         }
+        let broken = new
+            .doc
+            .features
+            .iter()
+            .find(|f| new.model.result(f.id).is_some_and(|r| r.error.is_some()) && old.model.result(f.id).is_none_or(|r| r.error.is_none()))
+            .map(|f| f.id);
+        if broken.is_none() && same_bodies(&old, &new)? {
+            continue;
+        }
+        let name = |feature: u64| after.feature(feature).map(|f| f.name.clone()).unwrap_or_default();
+        let culprit = broken.or_else(|| marker.and_then(|m| after.features.get(m.saturating_sub(1))).map(|f| f.id));
+        let edited = name(id);
+        return Err(bad(
+            cmd,
+            match culprit {
+                Some(culprit) if culprit != id => format!(
+                    "can't move `{edited}` {moving}: `{}` would then give another result. Change or remove `{}` first, or keep the operation",
+                    name(culprit),
+                    name(culprit)
+                ),
+                _ => {
+                    format!("can't move `{edited}` {moving}: its bodies would change shape or place. If the component was moved, move it back first")
+                }
+            },
+        ));
     }
-    let edited = name(id);
-    Err(bad(
-        cmd,
-        match culprit {
-            Some(culprit) if culprit != id => format!(
-                "can't move `{edited}` {moving}: `{}` would then give another result. Change or remove `{}` first, or keep the operation",
-                name(culprit),
-                name(culprit)
-            ),
-            _ => format!("can't move `{edited}` {moving}: its bodies would change shape or place. If the component was moved, move it back first"),
-        },
-    ))
+    Ok(())
 }
 
 #[cfg(test)]
