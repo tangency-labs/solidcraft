@@ -193,13 +193,13 @@ fn a_template_applied_restyles_the_sheets_and_moves_nothing() {
 
 /// A drawing saved as a template file starts new drawings and restyles others, with nothing of its
 /// model: a copy of the built-in with a company's changes is a template of its own. A later save
-/// changes no drawing made from it. Only a .json path is taken, and only inside
-/// the folders an agent may use while a scope is active.
+/// changes no drawing made from it. Only a .scdwgt path (or a .scdwg or .json name) is taken,
+/// and only inside the folders an agent may use while a scope is active.
 #[test]
 fn a_template_file_saves_and_starts_drawings() {
     let (mut s, _) = crate::cmd::drawing_view::tests::three_views();
     let folder = Folder::new("drawing-template");
-    let path = folder.path("company-a3.scdwg");
+    let path = folder.path("company-a3.scdwgt");
     // The company's name written into the built-in block, and its general tolerances typed over it.
     let mut block = solidcraft_geom::title_block::default_block();
     let owner = block.cells.iter_mut().find(|cell| cell.name == "legal_owner").unwrap();
@@ -227,8 +227,8 @@ fn a_template_file_saves_and_starts_drawings() {
     let applied = run(&mut s, "drawing.template.apply", json!({"template": path, "dry_run": true}));
     assert_eq!(applied["changed"], json!([]), "the file now holds this drawing's own format: {applied}");
     for (command, p, why) in [
-        ("drawing.template.save", json!({"path": folder.path("company.txt")}), "`path` must be a .json or .scdwg file"),
-        ("drawing.template.save", json!({}), "`path` must be a .json or .scdwg file"),
+        ("drawing.template.save", json!({"path": folder.path("company.txt")}), "`path` must be a .scdwgt file"),
+        ("drawing.template.save", json!({}), "`path` must be a .scdwgt file"),
         ("drawing.create", json!({"template": folder.path("missing.json")}), "template `"),
         ("drawing.create", json!({"template": "company"}), "no template `company`"),
     ] {
@@ -246,8 +246,39 @@ fn a_template_file_saves_and_starts_drawings() {
         let refusal = refused(&mut s, "drawing.create", json!({"template": path}));
         assert!(refusal.contains("outside the folders this agent may use"), "{refusal}");
     });
-    // A .json name gets the .scdwg file beside it, inside the scope as the name asked.
-    assert!(std::path::Path::new(&inside.path("ok.scdwg")).is_file() && !std::path::Path::new(&outside.path("no.scdwg")).exists());
+    // A .json name gets the .scdwgt file beside it, inside the scope as the name asked.
+    assert!(std::path::Path::new(&inside.path("ok.scdwgt")).is_file() && !std::path::Path::new(&outside.path("no.scdwgt")).exists());
+}
+
+/// Templates are .scdwgt files. One saved before as .scdwg (the same drawing container, only named
+/// so) still starts drawings and applies, and a save asked for under a .scdwg or .json name goes
+/// beside it as .scdwgt, the reply naming the name asked for.
+#[test]
+fn templates_save_as_scdwgt_and_scdwg_templates_still_open() {
+    let (mut s, _) = crate::cmd::drawing_view::tests::three_views();
+    let folder = Folder::new("drawing-template-extension");
+    let current = folder.path("Shop.scdwgt");
+    let saved = run(&mut s, "drawing.template.save", json!({"path": current}));
+    assert_eq!((saved["path"].as_str(), saved.get("renamed_from")), (Some(current.as_str()), None), "{saved}");
+    let upper = folder.path("Upper.SCDWGT");
+    assert_eq!(run(&mut s, "drawing.template.save", json!({"path": upper}))["path"].as_str(), Some(upper.as_str()), "any case");
+    // A template saved before as a drawing file: the same bytes under the drawing extension.
+    let older = folder.path("Older.scdwg");
+    std::fs::copy(&current, &older).unwrap();
+    let first = open_one(&s);
+    run(&mut s, "drawing.template.apply", json!({"template": "iso-a4-part"}));
+    let applied = run(&mut s, "drawing.template.apply", json!({"template": older, "dry_run": true}));
+    assert_ne!(applied["changed"], json!([]), "the .scdwg file is read and differs from A4: {applied}");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.create", json!({"name": "From the drawing file", "template": older}));
+    assert_eq!(open_one(&s).sheets[0].sheet, first.sheets[0].sheet, "the .scdwg file's sheet");
+    // Saving under a .scdwg or .json name writes .scdwgt beside it and never the name asked.
+    for asked in [folder.path("Again.scdwg"), folder.path("Again.SCDWG"), folder.path("Plain.json")] {
+        let saved = run(&mut s, "drawing.template.save", json!({"path": asked}));
+        let written = std::path::Path::new(&asked).with_extension("scdwgt").to_string_lossy().into_owned();
+        assert_eq!((saved["path"].as_str(), saved["renamed_from"].as_str()), (Some(written.as_str()), Some(asked.as_str())), "{saved}");
+        assert!(std::path::Path::new(&written).is_file() && !std::path::Path::new(&asked).exists(), "{asked}");
+    }
 }
 
 /// Save the open drawing as a template and start another from the file.
@@ -745,6 +776,18 @@ fn a_drawings_line_group_is_set_as_one_undo_step_and_saved() {
     assert_eq!(run(&mut design(), "drawing.create", json!({"line_group": "1.4"}))["line_group"], "1.4");
 }
 
+/// Picking ANSI B paper does not change the template's line group. An explicit group still wins.
+#[test]
+fn ansi_paper_keeps_the_template_line_group() {
+    let mut params = json!({
+        "template": "iso-a3-part",
+        "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"},
+    });
+    assert_eq!(run(&mut design(), "drawing.create", params.clone())["line_group"], "0.5");
+    params["line_group"] = json!("0.7");
+    assert_eq!(run(&mut design(), "drawing.create", params)["line_group"], "0.7");
+}
+
 /// A drawing chooses whether its views draw tangent edges: hide when nothing chooses, so an older
 /// drawing draws as before. `drawing.set` changes it as one undo step and every view that doesn't
 /// choose follows it; a view's own choice wins. A template keeps it, so every drawing made from the
@@ -765,7 +808,7 @@ fn a_drawings_tangent_edges_reach_its_views_and_its_templates() {
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"tangent_edges": "hide"}}));
     assert_eq!((&edges(&mut s, top)["value"], &edges(&mut s, top)["from"]), (&json!("hide"), &json!("this")));
 
-    let path = folder.path("shop-a3.scdwg");
+    let path = folder.path("shop-a3.scdwgt");
     run(&mut s, "drawing.template.save", json!({"path": path}));
     run(&mut s, "file.save", json!({"path": folder.path("block.solidcraft")}));
     let mut opened = Session::default();

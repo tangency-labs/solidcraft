@@ -564,6 +564,19 @@ impl FileLoad {
                     && r.request.design.as_deref().is_none_or(|d| design_path.is_some_and(|p| crate::documents::same_path(p, d)))
             })
     }
+    /// Whether an in-place reload (`UpdateLinks` or `ReloadCloud`) is running, queued, or waiting
+    /// to land on `tab`, so reading the active design's geometry waits for the updated design
+    /// instead of answering with stale geometry.
+    pub(crate) fn updating_tab(&self, tab: u64, design_path: Option<&str>) -> bool {
+        let targets_tab = |req: &Request| {
+            req.reads_again()
+                && req.tab.is_none_or(|t| t == tab)
+                && req.design.as_deref().is_none_or(|d| design_path.is_some_and(|p| crate::documents::same_path(p, d)))
+        };
+        self.running.as_ref().is_some_and(|r| !r.cancelled() && targets_tab(&r.request))
+            || self.queued.iter().any(|r| !r.request_cancelled() && !crate::control::chat_turn_cancelled(r.chat_turn.as_deref()) && targets_tab(r))
+            || self.waiting.iter().any(|r| !r.cancelled() && targets_tab(&r.request))
+    }
     /// The running load's progress: (features rebuilt, timeline length).
     pub fn features(&self) -> Option<(usize, usize)> {
         self.running.as_ref().map(Running::features)
@@ -4511,6 +4524,38 @@ M30
         assert!(matches!(landing(&app, &r), Land::Again));
         r.request.tries = MAX_TRIES;
         assert!(matches!(landing(&app, &r), Land::Now));
+    }
+
+    #[test]
+    fn update_links_holds_design_reads_but_not_metadata_queries() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let origin_tab = app.docs.active_tab();
+
+        let (measure_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+        let (inspect_req, _) = crate::control::ControlRequest::new("document.inspect", json!({}));
+        let (links_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "component.links", "params": {}}));
+        let (doc_list_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "document.list", "params": {}}));
+        let (rev_req, _) = crate::control::ControlRequest::new("document.revision", json!({}));
+
+        // Without an active tab reload, read-only design inspections bypass hold.
+        assert!(!app.file_load.updating_tab(origin_tab, None));
+        assert!(!app.request_must_hold(&measure_req, true, false));
+        assert!(!app.request_must_hold(&inspect_req, true, false));
+        assert!(!app.request_must_hold(&links_req, true, false));
+
+        // With UpdateLinks pending on the active tab, design-content reads hold until it lands,
+        // while metadata/status queries still pass.
+        let mut req = Request::new("", Kind::UpdateLinks);
+        req.tab = Some(origin_tab);
+        app.file_load.queued.push_back(req);
+        assert!(app.file_load.updating_tab(origin_tab, None));
+        assert!(!app.file_load.updating_tab(origin_tab + 1, None));
+        assert!(app.request_must_hold(&measure_req, true, false));
+        assert!(app.request_must_hold(&inspect_req, true, false));
+        assert!(app.request_must_hold(&links_req, true, false));
+        assert!(!app.request_must_hold(&doc_list_req, true, false));
+        assert!(!app.request_must_hold(&rev_req, true, false));
+        app.file_load.queued.clear();
     }
 
     #[test]

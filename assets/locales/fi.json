@@ -2286,7 +2286,6 @@
   "document.save_selected": "Tallenna valitut",
   "document.tab_unsaved_changes": "Tallentamattomia muutoksia",
   "document.unsaved_changes": "Tiedostossa {name} on tallentamattomia muutoksia. Jos et tallenna, ne menetetään.",
-  "drawing.template_saved_as_scdwg": "Tallennettu nimellä {name} (kuvia sisältävät pohjat tallennetaan .scdwg-muodossa)",
   "drawing_export.cancelled": "Arkin vienti peruttu",
   "drawing_export.exporting": "Viedään arkkia",
   "drawing_export.progress.rows": "Piirretään arkin rivejä",
