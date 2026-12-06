@@ -245,12 +245,14 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     let mut linker = Linker::new(engine);
     // A panel plugin may read folder fields as any command plugin does (#25305).
     folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+    viewport_wit::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     // Instantiation and static approval declarations run without command, file or clock
     // authority, even when the eventual entry is an edit. A swallowed refusal fails the call.
     let commands = std::mem::take(&mut store.data_mut().commands);
     let folders = std::mem::take(&mut store.data_mut().folders);
     let clock = std::mem::replace(&mut store.data_mut().clock, false);
+    let viewport = std::mem::replace(&mut store.data_mut().viewport, false);
     let effect = std::mem::replace(&mut store.data_mut().effect, Effect::Read);
     let described = (|| -> wasmtime::Result<_> {
         let guest = panel_bindings::PanelPlugin::instantiate(&mut *store, component, &linker)?;
@@ -260,6 +262,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     store.data_mut().commands = commands;
     store.data_mut().folders = folders;
     store.data_mut().clock = clock;
+    store.data_mut().viewport = viewport;
     store.data_mut().effect = effect;
     let (guest, described) = described?;
     let panels = match validate(declarations(described), runtime) {
@@ -346,6 +349,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         created_dirs: Vec::new(),
         clock: false,
         forms: false,
+        viewport: false,
         execution_limits: Limits::default(),
         limits: store_limits(limits, 10_000),
         failed: None,
@@ -361,8 +365,9 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         prepare_store(&mut store, limits)?;
         let response = with_interrupts(&engine, || -> wasmtime::Result<_> {
             let mut linker = Linker::new(&engine);
-            // The component instantiates with its `folders` import bound; describing grants no folder.
+            // The component instantiates with its `folders` and `viewport` imports bound; describing grants neither.
             folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+            viewport_wit::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             let guest = panel_bindings::PanelPlugin::instantiate(&mut store, &component, &linker)?;
             panel_provider!(guest).call_describe(&mut store)

@@ -2130,6 +2130,8 @@ impl Session {
             }
         }
         plugin_state.ui_caller = None;
+        plugin_state.viewport_caller = None;
+        plugin_state.clear_viewport();
         let param_check = self.param_check;
         let easyprint_upload = self.easyprint_upload.take();
         let keep_print_faces = self.keep_print_faces;
@@ -4317,11 +4319,18 @@ impl Session {
         // Plugin data is transient view state, so it stays out of undo snapshots.
         // Restore it for every command error, including failures after guest publication.
         let plugin_panels_before = (spec.id == "plugin.run").then(|| self.plugin_state.panels.clone());
+        let plugin_viewport_before = (spec.id == "plugin.run")
+            .then(|| (self.plugin_state.viewport_layers.clone(), self.plugin_state.viewport_timeline.clone(), self.plugin_state.viewport_revision));
         let result = self.execute_spec_inner(spec, params);
-        if result.is_err()
-            && let Some(panels) = plugin_panels_before
-        {
-            self.plugin_state.panels = panels;
+        if result.is_err() {
+            if let Some(panels) = plugin_panels_before {
+                self.plugin_state.panels = panels;
+            }
+            if let Some((layers, timeline, revision)) = plugin_viewport_before {
+                self.plugin_state.viewport_layers = layers;
+                self.plugin_state.viewport_timeline = timeline;
+                self.plugin_state.viewport_revision = revision;
+            }
         }
         result
     }
@@ -5397,6 +5406,11 @@ impl Session {
         // the window (including data merged into a frame or a panel the user closed).
         if prepared.computed.plugin_state.panels != prepared.source.plugin_state.panels {
             self.plugin_state.panels.clone_from(&prepared.computed.plugin_state.panels);
+        }
+        if prepared.computed.plugin_state.viewport_revision != prepared.source.plugin_state.viewport_revision {
+            self.plugin_state.viewport_layers.clone_from(&prepared.computed.plugin_state.viewport_layers);
+            self.plugin_state.viewport_timeline.clone_from(&prepared.computed.plugin_state.viewport_timeline);
+            self.plugin_state.viewport_revision = prepared.computed.plugin_state.viewport_revision;
         }
         // Disk checks and no-op source reads may finish after a newer live observation.
         // Merge only entries whose source observation is still current in the live session.

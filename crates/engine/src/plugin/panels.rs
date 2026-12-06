@@ -65,6 +65,10 @@ pub fn sync_panels(session: &mut Session) {
         }
     }
     session.plugin_state.panels.retain(|id, _| found.contains(id));
+    let disabled: Vec<String> = session.disabled_plugins.iter().cloned().collect();
+    for id in disabled {
+        session.plugin_state.clear_viewport_for(&id);
+    }
 }
 
 impl Session {

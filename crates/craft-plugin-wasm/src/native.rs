@@ -40,6 +40,7 @@ include!(concat!(env!("OUT_DIR"), "/importer.rs"));
 include!(concat!(env!("OUT_DIR"), "/importer_storage.rs"));
 include!(concat!(env!("OUT_DIR"), "/dialog.rs"));
 include!(concat!(env!("OUT_DIR"), "/folders.rs"));
+include!(concat!(env!("OUT_DIR"), "/viewport.rs"));
 
 mod folder_access;
 
@@ -295,6 +296,7 @@ struct State<H> {
     created_dirs: Vec<(String, PathBuf)>,
     clock: bool,
     forms: bool,
+    viewport: bool,
     limits: MemoryLimits,
     execution_limits: Limits,
     failed: Option<HostError>,
@@ -1222,6 +1224,7 @@ fn run_mode<H: PluginHost + 'static>(
         .iter()
         .any(|c| c.split_once('@').is_some_and(|(name, version)| name == "forms" && craft_plugin::capability_version(version) == Some((0, 1))));
     let user_storage = granted_capabilities.iter().any(|c| c.starts_with("user-storage@"));
+    let viewport = viewport::enabled(manifest);
     let (mut state, outcome) = execute(
         host,
         runtime,
@@ -1235,7 +1238,9 @@ fn run_mode<H: PluginHost + 'static>(
         granted_capabilities,
         forms,
         user_storage,
+        viewport,
         dialog,
+        manifest,
     );
     let result = (|| match outcome {
         Ok(value) => match state.host.commit_transaction() {
@@ -1278,7 +1283,9 @@ fn execute<H: PluginHost + 'static>(
     granted_capabilities: Vec<String>,
     forms: bool,
     user_storage: bool,
+    viewport: bool,
     dialog: bool,
+    manifest: &Manifest,
 ) -> (State<H>, Result<Value>) {
     let limits = &runtime.limits;
     // A long job runs for its fixed deadline, and reports its progress as often as it likes. The
@@ -1303,6 +1310,7 @@ fn execute<H: PluginHost + 'static>(
         created_dirs: Vec::new(),
         clock: runtime.permissions.clock,
         forms: forms && !dialog,
+        viewport: viewport && !dialog,
         failed: None,
         calls: 0,
         max_calls,
@@ -1319,6 +1327,7 @@ fn execute<H: PluginHost + 'static>(
         prepare_store(&mut store, limits)?;
         let wit = check_imports(&engine, &component)?;
         ui::check_imports(&engine, &component, runtime)?;
+        viewport::check_imports(&engine, &component, manifest, runtime)?;
         if wit == Wit::V0_1 && ui::enabled(runtime) {
             return Err(component_error("ui requires the current WIT version"));
         }
@@ -1334,9 +1343,11 @@ fn execute<H: PluginHost + 'static>(
                 } else if runtime.is_exporter() {
                     exporter_bindings::ExporterPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 } else if ui::enabled(runtime) {
+                    viewport_wit::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                     panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 } else {
                     // Command hooks may also import design-state or forms; the hook-only WIT world stays unchanged.
+                    viewport_wit::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                     bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 }
                 let guest = dialog_bindings::DialogPlugin::instantiate(&mut store, &component, &linker)?;
@@ -1347,6 +1358,7 @@ fn execute<H: PluginHost + 'static>(
                 let mut linker = Linker::new(&engine);
                 link_host_query(&mut linker, &store.data().granted_capabilities)?;
                 folders::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                viewport_wit::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 let guest = bindings::CommandPlugin::instantiate(&mut store, &component, &linker)?;
                 Ok(call_entry!(guest, &mut store, &entry.name, &params)?.map_err(host_error))
@@ -1605,6 +1617,7 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
     let (engine, component, _) = compile_fresh(bytes, stack_bytes(&runtime.limits, options, importer || runtime.is_exporter())?, cache().disk())?;
     let wit = check_imports(&engine, &component)?;
     ui::check_imports(&engine, &component, runtime)?;
+    viewport::check_imports(&engine, &component, manifest, runtime)?;
     let link = |e: wasmtime::Error| component_error(format!("{e:#}"));
     let hook = check_dialog_export(manifest, &engine, &component)?;
     if wit == Wit::V0_1 {
@@ -1628,8 +1641,10 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         } else if ui::enabled(runtime)
             || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
         {
+            viewport_wit::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
             panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         } else {
+            viewport_wit::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
             bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         }
         dialog_bindings::DialogPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
@@ -1650,9 +1665,11 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         exporter_bindings::ExporterPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else if ui::enabled(runtime) || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
     {
+        viewport_wit::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else {
+        viewport_wit::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         bindings::CommandPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     }
@@ -2243,6 +2260,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         created_dirs: Vec::new(),
         clock: runtime.permissions.clock,
         forms: false,
+        viewport: false,
         failed: None,
         calls: 0,
         max_calls: if dialog { limits.host_calls } else { u64::MAX },
@@ -2263,6 +2281,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
             return Err(component_error("dialog@0.1 needs the current WIT package"));
         }
         ui::check_imports(&engine, &component, runtime)?;
+        viewport::check_imports(&engine, &component, manifest, runtime)?;
         let response = with_interrupts(&engine, || match wit {
             Wit::V0_1 => v0_1::call_import(&engine, &mut store, &component, &entry.name, &file, &options),
             Wit::Current if dialog => {
@@ -2406,6 +2425,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         created_dirs: Vec::new(),
         clock: runtime.permissions.clock,
         forms: false,
+        viewport: false,
         failed: None,
         calls: 0,
         max_calls: MAX_EXPORT_CALLS,
@@ -2421,6 +2441,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
     let outcome = (|| {
         prepare_store(&mut store, limits)?;
         check_imports(&engine, &component)?;
+        viewport::check_imports(&engine, &component, manifest, runtime)?;
         let mut linker = Linker::new(&engine);
         exporter_bindings::ExporterPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
             .map_err(|e| trap(e.to_string()))?;
@@ -2458,3 +2479,4 @@ pub(crate) mod screen;
 mod tests;
 pub(crate) mod ui;
 mod v0_1;
+mod viewport;

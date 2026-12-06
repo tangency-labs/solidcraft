@@ -84,6 +84,7 @@ mod schema_order;
 mod schema_refs;
 pub mod swatches;
 pub mod ui;
+pub mod viewport;
 pub use input::FONT_KEY;
 pub use input::check_input;
 pub use input::check_input_field;
@@ -232,6 +233,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("themes", (0, 1)),
     ("ui", (0, 1)),
     ("user-storage", (0, 1)),
+    ("viewport", (0, 1)),
 ];
 /// Older versions of [`CAPABILITIES`] the host still serves: plugins built against
 /// `craft:plugin@0.1.0` ([`WIT_0_1`]) run unchanged.
@@ -542,6 +544,23 @@ pub trait PluginHost {
     /// Change visibility only for a panel the calling plugin declared.
     fn ui_show_panel(&mut self, _panel: &str, _visible: bool) -> Result<()> {
         Err(HostError::Unsupported { reason: "plugin panels are unavailable".into() })
+    }
+    /// Insert or replace a named transient viewport overlay layer owned by the calling plugin.
+    /// Rollback must discard these updates; successful updates never dirty the design or push undo.
+    fn viewport_set_layer(&mut self, _layer: &viewport::Layer) -> Result<()> {
+        Err(HostError::Unsupported { reason: "plugin viewport overlays are unavailable".into() })
+    }
+    /// Remove a named viewport overlay layer owned by the calling plugin.
+    fn viewport_remove_layer(&mut self, _id: &str) -> Result<()> {
+        Err(HostError::Unsupported { reason: "plugin viewport overlays are unavailable".into() })
+    }
+    /// Clear every viewport overlay layer and timeline owned by the calling plugin.
+    fn viewport_clear_layers(&mut self) -> Result<()> {
+        Err(HostError::Unsupported { reason: "plugin viewport overlays are unavailable".into() })
+    }
+    /// Register or clear the host-driven playback timeline for the calling plugin's overlays.
+    fn viewport_set_timeline(&mut self, _timeline: Option<&viewport::Timeline>) -> Result<()> {
+        Err(HostError::Unsupported { reason: "plugin viewport overlays are unavailable".into() })
     }
 }
 

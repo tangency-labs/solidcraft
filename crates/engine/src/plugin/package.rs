@@ -139,6 +139,7 @@ pub fn remove(s: &mut Session, id: &str, remove_user_data: bool) -> Result<Remov
     }
     std::fs::remove_dir_all(path).map_err(io)?;
     s.plugin_state.packages.remove(id);
+    s.plugin_state.clear_viewport_for(id);
     s.disabled_plugins.remove(id);
     Ok(RemoveResult { id: id.into(), removed: true, param_warnings: vec![] })
 }

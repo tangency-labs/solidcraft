@@ -26,6 +26,9 @@ struct App {
     panel_data: craft_plugin::ui::PanelData,
     saved_panel_data: Option<craft_plugin::ui::PanelData>,
     panel_visible: bool,
+    viewport_layers: BTreeMap<String, craft_plugin::viewport::Layer>,
+    viewport_cleared: usize,
+    viewport_timeline_calls: usize,
     interactive: bool,
     forms: Vec<(String, Value)>,
     messages: Vec<(craft_plugin::LogLevel, String)>,
@@ -155,6 +158,23 @@ impl PluginHost for App {
     fn ui_show_panel(&mut self, panel: &str, visible: bool) -> Result<()> {
         assert_eq!(panel, "jobs");
         self.panel_visible = visible;
+        Ok(())
+    }
+    fn viewport_set_layer(&mut self, layer: &craft_plugin::viewport::Layer) -> Result<()> {
+        self.viewport_layers.insert(layer.id.clone(), layer.clone());
+        Ok(())
+    }
+    fn viewport_remove_layer(&mut self, id: &str) -> Result<()> {
+        self.viewport_layers.remove(id);
+        Ok(())
+    }
+    fn viewport_clear_layers(&mut self) -> Result<()> {
+        self.viewport_layers.clear();
+        self.viewport_cleared += 1;
+        Ok(())
+    }
+    fn viewport_set_timeline(&mut self, _timeline: Option<&craft_plugin::viewport::Timeline>) -> Result<()> {
+        self.viewport_timeline_calls += 1;
         Ok(())
     }
     fn log(&mut self, message: &str) {
@@ -1315,6 +1335,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         created_dirs: Vec::new(),
         clock: false,
         forms: false,
+        viewport: false,
         execution_limits: Limits::default(),
         limits: MemoryLimits { inner: StoreLimitsBuilder::new().build(), peak_bytes: 0 },
         failed: None,
@@ -3469,4 +3490,103 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
     assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
+}
+
+fn viewport_component() -> Vec<u8> {
+    let (pkg, ver) = craft_plugin::API.split_once('@').unwrap();
+    let wat = format!(
+        r#"(component
+            (type $ty-types (instance
+                (type $s string)
+                (export "json" (type (eq $s)))
+                (type $cf (record (field "command" string) (field "reason" string)))
+                (export "command-failure" (type $cfe (eq $cf)))
+                (type $ff (record (field "field" string) (field "reason" string)))
+                (export "field-failure" (type $ffe (eq $ff)))
+                (type $pe (variant
+                    (case "permission-denied" string)
+                    (case "command-failed" $cfe)
+                    (case "limit-exceeded" string)
+                    (case "invalid-manifest" $ffe)
+                    (case "invalid-input" $ffe)
+                    (case "trap" string)
+                    (case "cancelled")
+                    (case "unsupported" string)))
+                (export "plugin-error" (type (eq $pe)))))
+            (import "{pkg}/types@{ver}" (instance $types (type $ty-types)))
+            (alias export $types "json" (type $json_t))
+            (alias export $types "plugin-error" (type $err))
+            (type $ty-vp (instance
+                (alias outer 1 $err (type $e0))
+                (export "plugin-error" (type $e1 (eq $e0)))
+                (type $res (result (error $e1)))
+                (type $fn (func (result $res)))
+                (export "clear-layers" (func (type $fn)))))
+            (import "{pkg}/viewport@{ver}" (instance $vp (type $ty-vp)))
+            (alias export $vp "clear-layers" (func $clear))
+            (core module $alloc
+                (memory (export "memory") 1)
+                (data (i32.const 16) "{{}}")
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 256))
+            (core instance $ai (instantiate $alloc))
+            (alias core export $ai "memory" (core memory $mem))
+            (alias core export $ai "realloc" (core func $realloc))
+            (core func $clear_low (canon lower (func $clear) (memory $mem) (realloc $realloc) string-encoding=utf8))
+            (core module $m
+                (import "a" "memory" (memory 1))
+                (import "vp" "clear" (func $clear (param i32)))
+                (func (export "execute") (param i32 i32 i32 i32) (result i32)
+                    (call $clear (i32.const 64))
+                    (i32.store8 (i32.const 0) (i32.const 0))
+                    (i32.store (i32.const 4) (i32.const 16))
+                    (i32.store (i32.const 8) (i32.const 2))
+                    (i32.const 0)))
+            (core instance $mi (instantiate $m
+                (with "a" (instance (export "memory" (memory $mem))))
+                (with "vp" (instance (export "clear" (func $clear_low))))))
+            (func $exec (param "entry" string) (param "params" $json_t) (result (result $json_t (error $err)))
+                (canon lift (core func $mi "execute") (memory $mem) (realloc $realloc) string-encoding=utf8))
+            (instance $entry_inst (export "execute" (func $exec)))
+            (export "{pkg}/entry@{ver}" (instance $entry_inst)))"#
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+#[test]
+fn viewport_import_is_capability_gated_in_check_and_run() {
+    let bytes = viewport_component();
+    let without_cap = craft_plugin::parse_manifest(
+        json!({
+            "id": "vp-test", "name": "VP Test", "version": "1.0.0",
+            "capabilities": ["commands@0.2"],
+            "runtime": { "module": "vp.wasm", "entries": [{"name": "go", "effect": "read"}], "commands": [] }
+        })
+        .to_string()
+        .as_bytes(),
+        "vp-test",
+    )
+    .unwrap();
+    let err = check_component(&without_cap, &bytes, RuntimeOptions::default()).unwrap_err();
+    assert!(matches!(err, HostError::PermissionDenied { .. }), "{err}");
+    let mut app = App::default();
+    let run_err = run(&mut app, &without_cap, &bytes, "go", &json!({}));
+    assert!(matches!(run_err, Err(HostError::PermissionDenied { .. })), "{run_err:?}");
+
+    let with_opt_cap = craft_plugin::parse_manifest(
+        json!({
+            "id": "vp-test", "name": "VP Test", "version": "1.0.0",
+            "capabilities": ["commands@0.2"],
+            "optional_capabilities": ["viewport@0.1"],
+            "runtime": { "module": "vp.wasm", "entries": [{"name": "go", "effect": "read"}], "commands": [] }
+        })
+        .to_string()
+        .as_bytes(),
+        "vp-test",
+    )
+    .unwrap();
+    check_component(&with_opt_cap, &bytes, RuntimeOptions::default()).unwrap();
+    let mut app = App::default();
+    let result = run(&mut app, &with_opt_cap, &bytes, "go", &json!({}));
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(app.viewport_cleared, 1);
 }

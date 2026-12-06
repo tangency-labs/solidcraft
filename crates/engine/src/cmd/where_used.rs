@@ -439,6 +439,8 @@ fn work_session(session: &Session) -> Session {
         }
     }
     work.plugin_state.ui_caller = None;
+    work.plugin_state.viewport_caller = None;
+    work.plugin_state.clear_viewport();
     work.plugin_state.link_changes = Default::default();
     work.plugin_state.link_reads = Default::default();
     work.plugin_state.link_read_source = Default::default();

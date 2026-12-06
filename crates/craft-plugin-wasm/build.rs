@@ -78,6 +78,11 @@ fn main() -> Result<(), Box<dyn Error>> {
          use folder_bindings::{namespace}::{name}::folders;\n"
     );
     fs::write(PathBuf::from(env::var("OUT_DIR")?).join("folders.rs"), folders)?;
+    let viewport = format!(
+        "mod viewport_bindings {{ wasmtime::component::bindgen!({{ path: \"../craft-plugin/wit\", world: \"viewport-overlay\", with: {{ \"{package_name}/types\": super::bindings::{namespace}::{name}::types }} }}); }}\n\
+         use viewport_bindings::{namespace}::{name}::viewport as viewport_wit;\n"
+    );
+    fs::write(PathBuf::from(env::var("OUT_DIR")?).join("viewport.rs"), viewport)?;
     // An exporter reads the design through the command world's `commands`, so it shares that
     // world's host state too.
     let exporter = format!(

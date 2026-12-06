@@ -2,6 +2,7 @@
 
 use crate::{EngineError, Result, Session};
 pub use craft_plugin::ui;
+pub use craft_plugin::viewport;
 pub use craft_plugin::{
     API, DesignToken, Effect, Entry, EntryKind, ExportOutput, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity,
     MAX_APPROVED_FUEL, MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot,
@@ -121,6 +122,15 @@ pub struct AppState {
     pub panels: BTreeMap<String, PanelPackage>,
     /// Namespace of the component currently updating panel data.
     pub ui_caller: Option<String>,
+    /// Transient, host-drawn viewport overlay layers keyed by `plugin_id -> layer_id`.
+    /// Never serialised into a design and never pushed onto the undo stack.
+    pub viewport_layers: BTreeMap<String, BTreeMap<String, viewport::Layer>>,
+    /// Active host-driven playback timeline (`(owner_plugin_id, Timeline)`), transient like layers.
+    pub viewport_timeline: Option<(String, viewport::Timeline)>,
+    /// Monotonic revision bumped whenever `viewport_layers` or `viewport_timeline` changes.
+    pub viewport_revision: u64,
+    /// Namespace of the component currently allowed to update viewport overlays (`viewport@0.1`).
+    pub viewport_caller: Option<String>,
     pub grants: BTreeMap<String, Grants>,
     /// Adapter folder grants for the active call; runtime calls use the package's approved grants.
     pub file_grants: Vec<FileGrant>,
@@ -242,6 +252,7 @@ impl AppState {
         self.packages == other.packages
             && self.panels == other.panels
             && self.ui_caller == other.ui_caller
+            && self.viewport_caller == other.viewport_caller
             && self.grants == other.grants
             && self.file_grants == other.file_grants
             && self.user.dialog_folders == other.user.dialog_folders
@@ -491,6 +502,11 @@ fn newly_failing<'a>(before: &Session, after: &'a Session) -> Option<&'a solidcr
 /// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
 fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
+    if live.plugin_state.viewport_revision != computed.plugin_state.viewport_revision {
+        live.plugin_state.viewport_layers.clone_from(&computed.plugin_state.viewport_layers);
+        live.plugin_state.viewport_timeline.clone_from(&computed.plugin_state.viewport_timeline);
+        live.plugin_state.viewport_revision = computed.plugin_state.viewport_revision;
+    }
     if changed_by(live, &computed) {
         return live.accept_computed(computed);
     }
@@ -997,6 +1013,8 @@ fn run_package(
         panels::register_package(&mut scratch, &package)?;
         scratch.plugin_state.workspace_hook = read_only;
         scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
+        scratch.plugin_state.viewport_caller =
+            package.manifest.granted_capabilities().iter().any(|c| c.starts_with("viewport@")).then(|| package.manifest.id.clone());
         scratch.plugin_state.file_grants = grants.folders;
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
@@ -1071,6 +1089,7 @@ mod panels;
 pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
 pub mod storage;
 pub mod user_storage;
+mod viewport_overlay;
 #[cfg(not(target_arch = "wasm32"))]
 pub use package::{remove, store_grants, validate_grants};
 
@@ -1307,11 +1326,13 @@ impl PluginHost for SolidCraftHost {
         let before = s.doc.clone();
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
+        let viewport_caller = s.plugin_state.viewport_caller.clone();
         let link_scope = scope.clone();
         let reply = solidcraft_io::vfs::scoped(Some(scope), || s.execute(name, params));
         // Replacing the design clears ambient callers. This component still owns its
-        // active transaction and may populate its panels for the newly opened design.
+        // active transaction and may populate its panels/overlays for the newly opened design.
         s.plugin_state.ui_caller = ui_caller;
+        s.plugin_state.viewport_caller = viewport_caller;
         let reply = reply.map_err(|e| HostError::CommandFailed { command: name.into(), reason: e.to_string() })?;
         // A linked design the plugin brought in (any link its file or design command added or
         // pointed elsewhere, those of a design it opened too) is read again later, by the app,
@@ -1423,6 +1444,30 @@ impl PluginHost for SolidCraftHost {
             return Err(HostError::PermissionDenied { permission: "ui.show-panel from listener".into() });
         }
         panels::show_panel(self.transaction.as_mut(), panel, visible)
+    }
+    fn viewport_set_layer(&mut self, layer: &viewport::Layer) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "viewport.set-layer from listener".into() });
+        }
+        viewport_overlay::set_layer(self.transaction.as_mut(), layer)
+    }
+    fn viewport_remove_layer(&mut self, id: &str) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "viewport.remove-layer from listener".into() });
+        }
+        viewport_overlay::remove_layer(self.transaction.as_mut(), id)
+    }
+    fn viewport_clear_layers(&mut self) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "viewport.clear-layers from listener".into() });
+        }
+        viewport_overlay::clear_layers(self.transaction.as_mut())
+    }
+    fn viewport_set_timeline(&mut self, timeline: Option<&viewport::Timeline>) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "viewport.set-timeline from listener".into() });
+        }
+        viewport_overlay::set_timeline(self.transaction.as_mut(), timeline)
     }
     fn granted_command_groups(&self) -> BTreeSet<String> {
         self.groups.clone()

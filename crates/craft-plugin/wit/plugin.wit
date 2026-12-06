@@ -416,6 +416,166 @@ world panel-dialog-plugin {
     export dialog-provider;
 }
 
+/// Native GPU viewport overlay layers and 60 FPS keyframed playback (capability `viewport@0.1`,
+/// RFC 0015 §3 + `polyline-sequence` + `motion-study-sync`). Host-rendered and transient: never
+/// serialised into a `.sc` design and never pushes an undo step.
+interface viewport {
+    use types.{plugin-error};
+
+    record vec3 { x: f32, y: f32, z: f32 }
+
+    /// Semantic colour role resolved against the active SolidCraft theme, plus `scalar-ramp` for
+    /// per-vertex scalar colouring (e.g. tension / strain / temperature).
+    enum color-role {
+        accent,
+        accent-muted,
+        ok,
+        warn,
+        danger,
+        neutral,
+        scalar-ramp,
+    }
+
+    variant paint {
+        role(color-role),
+        /// Packed `0xRRGGBBAA` (straight alpha).
+        rgba(u32),
+    }
+
+    enum line-style { solid, dashed, dotted }
+
+    record polyline {
+        id: string,
+        /// Packed XYZ triples (`N * 3`).
+        points: list<f32>,
+        /// Optional per-vertex time (`N`) for time-sliced animation along a path.
+        times: option<list<f32>>,
+        paint: paint,
+        style: line-style,
+        width-px: f32,
+        /// `0.0` = screen-space line; `> 0.0` = 3D shaded tube of this radius in mm.
+        radius-mm: f32,
+        depth-test: bool,
+    }
+
+    /// Keyframed polyline trajectory for smooth 60 FPS GPU playback (ropes, cables, threads,
+    /// toolpaths, deformed beams) without crossing the Wasm boundary per frame.
+    record polyline-sequence {
+        id: string,
+        /// Monotonic non-decreasing frame timestamps (`F`), in timeline units.
+        frame-times: list<f32>,
+        /// Vertices per frame (`N >= 2`).
+        point-count: u32,
+        /// Packed frame-major XYZ triples (`F * N * 3`).
+        positions: list<f32>,
+        /// Optional per-vertex normalized scalars in `0.0..=1.0` (`F * N`).
+        scalars: option<list<f32>>,
+        closed: bool,
+        paint: paint,
+        /// Physical tube radius in mm (`0.0` = line only).
+        radius-mm: f32,
+        /// Minimum screen-space pixel width so fine threads remain visible when zoomed out.
+        min-width-px: f32,
+        depth-test: bool,
+    }
+
+    record point-set {
+        id: string,
+        /// Packed XYZ triples (`N * 3`).
+        points: list<f32>,
+        paint: paint,
+        size-px: f32,
+        depth-test: bool,
+    }
+
+    record label {
+        id: string,
+        at: vec3,
+        text: string,
+        paint: paint,
+    }
+
+    record mesh-overlay {
+        id: string,
+        /// Packed XYZ triples (`V * 3`).
+        positions: list<f32>,
+        /// Optional packed XYZ normals (`V * 3`).
+        normals: option<list<f32>>,
+        /// Triangle indices (`T * 3`), each `< V`.
+        indices: list<u32>,
+        paint: paint,
+        /// Optional rigid-body animation timestamps (`F`).
+        frame-times: option<list<f32>>,
+        /// Optional 3x4 row-major affine transforms (`F * 12`).
+        transforms: option<list<f32>>,
+        depth-test: bool,
+    }
+
+    variant primitive {
+        polyline(polyline),
+        polyline-sequence(polyline-sequence),
+        points(point-set),
+        label(label),
+        mesh(mesh-overlay),
+    }
+
+    record layer {
+        id: string,
+        title: string,
+        visible: bool,
+        pickable: bool,
+        primitives: list<primitive>,
+    }
+
+    record timeline-marker {
+        time: f32,
+        label: string,
+        role: color-role,
+    }
+
+    /// Lockstep binding to a SolidCraft `motion.study` in the active assembly.
+    record motion-study-sync {
+        study-name: string,
+        start-step: f32,
+        end-step: f32,
+    }
+
+    record timeline {
+        duration: f32,
+        unit: string,
+        looping: bool,
+        default-speed: f32,
+        markers: list<timeline-marker>,
+        motion-sync: option<motion-study-sync>,
+    }
+
+    /// Insert or replace a named overlay layer owned by this plugin.
+    set-layer: func(layer: layer) -> result<_, plugin-error>;
+    /// Remove a named overlay layer owned by this plugin.
+    remove-layer: func(id: string) -> result<_, plugin-error>;
+    /// Clear every overlay layer and timeline owned by this plugin.
+    clear-layers: func() -> result<_, plugin-error>;
+    /// Register or clear the host-driven playback timeline for this plugin's overlays.
+    set-timeline: func(timeline: option<timeline>) -> result<_, plugin-error>;
+}
+
+/// Host-binding world for additive `viewport@0.1` imports.
+world viewport-overlay {
+    import viewport;
+}
+
+/// Additive command world with native GPU viewport overlays.
+world command-viewport-plugin {
+    include command-plugin;
+    import viewport;
+}
+
+/// Additive panel world with native GPU viewport overlays.
+world panel-viewport-plugin {
+    include panel-plugin;
+    import viewport;
+}
+
 // Optional, additive capability dialog@0.1. Existing worlds retain their exports.
 interface dialog-provider {
     use types.{json, plugin-error};

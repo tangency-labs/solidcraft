@@ -1238,6 +1238,7 @@ fn capabilities_are_checked_at_load_with_plain_refusals() {
     assert!(check_capabilities(&caps(&["commands@0.2"]), "Craft").is_ok());
     assert!(check_capabilities(&caps(&["formats@0.1", "evaluate@0.1"]), "Craft").is_ok());
     assert!(check_capabilities(&caps(&["formats@0.2", "evaluate@0.2"]), "Craft").is_ok());
+    assert!(check_capabilities(&caps(&["viewport@0.1"]), "Craft").is_ok());
     let refused = |list: &[&str]| match check_capabilities(&caps(list), "Craft") {
         Err(HostError::UnsupportedCapability { reason, .. }) => reason,
         other => panic!("{list:?}: {other:?}"),
@@ -1245,7 +1246,7 @@ fn capabilities_are_checked_at_load_with_plain_refusals() {
     assert_eq!(refused(&["commands@0.3"]), "needs commands 0.3; update Craft or the plugin");
     assert_eq!(refused(&["commands@1.0"]), "needs commands 1.0; update Craft or the plugin");
     assert!(refused(&["commands@0.0"]).contains("was built for commands 0.0") && refused(&["commands@0.0"]).ends_with("update the plugin"));
-    assert!(refused(&["viewport@0.1"]).starts_with("needs viewport 0.1, which this version of Craft does not have"));
+    assert!(refused(&["haptics@0.1"]).starts_with("needs haptics 0.1, which this version of Craft does not have"));
     for bad in [&["commands"][..], &["commands@x"], &["commands@0.1", "commands@0.1"], &["Commands@0.1"], &["commands@0.1.2.3"]] {
         assert!(matches!(check_capabilities(&caps(bad), "Craft"), Err(HostError::InvalidManifest { .. })), "{bad:?}");
     }
