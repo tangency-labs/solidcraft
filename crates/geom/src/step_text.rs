@@ -9,16 +9,20 @@
 //! re-import even though nothing the import produces has changed.
 //!
 //! [`normalize_header_timestamps`] replaces every ISO-8601 date or date-time
-//! found inside a single-quoted string of the header section (everything
-//! between `HEADER;` and the first `ENDSEC;`) with a fixed sentinel. The DATA
-//! section and the rest of the file are byte-for-byte untouched. The result
-//! is only ever used for cache keys: the parser still sees the original
-//! bytes, so the geometry import is unaffected. Imports that could differ
-//! still get different keys; imports that cannot differ now collide on one
-//! entry.
+//! found inside a single-quoted string of the header section (the region
+//! between `HEADER;` and the matching `ENDSEC;`) with a fixed sentinel. The
+//! DATA section and the rest of the file are byte-for-byte untouched. The
+//! result is only ever used for cache keys: the parser still sees the
+//! original bytes, so the geometry import is unaffected. Imports that could
+//! differ still get different keys; imports that cannot differ now collide on
+//! one entry.
 //!
-//! Anything unreadable is returned unchanged: a cache key may fall back to
-//! the raw bytes, but must never be wrong about them.
+//! Only files that carry the `ISO-10303-21;` magic are normalized at all;
+//! anything else (JSON linked designs, random bytes, …) is returned
+//! unchanged. Comments are skipped when locating the header boundaries;
+//! date-like text inside a comment is left as written. Anything unreadable is
+//! passed through unchanged — a cache key may fall back to the raw bytes, but
+//! must never be wrong about them.
 
 use std::borrow::Cow;
 
@@ -28,8 +32,8 @@ const PINNED_TIMESTAMP: &[u8] = b"1980-01-01T00:00:00";
 /// Replace every ISO-8601 date or date-time inside a single-quoted string of
 /// the STEP header with [`PINNED_TIMESTAMP`].
 ///
-/// Returns the input borrowed when there is no header to normalize, no
-/// timestamp to pin, or anything unexpected in the header layout.
+/// Returns the input borrowed when the file is not STEP, has no readable
+/// header, or contains no timestamp to pin.
 pub fn normalize_header_timestamps(bytes: &[u8]) -> Cow<'_, [u8]> {
     let Some(header_end) = header_end(bytes) else {
         return Cow::Borrowed(bytes);
@@ -40,9 +44,16 @@ pub fn normalize_header_timestamps(bytes: &[u8]) -> Cow<'_, [u8]> {
     let mut segment_start = 0usize;
     let mut i = 0usize;
     while i < header.len() {
-        if header[i] != b'\'' {
-            i += 1;
-            continue;
+        match header[i] {
+            b'/' if header.get(i + 1) == Some(&b'*') => {
+                i = skip_comment(header, i).unwrap_or(header.len());
+                continue;
+            }
+            b'\'' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
         }
         // One single-quoted string; a doubled quote inside is an escaped quote.
         let content_start = i + 1;
@@ -75,27 +86,115 @@ pub fn normalize_header_timestamps(bytes: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// End offset (just past `ENDSEC;`) of the header section, case-insensitively.
+/// End offset (just past the header's terminating `ENDSEC…;`), or `None` when
+/// the bytes are not a readable STEP file.
 fn header_end(bytes: &[u8]) -> Option<usize> {
-    let header = find_ci(bytes, b"HEADER;", 0)?;
-    let endsec = find_ci(bytes, b"ENDSEC;", header + b"HEADER;".len())?;
-    Some(endsec + b"ENDSEC;".len())
-}
-
-/// Case-insensitive byte search for `needle` in `hay` starting at `from`.
-fn find_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
+    if !has_step_magic(bytes) {
         return None;
     }
-    let first = needle[0].to_ascii_lowercase();
-    let mut i = from;
-    while i + needle.len() <= hay.len() {
-        if hay[i].to_ascii_lowercase() == first && hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            return Some(i);
+    let mut i = 0;
+    let mut header_seen = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_comment(bytes, i)?;
+                continue;
+            }
+            b'\'' => {
+                i = skip_string(bytes, i)?;
+                continue;
+            }
+            _ => {}
+        }
+        if !header_seen {
+            if let Some(end) = section_keyword_end(bytes, i, b"HEADER") {
+                header_seen = true;
+                i = end;
+                continue;
+            }
+        } else if let Some(end) = section_keyword_end(bytes, i, b"ENDSEC") {
+            return Some(end);
         }
         i += 1;
     }
     None
+}
+
+/// Whether the file starts with the ISO 10303-21 magic line (optional BOM and
+/// whitespace allowed).
+fn has_step_magic(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    if bytes.starts_with(b"\xEF\xBB\xBF") {
+        i = 3;
+    }
+    while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        i += 1;
+    }
+    let magic = b"ISO-10303-21";
+    if bytes.len() < i + magic.len() || !bytes[i..i + magic.len()].eq_ignore_ascii_case(magic) {
+        return false;
+    }
+    i += magic.len();
+    while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b';')
+}
+
+/// If `bytes[i..]` begins with the section keyword `kw` (case-insensitive),
+/// followed by optional whitespace and comments and then `;`, return the
+/// offset just past the `;`. The keyword must not be part of a longer
+/// identifier (`MYENDSEC;` does not match).
+fn section_keyword_end(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
+    if i > 0 && is_ident_continue(bytes[i - 1]) {
+        return None;
+    }
+    if bytes.len() < i + kw.len() || !bytes[i..i + kw.len()].eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let mut j = i + kw.len();
+    loop {
+        match bytes.get(j)? {
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => j += 1,
+            b'/' if bytes.get(j + 1) == Some(&b'*') => j = skip_comment(bytes, j)?,
+            b';' => return Some(j + 1),
+            _ => return None,
+        }
+    }
+}
+
+/// Index just past a `/* ... */` comment starting at `start`.
+fn skip_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 2;
+    while j + 1 < bytes.len() {
+        if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Index just past a single-quoted string starting at `start` (the opening
+/// quote). A doubled quote inside the string is an escaped quote.
+fn skip_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    loop {
+        match bytes.get(i)? {
+            b'\'' => {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                } else {
+                    return Some(i + 1);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Whether `bytes` is an ISO-8601 date or date-time as STEP writers emit it:
@@ -197,7 +296,7 @@ mod tests {
             b"',('author'),('org'),'pre','sys','none');\nENDSEC;\nDATA;\n#1=PRODUCT('2026-12-06T14:12:52','x');\nENDSEC;\nEND-ISO-10303-21;\n",
         );
         let out = normalize_header_timestamps(&input);
-        // The DATA section copy keeps its bytes; the FILE_NAME copy is pinned.
+        // The DATA section keeps its bytes; the FILE_NAME copy is pinned.
         assert!(out.windows(19).any(|w| w == b"2026-12-06T14:12:52"));
         assert_eq!(out.windows(PINNED_TIMESTAMP.len()).filter(|w| *w == PINNED_TIMESTAMP).count(), 1);
     }
@@ -257,5 +356,77 @@ mod tests {
         for bad in [&b""[..], b"not-a-date", b"2026-12-06T", b"2026-12-06T14:12:52Zjunk"] {
             assert!(!is_iso_datetime(bad), "{}", String::from_utf8_lossy(bad));
         }
+    }
+
+    // --- Regression tests for review findings on PR #27485 ---
+
+    #[test]
+    fn spaced_endsec_keeps_data_out_of_the_normalization() {
+        let input = b"ISO-10303-21;\nHEADER;\nFILE_NAME('p.step','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\nENDSEC ;\nDATA;\n#1=PRODUCT('2026-01-02','x');\nENDSEC;\nEND-ISO-10303-21;\n";
+        let out = normalize_header_timestamps(input);
+        let text = String::from_utf8(out.into_owned()).unwrap();
+        // Header pinned…
+        assert!(text.contains("FILE_NAME('p.step','1980-01-01T00:00:00'"));
+        // …but the DATA date is untouched.
+        assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{text}");
+    }
+
+    #[test]
+    fn endsec_inside_a_header_string_does_not_end_the_header() {
+        let input = b"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ENDSEC; marker','2024-03-04T00:00:00Z'),'2;1');\nFILE_NAME('p.step','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\nENDSEC;\nDATA;\n#1=PRODUCT('2026-01-02','x');\nENDSEC;\nEND-ISO-10303-21;\n";
+        let out = normalize_header_timestamps(input);
+        let text = String::from_utf8(out.into_owned()).unwrap();
+        // The header string carrying a pure datetime is pinned…
+        assert!(text.contains("'1980-01-01T00:00:00'"), "{text}");
+        // …the string that merely mentions ENDSEC; is untouched…
+        assert!(text.contains("'ENDSEC; marker'"), "{text}");
+        // …and the DATA date is not.
+        assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{text}");
+    }
+
+    #[test]
+    fn comment_before_endsec_does_not_end_the_header() {
+        let input = b"ISO-10303-21;\nHEADER;\n/* ENDSEC; */ FILE_NAME('p.step','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\n/* trailing */ ENDSEC;\nDATA;\n#1=PRODUCT('2026-01-02','x');\nENDSEC;\nEND-ISO-10303-21;\n";
+        let out = normalize_header_timestamps(input);
+        let text = String::from_utf8(out.into_owned()).unwrap();
+        assert!(text.contains("FILE_NAME('p.step','1980-01-01T00:00:00'"));
+        assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{text}");
+    }
+
+    #[test]
+    fn keyword_must_not_be_part_of_a_longer_word() {
+        // MYENDSEC is not ENDSEC: the string below must survive untouched and
+        // the real ENDSEC (after it) still bounds the header.
+        let input = b"ISO-10303-21;\nHEADER;\nFILE_NAME('MYENDSEC; ','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+        let out = normalize_header_timestamps(input);
+        let text = String::from_utf8(out.into_owned()).unwrap();
+        assert!(text.contains("MYENDSEC; '"), "{text}");
+        assert!(text.contains("'2026-12-06T14:12:52'") || text.contains("'1980-01-01T00:00:00'"));
+    }
+
+    #[test]
+    fn json_like_bytes_are_returned_untouched() {
+        let input = br#"{"name": "HEADER; '2026-01-02T00:00:00' ENDSEC;", "rev": 2}"#;
+        let out = normalize_header_timestamps(input);
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), input);
+    }
+
+    #[test]
+    fn lowercase_keywords_are_normalized() {
+        let input = b"iso-10303-21;\nheader;\nFILE_NAME('p.step','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\nendsec ;\nDATA;\n#1=PRODUCT('2026-01-02','x');\nENDSEC;\nEND-ISO-10303-21;\n";
+        let out = normalize_header_timestamps(input);
+        let text = String::from_utf8(out.into_owned()).unwrap();
+        assert!(text.contains("'1980-01-01T00:00:00'"), "{text}");
+        assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{text}");
+    }
+
+    #[test]
+    fn crlf_line_endings_are_supported() {
+        let input = b"ISO-10303-21;\r\nHEADER;\r\nFILE_NAME('p.step','2026-12-06T14:12:52',('a'),('o'),'p','s','n');\r\nENDSEC ;\r\nDATA;\r\n#1=PRODUCT('2026-01-02','x');\r\nENDSEC;\r\nEND-ISO-10303-21;\r\n";
+        let out = normalize_header_timestamps(input);
+        let text = String::from_utf8(out.into_owned()).unwrap();
+        assert!(text.contains("'1980-01-01T00:00:00'"), "{text}");
+        assert!(text.contains("#1=PRODUCT('2026-01-02','x')"), "{text}");
     }
 }

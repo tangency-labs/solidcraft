@@ -2143,9 +2143,9 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std
     step_import_selection_with_workers(text, workers, None)
 }
 
-/// The STEP text with the header's volatile timestamps pinned to a fixed sentinel, so a file
-/// re-exported with only the time changed keys the import caches identically. Borrows the input
-/// when nothing needs pinning (a header already pinned, or no header at all).
+/// The STEP text with the header's volatile timestamps pinned to a fixed sentinel, for cache
+/// keys only: the parser always sees the original text. Borrows the input when nothing needs
+/// pinning (a header already pinned, or no header at all).
 fn pinned_text(text: &str) -> std::borrow::Cow<'_, str> {
     match solidcraft_geom::step_text::normalize_header_timestamps(text.as_bytes()) {
         std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(text),
@@ -2157,16 +2157,15 @@ fn pinned_text(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Option<usize>) -> Result<std::sync::Arc<StepImport>> {
-    let text = pinned_text(text);
-    let text = text.as_ref();
-    let (key, heal) = (text_key(text, body_index), crate::heals_tolerance_defects());
+    let pinned = pinned_text(text);
+    let (key, heal) = (text_key(pinned.as_ref(), body_index), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
         return Ok(imp);
     }
     let _span = solidcraft_profile::span("import", "step.import");
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
-    let stored = store::find(text, body_index, heal);
+    let stored = store::find(pinned.as_ref(), body_index, heal);
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
@@ -2357,12 +2356,11 @@ impl StepReading {
             return Err(crate::watch::cancelled_error("STEP import"));
         }
         let pinned = pinned_text(text);
-        let text = pinned.as_ref();
-        let (key, heal) = (text_key(text, body_index), crate::heals_tolerance_defects());
+        let (key, heal) = (text_key(pinned.as_ref(), body_index), crate::heals_tolerance_defects());
         if let Some(imp) = recent(key, heal) {
             return Ok(StepReading { state: ReadingState::Cached(imp) });
         }
-        let stored = store::find(text, body_index, heal);
+        let stored = store::find(pinned.as_ref(), body_index, heal);
         if let Some((store, stored_key)) = &stored
             && let Some(imp) = store::load(store.as_ref(), stored_key)
         {
@@ -2425,7 +2423,7 @@ impl LiveReading {
         stored: Option<(Arc<dyn ImportStore>, String)>,
     ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
-        let key = text_key(text, body_index);
+        let key = text_key(pinned_text(text).as_ref(), body_index);
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
         let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));
