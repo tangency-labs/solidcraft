@@ -188,6 +188,7 @@ pub use joints::reach_from;
 pub use joints::reach_preview;
 pub use parameters::parameter_completions;
 pub use parts::part_length_label;
+pub use selection::target_from_selection as note_target_from_selection;
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
 pub use shaft_spline::SplineMaster;
