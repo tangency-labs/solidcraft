@@ -364,6 +364,65 @@ fn edge_contact_round_on_both_edges_of_a_rib() {
     assert!((volume(&mut k) - got).abs() < 1e-9);
 }
 
+/// A 60 x 40 x 6 block (`Body1`) with each box `(corner, size)` of `cuts` cut from it.
+fn cut_block(cuts: &[([f64; 3], [f64; 3])]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 6, "operation": "new"}));
+    for (corner, size) in cuts {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut", "targets": ["Body1"]}),
+        );
+    }
+    s
+}
+
+/// `Body1`'s flat faces facing up at `z`, by area, and its cylinders' origins.
+fn tops_and_axes(s: &mut Session, z: f64) -> (Vec<f64>, Vec<[f64; 3]>) {
+    let faces = run(s, "model.faces", json!({"body": "Body1"}));
+    let faces = faces["faces"].as_array().unwrap();
+    let up = |f: &serde_json::Value| f["plane_normal"][2].as_f64().is_some_and(|n| (n - 1.0).abs() < 1e-9);
+    let at = |f: &serde_json::Value| f["centroid"][2].as_f64().is_some_and(|c| (c - z).abs() < 1e-9);
+    let tops = faces.iter().filter(|f| up(f) && at(f)).map(|f| f["area"].as_f64().unwrap()).collect();
+    let axes =
+        faces.iter().filter(|f| f["surface_type"] == "cylinder").map(|f| [0, 1, 2].map(|i| f["cylinder"]["origin"][i].as_f64().unwrap())).collect();
+    (tops, axes)
+}
+
+/// The run-over section at r 2 by a 1 mm wall, and the strip it grows the top face by.
+fn run_over_2() -> (f64, f64) {
+    (carried_on_section(2.0, 1.0), 2.0 - 3.0_f64.sqrt())
+}
+
+/// The wall ends at another 1 mm wall in a concave corner: at one end (the top lowered from
+/// x = 0 to 50, a notch) or at both (from x = 10 to 50, a pocket). The round carries its wall on
+/// as where the wall ends open, and ends flat on the side walls: they gain no face, and the
+/// round takes the place of the wall it covers, so the body keeps its face count. It adds the
+/// section along its length, grows the top face by the strip along it, and has its axis 2 from
+/// the wall and 2 over the floor. #24737 rolled it onto the wall's top edge; without that SMLib
+/// refuses it there, as 0.54.0 did, and the wall carried on alone gives the round nothing to end
+/// on above the side walls.
+#[test]
+fn a_round_past_a_low_wall_ending_at_a_low_wall_ends_flat_on_it() {
+    let (section, strip) = run_over_2();
+    for (x0, length, top, want) in [(0.0, 50.0, 1200.0, 38.5815), (10.0, 40.0, 1440.0, 30.8652)] {
+        let mut s = cut_block(&[([x0, 8.0, 5.0], [length, 24.0, 1.0])]);
+        let before = volume(&mut s);
+        let faces = s.model.state().body("Body1").unwrap().body.face_count();
+        run(&mut s, "solid.fillet", concave_round(json!([[30, 8, 5]]), 2.0));
+        let added = volume(&mut s) - before;
+        assert!((added - length * section).abs() < 1e-6, "{length}: {added}");
+        assert!((added - want).abs() < 1e-4, "{length}: {added}");
+        let (tops, axes) = tops_and_axes(&mut s, 6.0);
+        assert_eq!(tops.len(), 1, "{length}: {tops:?}");
+        assert!((tops[0] - (top + length * strip)).abs() < 1e-6, "{length}: {tops:?}");
+        assert!(axes.iter().any(|o| (o[1] - 10.0).abs() < 1e-6 && (o[2] - 7.0).abs() < 1e-6), "{length}: {axes:?}");
+        assert_eq!(s.model.state().body("Body1").unwrap().body.face_count(), faces, "{length}");
+        assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{length}");
+    }
+}
+
 /// A wall as high as the radius, or higher, is rounded tangent to both faces, which adds
 /// (1 - pi/4) r^2 per mm; so is it with keep_edge.
 #[test]
