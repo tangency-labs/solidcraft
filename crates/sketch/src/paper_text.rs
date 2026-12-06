@@ -818,10 +818,12 @@ fn mixed_line(
             }
             for (piece, face) in pieces {
                 let (metrics, k) = (*faces.get(face).ok_or_else(invalid)?, *scales.get(face).ok_or_else(invalid)?);
-                // Runs in the text's own font stay as sketch text sets them.
-                let set = match (face, rtl) {
-                    (0, false) => metrics.plain_run(line, piece, k, face, &mut laying),
-                    (0, true) => metrics.shape_run(line, piece, true, None, k, face, &mut laying),
+                // Runs in the text's own font stay as sketch text sets them: unshaped for simple LTR, shaped for RTL or complex scripts.
+                let complex = line.get(piece.clone()).is_some_and(|s| s.chars().any(crate::text::is_complex_script));
+                let set = match (face, rtl, complex) {
+                    (0, false, false) => metrics.plain_run(line, piece, k, face, &mut laying),
+                    (0, true, _) => metrics.shape_run(line, piece, true, None, k, face, &mut laying),
+                    (0, false, true) => metrics.shape_run(line, piece, false, Some(language), k, face, &mut laying),
                     _ => metrics.shape_run(line, piece, rtl, Some(language), k, face, &mut laying),
                 };
                 set.ok_or_else(invalid)?;

@@ -5,10 +5,10 @@
 //!
 //! The default font is embedded (Liberation Sans, SIL OFL 1.1; see `crates/sketch/assets/fonts/liberation-sans/OFL.txt` and
 //! ATTRIBUTION.md); [`crate::fonts`] finds others by file path or installed family name. [`TextMetrics`] measures
-//! text by the rule that draws it. A line with right-to-left characters (Arabic, Hebrew…) is ordered by the
-//! Unicode bidirectional algorithm and shaped with the font's own rules, so letters join and marks sit where the font
-//! puts them; every other line is set glyph by glyph, as it always was. Text on paper is laid out by the same rule
-//! (`paper_text`).
+//! text by the rule that draws it. A line with right-to-left characters (Arabic, Hebrew…) or complex
+//! scripts (Devanagari, Bengali, Tamil, Thai…) is ordered by the Unicode bidirectional algorithm and shaped with
+//! the font's own rules, so letters join, conjuncts form, and marks sit where the font puts them; every other line
+//! is set glyph by glyph, as it always was. Text on paper is laid out by the same rule (`paper_text`).
 
 use std::ops::Range;
 
@@ -396,8 +396,8 @@ impl<'a> TextMetrics<'a> {
         })
     }
 
-    /// One line laid out. A line with right-to-left characters is shaped (see [`Self::shaped`]); any other is laid
-    /// out by [`Self::glyphs`], as one left-to-right run.
+    /// One line laid out. A line with right-to-left characters or complex scripts (Indic, Southeast Asian…) is
+    /// shaped (see [`Self::shaped`]); any other is laid out by [`Self::glyphs`], as one left-to-right run.
     pub(crate) fn laid_out(&self, line: &str, k: f64) -> LaidLine {
         if let Some(shaped) = self.shaped(line, k) {
             return shaped;
@@ -423,19 +423,19 @@ impl<'a> TextMetrics<'a> {
         ob.loops
     }
 
-    /// A line with right-to-left characters, set the way the script needs it: the Unicode bidirectional algorithm puts
-    /// its runs in display order, each run is shaped by the font's own rules in its own direction (joined letters,
-    /// ligatures, marks attached to their letters), and the glyphs come out left to right. None for a line without
-    /// right-to-left characters, or when the font cannot be shaped. Kerning stays off, as in the other lines, and the
-    /// letter spacing goes after each glyph that has an advance, not after a mark. A character the font lacks is its
-    /// missing-glyph box here. Brackets are not mirrored.
+    /// A line with right-to-left characters or complex scripts, set the way the script needs it: the Unicode
+    /// bidirectional algorithm puts its runs in display order, each run is shaped by the font's own rules in its own
+    /// direction (joined letters, conjuncts, ligatures, marks attached to their letters), and the glyphs come out left
+    /// to right. None for a line without right-to-left or complex-script characters, or when the font cannot be
+    /// shaped. Kerning stays off, as in the other lines, and the letter spacing goes after each glyph that has an
+    /// advance, not after a mark. A character the font lacks is its missing-glyph box here. Brackets are not mirrored.
     fn shaped(&self, line: &str, k: f64) -> Option<LaidLine> {
-        // Nothing below U+0590 is written right to left.
+        // Nothing below U+0590 is written right to left or uses complex shaping.
         if line.chars().all(|c| u32::from(c) < 0x0590) {
             return None;
         }
         let info = unicode_bidi::BidiInfo::new(line, None);
-        if !info.has_rtl() {
+        if !info.has_rtl() && !line.chars().any(is_complex_script) {
             return None;
         }
         let mut laying = Laying::default();
@@ -772,6 +772,40 @@ impl Sketch {
     }
 }
 
+/// Whether `ch` belongs to an Indic or other complex LTR script that requires OpenType shaping
+/// (conjuncts, virama, pre-base/reordered matras, mark attachment) rather than codepoint-by-codepoint placement.
+pub(crate) fn is_complex_script(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        // Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala, Thai, Lao, Tibetan, Myanmar
+        0x0900..=0x109F
+        // Khmer
+        | 0x1780..=0x17FF
+        // Limbu, Tai Le, New Tai Lue, Khmer Symbols, Buginese, Tai Tham
+        | 0x1900..=0x1A7F
+        // Balinese, Sundanese, Batak, Lepcha, Ol Chiki
+        | 0x1B00..=0x1C7F
+        // Vedic Extensions
+        | 0x1CD0..=0x1CFF
+        // Saurashtra, Devanagari Extended
+        | 0xA880..=0xA8FF
+        // Javanese, Myanmar Extended-B, Cham, Myanmar Extended-A, Tai Viet, Meetei Mayek Extensions
+        | 0xA980..=0xAAFF
+        // Meetei Mayek
+        | 0xABC0..=0xABFF
+        // Sinhala Archaic Numbers
+        | 0x111E0..=0x111FF
+        // Grantha
+        | 0x11300..=0x1137F
+        // Modi
+        | 0x11600..=0x1165F
+        // Devanagari Extended-A
+        | 0x11B00..=0x11B5F
+        // Tamil Supplement
+        | 0x11FC0..=0x11FFF
+    )
+}
+
 /// The font's capital height in font units: from its OS/2 table, else the top of its `H`, else
 /// 70 % of the em.
 fn cap_height(face: &ttf_parser::Face) -> f64 {
@@ -866,5 +900,20 @@ mod tests {
         ob.close();
         ob.finish();
         assert_eq!(ob.loops[0].len(), 3);
+    }
+
+    #[test]
+    fn complex_scripts_route_through_shaping_while_latin_stays_unshaped() {
+        for ch in ['A', 'z', 'é', '1', ' '] {
+            assert!(!is_complex_script(ch), "{ch:?}");
+        }
+        for ch in ['न', '्', 'ि', 'क', 'ਕ', 'ક', 'କ', 'க', 'క', 'ಕ', 'ക', 'ක', 'ก', 'ກ', 'ཀ', 'က', 'ក'] {
+            assert!(is_complex_script(ch), "{ch:?}");
+        }
+        let font = crate::fonts::font_data(None).unwrap();
+        let m = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+        let k = m.scale(10.0).unwrap();
+        assert!(m.shaped("office AVAV", k).is_none(), "Latin must stay unshaped");
+        assert!(m.shaped("नमस्ते दुनिया", k).is_some(), "Devanagari must route through harfrust shaping");
     }
 }
