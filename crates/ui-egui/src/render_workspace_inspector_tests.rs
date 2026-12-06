@@ -313,7 +313,7 @@ fn inspector_dispatch_has_one_editor_per_selection_independent_of_every_stage() 
                     assert!(crate::scenario::rect_of("render:job-footer").is_none());
                     assert!(crate::scenario::rect_of("render:setups").is_none());
                     assert!(crate::scenario::rect_of("render:setup-name").is_none());
-                    assert_eq!(crate::scenario::rect_of("render:output-footer").is_some(), kind == "output");
+                    assert!(crate::scenario::rect_of("render:output-footer").is_none());
                     assert_eq!(crate::scenario::rect_of("render:appearance-footer").is_some(), kind == "appearance");
                     assert!(h.widget(h.app.tr_by_id("render.studio_title")).is_none());
                     assert_eq!(h.app.render_workspace.view.method, ImageMethod::CpuRaytrace);
@@ -1240,7 +1240,7 @@ fn render_stage_bar_keeps_actions_and_personal_preferences_in_both_layouts() {
             let workspace = crate::scenario::rect_of("ribbon:workspace").unwrap();
             assert_eq!(bar.height(), workspace.height());
             assert_eq!(bar.top(), workspace.top());
-            for id in ["render:stage:render.start", "render:stage:render.cancel"] {
+            for id in ["render:stage:render.cancel"] {
                 if let Some(action) = crate::scenario::rect_of(id) {
                     assert!(bar.contains_rect(action));
                 }
@@ -1265,7 +1265,7 @@ fn ribbon_and_sticky_footer_submit_the_current_draft_not_defaults_or_saved_shot(
     assert!(export.info(&h.app.session).enabled, "UI state must not alter direct engine API semantics");
     h.app.start("render.preflight");
     let request = super::super::image_request(&h.app).unwrap();
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let job = h.app.render_workspace.view.job.expect("ribbon submitted an actual job");
     let handle = h.app.session.render_job_handle(job).unwrap();
     assert_eq!((handle.status().unwrap().request.width, handle.status().unwrap().request.height), (32, 24));
@@ -2909,7 +2909,7 @@ fn output_children_select_their_editor_with_all_sections_in_design_order() {
         assert!(crate::scenario::rect_of("render:output:check").is_none());
         h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
         h.frames(3);
-        h.step(&json!({"click":{"handle":"render:stage:check"}})).unwrap();
+        h.app.run("view.render_select", json!({"kind":"check"})).unwrap();
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Check);
         assert!(h.app.render_workspace.view.inspector.checked.is_none(), "opening Check never runs preflight");
         h.frames(3);

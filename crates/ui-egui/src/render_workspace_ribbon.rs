@@ -58,7 +58,7 @@ fn pausable_handle(app: &SolveApp) -> Option<solidcraft_engine::render::job::Job
     if app.session.render_queue_state().waiting > 0 {
         return None;
     }
-    let job = app.render_workspace.view.auto_result_job.as_ref()?.job;
+    let job = app.render_workspace.view.job?;
     app.session.render_job_handle(job).ok().filter(|h| h.can_pause())
 }
 
@@ -77,7 +77,7 @@ pub(super) fn pause_control(app: &SolveApp, ui: &mut egui::Ui) -> Option<bool> {
 pub(super) fn perform_pause(app: &mut SolveApp, paused: bool) -> Result<(), String> {
     let handle = pausable_handle(app).ok_or_else(|| tr!(app, "render.ribbon_no_active_job").to_string())?;
     if paused {
-        let job = app.render_workspace.view.auto_result_job.as_ref().expect("owned by the shot").job;
+        let job = app.render_workspace.view.job.expect("owned by the shot");
         let captured = PausedSource::capture(app, job);
         let status = handle.pause().map_err(|e| e.to_string())?;
         if status.pause_requested {
@@ -93,7 +93,7 @@ pub(super) fn perform_pause(app: &mut SolveApp, paused: bool) -> Result<(), Stri
 pub(super) fn discard_paused_on_source_change(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(source) = app.render_workspace.view.paused_render_source.as_ref() else { return };
     let job = source.job;
-    let still_owned = app.render_workspace.view.auto_result_job.as_ref().is_some_and(|candidate| candidate.job == job);
+    let still_owned = app.render_workspace.view.job == Some(job);
     if !still_owned {
         app.render_workspace.view.paused_render_source = None;
         return;
@@ -211,7 +211,7 @@ pub(super) fn action_ready(app: &SolveApp, id: &str) -> Result<(), String> {
             if busy(app) {
                 return Err(tr!(app, "render.ribbon_job_active").into());
             }
-            super::image_params(app).map(|_| ())
+            super::single_image_params(app).map(|_| ())
         }
         "render.compare" if app.render_workspace.view.retained.is_empty() => Err(tr!(app, "render.ribbon_no_result").into()),
         "render.preflight" | "render.start" => {
@@ -278,13 +278,13 @@ pub(super) fn command_info(app: &SolveApp, command: &CommandSpec) -> CommandInfo
 }
 
 /// Execute the same explicit request from either the ribbon or the sticky footer.
-/// Only an unedited new shot can make an automatic executor choice; saved
-/// shots, explicit choices, batch and retained results keep their own intent.
+/// Render applies the current explicit or automatic render settings. Batch
+/// keeps its established policy: the current render settings with each saved camera.
 pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
     action_ready(app, id)?;
     if matches!(id, "render.start" | "render.batch" | "render.result.regrade") {
         let params = match id {
-            "render.batch" => json!({"request":super::image_params(app)?}),
+            "render.batch" => json!({"request":super::single_image_params(app)?}),
             "render.result.regrade" => {
                 let source = app.render_workspace.view.completed.ok_or_else(|| tr!(app, "render.ribbon_no_result").to_string())?;
                 json!({"job":source,"presentation":presentation(app)})

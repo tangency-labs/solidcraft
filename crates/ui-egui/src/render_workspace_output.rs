@@ -1278,12 +1278,6 @@ pub(super) fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_target("render:stage:size", dropdown.rect);
     studio::format_choices(app, ui);
     quality_choices(app, ui);
-    let summary = check_summary(app);
-    let response = ui_kit::button(ui, &summary, ui_kit::Button::Normal).backing_on_hover_text(tr!(app, "render.output_check_help"));
-    crate::scenario::publish_target("render:stage:check", response.rect);
-    if response.clicked() {
-        let _ = app.run("view.render_select", json!({"kind":"check"}));
-    }
 }
 
 struct CheckLine {

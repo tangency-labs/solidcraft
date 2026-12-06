@@ -1570,7 +1570,7 @@ fn clicked_image_controls_complete_cancel_and_export_without_dirtying_the_design
         let doc = h.app.session.doc.clone();
         let undo = h.app.session.undo.len();
         click_render_check(&mut h);
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         assert_eq!(h.app.render_workspace.view.result, !legacy, "Render must make its image visible unless the previous workflow is requested");
         for _ in 0..50 {
             h.frames(1);
@@ -1587,7 +1587,7 @@ fn clicked_image_controls_complete_cancel_and_export_without_dirtying_the_design
         assert!(h.dir.join("render.png").is_file());
         h.app.render_workspace.view.draft.width = 1024;
         h.app.render_workspace.view.draft.height = 768;
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         assert!(job_ready(&h.app, "render.cancel").is_ok());
         h.step(&json!({"click":{"handle":"render:stage:render.cancel"}})).unwrap();
         h.frames(5);
@@ -1849,7 +1849,7 @@ fn progressive_image_controls_route_to_the_registered_host() {
     h.app.run("render.preflight", checked.clone()).unwrap();
     assert_eq!(image_params(&h.app).unwrap(), checked);
 
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let job = h.app.render_workspace.view.job.unwrap();
     let handle = h.app.session.render_job_handle(job).unwrap();
     // The first mapped render compiles a separate pipeline on a cold Vulkan cache.
@@ -3164,7 +3164,7 @@ fn native_cpu_controls_check_and_start_the_same_capture_and_keep_it_exportable()
     assert_eq!(checked.request, params);
     assert_eq!(checked.environment, preflight["environment"]);
 
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let id = h.app.render_workspace.view.job.unwrap();
     let handle = h.app.session.render_job_handle(id).unwrap();
     // The job owns the source bytes captured by Start, even if the file changes.
@@ -4896,7 +4896,7 @@ fn stage_actions_and_workspace_return_stay_visible_with_long_render_controls() {
     select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
     h.frames(3);
     let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
-    for id in ["render:stage:render.start", "render:stage:render.cancel"] {
+    for id in ["render:stage:render.cancel"] {
         assert!(bar.contains_rect(crate::scenario::rect_of(id).unwrap()));
     }
     for key in ["render.save_setup", "render.reload_settings"] {
@@ -7142,7 +7142,7 @@ fn output_viewer_check_lists_preflight_results_without_starting_and_marks_edits_
     let host = h.app.session.render_job_host().unwrap().clone();
     let document = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
-    h.step(&json!({"click":{"handle":"render:stage:check"}})).unwrap();
+    h.app.run("view.render_select", json!({"kind":"check"})).unwrap();
     assert!(h.app.render_workspace.view.inspector.checked.is_none());
     h.step(&json!({"click":{"handle":"render:check"}})).unwrap();
     assert!(h.app.render_workspace.view.job.is_none());
@@ -7709,15 +7709,13 @@ fn output_viewer_has_sections_and_shared_footer_without_pages_and_selected_row_r
             assert!(crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(key))).is_some(), "{key}");
         }
         assert!(crate::scenario::rect_of("render:job-footer").is_none());
-        let footer = crate::scenario::rect_of("render:output-footer").unwrap();
-        for target in ["render:output:render", "render:output:all-shots"] {
-            assert!(footer.contains_rect(crate::scenario::rect_of(target).unwrap()));
-        }
+        assert!(crate::scenario::rect_of("render:output-footer").is_none());
+        assert!(crate::scenario::rect_of("render:shots:render").is_some());
         for page in ["output", "effects", "all"] {
             assert!(crate::scenario::rect_of(&format!("render:page:{page}")).is_none());
         }
         let tools = crate::scenario::rect_of("render:stage_tools").unwrap();
-        for target in ["render:stage:size", "render:stage:check"] {
+        for target in ["render:stage:size"] {
             assert!(tools.contains_rect(crate::scenario::rect_of(target).unwrap()));
         }
         h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
@@ -8831,7 +8829,7 @@ fn render_results_batch_output_footer_only_starts_on_click_and_cancel_drops_wait
     let document = h.app.session.doc.clone();
     let before = (h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision);
     let camera = h.app.cam;
-    h.step(&json!({"click":{"handle":"render:output:all-shots"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:output:section-all-shots"}})).unwrap();
     h.frames(1);
     let queue = h.app.session.render_queue_state();
     assert_eq!((queue.running, queue.waiting), (1, 2));
@@ -9911,7 +9909,7 @@ fn native_cpu_output_ui_capture_keeps_common_effects_and_exports_its_actual_raw_
     let checked = image_params(&h.app).unwrap();
     let document = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let job: JobId = h.app.render_workspace.view.job.expect("the real UI Render action must capture the CPU setup");
     let handle = h.app.session.render_job_handle(job).unwrap();
     let status = handle.wait_timeout(std::time::Duration::from_secs(180)).unwrap();
@@ -10398,7 +10396,7 @@ fn clicked_cpu_alpha_saves_reopens_and_exports_exact_straight_png_with_unchanged
         let runtime=h.app.session.execute("render.preflight",&json!({"integrator":"raytrace","settings":{"width":1,"height":1,"camera":camera,"background":[255,255,255]},"transparent_background":true,"raytrace":checked["request"]["raytrace"]})).unwrap();
         assert_eq!(checked["request"], runtime["request"]);
         h.frames(2);
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         let job = h.app.render_workspace.view.job.unwrap();
         let handle = h.app.session.render_job_handle(job).unwrap();
         let status = handle.wait_timeout(std::time::Duration::from_secs(10)).unwrap();
@@ -10603,7 +10601,7 @@ fn cpu_glass_ui_save_reopen_workflow(general: bool) {
     let checked = h.app.session.execute("render.preflight", &temporary).unwrap();
     assert_eq!(checked["request"]["raytrace"]["dielectrics"][0]["boundary"], if general { "closed_mesh" } else { "closed_box" });
     assert_eq!(checked["request"]["raytrace"]["dielectrics"][0]["ior"], 1.51);
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let job = h.app.render_workspace.view.job.unwrap();
     let handle = h.app.session.render_job_handle(job).unwrap();
     let terminal = handle.wait_timeout(std::time::Duration::from_secs(10)).unwrap();
@@ -12299,7 +12297,7 @@ fn cpu_subsurface_real_glass_pointer_enable_render_save_undo_and_cold_hydration_
     assert_eq!(h.app.session.undo.len(), undo);
     let old_pixels = if available {
         h.app.session.execute("render.preflight", &temporary).unwrap();
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
         let status = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(status.progress.phase, Phase::Completed, "{:?}", status.error);
@@ -12341,7 +12339,7 @@ fn cpu_subsurface_real_glass_pointer_enable_render_save_undo_and_cold_hydration_
     assert_eq!(image_request(&h.app).unwrap()["settings"]["optics"], temporary["settings"]["optics"]);
     assert!(h.app.render_workspace.view.materials.bindings.is_empty(), "hydration is not a new temporary override");
     if let Some(expected) = old_pixels {
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
         let status = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(status.progress.phase, Phase::Completed, "{:?}", status.error);
@@ -12914,7 +12912,7 @@ fn clicked_cpu_atmosphere_start_captures_saved_box_and_reopens_identical_png_and
     let request = image_params(&h.app).unwrap();
     let checked = h.app.session.execute("render.preflight", &request).unwrap();
     assert_eq!(checked["request"]["raytrace"]["volume"]["extinction_per_mm"], 0.001);
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
     let terminal = handle.wait_timeout(std::time::Duration::from_secs(180)).unwrap();
     assert_eq!(terminal.progress.phase, Phase::Completed, "{:?}", terminal.error);
@@ -13197,7 +13195,7 @@ fn clicked_cpu_atmosphere_sun_sky_start_and_cold_saved_capture_keep_identical_pn
     assert_eq!(check["request"]["raytrace"]["volume"], json!(h.app.render_workspace.view.studio.volume));
     assert_eq!(check["request"]["raytrace"]["sun"], json!(h.app.render_workspace.view.studio.sun));
     assert_eq!(check["request"]["raytrace"]["sky"]["rotation_rad"], 0.731);
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
     let terminal = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
     assert_eq!(terminal.progress.phase, Phase::Completed, "{:?}", terminal.error);
@@ -13218,7 +13216,7 @@ fn clicked_cpu_atmosphere_sun_sky_start_and_cold_saved_capture_keep_identical_pn
     assert_eq!(image_params(&h.app).unwrap(), request);
     inspector::select_editor(&mut h.app, inspector::Editor::Output);
     h.frames(3);
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
     let terminal = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
     assert_eq!(terminal.progress.phase, Phase::Completed, "{:?}", terminal.error);
