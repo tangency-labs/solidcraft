@@ -8106,6 +8106,10 @@ fn clamping_never_grows_a_spline_past_the_record_cap() {
 /// control points a millimetre apart, at height 10 + sin(x / 40); its two long edges cubic
 /// B-spline curves on those poles, its other faces planes. Faces face out of the material.
 fn spline_lid_block(poles: usize) -> p21::Exchange {
+    spline_lid_block_with_orientation(poles, true)
+}
+
+fn spline_lid_block_with_orientation(poles: usize, outward: bool) -> p21::Exchange {
     let mut w = W::default();
     let top = |x: f64| 10.0 + det::sin(x / 40.0);
     let length = (poles - 1) as f64;
@@ -8151,6 +8155,7 @@ fn spline_lid_block(poles: usize) -> p21::Exchange {
         faces.push(face(&mut w, &uses, p));
     }
     let shell = w.add(format!("CLOSED_SHELL('',({}))", list(&faces)));
+    let shell = if outward { shell } else { w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)")) };
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('spline lid',#{shell})"));
     w.file(&[solid])
 }
@@ -8176,6 +8181,28 @@ fn a_shell_with_a_net_past_4096_controls_is_oriented_within_a_work_budget() {
     let small = one_solid(&spline_lid_block(1_000));
     assert!(!crate::kernel::sign_cells_estimate(&small.brep, 0).0);
     assert_eq!(crate::kernel::shell_volume_positive(&small.brep, 0), Ok(true));
+}
+
+/// A long spline can need many enclosure cells even when each net fits the old size limit.
+/// Both blocks have consistently inward faces. Only the cheaper sign check turns its shell.
+#[test]
+fn a_solid_is_turned_outward_only_within_a_work_budget() {
+    let budget = 1 << 14;
+    for (poles, turns_outward) in [(3_500, false), (1_000, true)] {
+        let solid = one_solid(&spline_lid_block_with_orientation(poles, false));
+        assert!(!solid.sheet);
+        assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
+        assert!(solid.turned.is_empty(), "the file's faces already agree");
+        let (big, estimate) = crate::kernel::sign_cells_estimate(&solid.brep, 0);
+        assert!(!big, "each spline net fits the old limit");
+        assert_eq!(estimate <= budget, turns_outward, "{poles} poles: {estimate} estimated cells, budget {budget}");
+        let Shell::Faces { faces, .. } = &solid.brep.shells[0] else { panic!("expected a closed shell of faces") };
+        assert!(
+            faces.iter().all(|face| face.forward == turns_outward),
+            "{poles} poles: {estimate} estimated cells, budget {budget}; import notes: {:?}",
+            solid.notes
+        );
+    }
 }
 
 /// A 40 × 30 × 10 mm block with a pocket `depth` deep over x 10..30, y 10..20, its corners

@@ -42,6 +42,7 @@ pub mod hatch;
 pub mod held;
 pub mod lines;
 pub mod modelling;
+pub mod nets;
 pub mod planar;
 pub mod points;
 pub mod probe;
@@ -73,6 +74,7 @@ pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
     Taper, TrimKeep,
 };
+pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
@@ -174,6 +176,8 @@ pub enum OpKind {
     /// Bodies from profiles of curves in space: revolved, extruded, planar sheets, balls
     /// ([`Profiles`]).
     Profiles,
+    /// A face's control net read for a client to show ([`ControlNets`]).
+    ControlNets,
 }
 
 impl OpKind {
@@ -211,6 +215,7 @@ impl OpKind {
         OpKind::Tessellate,
         OpKind::Runtime,
         OpKind::Profiles,
+        OpKind::ControlNets,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -248,6 +253,7 @@ impl OpKind {
             OpKind::Tessellate => "tessellate",
             OpKind::Runtime => "runtime",
             OpKind::Profiles => "profiles",
+            OpKind::ControlNets => "control_nets",
         }
     }
 
