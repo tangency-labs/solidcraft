@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use crate::SolveApp;
 use crate::ui_kit::{
-    Mark, Row, Text,
+    self, Mark, Row, Text,
     browser::{Event, Node, NodeMenu, RowOut, Rows},
 };
 
@@ -324,4 +324,90 @@ pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: 
         return app.tr_by_id(key).to_string();
     }
     tr!("ui.drawing_browser_view", number = &number.to_string())
+}
+
+pub(super) fn show_attention(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if app.session.drawing("drawing.inspect").is_err() {
+        super::invalidate_status(app);
+        return;
+    }
+    super::refresh_status_if_needed(app);
+    ui.push_id("drawing_attention_status", |ui| {
+        if let Some(error) = &app.drawing_workspace.status_error {
+            ui_kit::section_heading(ui, solidcraft_ui_text::tr("ui.drawing_attention.title"));
+            ui_kit::text(
+                ui,
+                &solidcraft_ui_text::format("ui.drawing_attention.status_error", &[("error", error)]),
+                Text::Note("drawing_attention_status_error"),
+            );
+        } else if let Some(snapshot) = app.drawing_workspace.status_controller.snapshot().cloned() {
+            // Use the same sheet and browser labels the drawing already displays.
+            // Leave unknown locations unnamed rather than inventing a location.
+            let mut dimension_names = std::collections::BTreeMap::new();
+            let mut view_names = std::collections::BTreeMap::new();
+            let mut sheet_names = std::collections::BTreeMap::new();
+            if let Ok(drawing) = app.session.drawing("drawing.inspect") {
+                for sheet in &drawing.sheets {
+                    sheet_names.insert(solidcraft_engine::doc::ids::encode(sheet.id), sheet.name.clone());
+                    let objects = drawing.on_sheet(sheet.id);
+                    for (index, id) in objects.dimensions.iter().enumerate() {
+                        dimension_names.insert(
+                            solidcraft_engine::doc::ids::encode(*id),
+                            solidcraft_ui_text::format("ui.drawing_browser_dimension", &[("number", &(index + 1).to_string())]),
+                        );
+                    }
+                    for (index, id) in objects.views.iter().enumerate() {
+                        if let Some(view) = drawing.views.iter().find(|view| view.id == *id) {
+                            view_names.insert(solidcraft_engine::doc::ids::encode(*id), view_name(app, drawing, view, index + 1));
+                        }
+                    }
+                }
+            }
+            crate::drawing_attention_card::show(ui, &snapshot, &dimension_names, &view_names, &sheet_names);
+            // Match world keys through the document's own naming API; never decode or alter a pick.
+            let mut body_names = std::collections::BTreeMap::new();
+            if !snapshot.dimensions.is_empty() {
+                let doc = &app.session.doc;
+                let model = app.session.model.state();
+                for (component, path, _) in doc.placements() {
+                    for body in model.bodies.iter().filter(|body| doc.model_body_component(body) == component) {
+                        let key = doc.world_body_name(&model, &body.name, component, &path);
+                        if key == body.name && key.contains("@occ[") {
+                            // A real source name may contain the reserved marker.
+                            body_names.insert(key, body.name.clone());
+                        } else if key.contains("@occ[") {
+                            let names = path
+                                .iter()
+                                .filter_map(|id| doc.occurrences.iter().find(|o| o.id == *id))
+                                .map(|o| o.name.as_str())
+                                .collect::<Vec<_>>();
+                            body_names.insert(key, format!("{} ({})", body.name, names.join("/")));
+                        }
+                    }
+                }
+            }
+            let selection = app.session.selection.clone();
+            let mut repair_state = std::mem::take(&mut app.drawing_workspace.repair_ui);
+            let repaired =
+                crate::drawing_repair_ui::show(ui, &selection, &mut repair_state, &snapshot, &dimension_names, &body_names, |command, args| {
+                    app.run(command, args).map_err(|error| error.to_string())
+                });
+            app.drawing_workspace.repair_ui = repair_state;
+            if repaired {
+                super::invalidate_status(app);
+            }
+            ui.separator();
+            super::panels::pending(ui, solidcraft_ui_text::tr_label("Check Drawing"));
+            super::panels::pending(ui, solidcraft_ui_text::tr_label("Update"));
+            if !repaired
+                && snapshot.dimensions_needing_attention() == 0
+                && !snapshot.held
+                && snapshot.waiting_views == 0
+                && snapshot.warnings.is_empty()
+                && ui_kit::button(ui, solidcraft_ui_text::tr("ui.drawing_export.title"), ui_kit::Button::Normal).clicked()
+            {
+                app.start("drawing.export");
+            }
+        }
+    });
 }

@@ -311,6 +311,9 @@ pub(crate) fn show_view(app: &mut SolveApp, ui: &mut egui::Ui, id: u64) -> bool 
         crate::drawing_workspace::follow_selection(app);
     }
     let shown = show(app, ui);
+    if focused_selection.is_none() {
+        crate::drawing_workspace::show_attention_overlay(app, ui);
+    }
     app.session.open_drawing = previous.1;
     app.session.model_focus = previous.3;
     app.ui.tab = previous.2;
@@ -427,6 +430,15 @@ pub fn set_zoom(app: &mut SolveApp, ctx: &egui::Context, zoom: f64) {
 /// The current zoom readout, measured against the calibrated paper scale.
 pub(crate) fn zoom_percent(app: &SolveApp, ctx: &egui::Context) -> f32 {
     shown_percent(app.drawing_workspace.page.scale / true_size_now(app, ctx))
+}
+
+/// Cheap refresh signal: the native sheet can finish its projection after the model's
+/// revision has stopped changing. Keep the status card in sync with the shown scene.
+pub(crate) fn status_scene(app: &SolveApp) -> (Option<u64>, Option<bool>) {
+    let Some(page) = app.drawing_workspace.page.shown.as_ref() else {
+        return (None, None);
+    };
+    (page.get("generation").and_then(Value::as_u64), page.get("working").and_then(Value::as_bool))
 }
 
 /// What the page showed on its last frame (`ui.inspect`'s `sheet_page`): null while no sheet is shown.
