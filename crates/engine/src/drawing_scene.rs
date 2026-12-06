@@ -613,15 +613,42 @@ pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeN
 }
 
 /// View `id` of `d`'s box as the page last drew it, whether or not it would draw it so now: another
-/// view's, for a dimension laid out alone to keep off ([`neighbours`]). Never drawn here: drawing every
+/// view's, for a dimension laid out alone to keep off ([`neighbours`]). Not drawn here: drawing every
 /// view of a sheet for one dimension costs as much as the sheet. None when the page hasn't drawn it; the
-/// sheet lays the dimension out again among the boxes it draws.
+/// sheet lays the dimension out again among the boxes it draws. On a preview's copy ([`preview_cache`]),
+/// which the sheet doesn't lay out again, the box the page drew if it would draw it so now, else the view
+/// drawn now: as the sheet will draw it.
 fn last_box(s: &Session, d: &Drawing, id: u64) -> Option<Aabb2> {
     let cache = &s.drawing_scenes;
     if cache.drawing == Some(d.id) {
         return cache.views.get(&id).and_then(|entry| entry.drawn.boundary);
     }
-    cache.boxes.as_ref().filter(|(drawing, _)| *drawing == d.id).and_then(|(_, boxes)| boxes.get(&id).copied())
+    let (_, boxes) = cache.boxes.as_ref().filter(|(drawing, _)| *drawing == d.id)?;
+    boxes.get(&id).copied().or_else(|| drawn_now(s, d, id).and_then(|(boundary, _)| boundary))
+}
+
+/// The cache for a preview's copy of `s` ([`Session::scratch_for_preview`]): the boxes of the open
+/// drawing's views as its page last drew them, from its cache whether active or parked, those it would
+/// draw so now. What [`last_box`] reads there.
+pub(crate) fn preview_cache(s: &Session) -> Cache {
+    let Some(open) = s.open_drawing else { return Cache::default() };
+    let all = &s.drawing_scenes;
+    let source = if all.drawing == Some(open) { Some(all) } else { all.parked.get(&open).map(Box::as_ref) };
+    let state = s.pending_moves.is_empty().then(|| s.world_state().ok()).flatten();
+    let boxes = match (source, s.drawing("drawing.dimension.preview"), state) {
+        (Some(source), Ok(d), Some(state)) => {
+            // One for every view: it works out once whether the design is in the configuration views name.
+            let sessions = ViewSessions::new(s);
+            let current = |id: u64, entry: &Entry| {
+                let Ok(view) = d.resolve_view(id) else { return false };
+                let view = DrawnView::new(s, view);
+                !entry.retold && source.fresh(id, &state, &view) && sessions.choice(&view).is_placed()
+            };
+            source.views.iter().filter(|(id, entry)| current(**id, entry)).filter_map(|(id, entry)| Some((*id, entry.drawn.boundary?))).collect()
+        }
+        _ => BTreeMap::new(),
+    };
+    Cache { boxes: Some((open, boxes)), ..Cache::default() }
 }
 
 /// View `id` of `d`'s box and lines as [`view_shape_now`] reads them.
@@ -2893,7 +2920,7 @@ pub struct Cache {
     /// The latest view asked of [`begin`]: the one result [`finish`] may take.
     requested: Option<u64>,
     /// A drawing's view boxes as its page last drew them, by view id, in a preview's copy of the session
-    /// ([`Cache::boxes_copy`]), which draws no views of its own: what [`last_box`] reads there.
+    /// ([`preview_cache`]), which keeps no views of its own: what [`last_box`] reads there.
     boxes: Option<(u64, BTreeMap<u64, Aabb2>)>,
     /// The bodies pictures are drawn from, for the last world state and design they were read for.
     bodies: Option<Bodies>,
@@ -3274,14 +3301,6 @@ impl Assembled {
 }
 
 impl Cache {
-    /// The cache for a preview's copy of the session ([`Session::scratch_for_preview`]): only the open
-    /// drawing's view boxes as its page last drew them, so a dimension laid out there keeps off the other
-    /// views as on its sheet without drawing them ([`last_box`]).
-    pub(crate) fn boxes_copy(&self) -> Cache {
-        let boxes = self.drawing.map(|drawing| (drawing, self.views.iter().filter_map(|(id, entry)| Some((*id, entry.drawn.boundary?))).collect()));
-        Cache { boxes, ..Cache::default() }
-    }
-
     /// What [`as_shown`] reads of the drawing open, for a copy of the session that exports it
     /// ([`Session::scratch_as_shown`]): the world state its last [`update`] took, each view's and
     /// dimension's last drawing, and the serial they were numbered to, so the copy's numbers never

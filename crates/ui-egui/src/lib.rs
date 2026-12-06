@@ -6022,6 +6022,11 @@ impl SolveApp {
     fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
         shot_waits
             || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
+            // An in-place link or point-cloud reload updates the shown design asynchronously (e.g.
+            // after `component.finish_edit`), so follow-up design inspections wait for it to land
+            // rather than reading stale geometry.
+            || (control_job::reads_design_contents(req)
+                && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.
