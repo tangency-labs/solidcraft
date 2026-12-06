@@ -625,6 +625,16 @@ impl Error {
         matches!(self, Error::Status(_))
     }
 
+    /// True where a revolution's axis lies inside its profile face: the kernel's
+    /// `PrimitiveFailure::AxisInsideFace`, which passes on as status 1025
+    /// (`SM_ERR_AXIS_INSIDE_FACE`). A caller that acts on a profile across its axis (for example
+    /// by sweeping it some other way) asks this rather than matching the number, so it stays
+    /// correct when the status leaves the error (RFC 0024 §7.2, §7.3 item 2, §7.4).
+    #[must_use]
+    pub const fn is_axis_inside_face(&self) -> bool {
+        false
+    }
+
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
     /// of the failure's values in it. A variant keeps its name once released.
     #[must_use]
@@ -2123,6 +2133,44 @@ mod no_answer_tests {
         };
         assert!(status(upstream).is_generic_kernel_failure());
         assert!(!status(SolidError::invalid_input(OP, "x")).is_generic_kernel_failure());
+    }
+
+    /// The kernel's cause for a profile across its axis, and an upstream status 1025, are the
+    /// axis cause; no other status or variant is. The error stays what it was: a generic kernel
+    /// failure whose message names the status.
+    #[test]
+    #[allow(deprecated)] // the predicate is tested on the variant it stands in for
+    fn a_profile_across_its_axis_is_the_axis_cause_and_nothing_else() {
+        use solidcore::error::{SM_ERR_AXIS_INSIDE_FACE, SM_ERR_NOT_CONVERGING};
+        let primitive = |f| Failure::new(OP, Reason::Primitive(f)).into_error();
+        let axis = status(primitive(PrimitiveFailure::AxisInsideFace));
+        assert!(axis.is_axis_inside_face(), "{axis:?}");
+        assert!(axis.is_generic_kernel_failure(), "{axis:?}");
+        assert_eq!(axis, Error::Status(SM_ERR_AXIS_INSIDE_FACE));
+        let upstream = SolidError::Upstream {
+            operation: OP,
+            code: SM_ERR_AXIS_INSIDE_FACE,
+            entity: None,
+        };
+        assert!(status(upstream).is_axis_inside_face());
+        let helix = PrimitiveFailure::HelixDeviates {
+            deviation: 0.5,
+            tolerance: 0.25,
+        };
+        let others = [
+            status(primitive(helix)),
+            status(SolidError::sm_err(OP)),
+            Error::Status(SM_ERR_NOT_CONVERGING),
+            Error::Status(SM_ERR_INVALID_INPUT),
+            Error::Argument,
+            Error::Refused {
+                operation: OP,
+                reason: "x",
+            },
+        ];
+        for e in others {
+            assert!(!e.is_axis_inside_face(), "{e:?}");
+        }
     }
 
     /// [`passed_status`] gives the statuses SolidCraft's `smlib::core::blend::status` passes on
