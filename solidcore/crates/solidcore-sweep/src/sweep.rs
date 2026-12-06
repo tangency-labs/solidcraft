@@ -8,6 +8,7 @@
 pub use solidcore_kernel::sweep::analytic_revolution;
 pub mod api_brep;
 pub mod api_surfaces;
+pub mod blended_revolve;
 pub mod cornered;
 pub mod directed;
 pub mod extrude;
@@ -23,5 +24,6 @@ pub use solidcore_kernel::sweep::skin_ends;
 pub mod skin_flat_walls;
 pub mod skin_planar_g1;
 pub mod stations;
+pub mod swept_volume;
 pub use solidcore_kernel::sweep::topology_sweep;
 pub use solidcore_kernel::sweep::trans_sweep_geometry;

@@ -13,10 +13,10 @@ mod weld_tests {
             number: 1,
             label: None,
             settings: crate::weld::WeldSettings::default(),
-            symbol: Some(solidcraft_geom::weld::Weld {
-                arrow_side: Some(solidcraft_geom::weld::WeldSide {
-                    kind: solidcraft_geom::weld::Kind::Fillet,
-                    size: Some(solidcraft_geom::weld::Size::Throat(3.)),
+            symbol: Some(solidcraft_feature_weld::symbol_drawing::Weld {
+                arrow_side: Some(solidcraft_feature_weld::symbol_drawing::WeldSide {
+                    kind: solidcraft_feature_weld::symbol_drawing::Kind::Fillet,
+                    size: Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(3.)),
                     length_mm: None,
                     intermittent: None,
                     contour: None,
@@ -49,9 +49,9 @@ mod weld_tests {
         let symbol = weld.symbol.as_mut().unwrap();
         symbol.tail = Some("135".into());
         let side = symbol.arrow_side.as_mut().unwrap();
-        side.kind = solidcraft_geom::weld::Kind::SingleVButt;
+        side.kind = solidcraft_feature_weld::symbol_drawing::Kind::SingleVButt;
         side.size = None;
-        side.contour = Some(solidcraft_geom::weld::Contour::Flush);
+        side.contour = Some(solidcraft_feature_weld::symbol_drawing::Contour::Flush);
         let mut doc = Document::new("Butt");
         doc.welds.push(weld);
         let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
@@ -420,6 +420,79 @@ fn model_parameters_respect_the_document_limit() {
         assert_eq!(doc, before);
         assert_eq!(Document::from_json(&doc.to_json()).unwrap().params.len(), MAX_PARAMS);
     }
+}
+
+/// A design at the parameter limit whose parameters each read the next one: a change to the last
+/// reaches a feature that reads the first. Walking the whole list once per link took minutes
+/// here (#23823), so the limit could not be raised.
+#[test]
+fn a_chain_of_parameters_at_the_document_limit_finds_its_feature() {
+    let mut doc = Document::new("Chain");
+    doc.params = (0..MAX_PARAMS)
+        .map(|i| {
+            let expr = if i + 1 < MAX_PARAMS { format!("p{}", i + 1) } else { "1 mm".into() };
+            Param { name: format!("p{i}"), expr, unit: "mm".into(), comment: String::new(), model: false }
+        })
+        .collect();
+    let kind = serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "p0", "width": "30", "height": "5", "operation": "new_body"});
+    let id = doc.add_feature(serde_json::from_value(kind).unwrap(), Some("Plate")).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(doc.features_using_param(&format!("p{}", MAX_PARAMS - 1)), [id]);
+    assert_eq!(doc.features_using_param("p0"), [id]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+/// A design whose first feature reads `late_dim` (a driven dimension of a later sketch) through
+/// `links` parameters, each reading the next.
+fn forward_reference_through_a_chain(links: usize, readers: usize) -> Document {
+    let mut doc = Document::new("Forward");
+    for _ in 0..readers {
+        let kind =
+            serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "p0", "width": "30", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+    }
+    let mut sketch = Sketch::new();
+    let a = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let b = sketch.add_point(Vec2::new(25.0, 0.0), None).unwrap();
+    let l = sketch.add_line_pts(a, b, None).unwrap();
+    let length = sketch.add_constraint(ConstraintKind::Length { l, value: 25.0 }, None).unwrap();
+    sketch.constraints.iter_mut().find(|c| c.id == length).unwrap().driven = true;
+    let late = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    doc.set_driven_dimension_param(late, &length, Some("late_dim")).unwrap();
+    doc.params = (0..links)
+        .map(|i| {
+            let expr = if i + 1 < links { format!("p{}", i + 1) } else { "late_dim".into() };
+            Param { name: format!("p{i}"), expr, unit: "mm".into(), comment: String::new(), model: false }
+        })
+        .collect();
+    doc
+}
+
+/// A feature that reads a later sketch's driven dimension through more than 10,000 parameters
+/// is still refused: the walk used to stop looking after 10,000 names, which no design could
+/// hold before the limit rose (#23823).
+#[test]
+fn a_forward_reference_through_a_long_chain_of_parameters_is_still_found() {
+    let doc = forward_reference_through_a_chain(10_050, 1);
+    let why = doc.driven_timeline_violations().1.unwrap_or_default();
+    assert!(why.contains("forward reference") && why.contains("late_dim"), "{why}");
+}
+
+/// The checks that walk the parameters' references stay fast at the limit: the forward-reference
+/// check for 1,000 features took 96 s here, and the search for loops 740 s (#23823).
+#[test]
+fn the_reference_walks_stay_fast_for_a_chain_at_the_document_limit() {
+    let mut doc = forward_reference_through_a_chain(MAX_PARAMS, 1000);
+    let started = std::time::Instant::now();
+    let why = doc.driven_timeline_violations().1.unwrap_or_default();
+    assert!(why.contains("forward reference") && why.contains("late_dim"), "{why}");
+    assert!(crate::cycles(&doc.all_param_exprs()).is_empty());
+    // Closing the chain makes every parameter part of one loop.
+    doc.params[MAX_PARAMS - 1].expr = "p0".into();
+    let looped = crate::cycles(&doc.all_param_exprs());
+    assert_eq!(looped.len(), MAX_PARAMS);
+    assert!(looped.contains("p0") && looped.contains(&format!("p{}", MAX_PARAMS - 1)));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
 }
 
 /// 40 x 30 rectangle with its width and height driven by `width` / d2.
@@ -2255,6 +2328,7 @@ fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
     doc.add_feature(
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
             radius: "3".into(),
             body: None,
@@ -2350,6 +2424,7 @@ fn errors_are_reported_not_fatal() {
     .unwrap();
     doc.add_feature(
         FeatureKind::Fillet {
+            faces: Vec::new(),
             edges: vec![Position(Vec3::new(500.0, 0.0, 0.0))],
             radius: "1".into(),
             body: None,
@@ -2480,6 +2555,7 @@ fn parameters_named_after_units_are_renamed_as_an_older_build_read_them() {
         curve: "c1".into(),
         x,
         y,
+        z: None,
         start,
         end,
         tolerance: 0.01,
@@ -2538,6 +2614,10 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 body_name_start: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
+                    reference1: None,
+                    reference2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
                     dir1: crate::points::Dir(Vec3::X),
                     count1: "3".into(),
                     spacing1: "20 mm".into(),
@@ -2619,6 +2699,10 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 body_name_start: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
+                    reference1: None,
+                    reference2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
                     dir1: crate::points::Dir(Vec3::X),
                     count1: "2".into(),
                     spacing1: "30 mm".into(),
@@ -3046,6 +3130,56 @@ fn a_design_saved_before_the_midplane_frame_change_keeps_its_old_frame() {
         built.x.dist(Vec3::new(0., 1., 0.)) < 1e-9 && built.y.dist(Vec3::new(-1., 0., 0.)) < 1e-9,
         "the midplane keeps the frame it was saved with: {built:?}"
     );
+}
+
+/// #17274: a plane through a sketch line, square to the plane its sketch lies on (`sketch_plane`),
+/// turned about the line, saves and opens as it was. It is the shape `PlaneRef::from_one_line`
+/// builds, and `one_line` reads its line back; a plane turned from a picked plane about the same
+/// line, or one that uses only the line's direction, is not one.
+#[test]
+fn a_plane_square_to_a_sketch_plane_round_trips() {
+    let saved = serde_json::json!({"type": "sketch_plane", "sketch": 7});
+    let g: construct::GeoRef = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(g, construct::GeoRef::SketchPlane { sketch: 7 });
+    assert_eq!(serde_json::to_value(&g).unwrap(), saved);
+    let line = Box::new(construct::GeoRef::SketchCurve { sketch: 7, curve: "l1".into() });
+    let plane = PlaneRef::AtAngle {
+        base: Box::new(PlaneRef::Perpendicular { plane: Box::new(g), line: line.clone() }),
+        axis_origin: crate::point_expr(Vec3::ZERO),
+        axis_dir: Vec3::X,
+        angle: "30 deg".into(),
+        line: Some(line.clone()),
+        direction_only: false,
+        pivot: None,
+        through_axis: false,
+    };
+    let built = PlaneRef::from_one_line(
+        construct::GeoRef::SketchPlane { sketch: 7 },
+        (*line).clone(),
+        crate::point_expr(Vec3::ZERO),
+        Vec3::X,
+        "30 deg".into(),
+    );
+    assert_eq!((&built, built.one_line()), (&plane, Some(&*line)));
+    let PlaneRef::AtAngle { base, .. } = &plane else { panic!("{plane:?}") };
+    let turned = |base: PlaneRef, direction_only: bool| PlaneRef::AtAngle {
+        base: Box::new(base),
+        axis_origin: crate::point_expr(Vec3::ZERO),
+        axis_dir: Vec3::X,
+        angle: "30 deg".into(),
+        line: Some(line.clone()),
+        direction_only,
+        pivot: None,
+        through_axis: false,
+    };
+    assert_eq!(turned(PlaneRef::Origin { name: "XY".into() }, false).one_line(), None, "turned from a picked plane");
+    assert_eq!(turned((**base).clone(), true).one_line(), None, "the line's direction only");
+    let mut doc = Document::new("one line");
+    doc.add_feature(FeatureKind::ConstructionPlane { plane: plane.clone() }, Some("P")).unwrap();
+    let saved = doc.to_json();
+    let opened = Document::from_json(&saved).unwrap();
+    assert_eq!(opened.features.last().map(|f| &f.kind), Some(&FeatureKind::ConstructionPlane { plane }));
+    assert_eq!(opened.to_json(), saved);
 }
 
 /// A rigid translation, the way the evaluation moves an occurrence.
@@ -3585,6 +3719,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
     assert!(setbacks.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("setbacks").is_none());
     let set = FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(30.0, 40.0, 20.0))],
         radius: "5".into(),
         body: None,
@@ -3652,6 +3787,23 @@ fn fillet_turn_defaults_to_mitre_round_trips_and_refuses_unknown_turns() {
     assert!(e.contains("unknown variant `round`") && e.contains("mitre") && e.contains("swept"), "{e}");
 }
 
+/// A fillet saved with `fit: keep_edge`, which an earlier release wrote, reads as the default exact
+/// fit (the exact round builds the same edge-contact round) and saves back without `fit`
+/// (`format/pending/fillet-keep-edge-reads-exact.rs`); the other fits keep their names.
+#[test]
+fn fillet_fit_keep_edge_reads_as_exact_and_saves_without_fit() {
+    let saved = serde_json::json!({"type": "fillet", "edges": [[20.0, 0.0, 10.0]], "radius": "1", "fit": "keep_edge"});
+    let kind: FeatureKind = serde_json::from_value(saved).unwrap();
+    let FeatureKind::Fillet { fit, .. } = &kind else { panic!("{kind:?}") };
+    assert_eq!(*fit, crate::FilletFit::Exact);
+    assert!(serde_json::to_value(&kind).unwrap().get("fit").is_none(), "{kind:?}");
+    for (word, want) in [("exact", crate::FilletFit::Exact), ("reduce", crate::FilletFit::Reduce), ("taper", crate::FilletFit::Taper)] {
+        let read: crate::FilletFit = serde_json::from_value(serde_json::json!(word)).unwrap();
+        assert_eq!(read, want, "{word}");
+    }
+    assert_eq!(serde_json::to_value(crate::FilletFit::Taper).unwrap(), serde_json::json!("taper"));
+}
+
 /// A fillet saved before per-edge radii reads with none and writes no `edge_radii`; one with them
 /// keeps them through a save and an open, each an expression, and evaluates each picked edge at its
 /// own radius. A file whose radii do not match its edges, or that asks for them with another
@@ -3664,6 +3816,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
     assert!(edge_radii.is_empty());
     assert!(serde_json::to_value(&kind).unwrap().get("edge_radii").is_none());
     let fillet = |radii: &[&str], tangent_chain: bool, fit: crate::FilletFit| FeatureKind::Fillet {
+        faces: Vec::new(),
         edges: vec![Position(Vec3::new(20.0, 0.0, 10.0)), Position(Vec3::new(20.0, 30.0, 10.0))],
         radius: "1".into(),
         body: None,
@@ -4104,7 +4257,7 @@ fn an_extrude_to_the_construction_plane_of_another_component_ends_on_it() {
 fn reconstructed_mesh_roles_keep_the_versioned_binary_identity() {
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap();
     let positions = [Vec3::new(0., -0., 0.), Vec3::X, Vec3::Y];
-    use solidcraft_kernel::mesh::ReconstructionKind::{Analytic, Faceted};
+    use solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind::{Analytic, Faceted};
     for (kind, digest) in [
         (Analytic, "2b85ddcdb826582a9d392dd981499209eb69c06ae3f6ebacaca0c02a4e29a278"),
         (Faceted, "3cbe2d7ca4e75f8b65845f9d84844cfe94e5236c8235692f6badf053aa649856"),
@@ -4139,7 +4292,9 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
         None,
     )
     .unwrap();
-    let conversion = doc.add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into() }, None).unwrap();
+    let conversion = doc
+        .add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false }, None)
+        .unwrap();
     let mut expected = None;
     for obsolete in [
         serde_json::json!({}),
@@ -4402,6 +4557,343 @@ fn restoring_a_thread_pick_keeps_the_resolved_point_when_a_distance_is_refused()
     assert_eq!(restored_thread_pick(Vec3::ZERO, resolved), resolved);
     let resolved = Vec3::new(f64::MAX, 0.0, 0.0);
     assert_eq!(restored_thread_pick(Vec3::new(-f64::MAX, 0.0, 0.0), resolved), resolved);
+}
+
+/// The two source openings share a feature, so vector positions cannot identify them.
+fn pattern_identity_plate(hole_points: bool) -> (Document, Model, u64, u64, u64) {
+    let mut doc = Document::new("stable skipped openings");
+    add_in(
+        &mut doc,
+        0,
+        "Plate",
+        serde_json::json!({"type":"box","corner":["0","0","0"],"length":"70","width":"30","height":"5","operation":"new_body"}),
+    );
+    let mut sketch = Sketch::new();
+    if hole_points {
+        sketch.add_point(Vec2::new(5.0, 5.0), Some("a")).unwrap();
+        sketch.add_point(Vec2::new(5.0, 15.0), Some("b")).unwrap();
+    } else {
+        sketch.add_circle(Vec2::new(5.0, 5.0), 1.0, None, Some("a")).unwrap();
+        sketch.add_circle(Vec2::new(5.0, 15.0), 1.0, None, Some("b")).unwrap();
+    }
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Sources")).unwrap();
+    let source = if hole_points {
+        serde_json::json!({"type":"hole","position":[0,0,0],"direction":[0,0,1],"diameter":"2","points":{"sketch":sketch,"ids":["a","b"]}})
+    } else {
+        serde_json::json!({"type":"extrude","sketch":sketch,"profiles":{"type":"all"},"extent":{"distance":"5","direction":"positive"},"operation":"cut"})
+    };
+    let source = doc.add_feature(serde_json::from_value(source).unwrap(), Some("Openings")).unwrap();
+    let pattern = doc.add_feature(serde_json::from_value(serde_json::json!({"type":"pattern","features":[source],"pattern":{"type":"rectangular","dir1":[1,0,0],"count1":"3","spacing1":"20"}})).unwrap(), Some("Copies")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|result| result.error.is_none()), "{:?}", model.results);
+    (doc, model, sketch, source, pattern)
+}
+
+fn identity_catalogue(doc: &Document, model: &Model, id: u64) -> PatternCatalogue {
+    let FeatureKind::Pattern { pattern, features, bodies, placements, .. } = &doc.feature(id).unwrap().kind else { panic!("pattern") };
+    pattern_member_catalogue(doc, &model.state_before(id), 0, pattern, features, bodies, placements).unwrap()
+}
+
+fn copy_opening_is_solid(model: &Model, x: f64, y: f64) -> bool {
+    model.state().bodies.iter().any(|body| body.body.classify_point(Vec3::new(x, y, 2.5)).unwrap() == solidcraft_kernel::PointClass::Inside)
+}
+
+#[test]
+fn individual_pattern_exclusions_follow_points_and_profiles_after_deletion_and_restoration() {
+    for point_holes in [true, false] {
+        let (mut doc, mut model, sketch, _, pattern_id) = pattern_identity_plate(point_holes);
+        let choices = identity_catalogue(&doc, &model, pattern_id);
+        assert_eq!(choices.members.len(), 4);
+        let omitted = choices
+            .members
+            .iter()
+            .find(|choice| {
+                choice.number == 2
+                    && match &choice.member.2 {
+                        PatternMemberKey::Stable(PatternMemberIdentity::SketchPoint { point, .. }) => point == "b",
+                        PatternMemberKey::Stable(PatternMemberIdentity::Profile { curves, .. }) => curves == &["b"],
+                        _ => false,
+                    }
+            })
+            .unwrap()
+            .member
+            .clone();
+        if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { skip_members, .. }, .. } = &mut doc.feature_mut(pattern_id).unwrap().kind {
+            *skip_members = vec![omitted.clone()];
+        }
+        model.evaluate(&doc);
+        assert!(copy_opening_is_solid(&model, 25.0, 15.0));
+        assert!(!copy_opening_is_solid(&model, 25.0, 5.0));
+        assert!(!copy_opening_is_solid(&model, 45.0, 15.0));
+        let original = doc.feature(sketch).unwrap().kind.clone();
+        // Removing an earlier member must not move the exclusion to the next vector slot.
+        if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(sketch).unwrap().kind {
+            if point_holes {
+                sketch.remove_points(&[sketch.point_index("a").unwrap()]);
+            } else {
+                sketch.remove_curves(&[sketch.curve_index("a").unwrap()]);
+            }
+        }
+        model.evaluate(&doc);
+        assert_eq!(model.result(pattern_id).unwrap().error, None);
+        assert!(copy_opening_is_solid(&model, 25.0, 15.0), "b stays excluded after deleting a");
+        assert!(!copy_opening_is_solid(&model, 45.0, 15.0));
+        assert!(identity_catalogue(&doc, &model, pattern_id).members.iter().any(|choice| choice.member == omitted));
+        // Removing the excluded source preserves a dormant record, with a singular warning.
+        doc.feature_mut(sketch).unwrap().kind = original.clone();
+        if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(sketch).unwrap().kind {
+            if point_holes {
+                sketch.remove_points(&[sketch.point_index("b").unwrap()]);
+            } else {
+                sketch.remove_curves(&[sketch.curve_index("b").unwrap()]);
+            }
+        }
+        model.evaluate(&doc);
+        let result = model.result(pattern_id).unwrap();
+        assert_eq!(result.error, None);
+        assert!(result.warning.as_deref().is_some_and(|warning| warning.contains("1 saved exclusion is outside")), "{result:?}");
+        assert!(!copy_opening_is_solid(&model, 25.0, 5.0), "a is still included");
+        if !point_holes {
+            if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(sketch).unwrap().kind {
+                sketch.add_circle(Vec2::new(5.0, 15.0), 1.0, None, Some("replacement_b")).unwrap();
+            }
+            model.evaluate(&doc);
+            assert!(
+                !copy_opening_is_solid(&model, 25.0, 15.0),
+                "a new profile at identical geometry does not inherit the deleted profile's exclusion"
+            );
+            assert!(model.result(pattern_id).unwrap().warning.as_deref().is_some_and(|warning| warning.contains("1 saved exclusion is outside")));
+        }
+        let mut reopened = Document::from_json(&doc.to_json()).unwrap();
+        reopened.feature_mut(sketch).unwrap().kind = original;
+        let mut restored = Model::new();
+        restored.evaluate(&reopened);
+        assert_eq!(restored.result(pattern_id).unwrap().error, None);
+        assert_eq!(restored.result(pattern_id).unwrap().warning, None);
+        assert!(copy_opening_is_solid(&restored, 25.0, 15.0));
+        assert!(!copy_opening_is_solid(&restored, 45.0, 15.0));
+    }
+}
+
+#[test]
+fn whole_pattern_exclusions_include_new_source_profiles_and_survive_reordering() {
+    let (mut doc, mut model, sketch, source, pattern_id) = pattern_identity_plate(false);
+    let group = identity_catalogue(&doc, &model, pattern_id).groups.into_iter().find(|group| group.number == 2).unwrap().address;
+    if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { skip, .. }, .. } = &mut doc.feature_mut(pattern_id).unwrap().kind {
+        *skip = vec![group];
+    }
+    if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(sketch).unwrap().kind {
+        sketch.add_circle(Vec2::new(5.0, 25.0), 1.0, None, Some("c")).unwrap();
+        sketch.curves.reverse();
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.result(pattern_id).unwrap().error, None);
+    for y in [5.0, 15.0, 25.0] {
+        assert!(copy_opening_is_solid(&model, 25.0, y), "the whole second instance includes the new opening");
+        assert!(!copy_opening_is_solid(&model, 45.0, y));
+    }
+    doc.feature_mut(source).unwrap().suppressed = true;
+    model.evaluate(&doc);
+    let choices = identity_catalogue(&doc, &model, pattern_id);
+    assert_eq!(choices.groups.len(), 2, "whole groups do not depend on active source openings");
+    assert!(choices.members.is_empty());
+}
+
+#[test]
+fn a_rectangular_pattern_end_tracks_its_plane_without_changing_other_geo_refs() {
+    use crate::construct::GeoRef;
+    use crate::walk::{Ref, Walk};
+
+    let selected = FeatureId(42);
+    let mut end =
+        crate::PatternEnd { target: GeoRef::Plane { plane: PlaneRef::Construction { feature: selected, placement: None } }, offset: "10 mm".into() };
+    let mut plain_refs = 0;
+    end.target.walk_refs(&mut |_| plain_refs += 1);
+    assert_eq!(plain_refs, 0);
+
+    let mut captured = Vec::new();
+    end.walk_refs(&mut |reference| {
+        if let Ref::Feature(id) = reference {
+            captured.push(*id);
+        }
+    });
+    assert_eq!(captured, [selected]);
+    end.walk_refs_mut(&mut |reference| {
+        if let Ref::Feature(id) = reference {
+            *id = FeatureId(43);
+        }
+    });
+    assert_eq!(end.target, GeoRef::Plane { plane: PlaneRef::Construction { feature: FeatureId(43), placement: None } });
+}
+
+#[test]
+fn pattern_catalogue_bounds_member_products_before_allocating_them() {
+    let (doc, model, _, _, pattern_id) = pattern_identity_plate(false);
+    let FeatureKind::Pattern { mut pattern, .. } = doc.feature(pattern_id).unwrap().kind.clone() else { panic!("pattern") };
+    if let PatternKind::Rectangular { count1, .. } = &mut pattern {
+        *count1 = "10000".into();
+    }
+    let before = model.state_before(pattern_id);
+    let body = BodyName(before.bodies[0].name.clone());
+    let error = pattern_member_catalogue(&doc, &before, 0, &pattern, &[], &vec![body; 11], &[]).err().unwrap();
+    assert!(error.to_string().contains("too many selectable pattern members"));
+}
+
+#[test]
+fn sweep_profile_exclusions_do_not_become_singletons_when_an_earlier_profile_is_deleted() {
+    let (mut doc, mut model, sketch_id, source, pattern_id) = pattern_identity_plate(false);
+    doc.features.iter_mut().find(|feature| feature.name == "Plate").unwrap().suppressed = true;
+    let mut path = Sketch::new();
+    path.add_line(Vec2::new(0.0, 0.0), Vec2::new(0.0, 5.0), None, None, Some("path")).unwrap();
+    let path_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: path }, Some("Path")).unwrap();
+    let path_feature = doc.features.pop().unwrap();
+    let source_index = doc.features.iter().position(|feature| feature.id == source).unwrap();
+    doc.features.insert(source_index, path_feature);
+    doc.feature_mut(source).unwrap().kind = serde_json::from_value(
+        serde_json::json!({"type":"sweep","sketch":sketch_id,"profiles":{"type":"all"},"path_sketch":path_id,"path":["path"],"operation":"new_body"}),
+    )
+    .unwrap();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|result| result.error.is_none()), "{:?}", model.results);
+    let excluded = identity_catalogue(&doc, &model, pattern_id)
+        .members
+        .into_iter()
+        .find(|choice| {
+            choice.number == 2
+                && matches!(&choice.member.2, PatternMemberKey::Stable(PatternMemberIdentity::Profile { curves, .. }) if curves == &["b"])
+        })
+        .unwrap()
+        .member;
+    let centre = model
+        .state()
+        .bodies
+        .iter()
+        .filter(|body| body.feature == source)
+        .map(|body| body.body.exact_bounds().unwrap().center())
+        .find(|centre| (centre.y - 15.0).abs() < 1e-6)
+        .unwrap();
+    let copied_centre = centre + Vec3::new(20.0, 0.0, 0.0);
+    let material_at_copy = |model: &Model| {
+        model.state().bodies.iter().any(|body| body.body.classify_point(copied_centre).unwrap() == solidcraft_kernel::PointClass::Inside)
+    };
+    assert!(material_at_copy(&model));
+    if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { skip_members, .. }, .. } = &mut doc.feature_mut(pattern_id).unwrap().kind {
+        *skip_members = vec![excluded.clone()];
+    }
+    model.evaluate(&doc);
+    assert!(!material_at_copy(&model));
+    if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(sketch_id).unwrap().kind {
+        sketch.remove_curves(&[sketch.curve_index("a").unwrap()]);
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.result(pattern_id).unwrap().error, None);
+    assert!(!material_at_copy(&model));
+    assert!(identity_catalogue(&doc, &model, pattern_id).members.iter().any(|choice| choice.member == excluded));
+}
+
+#[test]
+fn ribs_without_source_provenance_offer_whole_groups_but_never_a_singleton_member() {
+    let (mut doc, mut model, sketch_id, source, pattern_id) = pattern_identity_plate(false);
+    let mut sketch = Sketch::new();
+    sketch.add_line(Vec2::new(5.0, 5.0), Vec2::new(10.0, 5.0), None, None, Some("a")).unwrap();
+    sketch.add_line(Vec2::new(5.0, 15.0), Vec2::new(10.0, 15.0), None, None, Some("b")).unwrap();
+    if let FeatureKind::Sketch { sketch: current, .. } = &mut doc.feature_mut(sketch_id).unwrap().kind {
+        *current = sketch;
+    }
+    doc.feature_mut(source).unwrap().kind = serde_json::from_value(
+        serde_json::json!({"type":"rib","sketch":sketch_id,"curves":["a","b"],"thickness":"1","depth":"10","normal":true,"web":true}),
+    )
+    .unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.result(source).unwrap().error, None, "{:?}", model.results);
+    let choices = identity_catalogue(&doc, &model, pattern_id);
+    assert_eq!(choices.groups.len(), 2);
+    assert!(choices.members.is_empty());
+    assert_eq!(choices.unavailable_members, 4);
+    if let FeatureKind::Rib { curves, .. } = &mut doc.feature_mut(source).unwrap().kind {
+        curves.remove(0);
+    }
+    model.evaluate(&doc);
+    let choices = identity_catalogue(&doc, &model, pattern_id);
+    assert!(choices.members.is_empty(), "the remaining rib must not inherit a deleted rib's Singleton identity");
+    assert_eq!(choices.unavailable_members, 2);
+}
+
+#[test]
+fn pattern_layout_name_pinning_converts_order_and_keeps_the_multi_source_tail_policy() {
+    let mut doc = Document::new("Pattern names");
+    let id = doc
+        .add_feature(
+            serde_json::from_value(serde_json::json!({
+                "type":"pattern","features":[],"bodies":["A","B"],"pattern":{"type":"rectangular","dir1":[1,0,0],"count1":"3","spacing1":"20"}
+            }))
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+    let feature = doc.feature_mut(id).unwrap();
+    let made = ["A2", "A3", "B2", "B3"].map(str::to_owned);
+    feature.body_names = made.to_vec();
+    feature.pattern_names_in_order = true;
+    let mut without_layout = feature.clone();
+    without_layout.pin_body_names(&made, &[], None);
+    assert!(without_layout.pattern_names_in_order, "the upstream no-layout path keeps its convention");
+    let layout = PatternBodyLayout { copies_per_source: 2, made_slots: vec![0, 1, 2, 3] };
+    feature.pin_body_names(&made, &[], Some(&layout));
+    assert_eq!(feature.body_names, made);
+    assert!(!feature.pattern_names_in_order, "the layout has converted names to source and copy order");
+    let second_source = crate::eval::pattern_name_slot(feature.body_names.len(), 2, 3, 1, 0, feature.pattern_names_in_order).unwrap();
+    assert_eq!(feature.body_names[second_source], "B2", "raising quantity must keep B's first copy name");
+    feature.body_names = ["A2", "A3", "A4", "B2", "B3", "B4"].map(str::to_owned).to_vec();
+    let reduced = PatternBodyLayout { copies_per_source: 1, made_slots: vec![0, 1] };
+    let (names, slots) = feature.pattern_pins(&["A2".to_owned(), "B2".to_owned()], &[], Some(&reduced)).unwrap();
+    assert_eq!(names, ["A2", "B2"], "multiple sources keep the upstream quantity-tail trimming policy");
+    assert_eq!(slots, [0, 1]);
+    assert_eq!(reduced.sources().collect::<Vec<_>>(), [0, 1]);
+}
+
+#[test]
+fn partial_profile_boundaries_do_not_become_persistent_pattern_members_after_region_merging() {
+    let mut doc = Document::new("partial profile identity");
+    let mut sketch = Sketch::new();
+    sketch.add_circle(Vec2::new(-3.0, 0.0), 5.0, None, Some("a")).unwrap();
+    sketch.add_circle(Vec2::new(3.0, 0.0), 5.0, None, Some("b")).unwrap();
+    sketch.add_line(Vec2::new(-4.0, -8.0), Vec2::new(-4.0, 8.0), None, None, Some("c")).unwrap();
+    sketch.add_line(Vec2::new(4.0, -8.0), Vec2::new(4.0, 8.0), None, None, Some("d")).unwrap();
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    let source = doc
+        .add_feature(
+            serde_json::from_value(
+                serde_json::json!({"type":"extrude","sketch":sketch,"profiles":{"type":"all"},"extent":{"distance":"2"},"operation":"new_body"}),
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|result| result.error.is_none()), "{:?}", model.results);
+    let state = model.state();
+    let profiles = &state.sketch(sketch).unwrap().profiles;
+    assert_eq!(profiles.len(), 5, "the two side chords divide the circle union into five cells");
+    let lens = profiles
+        .iter()
+        .filter(|profile| {
+            profile.curve_ids().into_iter().collect::<std::collections::BTreeSet<_>>() == ["a".to_string(), "b".to_string()].into_iter().collect()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(lens.len(), 1, "the lens has a unique curve set, despite using partial source curves");
+    assert!(lens[0].whole_curve_boundaries().is_none());
+    let pattern: PatternKind = serde_json::from_value(serde_json::json!({"type":"rectangular","dir1":[1,0,0],"count1":"2","spacing1":"30"})).unwrap();
+    let sources = [FeatureId(source)];
+    let catalogue = pattern_member_catalogue(&doc, &state, 0, &pattern, &sources, &[], &[]).unwrap();
+    assert_eq!(catalogue.groups.len(), 1, "whole-placement skipping is still supported");
+    assert!(catalogue.members.is_empty(), "the merged union must not borrow the lens's partial-curve identity");
+    assert_eq!(catalogue.unavailable_members, 1);
+    let preview = pattern_marker_info(&doc, &state, 0, &pattern, &sources, &[], &[]).unwrap();
+    assert!(preview.markers.is_empty(), "the preview must not offer a marker without a certified source identity");
+    assert_eq!(preview.unavailable_members, 1);
 }
 
 /// A closed control-point spline (#19337) is a design the loader accepts: it saves, reopens
@@ -5809,6 +6301,10 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     dir2: None,
                     count2: None,
                     spacing2: None,
+                    reference1: None,
+                    reference2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
                     alignment: Default::default(),
                     alignment2: Default::default(),
                     reversed: false,
@@ -6184,6 +6680,68 @@ fn asymmetric_profile_and_old_designs_preserve_face_names() {
     }
 }
 
+/// A base flange's cutout and hole walls are named after their sketch curves (#20573),
+/// so adding another hole leaves earlier cutout wall names unchanged.
+#[test]
+fn a_base_flange_hole_and_slot_walls_are_named_after_sketch_curves() {
+    let mut doc = Document::new("base flange hole naming");
+    let mut sk = Sketch::new();
+    let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(100.0, 0.0), None).unwrap();
+    let p2 = sk.add_point(Vec2::new(100.0, 60.0), None).unwrap();
+    let p3 = sk.add_point(Vec2::new(0.0, 60.0), None).unwrap();
+    sk.add_line_pts(p0, p1, Some("l1")).unwrap();
+    sk.add_line_pts(p1, p2, Some("l2")).unwrap();
+    sk.add_line_pts(p2, p3, Some("l3")).unwrap();
+    sk.add_line_pts(p3, p0, Some("l4")).unwrap();
+
+    let q0 = sk.add_point(Vec2::new(60.0, 20.0), None).unwrap();
+    let q1 = sk.add_point(Vec2::new(80.0, 20.0), None).unwrap();
+    let q2 = sk.add_point(Vec2::new(80.0, 30.0), None).unwrap();
+    let q3 = sk.add_point(Vec2::new(60.0, 30.0), None).unwrap();
+    sk.add_line_pts(q0, q1, Some("l5")).unwrap();
+    sk.add_line_pts(q1, q2, Some("l6")).unwrap();
+    sk.add_line_pts(q2, q3, Some("l7")).unwrap();
+    sk.add_line_pts(q3, q0, Some("l8")).unwrap();
+
+    let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    let f = doc
+        .add_feature(
+            FeatureKind::SheetBase { sketch: SketchId(s), profiles: ProfileSel::Indices { indices: vec![0] }, rule: None, flip: false },
+            None,
+        )
+        .unwrap();
+
+    let get_names = |d: &Document| {
+        let mut m = Model::new();
+        m.evaluate(d);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+        let st = m.state();
+        let mut names = crate::naming::face_names(&st.bodies[0]).as_ref().clone();
+        names.sort();
+        names
+    };
+
+    let first = get_names(&doc);
+    for curve in ["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"] {
+        let expected = format!("F{f}:side:{curve}");
+        assert!(first.contains(&expected), "expected {expected} in {first:?}");
+    }
+
+    // Now edit the sketch to add a circular hole elsewhere
+    let FeatureKind::Sketch { sketch, .. } = &mut doc.features[0].kind else { panic!("sketch") };
+    sketch.add_circle(Vec2::new(25.0, 30.0), 5.0, None, Some("c1")).unwrap();
+
+    let second = get_names(&doc);
+    for curve in ["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"] {
+        let expected = format!("F{f}:side:{curve}");
+        assert!(second.contains(&expected), "expected {expected} in {second:?}");
+    }
+    // A circle hole splits into two half-cylinder faces F<f>:side:c1#1 and F<f>:side:c1#2
+    assert!(second.contains(&format!("F{f}:side:c1#1")), "expected c1#1 in {second:?}");
+    assert!(second.contains(&format!("F{f}:side:c1#2")), "expected c1#2 in {second:?}");
+}
+
 /// [`SharedRecords`] serialises identically to raw [`solidcraft_kernel::ImportRecords`],
 /// short-circuits [`PartialEq`] on [`std::sync::Arc::ptr_eq`], and produces the exact same
 /// SHA-256 payload digest as [`crate::config::payload_digest`] on [`solidcraft_kernel::records_text`].
@@ -6205,6 +6763,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
         }),
         copy_of: None,
         sheet: false,
+        unchecked_faces: Vec::new(),
     };
     let raw = solidcraft_kernel::ImportRecords::new(vec![body.clone()], Vec::new(), vec!["note".into()], "FreeCAD".into());
     let shared = SharedRecords::new(raw.clone());
@@ -6552,6 +7111,129 @@ fn driven_dimension_parameter_rejects_self_and_forward_references_and_edits() {
     assert!(ext_err.contains("forward reference"), "{ext_err}");
 }
 
+/// #23774 follow-up: two lines whose lengths each take what a driven dimension measures on the
+/// other depend on each other: refused as a circular reference, whatever their stored lengths.
+#[test]
+fn dimensions_that_depend_on_each_other_through_driven_dimensions_are_refused() {
+    let mut doc = Document::new("loop");
+    let mut sk = Sketch::new();
+    let line = |sk: &mut Sketch, y: f64, len: f64| {
+        let a = sk.add_point(Vec2::new(0.0, y), None).unwrap();
+        let b = sk.add_point(Vec2::new(len, y), None).unwrap();
+        let l = sk.add_line_pts(a, b, None).unwrap();
+        let c = sk.add_constraint(ConstraintKind::Distance { p: a, q: b, value: len }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|k| k.id == c) {
+            c.driven = true;
+        }
+        (l, c)
+    };
+    let (la, ca) = line(&mut sk, 0.0, 20.0);
+    let (lb, cb) = line(&mut sk, 10.0, 20.0);
+    let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.set_driven_dimension_param(s, &ca, Some("ma")).unwrap();
+    doc.set_driven_dimension_param(s, &cb, Some("mb")).unwrap();
+    // One way is fine: `a` takes what `b` measures.
+    let pa = doc.new_model_param("mb", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: la, value: 20.0 }, Some(pa.clone())).unwrap();
+    doc.check_driven_timeline().unwrap();
+    // Both ways is a loop: refused, naming both.
+    let pb = doc.new_model_param("ma", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: lb, value: 20.0 }, Some(pb.clone())).unwrap();
+    let e = doc.check_driven_timeline().unwrap_err().to_string();
+    assert!(e.contains("circular reference") && e.contains(&pa) && e.contains(&pb), "{e}");
+    // A saved file that does it fails cleanly, also when the stored lengths differ.
+    if let Some(c) = doc.sketch_mut(s).unwrap().constraints.iter_mut().find(|c| c.param.as_deref() == Some(pb.as_str())) {
+        c.kind.set_value(35.0);
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    let e = m.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("circular reference"), "{e}");
+}
+
+/// #23774 follow-up: an expression that fails with what a driven dimension of its own sketch
+/// measures now is the sketch's error; the sketch never keeps the value from before.
+#[test]
+fn a_dimension_whose_expression_fails_as_its_sketch_settles_reports_it() {
+    let (mut doc, s) = plate_doc();
+    let (cid, slot) = {
+        let sk = doc.sketch_mut(s).unwrap();
+        let (p0, p2) = match (&sk.curves[0].kind, &sk.curves[1].kind) {
+            (solidcraft_sketch::CurveKind::Line { a, .. }, solidcraft_sketch::CurveKind::Line { b, .. }) => (*a, *b),
+            _ => panic!("expected the rectangle's lines"),
+        };
+        let cid = sk.add_constraint(ConstraintKind::Distance { p: p0, q: p2, value: 50.0 }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
+            c.driven = true;
+        }
+        let a = sk.add_point(Vec2::new(60.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(70.0, 0.0), None).unwrap();
+        (cid, sk.add_line_pts(a, b, None).unwrap())
+    };
+    doc.set_driven_dimension_param(s, &cid, Some("diag")).unwrap();
+    // Valid while the diagonal is under 60: 50 gives 33.17.
+    let p = doc.new_model_param("sqrt(3600 - (diag / (1 mm))^2) * 1 mm", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: slot, value: 30.0 }, Some(p)).unwrap();
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    // A 60 wide plate: the diagonal is 67.08, the square root of a negative number.
+    doc.set_param("width", "60 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    let e = m.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("diag") || e.contains("sqrt") || e.contains("negative"), "the sketch reports the failed value: {e:?}");
+}
+
+/// #25097 follow-up: in a chain A → B → C of dimensions using driven dimensions of their own
+/// sketch, C's expression may fail for a moment while B still waits for what A measures now. The
+/// sketch settles first; only an expression that still fails then is the error.
+#[test]
+fn a_chain_of_dimensions_settles_before_an_expression_error_is_reported() {
+    let mut doc = Document::new("chain");
+    let mut sk = Sketch::new();
+    let line = |sk: &mut Sketch, y: f64, len: f64, driven: bool| {
+        let a = sk.add_point(Vec2::new(0.0, y), None).unwrap();
+        let b = sk.add_point(Vec2::new(len, y), None).unwrap();
+        let l = sk.add_line_pts(a, b, None).unwrap();
+        let c = driven.then(|| {
+            let c = sk.add_constraint(ConstraintKind::Distance { p: a, q: b, value: len }, None).unwrap();
+            if let Some(k) = sk.constraints.iter_mut().find(|k| k.id == c) {
+                k.driven = true;
+            }
+            c
+        });
+        (l, c)
+    };
+    let (la, ca) = line(&mut sk, 0.0, 10.0, true);
+    let (lb, cb) = line(&mut sk, 10.0, 20.0, true);
+    let (lc, _) = line(&mut sk, 20.0, 3.0, false);
+    let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.set_driven_dimension_param(s, &ca.unwrap(), Some("ma")).unwrap();
+    doc.set_driven_dimension_param(s, &cb.unwrap(), Some("mb")).unwrap();
+    let pa = doc.new_model_param("10 mm", "mm").unwrap();
+    let pb = doc.new_model_param("2 * ma", "mm").unwrap();
+    let pc = doc.new_model_param("sqrt((mb - ma) / (1 mm)) * 1 mm", "mm").unwrap();
+    for (l, p, v) in [(la, &pa, 10.0), (lb, &pb, 20.0), (lc, &pc, 10f64.sqrt())] {
+        doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l, value: v }, Some(p.clone())).unwrap();
+    }
+    doc.check_driven_timeline().unwrap();
+    let length = |m: &Model, p: &str| {
+        let state = m.state();
+        let sk = &state.sketch(s).unwrap().sketch;
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(p)).and_then(|c| c.kind.value()).unwrap()
+    };
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    // A at 30: on the first pass B is still 20, so C would take the square root of -10. Once A
+    // and B settle (30 and 60), C is the square root of 30.
+    doc.set_param(&pa, "30 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    assert!((length(&m, &pb) - 60.0).abs() < 1e-6, "B follows A: {}", length(&m, &pb));
+    assert!((length(&m, &pc) - 30f64.sqrt()).abs() < 1e-6, "C follows A and B: {}", length(&m, &pc));
+}
+
 /// #11138, #9913: a dimension of the sketch that defines a driven dimension may use it, when it
 /// doesn't move what the driven dimension measures: the sketch settles on the value measured in
 /// the same rebuild. One that moves it would depend on itself: refused as a circular reference.
@@ -6625,9 +7307,9 @@ fn driven_dimension_parameter_drives_another_dimension_of_its_own_sketch() {
     assert!(e.contains("circular reference"), "{e}");
 }
 
-/// #18815: a design with a failing feature still keeps a partial model cache for all valid
-/// upstream and independent features; reopening adopts those cached states, re-evaluates only
-/// the failing feature (`last_recomputed == 1`), and reproduces the exact error and final state.
+/// #18815: a design with a failing feature still keeps a model cache for all valid upstream and
+/// independent features. The failing feature is kept with its error and the state it left:
+/// reopening evaluates nothing (`last_recomputed == 0`) and shows the exact error and final state.
 #[test]
 fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() {
     // Case 1: valid upstream -> failing middle feature -> valid independent downstream feature.
@@ -6659,7 +7341,8 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let saved = model.saved(&doc).expect("valid features keep a partial model cache");
     let features = saved.records["features"].as_array().unwrap();
     assert!(features[0].get("state").is_some() && features[0].get("errored").is_none());
-    assert!(features[1].get("state").is_none() && features[1].get("errored") == Some(&serde_json::json!(true)));
+    assert!(features[1].get("state").is_some() && features[1].get("errored") == Some(&serde_json::json!(true)));
+    assert_eq!(features[1].get("error").and_then(|e| e.as_str()), model.result(broken).unwrap().error.as_deref());
     assert!(features[2].get("state").is_some() && features[2].get("errored").is_none());
     assert_eq!(saved.final_state().unwrap().bodies.len(), 2);
 
@@ -6669,11 +7352,24 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     assert_eq!(thinned.final_state().unwrap().bodies.len(), 2);
 
     let adopted = Model::adopt(&doc, &saved).expect("partial cache adopts cleanly");
-    assert_eq!(adopted.last_recomputed, 1, "only the failing feature is re-evaluated on open");
+    assert_eq!(adopted.last_recomputed, 0, "the failing feature is taken as it failed, not run again");
     assert_eq!(adopted.result(upstream).unwrap().ms, model.result(upstream).unwrap().ms);
     assert_eq!(adopted.result(downstream).unwrap().ms, model.result(downstream).unwrap().ms);
     assert_eq!(adopted.result(broken).unwrap().error, model.result(broken).unwrap().error);
     same_as_opened(&adopted, &doc, "partial cache around a failing middle feature");
+    // A thinned cache that left the failing feature's state out evaluates it again, as before.
+    let thin_adopted = Model::adopt(&doc, &thinned).expect("a thinned cache adopts cleanly");
+    assert_eq!(thin_adopted.result(broken).unwrap().error, model.result(broken).unwrap().error);
+    same_as_opened(&thin_adopted, &doc, "thinned cache around a failing middle feature");
+    // Its inputs changed: the feature taken as it failed is evaluated again, and now succeeds.
+    let mut fixed = doc.clone();
+    if let Some(FeatureKind::Box { length, .. }) = fixed.feature_mut(broken).map(|f| &mut f.kind) {
+        *length = Expr::new("10");
+    }
+    let mut adopted = adopted;
+    adopted.evaluate(&fixed);
+    assert!(adopted.result(broken).unwrap().error.is_none(), "{:?}", adopted.result(broken));
+    same_as_opened(&adopted, &fixed, "a failing feature taken from the cache, then fixed");
 
     // Case 2: failing feature is the last feature in the timeline.
     let mut tail_doc = Document::new("Tail error");
@@ -6700,7 +7396,7 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let (tail_thin, _, _) = tail_saved.thinned(&tail_pieces, 0).expect("thinning a tail-error partial cache succeeds");
     assert_eq!(tail_thin.final_state().unwrap().bodies.len(), 1);
     let tail_adopted = Model::adopt(&tail_doc, &tail_saved).expect("tail-error partial cache adopts cleanly");
-    assert_eq!(tail_adopted.last_recomputed, 1, "only the failing tail feature is re-evaluated");
+    assert_eq!(tail_adopted.last_recomputed, 0, "the failing tail feature is taken as it failed");
     assert_eq!(tail_adopted.result(base).unwrap().ms, tail_model.result(base).unwrap().ms);
     assert_eq!(tail_adopted.result(tail_broken).unwrap().error, tail_model.result(tail_broken).unwrap().error);
     same_as_opened(&tail_adopted, &tail_doc, "partial cache before a failing tail feature");
@@ -6861,4 +7557,38 @@ fn a_box_moved_through_a_turn_still_turns_about_its_corner() {
     }
     assert_same_points(&box_vertices(&turned), &expected, "a quarter turn");
     assert!(box_turn(&turned).is_some());
+}
+
+#[test]
+fn default_feature_kind_covers_unique_prefixes_and_message_ids() {
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    for &kind in crate::DefaultFeatureKind::ALL {
+        let prefix = kind.prefix();
+        assert!(!prefix.is_empty());
+        assert!(seen.insert(prefix), "duplicate prefix {prefix}");
+        if kind == crate::DefaultFeatureKind::Sketch {
+            assert_eq!(kind.message_id(), "browser.sketch_name");
+        } else {
+            assert_eq!(kind.message_id(), format!("feature_name.{prefix}"));
+        }
+        if let Some(fb) = kind.fallback_ui_id() {
+            assert!(fb.contains('.'), "fallback id for {prefix} must be a catalog message key, got {fb:?}");
+        }
+    }
+    let sketch = FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: solidcraft_sketch::Sketch::new() };
+    assert_eq!(sketch.base_name(), "Sketch");
+    assert_eq!(sketch.base_name_id(), "browser.sketch_name");
+    let groove = FeatureKind::Lip {
+        face: crate::FacePick(Vec3::ZERO),
+        width: "1".into(),
+        height: "1".into(),
+        groove: true,
+        gap: None,
+        outside: false,
+        body: None,
+    };
+    assert_eq!(groove.base_name(), "Groove");
+    assert_eq!(groove.base_name_id(), "feature_name.Groove");
+    assert_eq!(groove.default_name_kind().fallback_ui_id(), None);
 }

@@ -272,6 +272,27 @@ pub fn principal_curvatures(
     }
     let fu = crate::topology::face::p2::upward_faceuse(b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without a face use"))?;
+    principal_curvatures_on_use(k, b, f, fu, p)
+}
+
+/// [`principal_curvatures`] read against face use `fu` of `f` instead of the upward one:
+/// convex positive against that use's normal (a solid's outer use: positive round the
+/// material).
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a point not finite, a face without a surface or a use of
+/// another face; the rest as [`principal_curvatures`].
+pub fn principal_curvatures_on_use(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    p: Point3,
+) -> Result<Option<Principal>> {
+    if !finite(p) {
+        return Err(SolidError::invalid_input(OP, "a point that is not finite"));
+    }
     let sign = sense(b, fu, f)?;
     let s = surface_of(b, f)?;
     let Some(one) = side(k, s, sign, p, None)? else {

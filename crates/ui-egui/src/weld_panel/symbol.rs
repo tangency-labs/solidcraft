@@ -1,7 +1,7 @@
 //! Live symbol shared by the panel and saved graphic, using its chosen convention (default ISO A).
 use super::*;
 use egui::{FontId, vec2};
-use solidcraft_engine::geom::weld;
+use solidcraft_feature_weld::symbol_drawing as weld;
 
 pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     use solidcraft_engine::doc::weld::{GROOVES, WeldSettings, WeldSpans};

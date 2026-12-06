@@ -224,6 +224,83 @@ fn a_tool_shows_through_the_bodies_around_it() {
     assert!(tool_pixels(&overridden) < 50, "--body after --tool decides the tool's colour");
 }
 
+/// `--tool NAME` also takes the name a part was given. `parts.insert` and `file.insert_step`
+/// name a *component*; the bodies inside it answer to names the part library made up, which the
+/// script asking for the picture has no way to know. Naming the part, or one of its placements,
+/// draws what that part draws: however deep its bodies sit, and every part that answers to that
+/// name.
+#[test]
+fn a_tool_named_by_an_inserted_part_draws_the_bodies_inside_it() {
+    let dir = Scratch::new();
+    // The pin in a component of its own, which is how an inserted part is stored: the component
+    // answers to the name it was given, the body inside keeps its own.
+    let in_component = dir.script(
+        "in-component.json",
+        &[
+            json!({"command": "component.from_bodies", "params": {"bodies": ["Tool"]}}),
+            json!({"command": "component.rename", "params": {"component": "Tool", "name": "Pin"}}),
+        ],
+    );
+    let by_body = dir.snapshot(&in_component, "by-body.png", &["--view", "front", "--tool", "Tool"]);
+    let by_part = dir.snapshot(&in_component, "by-part.png", &["--view", "front", "--tool", "Pin"]);
+    assert_same(&by_part, &by_body, "the part's name and the body inside it draw the same picture");
+    assert!(tool_pixels(&by_part) > 200, "the part is drawn solid: {} pixels", tool_pixels(&by_part));
+
+    // A part from the library, named: the case of the report, where no body name is in sight.
+    let step = dir.script(
+        "assembly-step.json",
+        &[json!({"command": "parts.insert", "params": {"family": "socket_head_cap_screw", "size": "M3", "length": 12, "point": [15, 0, 0], "name": "Motor screw"}})],
+    );
+    let plain = dir.snapshot(&step, "plain.png", &["--view", "front"]);
+    let shown = dir.snapshot(&step, "shown.png", &["--view", "front", "--tool", "Motor screw"]);
+    assert_differs(&shown, &plain, "--tool named the part but drew nothing");
+    assert_eq!(tool_pixels(&plain), 0, "nothing is the tool colour before the option");
+    assert!(tool_pixels(&shown) > 50, "the screw shows through the target: {} pixels", tool_pixels(&shown));
+
+    // An unknown name says what the design does have, parts included.
+    let output = dir.run(&step, "nothing.png", &["--tool", "Nowhere"]);
+    assert!(!output.status.success(), "a name the design doesn't have");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("no body `Nowhere`"), "{err}");
+    assert!(err.contains("Motor screw"), "the error names the parts too: {err}");
+    assert!(!dir.0.join("nothing.png").exists(), "a name that cannot be used writes no picture");
+
+    // A part inside a part: what an imported STEP assembly looks like, where the name in sight is
+    // the top component's and every body sits in a component below it.
+    let nested = dir.script(
+        "nested.json",
+        &[
+            json!({"command": "component.create", "params": {"name": "Holder"}}),
+            json!({"command": "component.create", "params": {"name": "Pin", "parent": "Holder"}}),
+            json!({"command": "solid.cylinder", "params": {"diameter": 12, "height": 14, "base": [70, 0, 0], "operation": "new_body", "body_name": "Inner"}}),
+        ],
+    );
+    let inner = dir.snapshot(&nested, "inner.png", &["--view", "front", "--tool", "Inner"]);
+    let by_top = dir.snapshot(&nested, "by-top.png", &["--view", "front", "--tool", "Holder"]);
+    assert_same(&by_top, &inner, "the top part draws what sits in the part under it");
+    assert!(tool_pixels(&by_top) > 50, "the body two levels down is drawn solid: {} pixels", tool_pixels(&by_top));
+
+    // Two parts with the same name: a part's name is not checked against the other parts', so the
+    // name means every part it matches, not the first one found.
+    let twins = dir.script(
+        "twins.json",
+        &[
+            json!({"command": "solid.cylinder", "params": {"diameter": 12, "height": 14, "base": [70, 0, 0], "operation": "new_body", "body_name": "Second"}}),
+            json!({"command": "component.from_bodies", "params": {"bodies": ["Tool", "Second"]}}),
+            json!({"command": "component.rename", "params": {"component": "Tool", "name": "Pin"}}),
+            json!({"command": "component.rename", "params": {"component": "Second", "name": "Pin"}}),
+        ],
+    );
+    let both = dir.snapshot(&twins, "both.png", &["--view", "front", "--tool", "Pin"]);
+    let one = dir.snapshot(&twins, "one.png", &["--view", "front", "--tool", "Tool"]);
+    assert_differs(&both, &one, "only one of the parts named Pin was drawn");
+    assert_same(
+        &both,
+        &dir.snapshot(&twins, "by-bodies.png", &["--view", "front", "--tool", "Tool", "--tool", "Second"]),
+        "both parts named Pin draw the same picture as their bodies",
+    );
+}
+
 /// `--section` cuts the model where `inspect.section` would, and the same spec written as the
 /// command's own JSON, or as the command in a script, gives the same picture.
 #[test]
