@@ -44,6 +44,7 @@ mod test;
 mod test_nextest;
 mod typescript;
 mod ui_containers;
+mod ui_modules;
 mod ui_text_ids;
 mod web_offline;
 mod web_offline_test;
@@ -58,6 +59,7 @@ usage: cargo xtask <command>
 
 commands:
   ui-containers   enforce the universal container for all UI hosts and the kit's tooltips
+  ui-modules      check toolkit-free modules and the shrinking inventory of in-situ surfaces
   layers          enforce the crate dependency layering (plan/architecture.md §3)
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
                   `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet: no app
@@ -198,7 +200,7 @@ commands:
                   solidcore's adapter crates), each with its chain; with none left, cargo check of
                   the roots' `--no-default-features --features kernel-stub` build. Fails until
                   that build compiles. Not run in CI
-  mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel use exact
+  mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel-solidcore use exact
                   geometry: fails on a function outside display, export, previews and mesh bodies
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
                   that no longer does (the list only shrinks)
@@ -254,7 +256,7 @@ commands:
                   are listed at the end. CI runs the full gate
   ci [--all] [--base REF]
                   the check before a push: runs what the change needs. Always fmt --check,
-                  assets, icons, licences --check, lists, skills, layers, shared, ui-containers,
+                  assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
                   mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
@@ -275,6 +277,7 @@ fn main() -> ExitCode {
         },
         Some("shared") => shared::run(&root()),
         Some("ui-containers") => ui_containers::run(&root()),
+        Some("ui-modules") => ui_modules::run(&root(), None),
         Some("package-includes") => package_includes::run(&root()),
         Some("assets") => assets::run(&root()),
         Some("icons") => icons::run(&root()),
