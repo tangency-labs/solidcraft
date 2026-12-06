@@ -441,6 +441,24 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
+/// (not in the fork, #3516) Whether `f` is a corner ball between faces of `blends` only: a
+/// [`SurfaceKind::BallPatch`] (the patch a blend corner makes where three or more rounds
+/// meet) with a face of `blends` across every edge.
+fn is_corner_ball(b: &Brep, f: FaceId, blends: &[FaceId]) -> Result<bool> {
+    let ball = crate::topology::face::p2::surface(b, f)?
+        .is_some_and(|s| matches!(s.kind(), SurfaceKind::BallPatch(_)));
+    if !ball {
+        return Ok(false);
+    }
+    for e in face_edges(b, f)? {
+        match face_across(b, e, f)? {
+            Some(across) if blends.contains(&across) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// (not in the fork, #22810) One contact line of `blend` from `pieces`, the outer-loop edges
 /// `IdentifyFillet` found on one of its rails: the first piece, standing for them all, when
 /// it is the only one, or when every piece has the same face across and the pieces join one
@@ -708,6 +726,8 @@ impl OffsetFacesExecutive {
                 }
             } // end iter every edge of a moved face
         } // end iter every moved face
+          // (not in the fork, #3516) the rounds at the corner balls those blends meet
+        Self::with_rounds_at_corner_balls(k, b, faces, &mut blends, tol)?;
         self.followed = blends.len();
         Ok(blends)
     }
@@ -931,33 +951,11 @@ impl OffsetFacesExecutive {
     ///
     /// Those of the topology queries and of [`Brep::add_attribute`].
     pub fn restore(b: &mut Brep, blends: &[Followed]) -> Result<()> {
-        let all = crate::topology::brep::p1::faces(b, None)?;
         // (each new blend face with the followed blend it is, by index and by reference)
-        let mut new_faces: Vec<(FaceId, usize, &Followed)> = Vec::new();
-        for &new in &all {
-            if FollowedBlendMark::has(b, Some(EntityRef::Face(new)), MARK_BEFORE) {
-                continue;
-            }
-            let bound = face_edges(b, new)?;
-            for (ii, rb) in blends.iter().enumerate() {
-                let base = code_term(ii) * MARK_STRIDE;
-                // the blend's: beside both its faces
-                let mut beside = [false; 2];
-                for &e in &bound {
-                    let across = face_across(b, e, new)?.map(EntityRef::Face);
-                    for (jj, flag) in beside.iter_mut().enumerate() {
-                        let code = base + MARK_SUPPORT + code_term(jj);
-                        if FollowedBlendMark::has(b, across, code) {
-                            *flag = true;
-                        }
-                    }
-                }
-                if beside[0] && beside[1] {
-                    new_faces.push((new, ii, rb));
-                    break;
-                }
-            }
-        }
+        let new_faces: Vec<(FaceId, usize, &Followed)> = Self::new_blend_faces(b, blends)?
+            .into_iter()
+            .filter_map(|(f, ii)| blends.get(ii).map(|rb| (f, ii, rb)))
+            .collect();
         for &(new, ii, rb) in &new_faces {
             let base = code_term(ii) * MARK_STRIDE;
             put(b, &rb.face_attrs, Some(EntityRef::Face(new)))?;
@@ -994,6 +992,174 @@ impl OffsetFacesExecutive {
         }
         Ok(())
     }
+
+    /// (not in the fork) The new blend faces of step 6: each face without a [`MARK_BEFORE`]
+    /// mark beside both faces of a followed blend, with the index of that blend (the first
+    /// such).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn new_blend_faces(b: &Brep, blends: &[Followed]) -> Result<Vec<(FaceId, usize)>> {
+        let all = crate::topology::brep::p1::faces(b, None)?;
+        let mut new_faces: Vec<(FaceId, usize)> = Vec::new();
+        for &new in &all {
+            if FollowedBlendMark::has(b, Some(EntityRef::Face(new)), MARK_BEFORE) {
+                continue;
+            }
+            let bound = face_edges(b, new)?;
+            for ii in 0..blends.len() {
+                let base = code_term(ii) * MARK_STRIDE;
+                // the blend's: beside both its faces
+                let mut beside = [false; 2];
+                for &e in &bound {
+                    let across = face_across(b, e, new)?.map(EntityRef::Face);
+                    for (jj, flag) in beside.iter_mut().enumerate() {
+                        let code = base + MARK_SUPPORT + code_term(jj);
+                        if FollowedBlendMark::has(b, across, code) {
+                            *flag = true;
+                        }
+                    }
+                }
+                if beside[0] && beside[1] {
+                    new_faces.push((new, ii));
+                    break;
+                }
+            }
+        }
+        Ok(new_faces)
+    }
+
+    /// (not in the fork, #3516) The corner balls between the followed blends `blends`, with
+    /// what each and each of its edges stands for ([`Corner`]), kept before they come off
+    /// with their blends ([`Self::take_off`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn keep_corners(b: &Brep, blends: &[Followed]) -> Result<Vec<Corner>> {
+        let faces: Vec<FaceId> = blends.iter().filter_map(|x| x.blend).collect();
+        let mut corners: Vec<Corner> = Vec::new();
+        for &face in &faces {
+            for e in face_edges(b, face)? {
+                let Some(ball) = face_across(b, e, face)? else {
+                    continue;
+                };
+                if corners.iter().any(|c| c.ball == ball) || !is_corner_ball(b, ball, &faces)? {
+                    continue;
+                }
+                let mut corner = Corner {
+                    ball,
+                    blends: Vec::new(),
+                    face_attrs: keep(b, EntityRef::Face(ball)),
+                    edge_attrs: Vec::new(),
+                };
+                for be in face_edges(b, ball)? {
+                    // (the last followed blend that face is, as `keep_and_mark` counts)
+                    let Some(ii) = face_across(b, be, ball)?
+                        .and_then(|a| blends.iter().rposition(|x| x.blend == Some(a)))
+                    else {
+                        continue;
+                    };
+                    corner.blends.push(ii);
+                    corner.edge_attrs.push((ii, keep(b, EntityRef::Edge(be))));
+                }
+                corner.blends.sort_unstable();
+                corner.blends.dedup();
+                corners.push(corner);
+            }
+        }
+        Ok(corners)
+    }
+
+    /// (not in the fork, #3516) Step 6 for the corner balls `corners`: the new ball that
+    /// blending a corner again made (a face without a [`MARK_BEFORE`] mark, no new blend
+    /// face, with a new blend face across every edge, those of the same followed blends as
+    /// the old ball's) takes the kept attributes of the old one, each of its edges those of
+    /// the old edge to the same blend. A ball that stayed (it still has its mark) keeps its
+    /// own; where more than one face could be the new ball, none takes them.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` with [`OffsetFacesRefusal::NotPutBack`] for a ball that came off and did not
+    /// come back; those of the topology queries and of [`Brep::add_attribute`].
+    fn restore_corners(
+        &mut self,
+        b: &mut Brep,
+        blends: &[Followed],
+        corners: &[Corner],
+    ) -> Result<()> {
+        if corners.is_empty() {
+            return Ok(());
+        }
+        let new_faces = Self::new_blend_faces(b, blends)?;
+        let all = crate::topology::brep::p1::faces(b, None)?;
+        for corner in corners {
+            if FollowedBlendMark::has(b, Some(EntityRef::Face(corner.ball)), MARK_BEFORE) {
+                continue;
+            }
+            // (each candidate with its edges, by the followed blend across each)
+            let mut found: Vec<(FaceId, Vec<(EdgeId, usize)>)> = Vec::new();
+            'faces: for &f in &all {
+                if FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_BEFORE)
+                    || new_faces.iter().any(|&(n, _)| n == f)
+                {
+                    continue;
+                }
+                let mut edges: Vec<(EdgeId, usize)> = Vec::new();
+                for e in face_edges(b, f)? {
+                    let Some(across) = face_across(b, e, f)? else {
+                        continue 'faces;
+                    };
+                    let Some(&(_, ii)) = new_faces.iter().rev().find(|&&(n, _)| n == across) else {
+                        continue 'faces;
+                    };
+                    edges.push((e, ii));
+                }
+                let mut set: Vec<usize> = edges.iter().map(|&(_, ii)| ii).collect();
+                set.sort_unstable();
+                set.dedup();
+                if set == corner.blends {
+                    found.push((f, edges));
+                }
+            }
+            match found.as_slice() {
+                [] => {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::NotPutBack,
+                        "a corner ball between blends that follow a moved face did not come back",
+                        None,
+                    ));
+                }
+                [(ball, edges)] => {
+                    put(b, &corner.face_attrs, Some(EntityRef::Face(*ball)))?;
+                    for &(e, ii) in edges {
+                        for (jj, attrs) in &corner.edge_attrs {
+                            if *jj == ii {
+                                put(b, attrs, Some(EntityRef::Edge(e)))?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// (not in the fork, #3516) A corner ball between followed blends, kept before they come off
+/// ([`OffsetFacesExecutive::keep_corners`]) for the new ball blending the corner again makes
+/// ([`OffsetFacesExecutive::restore_corners`]).
+struct Corner {
+    /// The old ball face.
+    ball: FaceId,
+    /// The followed blends across its edges, by index, sorted, each once.
+    blends: Vec<usize>,
+    /// What the ball stands for.
+    face_attrs: Vec<Attribute>,
+    /// What each of its edges stands for, with the followed blend across it.
+    edge_attrs: Vec<(usize, Vec<Attribute>)>,
 }
 
 // ---- step 4: the faces moved ------------------------------------------------------------
@@ -2153,6 +2319,10 @@ impl OffsetFacesExecutive {
             .filter(|&i| blends.get(i).is_some_and(|x| !x.taken_off))
             .collect();
         let mut grouped = vec![false; blends.len()];
+        let left_faces: Vec<FaceId> = left
+            .iter()
+            .filter_map(|&i| blends.get(i).and_then(|x| x.blend))
+            .collect();
         for &seed in &left {
             if grouped.get(seed).copied().unwrap_or(true) {
                 continue;
@@ -2162,14 +2332,18 @@ impl OffsetFacesExecutive {
             if let Some(g) = grouped.get_mut(seed) {
                 *g = true;
             }
+            // (not in the fork, #3516) and the corner balls between them, which come off
+            // with them; `queue` the faces whose edges are still to look across
+            let mut balls: Vec<FaceId> = Vec::new();
+            let mut queue: Vec<FaceId> = vec![blends
+                .get(seed)
+                .and_then(|x| x.blend)
+                .ok_or_else(|| failed(OffsetFailure::FollowedBlendIncomplete))?];
             let mut gg = 0;
-            while let Some(&member) = group.get(gg) {
-                let face = blends
-                    .get(member)
-                    .and_then(|x| x.blend)
-                    .ok_or_else(|| failed(OffsetFailure::FollowedBlendIncomplete))?;
+            while let Some(&face) = queue.get(gg) {
                 for e in face_edges(b, face)? {
                     let across = face_across(b, e, face)?;
+                    let mut taken = false;
                     for &other in &left {
                         let is_unseen = !grouped.get(other).copied().unwrap_or(true);
                         if is_unseen
@@ -2180,21 +2354,41 @@ impl OffsetFacesExecutive {
                                 *g = true;
                             }
                             group.push(other);
+                            if let Some(a) = across {
+                                queue.push(a);
+                            }
+                            taken = true;
+                        }
+                    }
+                    if let (false, Some(a)) = (taken, across) {
+                        if !balls.contains(&a)
+                            && !queue.contains(&a)
+                            && is_corner_ball(b, a, &left_faces)?
+                        {
+                            balls.push(a);
+                            queue.push(a);
                         }
                     }
                 }
                 gg += 1;
             }
             // what the refusals below name
-            let (what, together, they) = if group.len() > 1 {
+            let (what, together, they) = if !balls.is_empty() {
+                (
+                    "blends meeting at a rounded corner on a moved face",
+                    " together",
+                    "they",
+                )
+            } else if group.len() > 1 {
                 ("mitred blends on a moved face", " together", "they")
             } else {
                 ("a blend on a moved face cut by other faces", "", "it")
             };
-            let faces: Vec<FaceId> = group
+            let mut faces: Vec<FaceId> = group
                 .iter()
                 .filter_map(|&i| blends.get(i).and_then(|x| x.blend))
                 .collect();
+            faces.extend(balls.iter().copied());
             // every face round the group one that grows exactly
             let mut exact = true;
             'faces: for &f in &faces {
@@ -2891,6 +3085,84 @@ impl OffsetFacesExecutive {
         Ok((rounds, others))
     }
 
+    /// Not in the fork (#3516): the rounds that meet a corner ball of a blend of `blends` (a
+    /// [`SurfaceKind::BallPatch`], where three or more rounds meet at a corner), and those
+    /// that meet their corner balls, added to `blends` at the sizes they have. A ball cannot
+    /// stay while one of its rounds is taken off and put back: its rounds come off together
+    /// with it ([`Self::take_off`]), their sharp edges are blended again in one call, which
+    /// makes the corner again, and the new ball stands for the old
+    /// ([`Self::restore_corners`]). All or nothing: when a face round a ball is a face of
+    /// `moved`, or no round [`Self::recognised`] can take off, `blends` stays as it was.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries; an unported step or a cancel in `IdentifyFillet` or
+    /// [`Self::recognised`].
+    fn with_rounds_at_corner_balls(
+        k: &Kernel,
+        b: &mut Brep,
+        moved: &[FaceId],
+        blends: &mut Vec<Followed>,
+        tol: f64,
+    ) -> Result<()> {
+        // the blend faces whose edges are still to look across, the followed ones first
+        let mut queue: Vec<FaceId> = blends.iter().filter_map(|x| x.blend).collect();
+        let mut balls: Vec<FaceId> = Vec::new();
+        let mut more: Vec<Followed> = Vec::new();
+        let mut next = 0;
+        while let Some(&face) = queue.get(next) {
+            next = next.saturating_add(1);
+            for e in face_edges(b, face)? {
+                let Some(ball) = face_across(b, e, face)? else {
+                    continue;
+                };
+                let is_ball = crate::topology::face::p2::surface(b, ball)?
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::BallPatch(_)));
+                if !is_ball || balls.contains(&ball) {
+                    continue;
+                }
+                balls.push(ball);
+                for be in face_edges(b, ball)? {
+                    let Some(round) = face_across(b, be, ball)? else {
+                        return Ok(());
+                    };
+                    if moved.contains(&round) {
+                        return Ok(());
+                    }
+                    if queue.contains(&round) {
+                        continue;
+                    }
+                    let id = match identify_fillet(
+                        k,
+                        b,
+                        round,
+                        &IdentifyFilletOptions {
+                            tol_3d: tol,
+                            tangency_tol_deg: TANGENCY_TOL_DEG,
+                            require_tangent: true,
+                            require_manifold: true,
+                            want_min_max_radii: false,
+                        },
+                    ) {
+                        Ok(id) if id.is_fillet => id,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Ok(_) | Err(_) => return Ok(()),
+                    };
+                    match Self::recognised(k, b, round, &id, tol) {
+                        Ok(Recognised::Blend(followed, _)) => {
+                            more.push(followed);
+                            queue.push(round);
+                        }
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Ok(_) | Err(_) => return Ok(()),
+                    }
+                }
+            }
+        }
+        blends.extend(more);
+        Ok(())
+    }
+
     /// Not in the fork (solidcraft#23043): the rounds that meet a picked round at its ends,
     /// and those that meet them, added to `blends` (the picked rounds are `blends[from..]`)
     /// at the sizes they have. A round whose end is a mitre with another round cannot come
@@ -2973,6 +3245,8 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         // 2. What each stands for, kept, and marks on the faces around it.
         self.keep_and_mark(b, &mut blends)?;
+        // (not in the fork, #3516) and the corner balls between them
+        let corners = Self::keep_corners(b, &blends)?;
         // 3. Each taken off, its faces met at the sharp edge.
         self.take_off(k, b, &mut blends)?;
         // 4. The faces moved.
@@ -2988,6 +3262,7 @@ impl OffsetFacesExecutive {
         self.reblend(k, b, &blends)?;
         // 6. The new blend faces stand for the blends they replace.
         Self::restore(b, &blends)?;
+        self.restore_corners(b, &blends, &corners)?;
         FollowedBlendMark::remove_from_topology(b)
     }
 }
@@ -4332,5 +4607,178 @@ mod tests {
         assert!(on_target(&k, &b, top, std::slice::from_ref(&plane), 1e-6).unwrap());
         let bottom = face_where(&b, |p| p.z.abs() < 1e-6);
         assert!(!on_target(&k, &b, bottom, &[plane], 1e-6).unwrap());
+    }
+
+    /// The kernel SolidCraft runs: every upstream fix on.
+    fn kernel_with_every_fix() -> Kernel {
+        Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        }
+    }
+
+    /// The 100 x 60 x 20 box centred on the z axis, standing on z = 0.
+    fn box_on_the_floor(k: &mut Kernel) -> Brep {
+        create_box(k, Point3::new(-50.0, -30.0, 0.0), 100.0, 60.0, 20.0).unwrap()
+    }
+
+    /// Rounds r 5 every edge of the box `b` that leaves the floor z = 0: its four upright
+    /// and four top edges, so that a ball rounds each top corner.
+    fn round_off_the_floor(k: &mut Kernel, b: &mut Brep) {
+        let edges: Vec<EdgeId> = b
+            .edges()
+            .ids()
+            .filter(|&e| {
+                let (s, t) = edge::start_end_vertices(b, e).unwrap();
+                [s, t]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| vertex::point(b, v).unwrap().z > 1e-6)
+            })
+            .collect();
+        assert_eq!(edges.len(), 8);
+        fillet_edges(k, b, &edges, 5.0, 1, 1, 1.0).unwrap();
+    }
+
+    /// The balls of `b`: the faces on a ball patch.
+    fn balls(b: &Brep) -> Vec<FaceId> {
+        b.face_list()
+            .iter()
+            .copied()
+            .filter(|&f| {
+                crate::topology::face::p2::surface(b, f)
+                    .unwrap()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::BallPatch(_)))
+            })
+            .collect()
+    }
+
+    /// Codes the balls of `b` 1, 2, ... and their edges 1, 2, ... (code numbers 20001 and
+    /// 20002), as names SolidCraft keeps on them.
+    fn name_the_balls(b: &mut Brep) {
+        let mut edge_code = 0;
+        for (n, f) in balls(b).into_iter().enumerate() {
+            let face_code = i64::try_from(n).unwrap() + 1;
+            b.add_attribute(
+                EntityRef::Face(f),
+                Attribute::long(20001, face_code, Behavior::Copy),
+            )
+            .unwrap();
+            for e in face_edges(b, f).unwrap() {
+                edge_code += 1;
+                b.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::long(20002, edge_code, Behavior::Copy),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    /// The codes [`name_the_balls`] put on the balls of `b` and on their edges, sorted
+    /// (`None` for a ball or edge without one).
+    fn ball_names(b: &Brep) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let mut faces = Vec::new();
+        let mut edges = Vec::new();
+        for f in balls(b) {
+            faces.push(
+                b.find_attribute(EntityRef::Face(f), 20001)
+                    .and_then(Attribute::long_value),
+            );
+            for e in face_edges(b, f).unwrap() {
+                edges.push(
+                    b.find_attribute(EntityRef::Edge(e), 20002)
+                        .and_then(Attribute::long_value),
+                );
+            }
+        }
+        faces.sort_unstable();
+        edges.sort_unstable();
+        (faces, edges)
+    }
+
+    /// The four balls and their twelve edges, each with its own code.
+    fn every_ball_named() -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        ((1..=4).map(Some).collect(), (1..=12).map(Some).collect())
+    }
+
+    /// The draft of 5 degrees about the top z = 20, pulled up z.
+    fn draft_about_the_top() -> crate::offset::draft::Draft {
+        crate::offset::draft::Draft::new(
+            Point3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            5.0_f64.to_radians(),
+        )
+        .unwrap()
+    }
+
+    /// Drafts the end wall x = 50 of `b` by [`draft_about_the_top`].
+    fn draft_the_end_wall(k: &mut Kernel, b: &mut Brep) {
+        let wall = face_where(b, |p| (p.x - 50.0).abs() < 1e-6);
+        let target = crate::offset::draft::draft_surface(k, b, wall, &draft_about_the_top())
+            .unwrap()
+            .unwrap();
+        let mut ex = OffsetFacesExecutive::new();
+        let res = ex.move_onto(k, b, &[wall], vec![target]);
+        assert!(res.is_ok(), "{res:?}: {}", ex.reason());
+    }
+
+    /// The end wall between two ball corners drafts (#3516): the rounds and balls on it
+    /// follow it, as the same box drafted sharp and rounded after, and the balls and their
+    /// edges keep their names.
+    #[test]
+    fn a_wall_between_ball_corners_drafts_and_keeps_its_rounds() {
+        let mut k = kernel_with_every_fix();
+        let mut sharp = box_on_the_floor(&mut k);
+        draft_the_end_wall(&mut k, &mut sharp);
+        round_off_the_floor(&mut k, &mut sharp);
+        let want = volume(&k, &mut sharp);
+
+        let mut b = box_on_the_floor(&mut k);
+        round_off_the_floor(&mut k, &mut b);
+        name_the_balls(&mut b);
+        assert_eq!(ball_names(&b), every_ball_named());
+        draft_the_end_wall(&mut k, &mut b);
+
+        assert!(crate::query::api_queries::brep_is_manifold_solid(&b).unwrap());
+        // six sides, four upright and four top rounds, four balls
+        assert_eq!(b.face_list().len(), 18);
+        let got = volume(&k, &mut b);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "volume {got}, expected {want}"
+        );
+        assert_eq!(ball_names(&b), every_ball_named());
+    }
+
+    /// The end wall between two ball corners moves out and in (#3516), its rounds and balls
+    /// following it, the balls and their edges keeping their names.
+    #[test]
+    fn a_wall_between_ball_corners_moves_and_keeps_its_rounds() {
+        for distance in [2.0, -2.0] {
+            let mut k = kernel_with_every_fix();
+            let mut b = box_on_the_floor(&mut k);
+            round_off_the_floor(&mut k, &mut b);
+            name_the_balls(&mut b);
+            let before = volume(&k, &mut b);
+            let wall = face_where(&b, |p| (p.x - 50.0).abs() < 1e-6);
+            let mut ex = OffsetFacesExecutive::new();
+            let res = ex.offset_faces(&mut k, &mut b, &[wall], distance);
+            assert!(res.is_ok(), "{distance}: {res:?}: {}", ex.reason());
+
+            assert!(crate::query::api_queries::brep_is_manifold_solid(&b).unwrap());
+            assert_eq!(b.face_list().len(), 18, "{distance}");
+            // the box's section across x is 60 x 20 less its two top corners, each rounded
+            // r 5: 25 (1 - pi / 4) each
+            let section = 60.0 * 20.0 - 2.0 * 25.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+            let want = before + distance * section;
+            let got = volume(&k, &mut b);
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "{distance}: volume {got}, expected {want}"
+            );
+            assert_eq!(ball_names(&b), every_ball_named(), "{distance}");
+        }
     }
 }
