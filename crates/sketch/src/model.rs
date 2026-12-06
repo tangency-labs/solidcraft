@@ -899,6 +899,9 @@ pub struct Sketch {
     /// Editable sketch patterns; their relations are ordinary solver constraints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<crate::pattern::SketchPattern>,
+    /// Editable regular polygons built from ordinary sketch entities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polygons: Vec<crate::SketchPolygon>,
     /// Sets of curves that keep their shape; their rows are solved with the curves' own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::group::SketchGroup>,
@@ -952,6 +955,7 @@ impl Sketch {
             curves,
             constraints: _,
             patterns,
+            polygons: _,
             groups,
             links,
             offsets,
@@ -997,6 +1001,7 @@ impl Sketch {
             curves: Vec::new(),
             constraints: Vec::new(),
             patterns: Vec::new(),
+            polygons: Vec::new(),
             groups: Vec::new(),
             links: Vec::new(),
             offsets: Vec::new(),
@@ -1058,6 +1063,7 @@ impl Sketch {
             .saturating_add(self.curves.len())
             .saturating_add(self.constraints.len())
             .saturating_add(self.patterns.len())
+            .saturating_add(self.polygons.len())
             .saturating_add(self.groups.len())
             .saturating_add(self.links.len())
             .saturating_add(self.wires.len())
@@ -1088,10 +1094,14 @@ impl Sketch {
         Err(SketchError::TooLarge)
     }
 
-    /// Every id the sketch holds: its points, curves, constraints, patterns, links, wires and
+    /// Every id the sketch holds: its points, curves, constraints, patterns, polygons, links, wires and
     /// their 3D constraints, and offset topologies with their outputs (what
     /// [`Sketch::id_taken`] searches).
     fn all_ids(&self) -> impl Iterator<Item = &str> {
+        self.non_polygon_ids().chain(self.polygons.iter().map(|p| p.id.as_str()))
+    }
+
+    pub(crate) fn non_polygon_ids(&self) -> impl Iterator<Item = &str> {
         self.points
             .iter()
             .map(|p| p.id.as_str())
@@ -1123,6 +1133,7 @@ impl Sketch {
             || self.curves.iter().any(|c| c.id == id)
             || self.constraints.iter().any(|c| c.id == id)
             || self.patterns.iter().any(|p| p.id == id)
+            || self.polygons.iter().any(|p| p.id == id)
             || self.groups.iter().any(|b| b.id == id)
             || self.links.iter().any(|l| l.id == id)
             || self.wires.iter().any(|w| w.id == id)
@@ -2931,6 +2942,7 @@ impl Sketch {
         let cm = |i: usize| cmap.get(i).copied().flatten();
         let pm = |i: usize| Some(i);
         self.constraints.retain_mut(|c| c.kind.remap(&pm, &cm));
+        self.prune_polygons();
     }
 
     /// Remove points (never the origin) and every curve/constraint using them.

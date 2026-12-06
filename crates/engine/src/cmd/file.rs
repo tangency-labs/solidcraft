@@ -2697,7 +2697,7 @@ fn opened_design(
         warnings: opened_warnings(
             checked.link_warning.as_ref(),
             s.doc.newer_file.as_ref().map(|file| file.warnings()),
-            s.doc.load_warnings.iter().cloned().chain(linked).chain(kept).collect(),
+            s.doc.load_warnings.iter().chain(&s.doc.read_notes).cloned().chain(linked).chain(kept).collect(),
             stale_lock,
         ),
         link_warning: checked.link_warning,

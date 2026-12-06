@@ -2197,9 +2197,10 @@ fn evaluate_parsed_design(
     {
         return Err(EngineError::Other(format!("{shown}: configuration `{row}` was replaced; select a configuration again")));
     }
-    // The evaluation cache serializes the repaired document, so retain the notes from
-    // the source bytes before adopting its cached document.
-    let mut load_warnings: Vec<String> = doc.load_warnings.iter().map(|note| format!("{}: {note}", doc.name)).collect();
+    // The evaluation cache serializes the repaired document, which keeps neither the repairs
+    // nor what reading set right (`read_notes`), so retain both from the source bytes before
+    // adopting its cached document.
+    let mut load_warnings: Vec<String> = doc.load_warnings.iter().chain(&doc.read_notes).map(|note| format!("{}: {note}", doc.name)).collect();
     let file = source.file();
     let has_left_out_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
     let store = if reuse && saved.is_none() && configuration.is_none() && doc.links.is_empty() {

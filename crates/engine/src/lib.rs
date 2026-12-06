@@ -6389,6 +6389,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
         newer_file: _,
+        read_notes: _,
         render,
         format,
         format_pending,
