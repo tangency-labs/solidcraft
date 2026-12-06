@@ -742,6 +742,61 @@ pub fn init_vertex_face_gap(b: &mut Brep, vu: VertexuseId) -> Result<()> {
 
 // ---- unported callees -------------------------------------------------------------------
 
+/// Not upstream: where the trims of edge vertex use `vu`'s edge use and of the previous edge use
+/// meet on a singular side of their face's surface (a sphere's pole, a cone's apex, a side
+/// collapsed to a point), the start of the edge use's trim: a point of the face, at the vertex
+/// within its tolerance. That is where the two trim ends are apart in the surface's parameters
+/// only along a direction in which both are singular (`Surface::is_singularity` within the
+/// vertex's tolerance), as the loop check reads the same jump as closed (`check_loop`, tests 1
+/// and 2). Every point of such a side is the same point, so the vertex's foot there
+/// ([`compute_uv_point`]) has nothing to choose the parameter along the side by, and lies
+/// outside the face's range when the vertex is a hair off the side away from the face. `None`
+/// for a loop vertex use, a use without both trims, and where the two ends meet in the
+/// parameters (within `1000 * EFF_ZERO_PARAM`, as `compute_uv_point`'s seam test).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the trims' ends and of
+/// `Surface::is_singularity`.
+pub(crate) fn uv_on_singular_side(
+    k: &Kernel,
+    b: &mut Brep,
+    vu: VertexuseId,
+) -> Result<Option<Point2>> {
+    let Some(eu) = edgeuse(b, vu)? else {
+        return Ok(None);
+    };
+    let Some(prev) = b.edgeuse(eu)?.cw else {
+        return Ok(None);
+    };
+    if eu1::uv_trim_curve(b, eu)?.0.is_none() || eu1::uv_trim_curve(b, prev)?.0.is_none() {
+        return Ok(None);
+    }
+    let Some(f) = eu1::face(b, eu)? else {
+        return Ok(None);
+    };
+    let Some(v) = vertex(b, vu)? else {
+        return Ok(None);
+    };
+    let tol = b.vertex(v)?.tolerance;
+    let this_uv = crate::topology::trimming_tools::edge_uv_extremes(k, b, eu)?.start;
+    let prev_uv = crate::topology::trimming_tools::edge_uv_extremes(k, b, prev)?.end;
+    let meet = EFF_ZERO_PARAM * 1000.0;
+    let (du, dv) = ((this_uv.x - prev_uv.x).abs(), (this_uv.y - prev_uv.y).abs());
+    if du <= meet && dv <= meet {
+        return Ok(None);
+    }
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let this_dir = surface.is_singularity(k, this_uv, tol, false)?.direction;
+    let prev_dir = surface.is_singularity(k, prev_uv, tol, false)?.direction;
+    let has = |d: SurfParamType, along: SurfParamType| d == along || d == SurfParamType::Both;
+    let along_u = dv <= meet && has(this_dir, SurfParamType::U) && has(prev_dir, SurfParamType::U);
+    let along_v = du <= meet && has(this_dir, SurfParamType::V) && has(prev_dir, SurfParamType::V);
+    Ok((along_u || along_v).then_some(this_uv))
+}
+
 /// `pFace->GetUVDomain()` (unit `topology.face_p2`).
 fn face_uv_domain(b: &Brep, f: FaceId) -> Result<Extent2d> {
     crate::topology::face::p2::uv_domain(b, f)
