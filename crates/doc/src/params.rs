@@ -856,10 +856,15 @@ impl Document {
             }
         }
         for p in &self.text_params {
-            // A text built from parameters shows what it comes to now, or why it can't.
-            let (text, error) = match self.text_value(&p.name, &vals) {
-                Ok(text) => (text, None),
-                Err(e) => (p.text.clone(), Some(e.to_string())),
+            // A text built from parameters shows what it comes to now, or why it can't. A plain text
+            // shows its own text: looking it up by name would show another row's when two share a name.
+            let (text, error) = if !p.built {
+                (p.text.clone(), None)
+            } else {
+                match self.text_value(&p.name, &vals) {
+                    Ok(text) => (text, None),
+                    Err(e) => (p.text.clone(), Some(e.to_string())),
+                }
             };
             let mut readers = text_readers.get(&p.name).cloned().unwrap_or_default();
             readers.extend(text_refs.iter().filter(|(_, r)| r.contains(&p.name)).map(|(n, _)| n.clone()));
