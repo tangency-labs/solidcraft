@@ -40,7 +40,7 @@ impl MembershipBudget {
     }
 
     fn charge(&mut self, work: usize) -> Result<()> {
-        self.remaining = self.remaining.checked_sub(work).ok_or_else(|| {
+        self.remaining = self.remaining().checked_sub(work).ok_or_else(|| {
             error(
                 ErrorCode::LimitExceeded,
                 "Penumbra optical membership work budget exceeded",
