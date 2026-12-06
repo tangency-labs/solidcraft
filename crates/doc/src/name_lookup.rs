@@ -1149,7 +1149,7 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     if legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
         return None;
     }
-    let m = b.mesh();
+    let topology = b.body.topology();
     let faces = naming::names(b);
     let count = faces.faces.len();
     let wanted = strip_edge_number(name);
@@ -1168,7 +1168,8 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     let between = |fa: u32, fb: u32, (x, y): (&str, &str)| {
         (answers(fa as usize, x) && answers(fb as usize, y)) || (answers(fa as usize, y) && answers(fb as usize, x))
     };
-    let still_meet = m.edge_faces.iter().any(|fs| matches!(fs.as_slice(), [fa, fb] if pairs.iter().any(|&p| between(*fa, *fb, p))));
+    let still_meet =
+        (0..topology.edge_count()).any(|i| topology.edge_face_pair(i).is_some_and(|[fa, fb]| pairs.iter().any(|&p| between(fa, fb, p))));
     if pairs.is_empty() || still_meet {
         return None;
     }
@@ -1189,25 +1190,24 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     let crease = |fa: u32, fb: u32| plane(fa).zip(plane(fb)).is_some_and(|(na, nb)| na.cross(nb).len() > 1e-3);
     let reach = (b.body.size() * 0.25).max(1e-3);
     let mut best: Option<(f64, usize)> = None;
-    for (i, fs) in m.edge_faces.iter().enumerate() {
-        let [fa, fb] = fs.as_slice() else { continue };
-        if taken.contains(&i) || !named(*fa, *fb) || !crease(*fa, *fb) {
+    for i in 0..topology.edge_count() {
+        let Some([fa, fb]) = topology.edge_face_pair(i) else { continue };
+        if taken.contains(&i) || !named(fa, fb) || !crease(fa, fb) {
             continue;
         }
-        let Some(e) = m.edges.get(i) else { continue };
-        let (Some(a), Some(z)) = (e.first().copied(), e.last().copied()) else { continue };
-        let Some(d) = (z - a).normalized() else { continue };
-        let straight = e.iter().all(|p| p.dist_to_segment(a, z) <= 1e-6 * (1.0 + a.dist(z)));
-        if !straight || d.cross(dir).len() > 1e-3 {
+        // A straight edge along `dir`, read from its exact curve.
+        let Ok((_, d)) = solidcraft_kernel::datum::edge_line(&b.body, i) else { continue };
+        if d.cross(dir).len() > 1e-3 {
             continue;
         }
-        let dist = e.windows(2).map(|w| near.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        let Some(dist) = solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten() else { continue };
         if dist <= reach && best.is_none_or(|(bd, _)| dist < bd) {
             best = Some((dist, i));
         }
     }
     let (_, i) = best?;
-    edge_mid(&m, i).map(|point| EdgeHit { edge: i, point, verified: false, on_point: false })
+    let point = solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()?;
+    Some(EdgeHit { edge: i, point, verified: false, on_point: false })
 }
 
 /// The edge a stored edge name `wanted` (without its number) meant when one of its faces is named
