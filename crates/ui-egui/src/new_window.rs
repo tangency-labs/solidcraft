@@ -82,7 +82,7 @@ pub fn open_in_new_window(design: &Path, view: Option<&str>) -> Result<(), Strin
         // Reap it when it ends, so it never lingers as a zombie while this window lives. Reaped on a
         // thread only when the system gives one: the new window is open by then, and a child nobody
         // waits for costs less than an app that crashed on a busy machine.
-        let _ = std::thread::Builder::new().name("new window reaper".into()).spawn(move || {
+        let _ = crate::worker::spawn("new window reaper", move || {
             let _ = child.wait();
         });
         Ok(())

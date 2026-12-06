@@ -215,7 +215,7 @@ fn spawn_wait(
 ) -> std::sync::mpsc::Receiver<bool> {
     let (tx, rx) = std::sync::mpsc::channel();
     // No thread to wait on: the sender is dropped, and the closed channel reads as no answer.
-    let _ = std::thread::Builder::new().name("slicer start wait".into()).spawn(move || {
+    let _ = crate::worker::spawn("slicer start wait", move || {
         let _ = tx.send(slicers::wait_until(ready, limit, poll));
     });
     rx

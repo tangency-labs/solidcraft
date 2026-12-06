@@ -18,7 +18,8 @@
 //!   every edge of one that lies on the other in an inside corner, straight or curved (a web on a
 //!   base along its foot's line, a rod or a tube standing on a plate round its foot's circle),
 //!   with the same size, face, spans, ends and notices; all the beads are one body, joined where
-//!   their ends meet.
+//!   their ends meet. An edge that runs past the end of the part it lies on (a web longer than its
+//!   plate) is welded up to that end, with a notice (T208).
 
 pub use solidcraft_kernel::bead::End;
 use solidcraft_kernel::bead::{self, Meet, Placed, Run, Size};
@@ -91,6 +92,10 @@ pub enum FilletNotice {
     /// The convex face's height `height` passes `limit`, the largest `source` allows for this weld's
     /// face width on joint `joint`.
     ConvexityPastStandard { joint: usize, height: f64, limit: f64, source: &'static str },
+    /// On joint `joint` an edge runs past the end of the part it lies on: the bead stops where that
+    /// part ends, `length` of the edge's `edge_length` (T208). Given only where the weld's spans
+    /// reach that end (spans are fractions of the joint, the stretch the faces meet along).
+    StopsAtPartEnd { joint: usize, length: f64, edge_length: f64 },
 }
 
 /// Why a fillet weld is refused.
@@ -289,10 +294,17 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                 }
                 // along every edge of one face lying on the other, straight or curved
                 let meet = Meet { parts: [a, b], faces: [f, g], size };
-                let Some(angle) = bead::meet_angle(&parts, &meet)? else {
+                let Some(read) = bead::meet_read(&parts, &meet)? else {
                     return Err(FilletRefusal::FacesApart { joint });
                 };
-                placed.push((Placed::Meet(meet), joint, Some(angle)));
+                // only where the bead reaches the end the part cuts: spans are fractions of the joint
+                let reaches = |[start, end]: [bool; 2]| {
+                    weld.spans.is_empty() || weld.spans.iter().any(|&[from, to]| (start && from <= 0.0) || (end && to >= 1.0))
+                };
+                for cut in read.cut_short.iter().filter(|cut| reaches(cut.ends)) {
+                    notices.push(FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length });
+                }
+                placed.push((Placed::Meet(meet), joint, Some(read.angle)));
             }
         }
     }
@@ -557,6 +569,37 @@ mod tests {
         let mut off = weld(&web, vec![FilletPick::Faces([[45.0, 50.0, 30.0], [45.0, 50.0, 500.0]])], legs, FilletFace::Flat);
         off.others = vec![&base];
         assert_eq!(fillet_weld(&off).unwrap_err(), FilletRefusal::NoFace { joint: 1 });
+    }
+
+    /// A part that ends mid-weld (T208): a web 140 long standing on a base 100 long, their faces
+    /// picked. The bead stops at the base's ends (the triangle of legs 6 along 100) and the weld
+    /// says so: 100 of the edge's 140, each end inside the base by a few zone tolerances. Neither part
+    /// changes.
+    #[test]
+    fn a_fillet_weld_past_a_part_s_end_stops_there_with_a_notice() {
+        let web = box_solid(Vec3::new(45.0, -20.0, 10.0), Vec3::new(55.0, 120.0, 60.0)).unwrap();
+        let base = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let before = (web.record().clone(), base.record().clone());
+        let mut w = weld(&web, vec![FilletPick::Faces([[45.0, 50.0, 30.0], [30.0, 50.0, 10.0]])], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        w.others = vec![&base];
+        let got = fillet_weld(&w).unwrap();
+        let v = got.body.volume_at(1e-9).unwrap();
+        assert!((v - 18.0 * 100.0).abs() <= 1e-3, "{v}");
+        assert!(
+            matches!(got.notices.as_slice(), [FilletNotice::StopsAtPartEnd { joint: 1, length, edge_length }]
+                if (length - 100.0).abs() <= 1e-4 && (edge_length - 140.0).abs() <= 1e-9),
+            "{:?}",
+            got.notices
+        );
+        assert!(web.record() == &before.0 && base.record() == &before.1, "a part changed");
+        // spans that stop short of both ends the base cuts: no notice
+        w.spans = vec![[0.25, 0.75]];
+        let got = fillet_weld(&w).unwrap();
+        assert!(got.notices.is_empty(), "{:?}", got.notices);
+        // a span that runs to the joint's end does reach it
+        w.spans = vec![[0.5, 1.0]];
+        let got = fillet_weld(&w).unwrap();
+        assert!(matches!(got.notices.as_slice(), [FilletNotice::StopsAtPartEnd { joint: 1, .. }]), "{:?}", got.notices);
     }
 
     /// A fillet weld round a rod standing on a plate, two separate parts (T289): the rod's side and

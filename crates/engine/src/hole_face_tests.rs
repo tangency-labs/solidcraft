@@ -3298,6 +3298,39 @@ fn editing_a_saved_hole_with_another_direction_uses_it_and_with_its_own_keeps_it
     assert!(!s.doc.to_json().contains("mirror_outward"));
 }
 
+/// A hole whose stored direction can no longer be evaluated cannot be compared with a new one, so
+/// the direction given now is a change: `mirror_outward` is dropped and the hole drills where it
+/// is told. The part is the 20 x 20 x 10 box and the hole Ø4 x 5 at (10, 10, 10.01) of a design
+/// saved before an explicit direction was kept, whose +Z direction leaves the face. That design
+/// stores a direction naming a parameter it does not have, so the stored direction no longer
+/// evaluates and the hole cannot be drilled at all. Given the tilted [0.3, 0, 1] the hole takes
+/// that direction as given: only the wedge under its start, 2/3 r^3 tan = 2/3 * 8 * 0.3 = 1.6 mm³,
+/// not the mirrored bore (pi * 2^2 * 5 = 62.83 mm³), and no flag is saved.
+#[test]
+fn a_direction_given_now_is_a_change_when_the_stored_direction_cannot_be_evaluated() {
+    let unevaluable = || {
+        let mut made_now: Value = serde_json::from_str(&box_with_hole_going([0.0, 0.0, 1.0]).doc.to_json()).unwrap();
+        let hole = made_now["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Hole").unwrap();
+        hole["direction"] = json!(["gone", 0.0, 1.0]);
+        let old = saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE);
+        assert!(old.doc.to_json().contains("mirror_outward"), "the saved design keeps mirroring");
+        assert!(!said(&old, "Hole").is_empty(), "the hole is drilled without a direction it can evaluate");
+        old
+    };
+    // `timeline.edit` takes the direction as given.
+    let mut edited = unevaluable();
+    run(&mut edited, "timeline.edit", json!({"feature": "Hole", "set": {"direction": [0.3, 0, 1]}}));
+    let cut = BOX_VOLUME - volume(&mut edited);
+    assert!((cut - 1.6).abs() < 0.02, "edit: removed {cut}, expected 1.6");
+    assert!(!edited.doc.to_json().contains("mirror_outward"), "edit: the flag stays");
+    // `timeline.redefine` too.
+    let mut redefined = unevaluable();
+    redefined_with(&mut redefined, [0.3, 0.0, 1.0], 4.0);
+    let cut = BOX_VOLUME - volume(&mut redefined);
+    assert!((cut - 1.6).abs() < 0.02, "redefine: removed {cut}, expected 1.6");
+    assert!(!redefined.doc.to_json().contains("mirror_outward"), "redefine: the flag stays");
+}
+
 /// An away hole with no scope cuts a body found along its direction, as at the base: a second
 /// body 10x10x5 at z 12..17 above the plate is drilled by a +Z hole from z 10.01, r = 2: it takes
 /// pi * 4 * 3 = 37.70 mm³ (z 12..15); a hole naming the plate in `targets` cuts neither body.
