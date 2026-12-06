@@ -4205,7 +4205,10 @@ mod tests {
     /// something again is.
     #[test]
     fn a_face_closed_in_the_last_allowed_pass_is_not_refused_for_the_pass_that_checks_it() {
-        assert!(!gap_passes_exceeded(MAX_GAP_PASSES), "the last closing pass");
+        assert!(
+            !gap_passes_exceeded(MAX_GAP_PASSES),
+            "the last closing pass"
+        );
         assert!(
             !gap_passes_exceeded(MAX_GAP_PASSES + 1),
             "the pass that finds nothing left"
