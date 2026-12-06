@@ -245,8 +245,7 @@ fn an_incomplete_link_check_reply_matches_the_output_schema() {
     assembly.links =
         (1..=65_537).map(|id| (id, solidcraft_doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
     std::fs::write(&source, solidcraft_io::write_design(&assembly).unwrap()).unwrap();
-    let mut s = Session::default();
-    s.param_check = ParamCheck::Warn;
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
     s.execute("doc.open", &json!({"path": source})).unwrap();
     let saved = s.execute("file.save_as", &json!({"path": dir.join("copy.sc")})).unwrap();
     assert!(saved["link_warning"].is_string(), "{saved}");
