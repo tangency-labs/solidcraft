@@ -1,0 +1,124 @@
+//! A 20 × 6 tab through a slot in a 6 mm plate, its top flush with the plate's, the slot `c` wider
+//! all round (T264).
+
+use solidcraft_kernel::{BoolOp, boolean, box_solid};
+
+use super::*;
+
+fn cuboid(a: [f64; 3], b: [f64; 3]) -> Body {
+    box_solid(a.into(), b.into()).unwrap()
+}
+
+/// The plate with its slot, the tab, and each one's top face.
+fn flush_tab(c: f64) -> ([Body; 2], [usize; 2]) {
+    let plate = cuboid([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]);
+    let slot = cuboid([-10.0 - c, -3.0 - c, -7.0], [10.0 + c, 3.0 + c, 1.0]);
+    let plate = boolean(&plate, &slot, BoolOp::Cut).unwrap().unwrap();
+    let tab = cuboid([-10.0, -3.0, -40.0], [10.0, 3.0, 0.0]);
+    let top = |b: &Body, p: [f64; 3]| b.face_hits_by_ray(p, [0.0, 0.0, -1.0]).unwrap()[0].face;
+    let tops = [top(&plate, [20.0, 0.0, 5.0]), top(&tab, [0.0, 0.0, 5.0])];
+    ([plate, tab], tops)
+}
+
+/// A point of the plate's top beside the tab.
+const BESIDE: [f64; 3] = [15.0, 0.0, 0.0];
+
+fn read(c: f64) -> (TabInSlot, [Body; 2]) {
+    let ([plate, tab], [p, t]) = flush_tab(c);
+    let slot = tab_in_slot(&plate, p, BESIDE, &tab, t).unwrap().expect("a tab in a slot");
+    (slot, [plate, tab])
+}
+
+fn close(got: f64, want: f64, what: &str) {
+    assert!((got - want).abs() < 1e-6, "{what}: {got} against {want}");
+}
+
+#[test]
+fn a_flush_tab_is_read_from_the_plate_s_top_and_not_the_other_way_round() {
+    let ([plate, tab], [p, t]) = flush_tab(0.3);
+    let slot = tab_in_slot(&plate, p, BESIDE, &tab, t).unwrap().expect("a tab in a slot");
+    close(slot.depth, 6.0, "the plate's thickness");
+    assert!(tab_in_slot(&tab, t, [0.0, 0.0, 0.0], &plate, p).unwrap().is_none(), "the tab's top has no hole");
+    // a plate with no slot, the tab standing on it: no tab in a slot
+    let whole = cuboid([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]);
+    let face = whole.face_hits_by_ray([20.0, 0.0, 5.0], [0.0, 0.0, -1.0]).unwrap()[0].face;
+    let on = cuboid([-10.0, -3.0, 0.0], [10.0, 3.0, 5.0]);
+    let base = on.face_hits_by_ray([0.0, 0.0, -5.0], [0.0, 0.0, 1.0]).unwrap()[0].face;
+    assert!(tab_in_slot(&whole, face, BESIDE, &on, base).unwrap().is_none(), "no slot");
+}
+
+/// The butt weld fills the 0.3 clearance through the 6 mm plate: (20.6 × 6.6 − 20 × 6) × 6.
+#[test]
+fn the_butt_weld_fills_the_clearance_round_the_tab_through_the_plate() {
+    let (slot, _) = read(0.3);
+    let body = slot_groove(&slot).unwrap().expect("a clearance to fill");
+    close(body.volume_at(1e-9).unwrap(), (20.6 * 6.6 - 120.0) * 6.0, "the fill");
+    assert_eq!(body.lumps().unwrap().len(), 1);
+    let b = body.exact_bounds().unwrap();
+    close(b.max.z, 0.0, "its top");
+    close(b.min.z, -6.0, "its bottom");
+    close(b.max.x, 10.3, "its end");
+}
+
+/// With no clearance there is no groove; the mark round the tab is flat, as thick as the edge
+/// weld's flush mark.
+#[test]
+fn with_no_clearance_the_butt_weld_is_a_flat_mark_round_the_tab() {
+    let (slot, [plate, _]) = read(0.0);
+    assert!(slot_groove(&slot).unwrap().is_none());
+    let mark = slot_cap(&slot, &plate, None, true).unwrap();
+    let b = mark.exact_bounds().unwrap();
+    close(b.max.z, crate::weld_edge::FLUSH_MARK, "the mark's top");
+    assert_eq!(mark.lumps().unwrap().len(), 1);
+}
+
+/// The cap: as wide as the clearance and the plate's thickness (6.3 mm) unless asked, a quarter of
+/// that high, half of what is past the gap on the tab and half on the plate; its corners wrapped,
+/// one piece.
+#[test]
+fn the_edge_weld_caps_the_clearance_round_the_tab_in_one_piece() {
+    let (slot, [plate, _]) = read(0.3);
+    let cap = slot_cap(&slot, &plate, None, false).unwrap();
+    assert_eq!(cap.lumps().unwrap().len(), 1);
+    let b = cap.exact_bounds().unwrap();
+    close(b.min.z, 0.0, "it stands on the top");
+    close(b.max.z, 6.3 / 4.0, "its height");
+    close(b.max.x, 10.3 + 3.0, "past the slot's end");
+    close(b.max.y, 3.3 + 3.0, "past the slot's side");
+    let narrow = slot_cap(&slot, &plate, Some(2.0), false).unwrap();
+    close(narrow.exact_bounds().unwrap().max.x, 10.3 + 0.85, "a cap 2 wide");
+    assert!(matches!(slot_cap(&slot, &plate, Some(0.3), false), Err(SlotRefusal::CapTooNarrow { .. })));
+}
+
+/// From a weld's settings, as the weld tool saves them: the two tops picked beside one seam (as
+/// welding a found flush joint picks them). The butt weld fills the clearance all round; the edge
+/// weld 3 wide caps it all round, a quarter of its width high.
+#[test]
+fn a_butt_or_an_edge_weld_on_a_flush_tab_runs_round_its_slot_from_its_settings() {
+    use crate::weld::{WeldPick, WeldSettings};
+    use crate::weld_build::build_weld;
+    let ([plate, tab], [p, t]) = flush_tab(0.3);
+    let pick = |body: &str, index: usize, at: [f64; 3]| WeldPick {
+        point: None,
+        edge: None,
+        face: Some(at),
+        body: Some(body.into()),
+        index: Some(index),
+        name: None,
+    };
+    let tops = vec![pick("plate", p, BESIDE), pick("tab", t, [9.0, 0.0, 0.0])];
+    let settings = |weld_type: &str, group: &str, size: &[(&str, f64)]| WeldSettings {
+        weld_type: weld_type.into(),
+        size: size.iter().map(|(k, v)| ((*k).into(), *v)).collect(),
+        picks: [(group.to_owned(), tops.clone())].into_iter().collect(),
+        ..WeldSettings::default()
+    };
+    let parts = [("plate", &plate), ("tab", &tab)];
+    let butt = build_weld(&settings("butt", "groove", &[]), &parts).unwrap().bodies;
+    assert_eq!(butt.len(), 1);
+    close(butt[0].volume_at(1e-9).unwrap(), (20.6 * 6.6 - 120.0) * 6.0, "the butt weld");
+    let edge = build_weld(&settings("edge", "line", &[("w", 3.0)]), &parts).unwrap().bodies;
+    assert_eq!(edge.len(), 1);
+    assert_eq!(edge[0].lumps().unwrap().len(), 1);
+    close(edge[0].exact_bounds().unwrap().max.z, 0.75, "the cap's height");
+}

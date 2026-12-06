@@ -24,6 +24,10 @@
 //! | plug      | `hole`: the hole's wall in the top part; `area`: the part below, else it is found under the hole |
 //! | tack      | `line` / `area`: faces of the two parts (the joint is found between them); `point`: fixed points (points mode) |
 //! | edge      | `area` / `line`: faces of the two plates (the flush joint is found between them)          |
+//!
+//! A butt or edge weld whose two picks are the tops of a tab through a slot, flush with the plate
+//! (T264), runs all round the slot ([`crate::weld_tab_slot`]): the butt weld fills the clearance
+//! through the plate (with none, a flat mark round the tab), the edge weld caps it on top.
 //! | surfacing | `area`: face picks on the one part surfaced                                              |
 //! | stud      | `ring`: the stud's foot edge or side face (none: a stud of size `d` at the point); `point` / `area`: the face it stands on |
 
@@ -47,6 +51,7 @@ use crate::weld_spot::{SpotLook, SpotRefusal, SpotSide, spot_site, spot_site_cur
 use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
 use crate::weld_surfacing::{LayerEdges, Rows, SurfacingNotice, SurfacingRefusal, SurfacingStyle, surfacing};
+use crate::weld_tab_slot::{SlotRefusal, TabInSlot, slot_cap, slot_groove, tab_in_slot};
 use crate::weld_tack::{TackJoint, TackNotice, TackPlacement, TackRefusal, tack_weld};
 use crate::weld_tolerance::{Family, Level};
 
@@ -136,6 +141,9 @@ pub enum WeldBuildRefusal {
     Surfacing(#[from] SurfacingRefusal),
     #[error(transparent)]
     Stud(#[from] StudRefusal),
+    /// A weld round a tab in a slot (T264).
+    #[error(transparent)]
+    Slot(#[from] SlotRefusal),
     #[error(transparent)]
     Kernel(#[from] KernelError),
 }
@@ -438,8 +446,33 @@ fn to_segment(q: [f64; 3], [a, b]: [[f64; 3]; 2]) -> f64 {
     (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt()
 }
 
+/// The tab through a slot, its top flush with the plate's, that two top faces picked name (T264),
+/// and which part is the plate; None for any other picks. A read that fails is not a tab in a slot:
+/// the weld builds as it would anyway.
+fn slot_of(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<(TabInSlot, usize)> {
+    let faces: Vec<&Picked> = picks.iter().filter(|p| !p.edge).collect();
+    let [a, b] = faces[..] else {
+        return None;
+    };
+    if a.part == b.part {
+        return None;
+    }
+    [(a, b), (b, a)].into_iter().find_map(|(plate, tab)| {
+        let slot = tab_in_slot(parts[plate.part].1, plate.index, plate.at?, parts[tab.part].1, tab.index).ok()??;
+        Some((slot, plate.part))
+    })
+}
+
 fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let groove = picked(s, "groove", parts)?;
+    // a flush tab in a slot: the clearance filled all round, or with none a flat mark round it
+    if let Some((slot, plate)) = slot_of(parts, &groove) {
+        let body = match slot_groove(&slot)? {
+            Some(body) => body,
+            None => slot_cap(&slot, parts[plate].1, None, true)?,
+        };
+        return Ok(BuiltWeld { bodies: vec![body], notices: Vec::new() });
+    }
     let area = picked(s, "area", parts)?;
     let order = named(&[&groove]);
     let [a, b] = order[..] else {
@@ -886,6 +919,12 @@ fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 
 fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
     let what = "an edge weld from the saved weld joins two plates: faces of both in `area`";
+    // a flush tab in a slot: a cap round it on top
+    let tops: Vec<Picked> = picked(s, "line", parts)?.into_iter().chain(picked(s, "area", parts)?).collect();
+    if let Some((slot, plate)) = slot_of(parts, &tops) {
+        let body = slot_cap(&slot, parts[plate].1, s.size.get("w").copied(), s.face == "flat")?;
+        return Ok(BuiltWeld { bodies: vec![body], notices: Vec::new() });
+    }
     let (pair, joint) = joint_between(s, parts, Some(JointKind::Flush), what)?;
     let face = if s.face == "flat" { Some(EdgeFace::Flush) } else { None };
     let e = edge_weld_found(pair, &joint, face, s, level)?;
