@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::view::SetBy;
+use solidcraft_engine::doc::drawing::view::{DetailBoundary, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
@@ -7,7 +7,7 @@ use solidcraft_engine::doc::drawing::{
     measure::{LinearDirection, Reading},
     table::{Kind, MassFormat, PartsList},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows};
+use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges};
 use solidcraft_engine::drawing_view::Filter;
 
 use super::view_bodies::{Bodies, Row};
@@ -220,8 +220,14 @@ pub(super) struct ViewEdit {
     view: u64,
     scale: String,
     style: VisualStyle,
+    /// Whether it draws tangent edges, as the Tangent edges tick shows it (#26524).
+    tangent: TangentEdges,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
+    /// The view's scale, visual style, tangent edges and assembly state the fields above were read
+    /// from. When an Apply, an undo or another command changes them, the fields are read again, so
+    /// OK never writes back a value the view no longer has.
+    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>),
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -234,6 +240,40 @@ pub(super) struct ViewEdit {
     /// `hide_bodies` and `shows`. Hide in This View, Undo or a model change under the open panel
     /// reads it again.
     read_from: Option<ReadFrom>,
+    /// A detail view's region and border, as typed (#25423); none for any other view.
+    detail: Option<DetailEdit>,
+}
+
+/// A detail view's region and border as its panel edits them: the shape, and its centre and size
+/// as typed, on the parent's plane.
+struct DetailEdit {
+    circle: bool,
+    centre: String,
+    /// A circle's radius (twice: the second unused), or a rectangle's width and height.
+    size: [String; 2],
+    border: bool,
+}
+
+impl DetailEdit {
+    fn of(boundary: DetailBoundary, border: bool) -> DetailEdit {
+        let (circle, centre, size) = match boundary {
+            DetailBoundary::Circle { centre, radius } => (true, centre, [radius, radius]),
+            DetailBoundary::Rectangle { min, max } => (false, [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5], [max[0] - min[0], max[1] - min[1]]),
+        };
+        DetailEdit { circle, centre: format!("{}, {}", centre[0], centre[1]), size: size.map(|v| v.to_string()), border }
+    }
+
+    /// The region as typed; none while a number doesn't read.
+    fn boundary(&self) -> Option<DetailBoundary> {
+        let number = |text: &str| text.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        let (x, y) = self.centre.split_once(',')?;
+        let [x, y, a, b] = [number(x)?, number(y)?, number(&self.size[0])?, number(&self.size[1])?];
+        Some(if self.circle {
+            DetailBoundary::Circle { centre: [x, y], radius: a }
+        } else {
+            DetailBoundary::Rectangle { min: [x - a * 0.5, y - b * 0.5], max: [x + a * 0.5, y + b * 0.5] }
+        })
+    }
 }
 
 #[derive(PartialEq)]
@@ -369,6 +409,10 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             None => drawing.views.iter().find(|view| Some(view.sheet) == sheet).map(|view| view.as_ref()),
         }?;
         let has_parent = view.kind.parent().is_some();
+        let detail = match view.kind {
+            ViewKind::Detail { boundary, border, .. } => Some((boundary, border)),
+            _ => None,
+        };
         // A base view that sets nothing draws the assembly: there's no parent to follow.
         let exploded = if has_parent { view.settings.exploded } else { Some(view.settings.exploded.unwrap_or_default()) };
         drawing.resolve_view(view.id).ok().map(|settings| {
@@ -381,11 +425,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 hide_bodies: settings.hide_bodies.value,
                 shows: settings.shows.value,
             };
-            (view.id, settings.scale.value, settings.visual_style.value, from, inherited, settings.flat.is_some(), has_parent, exploded)
+            let display = (settings.visual_style.value, settings.tangent_edges.value);
+            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded, detail)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, style, from, inherited, flat, has_parent, exploded)) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, detail)) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -396,20 +441,25 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
         .unwrap_or_default();
     let mut callout = None;
-    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view).unwrap_or_else(|| ViewEdit {
+    let read = (scale, style, tangent, exploded);
+    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| ViewEdit {
         view,
         scale: scale.to_string(),
         style,
+        tangent,
         exploded,
+        read,
         bodies: None,
         inherited: false,
         shows: ShowsChoice::All,
         read_from: None,
+        detail: None,
     });
     if edit.read_from.as_ref() != Some(&from) {
         edit.bodies = if flat { None } else { read_bodies(app, view, &from) };
         edit.inherited = inherited;
         edit.shows = ShowsChoice::of(from.shows, edit.bodies.as_ref());
+        edit.detail = detail.map(|(boundary, border)| DetailEdit::of(boundary, border));
         edit.read_from = Some(from);
     }
     let exploded_choices = exploded_choices(app, has_parent, edit.exploded);
@@ -431,6 +481,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         if let Some(value) = styles.get(index) {
             edit.style = *value;
         }
+        // A flat pattern view draws outlines and bend lines: it has no tangent edges to show.
+        if !flat {
+            let mut shown = edit.tangent == TangentEdges::Show;
+            ui_kit::checkbox(ui, tr!("ui.drawing_panel.tangent"), &mut shown);
+            edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
+        }
         // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
         // pattern view draws one body, not the assembly.
         if !flat && (app_has_exploded || edit.exploded.is_some_and(|e| e != Exploded::Assembled)) {
@@ -444,6 +500,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         ui_kit::section_heading(ui, tr!("ui.scale"));
         ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
         let mut valid = edit.scale.trim().parse::<Scale>().is_ok();
+        if let Some(region) = edit.detail.as_mut() {
+            valid &= detail_rows(ui, region);
+        }
         if !flat {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.bodies_in_view"));
             let options = ["ui.drawing_panel.shows_all", "ui.drawing_panel.shows_design", "ui.drawing_panel.shows_chosen"].map(tr);
@@ -516,6 +575,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if edit.style != style {
         settings.insert("visual_style".into(), json!(edit.style));
     }
+    if edit.tangent != tangent {
+        settings.insert("tangent_edges".into(), json!(edit.tangent));
+    }
     if edit.exploded != exploded {
         let value = match edit.exploded {
             None => Value::Null,
@@ -523,6 +585,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             Some(Exploded::View(id)) => json!(id),
         };
         settings.insert("exploded".into(), value);
+    }
+    if let (Some(region), Some((boundary, border))) = (&edit.detail, detail) {
+        if let Some(typed) = region.boundary().filter(|typed| *typed != boundary) {
+            settings.insert("boundary".into(), json!(typed));
+        }
+        if region.border != border {
+            settings.insert("border".into(), json!(region.border));
+        }
     }
     if let Some(from) = edit.read_from.as_ref().filter(|_| !flat) {
         if edit.shows.shows() != from.shows {
@@ -558,6 +628,31 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             false
         }
     }
+}
+
+/// A detail view's rows (#25423): its region's shape, centre and size on the parent's plane, and its
+/// border. Switching the shape keeps the centre and size ([`DetailBoundary::switched`]). False
+/// while a number doesn't read.
+fn detail_rows(ui: &mut egui::Ui, region: &mut DetailEdit) -> bool {
+    ui_kit::section_heading(ui, tr!("ui.drawing_detail.title"));
+    let options = [tr!("ui.drawing_detail.circle"), tr!("ui.drawing_detail.rectangle")];
+    let mut shape = usize::from(!region.circle);
+    let row = ui_kit::choice_row(ui, tr!("ui.drawing_detail.shape"), "drawing:edit:detail_shape", &mut shape, &options);
+    crate::scenario::publish_handle("drawing:edit:detail_shape", row.rect.right_center() - egui::vec2(12.0, 0.0));
+    if (shape == 0) != region.circle
+        && let Some(typed) = region.boundary()
+    {
+        *region = DetailEdit::of(typed.switched(), region.border);
+    }
+    ui_kit::text_row(ui, tr!("ui.center"), &mut region.centre, "0, 0");
+    if region.circle {
+        ui_kit::text_row(ui, tr!("ui.radius"), &mut region.size[0], "10");
+    } else {
+        ui_kit::text_row(ui, tr!("ui.width"), &mut region.size[0], "20");
+        ui_kit::text_row(ui, tr!("ui.height"), &mut region.size[1], "20");
+    }
+    ui_kit::checkbox(ui, tr!("ui.drawing_panel.border"), &mut region.border);
+    region.boundary().is_some()
 }
 
 pub(super) struct DimensionEdit {
@@ -1147,6 +1242,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             sheet_notice(app, ui, &drawing, sheet);
             sheet_fields(app, ui, sheet);
             length_format_fields(app, ui, &drawing);
+            tangent_edges_field(app, ui, &drawing);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
             ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
@@ -1201,6 +1297,29 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
+}
+
+/// Whether the drawing's views draw tangent edges unless a view chooses: the drawing's own setting,
+/// which a template carries. `drawing.set`, one undo step.
+fn tangent_edges_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    next_sheet_section(ui, "ui.drawing_panel.views_section");
+    let mut shown = usize::from(drawing.tangent_edges.unwrap_or_default() == TangentEdges::Show);
+    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.tangent"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut shown,
+            &[tr!("ui.drawing_panel.hide"), tr!("ui.drawing_panel.show")],
+            ui_kit::Segments {
+                workspace_accent: true,
+                targets: &["drawing:settings:tangent:hide", "drawing:settings:tangent:show"],
+                ..Default::default()
+            },
+        )
+    });
+    if changed {
+        change_drawing(app, "tangent_edges", json!(if shown == 1 { "show" } else { "hide" }));
+    }
+    settings_note(ui, "ui.drawing_settings.tangent_edges_help");
 }
 
 /// One setting of the open drawing, by `drawing.set`: an error is the status line's.

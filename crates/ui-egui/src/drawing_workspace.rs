@@ -1897,6 +1897,116 @@ mod tests {
         assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
     }
 
+    /// A detail view's panel (#25423): Shape switches the region keeping its centre and size (a
+    /// circle of radius r becomes a square of side 2r), Width sets its size about its centre, and
+    /// Border draws its outline round the detail. Each OK is one undo step.
+    #[test]
+    fn a_detail_views_panel_reshapes_its_region_and_sets_its_border() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::{DetailBoundary, ViewKind};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let base = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let boundary = json!({"circle": {"centre": [5, 2], "radius": 4}});
+        let made = h.app.run("drawing.view.detail", json!({"parent": base["view"], "boundary": boundary, "place": {"at": [300, 100]}})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let detail = |h: &Harness| match h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().kind {
+            ViewKind::Detail { boundary, border, .. } => (boundary, border),
+            _ => panic!("not a detail"),
+        };
+        h.frames(4);
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "drawing:edit:detail_shape"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Rectangle"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "8", "near": "Width"})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "10"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(detail(&h), (DetailBoundary::Rectangle { min: [0.0, -2.0], max: [10.0, 6.0] }, false));
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Border"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert!(detail(&h).1, "the border is on");
+        assert_eq!(h.app.session.undo.len(), steps + 2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(!detail(&h).1, "and undone in one step");
+    }
+
+    /// A view's panel has a Tangent edges tick (#26524). It shows the view's value, which a projected
+    /// view takes from its parent; OK saves only that setting, as one undo step, and the views that
+    /// follow the view draw it too. An undo after Apply reads the tick again.
+    #[test]
+    fn a_views_panel_shows_tangent_edges() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::TangentEdges::{Hide, Show};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let made = h.app.run("drawing.view.projected", json!({"parent": made["view"], "side": "right"})).unwrap();
+        let right = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        // (what the view draws, what it sets itself, whether it sets its own visual style)
+        let tangent = |h: &Harness, id: u64| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let own = &drawing.view(id).unwrap().settings;
+            (drawing.resolve_view(id).unwrap().tangent_edges.value, own.tangent_edges, own.visual_style.is_some())
+        };
+        let tick_and_ok = |h: &mut Harness, id: u64| {
+            edit(&mut h.app, id, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            h.step(&json!({"widget": "Tangent edges"})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(2);
+            assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        };
+        tick_and_ok(&mut h, base);
+        assert_eq!(tangent(&h, base), (Show, Some(Show), false), "the tick shows them, and nothing else is set");
+        assert_eq!(tangent(&h, right), (Show, None, false), "the projected view follows");
+        // The projected view's tick reads its parent's Show: a click unticks it.
+        tick_and_ok(&mut h, right);
+        assert_eq!(tangent(&h, right), (Hide, Some(Hide), false));
+        assert_eq!(tangent(&h, base), (Show, Some(Show), false), "its parent keeps its own");
+        h.step(&json!({"key":"Z", "cmd": true})).unwrap();
+        h.settle();
+        assert_eq!(tangent(&h, right), (Show, None, false), "one undo step: it follows again");
+        // An undo after Apply reads the tick again, so OK doesn't write the undone value back.
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Tangent edges"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(2);
+        assert_eq!(tangent(&h, base), (Hide, Some(Hide), false), "Apply unticks it");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(tangent(&h, base), (Show, Some(Show), false), "OK keeps what the undo put back");
+        assert_eq!(h.app.session.undo.len(), steps, "and adds no undo step");
+    }
+
     /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
     /// saves the view drawing that exploded view, and picking Assembled puts it back. A projected
     /// view also offers Same as parent, which it shows until it picks its own. A design with no
@@ -2317,7 +2427,7 @@ mod tests {
             &serde_json::json!({"view":"front","scale":"1:1","position_mm":[0,0],"scene":true,"chord_mm":0.1}),
         )
         .unwrap();
-        assert!(!marks.marks.is_empty());
+        assert!(marks.iter().next().is_some());
         assert_eq!(h.app.session.open_drawing, drawing);
     }
 
@@ -2691,6 +2801,32 @@ mod tests {
             );
             assert_eq!(h.app.preferences.drawing_sheet_dock, "top");
         }
+    }
+
+    /// The drawing settings panel's Tangent edges row shows the drawing's choice, and Show sets it for
+    /// every view that doesn't choose, as one undo step.
+    #[test]
+    fn the_settings_panel_sets_the_drawings_tangent_edges() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::TangentEdges;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        h.app.run("solid.box", json!({"length": 60, "width": 35, "height": 12})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.drawing_workspace.settings_open = true;
+        h.frames(4);
+        let edges = |h: &Harness| h.app.session.drawing("test").map(|d| d.tangent_edges).ok().flatten();
+        assert_eq!(edges(&h), None, "a new drawing from a built-in hasn't chosen");
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"click": {"handle": "drawing:settings:tangent:show"}})).unwrap();
+        h.frames(2);
+        assert_eq!(edges(&h), Some(TangentEdges::Show));
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        h.step(&json!({"click": {"handle": "drawing:settings:tangent:hide"}})).unwrap();
+        h.frames(2);
+        assert_eq!(edges(&h), Some(TangentEdges::Hide));
     }
 
     /// A template asked for as .json goes beside it as .scdwg, and the status line says so.

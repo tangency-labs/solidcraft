@@ -3380,6 +3380,7 @@ pub struct CanvasPanel {
     pub(crate) trace_tolerances: Vec<f64>,
     /// Trace Region: the highlighted row; selecting it does not change the shared tolerance.
     pub(crate) trace_active: Option<usize>,
+    pub(crate) trace_resolution: u32,
     pub(crate) trace_preview: std::sync::Arc<std::sync::Mutex<crate::browser_canvas::TracePreview>>,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,
@@ -3417,6 +3418,7 @@ impl CanvasPanel {
             tolerance: 20.0,
             trace_tolerances: Vec::new(),
             trace_active: None,
+            trace_resolution: solidcraft_engine::cmd::PreparedTrace::DEFAULT_RESOLUTION,
             trace_preview: Default::default(),
             depth: app.session.undo.len(),
             a,
@@ -4186,7 +4188,11 @@ fn entry_row(
     // Cached with the evaluated model; the preference is read as the row is drawn.
     let sketch_state = e.sketch_state.filter(|_| app.preferences.sketch_state_icons);
     let state_tip = sketch_state.map(crate::sketch_state::SketchState::text);
-    let ink = sketch_state.and_then(|state| state.ink(&Tokens::get()));
+    // A sketch's own colour (#18115) is read from the design as the row is drawn.
+    let ink = match &e.sel {
+        Some(Sel::Feature { id }) => crate::sketch_state::icon_ink(app, *id, sketch_state, &Tokens::get()),
+        _ => sketch_state.and_then(|state| state.ink(&Tokens::get())),
+    };
     // Items of this folder dropped on the row go before it (in its group, or the folder's order).
     let fits = |d: &ItemDrag| {
         let doc = &app.session.doc;

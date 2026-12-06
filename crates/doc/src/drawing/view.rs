@@ -275,6 +275,10 @@ pub enum ViewKind {
         #[serde(with = "crate::ids")]
         parent: u64,
         boundary: DetailBoundary,
+        /// Whether the region's outline is drawn round the detail itself, thin (#25423); saved only
+        /// when it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        border: bool,
     },
     /// The flat pattern of sheet-metal body `body` of the design of `source` (#13030), turned `turn`.
     Flat {
@@ -532,6 +536,7 @@ pub struct ResolvedView {
     pub visual_style: Setting<VisualStyle>,
     pub reference_style: Setting<VisualStyle>,
     pub reference_hides_model: Setting<bool>,
+    /// Whether it draws tangent edges: the chain's, else the drawing's, else the default (hide).
     pub tangent_edges: Setting<TangentEdges>,
     /// The subtrees it draws: every body when None.
     pub occurrences: Setting<Option<OccurrencePaths>>,
@@ -554,6 +559,8 @@ pub struct ResolvedView {
     pub flat: Option<FlatOf>,
     /// A detail view's region of its parent, on the parent's plane: none for any other view.
     pub detail: Option<Boundary>,
+    /// Whether a detail view draws its region's outline round itself: never inherited.
+    pub border: bool,
     /// How far the view itself is turned on its sheet, in degrees anticlockwise: never inherited.
     pub rotation: f64,
 }
@@ -606,6 +613,19 @@ pub enum DetailBoundary {
 }
 
 impl DetailBoundary {
+    /// The other shape with the same centre and size: a circle of radius r becomes the square of
+    /// side 2r, and a rectangle the circle of radius half its longer side, so a square switches back
+    /// and forth exactly.
+    pub fn switched(self) -> DetailBoundary {
+        match self {
+            DetailBoundary::Circle { centre: [x, y], radius: r } => DetailBoundary::Rectangle { min: [x - r, y - r], max: [x + r, y + r] },
+            DetailBoundary::Rectangle { min, max } => DetailBoundary::Circle {
+                centre: [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5],
+                radius: (max[0] - min[0]).abs().max((max[1] - min[1]).abs()) * 0.5,
+            },
+        }
+    }
+
     /// The region as geometry, refused when it isn't one ([`Boundary`]'s rules).
     pub fn geometry(&self) -> Result<Boundary> {
         let made = match *self {
@@ -887,7 +907,7 @@ impl Drawing {
                     "a view looking along a reference is placed at a point: it isn't lined up with its parent".into()
                 })
             }
-            ViewKind::Detail { parent, boundary } => {
+            ViewKind::Detail { parent, boundary, .. } => {
                 self.chain_of(view.id)?;
                 self.can_detail(*parent)?;
                 self.drawn_on_unturned(*parent)?;
@@ -989,7 +1009,10 @@ impl Drawing {
             visual_style: or_default(&chain, |s| s.visual_style, defaults.visual_style),
             reference_style: or_default(&chain, |s| s.reference_style, defaults.reference_style),
             reference_hides_model: or_default(&chain, |s| s.reference_hides_model, defaults.reference_hides_model),
-            tangent_edges: or_default(&chain, |s| s.tangent_edges, defaults.tangent_edges),
+            tangent_edges: inherited(&chain, |s| s.tangent_edges).unwrap_or(match self.tangent_edges {
+                Some(value) => Setting { value, set_by: SetBy::Drawing },
+                None => Setting { value: defaults.tangent_edges, set_by: SetBy::Default },
+            }),
             occurrences: or_default(&chain, |s| s.occurrences.clone().map(Some), None),
             hide: or_default(&chain, |s| s.hide.clone().map(Some), None),
             hide_bodies: or_default(&chain, |s| s.hide_bodies.clone().map(Some), None),
@@ -1001,6 +1024,7 @@ impl Drawing {
             configuration: or_default(&chain, |s| s.configuration, ViewConfiguration::Active),
             flat,
             detail,
+            border: matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Detail { border: true, .. })),
             // The view's own, as its cut is: the views made from it aren't turned.
             rotation: chain.first().map_or(0.0, |view| view.rotation),
         })
@@ -1110,15 +1134,20 @@ impl Drawing {
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
     /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name, then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
-    /// it (`SCALE 2:1`). None when it draws no label: it has none, doesn't need one, is hidden, or
-    /// shows no part.
+    /// it (`SCALE 2:1`). A section is named by its cutting line, so its letter reads twice about a
+    /// dash (`B-B`, #26386): the words a made label carries are not its name and print as none, and
+    /// words of its own print before it. None when it draws no label: it has none, doesn't need one,
+    /// is hidden, or shows no part.
     pub fn label_text(&self, id: u64) -> Option<String> {
         let view = self.view(id).filter(|view| view.needs_letter())?;
         let label = view.label.as_ref().filter(|label| label.shown)?;
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
-        let letter = label.show_letter.then(|| after(&label.words, label.letter.clone()));
+        let section = matches!(view.kind, ViewKind::Section { .. });
+        let words = if section && label.words == VIEW_WORDS { "" } else { label.words.as_str() };
+        let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
+        let letter = label.show_letter.then(|| after(words, named));
         let lines: Vec<String> = [
             match (letter, turn) {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),

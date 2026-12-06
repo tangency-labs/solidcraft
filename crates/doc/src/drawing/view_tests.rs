@@ -1074,6 +1074,28 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     d.validate().unwrap();
 }
 
+/// A section's label is named by its cutting line (ISO 128-30, #26386): its letter reads twice about a
+/// dash (`A-A`), the words a made label carries are not its name and print as none, and words of its own
+/// print before it; hiding the label hides it all, its letter stays given.
+#[test]
+fn a_sections_label_reads_its_letter_twice_about_a_dash() {
+    let (mut d, mut id_source, [front, ..]) = three();
+    let cut = add(&mut d, &mut id_source, section(front), ViewPlace::At([150.0, 60.0]), ViewOverrides::default());
+    d.validate().unwrap();
+    d.give_letter(cut).unwrap();
+    assert_eq!(d.label_text(cut).as_deref(), Some("A-A"), "its scale is its sheet's, so nothing else reads");
+    view_mut(&mut d, cut).label.as_mut().unwrap().words = "THROUGH THE HOLES".into();
+    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A"), "words of its own print before it");
+    view_mut(&mut d, cut).label.as_mut().unwrap().name = "BORE".into();
+    assert_eq!(d.label_text(cut).as_deref(), Some("THROUGH THE HOLES A-A\nBORE"));
+    view_mut(&mut d, cut).label.as_mut().unwrap().show_letter = false;
+    assert_eq!(d.label_text(cut).as_deref(), Some("BORE"), "no letter, nothing to name the cut by");
+    let label = view_mut(&mut d, cut).label.as_mut().unwrap();
+    (label.show_letter, label.shown) = (true, false);
+    assert_eq!((d.label_text(cut), letter(&d, cut).as_deref()), (None, Some("A")), "hidden, its letter kept");
+    d.validate().unwrap();
+}
+
 /// A section view keeps its rules on reading: placed at a point, a line that keeps the cutting line's
 /// rules, a parent the drawing has, no unknown field.
 #[test]
@@ -1144,6 +1166,31 @@ fn a_pictorial_view_saves_its_parent_and_diagonal_and_resolves_isometric() {
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
     view_mut(&mut d, front).place = ViewPlace::At([100.0, 100.0]);
     assert_eq!(d.view_centre(iso).unwrap(), Vec2::new(60.0, 250.0));
+}
+
+/// A detail view saves its border only when it has one (#25423): an older drawing's detail has none,
+/// and reads back the same bytes; one with a border reads back as saved. Anything but true or false
+/// is refused.
+#[test]
+fn a_detail_views_border_is_saved_when_it_has_one() {
+    let (mut d, mut id_source, front) = front();
+    let boundary = DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 };
+    let kind = ViewKind::Detail { parent: front, boundary, border: false };
+    let detail = add(&mut d, &mut id_source, kind, ViewPlace::At([300.0, 100.0]), scaled("2:1"));
+    d.validate().unwrap();
+    let front_id = ids::encode(front);
+    let at = d.views.iter().position(|v| v.id == detail).unwrap();
+    let saved = |d: &Drawing| file(d)["views"][at]["kind"].clone();
+    let circle = json!({"circle": {"centre": [0.0, 0.0], "radius": 5.0}});
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle}}));
+    view_mut(&mut d, detail).kind = ViewKind::Detail { parent: front, boundary, border: true };
+    assert_eq!(saved(&d), json!({"detail": {"parent": front_id, "boundary": circle, "border": true}}));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    for bad in [json!(1), json!("yes"), json!(null)] {
+        assert_ne!(refused(&d, |v| v["views"][at]["kind"]["detail"]["border"] = bad.clone()), "read", "{bad}");
+    }
 }
 
 /// A pictorial view saves its axonometry only when it isn't isometric (an older drawing's pictorial
@@ -1667,4 +1714,15 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
         let got = with(bodies.clone());
         assert!(got.contains(why), "{bodies}: {got}");
     }
+}
+
+/// Switching a detail's shape keeps its centre and size, and a square switches back exactly (#25423).
+#[test]
+fn a_detail_boundary_switches_shape_keeping_its_centre_and_size() {
+    let circle = DetailBoundary::Circle { centre: [5.0, 2.0], radius: 4.0 };
+    let square = DetailBoundary::Rectangle { min: [1.0, -2.0], max: [9.0, 6.0] };
+    assert_eq!(circle.switched(), square);
+    assert_eq!(square.switched(), circle);
+    let wide = DetailBoundary::Rectangle { min: [0.0, 0.0], max: [10.0, 4.0] };
+    assert_eq!(wide.switched(), DetailBoundary::Circle { centre: [5.0, 2.0], radius: 5.0 });
 }

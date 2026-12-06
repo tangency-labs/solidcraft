@@ -6,10 +6,10 @@
 //! - **What it draws is the scene**, nothing of its own: the border, images, views, dimensions and
 //!   title block. Strokes are flattened within a fifth of a pixel and stroked at their paper width
 //!   (never under a pixel); fills, and text as its glyphs' outlines, are triangulated, a glyph at a
-//!   time. That work is done once per scene generation and zoom octave ([`Marks`]); a frame only
-//!   moves and scales it, and skips what lies off the canvas. A picture (a shaded view's) shows the
-//!   pixels the provider drew for it, uploaded once each ([`PictureTextures`]); until it has them, its
-//!   frame.
+//!   time. The page keeps each group's marks for a zoom octave ([`Marks`]) and reuses them while
+//!   the group's inputs stay the same. A frame moves and scales the marks and skips what lies off
+//!   the canvas. A picture (a shaded view's) shows the pixels the provider drew for it, uploaded
+//!   once each ([`PictureTextures`]). Until it has them, the page shows its frame.
 //! - **Pan and zoom** are the shared navigation with orbit off, on the page's own camera, so the
 //!   Design camera stays where it was. Zoom stays between 5 % and 3200 %.
 //! - **100 % is true size**: one paper millimetre is (96 / 25.4) × calibration / UI zoom points, so
@@ -26,9 +26,10 @@
 //! - **Hover and selection** look as they do in a sketch: what the pointer is over, and what is
 //!   selected, is drawn in the accent colour, with no box round it.
 
+mod detail_region;
 mod view_tools;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,7 +38,7 @@ use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_engine::drawing_scene::{self, SheetObject, SheetPicture, Status};
 use solidcraft_engine::geom::paper::text::TextRun;
-use solidcraft_engine::geom::paper::{Clip, Dashes, Item, ObjectKind, Scene};
+use solidcraft_engine::geom::paper::{Clip, Dashes, Group, Item, ObjectKind, Prepared, Scene};
 use solidcraft_engine::geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::geom::{Aabb2, Region2Geom, Seg2Geom};
@@ -642,7 +643,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &view.objects) {
+    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects) {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
             box_free = input.primary_nav.is_none() && input.mode.is_none();
@@ -674,11 +675,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let tolerance = 2f64.powi(wanted.log2().floor() as i32);
     let detail = canvas.width() >= 160.0;
     if page.marks.as_ref().is_none_or(|m| m.generation != view.generation || m.tolerance != tolerance || m.detail != detail) {
-        page.marks = Some(if detail {
-            Marks::of(&view.scene, view.generation, tolerance)
-        } else {
-            Marks::of_detail(&view.scene, view.generation, tolerance, false)
-        });
+        page.marks = Some(Marks::for_sheet(&view.scene, view.generation, tolerance, detail, page.marks.take()));
     }
     let max_side = ui.ctx().input(|i| i.max_texture_side);
     page.pictures.sync(ui.ctx(), &view.pictures, max_side);
@@ -1136,22 +1133,27 @@ pub(crate) struct Marks {
     generation: u64,
     tolerance: f64,
     detail: bool,
-    pub(crate) marks: Vec<Mark>,
-    /// The object each mark draws, by index: what is hovered or selected is drawn in the accent
-    /// colour, as a sketch draws its hovered and selected dimensions and curves.
-    owners: Vec<u64>,
-    /// Whether each mark, by index, is a detail view's callout: its outline and letter, drawn on the
-    /// parent view. It belongs to the parent's place on the sheet, so dragging the detail leaves it.
-    on_parent: Vec<bool>,
-    /// Each object and kind with marks of its own: one without, such as a view that can't be drawn,
-    /// shows its box when it is lit or moving.
-    drawn: HashSet<(u64, ObjectKind)>,
+    groups: Vec<GroupMarks>,
+    /// The exact source to compare with the next sheet scene. Previews don't need to retain it.
+    source: Option<Arc<Scene>>,
     /// Why the sheet is drawn coarser than asked, or not at all.
     error: Option<String>,
 }
 
+struct GroupMarks {
+    owner: u64,
+    /// What the group draws: a view without marks of its own shows its box when lit or moving.
+    kind: ObjectKind,
+    /// A detail view's callout belongs to its parent and stays put when the detail moves.
+    callout: bool,
+    marks: Vec<Mark>,
+    /// Reused marks still take the same share of the sheet's point budget.
+    points: usize,
+}
+
 /// One mark of a sheet, in paper millimetres.
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum Mark {
     Line {
         points: Vec<Vec2>,
@@ -1181,34 +1183,45 @@ impl Marks {
     /// `scene`'s marks within `tolerance` millimetres, or coarser when that would be more than
     /// [`MAX_POINTS`]; a scene that can't be checked draws nothing and says why.
     pub(crate) fn of(scene: &Scene, generation: u64, tolerance: f64) -> Marks {
-        Self::of_detail(scene, generation, tolerance, true)
+        Self::build(scene, generation, tolerance, true, None)
     }
 
-    fn of_detail(scene: &Scene, generation: u64, tolerance: f64, detail: bool) -> Marks {
+    fn for_sheet(scene: &Arc<Scene>, generation: u64, tolerance: f64, detail: bool, previous: Option<Self>) -> Self {
+        let mut marks = Self::build(scene, generation, tolerance, detail, previous);
+        marks.source = Some(Arc::clone(scene));
+        marks
+    }
+
+    fn build(scene: &Scene, generation: u64, tolerance: f64, detail: bool, previous: Option<Self>) -> Self {
+        let mut previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
+        let mut marks = Self { generation, tolerance, detail, groups: Vec::new(), source: None, error: None };
         let mut tol = tolerance;
         for _ in 0..8 {
-            match if detail { marks(scene, tol) } else { marks_owned_detail(scene, tol, false) } {
-                Ok((marks, owners, on_parent, drawn)) => {
-                    let error = (tol != tolerance).then(|| tr!("ui.sheet_page.coarse").to_owned());
-                    return Marks { generation, tolerance, detail, marks, owners, on_parent, drawn, error };
+            match mark_groups(scene, tol, detail, previous.take()) {
+                Ok(groups) => {
+                    marks.groups = groups;
+                    marks.error = (tol != tolerance).then(|| tr!("ui.sheet_page.coarse").to_owned());
+                    return marks;
                 }
                 Err(Fault::TooMany) => tol *= 8.0,
                 Err(Fault::Invalid(why)) => {
-                    let (marks, owners, on_parent, drawn) = Default::default();
-                    return Marks { generation, tolerance, detail, marks, owners, on_parent, drawn, error: Some(why) };
+                    marks.error = Some(why);
+                    return marks;
                 }
             }
         }
-        Marks {
-            generation,
-            tolerance,
-            detail,
-            marks: Vec::new(),
-            owners: Vec::new(),
-            on_parent: Vec::new(),
-            drawn: HashSet::new(),
-            error: Some(tr!("ui.sheet_page.coarse").to_owned()),
-        }
+        marks.error = Some(tr!("ui.sheet_page.coarse").to_owned());
+        marks
+    }
+
+    /// Whether `object`'s `kind` group drew any marks of its own.
+    fn draws(&self, object: u64, kind: ObjectKind) -> bool {
+        self.groups.iter().any(|group| group.owner == object && group.kind == kind && !group.marks.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &Mark> {
+        self.groups.iter().flat_map(|group| &group.marks)
     }
 
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, ink: Color32, ppp: f32, pictures: &PictureTextures) {
@@ -1266,15 +1279,9 @@ impl Marks {
     ) {
         let hair = 1.0 / ppp.max(0.1);
         let mut mesh = egui::Mesh::default();
-        for (index, mark) in self.marks.iter().enumerate() {
-            if skip_callouts && self.on_parent.get(index).copied().unwrap_or(false) {
-                continue;
-            }
-            if let Some(only) = only
-                && !self.owners.get(index).is_some_and(|owner| only.contains(owner))
-            {
-                continue;
-            }
+        let visible_groups =
+            self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|owners| owners.contains(&group.owner)));
+        for mark in visible_groups.flat_map(|group| &group.marks) {
             match mark {
                 Mark::Line { points, closed, width_mm, bounds } => {
                     if !bounds.inflated(*width_mm).meets(&visible) {
@@ -1346,7 +1353,7 @@ impl Marks {
         // with nothing drawn: anything else that draws nothing isn't an object.
         let Some(only) = only else { return };
         let stroke = Stroke::new(Tokens::get().space_2 * 0.75, ink);
-        let bare = |o: &&SheetObject| o.kind == ObjectKind::View && only.contains(&o.object) && !self.drawn.contains(&(o.object, o.kind));
+        let bare = |o: &&SheetObject| o.kind == ObjectKind::View && only.contains(&o.object) && !self.draws(o.object, o.kind);
         for object in objects.iter().filter(bare) {
             painter.rect_stroke(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)), 0.0, stroke, egui::StrokeKind::Middle);
         }
@@ -1580,91 +1587,98 @@ enum Fault {
     Invalid(String),
 }
 
-/// Every mark of `scene`'s groups, in paint order, cut to their clips as every writer reads them.
-fn marks(scene: &Scene, tol: f64) -> Result<Owned, Fault> {
-    marks_owned_detail(scene, tol, true)
-}
-
 #[cfg(test)]
 fn marks_detail(scene: &Scene, tol: f64, detail: bool) -> Result<Vec<Mark>, Fault> {
-    marks_owned_detail(scene, tol, detail).map(|(marks, ..)| marks)
+    mark_groups(scene, tol, detail, None).map(|groups| groups.into_iter().flat_map(|group| group.marks).collect())
 }
 
-/// A sheet's marks, the object each draws, whether each is a detail's callout on its parent, and
-/// each object and kind that drew a mark.
-type Owned = (Vec<Mark>, Vec<u64>, Vec<bool>, HashSet<(u64, ObjectKind)>);
-
-fn marks_owned_detail(scene: &Scene, tol: f64, detail: bool) -> Result<Owned, Fault> {
+/// Reuse an unchanged group's marks when a new scene arrives at the same zoom and detail level.
+fn mark_groups(scene: &Scene, tol: f64, detail: bool, previous: Option<Marks>) -> Result<Vec<GroupMarks>, Fault> {
     let prepared = scene.prepare().map_err(|e| Fault::Invalid(e.to_string()))?;
     let mut budget = MAX_POINTS;
-    let mut out = Vec::new();
-    let mut owners = Vec::new();
-    let mut on_parent = Vec::new();
-    let mut drawn = HashSet::new();
+    let mut groups = Vec::with_capacity(prepared.groups().len());
     let sheet = Aabb2 { min: Vec2::ZERO, max: scene.size_mm };
-    // `prepare` checked there is one clip an object.
+    // The checked scene keeps the same group order when prepared. Compare the original groups
+    // and their clipping and font inputs, which determine the prepared groups and glyph outlines.
+    let mut previous = previous.and_then(|marks| {
+        let old = marks.source?;
+        (old.size_mm == scene.size_mm && old.clips == scene.clips && old.fonts == scene.fonts).then(|| (old, marks.groups.into_iter()))
+    });
     let clips: HashMap<u64, Clip> = scene.clips.iter().copied().collect();
-    for group in prepared.groups() {
-        if !detail && group.kind == ObjectKind::Fill {
-            continue;
-        }
-        let before = out.len();
-        // Pixels aren't geometry: `prepare` leaves a picture whole and each writer cuts it to the clip.
-        let clip = clips.get(&group.object).copied();
-        // A detail view's callout on its parent is the one label group that strokes an outline.
-        let callout = group.kind == ObjectKind::ViewLabel && group.items.iter().any(|item| matches!(item, Item::Stroke { .. }));
-        for item in &group.items {
-            match item {
-                Item::Stroke { path, closed, width_mm, pattern } => {
-                    let points = flatten(path, tol, &mut budget)?;
-                    match pattern {
-                        Some(dashes) => {
-                            // Each dash's round caps lie within its length, as the writers draw it.
-                            for points in dashed(&points, *closed, &dashes.under_round_caps(*width_mm), &mut budget)? {
-                                out.push(line(points, false, *width_mm));
-                            }
-                        }
-                        None => out.push(line(points, *closed, *width_mm)),
-                    }
-                }
-                Item::Fill { region } => out.extend(fill(&region.loops().cloned().collect::<Vec<_>>(), tol, &mut budget)?),
-                Item::Text(run) => {
-                    if !detail {
-                        continue;
-                    }
-                    let Some(font) = prepared.font(run) else { continue };
-                    // A glyph at a time: one run's slabs across every glyph would be far more triangles.
-                    for glyph in &run.glyphs {
-                        let one = TextRun {
-                            font: run.font,
-                            scale: run.scale,
-                            origin: run.origin,
-                            angle: run.angle,
-                            slant: run.slant,
-                            glyphs: vec![*glyph],
-                            text: String::new(),
-                            clusters: Vec::new(),
-                            rtl: run.rtl,
-                        };
-                        let loops: Vec<Loop2> = one.outlines(font).collect();
-                        out.extend(fill(&loops, tol, &mut budget)?);
-                    }
-                }
-                Item::Picture(picture) => {
-                    // Its own clip, a detail view's window, takes its object's place, as in the writers.
-                    let clip = picture.clip.or(clip);
-                    let within = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
-                    out.push(Mark::Picture { source: picture.source, rect: picture.rect, opacity: picture.opacity, clip, within });
-                }
-            }
-            owners.resize(out.len(), group.object);
-            on_parent.resize(out.len(), callout);
-        }
-        if out.len() > before {
-            drawn.insert((group.object, group.kind));
+    for (index, (source, group)) in scene.groups.iter().zip(prepared.groups()).enumerate() {
+        let cached = previous.as_mut().and_then(|(old, marks)| marks.next().filter(|_| old.groups.get(index) == Some(source)));
+        if let Some(cached) = cached {
+            budget = budget.checked_sub(cached.points).ok_or(Fault::TooMany)?;
+            groups.push(cached);
+        } else {
+            groups.push(mark_group(group, &prepared, clips.get(&group.object).copied(), sheet, tol, detail, &mut budget)?);
         }
     }
-    Ok((out, owners, on_parent, drawn))
+    Ok(groups)
+}
+
+fn mark_group(
+    group: &Group,
+    prepared: &Prepared<'_>,
+    clip: Option<Clip>,
+    sheet: Aabb2,
+    tol: f64,
+    detail: bool,
+    budget: &mut usize,
+) -> Result<GroupMarks, Fault> {
+    let before = *budget;
+    let mut marks = Vec::new();
+    // A detail view's callout on its parent is the one label group that strokes an outline.
+    let callout = group.kind == ObjectKind::ViewLabel && group.items.iter().any(|item| matches!(item, Item::Stroke { .. }));
+    if !detail && group.kind == ObjectKind::Fill {
+        return Ok(GroupMarks { owner: group.object, kind: group.kind, callout, marks, points: 0 });
+    }
+    for item in &group.items {
+        match item {
+            Item::Stroke { path, closed, width_mm, pattern } => {
+                let points = flatten(path, tol, budget)?;
+                match pattern {
+                    Some(dashes) => {
+                        // Each dash's round caps lie within its length, as the writers draw it.
+                        for points in dashed(&points, *closed, &dashes.under_round_caps(*width_mm), budget)? {
+                            marks.push(line(points, false, *width_mm));
+                        }
+                    }
+                    None => marks.push(line(points, *closed, *width_mm)),
+                }
+            }
+            Item::Fill { region } => marks.extend(fill(&region.loops().cloned().collect::<Vec<_>>(), tol, budget)?),
+            Item::Text(run) => {
+                if !detail {
+                    continue;
+                }
+                let Some(font) = prepared.font(run) else { continue };
+                // A glyph at a time: one run's slabs across every glyph would be far more triangles.
+                for glyph in &run.glyphs {
+                    let one = TextRun {
+                        font: run.font,
+                        scale: run.scale,
+                        origin: run.origin,
+                        angle: run.angle,
+                        slant: run.slant,
+                        glyphs: vec![*glyph],
+                        text: String::new(),
+                        clusters: Vec::new(),
+                        rtl: run.rtl,
+                    };
+                    let loops: Vec<Loop2> = one.outlines(font).collect();
+                    marks.extend(fill(&loops, tol, budget)?);
+                }
+            }
+            Item::Picture(picture) => {
+                // Its own clip, a detail view's window, takes its object's place, as in the writers.
+                let clip = picture.clip.or(clip);
+                let within = clip.map_or(sheet, |clip| sheet.intersection(&clip.bounds()));
+                marks.push(Mark::Picture { source: picture.source, rect: picture.rect, opacity: picture.opacity, clip, within });
+            }
+        }
+    }
+    Ok(GroupMarks { owner: group.object, kind: group.kind, callout, marks, points: before - *budget })
 }
 
 fn bounds_of(points: &[Vec2]) -> Aabb2 {
@@ -1749,12 +1763,19 @@ fn dashed(points: &[Vec2], closed: bool, dashes: &Dashes, budget: &mut usize) ->
     Ok(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILL_TESSELLATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A filled region of `loops` (even-odd), triangulated within `tol`; none for no loops.
 fn fill(loops: &[Loop2], tol: f64, budget: &mut usize) -> Result<Option<Mark>, Fault> {
     let mut each = loops.iter().cloned();
     let Some(outer) = each.next() else { return Ok(None) };
     let region = Region2 { outer, holes: each.collect() };
     let outlines = loops.iter().map(|l| flatten(&l.segs, tol, budget)).collect::<Result<Vec<_>, _>>()?;
+    #[cfg(test)]
+    FILL_TESSELLATIONS.update(|count| count + 1);
     let triangles = region.triangulate(tol);
     *budget = budget.checked_sub(triangles.len().saturating_mul(3)).ok_or(Fault::TooMany)?;
     let mut bounds = Aabb2::EMPTY;

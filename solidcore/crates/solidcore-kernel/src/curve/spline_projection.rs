@@ -658,6 +658,91 @@ pub fn cylinder_projection(
     )
 }
 
+/// The arc of the circle a planar native curve's ends and its directions there give, read in
+/// `target` (a frame the curve lies parallel to): the circle through both ends of the curve that
+/// touches it at its start ([`crate::math::tangent_arc_centre_2d`]) and is square to the radius at
+/// its end too ([`crate::math::is_square_to_radius_2d`]), every span certified within `tol` of it
+/// and turning one way, between the vertices `ends` ([`crate::prism::read::circular_boundary`], as
+/// [`cylinder_projection`] certifies a rim against its cylinder). The circle comes from the
+/// curve's own end data, never from a fit through its points.
+///
+/// A variable round's end is such a curve. It ends on the ball the round has there, square to the
+/// round's two faces, so the circle is that ball's and its radius the round's law there. Where the
+/// law changes, the end between those two points is no circle: a variable round is the envelope
+/// of its balls (`docs/generic-blend.md`), and its end stands up to about
+/// `((sqrt 2 - 1)^2 / 2) r r'^2` off the ball's circle between square faces.
+///
+/// `None` for curve ends within `tol` of each other (one point gives no one circle), a frame that
+/// is not orthonormal, a start direction along the chord, an end direction not square to the
+/// radius, a circle that stands off the chord by no more than `tol` (the curve is then as much its
+/// chord as that circle, and its end directions give no radius), or a curve further than `tol` off
+/// the circle.
+pub fn end_tangent_circle_projection(
+    curve: &Curve,
+    interval: [f64; 2],
+    ends: [Vec3; 2],
+    target: &Frame,
+    tol: f64,
+) -> Option<Vec<PlanarPiece>> {
+    if !crate::prism::profile::frame_is_orthonormal(target) {
+        return None;
+    }
+    let k = crate::Kernel::default();
+    let native = crate::curve::from_parameters::from_parameters(&k, curve, interval).ok()?;
+    let local = |p: Vec3| crate::prism::profile::to_local(target, p);
+    // The curve's end and its direction there, in the frame: its first derivative, mapped as the
+    // frame maps points (an affine map), made a unit direction. At a knot, `from_left` reads the
+    // span that starts there (`Side::Left`) and its opposite the span that ends there, so each end
+    // is read on the curve's own side.
+    let end_of = |t: f64, from_left: bool| {
+        let d = native.curve.evaluate(&k, t, 1, from_left, true).ok()?;
+        let (p, v) = (*d.first()?, *d.get(1)?);
+        let (q, r) = (local(p), local(p + v));
+        Some((q, crate::math::unit_between_2d([q.x, q.y], [r.x, r.y])?))
+    };
+    let (a, start) = end_of(native.interval.min(), true)?;
+    let (b, end) = end_of(native.interval.max(), false)?;
+    let chord = a.distance(b);
+    if !(chord.is_finite() && chord > tol) {
+        return None;
+    }
+    let (centre, radius) = crate::math::tangent_arc_centre_2d([a.x, a.y], [b.x, b.y], start)?;
+    if !crate::math::is_square_to_radius_2d(centre, [b.x, b.y], end) {
+        return None;
+    }
+    // How far the arc stands off its chord, r (1 - cos h) for the angle h between the start
+    // direction and the chord (half the arc's turn), written so that a shallow arc keeps its
+    // digits.
+    let along = (b - a) / chord;
+    let (cos, sin) = (
+        start[0] * along.x + start[1] * along.y,
+        start[0] * along.y - start[1] * along.x,
+    );
+    let rise = if cos > 0.0 {
+        radius * sin * sin / (1.0 + cos)
+    } else {
+        radius * (1.0 - cos)
+    };
+    if !(rise.is_finite() && rise > tol) {
+        return None;
+    }
+    let run = Run {
+        curve: &native.curve,
+        interval: native.interval,
+        forward: true,
+        ends,
+    };
+    crate::prism::read::circular_boundary(
+        &k,
+        &run,
+        target,
+        crate::math::Point2::new(centre[0], centre[1]),
+        radius,
+        tol,
+        &mut 262_144,
+    )
+}
+
 /// Whether the selected native curve is readable in a plane parallel to `frame`.
 /// Uses the same trimmed-net and endpoint checks as projection, with the parallel guard. A net of
 /// more than 4096 controls is not read (see [`has_parallel_projection_within`]).
@@ -947,6 +1032,159 @@ mod tests {
             assert_eq!(*radius, 1.0);
             assert!((*sweep - f64::from(quarters) * FRAC_PI_2).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn a_curve_square_to_one_circle_at_both_ends_reads_as_it_where_it_keeps_to_it() {
+        use crate::prism::profile::Seg2;
+        use std::f64::consts::FRAC_PI_2;
+
+        // The unit quarter-circle cubic of the test above: its ends and its directions there are
+        // the circle's exactly, and between them it stands up to (9k^2 + 6k - 6)/216, 0.000273,
+        // off it. So it reads as that circle within 0.001, from no cylinder, and not within
+        // 0.00025. Three of them end to end read as three quarters of it.
+        let k = 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
+        let error = (9.0 * k * k + 6.0 * k - 6.0) / 216.0;
+        assert!(error > 0.00025 && error < 0.000273);
+        let quarter = [[1.0, 0.0], [1.0, k], [k, 1.0], [0.0, 1.0]];
+        let turned = |quarters: u32| {
+            let mut points = Vec::new();
+            let mut knots = vec![0.0; 4];
+            for q in 0..quarters {
+                if q > 0 {
+                    knots.extend([f64::from(q); 3]);
+                }
+                for (i, [x, y]) in quarter.into_iter().enumerate() {
+                    if q > 0 && i == 0 {
+                        continue;
+                    }
+                    let [x, y] = match q % 4 {
+                        0 => [x, y],
+                        1 => [-y, x],
+                        2 => [-x, -y],
+                        _ => [y, -x],
+                    };
+                    points.push([x, y, 0.0]);
+                }
+            }
+            knots.extend([f64::from(quarters); 4]);
+            Curve::Spline { knots, points }
+        };
+        let read = |c: &Curve, interval: [f64; 2], tol: f64| {
+            let ends = interval.map(|t| at(c, t));
+            end_tangent_circle_projection(c, interval, ends, &frame(), tol)
+        };
+        for quarters in [1u32, 3] {
+            let curve = turned(quarters);
+            let interval = [0.0, f64::from(quarters)];
+            let pieces = read(&curve, interval, 0.001).unwrap();
+            let [PlanarPiece::Seg(Seg2::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            })] = pieces.as_slice()
+            else {
+                panic!("{pieces:?}")
+            };
+            assert!(center.length() < 1e-12, "{pieces:?}");
+            assert!((*radius - 1.0).abs() < 1e-12, "{pieces:?}");
+            assert!(
+                (*sweep - f64::from(quarters) * FRAC_PI_2).abs() < 1e-12,
+                "{pieces:?}"
+            );
+            assert!(read(&curve, interval, 0.00025).is_none(), "{quarters}");
+        }
+        // A whole turn ends where it starts: one point gives no one circle. So does an exact
+        // circle stopped 0.0001 of a quarter short of a whole turn, its ends 0.00014 apart; three
+        // quarters of it read.
+        assert!(read(&turned(4), [0.0, 4.0], 0.001).is_none());
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            homogeneous: vec![
+                [1.0, 0.0, 0.0, 1.0],
+                [w, w, 0.0, w],
+                [0.0, 1.0, 0.0, 1.0],
+                [-w, w, 0.0, w],
+                [-1.0, 0.0, 0.0, 1.0],
+                [-w, -w, 0.0, w],
+                [0.0, -1.0, 0.0, 1.0],
+                [w, -w, 0.0, w],
+                [1.0, 0.0, 0.0, 1.0],
+            ],
+        };
+        assert!(read(&circle, [0.0, 3.0], 0.001).is_some());
+        assert!(read(&circle, [0.0, 4.0 - 1e-4], 0.001).is_none());
+        let cubic = |points: Vec<[f64; 3]>| Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points,
+        };
+        // Twice as wide: the circle its start gives is centred at (0.75, 0) with radius 1.25,
+        // and its end, along -x, is 0.6 off square to that circle's radius there.
+        let wide = cubic(vec![
+            [2.0, 0.0, 0.0],
+            [2.0, k, 0.0],
+            [2.0 * k, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        assert!(read(&wide, [0.0, 1.0], 0.001).is_none());
+        // The quarter with its third control 0.00055 higher keeps within 0.00048 of the unit
+        // circle its start gives, but its end is 0.001 off square to that circle's radius: its
+        // end data give no one circle.
+        let turned_end = cubic(vec![
+            [1.0, 0.0, 0.0],
+            [1.0, k, 0.0],
+            [k, 1.00055, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        assert!(read(&turned_end, [0.0, 1.0], 0.001).is_none());
+        // A straight curve leaves its start along its chord: no circle. One that leaves it and
+        // meets its end 1e-6 off its chord gives a circle of radius 1.5e6 that stands only 7.5e-7
+        // off the chord: the curve is as much its chord, so no radius either.
+        for points in [
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 1e-6, 0.0],
+                [2.0, 1e-6, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
+        ] {
+            assert!(read(&cubic(points.to_vec()), [0.0, 1.0], 0.001).is_none());
+        }
+        // A quarter between two straight pieces that meet it at corners, read on the quarter's
+        // span alone: each end is read on the quarter's side of its knot.
+        let cornered = Curve::Spline {
+            knots: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+            ],
+            points: vec![
+                [2.0, -1.0, 0.0],
+                [5.0 / 3.0, -2.0 / 3.0, 0.0],
+                [4.0 / 3.0, -1.0 / 3.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, k, 0.0],
+                [k, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [-1.0 / 3.0, 4.0 / 3.0, 0.0],
+                [-2.0 / 3.0, 5.0 / 3.0, 0.0],
+                [-1.0, 2.0, 0.0],
+            ],
+        };
+        let pieces = read(&cornered, [1.0, 2.0], 0.001).unwrap();
+        let [PlanarPiece::Seg(Seg2::Arc { center, radius, .. })] = pieces.as_slice() else {
+            panic!("{pieces:?}")
+        };
+        assert!(
+            center.length() < 1e-12 && (*radius - 1.0).abs() < 1e-12,
+            "{pieces:?}"
+        );
     }
 
     #[test]

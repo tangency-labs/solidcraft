@@ -892,7 +892,7 @@ fn shown_at(s: &mut Session, component: &str, min: [f64; 3], max: [f64; 3]) -> b
 }
 
 /// A joint solve that moves a part drops the part's move not captured, so the part is shown where
-/// the joints put it; an exploded view's placement stays shown.
+/// the joints put it.
 #[test]
 fn a_joint_solve_drops_the_move_not_captured_of_a_part_it_moves() {
     let mut s = two_cubes();
@@ -906,19 +906,40 @@ fn a_joint_solve_drops_the_move_not_captured_of_a_part_it_moves() {
     );
     assert!(shown_at(&mut s, "B", [0.0, 0.0, 10.0], [10.0, 10.0, 20.0]), "{:?}", shown_box(&mut s, "B"));
     assert!(!s.pending_moves.contains_key(&b));
-    run(&mut s, "occurrence.ground", json!({"occurrence": b, "grounded": true}));
+}
+
+/// An exploded view's entry shows the design's placement shifted by the view's translation: the
+/// same linear part, the translation column moved by `by` (the parent frame is the world's here).
+fn shown_entry_at(m: &solidcraft_doc::Mat, design: &solidcraft_doc::Mat, by: Vec3) -> bool {
+    let same = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    let t = |m: &solidcraft_doc::Mat| Vec3::new(m[3][0], m[3][1], m[3][2]);
+    (0..3).all(|c| same(m[c], design[c])) && (t(m) - t(design) - by).length() < 1e-9
+}
+
+/// #25873: a joint solve that moves a part an exploded view shows apart keeps showing it apart:
+/// the view's entry follows the part, its shift over the design carrying onto the part's new
+/// placement, and stays display only, so the view still reads as shown.
+#[test]
+fn a_shown_exploded_entry_follows_a_part_a_joint_solve_moves() {
+    let mut s = two_cubes();
+    let b = occ(&s, "B");
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    assert!(shown_at(&mut s, "B", [0.0, 0.0, 10.0], [10.0, 10.0, 20.0]), "{:?}", shown_box(&mut s, "B"));
+    let design = |s: &Session| s.doc.occurrences.iter().find(|o| o.id == b).unwrap().transform;
+    let design0 = design(&s);
     run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 20]}]}));
     run(&mut s, "explode.show", json!({"view": "Apart"}));
-    let shown = s.pending_moves.get(&b).copied();
-    assert!(shown.is_some() && shown == s.exploded.get(&b).copied());
-    let mut doc = (*s.doc).clone();
-    if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == b) {
-        o.transform = solidcraft_doc::rigid(Vec3::new(40.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
-    }
-    *s.doc_mut() = doc;
-    run(&mut s, "occurrence.ground", json!({"occurrence": b, "grounded": false}));
-    assert!(near(place(&s, "B", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(5.0, 5.0, 10.0)), "the solve puts B back on A");
-    assert_eq!(s.pending_moves.get(&b).copied(), shown);
+    // The entry shows the design 20 mm above it. `occurrence.properties` reads the design, not the
+    // view's shown placement (which is display only), so the entry's matrix is measured here.
+    let m0 = s.pending_moves.get(&b).copied().expect("the view's entry");
+    assert!(shown_entry_at(&m0, &design0, Vec3::new(0.0, 0.0, 20.0)), "shown apart: {m0:?}");
+    assert_eq!(s.pending_moves.get(&b), s.exploded.get(&b), "the entry reads as the view's");
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    // The design slid 5 mm up; the entry followed it, still the view's 20 mm above the design.
+    let m1 = s.pending_moves.get(&b).copied().expect("the view's entry");
+    assert!(shown_entry_at(&m1, &design(&s), Vec3::new(0.0, 0.0, 20.0)), "shown apart after the solve: {m1:?}");
+    assert_eq!(s.pending_moves.get(&b), s.exploded.get(&b), "the entry still reads as the view's");
+    assert!(!s.moved_uncaptured(), "the view still reads as shown");
 }
 
 #[test]
@@ -1442,6 +1463,83 @@ fn bodies_of_one_component_get_components_first() {
     run(&mut s, "joint.create", p);
     // The first joint's A side stays; B lands on top of it.
     assert!(near(place(&s, "Body2", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(5.0, 5.0, 10.0)));
+}
+
+/// #26373: a joint between two parts nothing fixed reaches still places them when another,
+/// anchored, joint exists: each joined group no fixed part reaches keeps its own first joint's
+/// A side, so the joint is enforced instead of silently holding nothing while looking solved.
+#[test]
+fn a_joint_in_a_floating_group_beside_an_anchored_one_still_places_its_parts() {
+    let mut s = Session::default();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Anchor", "grounded": true}));
+    run(&mut s, "solid.box", json!({"corner": [-100, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut s, "component.create", json!({"name": "Strut"}));
+    run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part A"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part B"}));
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let hold = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Hold", "flip": true,
+            "a": {"occurrence": "Strut:1", "point": [-25, -5, 10], "z": [0, 0, 1], "x": [1, 0, 0]},
+            "b": {"occurrence": "Anchor:1", "point": [-95, 5, 10], "z": [0, 0, 1], "x": [1, 0, 0]}}),
+    );
+    assert_eq!((hold["errors"].clone(), hold["conflicts"].clone()), (json!([]), json!([])), "{hold}");
+    assert!(shown_at(&mut s, "Strut", [-100.0, 0.0, 0.0], [-90.0, 10.0, 10.0]), "{:?}", shown_box(&mut s, "Strut"));
+    let mate = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Mate", "flip": true,
+            "a": {"occurrence": "Part B:1", "point": [55, 5, 10], "z": [0, 0, 1], "x": [1, 0, 0]},
+            "b": {"occurrence": "Part A:1", "point": [10, 10, 10], "z": [0, 0, 1], "x": [1, 0, 0]}}),
+    );
+    assert_eq!((mate["errors"].clone(), mate["conflicts"].clone()), (json!([]), json!([])), "{mate}");
+    let dof = |s: &Session, name: &str| {
+        let id = occ(s, name);
+        mate["dof"].as_array().and_then(|list| list.iter().find(|e| e["occurrence"] == id)).and_then(|e| e["dof"].as_u64())
+    };
+    assert_eq!(dof(&s, "Part A"), Some(0), "{mate}");
+    assert_eq!(dof(&s, "Part B"), Some(0), "{mate}");
+    // Part B keeps its place (the group's first joint's A side is held); Mate moves Part A onto
+    // Part B's origin.
+    assert!(shown_at(&mut s, "Part B", [50.0, 0.0, 0.0], [60.0, 10.0, 10.0]), "{:?}", shown_box(&mut s, "Part B"));
+    assert!(shown_at(&mut s, "Part A", [45.0, -5.0, 0.0], [65.0, 15.0, 10.0]), "{:?}", shown_box(&mut s, "Part A"));
+}
+
+/// #26373: several joined groups, nothing fixed in any of them: every one keeps its own first
+/// joint's A side and solves, not only the first group the old single fallback held.
+#[test]
+fn every_floating_group_of_joints_is_solved_not_only_the_first() {
+    let mut s = Session::default();
+    for (name, x) in [("One", 0), ("Two", 30), ("Three", 60), ("Four", 90)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10}));
+    }
+    for (name, a, b, top, bottom) in
+        [("First", "One", "Two", [5.0, 5.0, 10.0], [35.0, 5.0, 0.0]), ("Second", "Three", "Four", [65.0, 5.0, 10.0], [95.0, 5.0, 0.0])]
+    {
+        let reply = run(
+            &mut s,
+            "joint.create",
+            json!({"type": "rigid", "name": name, "flip": true,
+                "a": {"occurrence": format!("{a}:1"), "point": top, "z": [0, 0, 1], "x": [1, 0, 0]},
+                "b": {"occurrence": format!("{b}:1"), "point": bottom, "z": [0, 0, 1], "x": [1, 0, 0]}}),
+        );
+        assert_eq!((reply["errors"].clone(), reply["conflicts"].clone()), (json!([]), json!([])), "{reply}");
+    }
+    assert!(shown_at(&mut s, "One", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]), "{:?}", shown_box(&mut s, "One"));
+    assert!(shown_at(&mut s, "Two", [0.0, 0.0, 10.0], [10.0, 10.0, 20.0]), "{:?}", shown_box(&mut s, "Two"));
+    assert!(shown_at(&mut s, "Three", [60.0, 0.0, 0.0], [70.0, 10.0, 10.0]), "{:?}", shown_box(&mut s, "Three"));
+    assert!(shown_at(&mut s, "Four", [60.0, 0.0, 10.0], [70.0, 10.0, 20.0]), "{:?}", shown_box(&mut s, "Four"));
 }
 
 /// #527: an assembly with its fasteners passes 200 bodies quickly; the clash check must still
@@ -2832,9 +2930,9 @@ fn a_link_chain_stored_backwards_drives_a_loop() {
     }
 }
 
-/// A turret on a pedestal joined to nothing grounded (Rover v7's turret): the solver places
-/// neither, so driving the turret moves nothing. The drive, a motion study and joint.list say
-/// so, naming the pedestal, instead of answering as if it worked.
+/// A turret on a pedestal joined to nothing grounded (Rover v7's turret): the solver holds the
+/// pedestal afloat and places the turret on it, so driving the turret moves nothing. The drive, a
+/// motion study and joint.list say so, naming the pedestal, instead of answering as if it worked.
 #[test]
 fn a_turret_on_a_floating_pedestal_says_it_moves_nothing() {
     let mut s = Session::default();
