@@ -218,6 +218,43 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::chamfer_sides_carrying_face(Self::own(body)?, edges, d1, side, flip))
     }
 
+    fn fillet_variable(
+        &self,
+        body: &dyn HeldBody,
+        edge_at: solidcore_record::Vec3,
+        start: solidcore_record::Vec3,
+        law: &solidcraft_kernel_api::RadiusLaw,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_variable_spline(Self::own(body)?, edge_at, start, &law.clone().into()))
+    }
+
+    fn fillet_variable_chain(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        start: solidcore_record::Vec3,
+        law: &solidcraft_kernel_api::RadiusLaw,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_variable_spline_chain(Self::own(body)?, edges, start, &law.clone().into()))
+    }
+
+    fn fillet_tapered(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::EdgeTaper>>), BackendError>> {
+        let made = crate::fillet_tapered(Self::own(body)?, edges, radius).map(|(made, tapers)| {
+            let tapers = tapers.into_iter().map(|t| t.map(|t| solidcraft_kernel_api::EdgeTaper { start: t.start, law: (&t.spline).into() }));
+            (Self::hold_made(made), tapers.collect())
+        });
+        Some(made.map_err(BackendError::from))
+    }
+
+    fn fillet_chord(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], chord: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_chord(Self::own(body)?, edges, chord))
+    }
+
     fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::chamfer(Self::own(body)?, edges, distance))
     }
@@ -916,7 +953,23 @@ mod tests {
                 crate::chamfer_sides(&held, &edge, 2.0, side, false).unwrap(),
             )
         });
-        let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
+        // A radius that varies along the edge, alone and as a chain; a tapered and a chord round.
+        let law = crate::RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], radii: vec![1.0, 2.5] };
+        let start = Vec3::new(0.0, 0.0, 0.0);
+        let want_variable = crate::fillet_variable_spline(&solid, edge[0], start, &law).unwrap();
+        let want_chain = crate::fillet_variable_spline_chain(&solid, &edge, start, &law).unwrap();
+        let want_tapered = crate::fillet_tapered(&solid, &edge, 2.0).unwrap();
+        let want_chord = crate::fillet_chord(&solid, &edge, 3.0).unwrap();
+        let (variable, chain, tapered, chord) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (
+                crate::fillet_variable_spline(&held, edge[0], start, &law).unwrap(),
+                crate::fillet_variable_spline_chain(&held, &edge, start, &law).unwrap(),
+                crate::fillet_tapered(&held, &edge, 2.0).unwrap(),
+                crate::fillet_chord(&held, &edge, 3.0).unwrap(),
+            )
+        });
+        assert_eq!(tapered.1, want_tapered.1, "fillet_tapered: the tapers solidcore gives");
+                let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
         let shelled = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::shell(&held, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap());
         for (what, got, want) in [
             ("fillet", &rounded, &want_fillet),
@@ -928,6 +981,10 @@ mod tests {
             ("fillet_setback", &setback, &want_setback),
             ("chamfer_carrying_face", &carrying, &want_carrying),
             ("chamfer_sides_carrying_face", &sides_carrying, &want_sides_carrying),
+            ("fillet_variable", &variable, &want_variable),
+            ("fillet_variable_chain", &chain, &want_chain),
+            ("fillet_tapered", &tapered.0, &want_tapered.0),
+            ("fillet_chord", &chord, &want_chord),
         ] {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
