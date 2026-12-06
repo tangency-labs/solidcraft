@@ -1176,6 +1176,26 @@ fn curved_body_mass_is_independent_of_export_quality() {
 }
 
 #[test]
+fn a_cylinders_urdf_inertia_matches_its_solid_at_either_location() {
+    let (radius, height) = (10.0_f64, 30.0);
+    for base in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "base": base, "axis": [0, 0, 1], "body_name": "Shaft"}));
+        let link = inertial_of(&package(&s), "base_link");
+        let mass = std::f64::consts::PI * radius.powi(2) * height * s.doc.density("Shaft") * 1e-6;
+        // For a solid cylinder about its centre, in kg m².
+        let axial = mass * radius.powi(2) / 2.0 * 1e-6;
+        let transverse = mass * (3.0 * radius.powi(2) + height.powi(2)) / 12.0 * 1e-6;
+        let expected = [[transverse, 0.0, 0.0], [0.0, transverse, 0.0], [0.0, 0.0, axial]];
+        for (row, want) in link.inertia.iter().zip(expected) {
+            for (actual, want) in row.iter().zip(want) {
+                assert!((actual - want).abs() < axial * 1e-6, "base {base:?}: {actual} versus {want}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_mass_override_scales_inertia_and_keeps_the_centre() {
     let mut s = two_cubes();
     let before = inertial_of(&package(&s), "B");
