@@ -75,17 +75,15 @@ fn in_history_order(design: &[Value], containers: &[Value], scopes: &[Value]) ->
     let mut order: Vec<&str> = Vec::new();
     let mut bodies = HashMap::new();
     let mut seen = std::collections::HashSet::new();
-    // Containers to walk, and the body each is in: a walk of at most every container once.
-    let mut stack: Vec<(&str, Option<(String, String)>)> = Vec::new();
-    for scope in scopes {
-        for root in scope.get("roots").and_then(Value::as_array).into_iter().flatten().rev() {
-            if let Some(root) = root.as_str() {
-                stack.push((root, None));
-            }
-        }
-    }
-    while let Some((id, body)) = stack.pop() {
-        if !seen.insert(id) {
+    let mut placed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // The walk: each container's members in order, a nested container walked where it stands
+    // in the list (a sketch in a folder before the pad that uses it comes first), each container
+    // at most once. A frame is a container, the body it is in, and the next member to visit.
+    let roots: Vec<&str> =
+        scopes.iter().flat_map(|s| s.get("roots").and_then(Value::as_array).into_iter().flatten()).filter_map(Value::as_str).collect();
+    let mut stack: Vec<(&str, Option<(String, String)>, usize)> = roots.into_iter().rev().map(|r| (r, None, 0)).collect();
+    while let Some((id, inherited, at)) = stack.pop() {
+        if at == 0 && !seen.insert(id) {
             continue;
         }
         let Some(c) = by_id.get(id) else { continue };
@@ -94,26 +92,25 @@ fn in_history_order(design: &[Value], containers: &[Value], scopes: &[Value]) ->
             let name = value.get("name").and_then(Value::as_str).map_or_else(|| short(id), str::to_string);
             Some((name, short(id)))
         } else {
-            body
+            inherited.clone()
         };
-        let mut nested = Vec::new();
-        for member in value.get("members").and_then(Value::as_array).into_iter().flatten() {
-            let Some(m) = member.get("value").and_then(Value::as_str) else { continue };
-            match member.get("kind").and_then(Value::as_str) {
-                Some("feature") if features.contains_key(m) && !order.contains(&m) => {
-                    order.push(m);
-                    if let Some(b) = &body {
-                        bodies.insert(m.to_string(), b.clone());
-                    }
+        let members = value.get("members").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let Some(member) = members.get(at) else { continue };
+        // Come back for the next member once this one is done.
+        stack.push((id, inherited, at + 1));
+        let Some(m) = member.get("value").and_then(Value::as_str) else { continue };
+        match member.get("kind").and_then(Value::as_str) {
+            Some("feature") if features.contains_key(m) && placed.insert(m) => {
+                order.push(m);
+                if let Some(b) = &body {
+                    bodies.insert(m.to_string(), b.clone());
                 }
-                Some("container") => nested.push((m, body.clone())),
-                _ => {}
             }
+            Some("container") => stack.push((m, body, 0)),
+            _ => {}
         }
-        stack.extend(nested.into_iter().rev());
     }
-    let listed: std::collections::HashSet<&str> = order.iter().copied().collect();
-    let rest = design.iter().filter(|f| f.get("id").and_then(Value::as_str).is_none_or(|id| !listed.contains(id)));
+    let rest = design.iter().filter(|f| f.get("id").and_then(Value::as_str).is_none_or(|id| !placed.contains(id)));
     let ordered = order.iter().filter_map(|id| features.get(id).map(|f| (*f).clone())).chain(rest.cloned()).collect();
     (ordered, bodies)
 }

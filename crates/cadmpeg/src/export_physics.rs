@@ -142,25 +142,24 @@ fn bounds<Q>((min, max): (f64, f64), value: impl Fn(f64) -> Option<Q>) -> Option
 }
 
 /// The joints, grounding and masses of the design `physics` describes (`placements` are its
-/// placements). `placed` gives the CADIR occurrences along each placement path (outermost first),
-/// `definitions` the CADIR definition of each component (0, the design, is the root), `masses`
-/// each component's bodies' masses in its frame.
+/// placements). `placed` gives, for each placement path, the CADIR occurrences along it (outermost
+/// first; each path its own occurrences) and where it puts its part in the world; `root` is the
+/// design's root definition; `masses` each component's bodies' masses in its frame.
 pub(crate) fn build(
     physics: &ExportPhysics,
     placements: &[ExportPlacement],
-    placed: &HashMap<Vec<u64>, Vec<OccurrenceId>>,
-    definitions: &HashMap<u64, ProductDefinitionId>,
+    placed: &HashMap<Vec<u64>, (Vec<OccurrenceId>, Mat)>,
+    root: &ProductDefinitionId,
     masses: &HashMap<u64, Vec<BodyMass>>,
 ) -> Result<Physics, String> {
     let mut out = Physics::default();
-    let root = definitions.get(&0).ok_or("the design has no root")?;
     // A side's written placement, as its occurrence path: `Some(None)` for the design itself (the
     // world).
     let end = |side: &Side| -> Option<Option<&[OccurrenceId]>> {
         if side.occurrence == 0 {
             return Some(None);
         }
-        placed.get(&side.path).map(|path| Some(path.as_slice()))
+        placed.get(&side.path).map(|(path, _)| Some(path.as_slice()))
     };
     // The occurrence a path ends at: the placement the writer gives the joint's side.
     let last = |path: Option<&[OccurrenceId]>| path.and_then(|p| p.last().cloned());
@@ -231,21 +230,22 @@ pub(crate) fn build(
         let joint = feature(out.joints.len(), root, format!("{}_{}", name(link.a), name(link.b)), kind, [a, b])?;
         out.joints.push(joint);
     }
-    // Every placement of a grounded occurrence is fixed: CADIR places a component's parts in its
-    // definition, so a subassembly placed twice grounds its grounded part in both, as the design
-    // does. Each placement is one occurrence, however many paths reach it.
+    // Every written placement of a grounded occurrence is fixed where it is: a subassembly placed
+    // twice grounds its grounded part in both, as the design does. The world's frame is the
+    // part's world placement, so the two frames coincide at the joint's zero.
     let grounded: HashMap<u64, &str> = placements.iter().filter(|o| o.grounded).map(|o| (o.id, o.name.as_str())).collect();
-    let mut paths: Vec<(&Vec<u64>, &Vec<OccurrenceId>)> = placed.iter().collect();
-    paths.sort();
+    let mut paths: Vec<(&Vec<u64>, &(Vec<OccurrenceId>, Mat))> = placed.iter().collect();
+    paths.sort_by(|a, b| a.0.cmp(b.0));
     let mut anchored: Vec<OccurrenceId> = Vec::new();
-    for (path, occurrences) in &paths {
+    for (path, (occurrences, world)) in &paths {
         let Some(name) = path.last().and_then(|o| grounded.get(o)) else { continue };
         let Some(occurrence) = occurrences.last() else { continue };
-        if anchored.contains(occurrence) {
+        let Some(at) = transform(world) else {
+            out.warnings.push(format!("`{name}`: its placement is not finite: not grounded in the physics"));
             continue;
-        }
+        };
         anchored.push(occurrence.clone());
-        let (Some(part), Some(world)) = (connector(Some(occurrences), Transform::identity()), connector(None, Transform::identity())) else {
+        let (Some(part), Some(world)) = (connector(Some(occurrences), Transform::identity()), connector(None, at)) else {
             continue;
         };
         let joint =
@@ -253,19 +253,13 @@ pub(crate) fn build(
         out.joints.push(joint);
     }
     // Every written placement of a component with mass moves as a rigid body, joined or not
-    // (the writer makes rigid bodies of joined placements alone); the design itself stays put.
+    // (the writer makes rigid bodies of joined placements alone), carrying its component's mass;
+    // the design itself stays put. Each placement path is its own occurrence.
     let component_of: HashMap<u64, u64> = placements.iter().map(|o| (o.id, o.component)).collect();
-    let mut moving: Vec<&OccurrenceId> = Vec::new();
-    for (path, occurrences) in &paths {
+    for (path, (occurrences, _)) in &paths {
         let Some(component) = path.last().and_then(|o| component_of.get(o)) else { continue };
-        if masses.get(component).is_none_or(Vec::is_empty) {
-            continue;
-        }
+        let Some(bodies) = masses.get(component).filter(|b| !b.is_empty()) else { continue };
         let Some(occurrence) = occurrences.last() else { continue };
-        if moving.contains(&occurrence) {
-            continue;
-        }
-        moving.push(occurrence);
         out.rigid_bodies.push(RigidBody {
             id: id::<RigidBodyId>("rigid-body", out.rigid_bodies.len())?,
             target: InstanceTarget::new(PhysicsTarget::Occurrence { occurrence: occurrence.clone() }),
@@ -275,12 +269,6 @@ pub(crate) fn build(
             angular_velocity: None,
             starts_asleep: false,
         });
-    }
-    out.articulations = articulations(&edges, &anchored, &mut out.warnings)?;
-    let mut components: Vec<(&u64, &Vec<BodyMass>)> = masses.iter().filter(|(c, _)| **c != 0).collect();
-    components.sort_by_key(|(c, _)| **c);
-    for (component, bodies) in components {
-        let Some(definition) = definitions.get(component) else { continue };
         let bodies: Vec<solidcraft_geom::inertia::BodyMass> = bodies.iter().map(|m| (m.mass, m.centre, m.inertia)).collect();
         let Some(inertial) = solidcraft_geom::inertia::combine(&bodies, &IDENTITY) else { continue };
         // kg m² back to kg mm².
@@ -291,7 +279,7 @@ pub(crate) fn build(
         });
         out.masses.push(MassProperties {
             id: id::<MassPropertiesId>("mass", out.masses.len())?,
-            target: InstanceTarget::new(PhysicsTarget::Definition { definition: definition.clone() }),
+            target: InstanceTarget::new(PhysicsTarget::Occurrence { occurrence: occurrence.clone() }),
             mass: PositiveReal::new(inertial.mass),
             density: None,
             center_of_mass: FinitePoint3::new(Point3::new(inertial.com.x, inertial.com.y, inertial.com.z)),
@@ -299,6 +287,7 @@ pub(crate) fn build(
             material: None,
         });
     }
+    out.articulations = articulations(&edges, &anchored, &mut out.warnings)?;
     out.scenes.push(PhysicsScene {
         id: id::<PhysicsSceneId>("scene", 0)?,
         name: Some("PhysicsScene".into()),

@@ -253,18 +253,23 @@ fn placements_of_missing_components_keep_the_others_order() {
     let built = cadir(&model);
     let occurrences = &built.ir.model.occurrences;
     assert!(occurrences.iter().all(|o| !o.name.as_deref().unwrap_or("").starts_with("Missing")));
-    let needles: Vec<&str> =
-        occurrences.iter().filter(|o| o.name.as_deref().is_some_and(|n| n.starts_with("Needle"))).map(|o| o.id.as_str()).collect();
-    let frame = built.ir.model.product_definitions.iter().find(|d| d.occurrences.iter().any(|o| needles.contains(&o.as_str()))).unwrap();
-    let listed: Vec<&str> = frame.occurrences.iter().map(|o| o.as_str()).collect();
-    assert_eq!(listed, needles);
+    // Each frame placement's needles, in the order the design gives them.
+    let name = |id: &cadmpeg_ir::ids::OccurrenceId| occurrences.iter().find(|o| o.id == *id).and_then(|o| o.name.clone()).unwrap_or_default();
+    let lists: Vec<Vec<String>> = built
+        .ir
+        .model
+        .product_definitions
+        .iter()
+        .map(|d| d.occurrences.iter().map(name).filter(|n| n.starts_with("Needle")).collect::<Vec<_>>())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(!lists.is_empty() && lists.iter().all(|l| l == &["Needle:1", "Needle:2"]), "{lists:?}");
 }
 
 /// With physics, a frame placed twice grounds its grounded needle in both placements, as the
-/// design does, and every placement of a part with mass is a rigid body, joined or not. CADIR 11
-/// places the needles in the frame's definition, so the grounding is one joint, on the needle's
-/// one occurrence in it, and the rigid bodies are the two frames' occurrences and the two
-/// needles'.
+/// design does, and every placement of a part with mass is a rigid body, joined or not: the two
+/// frames and the four needles. Each frame placement places its own needles, so the written
+/// OpenUSD file holds a fixed joint for each, on two different needle prims.
 #[test]
 fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
@@ -282,8 +287,14 @@ fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
     let grounded = built.ir.design.features.iter().filter(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
-    assert_eq!(grounded, 1, "{:?}", built.warnings);
-    assert_eq!(built.ir.model.rigid_bodies.len(), 4, "{:?}", built.warnings);
+    assert_eq!(grounded, 2, "{:?}", built.warnings);
+    assert_eq!(built.ir.model.rigid_bodies.len(), 6, "{:?}", built.warnings);
+    let usda = String::from_utf8(export(&model, Format::Usd, &options).unwrap().bytes).unwrap();
+    let fixed: Vec<&str> = usda.split("def PhysicsFixedJoint").skip(1).collect();
+    assert_eq!(fixed.len(), 2, "{usda}");
+    let target = |joint: &str| joint.lines().find(|l| l.contains("physics:body0") || l.contains("physics:body1")).map(str::trim).map(str::to_string);
+    let targets: std::collections::HashSet<_> = fixed.iter().filter_map(|j| target(j)).collect();
+    assert_eq!(targets.len(), 2, "two needle prims: {fixed:?}");
 }
 
 /// A hidden placement's image does not count: the needle's shown placement has image B, its
@@ -585,4 +596,87 @@ fn a_mesh_is_asked_for_only_where_the_shape_cannot_be_written() {
     assert!(exported.warnings.iter().any(|w| w.starts_with("Body1: written as its mesh only")), "{:?}", exported.warnings);
     let many = flat("Parts", vec![meshless("Body1", &one), meshless("Body2", &cylinder), meshless("Body3", &cylinder)]);
     assert!(matches!(export(&many, Format::Rhino, &options("parts.3dm")), Err(ExchangeError::MeshesWanted(w)) if w == [1, 2]));
+}
+
+/// A grounded part placed off the origin is fixed where it is: the fixed joint's world side is the
+/// part's world placement (here 100 mm along x), so its two frames coincide at the joint's zero.
+#[test]
+fn a_grounded_part_is_fixed_where_it_is_placed() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    let structure = model.structure.as_mut().unwrap();
+    for p in structure.placements.iter_mut().filter(|p| p.component == FRAME) {
+        // Column-major: the fourth column is the move.
+        let along_x = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
+        p.transform = solidcraft_doc::mat_mul(&along_x, &p.transform);
+        p.grounded = true;
+    }
+    let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+    structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    let options = ExportOptions { physics: true, ..options("design.usda") };
+    let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
+    let joint = built.ir.design.features.iter().find(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).unwrap();
+    let cadmpeg_ir::design::feature::FeatureOperation::Joint(j) = &joint.definition.operation else { panic!("not a joint") };
+    let cadmpeg_ir::design::ops::shared::JointConnector::Frame(world) = &j.connectors[1] else { panic!("not a frame") };
+    let origin = world.resolved.as_ref().unwrap().origin.get();
+    assert!((origin.x - 100.0).abs() < 1e-9 && origin.y.abs() < 1e-9 && origin.z.abs() < 1e-9, "{origin:?}");
+}
+
+/// A subassembly placed on two paths, one of them past the design's walk: the written placements
+/// are the walked paths alone. Each frame placement places its own needles, so the deep frame,
+/// left out, takes none of the shallow frame's into the file.
+#[test]
+fn a_cut_off_placement_shares_none_of_its_children() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    let structure = model.structure.as_mut().unwrap();
+    // A second frame placement whose needles the walk does not reach.
+    structure.placements.push(placement(13, FRAME, 0, "Frame:2"));
+    structure.walked.insert(vec![13]);
+    structure.complete = false;
+    let built = cadir(&model);
+    let occurrences = &built.ir.model.occurrences;
+    let by_id: HashMap<&str, &cadmpeg_ir::products::Occurrence> = occurrences.iter().map(|o| (o.id.as_str(), o)).collect();
+    let defs: HashMap<&str, &cadmpeg_ir::products::ProductDefinition> =
+        built.ir.model.product_definitions.iter().map(|d| (d.id.as_str(), d)).collect();
+    // Every path of written occurrence names, from the root.
+    let mut paths = Vec::new();
+    let root = built.ir.model.product_definitions.iter().find(|d| d.is_root()).unwrap();
+    let mut stack: Vec<(&cadmpeg_ir::products::ProductDefinition, Vec<String>)> = vec![(root, Vec::new())];
+    while let Some((d, at)) = stack.pop() {
+        for o in d.occurrences.iter().filter_map(|o| by_id.get(o.as_str())) {
+            let mut here = at.clone();
+            here.push(o.name.clone().unwrap_or_default());
+            paths.push(here.join("/"));
+            if let Some(next) = defs.get(o.prototype.as_str()) {
+                stack.push((next, here));
+            }
+        }
+    }
+    paths.sort();
+    let needles: Vec<&String> = paths.iter().filter(|p| p.contains("Needle")).collect();
+    assert_eq!(needles, ["Frame:1/Needle:1", "Frame:1/Needle:2"], "{paths:?}");
+    assert!(paths.contains(&"Frame:2".to_string()), "{paths:?}");
+}
+
+/// A needle hidden in one frame placement only stays shown in the other: each frame placement
+/// places its own needles.
+#[test]
+fn a_placement_hidden_on_one_path_only_is_hidden_there_alone() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    let structure = model.structure.as_mut().unwrap();
+    structure.placements.push(placement(13, FRAME, 0, "Frame:2"));
+    structure.walked.insert(vec![13]);
+    for n in NEEDLE_AT {
+        structure.walked.insert(vec![13, n]);
+    }
+    structure.hidden_placements.insert(vec![13, NEEDLE_AT[0]]);
+    let built = cadir(&model);
+    let needle_one: Vec<Option<bool>> =
+        built.ir.model.occurrences.iter().filter(|o| o.name.as_deref() == Some("Needle:1")).map(|o| o.visible).collect();
+    assert_eq!(needle_one.len(), 2, "{needle_one:?}");
+    assert_eq!(needle_one.iter().filter(|v| **v == Some(false)).count(), 1, "{needle_one:?}");
+    assert!(!built.warnings.iter().any(|w| w.contains("written shown")), "{:?}", built.warnings);
 }

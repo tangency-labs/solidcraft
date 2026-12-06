@@ -30,6 +30,7 @@ pub(crate) fn records_of(
     colours: bool,
     shown: bool,
 ) -> Result<Read, ExchangeError> {
+    decode::hide_binders(&mut ir);
     if !report.geometry_transferred() {
         return Err(ExchangeError::NothingToImport(format!("{name}: no geometry could be read from this {codec} file")));
     }
@@ -171,7 +172,15 @@ pub(crate) fn traced_records(
                 continue;
             }
         };
-        let (color, paint) = looks.as_ref().map_or((None, None), |l| l.paint_of(ir, id, &[]));
+        let (mut color, mut paint) = looks.as_ref().map_or((None, None), |l| l.paint_of(ir, id, &[]));
+        // A mesh the file colours itself (an OpenUSD mesh's displayColor), with no material bound:
+        // that colour, where colours are taken.
+        if let (Some(_), None, Meshed::Definition { color: Some(c), .. }) = (&looks, color, &t.of) {
+            color = Some([c.r() as f32, c.g() as f32, c.b() as f32]);
+            paint = Some(solidcraft_kernel::Paint { opacity: c.a() as f32, faces: Vec::new(), name: None, layer: None });
+        }
+        // Its product on a hidden layer hides it, as it hides the product's bodies.
+        let owner_hidden = matches!(&t.of, Meshed::Definition { definition, .. } if layers.definitions.contains(definition.as_str()));
         let record = RecordBody {
             name,
             path: vec![product.to_string()],
@@ -181,6 +190,7 @@ pub(crate) fn traced_records(
             // On a hidden layer: its body, or the tessellation itself (a layer names it by its id).
             hidden: body.is_some_and(|b| b.visible == Some(false))
                 || shown_hidden
+                || owner_hidden
                 || layers.bodies.contains(id)
                 || layers.bodies.contains(t.id.as_str()),
             placement,

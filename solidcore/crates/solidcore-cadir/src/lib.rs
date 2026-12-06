@@ -212,7 +212,7 @@ struct Model<'a> {
     body_regions: HashMap<&'a str, Vec<&'a str>>,
     /// Each region's shells, its outer one first, where the model states every shell, face and
     /// loop of it; `None` where it does not (such a region is refused).
-    region_shells: HashMap<&'a str, Option<&'a [ShellId]>>,
+    region_shells: HashMap<&'a str, Option<Vec<ShellId>>>,
     shells: HashMap<&'a str, &'a Shell>,
     /// Each shell's faces, in the model's order (CADIR states a face's shell, not a shell's
     /// faces).
@@ -235,7 +235,32 @@ struct Model<'a> {
 impl<'a> Model<'a> {
     fn of(ir: &'a CadIr) -> Model<'a> {
         let m = &ir.geometry;
-        let lists = m.child_lists();
+        // Whether each shell states all of itself: not marked, and no face of it partial. Found
+        // once a shell, so a region naming one shell many times costs one look each.
+        let mut whole_shells: HashMap<&'a str, bool> = m
+            .shells
+            .iter()
+            .map(|s| (s.id.as_str(), s.unstated.is_none()))
+            .collect();
+        for face in m.faces.iter().filter(|f| f.loops.is_partial()) {
+            whole_shells.insert(face.shell.as_str(), false);
+        }
+        let marked_bodies: HashSet<&'a str> = m
+            .bodies
+            .iter()
+            .filter(|b| b.unstated.is_some())
+            .map(|b| b.id.as_str())
+            .collect();
+        // A region states every shell when it is not marked: its stated shells are then its
+        // positional list, the outer one first. A shell the model does not have is the reader's
+        // to refuse ("missing shell"), after the counts.
+        let complete = |r: &'a cadmpeg_ir::topology::Region| -> Option<Vec<ShellId>> {
+            let whole = r.unstated.is_none()
+                && !marked_bodies.contains(r.body.as_str())
+                && r.stated_shells()
+                    .all(|s| whole_shells.get(s.as_str()).copied().unwrap_or(true));
+            whole.then(|| r.stated_shells().cloned().collect())
+        };
         let mut shell_faces: HashMap<&'a str, Vec<&'a FaceId>> = HashMap::new();
         for face in &m.faces {
             shell_faces
@@ -256,7 +281,7 @@ impl<'a> Model<'a> {
             region_shells: m
                 .regions
                 .iter()
-                .map(|x| (x.id.as_str(), lists.complete_shells(x)))
+                .map(|x| (x.id.as_str(), complete(x)))
                 .collect(),
             shells: m.shells.iter().map(|x| (x.id.as_str(), x)).collect(),
             shell_faces,
@@ -304,18 +329,21 @@ impl<'a> Model<'a> {
 
     /// The shells of region `id`, its outer one first; none where the model does not have the
     /// region or does not state all of it ([`Model::shells_of`] says which).
-    fn shells_in(&self, id: &str) -> &'a [ShellId] {
-        self.region_shells.get(id).copied().flatten().unwrap_or(&[])
+    fn shells_in(&self, id: &str) -> &[ShellId] {
+        self.region_shells
+            .get(id)
+            .and_then(Option::as_deref)
+            .unwrap_or(&[])
     }
 
     /// The shells of region `id`, its outer one first, or why it cannot be read.
-    fn shells_of(&self, id: &str) -> R<&'a [ShellId]> {
+    fn shells_of(&self, id: &str) -> R<&[ShellId]> {
         match self.region_shells.get(id) {
             None => Err(format!("missing region {id}")),
             Some(None) => Err(format!(
                 "region {id}: not every shell, face or loop of it is stated"
             )),
-            Some(Some(shells)) => Ok(shells),
+            Some(Some(shells)) => Ok(shells.as_slice()),
         }
     }
 
@@ -729,7 +757,7 @@ impl<'a> Model<'a> {
     /// loops, and no face or loop used twice (a face is in one shell once, and a loop bounds one
     /// face once). Every face and loop it walks is then one of the model's, once, so the walk is
     /// no longer than the model's own lists.
-    fn preflight(&self, shells: &'a [cadmpeg_ir::ids::ShellId]) -> R<()> {
+    fn preflight(&self, shells: &[cadmpeg_ir::ids::ShellId]) -> R<()> {
         if shells.len() > solidcore_record::brep::MAX_SHELLS {
             return Err(format!(
                 "more than {} shells",

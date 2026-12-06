@@ -278,6 +278,9 @@ struct Builder<'a> {
     index: usize,
     /// The bodies whose meshes were asked for and not given, in that order.
     wanted: Vec<usize>,
+    /// Each product definition's index in the model's list, so an occurrence finds its owner
+    /// without a search.
+    owners: HashMap<ProductDefinitionId, usize>,
 }
 
 impl<'a> Builder<'a> {
@@ -304,6 +307,7 @@ impl<'a> Builder<'a> {
             bytes: 0,
             index: 0,
             wanted: Vec::new(),
+            owners: HashMap::new(),
         }
     }
 
@@ -372,6 +376,7 @@ impl<'a> Builder<'a> {
             inner.kind = Some(ProductDefinitionKind::Object);
             inner.source_name = source_name;
             inner.bodies = bodies;
+            self.owners.insert(id.clone(), self.ir.model.product_definitions.len());
             self.ir.model.product_definitions.push(inner);
             // Placed in the one placement of the definition it came from: in that definition.
             let key = self.ir.model.occurrences.len();
@@ -601,6 +606,7 @@ impl<'a> Builder<'a> {
         d.kind = Some(ProductDefinitionKind::Part);
         d.source_name = Some(name.to_string());
         d.bodies = bodies;
+        self.owners.insert(id.clone(), self.ir.model.product_definitions.len());
         self.ir.model.product_definitions.push(d);
         Ok(id)
     }
@@ -616,7 +622,7 @@ impl<'a> Builder<'a> {
         name: Option<String>,
     ) -> Result<cadmpeg_ir::ids::OccurrenceId, String> {
         let id: cadmpeg_ir::ids::OccurrenceId = id("occurrence", key)?;
-        let Some(owning) = self.ir.model.product_definitions.iter_mut().find(|d| d.id == *owner) else {
+        let Some(owning) = self.owners.get(owner).and_then(|&i| self.ir.model.product_definitions.get_mut(i)) else {
             return Err(format!("{owner}: no such definition"));
         };
         owning.occurrences.push(id.clone());
@@ -744,15 +750,28 @@ impl<'a> Builder<'a> {
         // caps them: a placement the design shows is written, and none it leaves out.
         let walked = &structure.walked;
         let mut cut = !structure.complete;
-        // CADIR 11 places a component's children in its definition, so each placement is one
-        // occurrence in its parent component's definition, however many times that component is
-        // placed: what an instance path reaches is the path of the occurrences along it.
-        let mut stack = vec![(0u64, Vec::new())];
-        let mut placed_ids: HashMap<Vec<u64>, Vec<cadmpeg_ir::ids::OccurrenceId>> = HashMap::new();
-        let mut made: HashMap<(u64, u64), cadmpeg_ir::ids::OccurrenceId> = HashMap::new();
-        // Each occurrence's paths: how many reach it, and how many of those are hidden.
-        let mut shown_in: HashMap<cadmpeg_ir::ids::OccurrenceId, (usize, usize)> = HashMap::new();
-        while let Some((component, path)) = stack.pop() {
+        // CADIR 11 places a component's children in its definition. A component with children
+        // placed on more than one path would share them between its placements, so the cutoff,
+        // a placement hidden on one path only, and a joint's or grounding's end could not tell
+        // them apart: each such placement gets a definition of its own (named as the component),
+        // which places the component's bodies (its shared definition, at no offset) and its own
+        // children. A part placed on many paths, or a subassembly placed once, is shared as it is.
+        // Every occurrence is then one placement path, its world placement composed along it.
+        let mut paths: HashMap<u64, usize> = HashMap::new();
+        let component_of: HashMap<u64, u64> = structure.placements.iter().map(|o| (o.id, o.component)).collect();
+        for path in walked {
+            if let Some(c) = path.last().and_then(|o| component_of.get(o)) {
+                *paths.entry(*c).or_default() += 1;
+            }
+        }
+        let has_bodies = |b: &Self, d: &ProductDefinitionId| {
+            b.owners.get(d).and_then(|&i| b.ir.model.product_definitions.get(i)).is_some_and(|d| !d.bodies.is_empty())
+        };
+        let mut stack = vec![(0u64, Vec::new(), design.clone(), solidcraft_doc::IDENTITY)];
+        let mut placed_ids: HashMap<Vec<u64>, (Vec<cadmpeg_ir::ids::OccurrenceId>, Mat)> = HashMap::new();
+        let mut made = 0usize;
+        let mut wrappers = 0usize;
+        while let Some((component, path, owner, world)) = stack.pop() {
             for (o, definition) in children.get(&component).into_iter().flatten() {
                 let mut placed: Vec<u64> = path.clone();
                 placed.push(o.id);
@@ -760,40 +779,35 @@ impl<'a> Builder<'a> {
                     cut = true;
                     continue;
                 }
-                let owner = keys.get(&component).and_then(|k| definitions.get(*k)).cloned().unwrap_or_else(|| design.clone());
-                let id = match made.get(&(component, o.id)) {
-                    Some(id) => id.clone(),
-                    None => {
-                        let Some(placement) = transform(&o.transform) else {
-                            return Err(format!("{}: its placement is not a finite number", o.name));
-                        };
-                        let id = self.occurrence(made.len(), definition, &owner, placement, clean(&o.name))?;
-                        made.insert((component, o.id), id.clone());
-                        id
-                    }
+                let Some(placement) = transform(&o.transform) else {
+                    return Err(format!("{}: its placement is not a finite number", o.name));
                 };
-                let counts = shown_in.entry(id.clone()).or_default();
-                counts.0 += 1;
-                if structure.hidden_placements.contains(&placed) {
-                    counts.1 += 1;
+                let nested = children.get(&o.component).is_some_and(|c| !c.is_empty());
+                let target = if nested && paths.get(&o.component).copied().unwrap_or(0) > 1 {
+                    let name = keys.get(&o.component).and_then(|k| names.get(*k)).cloned().unwrap_or_default();
+                    let wrapper = self.definition(names.len() + wrappers, &name, Vec::new(), false)?;
+                    wrappers += 1;
+                    if has_bodies(self, definition) {
+                        self.occurrence(made, definition, &wrapper, Transform::identity(), None)?;
+                        made += 1;
+                    }
+                    wrapper
+                } else {
+                    definition.clone()
+                };
+                let id = self.occurrence(made, &target, &owner, placement, clean(&o.name))?;
+                made += 1;
+                if structure.hidden_placements.contains(&placed)
+                    && let Some(occurrence) = self.ir.model.occurrences.last_mut()
+                {
+                    occurrence.visible = Some(false);
                 }
-                // The occurrences along the path, outermost first: the parent path's, then this.
-                let mut ids = placed_ids.get(&path).cloned().unwrap_or_default();
+                // The occurrences along the path, outermost first, and where the path puts its part.
+                let mut ids = placed_ids.get(&path).map(|(ids, _)| ids.clone()).unwrap_or_default();
                 ids.push(id);
-                placed_ids.insert(placed.clone(), ids);
-                stack.push((o.component, placed));
-            }
-        }
-        // A placement hidden on every path to it is written hidden; one hidden on some only is
-        // written shown, which the warning says.
-        for occurrence in &mut self.ir.model.occurrences {
-            match shown_in.get(&occurrence.id) {
-                Some(&(paths, hidden)) if hidden > 0 && hidden == paths => occurrence.visible = Some(false),
-                Some(&(paths, hidden)) if hidden > 0 => self.warnings.push(format!(
-                    "{}: hidden in {hidden} of the {paths} placements of the component it is placed in: written shown, as the file gives a placement one visibility",
-                    occurrence.name.as_deref().unwrap_or("a placement")
-                )),
-                _ => {}
+                let at = solidcraft_doc::mat_mul(&world, &o.transform);
+                placed_ids.insert(placed.clone(), (ids, at));
+                stack.push((o.component, placed, target, at));
             }
         }
 
@@ -807,9 +821,7 @@ impl<'a> Builder<'a> {
         if self.physics
             && let Some(design_physics) = &self.model.physics
         {
-            let components: HashMap<u64, ProductDefinitionId> =
-                keys.iter().filter_map(|(component, key)| definitions.get(*key).map(|d| (*component, d.clone()))).collect();
-            let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &components, &self.masses)?;
+            let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &design, &self.masses)?;
             self.warnings.extend(physics.warnings);
             self.joints(&design, physics.joints)?;
             self.ir.model.mass_properties.extend(physics.masses);

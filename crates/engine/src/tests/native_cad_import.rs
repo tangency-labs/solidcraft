@@ -10,7 +10,9 @@ use crate::*;
 
 const BLOCK_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.FCStd");
 const BLOCK_3DM: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.3dm");
-const BRACKET_FCSTD: &[u8] = solidcraft_io::BRACKET_FCSTD;
+/// The bracket without its fillet: cadmpeg 0.7.0 does not place a FreeCAD fillet's edges, so a
+/// history with one is not rebuilt (`crates/io`'s native_cad tests), and these tests need one that is.
+const BRACKET_FCSTD: &[u8] = solidcraft_io::BRACKET_UNROUNDED_FCSTD;
 const SHELLED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/shelled.FCStd");
 const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/sketch_only.FCStd");
 const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/empty_body.FCStd");
@@ -106,10 +108,11 @@ fn a_broken_freecad_or_rhino_file_is_refused_cleanly() {
 #[test]
 fn a_freecad_history_comes_in_as_editable_features() {
     let (dir, path) = file("hist", "bracket.FCStd", BRACKET_FCSTD);
-    let expected = 7840.0 - 50.0 * std::f64::consts::PI;
+    // The 40 × 20 × 10 mm pad less the 6 mm hole through it.
+    let expected = 8000.0 - 90.0 * std::f64::consts::PI;
     let mut s = Session::default();
     let r = run(&mut s, "doc.open", json!({"path": path}));
-    assert_eq!((r["history"].as_str(), r["features"].as_u64(), r["component_name"].as_str()), (Some("features"), Some(5), Some("bracket")), "{r}");
+    assert_eq!((r["history"].as_str(), r["features"].as_u64(), r["component_name"].as_str()), (Some("features"), Some(4), Some("bracket")), "{r}");
     let component = r["component"].as_u64().unwrap();
     assert!(s.doc.features.iter().all(|f| f.component == component), "every feature is in the file's component");
     assert_eq!(body_names(&s), ["Bracket"]);
@@ -142,7 +145,7 @@ fn a_freecad_history_comes_in_as_editable_features() {
     let sketches: Vec<&str> =
         d.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).map(|f| f.name.as_str()).collect();
     assert_eq!(sketches, ["Profile", "HoleSketch", "Profile (2)", "HoleSketch (2)"]);
-    assert!((volume(&mut d) - 2.0 * expected).abs() < 0.1, "each copy's pocket and fillet act on its own body");
+    assert!((volume(&mut d) - 2.0 * expected).abs() < 0.1, "each copy's pocket acts on its own body");
 
     let mut d = Session::default();
     let r = run(&mut d, "file.insert_step", json!({"path": path, "history": "solids"}));
@@ -293,7 +296,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
             sketch: solidcraft_doc::sketch::Sketch::new(),
         },
     };
-    // Room for the file's one Import feature, but not for the five features of its history, nor
+    // Room for the file's one Import feature, but not for the four features of its history, nor
     // for its two sketches, which come in beside the solids when there is room.
     let made = solidcraft_doc::MAX_FEATURES - 1;
     {

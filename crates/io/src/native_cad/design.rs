@@ -660,9 +660,19 @@ impl Builder {
                     .ok_or_else(|| format!("{name}: no count"))?;
                 // cadmpeg's span runs from the first copy to the last, as ours does for less than
                 // a whole turn.
+                // Our angle for less than a whole turn runs from the first copy to the last, and a
+                // whole turn spreads the copies evenly round it. A pitch is either: the copies
+                // evenly round a whole turn, or short of one; copies a pitch puts round a turn
+                // and past it have no such angle.
+                let turn = std::f64::consts::TAU;
                 let angle = match s(spacing, "kind") {
                     Some("span") => self.value(sv.get("span")),
-                    Some("pitch") => self.value(sv.get("pitch")).map(|step| step * (count - 1.0)),
+                    Some("pitch") => match self.value(sv.get("pitch")) {
+                        Some(step) if (step.abs() * count - turn).abs() < 1e-9 => Some(turn.copysign(step)),
+                        Some(step) if step.abs() * (count - 1.0) < turn - 1e-9 => Some(step * (count - 1.0)),
+                        Some(_) => return Err(format!("{name}: a polar pattern whose copies go round more than a turn is not rebuilt yet")),
+                        None => None,
+                    },
                     _ => None,
                 }
                 .ok_or_else(|| format!("{name}: no angle"))?;

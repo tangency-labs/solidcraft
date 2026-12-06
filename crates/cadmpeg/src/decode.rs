@@ -93,6 +93,31 @@ pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], lim
     Ok((id, decoded))
 }
 
+/// Mark hidden the shapes of FreeCAD's binders (a `ShapeBinder` or `SubShapeBinder`: a reference
+/// copy of other geometry for sketches to use), which the import leaves out. cadmpeg 0.7.0 hides a
+/// PartDesign body's members itself, a binder in a body among them, but not a binder outside one.
+/// A FreeCAD body's id names its object (`fcstd:model:body#<object>:...`).
+pub(crate) fn hide_binders(ir: &mut CadIr) {
+    let binders: std::collections::HashSet<String> = ir
+        .native
+        .namespace("fcstd")
+        .and_then(|n| n.arenas().get("objects"))
+        .into_iter()
+        .flatten()
+        .filter(|r| r.field("type_name").and_then(|t| t.as_str().map(|t| t.ends_with("ShapeBinder"))).unwrap_or(false))
+        .filter_map(|r| r.field("name").and_then(|n| n.as_str().map(str::to_string)))
+        .collect();
+    if binders.is_empty() {
+        return;
+    }
+    let object = |id: &str| id.strip_prefix("fcstd:model:body#").and_then(|rest| rest.split(':').next()).map(str::to_string);
+    for body in &mut ir.geometry.bodies {
+        if object(body.id.as_str()).is_some_and(|o| binders.contains(&o)) {
+            body.visible = Some(false);
+        }
+    }
+}
+
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
 /// own conversion does, adding its findings to `warnings`. A model that fails only for the
 /// loose edges and points a body with faces also lists (a FreeCAD compound that holds a solid

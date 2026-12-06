@@ -144,8 +144,12 @@ struct Reader<'a> {
     hidden: usize,
     stem: String,
     warnings: Vec<String>,
-    /// The bodies reached through some occurrence.
+    /// The bodies and definitions some occurrence places, whether or not it is imported (an
+    /// invisible prim's, or one past the limits): none of them is imported where it is defined.
     reached: HashSet<&'a str>,
+    /// Each definition's key ([`Reader::definition_key`]), and those being keyed.
+    definition_keys: HashMap<&'a str, u64>,
+    keying: HashSet<&'a str>,
 }
 
 impl<'a> Reader<'a> {
@@ -195,7 +199,21 @@ impl<'a> Reader<'a> {
             stem,
             warnings: Vec::new(),
             reached: HashSet::new(),
+            definition_keys: HashMap::new(),
+            keying: HashSet::new(),
         };
+        // Everything the prim tree places, each definition once.
+        let mut stack: Vec<&Occurrence> = r.roots.clone();
+        while let Some(o) = stack.pop() {
+            let d = o.prototype.as_str();
+            if !r.reached.insert(d) {
+                continue;
+            }
+            if let Some(def) = r.definitions.get(d) {
+                r.reached.extend(def.bodies.iter().map(|b| b.as_str()));
+            }
+            stack.extend(r.children.get(d).into_iter().flatten().copied());
+        }
         r.read_looks();
         r
     }
@@ -339,7 +357,7 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        let key = self.key(o, 0);
+        let key = self.key(o);
         if let Some(&slot) = self.keys.get(&key) {
             if self.open.contains(&slot) {
                 // A prim inside itself: not followed.
@@ -368,22 +386,33 @@ impl<'a> Reader<'a> {
 
     /// What makes two placements the same component: the part, and the same prims placed the
     /// same way below it.
-    fn key(&self, o: &Occurrence, depth: usize) -> u64 {
+    fn key(&mut self, o: &'a Occurrence) -> u64 {
+        self.definition_key(o.prototype.as_str(), 0)
+    }
+
+    /// The key of definition `d`: it, and its children's placements, visibility and keys. Each
+    /// definition's key is found once, so a definition placed many times on every level is not
+    /// walked once a path; one inside itself, or too deep to compare, is only itself.
+    fn definition_key(&mut self, d: &'a str, depth: usize) -> u64 {
+        if let Some(k) = self.definition_keys.get(d) {
+            return *k;
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        o.prototype.as_str().hash(&mut h);
-        if depth < 8 {
-            for c in self.children.get(o.prototype.as_str()).into_iter().flatten() {
+        d.hash(&mut h);
+        if depth < MAX_DEPTH && self.keying.insert(d) {
+            let children = self.children.get(d).cloned().unwrap_or_default();
+            for c in children {
                 if let Some(m) = placement(c) {
                     hash_mat(&m, &mut h);
                 }
                 (c.visible == Some(false)).hash(&mut h);
-                self.key(c, depth + 1).hash(&mut h);
+                self.definition_key(c.prototype.as_str(), depth + 1).hash(&mut h);
             }
-        } else {
-            // Too deep to compare: only the very same prim is the same.
-            o.id.as_str().hash(&mut h);
+            self.keying.remove(d);
         }
-        h.finish()
+        let k = h.finish();
+        self.definition_keys.insert(d, k);
+        k
     }
 
     /// The meshes of CADIR body `body` as mesh bodies in component `slot`, placed there by `bake`.
