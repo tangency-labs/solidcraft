@@ -7394,6 +7394,90 @@ fn a_vertex_gap_the_stated_tolerance_covers_stays_covered_when_read_finer() {
     }
 }
 
+/// Two cylinders of radius `r`, one on the other: the lower about the z axis from z = 0 to `h`,
+/// the upper about (`d`, 0) from `h` to 2`h`, as a file stating `uncertainty`. At z = `h` their
+/// circles cross at x = `d`/2 and leave two strips, each between an arc of one circle and an arc
+/// of the other: the lower's top, facing up round x = -`r`, and the upper's bottom, facing down
+/// round x = `r`, each `d` wide at y = 0. Each arc is split at y = 0, so each strip has four
+/// edges, as the reported part's has. The cylinders carry no seam edges.
+fn cylinders_offset_by_a_strip(r: f64, h: f64, d: f64, uncertainty: f64) -> p21::Exchange {
+    let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let mut w = W::default();
+    let ring = |w: &mut W, c: V| {
+        let v = w.vertex([c[0] + r, c[1], c[2]]);
+        let k = w.circle(c, z, x, r);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+    };
+    let (base, cap) = (ring(&mut w, [0.0; 3]), ring(&mut w, [d, 0.0, 2.0 * h]));
+    // The circles' crossings: above the axis, then below it.
+    let y = (r * r - d * d / 4.0).sqrt();
+    let (above, below) = (w.vertex([d / 2.0, y, h]), w.vertex([d / 2.0, -y, h]));
+    // Each circle's arcs, counter-clockwise about +z: round x < d/2 from the crossing above,
+    // through y = 0, to the one below, and round x > d/2 from below, through y = 0, to above.
+    let arcs = |w: &mut W, c: V| {
+        let k = w.circle(c, z, x, r);
+        let (left, right) = (w.vertex([c[0] - r, 0.0, h]), w.vertex([c[0] + r, 0.0, h]));
+        let mut arc = |from: u64, to: u64| w.add(format!("EDGE_CURVE('',#{from},#{to},#{k},.T.)"));
+        ([arc(above, left), arc(left, below)], [arc(below, right), arc(right, above)])
+    };
+    let ([ll1, ll2], [lr1, lr2]) = arcs(&mut w, [0.0, 0.0, h]);
+    let ([ul1, ul2], [ur1, ur2]) = arcs(&mut w, [d, 0.0, h]);
+    let cylinder = |w: &mut W, c: V| {
+        let a = w.axis(c, z, x);
+        w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)))
+    };
+    let (lower, upper) = (cylinder(&mut w, [0.0; 3]), cylinder(&mut w, [d, 0.0, 0.0]));
+    let face = |w: &mut W, loops: &[&[(u64, bool)]], surface: u64, same_sense: bool| {
+        let bounds: Vec<u64> = loops
+            .iter()
+            .enumerate()
+            .map(|(i, uses)| {
+                let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+                w.bound(&oes, i == 0, true)
+            })
+            .collect();
+        w.face(&bounds, surface, same_sense)
+    };
+    // The sides face out: each bottom runs +u about +z, each top -u.
+    let lower_side = face(&mut w, &[&[(base, true)], &[(lr2, false), (lr1, false), (ll2, false), (ll1, false)]], lower, true);
+    let upper_side = face(&mut w, &[&[(ur1, true), (ur2, true), (ul1, true), (ul2, true)], &[(cap, false)]], upper, true);
+    let bottom_plane = w.plane([0.0; 3], z, x);
+    let bottom = face(&mut w, &[&[(base, false)]], bottom_plane, false);
+    let top_plane = w.plane([d, 0.0, 2.0 * h], z, x);
+    let top = face(&mut w, &[&[(cap, true)]], top_plane, true);
+    // The strips, each with the material on its loop's left seen from its outside.
+    let step = w.plane([0.0, 0.0, h], z, x);
+    let up = face(&mut w, &[&[(ll1, true), (ll2, true), (ul2, false), (ul1, false)]], step, true);
+    let step = w.plane([0.0, 0.0, h], z, x);
+    let down = face(&mut w, &[&[(ur2, false), (ur1, false), (lr1, true), (lr2, true)]], step, false);
+    let shell = closed_shell(&mut w, &[bottom, lower_side, up, down, upper_side, top]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('offset cylinders',#{shell})"));
+    w.file_with_uncertainty(&[solid], uncertainty)
+}
+
+/// tangency-labs/solidcraft#25974: a Fusion part whose plane between a cylinder and a cone of
+/// radius 17.65 mm is a strip between two circles whose centres lie 1.07 um apart, in a file
+/// stating 0.01 mm. Its shortest edge is 0.38 mm, so the solid was read as stated, the strip's
+/// two side arcs lay within that tolerance of each other from end to end, and SMLib's check
+/// failed the face (SmFace test 34, partially coincident edges): every operation on the part
+/// was refused. Two coplanar circles of one radius whose centres are `d` apart are never more
+/// than `d` apart, so a strip between them is a feature `d` wide: read at a quarter of it, the
+/// two cylinders here, offset by `d` = 1 um, come in valid, with their volume.
+#[test]
+fn a_strip_between_two_circles_narrower_than_the_stated_tolerance_is_read_finer() {
+    let (r, h, d) = (17.65, 10.0, 1e-3);
+    let s = one_solid(&cylinders_offset_by_a_strip(r, h, d, 0.01));
+    assert_eq!(s.brep.faces.len(), 6);
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    // The strips have no thickness: the two cylinders' volumes.
+    let volume = body.mass_properties(1e-9).unwrap().volume;
+    let exact = 2.0 * std::f64::consts::PI * r * r * h;
+    assert!((volume - exact).abs() < 1e-6 * exact, "{volume} vs {exact}");
+    assert!(s.notes.iter().any(|n| n.ends_with("faces as narrow as 1.000e-3 mm: read at 2.500e-4 mm")), "{:?}", s.notes);
+}
+
 /// A 10 mm cube as a file stating `uncertainty`, its top face's PLANE written `lift` above the
 /// four LINEs and vertices that bound it: those edges lie `lift` off the top face's surface along
 /// their whole length, ends included, and the four top corners `lift` off it too.
