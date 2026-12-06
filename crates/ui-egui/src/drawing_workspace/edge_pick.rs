@@ -1,0 +1,207 @@
+//! Picking a line in a drawing view, shared by the Drawing tools that pick one (Dimension, Balloon,
+//! Center Mark): what is under the pointer ([`pick`]), shaded before the click and looked up once
+//! for each place the pointer rests ([`hovered`]), and how the drawing commands name it
+//! ([`Picked::edge`]). One tool is in hand at a time, so they share the one hover.
+use serde_json::{Value, json};
+use solidcraft_engine::{
+    doc::drawing::dimension::EdgePick,
+    drawing_scene,
+    geom::{Seg2Geom, Vec2Geom},
+};
+use solidcraft_kernel::api::record::{Seg2, Vec2};
+use solidcraft_kernel::hlr::Source;
+use solidcraft_theme::Tokens;
+
+use crate::{SolveApp, drawing_sheet_page::OnScreen};
+
+/// How far the pointer moves on paper, in screen points, before what is under it is looked up again
+/// (and the Dimension tool's preview laid out again).
+pub(super) const RELAYOUT_PX: f64 = 1.0;
+
+/// What a click would pick where the pointer is, looked up once for each place the pointer rests:
+/// it is shaded before the click, as a sketch shades the curve under the pointer.
+pub(super) struct Hover {
+    sheet: u64,
+    revision: u64,
+    at: Vec2,
+    hit: Option<(u64, Picked)>,
+}
+
+/// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
+/// paper.
+#[derive(Clone, Debug)]
+pub(crate) struct Picked {
+    pub(super) body: String,
+    pub(super) of: Of,
+    pub(super) path: Vec<u64>,
+    pub(super) shape: Shape,
+    /// Its stroke on paper, as the view drew it when it was picked: the draft ends with the
+    /// revision, so it never outlives a moved view.
+    pub(super) stroke: Vec<Seg2>,
+}
+
+/// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
+/// their index among the body's edges or faces. A cylinder seen side on shows two outline lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Of {
+    Edge(usize),
+    Outline(usize),
+}
+
+/// What a picked edge is on paper, read from the stroke the view draws for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Shape {
+    /// A line from one end to the other.
+    Straight([Vec2; 2]),
+    /// A circle or an arc about its centre: drawn as arcs, or as short lines that all lie on one
+    /// circle.
+    Round(Vec2),
+    /// Neither: a spline, or an ellipse a tilted circle makes.
+    Other,
+}
+
+/// What a stroke drawn on paper is: one line (its pieces on one line, as hidden-line removal
+/// splits it), a circle or an arc, or something else.
+///
+/// An edge the kernel holds as a spline is drawn as short lines even where it lies on a circle on
+/// paper, such as where two fillets meet, seen along one fillet's axis (#25975). It is round here
+/// too when the kernel finds the ends of its lines on one circle, to a millionth of one more than
+/// the stroke's span, and none of the lines longer than the radius (`planar::lines_on_circle`): a few lines
+/// meeting at corners are no arc. The engine measures its radius when it bounds a cylinder the
+/// view looks along (`cylinder_edge_projection`) or keeps to the circle its ends and end
+/// directions give (`end_tangent_circle_projection`), and says why not otherwise. A stroke that
+/// keeps to a circle only more loosely, such as a variable fillet's end (#26625), is no circle
+/// here: a click on it asks the engine (the Dimension tool's `measured_round`).
+pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
+    let mut ends: Vec<Vec2> = Vec::new();
+    let mut centre = None;
+    for seg in path {
+        match *seg {
+            Seg2::Line { a, b } => ends.extend([a, b]),
+            Seg2::Arc { center, .. } => centre = Some(center),
+            _ => return Shape::Other,
+        }
+    }
+    if let Some(centre) = centre {
+        return if ends.is_empty() { Shape::Round(centre) } else { Shape::Other };
+    }
+    let (Some(first), Some(last)) = (ends.first().copied(), ends.last().copied()) else { return Shape::Other };
+    let len = first.dist(last);
+    let straight = (last - first).normalized().filter(|dir| ends.iter().all(|p| (*p - first).cross(*dir).abs() <= 1e-6 * len.max(1.0)));
+    let Some(dir) = straight else {
+        let lines: Vec<[[f64; 2]; 2]> = ends.as_chunks::<2>().0.iter().map(|[a, b]| [(*a).into(), (*b).into()]).collect();
+        return solidcraft_kernel::planar::lines_on_circle(&lines, 1e-6).map_or(Shape::Other, |(centre, _)| Shape::Round(centre.into()));
+    };
+    let along = |p: &Vec2| (*p - first).dot(dir);
+    let lo = ends.iter().copied().min_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(first);
+    let hi = ends.iter().copied().max_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(last);
+    Shape::Straight([lo, hi])
+}
+
+impl Picked {
+    fn index(&self) -> usize {
+        match self.of {
+            Of::Edge(index) | Of::Outline(index) => index,
+        }
+    }
+
+    /// The edge, or the outline's face: both are named by the body, the index and the path.
+    pub(crate) fn edge(&self) -> Value {
+        json!({"body": self.body, "index": self.index(), "path": self.path})
+    }
+
+    pub(super) fn centre(&self) -> Value {
+        json!({"centre": {"body": self.body, "index": self.index()}, "path": self.path})
+    }
+
+    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
+    /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
+    /// engine measures but no centre to measure from.
+    pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
+    }
+
+    pub(crate) fn is_outline(&self) -> bool {
+        matches!(self.of, Of::Outline(_))
+    }
+
+    /// Whether `other` is this pick again: the same edge, or the same outline line (a cylinder's two
+    /// outline lines share their face, so their strokes tell them apart).
+    pub(super) fn same(&self, other: &Picked) -> bool {
+        self.body == other.body && self.of == other.of && self.path == other.path && (!self.is_outline() || self.stroke == other.stroke)
+    }
+
+    /// One end of a straight edge as a corner: named by the edges of this body that meet there
+    /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
+    /// start point if no unique edge set names an end, or to the circle's centre when the edge is
+    /// a round edge seen edge-on (#25581).
+    pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
+            let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
+            return Some(json!({"edges": edges, "path": self.path}));
+        }
+        if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
+            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
+        }
+        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
+    }
+}
+
+/// The line under `point`, picked: on a drawn view, an edge of a body or the outline of its curved face.
+/// A click (`draw`) draws the sheet's views out of date first, so it picks what the model is now;
+/// a hover reads the sheet as it shows, so moving the pointer never draws a view on the window's
+/// thread.
+pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
+    let line = if draw { drawing_scene::line_at } else { drawing_scene::line_shown_at };
+    let Some(hit) = line(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
+    let of = match hit.source {
+        Source::Edge { edge, .. } => Of::Edge(edge),
+        Source::Silhouette { face } => Of::Outline(face),
+    };
+    Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path })))
+}
+
+/// Paints a picked edge's stroke, so the picks show.
+pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
+    let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
+    if let Shape::Straight([a, b]) = shape {
+        painter.line_segment([at.screen(a), at.screen(b)], stroke);
+        return;
+    }
+    for seg in path {
+        let line: Vec<egui::Pos2> = (0..=24).map(|i| at.screen(seg.point_at(f64::from(i) / 24.0))).collect();
+        painter.add(egui::Shape::line(line, stroke));
+    }
+}
+
+/// The edge a click at `point` would pick, kept while the pointer rests there. None when the tool
+/// picks nothing more (`more` false), where a click places what it picked instead.
+pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
+    if !more {
+        app.drawing_workspace.edge_hover = None;
+        return None;
+    }
+    let revision = app.session.revision;
+    let kept = app
+        .drawing_workspace
+        .edge_hover
+        .take()
+        .filter(|h| h.sheet == sheet && h.revision == revision && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX);
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, at: point, hit: pick(app, sheet, point, band, false).ok().flatten() });
+    let hit = hover.hit.clone();
+    app.drawing_workspace.edge_hover = Some(hover);
+    hit
+}
+
+/// Paper points per millimetre on screen.
+pub(super) fn at_scale(at: OnScreen) -> f64 {
+    at.screen(Vec2::new(1.0, 0.0)).x as f64 - at.screen(Vec2::ZERO).x as f64
+}
+
+/// What is shaded under the pointer, for tests: its shape on paper.
+#[cfg(test)]
+pub(crate) fn hovered_shape(app: &SolveApp) -> Option<Shape> {
+    app.drawing_workspace.edge_hover.as_ref().and_then(|h| h.hit.as_ref().map(|(_, picked)| picked.shape))
+}

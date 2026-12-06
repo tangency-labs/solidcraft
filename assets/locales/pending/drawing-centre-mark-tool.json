@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.drawing_panel.center_mark": "Center Mark",
+    "ui.drawing_centre_mark_tool.pick": "Click a circle or arc in a drawing view to mark its center.",
+    "ui.drawing_centre_mark_tool.not_round": "Pick a circle or arc."
+  },
+  "ar": {
+    "ui.drawing_panel.center_mark": "علامة المركز",
+    "ui.drawing_centre_mark_tool.pick": "انقر على دائرة أو قوس في مسقط لوضع علامة على مركزه.",
+    "ui.drawing_centre_mark_tool.not_round": "اختر دائرة أو قوسًا."
+  },
+  "de": {
+    "ui.drawing_panel.center_mark": "Mittelpunktmarkierung",
+    "ui.drawing_centre_mark_tool.pick": "Klicken Sie auf einen Kreis oder Bogen in einer Ansicht, um seinen Mittelpunkt zu markieren.",
+    "ui.drawing_centre_mark_tool.not_round": "Wählen Sie einen Kreis oder Bogen."
+  },
+  "he": {
+    "ui.drawing_panel.center_mark": "סימון מרכז",
+    "ui.drawing_centre_mark_tool.pick": "יש ללחוץ על עיגול או קשת במבט כדי לסמן את מרכזם.",
+    "ui.drawing_centre_mark_tool.not_round": "יש לבחור עיגול או קשת."
+  },
+  "ja": {
+    "ui.drawing_panel.center_mark": "中心マーク",
+    "ui.drawing_centre_mark_tool.pick": "図面ビューの円または円弧をクリックすると、その中心にマークを付けます。",
+    "ui.drawing_centre_mark_tool.not_round": "円または円弧を選択してください。"
+  },
+  "ko": {
+    "ui.drawing_panel.center_mark": "중심 표시",
+    "ui.drawing_centre_mark_tool.pick": "도면 뷰에서 원이나 호를 클릭하면 그 중심을 표시합니다.",
+    "ui.drawing_centre_mark_tool.not_round": "원이나 호를 선택하세요."
+  },
+  "vi": {
+    "ui.drawing_panel.center_mark": "Dấu tâm",
+    "ui.drawing_centre_mark_tool.pick": "Nhấp vào một đường tròn hoặc cung trong hình chiếu để đánh dấu tâm của nó.",
+    "ui.drawing_centre_mark_tool.not_round": "Hãy chọn một đường tròn hoặc cung."
+  },
+  "zh": {
+    "ui.drawing_panel.center_mark": "中心标记",
+    "ui.drawing_centre_mark_tool.pick": "单击视图中的圆或圆弧以标记其中心。",
+    "ui.drawing_centre_mark_tool.not_round": "请选择圆或圆弧。"
+  }
+}

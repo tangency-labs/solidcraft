@@ -20,8 +20,9 @@ use crate::drawing_view::{self, ShownSet, Unmeasured};
 use crate::params::bad;
 use crate::{Result, Session};
 
-// Paper millimetres, independent of view scale.
-const AUTO_OVERSHOOT_MM: f64 = 2.0;
+/// How far a centre mark reaches beyond its circle, on paper (millimetres, independent of view
+/// scale): automatic marks' and the Center Mark tool's.
+pub const CENTRE_MARK_OVERSHOOT_MM: f64 = 2.0;
 
 fn view_line_group(drawing: &Drawing, view: u64) -> LineGroup {
     drawing.resolve_view(view).map(|resolved| resolved.line_group.value).unwrap_or_else(|_| {
@@ -181,7 +182,7 @@ pub(super) fn groups(
                 .filter(|(_, dropped)| !**dropped)
                 .map(|(mark, _)| {
                     let centre = frame.to_paper(view.basis.to_world(mark.center)) + *at;
-                    let result = group(*id, centre, mark.radius * frame.scale().factor(), AUTO_OVERSHOOT_MM, view.line_group.value, iso);
+                    let result = group(*id, centre, mark.radius * frame.scale().factor(), CENTRE_MARK_OVERSHOOT_MM, view.line_group.value, iso);
                     automatic(*id, result.map_err(|e| e.to_string()))
                 })
                 .collect();

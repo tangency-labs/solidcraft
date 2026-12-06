@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.drawing_balloon.parts_list": "Parts list {number} · {sheet}",
+    "ui.drawing_balloon_tool.pick": "Click an edge of a part in a drawing view.",
+    "ui.drawing_balloon_tool.place": "Click the sheet to place the balloon.",
+    "ui.drawing_panel.balloon": "Balloon",
+    "ui.drawing_panel.number": "Number"
+  },
+  "ar": {
+    "ui.drawing_balloon.parts_list": "قائمة الأجزاء {number} · {sheet}",
+    "ui.drawing_balloon_tool.pick": "انقر على حافة جزء في المسقط.",
+    "ui.drawing_balloon_tool.place": "انقر على الورقة لوضع البالون.",
+    "ui.drawing_panel.balloon": "بالون",
+    "ui.drawing_panel.number": "الرقم"
+  },
+  "de": {
+    "ui.drawing_balloon.parts_list": "Stückliste {number} · {sheet}",
+    "ui.drawing_balloon_tool.pick": "Klicken Sie auf eine Kante eines Bauteils in der Ansicht.",
+    "ui.drawing_balloon_tool.place": "Klicken Sie auf das Blatt, um die Positionsnummer zu platzieren.",
+    "ui.drawing_panel.balloon": "Positionsnummer",
+    "ui.drawing_panel.number": "Nummer"
+  },
+  "he": {
+    "ui.drawing_balloon.parts_list": "רשימת חלקים {number} · {sheet}",
+    "ui.drawing_balloon_tool.pick": "לחצו על קצה של חלק בתצוגת השרטוט.",
+    "ui.drawing_balloon_tool.place": "לחצו על הגיליון כדי למקם את הבלון.",
+    "ui.drawing_panel.balloon": "בלון",
+    "ui.drawing_panel.number": "מספר"
+  },
+  "ja": {
+    "ui.drawing_balloon.parts_list": "部品表 {number} · {sheet}",
+    "ui.drawing_balloon_tool.pick": "図面ビューで部品のエッジをクリックします。",
+    "ui.drawing_balloon_tool.place": "シートをクリックしてバルーンを配置します。",
+    "ui.drawing_panel.balloon": "バルーン",
+    "ui.drawing_panel.number": "番号"
+  },
+  "ko": {
+    "ui.drawing_balloon.parts_list": "부품 목록 {number} · {sheet}",
+    "ui.drawing_balloon_tool.pick": "도면 뷰에서 부품의 모서리를 클릭하세요.",
+    "ui.drawing_balloon_tool.place": "시트를 클릭하여 풍선을 배치하세요.",
+    "ui.drawing_panel.balloon": "풍선",
+    "ui.drawing_panel.number": "번호"
+  },
+  "vi": {
+    "ui.drawing_balloon.parts_list": "Danh sách chi tiết {number} · {sheet}",
+    "ui.drawing_balloon_tool.pick": "Bấm vào một cạnh của chi tiết trong hình chiếu.",
+    "ui.drawing_balloon_tool.place": "Bấm vào tờ bản vẽ để đặt bóng chú thích.",
+    "ui.drawing_panel.balloon": "Bóng chú thích",
+    "ui.drawing_panel.number": "Số"
+  },
+  "zh": {
+    "ui.drawing_balloon.parts_list": "零件明细表 {number} · {sheet}",
+    "ui.drawing_balloon_tool.pick": "点击工程图视图中零件的边。",
+    "ui.drawing_balloon_tool.place": "点击图纸以放置序号气泡。",
+    "ui.drawing_panel.balloon": "序号气泡",
+    "ui.drawing_panel.number": "序号"
+  }
+}

@@ -386,6 +386,12 @@ pub(crate) fn line_under(app: &mut SolveApp, at: Pos2) -> Option<(u64, solidcraf
     drawing_scene::line_at(&mut app.session, sheet, point, band).ok().flatten().map(|hit| (hit.view, hit.body))
 }
 
+/// The sheet shown and the point on its paper under screen point `at`, as the page last drew it.
+pub(crate) fn paper_under(app: &SolveApp, at: Pos2) -> Option<(u64, Vec2)> {
+    let (sheet, on_screen) = app.drawing_workspace.page.drawn_at?;
+    Some((sheet, on_screen.paper(at)))
+}
+
 /// Fit Sheet: the sheet is framed again on the next frame.
 pub fn fit(app: &mut SolveApp) {
     app.drawing_workspace.page.fitted = None;
@@ -739,6 +745,28 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicks = crate::drawing_workspace::dimension::Clicks::of_frame(response.clicked(), response.double_clicked());
         crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, clicks);
     }
+    let placing_balloon = owns_tools && crate::drawing_workspace::placing_balloon(app);
+    if placing_balloon && let Some(point) = on_paper {
+        // As the Dimension tool's: the second click of a double-click is not one of the tool's.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::balloon::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
+    let placing_image = owns_tools && crate::drawing_workspace::placing_image(app);
+    if placing_image && let Some(point) = on_paper {
+        crate::drawing_workspace::insert_image::on_sheet(app, &placement_painter, at, sheet, point, response.clicked());
+    }
+    let placing_centre_mark = owns_tools && crate::drawing_workspace::placing_centre_mark(app);
+    if placing_centre_mark && let Some(point) = on_paper {
+        // One mark for a double-click, not one for each of its clicks.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::centre_mark::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
+    let placing_tag = owns_tools && crate::drawing_workspace::placing_revision_tag(app);
+    if placing_tag && let Some(point) = on_paper {
+        // One tag for a double-click, not one for each of its clicks.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::revision_tag::on_sheet(app, &placement_painter, at, point, sheet, clicked);
+    }
     // With the tool in hand a double-click on a placed dimension's text edits it where it is, as
     // the sketch's Dimension tool does, and the tool stays in hand; anywhere else it changes nothing.
     if response.double_clicked()
@@ -747,7 +775,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing = placing || placing_note || placing_dimension || gdt_clicks || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing
+        || placing_note
+        || placing_dimension
+        || placing_balloon
+        || placing_image
+        || placing_centre_mark
+        || placing_tag
+        || gdt_clicks
+        || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,
@@ -789,7 +825,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             ObjectKind::View => Some("view"),
             ObjectKind::Dimension => Some("dimension"),
             ObjectKind::Note => Some("note"),
+            ObjectKind::Balloon => Some("balloon"),
             ObjectKind::PartsList => Some("parts_list"),
+            ObjectKind::RevisionTag => Some("revision_tag"),
             ObjectKind::FeatureFrame => Some("feature_frame"),
             ObjectKind::DatumFeature => Some("datum_feature"),
             _ => None,

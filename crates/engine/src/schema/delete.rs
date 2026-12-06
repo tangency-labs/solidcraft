@@ -246,6 +246,10 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: the ids of the manual centre lines that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centre_lines: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the revision tags that went. A tag sits on its sheet, so only
+    /// those asked for go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
     /// A drawing's delete: the ids of the placed symbols that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_symbols: Option<Vec<String>>,
