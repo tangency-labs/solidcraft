@@ -11966,7 +11966,6 @@ fn a_walk_maps_the_timeline_once_however_many_features_read_bodies() {
     assert_eq!(few, many, "the timeline was mapped {few} times for 4 cuts, {many} for 24");
 }
 
-
 /// A hole drilled at a position reads only the bodies near its axis line: an edit of a body far
 /// from it does not drill it again, while moving that body onto the axis does, and both give what
 /// a cold evaluation gives. With its position's face name stored (as the command stores it) too.
