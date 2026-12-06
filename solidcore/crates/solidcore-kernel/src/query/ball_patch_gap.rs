@@ -152,8 +152,8 @@ fn power(a: &[Ivl], e: usize) -> Option<Poly> {
 fn halve(pts: &[[Ivl; 4]]) -> (Vec<[Ivl; 4]>, Vec<[Ivl; 4]>) {
     let half = Ivl::from(0.5);
     let mut row = pts.to_vec();
-    let mut left = Vec::with_capacity(pts.len());
-    let mut right = Vec::with_capacity(pts.len());
+    let mut left = Vec::new();
+    let mut right = Vec::new();
     while let (Some(&first), Some(&last)) = (row.first(), row.last()) {
         left.push(first);
         right.push(last);
@@ -180,9 +180,9 @@ fn halve(pts: &[[Ivl; 4]]) -> (Vec<[Ivl; 4]>, Vec<[Ivl; 4]>) {
 fn interpolate(nodes: &[f64], values: &[f64]) -> Option<Vec<f64>> {
     let n = nodes.len();
     let r = n.checked_sub(1)?;
-    let mut m: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut m: Vec<Vec<f64>> = Vec::new();
     for (&s, &y) in nodes.iter().zip(values) {
-        let mut row = Vec::with_capacity(n + 1);
+        let mut row = Vec::new();
         for j in 0..=r {
             row.push(binomial(r, j)? * det::powi(s, j as i32) * det::powi(1.0 - s, (r - j) as i32));
         }
@@ -302,7 +302,7 @@ fn piece_bound(patch: &Patch<'_>, piece: &[[Ivl; 4]], cu: &[f64], cv: &[f64]) ->
         })
         .collect();
     let (hw, xw) = (h.get(3)?, x.get(3)?);
-    let mut g: Vec<Poly> = Vec::with_capacity(3);
+    let mut g: Vec<Poly> = Vec::new();
     for dim in 0..3 {
         let left = product(x.get(dim)?, hw)?;
         let right = product(h.get(dim)?, xw)?;
@@ -480,7 +480,7 @@ fn stored_curve(c: &BSplineCurve) -> Option<NurbsCurve> {
     if p < 1 || u.len() != n + p + 1 {
         return None;
     }
-    let mut pw = Vec::with_capacity(4 * n);
+    let mut pw = Vec::new();
     for cp in cpts {
         let w = if cp.w == NOW { 1.0 } else { cp.w };
         let z = if cp.z == NOZ { 0.0 } else { cp.z };
@@ -591,7 +591,7 @@ pub fn ball_patch_gap_bound(
         if !(a < hi && lo < b) {
             continue;
         }
-        let mut points = Vec::with_capacity(cn.p + 1);
+        let mut points = Vec::new();
         for i in 0..=cn.p {
             let at = j * cn.p + i;
             let Some(s) = cn.pw.get(4 * at..4 * at + 4) else {
@@ -619,7 +619,7 @@ pub fn ball_patch_gap_bound(
         pieces += 1;
         let [ta, tb] = piece.range;
         // the witness: the nearest points at the nodes, a polynomial through them
-        let mut uvs: Vec<Point2> = Vec::with_capacity(nodes.len());
+        let mut uvs: Vec<Point2> = Vec::new();
         let mut guess = None;
         let mut found = true;
         for &s in &nodes {
