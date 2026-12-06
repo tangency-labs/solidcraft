@@ -332,6 +332,11 @@ pub(crate) fn placed(
             read = resolve(&dimension)?;
         }
     }
+    if let Some(resolved) = read.first()
+        && let Err(why) = super::drawing_break::check_dimension_anchors(record, &dimension, resolved, cmd)
+    {
+        return Ok(Err(Refused::NotDrawn(why)));
+    }
     if new.offset_mm.is_none()
         && let DimensionKind::Linear { direction, .. }
         | DimensionKind::Length { direction, .. }
@@ -397,10 +402,14 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         let read = crate::drawing_view::ViewSessions::new(s)
             .read_on(copy, &[(id, view)], solidcraft_doc::Document::resolve_dimensions)
             .map_err(|e| bad(REPAIR, e.to_string()))?;
-        match read.first().map(|r| &r.status) {
-            Some(Status::Unmeasurable(why)) => Err(bad(REPAIR, why.clone())),
-            _ => Ok(()),
+        if let Some(resolved) = read.first() {
+            if let Status::Unmeasurable(why) = &resolved.status {
+                return Err(bad(REPAIR, why.clone()));
+            }
+            let dimension = copy.dimension(id).ok_or_else(unknown)?;
+            super::drawing_break::check_dimension_anchors(copy, dimension, resolved, REPAIR)?;
         }
+        Ok(())
     })?;
     answer(s, REPAIR, id)
 }
@@ -539,7 +548,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     // dimension, where its view draws its parts (#13048); a drag places the dimension as the rest of
     // the edit leaves it.
     let mut placed = None;
-    if targets.is_some() || drag.is_some() {
+    let drawing = s.drawing(EDIT)?;
+    let view = drawing.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?.view;
+    let broken = drawing.view(view).is_some_and(|view| view.breaks.is_some());
+    if targets.is_some() || drag.is_some() || broken {
         let mut staged = Drawing::clone(s.drawing(EDIT)?);
         change(&mut staged, id, set, targets.clone(), None)?;
         if targets.is_some() {
@@ -550,6 +562,17 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                 .map_err(|e| bad(EDIT, e.to_string()))?;
             if let Some(Status::Unmeasurable(why)) = read.first().map(|r| &r.status) {
                 return Err(bad(EDIT, why.clone()));
+            }
+        }
+        // Baseline/ordinate targets are unsupported on broken views. Keep their existing
+        // validation separate from the exact anchor check for a broken linear dimension.
+        if broken {
+            let dimension = staged.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
+            let read = crate::drawing_view::ViewSessions::new(s)
+                .read_on(&staged, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+                .map_err(|e| bad(EDIT, e.to_string()))?;
+            if let Some(resolved) = read.first() {
+                super::drawing_break::check_dimension_anchors(&staged, dimension, resolved, EDIT)?;
             }
         }
         if let Some(drag) = drag {

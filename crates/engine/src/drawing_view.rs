@@ -1271,6 +1271,23 @@ pub fn flat_measured(flat: &Result<Flat>) -> std::result::Result<(Extents, Aabb2
 /// A view drawing as `view` does on its sheet, from what [`measure`] and [`shows`] said of it, with the
 /// model's middle on `centre`; with nothing to measure, the placeholder.
 pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2), Unmeasured>, centre: Vec2, cmd: &str) -> Result<OnSheet> {
+    let (mut placed, frame) = unbroken_placement(view, measured, centre, cmd)?;
+    if placed.unmeasured.is_none()
+        && let Some(breaks) = &view.breaks
+    {
+        let map = breaks.map(view.scale.value).map_err(|e| bad(cmd, e.to_string()))?;
+        placed.boundary = solidcraft_feature_drawing::view_break::boundary(&frame, &map, placed.boundary).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    Ok(placed)
+}
+
+/// The original view on the sheet, before a saved break is applied to its contents.
+pub(crate) fn unbroken_placement(
+    view: &ResolvedView,
+    measured: std::result::Result<(Extents, Aabb2), Unmeasured>,
+    centre: Vec2,
+    cmd: &str,
+) -> Result<(OnSheet, ViewFrame)> {
     let scale = view.scale.value;
     let (extents, shows, unmeasured) = match measured {
         Ok((extents, shows)) => (extents, shows, None),
@@ -1283,14 +1300,8 @@ pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2
     // A detail view's boundary is its region's: it shows nothing past it.
     let shows = view.detail.map_or(shows, |region| region.shape().bounds());
     let frame = view_frame(view, &extents.model, centre, cmd)?;
-    let mut boundary = frame.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
-    if unmeasured.is_none()
-        && let Some(breaks) = &view.breaks
-    {
-        let map = breaks.map(scale).map_err(|e| bad(cmd, e.to_string()))?;
-        boundary = solidcraft_feature_drawing::view_break::boundary(&frame, &map, boundary).map_err(|e| bad(cmd, e.to_string()))?;
-    }
-    Ok(OnSheet { boundary, extents, unmeasured })
+    let boundary = frame.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok((OnSheet { boundary, extents, unmeasured }, frame))
 }
 
 /// Each of `views` of `drawing` (one of `s`'s design's) whose boundary leaves its sheet's drawing

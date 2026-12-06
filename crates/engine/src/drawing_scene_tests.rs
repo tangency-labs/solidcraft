@@ -10153,6 +10153,33 @@ fn a_saved_break_shortens_the_real_scene_and_svg_without_changing_other_views() 
 }
 
 #[test]
+fn a_failed_saved_break_keeps_the_rebuilt_view_selectable_to_clear_it() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let view = ids::encode(front);
+    let angle = -std::f64::consts::FRAC_PI_2;
+    run(&mut s, "drawing.view.break", json!({"view":view,"angle_rad":angle,"breaks":[{"start":30,"end":70,"gap_mm":5}]}));
+    assert_eq!(settled(&mut s, sheet).views.iter().find(|state| state.view == front).unwrap().status, Status::Drawn);
+
+    // The rebuilt block spans x=40..60, wholly inside the saved band. At 1:2 its
+    // unbroken 20 x 20 front projection spans 10 x 10 mm around (150, 150) on paper.
+    let block = s.doc.features[0].id;
+    in_the_model(&mut s, "timeline.edit", json!({"feature":block.to_string(),"set":{"corner":[40,0,0],"length":20}}));
+    let failed = settled(&mut s, sheet);
+    let state = failed.views.iter().find(|state| state.view == front).unwrap();
+    assert!(matches!(&state.status, Status::Failed(why) if why.contains("remove the whole view")), "{:?}", state.status);
+    assert!(!failed.scene.groups.iter().any(|g| g.object == front && g.kind == ObjectKind::View));
+    let object = failed.objects.iter().find(|o| o.object == front).unwrap();
+    let bounds = object.boundary_mm.unwrap();
+    assert!((bounds.min - Vec2::new(145.0, 145.0)).len() < 1e-8 && (bounds.max - Vec2::new(155.0, 155.0)).len() < 1e-8, "{bounds:?}");
+    let pick = run(&mut s, "drawing.scene.hit", json!({"sheet":ids::encode(sheet),"point_mm":[150,150],"band_mm":0}));
+    assert_eq!(pick["hit"]["object"], view);
+    run(&mut s, "drawing.view.break", json!({"view":pick["hit"]["object"],"angle_rad":angle,"breaks":[]}));
+    let restored = settled(&mut s, sheet);
+    assert_eq!(restored.views.iter().find(|state| state.view == front).unwrap().status, Status::Drawn);
+    assert!(restored.scene.groups.iter().any(|g| g.object == front && g.kind == ObjectKind::View && !g.items.is_empty()));
+}
+
+#[test]
 fn changing_and_clearing_breaks_invalidates_only_the_affected_view_cache() {
     let (mut s, sheet, [front, top]) = front_and_top();
     let before = settled(&mut s, sheet);

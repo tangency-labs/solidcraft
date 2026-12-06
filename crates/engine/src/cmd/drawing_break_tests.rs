@@ -169,3 +169,90 @@ fn overlays_and_breaks_are_refused_atomically_in_both_editing_orders() {
     let why = crate::drawing_scene::validate_broken_view(&s, &candidate, id).unwrap_err().to_string();
     assert!(why.contains("overlays on a broken view"), "{why}");
 }
+
+/// A real 70 mm ledge on a fused 200 mm rail: both cut lines cross one ordinary profile.
+fn stepped_break_rail() -> (crate::Session, serde_json::Value) {
+    let mut s = crate::Session::default();
+    s.execute("solid.box", &json!({"length":70,"width":20,"height":10,"body_name":"Short"})).unwrap();
+    s.execute("solid.box", &json!({"length":130,"width":20,"height":6,"corner":[70,0,0],"operation":"join","targets":["Short"]})).unwrap();
+    s.execute("drawing.create", &json!({})).unwrap();
+    let view = s.execute("drawing.view.base", &json!({"sheet":"Sheet 1","view":"front","scale":"1:2"})).unwrap()["view"].clone();
+    (s, view)
+}
+
+fn ledge_dimension(view: &serde_json::Value) -> serde_json::Value {
+    json!({"view":view,"kind":{"linear":{"a":[0,0,10],"b":[70,0,10],"direction":"horizontal"}}})
+}
+
+fn cut_ledge(view: &serde_json::Value) -> serde_json::Value {
+    json!({"view":view,"angle_rad":-std::f64::consts::FRAC_PI_2,"breaks":[{"start":40,"end":80,"gap_mm":5}]})
+}
+
+#[test]
+fn saving_a_break_refuses_to_remove_an_existing_dimension_anchor() {
+    let (mut s, view) = stepped_break_rail();
+    let dimension = s.execute("drawing.dimension.add", &ledge_dimension(&view)).unwrap()["dimension"].clone();
+    let inspect = json!({"dimension":dimension});
+    let measured = s.execute("drawing.dimension.inspect", &inspect).unwrap();
+    assert_eq!(measured["text"], "70.00");
+    assert!(measured["layout"].is_object(), "{measured}");
+    let (before, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+    let why = s.execute(super::SAVE, &cut_ledge(&view)).unwrap_err().to_string();
+    assert!(why.contains("anchor inside a removed break span"), "{why}");
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert_eq!((s.undo.len(), s.revision), (undo, revision));
+    assert_eq!(s.execute("drawing.dimension.inspect", &inspect).unwrap()["layout"], measured["layout"]);
+    // Cutting beyond the ledge retains both anchors, so the same dimension keeps its layout.
+    s.execute(super::SAVE, &json!({"view":view,"angle_rad":-std::f64::consts::FRAC_PI_2,"breaks":[{"start":85,"end":140,"gap_mm":5}]})).unwrap();
+    let measured = s.execute("drawing.dimension.inspect", &inspect).unwrap();
+    assert_eq!(measured["text"], "70.00");
+    assert!(measured["layout"].is_object(), "{measured}");
+}
+
+#[test]
+fn dimensions_added_or_edited_on_broken_views_keep_their_anchors() {
+    let (mut s, view) = stepped_break_rail();
+    s.execute(super::SAVE, &cut_ledge(&view)).unwrap();
+    let (before, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+    for dry_run in [false, true] {
+        let mut add = ledge_dimension(&view);
+        add["dry_run"] = json!(dry_run);
+        let why = s.execute("drawing.dimension.add", &add).unwrap_err().to_string();
+        assert!(why.contains("anchor inside a removed break span"), "{why}");
+        assert_eq!(s.drawing("test").unwrap(), &before);
+        assert_eq!((s.undo.len(), s.revision), (undo, revision));
+    }
+    let dimension = s
+        .execute("drawing.dimension.add", &json!({"view":view,"kind":{"linear":{"a":[0,0,0],"b":[200,0,0],"direction":"horizontal"}}}))
+        .unwrap()["dimension"]
+        .clone();
+    s.execute("drawing.dimension.edit", &json!({"dimension":dimension,"set":{"decimals":1,"offset_mm":-12}})).unwrap();
+    let measured = s.execute("drawing.dimension.inspect", &json!({"dimension":dimension})).unwrap();
+    assert_eq!(measured["value"], 200.0);
+    assert_eq!(measured["text"], "200.0");
+    assert!(measured["layout"].is_object(), "{measured}");
+}
+
+/// Older versions could save this combination. Editing it must explain the missing anchor,
+/// rather than report success for a dimension that remains absent from the drawing.
+#[test]
+fn editing_a_legacy_hidden_dimension_refuses_atomically() {
+    let (mut s, view) = stepped_break_rail();
+    let dimension = s.execute("drawing.dimension.add", &ledge_dimension(&view)).unwrap()["dimension"].clone();
+    let view = solidcraft_doc::ids::decode(view.as_str().unwrap()).unwrap();
+    s.edit_drawing("test", |drawing| {
+        let record = drawing.views.iter_mut().find(|record| record.id == view).unwrap();
+        std::sync::Arc::make_mut(record).breaks = Some(solidcraft_doc::drawing::view::ViewBreaks {
+            line_angle: -std::f64::consts::FRAC_PI_2,
+            shortening_axis: [1.0, 0.0],
+            bands: vec![solidcraft_geom::drawing_break::Band { start: 40.0, end: 80.0, gap_mm: 5.0 }],
+        });
+        Ok(())
+    })
+    .unwrap();
+    let (before, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+    let why = s.execute("drawing.dimension.edit", &json!({"dimension":dimension,"set":{"decimals":1}})).unwrap_err().to_string();
+    assert!(why.contains("anchor inside a removed break span"), "{why}");
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert_eq!((s.undo.len(), s.revision), (undo, revision));
+}

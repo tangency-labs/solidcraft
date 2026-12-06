@@ -1453,7 +1453,10 @@ fn draw(
         (set, extents, around)
     });
     let placing = measured.as_ref().map(|(_, extents, around)| (*extents, *around)).map_err(|why| *why);
-    let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
+    // Keep the original bounds for picking if a saved break no longer fits the rebuilt model.
+    // A successful cut replaces this boundary with the shortened one below.
+    let placement = crate::drawing_view::unbroken_placement(view, placing, Vec2::ZERO, CMD);
+    let boundary = placement.as_ref().ok().map(|(placed, _)| placed.boundary);
     // A section view also says which of its parts it draws uncut, and a view which overlays it leaves out.
     let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
     // An offset section also says when it closed a step of its line.
@@ -1485,7 +1488,7 @@ fn draw(
         return none(Status::Failed(why.into()));
     }
     // Its reference parts draw too, around what the extents measure.
-    let (set, extents, around) = match measured {
+    let (set, _, around) = match measured {
         Ok(measured) => measured,
         Err(why) => return none(Status::Placeholder(why)),
     };
@@ -1506,8 +1509,8 @@ fn draw(
     let reference_hides_model = view.reference_hides_model.value;
     let (hidden, reference_hidden) = (view.visual_style.value.draws_hidden(), view.reference_style.value.draws_hidden());
     let request = LineRequest { shows: around, hidden, reference_hidden, reference_hides_model, tangent_edges, chord_mm };
-    let frame = match crate::drawing_view::view_frame(view, &extents.model, Vec2::ZERO, CMD) {
-        Ok(frame) => frame,
+    let frame = match placement {
+        Ok((_, frame)) => frame,
         Err(e) => return none(Status::Failed(reason(e))),
     };
     // An overlay's lines are its visible ones, each from the session its position draws from.

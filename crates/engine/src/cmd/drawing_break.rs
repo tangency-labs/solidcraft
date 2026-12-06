@@ -1,9 +1,11 @@
 //! Preview view breaks on supplied lines or save them on an open drawing's view.
 use serde_json::Value;
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::dimension::{Dimension, Resolved};
 use solidcraft_doc::drawing::view::ViewBreaks;
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
-use solidcraft_geom::drawing_view::Scale;
+use solidcraft_geom::drawing_view::{Scale, ViewFrame};
 use solidcraft_kernel::api::record::Vec2;
 
 use super::CommandSpec;
@@ -30,7 +32,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(SAVE, "Break View", save)
         .begins_edit()
         .in_drawing()
-        .doc_only()
         .at("DRAWING LAYOUT", "VIEWS")
         .icon("drawing_view_break")
         .contract(&SAVE_CONTRACT)
@@ -68,6 +69,7 @@ fn set_breaks(s: &mut Session, value: &Value) -> Result<Value> {
         if count > 0 {
             candidate.validate().map_err(|e| bad(SAVE, e.to_string()))?;
             crate::drawing_scene::validate_broken_view(s, &candidate, id)?;
+            check_view_dimension_anchors(s, &candidate, id)?;
         }
         s.edit_drawing(SAVE, |drawing| {
             *drawing = candidate;
@@ -75,6 +77,56 @@ fn set_breaks(s: &mut Session, value: &Value) -> Result<Value> {
         })?;
     }
     serde_json::to_value(ViewBreakResult { view: ids::encode(id), count, shortening_mm }).map_err(|e| bad(SAVE, e.to_string()))
+}
+
+/// A cut must leave each resolved dimension anchor somewhere its extension line can attach.
+/// Read all of this view's dimensions together, in the same model state the view draws.
+fn check_view_dimension_anchors(s: &Session, drawing: &Drawing, view: u64) -> Result<()> {
+    let dimensions: Vec<_> = drawing.dimensions.iter().filter(|dimension| dimension.view == view).collect();
+    if dimensions.is_empty() {
+        return Ok(());
+    }
+    let wanted: Vec<_> = dimensions.iter().map(|dimension| (dimension.id, dimension.view)).collect();
+    let read = crate::drawing_view::ViewSessions::new(s)
+        .read_on(drawing, &wanted, solidcraft_doc::Document::resolve_dimensions)
+        .map_err(|why| bad(SAVE, why.to_string()))?;
+    if read.len() != dimensions.len() {
+        return Err(bad(SAVE, "not every dimension on the view could be read"));
+    }
+    let Some((frame, map)) = dimension_anchor_frame(drawing, view, SAVE)? else { return Ok(()) };
+    for (dimension, resolved) in dimensions.into_iter().zip(&read) {
+        check_anchors(dimension, resolved, &frame, &map, SAVE)?;
+    }
+    Ok(())
+}
+
+/// The renderer's anchor rule, without projection or font work: centring the temporary frame at
+/// the plane's origin changes no band membership. Lost dimensions have no resolved anchors.
+pub(super) fn check_dimension_anchors(drawing: &Drawing, dimension: &Dimension, resolved: &Resolved, cmd: &str) -> Result<()> {
+    let Some((frame, map)) = dimension_anchor_frame(drawing, dimension.view, cmd)? else { return Ok(()) };
+    check_anchors(dimension, resolved, &frame, &map, cmd)
+}
+
+fn dimension_anchor_frame(drawing: &Drawing, id: u64, cmd: &str) -> Result<Option<(ViewFrame, BreakMap)>> {
+    let record = drawing.view(id).ok_or_else(|| bad(cmd, "the dimension's view is missing"))?;
+    if record.breaks.is_none() {
+        return Ok(None);
+    }
+    let view = drawing.resolve_view(id).map_err(|why| bad(cmd, why.to_string()))?;
+    let Some(map) = record.break_map(view.scale.value).map_err(|why| bad(cmd, why.to_string()))? else { return Ok(None) };
+    let frame = ViewFrame::new(view.drawn(), view.scale.value, Vec2::ZERO, Vec2::ZERO).map_err(|why| bad(cmd, why.to_string()))?;
+    Ok(Some((frame, map)))
+}
+
+fn check_anchors(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame, map: &BreakMap, cmd: &str) -> Result<()> {
+    for point in &resolved.points {
+        let retained =
+            solidcraft_feature_drawing::view_break::paper_point(frame, map, frame.to_paper(*point)).map_err(|why| bad(cmd, why.to_string()))?;
+        if retained.is_none() {
+            return Err(bad(cmd, format!("dimension {} has an anchor inside a removed break span", ids::encode(dimension.id))));
+        }
+    }
+    Ok(())
 }
 
 fn run(session: &mut Session, value: &Value) -> Result<Value> {
