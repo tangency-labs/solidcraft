@@ -528,7 +528,6 @@ pub use route::chamfer_sides_carrying_face;
 pub use route::curves;
 pub use route::cylinder;
 pub use route::draft;
-pub use route::dxf;
 pub use route::extrude;
 pub use route::extrude_planar_regions;
 pub use route::extrude_tapered;

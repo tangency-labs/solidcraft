@@ -5,20 +5,20 @@
 //! ship, is `crates/kernel-solidcore`, and the other kernels compiled in reach the app through the
 //! kernel interface (`crates/kernel-api`) and the router's registration (`held_kernel`).
 //!
-//! Every other item is the adapter's, re-exported under the same path it always had (§12, step 10:
-//! the split moved the code and changed no caller). The router's own parts live here, and an item
-//! defined here shadows the adapter's of the same name: [`held_kernel`], the registration of the
-//! kernels compiled in; [`which`], the kernel that runs each operation; and the families whose
-//! dispatch moved up ([`developables`], [`hatch`], [`nets`], [`planar`], [`probe`], [`runtime`], [`sections`],
-//! [`tessellate`], [`threads`]),
-//! each calling a kernel's adapter through the kernel interface. The rest of the router's dispatch
-//! moves up family by family.
+//! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled
+//! in; [`which`], the kernel that runs each operation; and the families whose dispatch moved up
+//! ([`developables`], [`dxf`], [`hatch`], [`nets`], [`planar`], [`probe`], [`runtime`],
+//! [`sections`], [`tessellate`], [`threads`]), each calling a kernel's adapter through the kernel
+//! interface. Every other item is still the adapter's, re-exported under the path it always had
+//! (§12, step 10: the split moved the code and changed no caller); an item defined here shadows
+//! the adapter's of the same name. The rest of the dispatch moves up family by family.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub use solidcraft_kernel_solidcore::*;
 
 pub mod developables;
+pub mod dxf;
 pub mod hatch;
 pub mod held_kernel;
 pub mod nets;
