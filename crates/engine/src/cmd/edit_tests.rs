@@ -422,7 +422,8 @@ fn a_redefined_fillet_keeps_its_refusal_and_its_result() {
     assert!(err.error_code().is_some(), "the refusal keeps the kernel call's code: {err:?}");
     assert!(err.largest_fit().is_some(), "the refusal names the largest radius that fits: {err}");
     assert_eq!(*s.doc, before, "a refused edit changes nothing");
-    let reply = run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 5}}));
+    let reply =
+        run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 5}}));
     assert!(reply["warning"].is_null(), "{reply}");
     assert_eq!(s.doc.next_id, before.next_id, "temporary definitions must not consume feature ids");
     let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();

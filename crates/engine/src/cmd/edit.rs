@@ -4511,6 +4511,22 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // New optional inputs need model parameter names, while existing dimensions keep theirs.
     trial.doc_mut().name_feature_inputs(id);
     super::extrude_component::apply(&mut trial, id, &ownership, left_frame, cmd)?;
+    if blend {
+        // The blend first, alone, as its constructor's build was: a refused edit returns before
+        // the features after it are built for nothing.
+        let marker = trial.doc.marker;
+        let place = trial.doc.feature_index(id).map(|index| index.saturating_add(1));
+        if let Some(place) = place.filter(|&place| marker.is_none_or(|marker| marker > place)) {
+            trial.doc_mut().marker = Some(place);
+            trial.refresh();
+            trial.doc_mut().marker = marker;
+            if let Some(res) = trial.model.result(id)
+                && let Some(e) = res.error.clone()
+            {
+                return Err(EngineError::of_feature(res, e));
+            }
+        }
+    }
     trial.refresh();
     if let Some(res) = trial.model.result(id)
         && let Some(e) = res.error.clone()
