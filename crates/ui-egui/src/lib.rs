@@ -6663,6 +6663,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "view.shots_strip",
 ];
 
-/// Command id prefixes `SolveApp::start` handles as a group (Settings profiles open Preferences
+/// Command id prefixes `SolveApp::start` handles as a group (pipe route commands open the Pipe
+/// Routes window, Settings profiles open Preferences
 /// on their page), so command search lists their commands too (#9734).
-const STARTED_BY_PREFIX: &[&str] = &["settings.profile."];
+const STARTED_BY_PREFIX: &[&str] = &["pipe_route.", "settings.profile."];
