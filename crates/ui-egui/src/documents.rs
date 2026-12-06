@@ -2510,25 +2510,22 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
     })
 }
 
-/// Whether two open tab sessions/contexts directly reference each other via linked components or
-/// active Edit in Place.
-fn tabs_directly_linked(
-    a_sess: &Session,
-    a_eip: Option<&crate::edit_in_place::PartContext>,
-    b_sess: &Session,
-    b_eip: Option<&crate::edit_in_place::PartContext>,
+/// Whether `parent` directly references `child` via a linked component or active Edit in Place.
+fn tab_uses_tab(
+    parent_sess: &Session,
+    parent_eip: Option<&crate::edit_in_place::PartContext>,
+    child_sess: &Session,
+    child_eip: Option<&crate::edit_in_place::PartContext>,
 ) -> bool {
-    let a_uses_b = b_sess.path.as_deref().is_some_and(|p| solidcraft_engine::session_uses_file(a_sess, p));
-    let b_uses_a = a_sess.path.as_deref().is_some_and(|p| solidcraft_engine::session_uses_file(b_sess, p));
-    let eip_links = |ctx: &crate::edit_in_place::PartContext, other: &Session| {
-        other.path.as_deref().is_some_and(|p| same_path(&ctx.assembly, p) || same_path(&ctx.part, p))
-    };
-    a_uses_b || b_uses_a || a_eip.is_some_and(|c| eip_links(c, b_sess)) || b_eip.is_some_and(|c| eip_links(c, a_sess))
+    let uses_file = child_sess.path.as_deref().is_some_and(|p| solidcraft_engine::session_uses_file(parent_sess, p));
+    let parent_eip_targets_child = parent_eip.is_some_and(|c| child_sess.path.as_deref().is_some_and(|p| same_path(&c.part, p)));
+    let child_eip_from_parent = child_eip.is_some_and(|c| parent_sess.path.as_deref().is_some_and(|p| same_path(&c.assembly, p)));
+    uses_file || parent_eip_targets_child || child_eip_from_parent
 }
 
 /// Check whether mutating `target_tab` (by tab id `0` / active or a background `slot.tab`) conflicts
-/// with an active sketch, Edit in Place, dialog/tool, or active Assistant turn on a linked peer
-/// open tab in the same assembly hierarchy.
+/// with an active sketch, Edit in Place, dialog/tool, or active Assistant turn on an open ancestor
+/// or descendant tab in the same assembly hierarchy.
 pub(crate) fn linked_hierarchy_reserved(
     app: &SolveApp,
     target_tab: u64,
@@ -2551,24 +2548,35 @@ pub(crate) fn linked_hierarchy_reserved(
             app.docs.slot(i).and_then(|s| s.edit_in_place.as_ref())
         }
     };
-    let mut visited = vec![false; sessions.len()];
+    // Follow directed parent -> child links separately downward (descendants) and upward
+    // (ancestors) so sibling assemblies that merely share a common linked part or parent
+    // assembly do not falsely reserve one another.
+    let mut descendants = vec![false; sessions.len()];
     let mut queue = std::collections::VecDeque::new();
-    visited[target_idx] = true;
+    descendants[target_idx] = true;
     queue.push_back(target_idx);
     while let Some(cur) = queue.pop_front() {
         for next in 0..sessions.len() {
-            if visited[next] {
-                continue;
+            if !descendants[next] && tab_uses_tab(sessions[cur], eip_of(cur), sessions[next], eip_of(next)) {
+                descendants[next] = true;
+                queue.push_back(next);
             }
-            if tabs_directly_linked(sessions[cur], eip_of(cur), sessions[next], eip_of(next)) {
-                visited[next] = true;
+        }
+    }
+    let mut ancestors = vec![false; sessions.len()];
+    ancestors[target_idx] = true;
+    queue.push_back(target_idx);
+    while let Some(cur) = queue.pop_front() {
+        for next in 0..sessions.len() {
+            if !ancestors[next] && tab_uses_tab(sessions[next], eip_of(next), sessions[cur], eip_of(cur)) {
+                ancestors[next] = true;
                 queue.push_back(next);
             }
         }
     }
     let active_turn = app.agent_chat.active_turn();
-    for (idx, is_linked) in visited.into_iter().enumerate() {
-        if !is_linked || idx == target_idx {
+    for idx in 0..sessions.len() {
+        if idx == target_idx || (!descendants[idx] && !ancestors[idx]) {
             continue;
         }
         let name = tab_name(app, sessions[idx]);
