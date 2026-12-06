@@ -1,4 +1,4 @@
-//! Measured first-through point/spot witness in the registered tiled engine.
+//! Bounded point/spot witnesses in the registered tiled engine.
 use serde_json::json;
 use solidcraft_geom::{Aabb3, Mesh, MeshGeom, Vec3Geom};
 use solidcraft_gpu::wavefront::{self, CurvedContactPair, RoughBondConductor};
@@ -383,12 +383,18 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
         .map(|_| serde_json::from_value::<[f64; 3]>(probe["scout"].clone()))
         .transpose()?
         .map(|[x, y, z]| Vec3::new(x, y, z));
-    let host = wavefront::tiled_delta_mesh_receivers_host(
+    let host_builder = match probe.get("distinct_facet_pairs").and_then(|v| v.as_bool()) {
+        Some(true) => wavefront::tiled_delta_mesh_distinct_host,
+        _ if probe.get("distinct_facet_pairs").is_none_or(|v| v.is_boolean()) =>
+            wavefront::tiled_delta_mesh_receivers_host,
+        _ => return Err("distinct_facet_pairs must be a boolean".into()),
+    };
+    let host = host_builder(
         receiver_names.clone(),
         Some(pair.clone()),
         scout,
     )?;
-    let reverse_host = wavefront::tiled_delta_mesh_receivers_host(
+    let reverse_host = host_builder(
         receiver_names.into_iter().rev().collect(),
         Some(pair),
         scout,
@@ -420,13 +426,17 @@ fn run_retained(out: &Path, args: &[std::ffi::OsString]) -> R<()> {
     Ok(())
 }
 
-// A U-shaped closed shell with two tilted prongs. The bridge is
+// A closed shell with two tilted prongs and an optional central prong. The bridge is
 // outside the receiver/light paths but keeps one connected manifold.
-fn spotlight_wedges(receiver: Vec3, emitter: Vec3, ior: f64, reverse: bool) -> R<ProductScene> {
-    let xs = [-1.39f64, -0.61, 0.61, 1.39];
+fn spotlight_wedges(receiver: Vec3, emitter: Vec3, ior: f64, reverse: bool, third: bool) -> R<ProductScene> {
+    let xs: &[f64] = if third {
+        &[-1.39, -0.61, -0.39, 0.39, 0.61, 1.39]
+    } else {
+        &[-1.39, -0.61, 0.61, 1.39]
+    };
     let ys = [-0.43, 0.51, 1.5];
     let z = |x: f64, top: bool| {
-        let center_x = x.signum();
+        let center_x = if x.abs() < 0.5 { 0. } else { x.signum() };
         let first = Vec3::new(center_x, receiver.y, -2.);
         let last = Vec3::new(center_x, receiver.y, 2.);
         let incoming = (first - receiver).normalized().unwrap();
@@ -439,12 +449,13 @@ fn spotlight_wedges(receiver: Vec3, emitter: Vec3, ior: f64, reverse: bool) -> R
         center.z - normal.x / normal.z * (x - center_x)
     };
     let vertex = |(x, y): (usize, usize), top| Vec3::new(xs[x], ys[y], z(xs[x], top));
-    let used = [[true, false, true], [true; 3]];
+    let columns = xs.len() - 1;
+    let used = |x: usize, y: usize| y == 1 || x % 2 == 0;
     let mut faces = Vec::new();
     let mut quad = |[a, b, c, d]: [Vec3; 4]| faces.extend([[a, b, c], [a, c, d]]);
     for y in 0..2 {
-        for x in 0..3 {
-            if !used[y][x] {
+        for x in 0..columns {
+            if !used(x, y) {
                 continue;
             }
             let corners = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)];
@@ -452,10 +463,10 @@ fn spotlight_wedges(receiver: Vec3, emitter: Vec3, ior: f64, reverse: bool) -> R
             quad([a, d, c, b]);
             quad(corners.map(|p| vertex(p, true)));
             let neighbors = [
-                y > 0 && used[y - 1][x],
-                x < 2 && used[y][x + 1],
-                y < 1 && used[y + 1][x],
-                x > 0 && used[y][x - 1],
+                y > 0 && used(x, y - 1),
+                x + 1 < columns && used(x + 1, y),
+                y < 1 && used(x, y + 1),
+                x > 0 && used(x - 1, y),
             ];
             for (i, attached) in neighbors.into_iter().enumerate() {
                 if !attached {
@@ -491,7 +502,7 @@ fn spotlight_wedges(receiver: Vec3, emitter: Vec3, ior: f64, reverse: bool) -> R
     Ok(ProductScene { bounds, meshes })
 }
 
-fn run_spotlight_roots(out: &Path) -> R<()> {
+fn run_spotlight_roots(out: &Path, distinct: bool) -> R<()> {
     let receiver = Vec3::new(0., 0.17, -7.);
     let emitter = Vec3::new(0., 0.17, 8.);
     let ior = 1.54;
@@ -502,6 +513,7 @@ fn run_spotlight_roots(out: &Path) -> R<()> {
                   "pitch":std::f64::consts::FRAC_PI_2,"distance":2.5,"fov":0.002}
     }))?;
     let mut results = Vec::new();
+    let mut isolated = Vec::new();
     for (index, side) in [-1., 1.].into_iter().enumerate() {
         let into_spot = (Vec3::new(side, 0.17, 2.) - emitter).normalized().unwrap();
         let options: JobOptions = serde_json::from_value(json!({
@@ -526,7 +538,7 @@ fn run_spotlight_roots(out: &Path) -> R<()> {
             out,
             label,
             2 * index as u64 + 1,
-            spotlight_wedges(receiver, emitter, ior, false)?,
+            spotlight_wedges(receiver, emitter, ior, false, false)?,
             &req,
             options,
         )?;
@@ -535,7 +547,7 @@ fn run_spotlight_roots(out: &Path) -> R<()> {
             out,
             &format!("{label}-reversed"),
             2 * index as u64 + 2,
-            spotlight_wedges(receiver, emitter, ior, true)?,
+            spotlight_wedges(receiver, emitter, ior, true, false)?,
             &req,
             options,
         )?;
@@ -546,6 +558,7 @@ fn run_spotlight_roots(out: &Path) -> R<()> {
             width * height
         );
         results.push((positives, mean));
+        isolated.push(exr);
     }
     for (positive, mean) in results {
         assert_eq!(
@@ -554,6 +567,56 @@ fn run_spotlight_roots(out: &Path) -> R<()> {
             "an out-of-cone geometric branch suppressed an illuminated branch"
         );
         assert!(mean[0] > 0.01, "illuminated branch has insufficient energy");
+    }
+    if distinct {
+        let options: JobOptions = serde_json::from_value(json!({
+            "seed":473,"samples":1,"max_depth":3,"linear_exr":true,
+            "lighting":{"environment":[0,0,0],"punctual_lights":[{
+                "position_mm":[emitter.x,emitter.y,emitter.z],"color":[1.0,1.0,1.0],
+                "intensity":48.0,"reference_distance_mm":4.0,"minimum_distance_mm":0.1
+            }]}
+        }))?;
+        let mut combined = Vec::new();
+        // Both repeated fast/cache seeds and a reversed preferred seed must
+        // produce the same two-path sum, without counting duplicate pairs.
+        for (i, side) in [-1., 1.].into_iter().enumerate() {
+            let host = wavefront::tiled_delta_mesh_distinct_host(
+                vec!["Measured receiver".into()],
+                None,
+                Some(Vec3::new(side, 0.17, 2.)),
+            )?;
+            combined.push(submit(
+                &host, out, &format!("point-distinct-{i}"), 10 + i as u64,
+                spotlight_wedges(receiver, emitter, ior, i == 1, false)?, &req, options,
+            )?);
+        }
+        assert_eq!(combined[0], combined[1], "seed/order changed the known two-root sum");
+        let stride = 8 + 16 * width;
+        let pixels = |index: usize, bytes: &[u8]| {
+            let start = bytes.len() - height * stride + (index / width) * stride + 8;
+            let col = index % width;
+            [3, 2, 1].map(|channel| {
+                let offset = start + (channel * width + col) * 4;
+                f32::from_le_bytes(bytes[offset..offset+4].try_into().unwrap())
+            })
+        };
+        let mut max_error = 0.0f32;
+        for i in 0..width*height {
+            let [both, left, right] = [&combined[0], &isolated[0], &isolated[1]].map(|exr| pixels(i, exr));
+            for c in 0..3 {
+                let error = (both[c] - (left[c]+right[c])).abs();
+                assert!(error <= 5e-6 * (left[c] + right[c]).max(1.0), "pixel {i} channel {c}: {both:?} != sum of {left:?} and {right:?}");
+                max_error = max_error.max(error);
+            }
+        }
+        println!("DISTINCT_TWO_ROOTS compared={} max_linear_error={max_error:e}", 3*width*height);
+        let overflow = wavefront::tiled_delta_mesh_distinct_host(vec!["Measured receiver".into()], None, None)?;
+        let error = submit(&overflow, out, "point-three-roots", 12,
+            spotlight_wedges(receiver, emitter, ior, false, true)?, &req, options)
+            .expect_err("known-truncated third path exported");
+        assert!(error.to_string().contains("exceeded two contributing facet pairs"), "{error}");
+        assert!(!out.join("point-three-roots.exr").exists());
+        println!("DISTINCT_THREE_ROOTS_REFUSED without partial EXR");
     }
     Ok(())
 }
@@ -940,6 +1003,7 @@ fn main() -> R<()> {
         || (args.len() == 2
             && ![
                 "--two-roots",
+                "--distinct-roots",
                 "--punctual-rig",
                 "--mixed-finite-rig",
                 "--multiple-receivers",
@@ -950,7 +1014,7 @@ fn main() -> R<()> {
         || (args.len() == 5 && args[4] != "--admission-only")
     {
         return Err(
-            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | --punctual-rig | --mixed-finite-rig | --multiple-receivers | --multiple-shells | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
+            "usage: penumbra_tiled_delta_mesh OUT_DIR [--two-roots | --distinct-roots | --punctual-rig | --mixed-finite-rig | --multiple-receivers | --multiple-shells | GLASS_PACKET SUPPORT_PACKET RECEIVER_JSON [--admission-only]]"
                 .into(),
         );
     }
@@ -966,7 +1030,7 @@ fn main() -> R<()> {
         } else if args[1] == "--multiple-shells" {
             run_multiple_shells(out)
         } else {
-            run_spotlight_roots(out)
+            run_spotlight_roots(out, args[1] == "--distinct-roots")
         };
     }
     if args.len() >= 4 {

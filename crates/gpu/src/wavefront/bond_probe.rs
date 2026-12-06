@@ -551,6 +551,7 @@ fn probe(
         straight_shadow: false,
         physical_area_shadow: false,
         delta_witness_active: false,
+        delta_witness_distinct: false,
         delta_witness_aim: None,
         finite_slab: false,
         authored_large: false,

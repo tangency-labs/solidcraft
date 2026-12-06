@@ -923,9 +923,16 @@ impl Run {
             std::borrow::Cow::Owned(source.replace(switch, "const FINITE_THROUGH_SLAB: bool = true;"))
         } else {source};
         let witness_at=super::CAMERA_DELTA_WITNESS_OFFSET;
-        let delta_shells = u32::from_le_bytes(camera.get(witness_at..witness_at+4)
+        let delta_flags = u32::from_le_bytes(camera.get(witness_at..witness_at+4)
             .ok_or("missing delta witness shell mask")?.try_into()?);
-        if delta_shells & !super::DELTA_SHELL_MASK != 0 { return Err("invalid delta witness shell mask".into()); }
+        let delta_shells = delta_flags & super::DELTA_SHELL_MASK;
+        if delta_flags & !(super::DELTA_SHELL_MASK | super::DELTA_DISTINCT_BIT) != 0
+            || delta_shells == 0 && delta_flags != 0 {
+            return Err("invalid delta witness shell mask".into());
+        }
+        if delta_flags & super::DELTA_DISTINCT_BIT != 0 && geo.len() as u64 / TRIANGLE_BYTES > 1 << 24 {
+            return Err("Penumbra distinct caustic facet keys exceed exact f32 integer encoding".into());
+        }
         let delta_witness = delta_shells != 0;
         let delta_lights = if delta_witness {
             let at = super::CAMERA_FINITE_LIGHT_COUNT_OFFSET;
@@ -1242,8 +1249,15 @@ impl Run {
                 *value = f32::from_le_bytes(*bytes) / denom;
             }
             if !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0 {
+                let diagnostic = f32::from_le_bytes(pixel[..4].try_into()?);
                 let pixel = region.map_or_else(|| format!("pixel {i}"), |r| tiled_failure_pixel(i, r));
-                let error = format!("wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}", self.sample, v.map(|x| x*self.sample as f32));
+                // Keep round-trip exact; the diagnostic lane stores the flag
+                // without the sample normalization used for radiance.
+                let error = if diagnostic == -32.0 {
+                    format!("Penumbra distinct caustic witness exceeded two contributing facet pairs at {pixel}; no partial film exported")
+                } else {
+                    format!("wavefront invalid linear film or diagnostics at {pixel} after {} passes: {:?}", self.sample, v.map(|x| x*self.sample as f32))
+                };
                 drop(mapped);
                 self.readback.unmap();
                 return Err(error.into());

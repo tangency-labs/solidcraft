@@ -957,6 +957,7 @@ fn install_intersection(incoming_ray: Ray, h: Hit) -> Ray {
     if DELTA_MESH_WITNESS {
         ray.shadow=vec4(0.0);
         ray.shadow_origin=vec4(0.0);
+        ray.shadow_segment=vec4(0.0);
     }
     if h.index!=MISS {ray.hit=vec4(ray.o.xyz+ray.d.xyz*h.distance,h.distance);}
     // The diffuse/rough continuations already account for directly visible
@@ -1787,7 +1788,8 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
     if !is_delta_receiver(receiver_face,-ray.d.xyz) {return;}
     let receiver_normal=delta_receiver_normal(receiver_face);
     let shell_from=u32(ray.shadow_origin.x);
-    let shell_mask=camera.optical_upper.w;
+    let distinct=(camera.optical_upper.w&0x80000000u)!=0u;
+    let shell_mask=camera.optical_upper.w&0x7fffffffu;
     let shell=shell_from+firstTrailingBit(shell_mask>>shell_from);
     let glass=camera.optical[shell];
     let light_index=u32(ray.shadow_origin.z);
@@ -1797,6 +1799,7 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
     // whose last scatter was delta. They are never point-like scouts.
     if lamp.position.w>0.0 || !(lamp.v.x>0.0) || !any(lamp.rgb.xyz>vec3(0.0)) {
         ray.shadow_origin=vec4(0.0,0.0,f32(light_index+1u),0.0);
+        ray.shadow_segment=vec4(0.0);
         if last_light {ray.shadow.w=1.0;} else {atomicStore(&outgoing.size,1u);}
         rays[i]=ray;return;
     }
@@ -1837,6 +1840,12 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
             aim=delta_scout_projected(receiver_box,j-fast_count-from_source);
             pair=delta_mesh_pair(p,aim,glass.attenuation_ior.w,glass.lo.w,receiver);
         }
+        // Facets are packed below 2^24, so their encoded +1 IDs are exact.
+        // For fixed endpoints the optical-length functional on these two
+        // planar interiors is convex, and strictly so at a non-grazing
+        // stationary path. A repeated ordered pair is not another branch.
+        let key=vec2<f32>(pair+vec2(1u));
+        if distinct && (all(key==ray.shadow_segment.xy) || all(key==ray.shadow_segment.zw)) {continue;}
         let path=delta_mesh_verify_pair(p,source,glass.attenuation_ior.w,glass.lo.w,receiver,pair);
         if !path.valid {continue;}
         let cone=select(1.0,smoothstep(lamp.v.y,lamp.v.z,dot(lamp.u.xyz,-path.w)),lamp.v.w>0.0);
@@ -1847,11 +1856,23 @@ fn scout_delta_mesh(@builtin(global_invocation_id) id: vec3<u32>) {
         let rgb=lamp.rgb.xyz*(lamp.v.x*cone*path.geometry*receiver_cosine*path.transmission);
         let irradiance=rgb*homogeneous_attenuation(glass.attenuation_ior.xyz,path.chord);
         if !any(irradiance>vec3(0.0)) {continue;}
+        if distinct {
+            if ray.shadow_segment.x==0.0 {
+                ray.shadow_segment=vec4(key,vec2(0.0));
+            } else if ray.shadow_segment.z==0.0 {
+                ray.shadow_segment=vec4(ray.shadow_segment.xy,key);
+            } else {
+                // Refuse to export a known-truncated energy sum.
+                ray.state.w|=32u;
+                rays[i]=ray;
+                return;
+            }
+        }
         ray.shadow=vec4(ray.shadow.xyz+irradiance,0.0);
-        found=true;
-        break;
+        if !distinct {found=true;break;}
     }
     if found || end==total {
+        ray.shadow_segment=vec4(0.0);
         if shell_mask>>(shell+1u)!=0u {
             ray.shadow_origin=vec4(f32(shell+1u),0.0,f32(light_index),0.0);
         } else {

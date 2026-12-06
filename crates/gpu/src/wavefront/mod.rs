@@ -20,7 +20,7 @@ mod core;
 mod film;
 mod hdr_environment;
 #[doc(hidden)]
-pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass, tiled_delta_mesh_witness_host, tiled_delta_mesh_receivers_host, tiled_delta_mesh_shells_host};
+pub use film::{CurvedContactPair, tiled_final_host_with_curved_contact, tiled_final_host_with_dispatch_audit, tiled_final_host_with_rectangular_glass, tiled_delta_mesh_witness_host, tiled_delta_mesh_receivers_host, tiled_delta_mesh_distinct_host, tiled_delta_mesh_shells_host};
 #[doc(hidden)]
 pub use tile_capture::{CompletedTileCapture, TileCaptureAudit};
 pub use film::{FilmPlan, render_linear_scanlines, render_tiled_linear_scanlines, tiled_final_host, tiled_final_host_with_fixed_origin, tiled_final_host_with_device_geometry_budget, tiled_final_host_with_layered_metallic};
@@ -1035,6 +1035,7 @@ struct OpticalVolume {
     // unbent visibility approximation for the area-light path estimator.
     physical_area_shadow: bool,
     delta_witness_active: bool,
+    delta_witness_distinct: bool,
     delta_witness_aim: Option<V3>,
     finite_slab: bool,
     authored_large: bool,
@@ -1049,6 +1050,7 @@ const CAMERA_OPTICAL_FEATURES_OFFSET: usize = 132;
 // Work limit for the bounded witness, independent of general optical storage.
 const MAX_DELTA_SHELLS: usize = 2;
 const DELTA_SHELL_MASK: u32 = (1 << MAX_DELTA_SHELLS) - 1;
+const DELTA_DISTINCT_BIT: u32 = 1 << 31;
 // Nominated shell bits, populated exclusively by the opt-in delta witness.
 const CAMERA_DELTA_WITNESS_OFFSET: usize = tile_capture::FILM_WINDOW_OFFSET + 16 + 40 * 16 + 12;
 const OPTICAL_FINITE_SLAB_BIT: u32 = 1 << 2;
@@ -1188,6 +1190,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         straight_shadow: dielectric.shadow_transmission() && !finite_slab,
         physical_area_shadow: false,
         delta_witness_active: false,
+        delta_witness_distinct: false,
         delta_witness_aim: None,
         finite_slab,
         authored_large,
@@ -1740,7 +1743,7 @@ fn camera_window_at(request: &ImageRequest, o: JobOptions, studio: &Studio, sun:
     let delta_shells = glass.iter().take(MAX_DELTA_SHELLS).enumerate().fold(0, |mask, (i, shell)| {
         mask | (u32::from(shell.delta_witness_active) << i)
     });
-    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),curved_slot,delta_shells] { b.extend_from_slice(&value.to_le_bytes()); }
+    for value in [shadow_slots[1],u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)),curved_slot,delta_shells | if glass.iter().any(|g| g.delta_witness_distinct) { DELTA_DISTINCT_BIT } else { 0 }] { b.extend_from_slice(&value.to_le_bytes()); }
     Ok(b)
 }
 

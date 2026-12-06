@@ -77,7 +77,7 @@ enum TiledOptics {
     #[default]
     Existing,
     RectangularPaths { contact: Option<CurvedContactPair> },
-    DeltaMeshWitness { receivers: Vec<String>, shells: Option<Vec<String>>, contact: Option<CurvedContactPair>, scout: Option<Vec3> },
+    DeltaMeshWitness { receivers: Vec<String>, shells: Option<Vec<String>>, contact: Option<CurvedContactPair>, scout: Option<Vec3>, distinct: bool },
 }
 impl TiledOptics {
     fn contact(&self) -> Option<&CurvedContactPair> {
@@ -91,7 +91,7 @@ impl TiledOptics {
         match self {
             Self::Existing => Ok(Vec::new()),
             Self::RectangularPaths { .. } => select_rectangular_transport(glass, studio, sun_rgb).map(|()| Vec::new()),
-            Self::DeltaMeshWitness { receivers, shells, scout, .. } => {
+            Self::DeltaMeshWitness { receivers, shells, scout, distinct, .. } => {
                 let active = delta_shell_mask(scene, glass, shells.as_deref())?;
                 let sources = studio.lights.iter().filter(|l| matches!(l, Light::Punctual { .. })).count();
                 let has_panel = studio.lights.iter().any(|l| matches!(l, Light::Rectangle { .. }));
@@ -119,6 +119,7 @@ impl TiledOptics {
                     // Preserve all BVH occluders, without legacy straight-shadow attenuation.
                     shell.physical_area_shadow = true;
                     shell.delta_witness_active = active & (1 << i) != 0;
+                    shell.delta_witness_distinct = *distinct && shell.delta_witness_active;
                 }
                 Ok(receiver_ids)
             }
@@ -652,7 +653,16 @@ pub fn tiled_delta_mesh_witness_host(receiver: String, contact: Option<CurvedCon
 /// Other opaque objects still participate in visibility.
 #[doc(hidden)]
 pub fn tiled_delta_mesh_receivers_host(receivers: Vec<String>, contact: Option<CurvedContactPair>, scout: Option<Vec3>) -> Result<ImageHost> {
-    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::DeltaMeshWitness { receivers, shells: None, contact, scout })
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None, TiledOptics::DeltaMeshWitness { receivers, shells: None, contact, scout, distinct: false })
+}
+
+/// Bounded audit of up to two discovered strict-interior facet pairs per
+/// receiver, source and shell. A third recognized pair invalidates the film.
+/// Exhausting the seeds does not certify geometric completeness.
+#[doc(hidden)]
+pub fn tiled_delta_mesh_distinct_host(receivers: Vec<String>, contact: Option<CurvedContactPair>, scout: Option<Vec3>) -> Result<ImageHost> {
+    configured_tiled_host(None, GeometryBudget::Fixed, false, None,
+        TiledOptics::DeltaMeshWitness { receivers, shells: None, contact, scout, distinct: true })
 }
 
 /// Opt-in paths through one of two explicitly named, separated mesh shells.
@@ -660,7 +670,7 @@ pub fn tiled_delta_mesh_receivers_host(receivers: Vec<String>, contact: Option<C
 #[doc(hidden)]
 pub fn tiled_delta_mesh_shells_host(receivers: Vec<String>, shells: Vec<String>) -> Result<ImageHost> {
     configured_tiled_host(None, GeometryBudget::Fixed, false, None,
-        TiledOptics::DeltaMeshWitness { receivers, shells: Some(shells), contact: None, scout: None })
+        TiledOptics::DeltaMeshWitness { receivers, shells: Some(shells), contact: None, scout: None, distinct: false })
 }
 
 fn select_rectangular_transport(glass: &mut [OpticalVolume], studio: &Studio, sun_rgb: V3) -> Result<()> {

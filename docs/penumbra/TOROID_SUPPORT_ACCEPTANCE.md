@@ -123,3 +123,73 @@ the default admission unchanged.
   changed. Capture-only is not an additional qualification run.
   Raw SHA-256:
   `012598f99d7ce8aa45aacc1d85cbcf1b26bdc7e615604fe2cedd8236c8ef3bc5`.
+
+## Distinct punctual paths and exact saved light replay
+
+The optional bounded distinct-pair witness continues past its first
+positive contribution. At fixed receiver, source and shell it keys each
+verified path by its ordered entry and exit facets. On strict planar
+triangle interiors, the sum of three index-weighted Euclidean segment
+lengths is convex. A non-grazing stationary solution is strictly convex:
+a null variation must be simultaneously tangent to the facet and parallel
+to the segment meeting the exterior endpoint, forcing zero at each
+interface. Thus another seed returning that pair does not represent a
+second path. The current scout verifies strict-interior intersections and
+segment visibility; it does not merge unrelated close paths by tolerance.
+
+The two slots are reset for each source and shell. A third discovered
+contributing pair invalidates the film and no partial image is exported.
+This is a deterministic audit of discovered paths, not a certificate that
+a finite seed search found every path and not a production estimator.
+The standard Tiled Final admission and the previous first-path default of
+the isolated witness remain unchanged.
+
+```sh
+cargo run -p solidcraft-gpu --example penumbra_tiled_delta_mesh -- NEW_TEST --distinct-roots
+# Receiver config contains distinct_facet_pairs: true for the bounded audit.
+python3 tools/penumbra/checks/retained_authored_rig.py CAPTURE RECEIVER_CONFIG --archive DESIGN > RIG
+cargo run -p solidcraft-gpu --example penumbra_tiled_delta_mesh -- \
+  NEW_OUTPUT GLASS_PACKET SUPPORT_PACKET RIG
+```
+
+The two-wedge point-source render equals the sum of two disjoint
+spotlight controls (1,728 channel comparisons per adapter, maximum
+absolute error 2.3841858e-7 on both RX 9070 XT and software Vulkan).
+Reversing the body order and the preferred seed produces the same EXR.
+A connected three-prong control exceeds the capacity and is refused on
+both adapters, without an EXR.
+
+Older mixed-light receiver configs can have the correct light count
+and exact point/spot lamps but different rectangle/environment settings.
+The saved rig builder replaces all three declarations directly from the
+resolved shot and refuses a directional source rather than dropping it.
+
+For the active 981-body, 1,204,191-triangle Opus V archive, the archive
+digest matches a fresh saved-shot extraction. The toroid and support
+match the retained pair by stable target and ordered world-coordinate
+digest (5,120 and 12 triangles). The panels and environment changed
+since the older 701-body snapshot, so the two captures must not be used
+interchangeably even though the punctual lamps and this geometry match.
+
+With all seven saved point/spot lights, four rectangles, the saved
+environment and four bounded matte receiver partitions (12×4 pixels),
+Radeon lights all 48 pixels and preserves EXR bytes under reversal
+(`4a729047d04878e021eeaa6513e96cba18f6cca1c80341d15af41ac9a274f6be`).
+It also matches the first-contributing-path replay on this receiver:
+the new search did not add measurable energy here. In a separate
+punctual-only control using the same seven lamps, all 48 pixels receive
+refracted light, with mean linear RGB (0.00114125, 0.000423988, 0.00176419).
+That control isolates the transmitted contribution; it does not assert
+that each individual lamp contributes to this specific receiver.
+
+The retained fixture uses the adopted optical reference material; it
+does not identify the alloy or replace the authored scene. The full
+archive was re-opened unchanged and normal Tiled Final still refused
+the toroid/support crossing (66 packed facets) at both 3840×2160 and
+480×270. No full shot was launched, and no contact or admission check
+was weakened.
+
+The same current-rig witness also lights 48/48 pixels and preserves
+bytes under reversal on software Vulkan
+(`43a12404951a7320224f28782c3989cca6ea5e93895dd91cd81c6a5877cc91b5`).
+The punctual isolation also preserves bytes under reversal on Radeon.
