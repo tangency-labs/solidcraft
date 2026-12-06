@@ -145,7 +145,17 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
     let ids = |d: &Drawing| d.dimensions.iter().map(|d| d.id).collect::<Vec<_>>();
     let before = ids(&record);
     let kind = record.dimensions[0].kind.clone();
-    let new = NewDimension { view, kind, offset_mm: None, text: None, decimals: None, override_text: None, choose_diameter: false, fit_sheet: false };
+    let new = NewDimension {
+        view,
+        kind,
+        offset_mm: None,
+        text: None,
+        decimals: None,
+        override_text: None,
+        tolerance: None,
+        choose_diameter: false,
+        fit_sheet: false,
+    };
     let (dimension, read) = placed(&mut s, &mut record, ADD, new).unwrap().unwrap_or_else(|e| panic!("{}", e.error()));
     assert!(!before.contains(&dimension.id) && read.is_some_and(|r| r.status == Status::Ok));
     assert_eq!(ids(&record), before);
@@ -4468,4 +4478,132 @@ fn dimensions_follow_greek_mu_drawing_units_across_templates_undo_and_reopen() {
     let mut opened = reopened(&mut s, drawing, "greek-mu-units.solidcraft");
     assert_eq!(run(&mut opened, "drawing.inspect", json!({}))["units"], json!({"fixed": {"unit": "\u{3bc}m"}}));
     assert_texts(&mut opened, "25400.00", "L = 25400.00", "Ø6000.00", "2× Ø6000.00 THRU");
+}
+
+/// Adding, editing, undoing, reopening, exporting, and checking drawing dimensions with
+/// symmetric ± deviations, unequal stacked deviations, limits, and ISO 286 fit codes (#26390).
+#[test]
+fn a_dimension_tolerance_or_fit_adds_edits_undoes_reopens_exports_and_passes_check() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 24, "base": [10, -2, 10], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let drawing = s.drawing("test").unwrap().id;
+    let view_id = ids::encode(view);
+
+    // 1. Symmetric ± deviation: 20 ±0.1
+    let sym = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"length": {"edge": [10, 0, 20]}}, "decimals": 0, "tolerance": {"plus": 0.1, "minus": 0.1}}),
+    );
+    reads(&sym, 20.0, "20 ±0.1");
+    assert_eq!(sym["measured_text"], json!("20"));
+    assert_eq!(sym["record"]["tolerance"], json!({"plus": 0.1, "minus": 0.1}));
+
+    // 2. Limits: 20.1 / 19.9
+    let lim = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"length": {"edge": [10, 0, 0]}}, "decimals": 0, "tolerance": {"upper": 20.1, "lower": 19.9}}),
+    );
+    reads(&lim, 20.0, "20.1/19.9");
+    assert_eq!(lim["record"]["tolerance"], json!({"upper": 20.1, "lower": 19.9}));
+
+    // 3. Fit code on hole diameter: Ø12 H7
+    let hole = json!({"body": "Box", "index": round_index(&s, [10.0, 0.0, 10.0], 6.0)});
+    let fit = run(&mut s, ADD, json!({"view": view_id, "kind": {"radial": {"edge": hole}}, "decimals": 0, "tolerance": {"fit": "H7"}}));
+    reads(&fit, 12.0, "Ø12 H7");
+    assert_eq!(fit["record"]["tolerance"], json!({"fit": "H7"}));
+
+    // `drawing.check` sees none of these as Overridden (unlike raw override_text without {value}).
+    let checked = run(&mut s, "drawing.check", json!({}));
+    assert_eq!(checked["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "overridden").count(), 0, "{checked}");
+
+    // Edit to unequal stacked deviations, undo, redo, and clear with `null`.
+    let sym_id = sym["dimension"].clone();
+    let edited = edit(&mut s, &sym_id, json!({"tolerance": {"plus": 0.2, "minus": 0.05}}));
+    assert_eq!(edited["changed"], json!(["tolerance"]));
+    reads(&run(&mut s, INSPECT, json!({"dimension": sym_id})), 20.0, "20 +0.20/−0.05");
+
+    run(&mut s, "edit.undo", json!({}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": sym_id})), 20.0, "20 ±0.1");
+    run(&mut s, "edit.redo", json!({}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": sym_id})), 20.0, "20 +0.20/−0.05");
+
+    // SVG and DXF export succeed with stacked deviations, stacked limits, and fit code.
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    assert!(run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}))["svg"].as_str().is_some());
+    assert!(run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "dxf"}))["dxf"].as_str().is_some());
+
+    // Save and reopen preserves all tolerance records and formatted texts.
+    let mut opened = reopened(&mut s, drawing, "dimension-tolerance.solidcraft");
+    reads(&run(&mut opened, INSPECT, json!({"dimension": sym_id})), 20.0, "20 +0.20/−0.05");
+    reads(&run(&mut opened, INSPECT, json!({"dimension": lim["dimension"]})), 20.0, "20.1/19.9");
+    reads(&run(&mut opened, INSPECT, json!({"dimension": fit["dimension"]})), 12.0, "Ø12 H7");
+
+    // Clearing tolerance restores plain nominal display.
+    let cleared = edit(&mut opened, &sym_id, json!({"tolerance": null}));
+    assert_eq!(cleared["changed"], json!(["tolerance"]));
+    reads(&run(&mut opened, INSPECT, json!({"dimension": sym_id})), 20.0, "20");
+    assert_eq!(run(&mut opened, INSPECT, json!({"dimension": sym_id}))["record"].get("tolerance"), None);
+}
+
+/// Tolerance conversions follow drawing units (`in` <-> `mm`) and degrees on angle dimensions,
+/// compose with `{value}` templates, warn when rounding moves nominal outside tolerance, and
+/// refuse invalid inputs.
+#[test]
+fn tolerance_respects_drawing_units_angles_overrides_and_refusals() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 25.4, "width": 10, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let view_id = ids::encode(view);
+
+    // Inch drawing scales tolerance input from inches and stays physical when switched back to mm.
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    let inch_dim =
+        run(&mut s, ADD, json!({"view": view_id, "kind": {"length": {"edge": [12.7, 0, 10]}}, "tolerance": {"plus": 0.01, "minus": 0.01}}));
+    reads(&inch_dim, 25.4, "1.00 ±0.01");
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": inch_dim["dimension"]})), 25.4, "25.40 ±0.254");
+
+    // Angle dimension takes degrees and prints degree marks on tolerances; fit code is refused.
+    let top_edge = json!({"body": "Box", "index": edge_index(&s, [0.0, 0.0, 10.0], [25.4, 0.0, 10.0])});
+    let left_edge = json!({"body": "Box", "index": edge_index(&s, [0.0, 0.0, 0.0], [0.0, 0.0, 10.0])});
+    let ang = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"angle": {"a": top_edge, "b": left_edge}}, "decimals": 0, "tolerance": {"plus": 0.5, "minus": 0.5}}),
+    );
+    reads(&ang, 90.0, "90° ±0.5°");
+    let bad_angle_fit = s.execute(ADD, &json!({"view": view_id, "kind": {"angle": {"a": top_edge, "b": left_edge}}, "tolerance": {"fit": "H7"}}));
+    assert!(bad_angle_fit.is_err());
+
+    // Override template with `{value}` combines cleanly with tolerance.
+    let wrapped = edit(&mut s, &inch_dim["dimension"], json!({"override_text": "W = {value}"}));
+    assert_eq!(wrapped["changed"], json!(["override_text"]));
+    reads(&run(&mut s, INSPECT, json!({"dimension": inch_dim["dimension"]})), 25.4, "W = 25.40 ±0.254");
+
+    // Rounding nominal outside tolerance surfaces a warning in inspect.
+    let rounded_out = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"length": {"edge": [12.7, 0, 0]}}, "decimals": 0, "tolerance": {"plus": 0.1, "minus": 0.1}}),
+    );
+    assert!(
+        rounded_out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|t| t.contains("outside its tolerance"))),
+        "{rounded_out}"
+    );
+
+    // Invalid tolerances are refused.
+    for bad in [
+        json!({"plus": 0.1, "minus": -0.1}),
+        json!({"plus": 0.0, "minus": 0.0}),
+        json!({"upper": 19.9, "lower": 20.1}),
+        json!({"fit": "H99"}),
+        json!({"fit": "I7"}),
+    ] {
+        let err = refused(&mut s, json!({"view": view_id, "kind": {"length": {"edge": [12.7, 0, 10]}}, "tolerance": bad}));
+        assert!(!err.is_empty());
+    }
 }

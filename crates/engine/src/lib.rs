@@ -1234,6 +1234,9 @@ pub struct Session {
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
     joints_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
+    /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
+    /// their occurrences keep the parts where they are before it solves them (#26624).
+    hold_after_body_move: std::collections::BTreeSet<u64>,
     /// The design and model the last body-name pinning pass saw: a command that changes neither
     /// the features nor the model's results (a joint drag frame) has no new body to pin.
     names_pinned: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
@@ -1311,6 +1314,10 @@ pub struct Session {
     /// The faces Isocurve Analysis shows the isoparametric curves of, for the viewport to draw
     /// ([`Session::isocurve_lines`]). View state: not part of the design and not an undo step.
     pub isocurves: Vec<IsoPick>,
+    /// The faces Control Net Analysis shows the control nets of, for the viewport to draw
+    /// ([`Session::control_net_overlay`]). View state: not part of the design and not an undo
+    /// step. Shown beside the other analyses, not in their one-at-a-time group.
+    pub control_nets: Vec<NetPick>,
     /// The curvature combs `inspect.curvature_comb` shows, for the viewport to draw; `None` when
     /// the analysis is off. View state: not part of the design and not an undo step.
     pub comb: Option<CombView>,
@@ -1653,6 +1660,18 @@ pub struct IsoPick {
     pub count: usize,
 }
 
+/// A face Control Net Analysis shows: the body, the picked point on the face (its face is found
+/// from it again whenever the body changes) and what of its net is drawn. View state only.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct NetPick {
+    pub body: String,
+    pub at: Vec3,
+    /// A marker at each control point.
+    pub points: bool,
+    /// The lines joining neighbouring control points.
+    pub polygon: bool,
+}
+
 /// What Curvature Comb Analysis shows: the picks, the options every comb is drawn with, and
 /// the teeth drawn, all at one scale so their lengths compare. View state only.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -1694,6 +1713,7 @@ pub struct InspectState {
     pub analysis: Option<SurfaceAnalysis>,
     pub continuity: Vec<ContinuitySeam>,
     pub isocurves: Vec<IsoPick>,
+    pub control_nets: Vec<NetPick>,
     pub comb: Option<CombView>,
 }
 
@@ -1707,6 +1727,7 @@ impl Session {
             analysis: self.analysis,
             continuity: self.continuity.clone(),
             isocurves: self.isocurves.clone(),
+            control_nets: self.control_nets.clone(),
             comb: self.comb.clone(),
         }
     }
@@ -1723,6 +1744,7 @@ impl Session {
         // Requested analysis survives an edit; sampled world geometry does not.
         self.continuity = if current { state.continuity } else { Vec::new() };
         self.isocurves = state.isocurves;
+        self.control_nets = state.control_nets;
         self.comb = state.comb.map(|mut comb| {
             if !current {
                 comb.teeth.clear();
@@ -2008,6 +2030,7 @@ impl Session {
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
+            hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -2039,6 +2062,7 @@ impl Session {
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
+            control_nets: Vec::new(),
             comb: None,
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
@@ -3229,8 +3253,12 @@ impl Session {
             self.sync_capture_position_state();
         }
         self.prune_sheet_sketch_edit();
+        let held = std::mem::take(&mut self.hold_after_body_move);
         // Joints follow the geometry their origins snap to.
         if !self.doc.assembly.joints.is_empty() {
+            if !held.is_empty() {
+                cmd::joints::hold_after_body_move(self, &held);
+            }
             // A solve that moves parts changes what features reading where a part is placed
             // (a mirror of a placed body) make: the model is evaluated again for the placements
             // the design now holds, and the joints solved for that model, a few times at most.
@@ -5071,6 +5099,7 @@ impl Session {
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
+            hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
@@ -5104,6 +5133,7 @@ impl Session {
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
+            control_nets: Vec::new(),
             comb: None,
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
@@ -5256,7 +5286,10 @@ impl Session {
                 // while the editor was open (#9223).
                 let base = base.unwrap_or(original);
                 computed.doc = base.doc;
-                computed.model = base.model;
+                // What this session was offered (a preview's build, the window's Join) is
+                // offered to the editor's model too.
+                let offered = std::mem::replace(&mut computed.model, base.model);
+                computed.model.prime_as(&offered);
                 computed.world_cache = base.world_cache;
                 computed.pending_joint_bases = base.pending_joint_bases;
                 computed.last_capture_state = base.last_capture_state;
@@ -5557,6 +5590,13 @@ impl Session {
     /// less, or nothing, and is evaluated as usual).
     pub fn prime(&mut self, evaluated: &Evaluated) {
         self.model.prime(&evaluated.0);
+    }
+
+    /// Offer what `evaluated` computed as well as what was offered already ([`Session::prime`]):
+    /// a dialog's OK takes its live preview's build of the feature this way and only checks it
+    /// (#27101).
+    pub fn prime_also(&mut self, evaluated: &Evaluated) {
+        self.model.prime_also(&evaluated.0);
     }
 
     /// Stop offering what [`Session::prime`] offered.
@@ -5884,6 +5924,16 @@ impl Session {
             .map(|(after, replies)| Preview::new(self.model.state(), after.model.state(), self, &after, replies))
     }
 
+    /// [`Session::preview`], with the model it evaluated: OK offers it to its own evaluation
+    /// ([`Session::prime_also`]), which takes its builds of rounds and chamfers and only checks
+    /// them (#27101).
+    pub fn preview_evaluated(&self, commands: &[(String, Value)]) -> Result<(Preview, Evaluated)> {
+        self.preview_scratch().preview_in_place(commands, None).map(|(after, replies)| {
+            let preview = Preview::new(self.model.state(), after.model.state(), self, &after, replies);
+            (preview, Evaluated(after.model))
+        })
+    }
+
     /// The same evaluated preview in occurrence coordinates, including uncaptured moves.
     pub fn preview_world(&self, commands: &[(String, Value)]) -> Result<Preview> {
         let (after, replies) = self.preview_scratch().preview_in_place(commands, None)?;
@@ -5901,13 +5951,18 @@ impl Session {
     /// - The bodies it builds are not checked ([`solidcraft_kernel::Validation::Off`]): the check
     ///   took one to three times as long as the fillet it followed, on every preview. OK runs the
     ///   commands on the session, where the features are checked as before; the cache keeps
-    ///   results apart by check mode, so OK never takes up an unchecked preview.
+    ///   results apart by check mode, so OK never takes an unchecked preview as checked.
     /// - A feature that fails with "Certify geometry" off shows the fast run's refusal instead of
     ///   being run again certified ([`solidcraft_doc::Model::set_preview`]); OK runs it certified.
+    /// - A round or chamfer keeps what its steps combined, unchecked
+    ///   ([`solidcraft_doc::Model::set_records_unchecked`]): OK offered the preview's model
+    ///   ([`Session::preview_evaluated`]) takes that build and runs only the check, which refuses
+    ///   what it refuses as before (#27101).
     fn preview_scratch(&self) -> Session {
         let mut scratch = self.scratch();
         scratch.model.set_preview(true);
         scratch.model.set_validation(solidcraft_kernel::Validation::Off);
+        scratch.model.set_records_unchecked(true);
         scratch
     }
 

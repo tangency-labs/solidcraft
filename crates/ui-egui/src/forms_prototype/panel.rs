@@ -142,7 +142,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 select_all(app);
                             }
                             let (undo, redo) = app.session.forms_prototype.as_ref().map(|f| f.history_available()).unwrap_or_default();
-                            if crate::ui_kit::button(ui, tr!(app, "forms.prototype.undo"), crate::ui_kit::Button::Enabled(undo)).clicked() {
+                            let undo = undo || can_undo_insert_point(app);
+                            if crate::ui_kit::button(ui, tr!(app, "forms.prototype.undo"), crate::ui_kit::Button::Enabled(undo)).clicked()
+                                && !undo_insert_point(app)
+                            {
                                 run(app, "form.prototype.undo", json!({}));
                             }
                             if crate::ui_kit::button(ui, tr!(app, "forms.prototype.redo"), crate::ui_kit::Button::Enabled(redo)).clicked() {
