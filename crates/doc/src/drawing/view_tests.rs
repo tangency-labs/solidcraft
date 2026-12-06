@@ -2,8 +2,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, Orientation, PaperSize};
 use solidcraft_geom::drawing_view::NamedView;
@@ -839,7 +839,7 @@ fn complete_rim_uses_angular_union_not_sum() {
 fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::{PI, TAU};
 
     let edge = |name: &str, radius, depth, faces: &[u32], path: &[u64], spans: Vec<(f64, f64)>| CircularEdge {

@@ -105,6 +105,9 @@ pub(crate) fn set_overall(app: &mut SolveApp, on: bool) -> bool {
 pub(super) struct Hover {
     sheet: u64,
     revision: u64,
+    /// The sheet as drawn when it was picked ([`drawing_scene::drawn_serial`]): a view drawn again
+    /// since, as Update draws a held drawing's, may show other lines there.
+    drawn: u64,
     at: Vec2,
     hit: Option<(u64, Picked)>,
 }
@@ -511,12 +514,18 @@ fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64,
         return None;
     }
     let revision = app.session.revision;
+    let drawn = drawing_scene::drawn_serial(&app.session);
     let kept = app
         .drawing_workspace
         .dimension_hover
         .take()
-        .filter(|h| h.sheet == sheet && h.revision == revision && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX);
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, at: point, hit: pick(app, sheet, point, band, false).ok().flatten() });
+        // A miss is not kept: the view under the pointer may be drawn since, and picking again
+        // draws nothing ([`drawing_scene::line_shown_at`]). A line is kept only while the sheet is
+        // as drawn when it was picked.
+        .filter(|h| {
+            h.sheet == sheet && h.revision == revision && h.drawn == drawn && h.hit.is_some() && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
+        });
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, hit: pick(app, sheet, point, band, false).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.dimension_hover = Some(hover);
     hit

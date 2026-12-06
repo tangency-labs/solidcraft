@@ -136,6 +136,7 @@ impl State {
     }
     /// Whether the header offers Stop: only while a turn (or the start of the agent) can be
     /// stopped. An idle, connected agent has nothing to stop.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn shows_stop(self) -> bool {
         matches!(self, State::Starting | State::Busy)
     }
@@ -2082,6 +2083,9 @@ pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
         handles.push(handle);
     }
     handles.extend(crate::documents::disconnect_background_chats_async(app));
+    // Chats disconnected earlier may still be stopping their helpers: the host waits for those
+    // with the rest (#23311).
+    handles.extend(process::take_cleanups());
     handles
 }
 
@@ -2092,6 +2096,9 @@ pub fn shutdown(app: &mut SolveApp) {
     for handle in begin_shutdown(app) {
         let _ = handle.join();
     }
+    // Chats disconnected earlier may still be stopping their helpers: wait for those too (#23311).
+    #[cfg(not(target_arch = "wasm32"))]
+    process::finish_cleanups();
     #[cfg(target_arch = "wasm32")]
     {
         end_turn(app);

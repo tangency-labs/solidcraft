@@ -63,6 +63,7 @@ mod grid_tsv;
 mod history;
 mod history_group;
 pub mod icons;
+mod intent;
 /// 3D mouse input independent of how the device is opened: HID report descriptors and reports,
 /// buttons and calibration (`solidcraft-space-mouse`), here so every host that draws with the kit
 /// reads devices the same way (#23205).
@@ -177,6 +178,7 @@ pub use grid_tsv::read_tsv;
 pub use grid_tsv::write_tsv;
 pub use history::*;
 pub use history_group::*;
+pub use intent::{PresentationState, present};
 pub use keyboard_focus::*;
 pub use layout::*;
 pub use look_chain::LookStep;

@@ -254,13 +254,23 @@ pub(crate) fn curve_derivative(c: &Curve, t: f64) -> Option<Vec3> {
 /// face at some radii, and the refusal stays there.
 pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2");
+    let checked = || -> Result<()> {
+        if !(radius.is_finite() && radius > 1e-6 && radius < 1e6) {
+            return Err(KernelError::Invalid("G2 fillet size must be positive and finite".into()));
+        }
+        if edges.is_empty() || edges.len() > 1000 || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
+            return Err(KernelError::Invalid("G2 fillet needs 1 to 1000 finite edge points".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) = crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_g2(h, edges, radius)) {
+            return made;
+        }
+    }
     body.require_brep("G2 fillet")?;
-    if !(radius.is_finite() && radius > 1e-6 && radius < 1e6) {
-        return Err(KernelError::Invalid("G2 fillet size must be positive and finite".into()));
-    }
-    if edges.is_empty() || edges.len() > 1000 || edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
-        return Err(KernelError::Invalid("G2 fillet needs 1 to 1000 finite edge points".into()));
-    }
+    checked()?;
     let plain = crate::blend_smlib::fillet_g2(body, edges, radius).and_then(|b| closed(body, b));
     or_carried_on(plain, body, edges, radius, |carried| crate::blend_smlib::fillet_g2(carried, edges, radius))
 }
@@ -772,10 +782,22 @@ pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setba
 /// [`fillet_g2_corners`] (circular sections) or [`fillet_g2_with_g2_corners`] (`curvature`).
 fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_g2_corners");
-    body.require_brep("fillet")?;
-    if !(radius.is_finite() && radius > 0.0) {
-        return Err(KernelError::Invalid("the blend radius must be finite and positive".into()));
+    let checked = || -> Result<()> {
+        if !(radius.is_finite() && radius > 0.0) {
+            return Err(KernelError::Invalid("the blend radius must be finite and positive".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) =
+            crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_g2_corners(h, edges, radius, setbacks, curvature))
+        {
+            return made;
+        }
     }
+    body.require_brep("fillet")?;
+    checked()?;
     let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
     let rec = body.record();
     let picked: BTreeSet<usize> = picked.into_iter().collect();
@@ -1267,13 +1289,25 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
 
 /// A tangent conic fillet with a setback on each adjacent face.
 pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
+    let checked = || -> Result<()> {
+        if !distances.into_iter().all(|d| d.is_finite() && d > 1e-6 && d < 1e6) {
+            return Err(KernelError::Invalid("fillet distances must be positive".into()));
+        }
+        if edges.is_empty() || edges.len() > 1000 {
+            return Err(KernelError::Invalid("select 1…1000 edges".into()));
+        }
+        Ok(())
+    };
+    if crate::route::held_by_active(body) {
+        checked()?;
+        if let Some(made) =
+            crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_two_distances(h, edges, distances, flip))
+        {
+            return made;
+        }
+    }
     body.require_brep("fillet")?;
-    if !distances.into_iter().all(|d| d.is_finite() && d > 1e-6 && d < 1e6) {
-        return Err(KernelError::Invalid("fillet distances must be positive".into()));
-    }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
-    }
+    checked()?;
     crate::blend_smlib::fillet_two_distances(body, edges, distances, flip)
 }
 
@@ -1644,6 +1678,52 @@ fn between_curved(rec: &Brep, e: usize) -> bool {
     a.face != b.face && curved(a.face) && curved(b.face)
 }
 
+/// The edges of `body` (a boolean's result) whose crease can turn over, for
+/// [`split_crease_flips`] to look at: each between two curved faces ([`between_curved`]), not
+/// one the result has whole or in part from one operand between faces all of that operand ([`carried`]:
+/// that edge and its two faces lie as they did there, and a boolean looked it over when it
+/// made that operand), and not between two cylinders that touch nowhere
+/// ([`cylinders_touch`]: their normals are never parallel, so the crease keeps its side all
+/// along). Every edge between curved faces that the body's history does not cover.
+pub(crate) fn crease_candidates(body: &Body) -> Vec<usize> {
+    let rec = body.kernel_record();
+    let history = body.history().filter(|h| h.edges.len() == rec.edges.len() && h.faces.len() == rec.faces.len());
+    let carried = |e: usize| history.is_some_and(|h| carried(h, e));
+    (0..rec.edges.len()).filter(|&e| between_curved(rec, e) && !carried(e) && cylinders_touch(rec, e) != Some(false)).collect()
+}
+
+/// Whether `history` has edge `e` from one operand's edges alone, between two faces that come
+/// from that operand's faces alone: the same crease as the operand had. An edge where faces of
+/// two operands meet (a mitre's ellipse after a union, even along an operand's edge) is not.
+fn carried(history: &crate::history::History, e: usize) -> bool {
+    use crate::history::{EdgeOrigin, FaceOrigin};
+    let Some(prov) = history.edges.get(e) else { return false };
+    let mut from = prov.origins.iter().map(|o| match o {
+        EdgeOrigin::Edge { operand, .. } => Some(*operand),
+        EdgeOrigin::Meet { .. } => None,
+    });
+    let Some(Some(k)) = from.next() else { return false };
+    if !from.all(|o| o == Some(k)) || prov.faces.len() != 2 {
+        return false;
+    }
+    prov.faces.iter().all(|&f| {
+        history
+            .faces
+            .get(f)
+            .is_some_and(|fp| !fp.origins.is_empty() && fp.origins.iter().all(|o| matches!(o, FaceOrigin::Face { operand, .. } if *operand == k)))
+    })
+}
+
+/// For an edge of `rec` between two cylinders, whether they can touch
+/// ([`solidcore_ops::measure::cylinders_touch`]): where they cannot, their normals are never
+/// parallel and the crease keeps its side all along. `None` for an edge not between two
+/// cylinders.
+fn cylinders_touch(rec: &Brep, e: usize) -> Option<bool> {
+    let [a, b] = rec.edges.get(e)?.uses.as_slice() else { return None };
+    let surface = |f: u32| rec.faces.get(f as usize).map(|x| &x.surface);
+    solidcore_ops::measure::cylinders_touch(surface(a.face)?, surface(b.face)?)
+}
+
 /// The record vertices of `body` where a crease closes, sorted: two edges that are not seams
 /// meet there, between faces that touch there but cross along the edges (the kernel's
 /// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
@@ -1668,18 +1748,19 @@ pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
 /// no edge turns over (or the body is none the kernel holds, or the cut does not apply); `body`
 /// stands then.
 pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Option<Body>> {
-    // only a body with an edge between two curved faces has a crease that can turn over: a drilled
-    // block's every edge has a plane on one side, and is not looked at
-    let rec = body.record();
-    if !(0..rec.edges.len()).any(|e| between_curved(rec, e)) {
+    // only the edges whose crease can turn over are looked at ([`crease_candidates`]): a drilled
+    // block, a rod with pins and a boss joined to a filleted plate have none, and build no form
+    let edges = crease_candidates(body);
+    if edges.is_empty() {
         return Ok(None);
     }
     // the form only for this look: the result keeps its record alone until a use asks (#19629)
     let Some(form) = body.ops_body_unkept() else { return Ok(None) };
     let (ops, order) = &*form;
     // an edge the kernel cannot decide gives no cut and stays whole
-    let cuts =
-        ops.crease_turns(order, crate::smooth_edges::ANGLE).map_err(|e| crate::body::ops_failure("finding where edges' creases turn over", e))?;
+    let cuts = ops
+        .crease_turns(order, &edges, crate::smooth_edges::ANGLE)
+        .map_err(|e| crate::body::ops_failure("finding where edges' creases turn over", e))?;
     if cuts.is_empty() {
         return Ok(None);
     }

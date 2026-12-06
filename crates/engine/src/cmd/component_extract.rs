@@ -95,10 +95,28 @@ fn same_record(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool
 
 /// Whether two bodies are the same solid, each moved by its offset.
 fn same_shape(a: &ModelBody, a_offset: &solidcraft_doc::Mat, b: &ModelBody, b_offset: &solidcraft_doc::Mat) -> Result<bool> {
-    if a.body.same(&b.body) && a_offset == b_offset {
+    if a_offset == b_offset && (a.body.same(&b.body) || same_record(&a.body, &b.body)) {
         return Ok(true);
     }
     same_solid(&solidcraft_kernel::transform_matrix(&a.body, *a_offset)?, &solidcraft_kernel::transform_matrix(&b.body, *b_offset)?)
+}
+
+/// `f` of each of `items` on all cores, results in item order: the comparisons below measure
+/// each body, an integration over its faces, and a large assembly has thousands of them to
+/// compare. A failure is the item's error, as text.
+fn on_all_cores<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> std::result::Result<R, String> + Sync) -> Vec<Result<R>> {
+    solidcraft_kernel::map_on_threads(items, 16, f)
+        .into_iter()
+        .map(|r| match r {
+            Some(r) => r.map_err(EngineError::Other),
+            None => Err(EngineError::Other("a body could not be measured".into())),
+        })
+        .collect()
+}
+
+/// The measure of each piece of each body of `bodies`, measured on all cores.
+fn pieces_of(bodies: &[&ModelBody]) -> Vec<Result<Vec<Shape>>> {
+    on_all_cores(bodies, |b| b.body.lumps().map_err(|e| e.to_string())?.iter().map(|lump| Shape::of(lump).map_err(|e| e.to_string())).collect())
 }
 
 /// Whether `a` and `b` are the same solids, whatever they are called.
@@ -121,10 +139,29 @@ fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
             None => rest.push(*x),
         }
     }
+    // Each body rebuilt under its name beside the body of that name, compared all at once (the
+    // first of a name, as the loop below finds it while names are not repeated)
+    let mut named: std::collections::HashMap<&str, &ModelBody> = std::collections::HashMap::new();
+    for y in left.iter().copied() {
+        named.entry(y.name.as_str()).or_insert(y);
+    }
+    let pairs: Vec<(&ModelBody, &ModelBody)> = rest.iter().filter_map(|x| named.get(x.name.as_str()).map(|y| (*x, *y))).collect();
+    let alike: std::collections::HashMap<(*const ModelBody, *const ModelBody), Result<bool>> = pairs
+        .iter()
+        .map(|(x, y)| (std::ptr::from_ref(*x), std::ptr::from_ref(*y)))
+        .zip(on_all_cores(&pairs, |(x, y)| Ok(same_record(&x.body, &y.body) || same_solid(&x.body, &y.body).map_err(|e| e.to_string())?)))
+        .collect();
     let mut changed = Vec::new();
     for x in rest {
+        let same = |y: &ModelBody| -> Result<bool> {
+            match alike.get(&(std::ptr::from_ref(x), std::ptr::from_ref(y))) {
+                Some(Ok(same)) => Ok(*same),
+                Some(Err(e)) => Err(EngineError::Other(e.to_string())),
+                None => Ok(same_record(&x.body, &y.body) || same_solid(&x.body, &y.body)?),
+            }
+        };
         if let Some(i) = left.iter().position(|y| y.name == x.name)
-            && (same_record(&x.body, &left[i].body) || same_solid(&x.body, &left[i].body)?)
+            && same(left[i])?
         {
             left.swap_remove(i);
         } else {
@@ -132,17 +169,17 @@ fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
         }
     }
     let mut pieces = Vec::new();
-    for y in left {
-        for lump in y.body.lumps()? {
-            pieces.push(Shape::of(&lump)?);
-        }
+    for shapes in pieces_of(&left) {
+        pieces.extend(shapes?);
     }
-    for x in changed {
-        for lump in x.body.lumps()? {
-            let shape = Shape::of(&lump)?;
-            match pieces.iter().position(|y| shape.matches(y)) {
-                Some(i) => drop(pieces.swap_remove(i)),
-                None => return Ok(Some(format!("body {}", x.name))),
+    // The changed bodies a few at a time: the first one with no same pieces ends the comparison
+    for chunk in changed.chunks(64) {
+        for (x, shapes) in chunk.iter().zip(pieces_of(chunk)) {
+            for shape in shapes? {
+                match pieces.iter().position(|y| shape.matches(y)) {
+                    Some(i) => drop(pieces.swap_remove(i)),
+                    None => return Ok(Some(format!("body {}", x.name))),
+                }
             }
         }
     }
@@ -607,10 +644,12 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     if let [single] = own.iter().copied().collect::<Vec<_>>().as_slice() {
         occurrences.insert(*single, 0);
     }
-    if let Some(j) = source.assembly.joints.iter().find(|j| {
-        (inner.contains(&j.a.occurrence) || inner.contains(&j.b.occurrence))
-            && !(occurrences.contains_key(&j.a.occurrence) && occurrences.contains_key(&j.b.occurrence))
-    }) {
+    if let Some(j) = source
+        .assembly
+        .joints
+        .iter()
+        .find(|j| j.uses_any_occurrence(&inner) && !j.a.occurrences().chain(j.b.occurrences()).all(|o| occurrences.contains_key(&o)))
+    {
         return Err(bad(cmd, format!("joint {} connects a part of {name} to the rest of the design", j.name)));
     }
     let mut bodies = BTreeSet::new();
@@ -854,11 +893,18 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         return Err(bad(cmd, format!("{name} builds {} bodies on its own instead of {}", built.bodies.len(), bodies.len() + used_up)));
     }
     let identity = solidcraft_doc::IDENTITY;
+    let mut compared = Vec::new();
     for b in bodies {
         let (Some(was), Some(now)) = (state.body(b), built.body(b)) else {
             return Err(bad(cmd, format!("{name} does not build body {b} on its own")));
         };
-        if !same_shape(was, source.model_body_offset(was).unwrap_or(&identity), now, part.doc.model_body_offset(now).unwrap_or(&identity))? {
+        let offsets = (*source.model_body_offset(was).unwrap_or(&identity), *part.doc.model_body_offset(now).unwrap_or(&identity));
+        compared.push((b, was, now, offsets));
+    }
+    // Compared on all cores, the first that differs said
+    let same = on_all_cores(&compared, |(_, was, now, (at, now_at))| same_shape(was, at, now, now_at).map_err(|e| e.to_string()));
+    for ((b, was, _, _), same) in compared.iter().zip(same) {
+        if !same? {
             if let Some(f) = source.feature(was.feature).filter(|f| sc.pulled.contains(&f.id)) {
                 return Err(bad(cmd, format!("body {b} comes out differently on its own: {} builds it from outside {name}", f.name)));
             }
@@ -934,7 +980,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     for group in &mut a.rigid_groups {
         group.members.retain(|o| !inner.contains(o));
     }
-    a.joints.retain(|j| !inner.contains(&j.a.occurrence) && !inner.contains(&j.b.occurrence));
+    a.joints.retain(|j| !j.uses_any_occurrence(inner));
     a.origins.retain(|o| !o.origin.occurrences().any(|id| inner.contains(&id)));
     let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect();
     a.links.retain(|l| joints.contains(&l.a) && joints.contains(&l.b));
@@ -1582,8 +1628,7 @@ fn bring_history(
     }
     t.refresh();
     let path = t.doc.first_path(comp);
-    let origin =
-        crate::cmd::component_clone::Source { doc: &part.doc, model: &part.model, pending_moves: part.uncaptured_moves(), other_design: true };
+    let origin = crate::cmd::component_clone::Source::other_design(&part);
     let (mut next, copy, copied) = crate::cmd::component_clone::build_into(&t, &origin, 0, comp, path).map_err(text)?;
     let new_ids: Vec<u64> = copy["features"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     super::move_features_to(next.doc_mut(), &new_ids, at);
@@ -1870,6 +1915,48 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_refuses_a_joint_to_an_inner_part_of_a_repeated_step_assembly() {
+        use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("rig.step");
+        let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
+        let products = [
+            ExportProduct { name: "Rig".into(), bodies: Vec::new(), children: vec![(1, solidcraft_doc::IDENTITY, "Beam-1".into())] },
+            ExportProduct { name: "Beam".into(), bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }], children: Vec::new() },
+        ];
+        std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let rig = run(&mut s, "file.insert_step", json!({"path": step, "link": false}))["component"].as_u64().unwrap();
+        let beam = s.doc.occurrence_of(s.doc.find_component("Beam").unwrap()).unwrap().id;
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"component": rig, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Hold Beam", "type": "rigid", "a": {"occurrence": 0, "point": [0, 0, 0]},
+                "b": {"path": [second, beam], "face": [110, 2, 4]}, "quiet": true}),
+        );
+        let joint = &s.doc.assembly.joints[0];
+        assert_eq!(joint.b.occurrence, second);
+        assert_eq!(joint.b.inside, [beam]);
+        let inspected = run(&mut s, "joint.inspect", json!({"joint": "Hold Beam"}));
+        assert_eq!(inspected["joints"][0]["b"]["resolves"], true, "{inspected}");
+        assert_eq!(inspected["joints"][0]["errors"], json!([]), "{inspected}");
+
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        let file = dir.path().join("extracted.sc");
+        let result = s.execute("component.extract", &json!({"component": rig, "path": file}));
+        assert!(
+            matches!(&result, Err(EngineError::BadParams { msg, .. }) if msg.contains("joint Hold Beam connects a part of rig to the rest of the design")),
+            "{result:?}"
+        );
+        assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        assert!(!file.exists());
     }
 
     #[test]
@@ -3227,6 +3314,41 @@ mod tests {
         let wider = boxes(&["A", "B", "C", "D"]).model.state().bodies[3].body.clone();
         now[1].body = wider;
         assert_eq!(unmatched(&refs(&was), &refs(&now)).unwrap(), Some("body B".to_string()));
+    }
+
+    #[test]
+    fn the_first_body_that_differs_is_said_however_many_are_compared() {
+        // More bodies than are measured at a time (64), each built again, so each is compared on
+        // all cores by its record and then by its measure
+        let row = |n: usize| {
+            let mut s = Session::default();
+            for i in 0..n {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10 + i, "width": 10, "height": 10, "corner": [100 * i, 0, 0], "body_name": format!("B{i}")}),
+                );
+            }
+            s
+        };
+        let (one, two, more) = (row(70), row(70), row(72));
+        let (was, now, more) = (one.model.state(), two.model.state(), more.model.state());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
+            v.iter().collect()
+        }
+        assert_eq!(unmatched(&refs(&was), &refs(&now)).unwrap(), None);
+
+        // Renamed, each is found by its shape, past the first 64 too
+        for b in &mut now {
+            b.name = format!("{} again", b.name);
+        }
+        assert_eq!(unmatched(&refs(&was), &refs(&now)).unwrap(), None);
+
+        // Two changed past the first 64: the first of them is said, as comparing one at a time said it
+        now[66].body = more.bodies[70].body.clone();
+        now[68].body = more.bodies[71].body.clone();
+        assert_eq!(unmatched(&refs(&was), &refs(&now)).unwrap(), Some("body B66".to_string()));
     }
 
     #[test]
