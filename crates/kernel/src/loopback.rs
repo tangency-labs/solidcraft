@@ -476,6 +476,33 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::patch_edges_on_face(Self::own(body)?, at, Self::own(support)?, usize::try_from(face).ok()?, tolerance))
     }
 
+    fn morph(
+        &self,
+        target: &dyn HeldBody,
+        base: &dyn HeldBody,
+        base_face: u64,
+        control: &dyn HeldBody,
+        control_face: u64,
+        options: &solidcraft_kernel_api::HeldMorph,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcore_ops::morph::{MorphMapMode, MorphOptions, MorphProjection};
+        let options = MorphOptions {
+            projection: options.along.map_or(MorphProjection::Normal, MorphProjection::Direction),
+            map_mode: if options.translate { MorphMapMode::Translate } else { MorphMapMode::NormalToNormal },
+            scale: options.scale,
+            flip_u: options.flip_u,
+            flip_v: options.flip_v,
+            swap_uv: options.swap_uv,
+            tolerance: options.tolerance,
+            faces: match &options.faces {
+                Some(f) => Some(Self::indices(f)?),
+                None => None,
+            },
+        };
+        let (base_face, control_face) = (usize::try_from(base_face).ok()?, usize::try_from(control_face).ok()?);
+        Self::held(crate::morph_surface(Self::own(target)?, Self::own(base)?, base_face, Self::own(control)?, control_face, &options))
+    }
+
     fn split_body(
         &self,
         body: &dyn HeldBody,
@@ -1341,11 +1368,11 @@ mod tests {
     }
 
     /// With the loopback registered, a split that leaves faces the tool misses whole, a blend
-    /// between edge chains of two bodies it holds and a cap closing a rim on a face of another
-    /// body it holds are made by it, held by it, with solidcore's faces, history, missed faces
-    /// and boundary gap.
+    /// between edge chains of two bodies it holds, a cap closing a rim on a face of another body
+    /// it holds and a morph from one sheet it holds onto another are made by it, held by it, with
+    /// solidcore's faces, history, missed faces and boundary gap.
     #[test]
-    fn a_registered_kernel_splits_where_crossed_blends_and_caps_on_a_face() {
+    fn a_registered_kernel_splits_where_crossed_blends_caps_on_a_face_and_morphs() {
         use solidcore_record::Plane;
         let solid = boxed();
         let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
@@ -1378,15 +1405,28 @@ mod tests {
         let top = solid.face_at(top_at, 1e-6).unwrap();
         let cap = |opened: &Body, support: &Body| crate::patch_edges_on_face(opened, &rim, support, top, 1e-6).unwrap();
         let opened = crate::remove_faces(&solid, &[top]).unwrap();
+        // A 10 x 10 x 2 block morphed from a square sheet on z = 0 onto the same square at z = 5.
+        let sheet_at = |z: f64| {
+            use solidcore_record::{Loop2, Region2, Vec2};
+            let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]);
+            crate::patch_region(&Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, &Region2 { outer: square, holes: vec![] }).unwrap()
+        };
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).unwrap();
+        let (low, high) = (sheet_at(0.0), sheet_at(5.0));
+        let morph_options = solidcore_ops::morph::MorphOptions { tolerance: 0.05, ..Default::default() };
+        let morph = |block: &Body, low: &Body, high: &Body| crate::morph_surface(block, low, 0, high, 0, &morph_options).unwrap();
+        let want_morph = morph(&block, &low, &high);
+        let (held_block, held_low, held_high) = (held_of(&block), held_of(&low), held_of(&high));
         let want_split = crate::split_faces_where_crossed(&solid, &every, &plane).unwrap();
         let want_blend = [blend(&a, &b, false), blend(&a, &b, true)];
         let want_cap = cap(&opened, &solid);
-        let (got_split, got_blend, got_cap) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+        let (got_split, got_blend, got_cap, got_morph) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             let opened = crate::remove_faces(&held, &[top]).unwrap();
             (
                 crate::split_faces_where_crossed(&held, &every, &plane).unwrap(),
                 [blend(&held_a, &held_b, false), blend(&held_a, &held_b, true)],
                 cap(&opened, &held),
+                morph(&held_block, &held_low, &held_high),
             )
         });
         let ours = |b: &Body| b.held_body().is_some_and(|b| b.as_any().is::<Loopback>());
@@ -1405,7 +1445,12 @@ mod tests {
         assert!(ours(&got_cap), "cap on a face: the loopback holds the result");
         assert_eq!((got_cap.face_count(), got_cap.edge_count()), (want_cap.face_count(), want_cap.edge_count()));
         assert_eq!(got_cap.history(), want_cap.history(), "cap on a face: solidcore's history, renumbered");
-        for body in [&held, &held_a, &held_b] {
+        assert!(ours(&got_morph), "morph: the loopback holds the result");
+        assert_eq!((got_morph.face_count(), got_morph.edge_count()), (want_morph.face_count(), want_morph.edge_count()));
+        let bounds = |b: &Body| crate::measure(b).unwrap().bbox;
+        let (got_box, want_box) = (bounds(&got_morph), bounds(&want_morph));
+        assert!((got_box.min.z - want_box.min.z).abs() < 1e-9 && (want_box.min.z - 5.0).abs() < 0.1, "morph: the block raised 5: {got_box:?}");
+        for body in [&held, &held_a, &held_b, &held_block, &held_low, &held_high] {
             assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
         }
     }

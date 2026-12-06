@@ -262,6 +262,30 @@ pub struct EdgeTaper {
     pub law: RadiusLaw,
 }
 
+/// How a morph carries a body from one surface onto another ([`HeldKernel::morph`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldMorph {
+    /// The direction points are projected along onto the base surface; `None`: closest point
+    /// (along the normal).
+    pub along: Option<[f64; 3]>,
+    /// Whether the offset from the base surface is carried as the 3D vector it is
+    /// (`P + (S_target - S_base)`), rather than as the signed distance along the target
+    /// surface's normal.
+    pub translate: bool,
+    /// How far the deformation goes: 1 the full target surface, 0 none.
+    pub scale: f64,
+    /// Reverse the normalised `u` between the base and target surfaces.
+    pub flip_u: bool,
+    /// Reverse the normalised `v` between them.
+    pub flip_v: bool,
+    /// Swap the normalised `(u, v)` between them.
+    pub swap_uv: bool,
+    /// The refitting tolerance, in mm.
+    pub tolerance: f64,
+    /// The faces of the body to deform (the kernel's ids); `None`: the whole body.
+    pub faces: Option<Vec<u64>>,
+}
+
 /// What splits a body a kernel holds ([`HeldKernel::split_faces`], [`HeldKernel::split_body`],
 /// [`HeldKernel::trim_keep`]): [`crate::SplitTool`] with a tool body named the way the kernel
 /// names it, by its own face ids.
@@ -1088,6 +1112,21 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _support: &dyn HeldBody,
         _face: u64,
         _tolerance: f64,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `target` deformed by the map that carries face `base_face` of `base` onto face
+    /// `control_face` of `control` (faces by the kernel's ids; all three bodies this kernel's),
+    /// as `options` says, held by this kernel. `None`: the router runs solidcore's.
+    fn morph(
+        &self,
+        _target: &dyn HeldBody,
+        _base: &dyn HeldBody,
+        _base_face: u64,
+        _control: &dyn HeldBody,
+        _control_face: u64,
+        _options: &HeldMorph,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

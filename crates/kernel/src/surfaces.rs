@@ -314,6 +314,37 @@ pub fn morph_surface(
     if crate::watch::cancelled() {
         return Err(crate::watch::cancelled_error("morph"));
     }
+    if [target, base, control].iter().all(|b| crate::route::held_by_active(b)) {
+        use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+        // The faces by the kernel's ids: a face it gives no id for leaves the morph to solidcore.
+        let faces = match &options.faces {
+            Some(f) if !f.is_empty() => target.held_face_ids(f),
+            _ => Some(Vec::new()),
+        };
+        let (base_id, control_id) = (base.held_face_ids(&[base_face]), control.held_face_ids(&[control_face]));
+        let made = crate::route::held_of_many(&[target, base, control], "morph", |k, held| {
+            let held_options = solidcraft_kernel_api::HeldMorph {
+                along: match options.projection {
+                    MorphProjection::Normal => None,
+                    MorphProjection::Direction(d) => Some(d),
+                },
+                translate: matches!(options.map_mode, MorphMapMode::Translate),
+                scale: options.scale,
+                flip_u: options.flip_u,
+                flip_v: options.flip_v,
+                swap_uv: options.swap_uv,
+                tolerance: options.tolerance,
+                faces: faces.clone().filter(|f| !f.is_empty()),
+            };
+            match (held, base_id.as_deref()?, control_id.as_deref()?, &faces) {
+                ([t, b, c], [bf], [cf], Some(_)) => k.morph(*t, *b, *bf, *c, *cf, &held_options),
+                _ => None,
+            }
+        });
+        if let Some(made) = made {
+            return made;
+        }
+    }
     target.require_brep("Morph")?;
     base.require_brep("Morph base surface")?;
     control.require_brep("Morph target surface")?;
