@@ -1,3 +1,4 @@
+mod command_catalog;
 mod status_line;
 
 use crate::SolveApp;
@@ -5,6 +6,12 @@ use crate::ui_intent::Runtime;
 
 pub(super) fn runtime() -> Runtime<SolveApp> {
     let mut runtime = Runtime::default();
+    match command_catalog::CommandCatalog::new() {
+        Ok(catalog) => {
+            runtime.register(Box::new(catalog));
+        }
+        Err(error) => log::error!("Invalid catalog module ID: {error}"),
+    }
     match status_line::StatusLine::new() {
         Ok(status) => {
             runtime.register(Box::new(status));

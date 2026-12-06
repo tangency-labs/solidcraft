@@ -91,7 +91,11 @@ impl SolveApp {
         // A preference can hide a module before the next paint: the cached tree is
         // only reported as visible while the app still wants it shown.
         let shown = |id: &ModuleId| painted && self.ui_runtime.visible.contains(id) && self.module_wanted(std::borrow::Borrow::<str>::borrow(id));
-        let hidden = if query.all { self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id)) } else { Frame::default() };
+        let hidden = if query.all || query.module.is_some() {
+            self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id))
+        } else {
+            Frame::default()
+        };
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| shown(&m.module) && selected(&m.module)).map(|m| (m, true));
         let modules = visible.chain(hidden.modules.iter().map(|m| (m, false)));
         agent::AgentView::describe(state.frame, modules)
@@ -123,6 +127,34 @@ impl SolveApp {
             }
         }
         self.module_presentation.agent.reply();
+    }
+
+    /// The commands that the intents of a `ui.intent` request target, as engine steps
+    /// (`{"command", "params"}`), read from every module's current description.
+    pub(crate) fn intent_commands(&self, p: &Value) -> Vec<Value> {
+        let nodes: Vec<&str> = match p.get("intents").and_then(Value::as_array) {
+            Some(list) => list.iter().filter_map(|i| i.get("node").and_then(Value::as_str)).collect(),
+            None => p.get("node").and_then(Value::as_str).into_iter().collect(),
+        };
+        let Ok(frame) = serde_json::to_value(self.ui_runtime.describe_all(self)) else { return Vec::new() };
+        let mut found = Vec::new();
+        let mut pending = vec![&frame];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Object(o) => {
+                    if let (Some(id), Some(command)) =
+                        (o.get("id").and_then(Value::as_str), o.get("kind").and_then(|k| k.pointer("/action/action/command")))
+                        && nodes.contains(&id)
+                    {
+                        found.push(serde_json::json!({"command": command.get("id"), "params": command.get("params")}));
+                    }
+                    pending.extend(o.values());
+                }
+                Value::Array(a) => pending.extend(a),
+                _ => {}
+            }
+        }
+        found
     }
 
     /// Apply queued intents now, without painting (see `ui.intent` in control.rs).

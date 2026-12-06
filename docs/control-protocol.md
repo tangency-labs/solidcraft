@@ -1343,7 +1343,10 @@ action using the reported instance, then read the updated tree.
 ```
 
 Wait for each reply. The second reports `{"results":[{"node":"status/units","outcome":"handled"}],"effects":[],"frame":12}`
-if frame 12 applied the activation. In the third reply the `status/units` action has
+if frame 12 routed the activation to the module. A module can ignore an activation after
+checking current state. A disabled catalog command and a command that starts can both
+return `handled` with no effects. To confirm execution, check the resulting UI or command state.
+In the third reply the `status/units` action has
 `pressed: true` while the Units menu is open. Sending the activation again closes it.
 
 An obsolete instance reports `stale`, an unknown target reports `unroutable`, and an

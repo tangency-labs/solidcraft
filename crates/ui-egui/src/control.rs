@@ -953,6 +953,16 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         }
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
             if req.method == "ui.intent" {
+                // A scoped caller is authorised against the active design only. An intent that
+                // switches or loads a design would let the rest of its batch run on another one.
+                if stored.is_some()
+                    && let Some(c) = app
+                        .intent_commands(&p)
+                        .iter()
+                        .find_map(|step| switches_design(step).or_else(|| LOADS_A_FILE.into_iter().find(|id| is_command(command(step), id))))
+                {
+                    return err(format!("ui.intent: an intent runs {c}, which changes the active design; send it through engine.execute"));
+                }
                 return match app.post_module_intents(ctx, &p, req.reply.clone()) {
                     Ok(()) => {
                         // A caller with folders is authorised against this design and scope only:
@@ -2885,9 +2895,9 @@ pub(crate) mod tests {
         h.frame();
         assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
         let hidden = h.call("ui.describe", json!({"all":true}));
-        assert_eq!(hidden["result"]["modules"][0]["id"], "status");
-        assert_eq!(hidden["result"]["modules"][0]["visible"], false);
-        assert_eq!(hidden["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+        let status = hidden["result"]["modules"].as_array().unwrap().iter().find(|module| module["id"] == "status").unwrap();
+        assert_eq!(status["visible"], false);
+        assert_eq!(status["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
     }
 
     #[test]
@@ -2904,9 +2914,11 @@ pub(crate) mod tests {
         assert_eq!(describe_before_paint(&h, false).pointer(units), Some(&json!("in")));
         h.app.run("document.activate", json!({"document_id":first})).unwrap();
         assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
-        let current = describe_before_paint(&h, true);
+        let all = describe_before_paint(&h, true);
+        let Some(status) = all["modules"].as_array().and_then(|m| m.iter().find(|m| m["id"] == "status")) else { panic!("no status module: {all}") };
+        let current = json!({"modules": [status]});
         assert_eq!(current.pointer(units), Some(&json!("mm")));
-        assert_eq!(current["modules"][0]["visible"], false);
+        assert_eq!(status["visible"], false);
     }
 
     #[test]
@@ -2931,6 +2943,29 @@ pub(crate) mod tests {
             );
             assert_eq!(description["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["pressed"], open);
         }
+    }
+
+    #[test]
+    fn control_scoped_intent_refuses_a_design_switch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frame();
+        let all = describe_before_paint(&h, true).to_string();
+        // Any catalog action that loads a file or switches designs will do.
+        let ids: Vec<String> = ["file.insert_step", "file.insert_mesh", "doc.open", "view.next_tab", "document.close"]
+            .iter()
+            .filter_map(|c| {
+                let needle = format!(r#""command":{{"id":"{c}""#);
+                let at = all.find(&needle)?;
+                let start = all[..at].rfind(r#""id":"catalog/"#)? + 6;
+                Some(all[start..start + all[start..].find('"')?].to_string())
+            })
+            .collect();
+        let Some(node) = ids.first() else { panic!("no design-changing catalog action") };
+        let intent = json!({"node":node,"instance":{"module":"catalog","instance":0},"act":"activate","phase":"commit",
+            "allow_paths":[std::env::temp_dir().to_string_lossy()]});
+        let reply = h.call("ui.intent", intent);
+        assert!(reply.to_string().contains("changes the active design"), "{reply}");
     }
 
     #[test]
