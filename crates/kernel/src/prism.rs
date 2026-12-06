@@ -625,6 +625,26 @@ mod planar_tests {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
     #[test]
+    fn a_glyph_with_a_reversed_cubic_handle_extrudes() {
+        // Original millimeter stem: the lower edge initially turns left before
+        // returning right, with the far handle collapsed.
+        let v = |x, y| Vec2::new(x, y);
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Cubic { p0: v(0.0, 0.0), p1: v(-0.4, -0.001), p2: v(12.0, 0.0), p3: v(12.0, 0.0) },
+                    Seg2::Line { a: v(12.0, 0.0), b: v(12.0, 30.0) },
+                    Seg2::Line { a: v(12.0, 30.0), b: v(0.0, 30.0) },
+                    Seg2::Line { a: v(0.0, 30.0), b: v(0.0, 0.0) },
+                ],
+            },
+            holes: vec![],
+        };
+        let body = extrude_planar_regions(&Plane::XY, &[region], 0.0, 3.0).unwrap();
+        let check = crate::validation::failing_check(&body).unwrap();
+        assert!(check.is_none(), "{check:?}");
+    }
+    #[test]
     fn free_form_loops_that_are_not_finite_are_refused() {
         let plate = rectangle(Vec2::ZERO, Vec2::new(100.0, 60.0));
         let mut bad = ellipse(Vec2::new(40.0, 30.0), 15.0, 8.0);
