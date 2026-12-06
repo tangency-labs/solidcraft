@@ -22,6 +22,7 @@ mod ao;
 pub use ao::GroundAo;
 mod clouds;
 mod edges;
+mod gl_shader;
 mod gpu_cull;
 mod hiz;
 mod indirect;
@@ -4082,7 +4083,8 @@ impl Renderer {
     /// kind. When the two differ (a 1× window pass with no depth, say, and a multisampled scene
     /// target), the scene is always drawn offscreen and blitted into the window's pass.
     pub fn with_window_target(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>) -> Self {
-        let source = format!("{SHADER}\n{}", pbr::SOURCE);
+        let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
+        let source = format!("{viewport}\n{}", pbr::SOURCE);
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_viewport"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let studio_layout = Environment::layout_entries();
@@ -4714,7 +4716,7 @@ impl Renderer {
             // which read a storage buffer in the vertex stage), only where the device can.
             let edge_layout = edges::supported(device).then(|| edges::bind_layout(device));
             let edge_pipes = edge_layout.as_ref().map(|edge_bgl| {
-                let source = format!("{SHADER}\n{}\n{}", pbr::SOURCE, edges::SHADER);
+                let source = format!("{viewport}\n{}\n{}", pbr::SOURCE, edges::SHADER);
                 let module = device
                     .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_edges"), source: wgpu::ShaderSource::Wgsl(source.into()) });
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -7445,18 +7447,22 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
     }
 
-    /// Every render shader compiles to desktop GLSL without `invariant gl_FragCoord` in its
-    /// fragment shaders (rejected by GLSL < 4.20 and TeraScale OpenGL drivers, #11357), while
-    /// vertex outputs keep `invariant gl_Position`.
+    /// Every render shader sent to OpenGL compiles to desktop GLSL without `invariant gl_FragCoord`
+    /// in its fragment shaders (rejected by GLSL < 4.20 and TeraScale OpenGL drivers, #11357),
+    /// while vertex outputs keep `invariant gl_Position`.
     #[test]
     fn opengl_fragment_shaders_omit_invariant_frag_coord() {
         use naga::back::glsl;
-        let combined = format!("{}\n{}\n{}", super::SHADER, crate::pbr::SOURCE, super::edges::SHADER);
+        let gl_viewport = super::gl_shader::viewport_shader(wgpu::Backend::Gl);
+        assert!(matches!(gl_viewport, std::borrow::Cow::Owned(_)), "OpenGL backend must apply the fragment-input rewrite");
+        let gl_viewport_pbr = format!("{gl_viewport}\n{}", crate::pbr::SOURCE);
+        let gl_combined = format!("{gl_viewport}\n{}\n{}", crate::pbr::SOURCE, super::edges::SHADER);
         let depth_reset = super::DEPTH_RESET_SHADER.replace("FAR", "1.0");
         let shadow_mask = super::ground_shadow::MASK_SHADER.replace("CLIP_PLANES", &super::MAX_SECTION_PLANES.to_string());
         let shaders = [
-            ("viewport", super::SHADER, 330),
-            ("viewport+pbr+edges", combined.as_str(), 410),
+            ("viewport", gl_viewport.as_ref(), 330),
+            ("viewport+pbr", gl_viewport_pbr.as_str(), 330),
+            ("viewport+pbr+edges", gl_combined.as_str(), 410),
             ("depth_reset", depth_reset.as_str(), 330),
             ("ss_blit", super::SS_SHADER, 330),
             ("oit_composite", super::oit::COMPOSITE, 330),
@@ -7466,6 +7472,7 @@ mod tests {
             ("capture_background", crate::capture::BACKGROUND_SHADER, 330),
         ];
         let mut saw_invariant_vertex = 0usize;
+        let mut saw_fragment = 0usize;
         for (name, source, version) in shaders {
             let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
             let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
@@ -7486,6 +7493,7 @@ mod tests {
                 writer.write().unwrap_or_else(|e| panic!("{name}::{}: {e}", ep.name));
                 if ep.stage == naga::ShaderStage::Fragment {
                     assert!(!glsl_out.contains("invariant gl_FragCoord"), "{name}::{} emitted `invariant gl_FragCoord`:\n{glsl_out}", ep.name);
+                    saw_fragment += 1;
                 } else if name == "viewport" && matches!(ep.name.as_str(), "vs_tri" | "vs_tri_planned" | "vs_tri_inst" | "vs_tri_inst_flat") {
                     assert!(glsl_out.contains("invariant gl_Position"), "{name}::{} lost `invariant gl_Position`:\n{glsl_out}", ep.name);
                     saw_invariant_vertex += 1;
@@ -7493,6 +7501,7 @@ mod tests {
             }
         }
         assert_eq!(saw_invariant_vertex, 4);
+        assert!(saw_fragment > 0);
     }
 
     /// The ambient occlusion sample count rides in the uniform's `ao.y`, beside the radius, kept
