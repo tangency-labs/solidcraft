@@ -145,6 +145,11 @@ and SolidCraft picks the one matching how it was installed:
 | Windows `.exe` | anywhere else on Windows | `solidcraft-windows-<arch>-portable.zip` (its `solidcraft.exe`; `SolidCraft-<version>-windows-x64.exe` for releases without the zip) | Replace the old `.exe` with the zip's `solidcraft.exe` |
 | macOS | inside `SolidCraft.app` | `solidcraft-macos-universal.dmg` | Quit SolidCraft, then drag the new app to Applications |
 
+Releases from 0.58.0 on no longer attach the raw `SolidCraft-<version>-windows-x64.exe`. A
+standalone `.exe` of SolidCraft 0.53 or older looks only for that file, so its Download button
+opens the release page: download the `.msi` or the portable zip once by hand, and later versions
+update themselves.
+
 The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button. The
 Flatpak has no network permission and Flatpak itself (or your software center) offers its
 updates, so it never checks. Release builds compare versions as [semver](https://semver.org): a nightly build counts

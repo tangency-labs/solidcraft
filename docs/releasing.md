@@ -9,17 +9,18 @@ version bump and no patch release for every merge.
 ## Names and deployment
 
 Every release asset, binary, installer product name and package uses the SolidCraft name
-(`solidcraft-<version>-linux-<arch>.AppImage`, `SolidCraft-<version>-windows-x64.exe`,
+(`solidcraft-<version>-linux-<arch>.AppImage`, `solidcraft-<version>-windows-x64.msi`,
 `solidcraft-cli` archives, …). The old name survives only in the shims listed in
 [compatibility.md](compatibility.md) (the end-of-life Flatpak refs of the old Linux app ID, the legacy `.zsync` and `.flatpakrepo`
 copies, the deprecated old-name CLI alias); keep them until that document says they can go. Do not
 rewrite published assets, checksums, tags or historical release notes of earlier versions.
 
-The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is still published
-because SolidCraft 0.53 and older update a standalone `.exe` from it. From 0.54 the updater takes
-the same `solidcraft.exe` from `solidcraft-windows-x64-portable.zip` instead and uses the raw
-`.exe` only when a release has no zip. Stop publishing the raw `.exe` two minor releases after
-that updater shipped (from 0.56), and say so in that release's notes.
+The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is no longer published,
+from 0.58.0 on. From 0.54 the updater updates a standalone `.exe` from the same `solidcraft.exe` in
+`solidcraft-windows-x64-portable.zip`, and reads the raw `.exe` only from older releases that have
+no zip; keep that fallback. SolidCraft 0.53 and older look only for the raw `.exe`, so their
+Download button opens the release page: those installs download a newer version once by hand
+(the `.msi`, or the portable zip's `solidcraft.exe`). The 0.58.0 release notes say so.
 
 The main installers (`.msi`, portable `.zip`, `.dmg`, `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.snap`) are
 also attached without the version in their names, for example `solidcraft-windows-x64.msi` and
