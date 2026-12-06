@@ -555,4 +555,378 @@ mod tests {
             x_coinc.curve_types
         );
     }
+
+    /// Exact domain-boundary clipping regressions (`quadric::clip` and `trace2d::Emit::emit`):
+    /// narrow arcs, small partner faces on large bodies, narrow outside gaps, and boundary
+    /// tangency must never be dropped or merged by uniform curve sampling.
+    #[test]
+    fn exact_domain_clipping_preserves_narrow_arcs_and_gaps() {
+        use solidcore::math::det;
+
+        let k = Kernel::default();
+
+        // 1. A0-2 `009-near-tangent-overlap-1e-3`: cylinder r=10 rotated 35 deg off knot lines,
+        //    dipping 1e-3 into the box's end-cap plane x=0 ([0,40]x[0,20]), chord ~0.283 mm.
+        let mut pln_009 = Plane::new(
+            Vec3::new(0.0, 40.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 40.0, 20.0),
+        );
+        pln_009.make_nurb().unwrap();
+        let mut cyl_009 = Cone::new_cylinder_bounded(
+            Vec3::new(-5.0, 20.0, 29.999),
+            Vec3::new(0.0, 0.817_868_193_157_977_3, 0.575_405_612_260_173_7),
+            Vec3::new(0.0, -0.575_405_612_260_173_7, 0.817_868_193_157_977_3),
+            10.0,
+            0.0,
+            360.0,
+            70.0,
+            false,
+            false,
+            false,
+        );
+        cyl_009.make_nurb(&k).unwrap();
+        let (p009, c009) = (Surface::from(pln_009), Surface::from(cyl_009));
+        let x009 = run(&k, &p009, &c009);
+        assert_eq!(
+            x009.curves_3d.len(),
+            1,
+            "009 rotated 1e-3 dip must produce 1 Crossing arc, got {}",
+            x009.curves_3d.len()
+        );
+        assert_eq!(x009.curve_types, vec![TsectCurveType::Crossing]);
+        check(
+            &k,
+            &x009,
+            [&p009, &c009],
+            |q| {
+                q.x.abs()
+                    .max((det::hypot(q.y - 20.0, q.z - 29.999) - 10.0).abs())
+            },
+            1e-6,
+        );
+
+        // 2. A0-2 `19685`: 1005 mm cone intersecting a tiny 0.4 mm cylinder (r=0.05) strictly
+        //    inside the cone's height domain (so max_step = 20 mm >> 0.4 mm).
+        let mut cone_19685 = Cone::new_bounded(
+            Vec3::new(0.0, 0.0, 1005.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            0.4375,
+            2.95,
+            0.0,
+            360.0,
+            1005.0,
+            false,
+            false,
+            false,
+        );
+        cone_19685.make_nurb(&k).unwrap();
+        let mut cyl_19685 = Cone::new_cylinder_bounded(
+            Vec3::new(-0.4, -0.15, 999.6),
+            Vec3::new(0.817_868_193_157_977_3, 0.575_405_612_260_173_7, 0.0),
+            Vec3::new(-0.575_405_612_260_173_7, 0.817_868_193_157_977_3, 0.0),
+            0.05,
+            0.0,
+            360.0,
+            0.4,
+            false,
+            false,
+            false,
+        );
+        cyl_19685.make_nurb(&k).unwrap();
+        let (k19685, c19685) = (Surface::from(cone_19685), Surface::from(cyl_19685));
+        let x19685 = run(&k, &k19685, &c19685);
+        assert_eq!(
+            x19685.curves_3d.len(),
+            2,
+            "19685 1005mm cone vs 0.4mm cylinder must produce 2 Crossing arcs, got {}",
+            x19685.curves_3d.len()
+        );
+        assert!(x19685
+            .curve_types
+            .iter()
+            .all(|&t| t == TsectCurveType::Crossing));
+
+        // 3. A0-2 `5126` Menger sponge / `023` lip: 100 mm plane vs tiny 0.01 mm plane strictly
+        //    in the interior (max_step ~ 2.8 mm >> 0.01 mm).
+        let mut big_p = Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 100.0, 100.0),
+        );
+        big_p.make_nurb().unwrap();
+        let mut tiny_p = Plane::new(
+            Vec3::new(37.13, 41.29, -0.005),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 0.01, 0.01),
+        );
+        tiny_p.make_nurb().unwrap();
+        let (bp, tp) = (Surface::from(big_p), Surface::from(tiny_p));
+        let x_pp = run(&k, &bp, &tp);
+        assert_eq!(
+            x_pp.curves_3d.len(),
+            1,
+            "100mm plane vs 0.01mm plane must produce 1 Crossing line, got {}",
+            x_pp.curves_3d.len()
+        );
+        assert_eq!(x_pp.curve_types, vec![TsectCurveType::Crossing]);
+        check(
+            &k,
+            &x_pp,
+            [&bp, &tp],
+            |q| q.z.abs().max((q.y - 41.29).abs()),
+            1e-7,
+        );
+
+        // 4. `quadric::clip` Plane/Sphere narrow arcs AND narrow outside gap (gen0072/tess0033):
+        //    (a) R=10 sphere cut by narrow 0.01 mm planar strip off knot lines -> 2 open arcs.
+        let s10 = sphere(&k, 10.0);
+        let mut strip_p = Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(3.713, -12.0, 3.723, 12.0),
+        );
+        strip_p.make_nurb().unwrap();
+        let strip_s = Surface::from(strip_p);
+        let x_strip = run(&k, &strip_s, &s10);
+        assert_eq!(
+            x_strip.curves_3d.len(),
+            2,
+            "Plane/Sphere narrow 0.01mm strip must produce 2 arcs, got {}",
+            x_strip.curves_3d.len()
+        );
+
+        //    (b) R=10 sphere cut by plane [-12, 12] x [-9.999, 12]: circle dips 1e-3 OUTSIDE
+        //        y < -9.999 over a 0.283 mm gap -> must be ONE OPEN arc, NOT a closed loop!
+        let mut gap_p = Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-12.0, -9.999, 12.0, 12.0),
+        );
+        gap_p.make_nurb().unwrap();
+        let gap_s = Surface::from(gap_p);
+        let x_gap = run(&k, &gap_s, &s10);
+        assert!(
+            !x_gap.curves_3d.is_empty(),
+            "Plane/Sphere with 0.283mm outside gap must produce curve(s)"
+        );
+        let any_inside_gap = x_gap
+            .curves_3d
+            .iter()
+            .any(|c| samples(&k, c, 400).into_iter().any(|q| q.y < -9.999 - 1e-5));
+        assert!(
+            !any_inside_gap,
+            "Plane/Sphere must NOT bridge across the 0.283mm outside gap at y < -9.999"
+        );
+        // Must actually be open (at least one endpoint near y = -9.999, not closed across the gap).
+        let ivl0 = x_gap.curves_3d[0].natural_interval();
+        let end_a = x_gap.curves_3d[0].evaluate_point(&k, ivl0.min()).unwrap();
+        let end_b = x_gap.curves_3d[0].evaluate_point(&k, ivl0.max()).unwrap();
+        assert!(
+            end_a.distance(end_b) > 0.2 || x_gap.curves_3d.len() >= 2,
+            "Plane/Sphere curve must stay open across the 0.283mm gap: ends {end_a:?} .. {end_b:?}"
+        );
+
+        //    (c) Doot Round 6 tangency event (not a toggle): unit sphere vs plane kissing circle
+        //        from outside (x in [1.0, 5.0]) -> 0 crossing arcs; kissing from inside
+        //        (x in [-5.0, 1.0]) -> full circle retained (not broken or dropped).
+        let s1 = sphere(&k, 1.0);
+        let mut out_tan_p = Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(1.0, -5.0, 5.0, 5.0),
+        );
+        out_tan_p.make_nurb().unwrap();
+        let x_out_tan = run(&k, &Surface::from(out_tan_p), &s1);
+        assert!(
+            x_out_tan
+                .curve_types
+                .iter()
+                .all(|&t| t == TsectCurveType::Touching),
+            "externally tangent plane boundary must produce no crossing arcs, got {:?}",
+            x_out_tan.curve_types
+        );
+
+        let mut in_tan_p = Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-5.0, -5.0, 1.0, 5.0),
+        );
+        in_tan_p.make_nurb().unwrap();
+        let in_tan_s = Surface::from(in_tan_p);
+        let x_in_tan = run(&k, &in_tan_s, &s1);
+        assert!(
+            !x_in_tan.curves_3d.is_empty()
+                && x_in_tan
+                    .curve_types
+                    .iter()
+                    .all(|&t| t == TsectCurveType::Crossing),
+            "internally tangent plane boundary must retain full Crossing circle, got {:?}",
+            x_in_tan.curve_types
+        );
+    }
+
+    /// Narrow faceted prisms (`3368`), non-planar cubic spline boundaries, and
+    /// partial torus top-ridge boundaries (`v = pi/2`, where the constant-z plane
+    /// is tangent to the torus and must fall back to exact 3D curve-surface hits).
+    #[test]
+    fn exact_domain_clipping_curved_edges_and_facets() {
+        use crate::patches::geom3::{Frame, V3 as Exact3};
+        use crate::patches::surface3::Surf;
+
+        let k = Kernel::default();
+
+        // 1. A0-2 `3368`-style narrow 0.15 mm facet on a 40 mm bore cylinder.
+        let mut bore = Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, -20.0),
+            Vec3::new(0.817_868_193_157_977_3, 0.575_405_612_260_173_7, 0.0),
+            Vec3::new(-0.575_405_612_260_173_7, 0.817_868_193_157_977_3, 0.0),
+            10.0,
+            0.0,
+            360.0,
+            40.0,
+            false,
+            false,
+            false,
+        );
+        bore.make_nurb(&k).unwrap();
+        let mut facet = Plane::new(
+            Vec3::new(0.0, -0.075, 3.713),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(9.0, 0.0, 11.0, 0.15),
+        );
+        facet.make_nurb().unwrap();
+        let (sb, sf) = (Surface::from(bore), Surface::from(facet));
+        let x_facet = run(&k, &sb, &sf);
+        assert_eq!(
+            x_facet.curves_3d.len(),
+            1,
+            "narrow 0.15mm facet on 40mm bore must produce 1 Crossing arc, got {}",
+            x_facet.curves_3d.len()
+        );
+        assert_eq!(x_facet.curve_types, vec![TsectCurveType::Crossing]);
+
+        // 2. Large plane (100 mm) vs narrow 0.05 mm twisted cubic B-spline patch
+        //    whose boundary edges are non-planar 3D cubic curves (`curved_edges` path).
+        let big_plane = Patch {
+            u_degree: 1,
+            v_degree: 1,
+            u_count: 2,
+            v_count: 2,
+            poles: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 100.0, 0.0],
+                [100.0, 0.0, 0.0],
+                [100.0, 100.0, 0.0],
+            ],
+            weights: None,
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            analytic: Some(Surf::Plane {
+                f: Frame {
+                    o: Exact3::new(0.0, 0.0, 0.0),
+                    z: Exact3::new(0.0, 0.0, 1.0),
+                    x: Exact3::new(1.0, 0.0, 0.0),
+                },
+            }),
+        };
+        // Twisted cubic strip: x in [37.10, 37.15] (0.05 mm wide), z in [-1, 1],
+        // y = 41.0 + 0.4 * u^3 + 0.3 * sin-like cubic wave in v (non-planar boundaries!).
+        let mut poles = Vec::with_capacity(16);
+        for i in 0..4usize {
+            let u = i as f64 / 3.0;
+            let x = 37.10 + 0.05 * u;
+            for j in 0..4usize {
+                let v = j as f64 / 3.0;
+                let z = -1.0 + 2.0 * v;
+                let y = 41.0 + 0.4 * u * u * u + [0.0, 0.35, -0.35, 0.0][j] + 0.1 * u * z;
+                poles.push([x, y, z]);
+            }
+        }
+        let twisted = Patch {
+            u_degree: 3,
+            v_degree: 3,
+            u_count: 4,
+            v_count: 4,
+            poles,
+            weights: None,
+            u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            analytic: None,
+        };
+        let x_twisted = intersect_bodies(&[big_plane], &[twisted], &Options::default()).unwrap();
+        assert_eq!(
+            x_twisted.curves.len(),
+            1,
+            "100mm plane vs 0.05mm twisted cubic strip must produce 1 Crossing curve, got {}",
+            x_twisted.curves.len()
+        );
+        assert!(x_twisted.curves[0].points.len() >= 2);
+        for q in &x_twisted.curves[0].points {
+            assert!(q.p[2].abs() < 1e-9, "point off z=0 plane: {:?}", q.p);
+            assert!(
+                q.p[0] >= 37.10 - 1e-6 && q.p[0] <= 37.15 + 1e-6,
+                "point outside x strip: {:?}",
+                q.p
+            );
+        }
+
+        // 3. Partial torus ending right at the top ridge v = +pi/2 (where z = +r
+        //    is tangent to the torus, so the ridge boundary must be clipped via
+        //    exact 3D curve-surface hits) cut by a large vertical plane x = 0.
+        let mut torus = solidcore::surface::torus::Torus::new(
+            &k,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 90.0),
+            10.0,
+            2.0,
+            solidcore::surface::torus::TorusOptions::default(),
+        )
+        .unwrap();
+        torus.make_nurb(&k).unwrap();
+        let mut v_plane = Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-100.0, -100.0, 100.0, 100.0),
+        );
+        v_plane.make_nurb().unwrap();
+        let (st, svp) = (Surface::from(torus), Surface::from(v_plane));
+        let x_torus = run(&k, &st, &svp);
+        assert_eq!(
+            x_torus.curves_3d.len(),
+            2,
+            "partial torus [0, 90 deg] vs vertical plane must produce 2 quarter-circle arcs, got {}",
+            x_torus.curves_3d.len()
+        );
+        for c in &x_torus.curves_3d {
+            for q in samples(&k, c, 64) {
+                assert!(q.z >= -1e-6 && q.z <= 2.0 + 1e-6, "z out of [0, 2]: {q:?}");
+                assert!(
+                    q.y.abs() >= 10.0 - 1e-5,
+                    "crossed top ridge into inner half: {q:?}"
+                );
+            }
+        }
+    }
 }

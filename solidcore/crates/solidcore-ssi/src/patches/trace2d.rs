@@ -25,11 +25,15 @@
 //! (`invert::Side`), and Q's domain clips the curves.
 
 use crate::patches::coincide::{sample_points, Spacing};
-use crate::patches::field::{casteljau, elevate1, roots, split1, Bern, Field};
+use crate::patches::field::{casteljau, compose_plane, elevate1, roots, split1, Bern, Field};
 use crate::patches::intersect::{Arc, CurveKind, CurvePoint, Param};
-use crate::patches::invert::Side;
+use crate::patches::invert::{piece_boundary_carriers, BoundaryCarriers, Side};
 use crate::patches::patch::Patch;
-use crate::patches::piece::{box_of, boxes_apart, cross, dot, norm, sub, Piece, V3};
+use crate::patches::piece::{
+    box_of, boxes_apart, cross, curve_at, curve_hull, dot, norm, slab_apart, split_curve, sub,
+    Piece, H, V3,
+};
+use crate::patches::small::{solve_damped, System};
 use crate::patches::Error;
 use solidcore::math::det;
 
@@ -98,6 +102,7 @@ pub(crate) fn trace_pair(
         (a, ia, pb, pa)
     };
     let side = Side::with_pieces(q, iq, q_pieces.to_vec())?;
+    let carriers = side.boundary_carriers();
     // Only pieces whose boxes meet the other patch's are composed: a 31 x 31
     // span plane against a sphere (ssi-corpus c9n_many_spans_plane_sphere) has
     // 961 pieces and a circle crossing a few dozen.
@@ -122,14 +127,16 @@ pub(crate) fn trace_pair(
         let Some(found) = cells(piece, g, scale, surf, settings, None) else {
             return Ok(None);
         };
-        let ctx = Emit {
+        let ctx = Emit::new(
             piece,
-            side: &side,
+            &side,
             p_is_a,
-            spacing: &settings.spacing,
-            clip: None,
-            local: None,
-        };
+            &settings.spacing,
+            None,
+            None,
+            &carriers,
+            pad,
+        );
         let (more, touches, met) = emit_found(&ctx, &found, surf, poles);
         arcs.extend(more);
         points.extend(touches);
@@ -265,14 +272,18 @@ pub(crate) fn trace_local(
         &local_settings,
         Some((local.gradient, local.hessian)),
     )?;
-    let ctx = Emit {
-        piece: a,
+    let carriers = piece_boundary_carriers(b);
+    let pad = 1e-9 * a.size().max(b.size()).max(1.0);
+    let ctx = Emit::new(
+        a,
         side,
-        p_is_a: true,
-        spacing: &settings.spacing,
-        clip: Some([b.u0, b.u1, b.v0, b.v1]),
-        local: Some((b, dir)),
-    };
+        true,
+        &settings.spacing,
+        Some([b.u0, b.u1, b.v0, b.v1]),
+        Some((b, dir)),
+        &carriers,
+        pad,
+    );
     Some(emit_found(&ctx, &found, &field, poles))
 }
 
@@ -1326,6 +1337,7 @@ fn sweep_sides(
                     cell_t: (cell.t0, cell.t1),
                     g: cell.g.clone(),
                     dg: d.clone(),
+                    clear,
                     dir,
                     x0,
                     x1,
@@ -1373,6 +1385,7 @@ fn sweep_lines(cell: &Cell, dir: usize, a: f64, b: f64, clear: f64, out: &mut Ve
                 cell_t: (cell.t0, cell.t1),
                 g: cell.g.clone(),
                 dg: dg.clone(),
+                clear,
                 dir,
                 x0,
                 x1,
@@ -1393,6 +1406,8 @@ struct Sweep {
     /// g's derivative along the solved coordinate, of one sign on the cell
     /// (on each side of the valley, for a bracket beside one).
     dg: Bern,
+    /// Rounding/approximation band for g's coefficients on this cell.
+    clear: f64,
     /// 0: swept along s, solved for t (∂g/∂t of one sign); 1: the reverse.
     dir: usize,
     x0: f64,
@@ -1863,6 +1878,7 @@ fn edge_sweep(cell: &Cell, e: usize, x0: f64, x1: f64) -> Sweep {
             dv: 0,
             c: vec![1.0],
         },
+        clear: 1e-14,
         dir,
         x0,
         x1,
@@ -1883,6 +1899,7 @@ fn sweep_cell(piece: &Piece, cell: &Cell, dir: usize, clear: f64, out: &mut Vec<
         cell_t: (cell.t0, cell.t1),
         g: cell.g.clone(),
         dg: dg.clone(),
+        clear,
         dir,
         x0,
         x1,
@@ -1954,9 +1971,56 @@ struct Emit<'e> {
     /// separation's only to its band, so each point is polished onto the
     /// intersection before it is placed (`taylor::polish`).
     local: Option<(&'e Piece, V3)>,
+    /// Planar boundary carriers of the other patch composed onto `piece` that
+    /// are not proved strictly one-sign over `piece`, each with its rounding band.
+    boundary_planes: Vec<(Bern, f64)>,
+    /// Non-planar / curved boundary Bézier curves of the other patch whose
+    /// bounding boxes meet `piece`'s box.
+    boundary_edges: Vec<(Vec<H>, [f64; 6])>,
+    /// Bounding-box padding used for curved boundary edge intersection.
+    pad: f64,
 }
 
-impl Emit<'_> {
+impl<'e> Emit<'e> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        piece: &'e Piece,
+        side: &'e Side,
+        p_is_a: bool,
+        spacing: &'e Spacing,
+        clip: Option<[f64; 4]>,
+        local: Option<(&'e Piece, V3)>,
+        carriers: &BoundaryCarriers,
+        pad: f64,
+    ) -> Self {
+        let mut boundary_planes = Vec::new();
+        for &(origin, normal) in &carriers.planes {
+            let (b, scale) = compose_plane(piece, origin, normal);
+            let clear = 64.0 * f64::EPSILON * scale;
+            if !b.one_sign(clear) {
+                boundary_planes.push((b, clear));
+            }
+        }
+        let mut boundary_edges = Vec::new();
+        for edge in &carriers.edges {
+            let hull = curve_hull(edge);
+            if !boxes_apart(&hull.bounds, piece.bounds(), pad) {
+                boundary_edges.push((edge.clone(), hull.bounds));
+            }
+        }
+        Emit {
+            piece,
+            side,
+            p_is_a,
+            spacing,
+            clip,
+            local,
+            boundary_planes,
+            boundary_edges,
+            pad,
+        }
+    }
+
     fn point(
         &self,
         sweep: &Sweep,
@@ -1988,13 +2052,19 @@ impl Emit<'_> {
         if let Some((b, dir)) = self.local {
             return self.ray_point(s, t, p, b, dir);
         }
-        let quv = self.side.place(p, hint)?;
+        let mut quv = self.side.place(p, hint)?;
         let mine = Param {
             patch: piece.patch,
             u: piece.u0 + s * (piece.u1 - piece.u0),
             v: piece.v0 + t * (piece.v1 - piece.v0),
         };
         let mut margin = self.side.margin(quv, 0.0);
+        if self.clip.is_none() && margin < -1e-12 {
+            if let Some(c) = self.side.clamped(p, quv) {
+                quv = c;
+                margin = 0.0;
+            }
+        }
         if let Some([u0, u1, v0, v1]) = self.clip {
             let d = self.side.domain;
             let (su, sv) = (d[1] - d[0], d[3] - d[2]);
@@ -2062,72 +2132,330 @@ impl Emit<'_> {
         Some((CurvePoint { p: at, a, b: bp }, margin, quv))
     }
 
-    /// The sweep's arcs inside the other patch's domain; oriented along nA × nB
-    /// when `orient`, else along the sweep (on a tangent curve nA × nB vanishes).
+    /// Exact boundary crossing point between an inside parameter `inside_l` and
+    /// an outside parameter `outside_l`, keeping the inside end.
+    fn bisect_boundary(
+        &self,
+        sweep: &Sweep,
+        x_of: &dyn Fn(f64) -> f64,
+        mut inside_l: f64,
+        mut outside_l: f64,
+        hint: Option<(f64, f64)>,
+    ) -> Option<CurvePoint> {
+        let probe = |l: f64| {
+            self.point(sweep, x_of(l), hint)
+                .filter(|(_, m, _)| *m >= -1e-12)
+                .or_else(|| self.point(sweep, x_of(l), None))
+        };
+        for _ in 0..60 {
+            let mid = 0.5 * (inside_l + outside_l);
+            if probe(mid).is_some_and(|(_, m, _)| m >= -1e-12) {
+                inside_l = mid;
+            } else {
+                outside_l = mid;
+            }
+        }
+        probe(inside_l).map(|(q, _, _)| q)
+    }
+
+    /// All sweep parameters `l` in `[0, 1]` where a non-planar / curved
+    /// boundary edge meets `self.piece` on `sweep`'s branch.
+    fn edge_piece_events(
+        &self,
+        sweep: &Sweep,
+        edge: &[H],
+        edge_box: &[f64; 6],
+        events: &mut Vec<f64>,
+    ) {
+        let span = sweep.x1 - sweep.x0;
+        if !(span > 0.0) || boxes_apart(edge_box, self.piece.bounds(), self.pad) {
+            return;
+        }
+        let (u0, u1, v0, v1) = if sweep.dir == 0 {
+            (sweep.x0, sweep.x1, 0.0, 1.0)
+        } else {
+            (0.0, 1.0, sweep.x0, sweep.x1)
+        };
+        let ps0 = sweep.cell_s.0 + u0 * (sweep.cell_s.1 - sweep.cell_s.0);
+        let ps1 = sweep.cell_s.0 + u1 * (sweep.cell_s.1 - sweep.cell_s.0);
+        let pt0 = sweep.cell_t.0 + v0 * (sweep.cell_t.1 - sweep.cell_t.0);
+        let pt1 = sweep.cell_t.0 + v1 * (sweep.cell_t.1 - sweep.cell_t.0);
+        let piece_size = self.piece.size().max(f64::MIN_POSITIVE);
+        let res = (1e-6 * piece_size).max(1e-12);
+        let tol = 1e-10 * piece_size;
+
+        let newton = |tau: f64, s: f64, t: f64| -> Option<[f64; 3]> {
+            let mut x = [tau, s, t];
+            let mut best = x;
+            let mut best_res = f64::INFINITY;
+            for _ in 0..40 {
+                let (c, cd) = curve_at(edge, x[0]);
+                let e = self.piece.evaluate(x[1], x[2]);
+                let residual = norm(sub(c, e.point));
+                if residual < best_res {
+                    best = x;
+                    best_res = residual;
+                }
+                if residual == 0.0 {
+                    break;
+                }
+                let mut system = System::new(3, 3);
+                let r = sub(e.point, c);
+                for ((row, rk), (((&ck, &sk), &tk), &rv)) in system
+                    .j
+                    .iter_mut()
+                    .zip(&mut system.r)
+                    .zip(cd.iter().zip(&e.ds).zip(&e.dt).zip(&r))
+                {
+                    *row = [ck, -sk, -tk, 0.0];
+                    *rk = rv;
+                }
+                let step = solve_damped(&system)?;
+                x = [x[0] + step[0], x[1] + step[1], x[2] + step[2]];
+                if x.iter().any(|v| !v.is_finite() || *v < -0.25 || *v > 1.25) {
+                    break;
+                }
+                if step[0].abs().max(step[1].abs()).max(step[2].abs()) < 1e-15 {
+                    let last = norm(sub(
+                        curve_at(edge, x[0]).0,
+                        self.piece.evaluate(x[1], x[2]).point,
+                    ));
+                    if last < best_res {
+                        best = x;
+                        best_res = last;
+                    }
+                    break;
+                }
+            }
+            let (c, _) = curve_at(edge, best[0]);
+            let rounding = 64.0 * f64::EPSILON * c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            (best_res <= tol.max(rounding)).then_some(best)
+        };
+
+        let mut stack: Vec<(Vec<H>, f64, f64, &Piece, usize)> =
+            vec![(edge.to_vec(), 0.0, 1.0, self.piece, 0)];
+        let mut budget = 4096usize;
+        while let Some((sub_curve, tau0, tau1, sub_piece, depth)) = stack.pop() {
+            let (s_lo, t_lo) = self.piece.local_of(sub_piece, 0.0, 0.0);
+            let (s_hi, t_hi) = self.piece.local_of(sub_piece, 1.0, 1.0);
+            if s_hi < ps0 - 1e-12 || s_lo > ps1 + 1e-12 || t_hi < pt0 - 1e-12 || t_lo > pt1 + 1e-12
+            {
+                continue;
+            }
+            let hull = curve_hull(&sub_curve);
+            if boxes_apart(&hull.bounds, sub_piece.bounds(), self.pad) {
+                continue;
+            }
+            if let Some(cone) = sub_piece.cone() {
+                if slab_apart(&hull.points, sub_piece.points(), cone.axis, self.pad) {
+                    continue;
+                }
+            }
+            let small = hull.size <= res && sub_piece.size() <= res;
+            let transversal = match (hull.cone, sub_piece.cone()) {
+                (Some(hc), Some(pc)) if hc.angle < 0.25 && pc.angle < 0.25 => {
+                    let theta = det::acos(dot(hc.axis, pc.axis).clamp(-1.0, 1.0));
+                    let spread = hc.angle + pc.angle;
+                    theta + spread < std::f64::consts::FRAC_PI_2 - 1e-9
+                        || theta - spread > std::f64::consts::FRAC_PI_2 + 1e-9
+                }
+                _ => false,
+            };
+            if transversal || small || depth >= 36 || budget == 0 {
+                let s_mid = 0.5 * (s_lo.max(ps0) + s_hi.min(ps1));
+                let t_mid = 0.5 * (t_lo.max(pt0) + t_hi.min(pt1));
+                if let Some([rtau, rs, rt]) = newton(0.5 * (tau0 + tau1), s_mid, t_mid) {
+                    if (-1e-9..=1.0 + 1e-9).contains(&rtau)
+                        && (s_lo - 1e-9..=s_hi + 1e-9).contains(&rs)
+                        && (t_lo - 1e-9..=t_hi + 1e-9).contains(&rt)
+                    {
+                        let cs = (rs - sweep.cell_s.0) / (sweep.cell_s.1 - sweep.cell_s.0);
+                        let ct = (rt - sweep.cell_t.0) / (sweep.cell_t.1 - sweep.cell_t.0);
+                        let (rx, ry) = if sweep.dir == 0 { (cs, ct) } else { (ct, cs) };
+                        if rx >= sweep.x0 - 1e-9 && rx <= sweep.x1 + 1e-9 {
+                            let xc = rx.clamp(sweep.x0, sweep.x1);
+                            let (bs, bt) = sweep.at(xc);
+                            let y_br = if sweep.dir == 0 {
+                                (bt - sweep.cell_t.0) / (sweep.cell_t.1 - sweep.cell_t.0)
+                            } else {
+                                (bs - sweep.cell_s.0) / (sweep.cell_s.1 - sweep.cell_s.0)
+                            };
+                            if (ry - y_br).abs() <= 1e-4 {
+                                events.push(((xc - sweep.x0) / span).clamp(0.0, 1.0));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if small || depth >= 36 || budget == 0 {
+                    let (box_lo, box_hi) = if sweep.dir == 0 {
+                        (
+                            ((s_lo - ps0) / (ps1 - ps0)).clamp(0.0, 1.0),
+                            ((s_hi - ps0) / (ps1 - ps0)).clamp(0.0, 1.0),
+                        )
+                    } else {
+                        (
+                            ((t_lo - pt0) / (pt1 - pt0)).clamp(0.0, 1.0),
+                            ((t_hi - pt0) / (pt1 - pt0)).clamp(0.0, 1.0),
+                        )
+                    };
+                    events.push(box_lo);
+                    events.push(0.5 * (box_lo + box_hi));
+                    events.push(box_hi);
+                    continue;
+                }
+            }
+            budget -= 1;
+            if hull.size >= sub_piece.size() {
+                let (l, r) = split_curve(&sub_curve);
+                let tm = 0.5 * (tau0 + tau1);
+                stack.push((r, tm, tau1, sub_piece, depth + 1));
+                stack.push((l, tau0, tm, sub_piece, depth + 1));
+            } else {
+                let split_dir = usize::from(!(sub_piece.extent(0) >= sub_piece.extent(1)));
+                for half in sub_piece.halves(split_dir) {
+                    stack.push((sub_curve.clone(), tau0, tau1, half, depth + 1));
+                }
+            }
+        }
+    }
+
+    /// The sweep's arcs inside the other patch's domain, partitioned at every
+    /// exact boundary crossing or tangency event; oriented along nA × nB when
+    /// `orient`, else along the sweep (on a tangent curve nA × nB vanishes).
     fn emit(&self, sweep: &Sweep, orient: bool) -> Vec<Vec<CurvePoint>> {
         let span = sweep.x1 - sweep.x0;
-        let x_of = |l: f64| sweep.x0 + l * span;
-        // Sampled on the field's own zero set, smooth; each sample then placed.
-        let curve = |l: f64| {
-            let (s, t) = sweep.at(x_of(l));
-            (self.piece.evaluate(s, t).point, (s, t))
-        };
-        let samples: Vec<(f64, V3, (f64, f64))> = sample_points(&curve, self.spacing)
-            .into_iter()
-            .map(|(l, p, at)| {
-                let (s, t) = self.placed(at);
-                if (s, t) == at {
-                    (l, p, at)
-                } else {
-                    (l, self.piece.evaluate(s, t).point, (s, t))
-                }
-            })
-            .collect();
-        let mut runs = Vec::new();
-        let mut run: Vec<CurvePoint> = Vec::new();
-        let mut hint = None;
-        let mut previous: Option<(f64, bool)> = None;
-        for &(l, p, (s, t)) in &samples {
-            let here = self.point_at(s, t, p, hint);
-            let inside = here.as_ref().is_some_and(|(_, m, _)| *m >= -1e-12);
-            if let Some((l_prev, was_in)) = previous {
-                if was_in != inside {
-                    // The domain's boundary between the two samples, by bisection.
-                    let (mut lo, mut hi) = (l_prev, l);
-                    for _ in 0..60 {
-                        let mid = 0.5 * (lo + hi);
-                        let in_mid = self
-                            .point(sweep, x_of(mid), hint)
-                            .is_some_and(|(_, m, _)| m >= 0.0);
-                        if in_mid == was_in {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    if let Some((q, _, _)) =
-                        self.point(sweep, x_of(if was_in { lo } else { hi }), hint)
-                    {
-                        run.push(q);
-                    }
-                    if was_in {
-                        runs.push(std::mem::take(&mut run));
-                    }
-                }
-            }
-            if let Some((q, _, quv)) = here {
-                hint = Some(quv);
-                if inside {
-                    run.push(q);
-                }
-            }
-            previous = Some((l, inside));
+        if !(span > 0.0) {
+            return Vec::new();
         }
-        runs.push(run);
-        runs.retain(|r| r.len() > 1);
-        if orient {
-            for arc in &mut runs {
-                self.orient(arc);
+        let x_of = |l: f64| sweep.x0 + l * span;
+        let mut events = vec![0.0_f64, 1.0_f64];
+        for (b_piece, clear_b) in &self.boundary_planes {
+            solve_gb(sweep, b_piece, *clear_b, &mut events);
+        }
+        for (edge, edge_box) in &self.boundary_edges {
+            self.edge_piece_events(sweep, edge, edge_box, &mut events);
+        }
+        events.sort_by(f64::total_cmp);
+        events.dedup_by(|a, b| (*a - *b).abs() <= 1e-13);
+        if let Some(first) = events.first_mut() {
+            *first = 0.0;
+        }
+        if let Some(last) = events.last_mut() {
+            *last = 1.0;
+        }
+
+        // Classify every open interval at its midpoint with a fresh inversion,
+        // then merge consecutive inside intervals across interior tangencies or
+        // superset carrier hits.
+        let mut inside_runs: Vec<(f64, f64)> = Vec::new();
+        for w in events.windows(2) {
+            let &[l0, l1] = w else {
+                continue;
+            };
+            if !(l1 > l0) {
+                continue;
+            }
+            let mid = 0.5 * (l0 + l1);
+            let is_in = self
+                .point(sweep, x_of(mid), None)
+                .is_some_and(|(_, m, _)| m >= -1e-12);
+            if is_in {
+                match inside_runs.last_mut() {
+                    Some((_, end)) if (*end - l0).abs() <= 1e-13 => *end = l1,
+                    _ => inside_runs.push((l0, l1)),
+                }
+            }
+        }
+
+        let mut runs = Vec::new();
+        for (l_start, l_end) in inside_runs {
+            let run_span = l_end - l_start;
+            if !(run_span > 1e-14) {
+                continue;
+            }
+            let curve = |u: f64| {
+                let l = l_start + u * run_span;
+                let (s, t) = sweep.at(x_of(l));
+                (self.piece.evaluate(s, t).point, (s, t))
+            };
+            let samples: Vec<(f64, V3, (f64, f64))> = sample_points(&curve, self.spacing)
+                .into_iter()
+                .map(|(u, p, at)| {
+                    let l = l_start + u * run_span;
+                    let (s, t) = self.placed(at);
+                    if (s, t) == at {
+                        (l, p, at)
+                    } else {
+                        (l, self.piece.evaluate(s, t).point, (s, t))
+                    }
+                })
+                .collect();
+
+            let mut hint = None;
+            let mut mid_pts: Vec<(f64, CurvePoint, (f64, f64))> = Vec::with_capacity(samples.len());
+            let inner_end = samples.len().saturating_sub(1);
+            for &(l, p, (s, t)) in samples.get(1..inner_end).unwrap_or_default() {
+                let placed = self
+                    .point_at(s, t, p, hint)
+                    .filter(|(_, m, _)| *m >= -1e-12)
+                    .or_else(|| self.point_at(s, t, p, None));
+                if let Some((q, m, quv)) = placed {
+                    if m >= -1e-12 {
+                        hint = Some(quv);
+                        mid_pts.push((l, q, quv));
+                    }
+                }
+            }
+            if mid_pts.is_empty() {
+                let l_mid = 0.5 * (l_start + l_end);
+                if let Some((q, m, quv)) = self.point(sweep, x_of(l_mid), None) {
+                    if m >= -1e-12 {
+                        mid_pts.push((l_mid, q, quv));
+                    }
+                }
+            }
+            let Some(&(first_l, _, first_uv)) = mid_pts.first() else {
+                continue;
+            };
+            let Some(&(last_l, _, last_uv)) = mid_pts.last() else {
+                continue;
+            };
+
+            let start_pt = samples
+                .first()
+                .and_then(|&(_, p, (s, t))| {
+                    self.point_at(s, t, p, None)
+                        .filter(|(_, m, _)| *m >= -1e-12)
+                        .map(|(q, _, _)| q)
+                })
+                .or_else(|| self.bisect_boundary(sweep, &x_of, first_l, l_start, Some(first_uv)));
+            let end_pt = samples
+                .last()
+                .and_then(|&(_, p, (s, t))| {
+                    self.point_at(s, t, p, Some(last_uv))
+                        .filter(|(_, m, _)| *m >= -1e-12)
+                        .or_else(|| {
+                            self.point_at(s, t, p, None)
+                                .filter(|(_, m, _)| *m >= -1e-12)
+                        })
+                        .map(|(q, _, _)| q)
+                })
+                .or_else(|| self.bisect_boundary(sweep, &x_of, last_l, l_end, Some(last_uv)));
+
+            let mut run = Vec::with_capacity(mid_pts.len() + 2);
+            if let Some(q) = start_pt {
+                run.push(q);
+            }
+            run.extend(mid_pts.into_iter().map(|(_, q, _)| q));
+            if let Some(q) = end_pt {
+                run.push(q);
+            }
+            if run.len() > 1 {
+                if orient {
+                    self.orient(&mut run);
+                }
+                runs.push(run);
             }
         }
         runs
@@ -2252,6 +2580,186 @@ impl Emit<'_> {
         };
         if dot(tangent, chord) < 0.0 {
             arc.reverse();
+        }
+    }
+}
+
+/// Exact coefficient interval `[lo, hi]` of a Bernstein polynomial.
+fn bern_range(b: &Bern) -> (f64, f64) {
+    b.c.iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
+            (lo.min(x), hi.max(x))
+        })
+}
+
+fn max_abs_ivl((lo, hi): (f64, f64)) -> f64 {
+    lo.abs().max(hi.abs())
+}
+
+fn mul_ivl((a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> (f64, f64) {
+    let p = [a0 * b0, a0 * b1, a1 * b0, a1 * b1];
+    (
+        p[0].min(p[1]).min(p[2]).min(p[3]),
+        p[0].max(p[1]).max(p[2]).max(p[3]),
+    )
+}
+
+fn sub_ivl((a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> (f64, f64) {
+    (a0 - b1, a1 - b0)
+}
+
+/// All sweep parameters `l` in `[0, 1]` where the sweep's zero curve `g = 0`
+/// meets a boundary plane `b = 0`.
+///
+/// Uses 2D Bernstein subdivision over the sweep's box `[u0, u1] × [v0, v1]`:
+/// - `g.one_sign` or `b.one_sign` proves no root in the box;
+/// - `b.max_abs() <= clear_b` stops on coincident-boundary / grazing bands
+///   and emits the box's swept bracket;
+/// - row-independent interval Jacobian non-singularity `0 ∉ [gs]*[bt] - [gt]*[bs]`
+///   proves at most one root in the closed box by scalar MVT, certified by 2D Newton;
+/// - unresolved boxes at depth/budget limits emit their swept bracket so no
+///   tangency or closely-spaced crossing is ever missed.
+fn solve_gb(sweep: &Sweep, b_piece: &Bern, clear_b: f64, events: &mut Vec<f64>) {
+    let span = sweep.x1 - sweep.x0;
+    if !(span > 0.0) {
+        return;
+    }
+    let (u0, u1, v0, v1) = if sweep.dir == 0 {
+        (sweep.x0, sweep.x1, 0.0, 1.0)
+    } else {
+        (0.0, 1.0, sweep.x0, sweep.x1)
+    };
+    let ps0 = sweep.cell_s.0 + u0 * (sweep.cell_s.1 - sweep.cell_s.0);
+    let ps1 = sweep.cell_s.0 + u1 * (sweep.cell_s.1 - sweep.cell_s.0);
+    let pt0 = sweep.cell_t.0 + v0 * (sweep.cell_t.1 - sweep.cell_t.0);
+    let pt1 = sweep.cell_t.0 + v1 * (sweep.cell_t.1 - sweep.cell_t.0);
+    let b0 = b_piece.restrict(ps0, ps1, pt0, pt1);
+    if b0.one_sign(clear_b) {
+        return;
+    }
+    if b0.max_abs() <= clear_b {
+        events.push(0.5);
+        return;
+    }
+    let g0 = if u0 == 0.0 && u1 == 1.0 && v0 == 0.0 && v1 == 1.0 {
+        sweep.g.clone()
+    } else {
+        sweep.g.restrict(u0, u1, v0, v1)
+    };
+    let clear_g = sweep.clear.max(64.0 * f64::EPSILON * g0.max_abs());
+
+    let mut stack = vec![(g0, b0, 0.0_f64, 1.0_f64, 0.0_f64, 1.0_f64, 0usize)];
+    let mut budget = 4096usize;
+    while let Some((g, b, u_lo, u_hi, v_lo, v_hi, depth)) = stack.pop() {
+        if g.one_sign(clear_g) || b.one_sign(clear_b) {
+            continue;
+        }
+        let (l_lo, l_hi) = if sweep.dir == 0 {
+            (u_lo, u_hi)
+        } else {
+            (v_lo, v_hi)
+        };
+        if b.max_abs() <= clear_b {
+            events.push(l_lo);
+            events.push(0.5 * (l_lo + l_hi));
+            events.push(l_hi);
+            continue;
+        }
+        let gs = g.derivative(0);
+        let gt = g.derivative(1);
+        let bs = b.derivative(0);
+        let bt = b.derivative(1);
+        let r_gs = bern_range(&gs);
+        let r_gt = bern_range(&gt);
+        let r_bs = bern_range(&bs);
+        let r_bt = bern_range(&bt);
+        let det_ivl = sub_ivl(mul_ivl(r_gs, r_bt), mul_ivl(r_gt, r_bs));
+        let j_scale = max_abs_ivl(r_gs) * max_abs_ivl(r_bt) + max_abs_ivl(r_gt) * max_abs_ivl(r_bs);
+        let unique = j_scale > 0.0 && (det_ivl.0 > 1e-12 * j_scale || det_ivl.1 < -1e-12 * j_scale);
+        if unique {
+            let (mut su, mut sv) = (0.5_f64, 0.5_f64);
+            let mut converged = false;
+            for _ in 0..24 {
+                let fv = g.at(su, sv);
+                let bv = b.at(su, sv);
+                let a = gs.at(su, sv);
+                let c = gt.at(su, sv);
+                let d = bs.at(su, sv);
+                let e = bt.at(su, sv);
+                let det = a * e - c * d;
+                if !det.is_finite() || det.abs() <= 1e-300 {
+                    break;
+                }
+                let dsu = -(e * fv - c * bv) / det;
+                let dsv = -(-d * fv + a * bv) / det;
+                su += dsu;
+                sv += dsv;
+                if !(su.is_finite()
+                    && sv.is_finite()
+                    && (-0.5..=1.5).contains(&su)
+                    && (-0.5..=1.5).contains(&sv))
+                {
+                    break;
+                }
+                if dsu.abs().max(dsv.abs()) <= 1e-14 {
+                    converged = true;
+                    break;
+                }
+            }
+            if converged
+                && (-1e-13..=1.0 + 1e-13).contains(&su)
+                && (-1e-13..=1.0 + 1e-13).contains(&sv)
+            {
+                let su_c = su.clamp(0.0, 1.0);
+                let sv_c = sv.clamp(0.0, 1.0);
+                let g_tol = clear_g.max(1e-11 * g.max_abs());
+                let b_tol = clear_b.max(1e-11 * b.max_abs());
+                if g.at(su_c, sv_c).abs() <= g_tol && b.at(su_c, sv_c).abs() <= b_tol {
+                    let root_u = u_lo + su_c * (u_hi - u_lo);
+                    let root_v = v_lo + sv_c * (v_hi - v_lo);
+                    let (l_root, y_root) = if sweep.dir == 0 {
+                        (root_u, root_v)
+                    } else {
+                        (root_v, root_u)
+                    };
+                    let on_branch = if matches!(sweep.bracket, Bracket::Whole) {
+                        true
+                    } else {
+                        let x = sweep.x0 + l_root.clamp(0.0, 1.0) * span;
+                        let (bs_at, bt_at) = sweep.at(x);
+                        let y_br = if sweep.dir == 0 {
+                            (bt_at - sweep.cell_t.0) / (sweep.cell_t.1 - sweep.cell_t.0)
+                        } else {
+                            (bs_at - sweep.cell_s.0) / (sweep.cell_s.1 - sweep.cell_s.0)
+                        };
+                        (y_root - y_br).abs() <= 1e-4
+                    };
+                    if on_branch {
+                        events.push(l_root.clamp(0.0, 1.0));
+                    }
+                    continue;
+                }
+            }
+        }
+        let (du_box, dv_box) = (u_hi - u_lo, v_hi - v_lo);
+        if depth >= 36 || du_box.max(dv_box) <= 1e-12 || budget == 0 {
+            events.push(l_lo);
+            events.push(0.5 * (l_lo + l_hi));
+            events.push(l_hi);
+            continue;
+        }
+        budget -= 1;
+        let split_dir = usize::from(dv_box > du_box);
+        let (gl, gr) = g.split(split_dir, 0.5);
+        let (bl, br) = b.split(split_dir, 0.5);
+        if split_dir == 0 {
+            let um = 0.5 * (u_lo + u_hi);
+            stack.push((gr, br, um, u_hi, v_lo, v_hi, depth + 1));
+            stack.push((gl, bl, u_lo, um, v_lo, v_hi, depth + 1));
+        } else {
+            let vm = 0.5 * (v_lo + v_hi);
+            stack.push((gr, br, u_lo, u_hi, vm, v_hi, depth + 1));
+            stack.push((gl, bl, u_lo, u_hi, v_lo, vm, depth + 1));
         }
     }
 }
@@ -2480,6 +2988,7 @@ mod tests {
             cell_t: (0.0, 1.0),
             g,
             dg,
+            clear: 1e-14,
             dir: 0,
             x0: 0.0,
             x1: 0.5f64.sqrt(),

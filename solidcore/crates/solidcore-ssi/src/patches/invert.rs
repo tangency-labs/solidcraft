@@ -5,25 +5,36 @@
 //! `ImplicitCAM`'s certified closest point.
 
 use crate::patches::geom3::V3 as Exact3;
-use crate::patches::surface3::NurbsSurf;
+use crate::patches::surface3::{NurbsSurf, Surf};
 
 use crate::patches::patch::Patch;
-use crate::patches::piece::{cross, dot, norm, sub, Piece, V3};
+use crate::patches::piece::{cross, dot, norm, scale, sub, unit, Piece, H, V3};
 use crate::patches::small::{solve_regularized, System};
 use crate::patches::Error;
 
 /// A knot rectangle: [u0, u1] x [v0, v1].
 type Rect = (f64, f64, f64, f64);
 
+/// Exact 3D boundary carriers of a patch (or single Bézier piece) used to
+/// locate every parameter where an intersection curve meets its boundary:
+/// verified transversal cutting planes `(origin, unit_normal)` and any
+/// residual curved or non-planar rational Bézier boundary segments.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BoundaryCarriers {
+    pub planes: Vec<(V3, V3)>,
+    pub edges: Vec<Vec<H>>,
+}
+
 pub(crate) struct Side {
     pub index: usize,
     pieces: Vec<Piece>,
     nurbs: NurbsSurf,
+    pub analytic: Option<Surf>,
     pub domain: [f64; 4],
     /// Whether the patch closes on itself in u and in v (a seam).
     pub closed: [bool; 2],
     /// The patch's size, for the inversion's own check.
-    size: f64,
+    pub size: f64,
 }
 
 impl Side {
@@ -51,6 +62,7 @@ impl Side {
             index,
             pieces,
             nurbs: patch.nurbs()?,
+            analytic: patch.analytic.clone(),
             domain,
             closed: patch.closed(),
             size,
@@ -152,6 +164,7 @@ impl Side {
         // sphere patches, ssi-corpus c6_spheres_overlap).
         match self.newton_from(p, hit.u, hit.v) {
             Some((uv, true)) => Some(uv),
+            _ if norm(sub(self.at(hit.u, hit.v).0, p)) <= 1e-10 * self.size => Some((hit.u, hit.v)),
             _ => None,
         }
     }
@@ -207,4 +220,263 @@ impl Side {
             _ => (d[0], lerp(d[3], d[2])),
         }
     }
+
+    /// Exact boundary carriers for every non-seam boundary side of this patch:
+    /// verified transversal planes `(origin, unit_normal)` and any residual
+    /// curved or non-planar rational Bézier edge segments.
+    pub fn boundary_carriers(&self) -> BoundaryCarriers {
+        let tol = 1e-11 * self.size;
+        let d = self.domain;
+        let eps_u = 1e-12 * (d[1] - d[0]).abs().max(1.0);
+        let eps_v = 1e-12 * (d[3] - d[2]).abs().max(1.0);
+        let planar_patch = match &self.analytic {
+            Some(Surf::Plane { f }) => Some([f.z.x, f.z.y, f.z.z]),
+            None => {
+                let all_poles: Vec<V3> = self
+                    .pieces
+                    .iter()
+                    .flat_map(|p| p.points().iter().copied())
+                    .collect();
+                fit_plane(&all_poles, tol).map(|(_, n)| n)
+            }
+            Some(_) => None,
+        };
+        let mut out = BoundaryCarriers::default();
+        for e in 0..4 {
+            // Closed periodic seams are chart joins, never exit boundaries.
+            if (e < 2 && self.closed[0]) || (e >= 2 && self.closed[1]) {
+                continue;
+            }
+            let segs: Vec<Vec<H>> = self
+                .pieces
+                .iter()
+                .filter(|p| match e {
+                    0 => (p.u0 - d[0]).abs() <= eps_u,
+                    1 => (p.u1 - d[1]).abs() <= eps_u,
+                    2 => (p.v0 - d[2]).abs() <= eps_v,
+                    _ => (p.v1 - d[3]).abs() <= eps_v,
+                })
+                .map(|p| p.edge(e))
+                .collect();
+            let pts: Vec<V3> = segs
+                .iter()
+                .flat_map(|seg| seg.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]))
+                .collect();
+            let Some(&p0) = pts.first() else {
+                continue;
+            };
+            let max_r = pts
+                .iter()
+                .map(|&p| norm(sub(p, p0)))
+                .fold(0.0_f64, f64::max);
+            if max_r <= 1e-12 * self.size {
+                // Collapsed pole or cone apex: add an axial separator plane so
+                // curves crossing the apex (e.g. cone nappes) get an exact event.
+                if let Some(f) = self.analytic.as_ref().and_then(Surf::frame) {
+                    push_unique_plane(&mut out.planes, p0, [f.z.x, f.z.y, f.z.z], tol);
+                } else {
+                    let (mut sum, mut count) = ([0.0; 3], 0usize);
+                    for piece in &self.pieces {
+                        for &pt in piece.points() {
+                            sum = [sum[0] + pt[0], sum[1] + pt[1], sum[2] + pt[2]];
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        let inv = 1.0 / count as f64;
+                        let centroid = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+                        let axis = sub(centroid, p0);
+                        if norm(axis) > tol {
+                            push_unique_plane(&mut out.planes, p0, axis, tol);
+                        }
+                    }
+                }
+                continue;
+            }
+            let side_uv = |t: f64| match e {
+                0 => (d[0], d[2] + t * (d[3] - d[2])),
+                1 => (d[1], d[2] + t * (d[3] - d[2])),
+                2 => (d[0] + t * (d[1] - d[0]), d[2]),
+                _ => (d[0] + t * (d[1] - d[0]), d[3]),
+            };
+            let transversal = |n: V3| {
+                [0.15, 0.5, 0.85].iter().all(|&t| {
+                    let (u, v) = side_uv(t);
+                    let ns = self.at(u, v).1;
+                    let len = norm(ns);
+                    len > 1e-12 && dot(n, ns).abs() < 0.99 * len
+                })
+            };
+            if let Some(n_patch) = planar_patch {
+                if let Some((o, dir)) = fit_line(&pts, tol) {
+                    let n_edge = cross(n_patch, dir);
+                    let len = norm(n_edge);
+                    if len > 1e-12 {
+                        let n_unit = scale(n_edge, 1.0 / len);
+                        if all_in_plane(&pts, o, n_unit, tol) {
+                            push_unique_plane(&mut out.planes, o, n_unit, tol);
+                            continue;
+                        }
+                    }
+                }
+                out.edges.extend(segs);
+                continue;
+            }
+            if let Some(f) = self.analytic.as_ref().and_then(Surf::frame) {
+                let axis = [f.z.x, f.z.y, f.z.z];
+                let orig = [f.o.x, f.o.y, f.o.z];
+                if all_in_plane(&pts, p0, axis, tol) && transversal(axis) {
+                    push_unique_plane(&mut out.planes, p0, axis, tol);
+                    continue;
+                }
+                let p_far = pts
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| {
+                        norm(cross(sub(a, orig), axis)).total_cmp(&norm(cross(sub(b, orig), axis)))
+                    })
+                    .unwrap_or(p0);
+                let n_raw = cross(axis, sub(p_far, orig));
+                let len = norm(n_raw);
+                if len > tol {
+                    let n_mer = scale(n_raw, 1.0 / len);
+                    if all_in_plane(&pts, orig, n_mer, tol) && transversal(n_mer) {
+                        push_unique_plane(&mut out.planes, orig, n_mer, tol);
+                        continue;
+                    }
+                }
+                out.edges.extend(segs);
+                continue;
+            }
+            if let Some((o, n)) = fit_plane(&pts, tol) {
+                if transversal(n) {
+                    push_unique_plane(&mut out.planes, o, n, tol);
+                    continue;
+                }
+            }
+            out.edges.extend(segs);
+        }
+        out
+    }
+}
+
+/// Exact boundary carriers for a single rational Bézier piece (used by `trace_local`,
+/// which clips against one piece's parameter square).
+pub(crate) fn piece_boundary_carriers(piece: &Piece) -> BoundaryCarriers {
+    let size = piece.size().max(f64::MIN_POSITIVE);
+    let tol = 1e-11 * size;
+    let planar_piece = fit_plane(piece.points(), tol).map(|(_, n)| n);
+    let mut out = BoundaryCarriers::default();
+    for e in 0..4 {
+        let seg = piece.edge(e);
+        let pts: Vec<V3> = seg
+            .iter()
+            .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]])
+            .collect();
+        let Some(&p0) = pts.first() else {
+            continue;
+        };
+        let max_r = pts
+            .iter()
+            .map(|&p| norm(sub(p, p0)))
+            .fold(0.0_f64, f64::max);
+        if max_r <= 1e-12 * size {
+            continue;
+        }
+        let transversal = |n: V3| {
+            [0.15, 0.5, 0.85].iter().all(|&t| {
+                let (s, u) = match e {
+                    0 => (0.0, t),
+                    1 => (1.0, t),
+                    2 => (t, 0.0),
+                    _ => (t, 1.0),
+                };
+                let ev = piece.evaluate(s, u);
+                let ns = cross(ev.ds, ev.dt);
+                let len = norm(ns);
+                len > 1e-12 && dot(n, ns).abs() < 0.99 * len
+            })
+        };
+        if let Some(n_patch) = planar_piece {
+            if let Some((o, dir)) = fit_line(&pts, tol) {
+                let n_edge = cross(n_patch, dir);
+                let len = norm(n_edge);
+                if len > 1e-12 {
+                    let n_unit = scale(n_edge, 1.0 / len);
+                    if all_in_plane(&pts, o, n_unit, tol) {
+                        push_unique_plane(&mut out.planes, o, n_unit, tol);
+                        continue;
+                    }
+                }
+            }
+            out.edges.push(seg);
+            continue;
+        }
+        if let Some((o, n)) = fit_plane(&pts, tol) {
+            if transversal(n) {
+                push_unique_plane(&mut out.planes, o, n, tol);
+                continue;
+            }
+        }
+        out.edges.push(seg);
+    }
+    out
+}
+
+fn push_unique_plane(planes: &mut Vec<(V3, V3)>, origin: V3, normal: V3, tol: f64) {
+    let len = norm(normal);
+    if !(len > 1e-12) {
+        return;
+    }
+    let n = scale(normal, 1.0 / len);
+    let dup = planes
+        .iter()
+        .any(|&(eo, en)| dot(en, n).abs() >= 1.0 - 1e-12 && dot(en, sub(origin, eo)).abs() <= tol);
+    if !dup {
+        planes.push((origin, n));
+    }
+}
+
+fn all_in_plane(pts: &[V3], origin: V3, normal: V3, tol: f64) -> bool {
+    pts.iter()
+        .all(|&p| dot(normal, sub(p, origin)).abs() <= tol)
+}
+
+fn fit_line(pts: &[V3], tol: f64) -> Option<(V3, V3)> {
+    let &p0 = pts.first()?;
+    let p1 = pts
+        .iter()
+        .copied()
+        .max_by(|&a, &b| norm(sub(a, p0)).total_cmp(&norm(sub(b, p0))))?;
+    let len = norm(sub(p1, p0));
+    if !(len > tol) {
+        return None;
+    }
+    let dir = scale(sub(p1, p0), 1.0 / len);
+    pts.iter()
+        .all(|&p| norm(cross(sub(p, p0), dir)) <= tol)
+        .then_some((p0, dir))
+}
+
+fn fit_plane(pts: &[V3], tol: f64) -> Option<(V3, V3)> {
+    let &p0 = pts.first()?;
+    let p1 = pts
+        .iter()
+        .copied()
+        .max_by(|&a, &b| norm(sub(a, p0)).total_cmp(&norm(sub(b, p0))))?;
+    let len = norm(sub(p1, p0));
+    if !(len > tol) {
+        return None;
+    }
+    let u = scale(sub(p1, p0), 1.0 / len);
+    let p2 = pts
+        .iter()
+        .copied()
+        .max_by(|&a, &b| norm(cross(sub(a, p0), u)).total_cmp(&norm(cross(sub(b, p0), u))))?;
+    let n_raw = cross(sub(p2, p0), u);
+    if !(norm(n_raw) > tol) {
+        return None;
+    }
+    let n = unit(n_raw);
+    all_in_plane(pts, p0, n, tol).then_some((p0, n))
 }

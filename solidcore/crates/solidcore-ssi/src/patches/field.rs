@@ -645,6 +645,31 @@ fn local(piece: &Piece, f: &Frame) -> [Bern; 4] {
     out
 }
 
+/// The piece's signed distance to a plane `(origin, normal)` times W:
+/// `b(s, t) = normal · (X(s, t) - origin * W(s, t))`, of the piece's own degree,
+/// together with a coordinate scale bounding the rounding error of its coefficients.
+pub(crate) fn compose_plane(piece: &Piece, origin: [f64; 3], normal: [f64; 3]) -> (Bern, f64) {
+    let mut c = Vec::with_capacity(piece.c.len());
+    let mut scale = 0.0_f64;
+    let o_mag = origin[0].abs() + origin[1].abs() + origin[2].abs();
+    for h in &piece.c {
+        let dx = h[0] - origin[0] * h[3];
+        let dy = h[1] - origin[1] * h[3];
+        let dz = h[2] - origin[2] * h[3];
+        c.push(normal[0] * dx + normal[1] * dy + normal[2] * dz);
+        let term = h[0].abs() + h[1].abs() + h[2].abs() + o_mag * h[3].abs();
+        scale = scale.max(term);
+    }
+    (
+        Bern {
+            du: piece.du,
+            dv: piece.dv,
+            c,
+        },
+        scale.max(f64::MIN_POSITIVE),
+    )
+}
+
 /// The composed field g = W^k f(X / W) and the scale of its terms, or None for a B-spline surface.
 pub fn compose(piece: &Piece, surf: &Surf) -> Option<(Bern, f64)> {
     let f = surf.frame()?;

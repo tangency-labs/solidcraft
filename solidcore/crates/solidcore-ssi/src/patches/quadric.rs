@@ -23,15 +23,15 @@
 //! Points of a curve are placed on each patch by inversion (`invert::Side`),
 //! and each patch's domain clips it by parameters, never by distance.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use crate::patches::algebraic::{Algebraic, Fitter};
-use crate::patches::field::Field;
+use crate::patches::field::{roots, Bern, Field};
 use crate::patches::geom3::{Frame, V3 as Exact3};
 use crate::patches::intersect::{Arc, Curve, CurveKind, CurvePoint, Param};
 use crate::patches::invert::Side;
 use crate::patches::patch::Patch;
-use crate::patches::piece::{add, cross, dot, norm, scale, sub, Piece, V3};
+use crate::patches::piece::{add, cross, curve_at, dot, norm, scale, sub, Piece, H, V3};
 use crate::patches::surface3::Surf;
 use crate::patches::Error;
 use solidcore::math::det;
@@ -331,61 +331,329 @@ fn touch(sides: &[Side; 2], p: V3) -> Option<CurvePoint> {
     (margin >= INSIDE).then(|| point(sides, p, uv))
 }
 
-/// The ellipse's arcs inside both patches. Sampled by parameter, at most the
-/// run's turn (its sharpest, at the ends of the major axis, is r1 / r2 times
-/// the parameter's step) and step apart, and cut where it leaves a domain by
-/// bisection between a sample inside and one outside.
+fn wrap_angle(t: f64) -> f64 {
+    let w = t.rem_euclid(TAU);
+    if !w.is_finite() || w >= TAU || TAU - w <= 1e-14 {
+        0.0
+    } else {
+        w
+    }
+}
+
+/// All angles `t` in `[0, TAU)` where the ellipse meets the plane `(origin, normal)`,
+/// solving `A cos t + B sin t = C` with compensated arithmetic and `atan2` so
+/// grazing tangencies keep full precision.
+fn ellipse_plane_events(c: &Ellipse, origin: V3, normal: V3, events: &mut Vec<f64>) {
+    let a = c.r1 * dot(normal, c.e1);
+    let b = c.r2 * dot(normal, c.e2);
+    let parts = [
+        two_sum(c.center[0], -origin[0]),
+        two_sum(c.center[1], -origin[1]),
+        two_sum(c.center[2], -origin[2]),
+    ];
+    let rhs = -dot2(
+        &[
+            parts[0].0, parts[1].0, parts[2].0, parts[0].1, parts[1].1, parts[2].1,
+        ],
+        &[
+            normal[0], normal[1], normal[2], normal[0], normal[1], normal[2],
+        ],
+    );
+    let r = det::hypot(a, b);
+    let scale = r.max(rhs.abs()).max(f64::MIN_POSITIVE);
+    if !(r > 1e-14 * scale) {
+        // Plane parallel to the ellipse's plane: constant sign around the loop.
+        return;
+    }
+    let phi = det::atan2(b, a);
+    let disc = dot2(&[a, b, -rhs], &[a, b, rhs]);
+    let band = 32.0 * f64::EPSILON * (a * a + b * b + rhs * rhs);
+    if disc < -band {
+        return;
+    }
+    if disc.abs() <= band {
+        events.push(wrap_angle(if rhs >= 0.0 { phi } else { phi + PI }));
+    }
+    if disc > 0.0 {
+        let s = disc.sqrt();
+        if rhs >= 0.0 {
+            let delta = det::atan2(s, rhs);
+            events.push(wrap_angle(phi - delta));
+            events.push(wrap_angle(phi + delta));
+        } else {
+            let eps = det::atan2(s, -rhs);
+            let center = phi + PI;
+            events.push(wrap_angle(center - eps));
+            events.push(wrap_angle(center + eps));
+        }
+    }
+}
+
+/// All angles `t` in `[0, TAU)` where a rational Bézier boundary curve meets
+/// the ellipse, solved via exact 1D Bernstein roots.
+fn ellipse_edge_events(c: &Ellipse, edge: &[H], events: &mut Vec<f64>) {
+    if edge.len() < 2 {
+        return;
+    }
+    let n_ell = cross(c.e1, c.e2);
+    let o_mag = c.center[0].abs() + c.center[1].abs() + c.center[2].abs();
+    let mut h_poly = Vec::with_capacity(edge.len());
+    let mut h_scale = 0.0_f64;
+    for pt in edge {
+        let dx = pt[0] - c.center[0] * pt[3];
+        let dy = pt[1] - c.center[1] * pt[3];
+        let dz = pt[2] - c.center[2] * pt[3];
+        h_poly.push(n_ell[0] * dx + n_ell[1] * dy + n_ell[2] * dz);
+        let term = pt[0].abs() + pt[1].abs() + pt[2].abs() + o_mag * pt[3].abs();
+        h_scale = h_scale.max(term);
+    }
+    let h_clear = 64.0 * f64::EPSILON * h_scale.max(f64::MIN_POSITIVE);
+    let push_if_on_ellipse = |p: V3, out: &mut Vec<f64>| {
+        let d = sub(p, c.center);
+        let (u, v) = (dot(d, c.e1) / c.r1, dot(d, c.e2) / c.r2);
+        let r2 = u * u + v * v;
+        if r2.is_finite() && (r2 - 1.0).abs() <= 1e-3 {
+            out.push(wrap_angle(det::atan2(v, u)));
+        }
+    };
+    if let Some(taus) = roots(&h_poly, h_clear) {
+        for tau in taus {
+            push_if_on_ellipse(curve_at(edge, tau).0, events);
+        }
+    } else {
+        // The curved boundary edge lies in the ellipse's own plane:
+        // solve u(τ)² + v(τ)² - w(τ)² = 0 as a 1D Bernstein polynomial.
+        let deg = edge.len() - 1;
+        let (mut uc, mut vc, mut wc) = (
+            Vec::with_capacity(edge.len()),
+            Vec::with_capacity(edge.len()),
+            Vec::with_capacity(edge.len()),
+        );
+        for pt in edge {
+            let d = [
+                pt[0] - c.center[0] * pt[3],
+                pt[1] - c.center[1] * pt[3],
+                pt[2] - c.center[2] * pt[3],
+            ];
+            uc.push(dot(c.e1, d) / c.r1);
+            vc.push(dot(c.e2, d) / c.r2);
+            wc.push(pt[3]);
+        }
+        let u_b = Bern {
+            du: deg,
+            dv: 0,
+            c: uc,
+        };
+        let v_b = Bern {
+            du: deg,
+            dv: 0,
+            c: vc,
+        };
+        let w_b = Bern {
+            du: deg,
+            dv: 0,
+            c: wc,
+        };
+        let g_ell = Bern::sum(&[
+            (1.0, &u_b.mul(&u_b)),
+            (1.0, &v_b.mul(&v_b)),
+            (-1.0, &w_b.mul(&w_b)),
+        ]);
+        let g_scale = (u_b.max_abs() * u_b.max_abs())
+            .max(v_b.max_abs() * v_b.max_abs())
+            .max(w_b.max_abs() * w_b.max_abs())
+            .max(f64::MIN_POSITIVE);
+        if let Some(taus) = roots(&g_ell.c, 64.0 * f64::EPSILON * g_scale) {
+            for tau in taus {
+                push_if_on_ellipse(curve_at(edge, tau).0, events);
+            }
+        }
+    }
+    // Always include endpoints that lie on the ellipse (handles coincident arcs).
+    for tau in [0.0, 1.0] {
+        let p = curve_at(edge, tau).0;
+        if dot(n_ell, sub(p, c.center)).abs() <= 1e-9 * h_scale.max(1.0) {
+            push_if_on_ellipse(p, events);
+        }
+    }
+}
+
+/// The ellipse's arcs inside both patches: partitioned at every exact boundary
+/// crossing or tangency event of both patches, classified on open sub-intervals
+/// with fresh inversions, merged across interior tangencies/superset hits, and
+/// sampled only on inside runs.
 fn clip(c: &Ellipse, sides: &[Side; 2], settings: &Settings, out: &mut Closed) {
     let (long, short) = (c.r1.max(c.r2), c.r1.min(c.r2));
-    let n = (TAU * (long / short) / settings.max_turn)
+    let full_n = (TAU * (long / short) / settings.max_turn)
         .max(TAU * long / settings.max_step)
         .clamp(16.0, 4096.0)
         .ceil() as usize;
-    let t_of = |k: usize| TAU * k as f64 / n as f64;
-    let mut hint = [None, None];
-    let samples: Vec<Option<CurvePoint>> = (0..n)
-        .map(|k| {
-            let p = c.at(t_of(k));
-            let (uv, margin) = place(sides, p, hint)?;
-            hint = [Some(uv[0]), Some(uv[1])];
-            (margin >= INSIDE).then(|| point(sides, p, uv))
-        })
-        .collect();
-    let Some(start) = samples.iter().position(Option::is_none) else {
-        let mut points: Vec<CurvePoint> = samples.into_iter().flatten().collect();
-        orient(sides, &mut points);
-        out.loops.push(Curve {
-            closed: true,
-            kind: CurveKind::Crossing,
-            points,
-        });
-        return;
-    };
-    // Once around from a sample outside: each run of samples inside is an arc.
-    let mut arc: Vec<CurvePoint> = Vec::new();
-    for k in start + 1..=start + n {
-        let (t0, t1) = (t_of(k - 1), t_of(k));
-        let (Some(&before), Some(&here)) = (samples.get((k - 1) % n), samples.get(k % n)) else {
-            continue;
-        };
-        match (before, here) {
-            (None, Some(q)) => {
-                arc.extend(boundary(c, sides, t1, t0, hints(&q)));
-                arc.push(q);
+
+    let mut events = Vec::new();
+    for side in sides {
+        let carriers = side.boundary_carriers();
+        for &(origin, normal) in &carriers.planes {
+            ellipse_plane_events(c, origin, normal, &mut events);
+        }
+        for edge in &carriers.edges {
+            ellipse_edge_events(c, edge, &mut events);
+        }
+    }
+    events.sort_by(f64::total_cmp);
+    events.dedup_by(|a, b| (*a - *b).abs() <= 1e-13);
+    if events.len() > 1 {
+        if let (Some(&first), Some(&last)) = (events.first(), events.last()) {
+            if TAU - last + first <= 1e-13 {
+                events.pop();
             }
-            (Some(_), Some(q)) => arc.push(q),
-            (Some(q), None) => {
-                arc.extend(boundary(c, sides, t0, t1, hints(&q)));
-                let mut done = std::mem::take(&mut arc);
-                if done.len() > 1 {
-                    orient(sides, &mut done);
-                    out.arcs.push(Arc {
-                        kind: CurveKind::Crossing,
-                        points: done,
-                    });
+        }
+    }
+
+    let emit_full_loop = |out: &mut Closed| {
+        let mut hint = [None, None];
+        let mut points: Vec<CurvePoint> = Vec::with_capacity(full_n);
+        for k in 0..full_n {
+            let p = c.at(TAU * k as f64 / full_n as f64);
+            let placed = place(sides, p, hint)
+                .filter(|(_, m)| *m >= INSIDE)
+                .or_else(|| place(sides, p, [None, None]));
+            if let Some((uv, m)) = placed {
+                if m >= INSIDE {
+                    hint = [Some(uv[0]), Some(uv[1])];
+                    points.push(point(sides, p, uv));
                 }
             }
-            (None, None) => {}
+        }
+        if points.len() > 1 {
+            orient(sides, &mut points);
+            out.loops.push(Curve {
+                closed: true,
+                kind: CurveKind::Crossing,
+                points,
+            });
+        }
+    };
+
+    if events.is_empty() {
+        let probe =
+            place(sides, c.at(0.0), [None, None]).or_else(|| place(sides, c.at(1.0), [None, None]));
+        if probe.is_some_and(|(_, m)| m >= INSIDE) {
+            emit_full_loop(out);
+        }
+        return;
+    }
+
+    let m = events.len();
+    let mut intervals: Vec<(f64, f64, bool)> = Vec::with_capacity(m);
+    for k in 0..m {
+        let Some(&t0) = events.get(k) else {
+            continue;
+        };
+        let t1 = if k + 1 < m {
+            events.get(k + 1).copied().unwrap_or(t0)
+        } else {
+            events.first().copied().unwrap_or(0.0) + TAU
+        };
+        let mid = 0.5 * (t0 + t1);
+        let is_in =
+            place(sides, c.at(mid), [None, None]).is_some_and(|(_, margin)| margin >= INSIDE);
+        intervals.push((t0, t1, is_in));
+    }
+
+    if intervals.iter().all(|&(_, _, is_in)| is_in) {
+        emit_full_loop(out);
+        return;
+    }
+    let Some(first_out) = intervals.iter().position(|&(_, _, is_in)| !is_in) else {
+        return;
+    };
+
+    // Merge consecutive inside intervals cyclically starting after an outside interval.
+    let mut runs: Vec<(f64, f64)> = Vec::new();
+    let mut current: Option<(f64, f64)> = None;
+    for offset in 1..=m {
+        let Some(&(t0, t1, is_in)) = intervals.get((first_out + offset) % m) else {
+            continue;
+        };
+        let span = t1 - t0;
+        if is_in {
+            current = match current {
+                Some((start, end)) => Some((start, end + span)),
+                None => Some((t0, t0 + span)),
+            };
+        } else if let Some(run) = current.take() {
+            runs.push(run);
+        }
+    }
+    if let Some(run) = current.take() {
+        runs.push(run);
+    }
+
+    for (t_start, t_end) in runs {
+        let span = t_end - t_start;
+        if !(span > 1e-14) {
+            continue;
+        }
+        let steps = (span * (long / short) / settings.max_turn)
+            .max(span * long / settings.max_step)
+            .clamp(2.0, 4096.0)
+            .ceil() as usize;
+        let mut hint = [None, None];
+        let mut mid_pts: Vec<(f64, CurvePoint)> = Vec::with_capacity(steps);
+        for i in 1..steps {
+            let ti = t_start + span * (i as f64 / steps as f64);
+            let p = c.at(ti);
+            let placed = place(sides, p, hint)
+                .filter(|(_, margin)| *margin >= INSIDE)
+                .or_else(|| place(sides, p, [None, None]));
+            if let Some((uv, margin)) = placed {
+                if margin >= INSIDE {
+                    hint = [Some(uv[0]), Some(uv[1])];
+                    mid_pts.push((ti, point(sides, p, uv)));
+                }
+            }
+        }
+        if mid_pts.is_empty() {
+            let tm = 0.5 * (t_start + t_end);
+            let p = c.at(tm);
+            if let Some((uv, margin)) = place(sides, p, [None, None]) {
+                if margin >= INSIDE {
+                    mid_pts.push((tm, point(sides, p, uv)));
+                }
+            }
+        }
+        let Some(&(first_t, first_q)) = mid_pts.first() else {
+            continue;
+        };
+        let Some(&(last_t, last_q)) = mid_pts.last() else {
+            continue;
+        };
+        let start_p = c.at(t_start);
+        let start_pt = place(sides, start_p, [None, None])
+            .filter(|(_, margin)| *margin >= INSIDE)
+            .map(|(uv, _)| point(sides, start_p, uv))
+            .or_else(|| boundary(c, sides, first_t, t_start, hints(&first_q)));
+        let end_p = c.at(t_end);
+        let end_pt = place(sides, end_p, hints(&last_q))
+            .filter(|(_, margin)| *margin >= INSIDE)
+            .or_else(|| place(sides, end_p, [None, None]).filter(|(_, margin)| *margin >= INSIDE))
+            .map(|(uv, _)| point(sides, end_p, uv))
+            .or_else(|| boundary(c, sides, last_t, t_end, hints(&last_q)));
+
+        let mut done: Vec<CurvePoint> = Vec::with_capacity(mid_pts.len() + 2);
+        if let Some(q) = start_pt {
+            done.push(q);
+        }
+        done.extend(mid_pts.into_iter().map(|(_, q)| q));
+        if let Some(q) = end_pt {
+            done.push(q);
+        }
+        if done.len() > 1 {
+            orient(sides, &mut done);
+            out.arcs.push(Arc {
+                kind: CurveKind::Crossing,
+                points: done,
+            });
         }
     }
 }
@@ -399,16 +667,22 @@ fn boundary(
     mut outside: f64,
     hint: [Option<(f64, f64)>; 2],
 ) -> Option<CurvePoint> {
+    let probe = |t: f64| {
+        let p = c.at(t);
+        place(sides, p, hint)
+            .filter(|(_, m)| *m >= INSIDE)
+            .or_else(|| place(sides, p, [None, None]))
+    };
     for _ in 0..60 {
         let mid = 0.5 * (inside + outside);
-        if place(sides, c.at(mid), hint).is_some_and(|(_, m)| m >= INSIDE) {
+        if probe(mid).is_some_and(|(_, m)| m >= INSIDE) {
             inside = mid;
         } else {
             outside = mid;
         }
     }
     let p = c.at(inside);
-    let (uv, _) = place(sides, p, hint)?;
+    let (uv, _) = probe(inside)?;
     Some(point(sides, p, uv))
 }
 
