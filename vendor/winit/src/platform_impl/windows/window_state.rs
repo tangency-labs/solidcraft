@@ -423,8 +423,9 @@ impl WindowFlags {
             unsafe {
                 SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 1, 0);
 
-                // This condition is necessary to avoid having an unrestorable window
-                if !new.contains(WindowFlags::MINIMIZED) {
+                // This condition is necessary to avoid having an unrestorable window.
+                // SolidCraft: also query the live HWND in case OS minimize bypassed WindowFlags (#26951).
+                if !new.contains(WindowFlags::MINIMIZED) && !util::is_minimized(window) {
                     SetWindowLongW(window, GWL_STYLE, style as i32);
                     SetWindowLongW(window, GWL_EXSTYLE, style_ex as i32);
                 }
@@ -572,5 +573,85 @@ impl CursorFlags {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindowRect,
+    };
+
+    #[test]
+    fn apply_diff_while_os_minimized_keeps_window_restorable() {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "winit_minimize_repro\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW | WS_EX_WINDOWEDGE,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                100,
+                100,
+                400,
+                300,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(hwnd, 0, "CreateWindowExW must succeed");
+
+        struct Guard(HWND);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+        let _guard = Guard(hwnd);
+
+        unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        assert!(util::is_minimized(hwnd), "window must be iconic after SW_MINIMIZE");
+        let style_before = unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 };
+
+        // Simulate stale WindowFlags (MINIMIZED unset) receiving a style-changing flag diff while iconic.
+        let old = WindowFlags::VISIBLE
+            | WindowFlags::ON_TASKBAR
+            | WindowFlags::MARKER_DECORATIONS
+            | WindowFlags::RESIZABLE
+            | WindowFlags::CLOSABLE
+            | WindowFlags::MINIMIZABLE
+            | WindowFlags::MAXIMIZABLE
+            | WindowFlags::MARKER_ACTIVATE;
+        let mut new = old;
+        new.set(WindowFlags::RESIZABLE, false);
+        old.apply_diff(hwnd, new);
+
+        assert!(util::is_minimized(hwnd), "apply_diff must keep an iconic window minimized");
+        assert_eq!(
+            unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 },
+            style_before,
+            "apply_diff must not rewrite GWL_STYLE while the HWND is iconic"
+        );
+
+        unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        let mut after_restore = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetWindowRect(hwnd, &mut after_restore) };
+        assert!(!util::is_minimized(hwnd), "SW_RESTORE must clear iconic state");
+        assert_ne!(
+            unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) },
+            0,
+            "SW_RESTORE must restore the window onto a monitor, got rect=({}, {})..({}, {})",
+            after_restore.left,
+            after_restore.top,
+            after_restore.right,
+            after_restore.bottom
+        );
     }
 }

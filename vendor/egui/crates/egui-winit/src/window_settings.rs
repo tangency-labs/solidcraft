@@ -57,7 +57,7 @@ pub struct WindowSettings {
 }
 
 impl WindowSettings {
-    /// While maximized or fullscreen, keeps `last_normal_geometry`, so the window restores to it.
+    /// While maximized, fullscreen or minimized, keeps `last_normal_geometry`, so the window restores to it.
     pub fn from_window(
         egui_zoom_factor: f32,
         window: &winit::window::Window,
@@ -65,8 +65,9 @@ impl WindowSettings {
     ) -> Self {
         let fullscreen = window.fullscreen().is_some();
         let maximized = window.is_maximized();
+        let minimized = window.is_minimized().unwrap_or(false);
         let normal_geometry = last_normal_geometry
-            .filter(|_| fullscreen || maximized)
+            .filter(|_| fullscreen || maximized || minimized)
             .unwrap_or_else(|| WindowGeometry::from_window(egui_zoom_factor, window));
         Self {
             normal_geometry,
