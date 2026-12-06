@@ -83,20 +83,6 @@ pub(crate) struct Counts {
     pub feature_maps: usize,
     /// Prior feature states scanned to build `kept_before` during `Model::evaluate`.
     pub kept_before_scanned: usize,
-    /// Copies of [`ModelBody`] made while evaluating or replaying a model state.
-    pub body_clones: usize,
-}
-
-/// Zero-sized marker carried on [`ModelBody`] under tests so every `ModelBody::clone` increments
-/// [`Counts::body_clones`].
-#[derive(Debug, Default)]
-pub(super) struct CountedBodyClone;
-
-impl Clone for CountedBodyClone {
-    fn clone(&self) -> Self {
-        count(|c| c.body_clones += 1);
-        Self
-    }
 }
 
 thread_local! {
@@ -142,7 +128,6 @@ thread_local! {
             release_states_scanned: 0,
             feature_maps: 0,
             kept_before_scanned: 0,
-            body_clones: 0,
         })
     };
 }
@@ -169,6 +154,29 @@ fn written(f: impl FnOnce()) -> usize {
     WRITTEN.with(|c| c.set(0));
     f();
     WRITTEN.with(Cell::get)
+}
+
+thread_local! {
+    static BODY_CLONES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Zero-sized marker carried on [`ModelBody`] under tests so every `ModelBody::clone` increments
+/// `BODY_CLONES` without altering [`Counts`] assertions in unrelated cost tests.
+#[derive(Debug, Default)]
+pub(super) struct CountedBodyClone;
+
+impl Clone for CountedBodyClone {
+    fn clone(&self) -> Self {
+        BODY_CLONES.with(|c| c.set(c.get() + 1));
+        Self
+    }
+}
+
+/// Run `f` and return its result alongside the number of [`ModelBody`] clones made on this thread.
+fn body_clones<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    BODY_CLONES.with(|c| c.set(0));
+    let result = f();
+    (result, BODY_CLONES.with(Cell::get))
 }
 
 /// A search on this thread through all of a design's features for one.
@@ -252,7 +260,6 @@ pub(crate) fn add(delta: Counts) {
         release_states_scanned,
         feature_maps,
         kept_before_scanned,
-        body_clones,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -295,7 +302,6 @@ pub(crate) fn add(delta: Counts) {
         c.release_states_scanned += release_states_scanned;
         c.feature_maps += feature_maps;
         c.kept_before_scanned += kept_before_scanned;
-        c.body_clones += body_clones;
     });
 }
 
@@ -12718,35 +12724,24 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         relative: Some(Arc::new(Relative { read: Vec::new(), made: vec![made], counter: CARRIED + 1 })),
     }));
 
-    let (next_model, c_model) = measure(|| base.with_change(&model_change, 100).unwrap());
+    let (next_model, c_model) = body_clones(|| base.with_change(&model_change, 100).unwrap());
     assert_eq!(next_model.bodies.len(), CARRIED + 1);
     assert_eq!(next_model.body_counter, CARRIED + 1);
-    assert_eq!(
-        c_model.body_clones,
-        CARRIED + 1,
-        "with_change(Change::Model) should clone each carried body once (got {} for {CARRIED} carried + 1 made)",
-        c_model.body_clones,
-    );
+    assert_eq!(c_model, CARRIED + 1, "with_change(Change::Model) should clone each carried body once (got {c_model} for {CARRIED} carried + 1 made)",);
 
-    let (next_rel, c_rel) = measure(|| base.with_relative(&model_change, 100).unwrap());
+    let (next_rel, c_rel) = body_clones(|| base.with_relative(&model_change, 100).unwrap());
     assert_eq!(next_rel.bodies.len(), CARRIED + 1);
     assert_eq!(next_rel.body_counter, CARRIED + 1);
-    assert_eq!(
-        c_rel.body_clones,
-        CARRIED + 1,
-        "with_relative should clone each carried body once (got {} for {CARRIED} carried + 1 made)",
-        c_rel.body_clones,
-    );
+    assert_eq!(c_rel, CARRIED + 1, "with_relative should clone each carried body once (got {c_rel} for {CARRIED} carried + 1 made)",);
 
     let imp_bodies = vec![ModelBody::new("ImportedA".into(), solid.clone(), 200), ModelBody::new("ImportedB".into(), solid, 200)];
     let import_change = Change::Import(ImportChange { bodies: Arc::from(imp_bodies), threads: Arc::from([]), blocked: Arc::from([]) });
-    let (next_imp, c_imp) = measure(|| base.with_change(&import_change, 200).unwrap());
+    let (next_imp, c_imp) = body_clones(|| base.with_change(&import_change, 200).unwrap());
     assert_eq!(next_imp.bodies.len(), CARRIED + 2);
     assert_eq!(
-        c_imp.body_clones,
+        c_imp,
         CARRIED + 2,
-        "with_change(Change::Import) should clone each carried body once (got {} for {CARRIED} carried + 2 imported)",
-        c_imp.body_clones,
+        "with_change(Change::Import) should clone each carried body once (got {c_imp} for {CARRIED} carried + 2 imported)",
     );
 }
 
