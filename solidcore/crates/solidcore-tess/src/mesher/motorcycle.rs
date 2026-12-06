@@ -338,7 +338,7 @@ impl SegIndex {
             .collect();
         let lo = spans.iter().fold(f64::INFINITY, |m, s| m.min(s.1));
         let hi = spans.iter().fold(f64::NEG_INFINITY, |m, s| m.max(s.2));
-        let n = spans.len().min(Self::BUCKETS).max(1);
+        let n = if spans.is_empty() { 1 } else { spans.len().min(Self::BUCKETS) };
         let width = (hi - lo) / n as f64;
         let mut ix = SegIndex { lo, width, buckets: vec![Vec::new(); n] };
         let mut entries = 0usize;
