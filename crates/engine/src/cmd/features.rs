@@ -7515,11 +7515,12 @@ pub(crate) fn loft_leave_form(v: &Value) -> std::result::Result<[Option<LoftEndL
 }
 
 /// A loft's `continuity` (#20545): one word for each end, the first section's first, `g0` to
-/// `g3` (`Construction::Bridge`); both `g0` without it.
+/// `g3` (`Construction::Bridge`); both `g0` without it. `null` is refused, as Surface Loft always
+/// refused it.
 pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_kernel::Continuity; 2]> {
     use solidcraft_kernel::{Construction, Continuity};
     match p.get("continuity") {
-        None | Some(Value::Null) => Ok([Continuity::G0, Continuity::G0]),
+        None => Ok([Continuity::G0, Continuity::G0]),
         Some(v) => {
             let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
             let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
