@@ -1,7 +1,9 @@
 //! Stable quad extrusion with explicit cap controls and oriented side faces.
 
-use super::{bad, finite, CageGeometry, MAX_FACES, MAX_POINTS};
-use crate::{Result, Vec3};
+use super::{CageGeometry, MAX_FACES, MAX_POINTS, bad, finite};
+use crate::refusal::Result;
+use cad_values::Vec3;
+use solidcraft_geom::Vec3Geom;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The appended wall face and its directed source and cap edges.
@@ -48,43 +50,24 @@ fn key([a, b]: [usize; 2]) -> (usize, usize) {
 }
 
 fn edges(face: &[usize]) -> impl Iterator<Item = [usize; 2]> + '_ {
-    face.iter()
-        .copied()
-        .zip(face.iter().copied().cycle().skip(1))
-        .take(face.len())
-        .map(|(a, b)| [a, b])
+    face.iter().copied().zip(face.iter().copied().cycle().skip(1)).take(face.len()).map(|(a, b)| [a, b])
 }
 
-fn boundary_of<'a>(
-    faces: impl Iterator<Item = &'a Vec<usize>>,
-) -> BTreeMap<(usize, usize), Option<[usize; 2]>> {
+fn boundary_of<'a>(faces: impl Iterator<Item = &'a Vec<usize>>) -> BTreeMap<(usize, usize), Option<[usize; 2]>> {
     let mut boundary = BTreeMap::new();
     for edge in faces.flat_map(|face| edges(face)) {
-        boundary
-            .entry(key(edge))
-            .and_modify(|e| *e = None)
-            .or_insert(Some(edge));
+        boundary.entry(key(edge)).and_modify(|e| *e = None).or_insert(Some(edge));
     }
     boundary
 }
 
 /// Extrude an oriented manifold quad cage without compacting control IDs. A zero
 /// displacement is accepted only for replaying the topology of an influence.
-pub fn extrude(
-    points: &[Vec3],
-    faces: &[Vec<usize>],
-    selected: Selection<'_>,
-    delta: Vec3,
-    influence: bool,
-) -> Result<Extrusion> {
-    if points.is_empty() || faces.is_empty() || points.len() > MAX_POINTS || faces.len() > MAX_FACES
-    {
+pub fn extrude(points: &[Vec3], faces: &[Vec<usize>], selected: Selection<'_>, delta: Vec3, influence: bool) -> Result<Extrusion> {
+    if points.is_empty() || faces.is_empty() || points.len() > MAX_POINTS || faces.len() > MAX_FACES {
         return Err(bad("editable cage budget exceeded"));
     }
-    if faces
-        .iter()
-        .any(|face| face.len() != 4 || face.iter().any(|&v| v >= points.len()))
-    {
+    if faces.iter().any(|face| face.len() != 4 || face.iter().any(|&v| v >= points.len())) {
         return Err(bad("stable extrusion requires an all-quad evaluator"));
     }
     if !finite(delta) || (!influence && delta.length() < 1e-9) {
@@ -99,22 +82,9 @@ pub fn extrude(
             if selected.len() != ids.len() {
                 return Err(bad("select distinct existing faces"));
             }
-            let region = selected
-                .iter()
-                .map(|&id| {
-                    faces
-                        .get(id)
-                        .ok_or_else(|| bad("select distinct existing faces"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let vertices = region
-                .iter()
-                .flat_map(|f| f.iter().copied())
-                .collect::<BTreeSet<_>>();
-            let boundary = boundary_of(region.into_iter())
-                .into_values()
-                .flatten()
-                .collect::<Vec<_>>();
+            let region = selected.iter().map(|&id| faces.get(id).ok_or_else(|| bad("select distinct existing faces"))).collect::<Result<Vec<_>>>()?;
+            let vertices = region.iter().flat_map(|f| f.iter().copied()).collect::<BTreeSet<_>>();
+            let boundary = boundary_of(region.into_iter()).into_values().flatten().collect::<Vec<_>>();
             (selected, boundary, vertices)
         }
         Selection::Boundary(ids) => {
@@ -128,13 +98,7 @@ pub fn extrude(
             let available = boundary_of(faces.iter());
             let boundary = unique
                 .iter()
-                .map(|e| {
-                    available
-                        .get(e)
-                        .copied()
-                        .flatten()
-                        .ok_or_else(|| bad("extrusion requires a true free evaluator edge"))
-                })
+                .map(|e| available.get(e).copied().flatten().ok_or_else(|| bad("extrusion requires a true free evaluator edge")))
                 .collect::<Result<Vec<_>>>()?;
             let vertices = boundary.iter().flatten().copied().collect();
             (BTreeSet::new(), boundary, vertices)
@@ -147,9 +111,7 @@ pub fn extrude(
             let degree = incidence.entry(vertex).or_default();
             *degree += 1;
             if *degree > 2 {
-                return Err(bad(
-                    "extrusion selection has disconnected fans at a control",
-                ));
+                return Err(bad("extrusion selection has disconnected fans at a control"));
             }
         }
     }
@@ -166,10 +128,7 @@ pub fn extrude(
     {
         return Err(bad("extrusion selection branches at a control"));
     }
-    let mut cage = CageGeometry {
-        points: points.to_vec(),
-        faces: faces.to_vec(),
-    };
+    let mut cage = CageGeometry { points: points.to_vec(), faces: faces.to_vec() };
     let mut cap = BTreeMap::new();
     for v in vertices {
         let point = displaced(*points.get(v).ok_or_else(|| bad("invalid vertex"))?, delta)?;
@@ -178,50 +137,37 @@ pub fn extrude(
             cage.points.push(point);
             index
         } else {
-            *cage
-                .points
-                .get_mut(v)
-                .ok_or_else(|| bad("missing interior extrusion control"))? = point;
+            *cage.points.get_mut(v).ok_or_else(|| bad("missing interior extrusion control"))? = point;
             v
         };
         cap.insert(v, destination);
     }
     for id in selected_faces {
-        for v in cage
-            .faces
-            .get_mut(id)
-            .ok_or_else(|| bad("missing cap face slot"))?
-        {
+        for v in cage.faces.get_mut(id).ok_or_else(|| bad("missing cap face slot"))? {
             *v = *cap.get(v).ok_or_else(|| bad("missing cap face control"))?;
         }
     }
     let mut walls = Vec::new();
     for [a, b] in boundary {
-        let u = *cap
-            .get(&a)
-            .ok_or_else(|| bad("missing first extrusion cap control"))?;
-        let v = *cap
-            .get(&b)
-            .ok_or_else(|| bad("missing second extrusion cap control"))?;
+        let u = *cap.get(&a).ok_or_else(|| bad("missing first extrusion cap control"))?;
+        let v = *cap.get(&b).ok_or_else(|| bad("missing second extrusion cap control"))?;
         let face = cage.faces.len();
         let vertices = match selected {
             Selection::Faces(_) => vec![a, b, v, u],
             Selection::Boundary(_) => vec![b, a, u, v],
         };
         cage.faces.push(vertices);
-        walls.push(Wall {
-            face,
-            base: [a, b],
-            cap: [u, v],
-        });
+        walls.push(Wall { face, base: [a, b], cap: [u, v] });
     }
     Ok(Extrusion { cage, cap, walls })
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::geom::form_cage::{build, Primitive};
+    use crate::cage::{Primitive, build};
+    use crate::refusal::FormRefusal;
 
     #[test]
     fn face_extrusion_refuses_disconnected_selected_fans_and_keeps_adjacent_strips() {
@@ -229,31 +175,12 @@ mod tests {
         let points = source.points.clone();
         let faces = source.faces.clone();
         for selection in [&[0, 3][..], &[1, 2][..]] {
-            let result = extrude(
-                &source.points,
-                &source.faces,
-                Selection::Faces(selection),
-                Vec3::Z,
-                false,
-            );
-            assert!(matches!(
-                result,
-                Err(crate::SolidError::InvalidInput {
-                    reason: "extrusion selection has disconnected fans at a control",
-                    ..
-                })
-            ));
+            let result = extrude(&source.points, &source.faces, Selection::Faces(selection), Vec3::Z, false);
+            assert!(matches!(result, Err(FormRefusal { reason: "extrusion selection has disconnected fans at a control", .. })));
             assert_eq!(source.points, points);
             assert_eq!(source.faces, faces);
         }
-        let valid = extrude(
-            &source.points,
-            &source.faces,
-            Selection::Faces(&[0, 1]),
-            Vec3::Z,
-            false,
-        )
-        .unwrap();
+        let valid = extrude(&source.points, &source.faces, Selection::Faces(&[0, 1]), Vec3::Z, false).unwrap();
         assert_eq!(valid.walls.len(), 6);
         assert_eq!(valid.cage.faces.len(), source.faces.len() + 6);
         assert_eq!(&valid.cage.points[..source.points.len()], &source.points);

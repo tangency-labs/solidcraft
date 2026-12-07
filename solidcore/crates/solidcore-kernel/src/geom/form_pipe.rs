@@ -12,6 +12,18 @@ pub use sweep::JOIN_TOLERANCE;
 pub const MAX_PATH_SAMPLES: usize = 32_768;
 /// Maximum number of named source paths in a pipe network.
 pub const MAX_PATHS: usize = 128;
+/// Maximum number of controls in a pipe cage (Form's editable cage budget).
+pub const MAX_POINTS: usize = 40_000;
+/// Maximum number of faces in a pipe cage (Form's editable cage budget).
+pub const MAX_FACES: usize = 30_000;
+
+/// A generated pipe cage: control coordinates in millimetres and oriented quad faces.
+pub struct CageGeometry {
+    /// Control coordinates in millimetres.
+    pub points: Vec<Vec3>,
+    /// Oriented quad faces indexing the controls.
+    pub faces: Vec<Vec<usize>>,
+}
 
 /// Coordinate-only endpoint clustering, in the caller's stable source order.
 pub struct NetworkGeometry {

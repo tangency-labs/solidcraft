@@ -1,9 +1,11 @@
 //! Control-cage coordinates and topology for subdivision primitive families.
 //! All sampling counts are bounded before constructing coordinates or faces.
+//! This is Form's own maths, moved here from solidcore (`geom::form_cage`) with its arithmetic and
+//! refusal words unchanged; frames and pipe transport are `cad_geom::frame`'s.
 
-use crate::geom::affine_fit;
-use crate::math::det;
-use crate::{Result, SolidError, Vec3};
+use super::refusal::{FormRefusal, Result};
+use cad_values::Vec3;
+use solidcraft_geom::Vec3Geom;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
@@ -46,15 +48,35 @@ pub struct CageGeometry {
     pub faces: Vec<Vec<usize>>,
 }
 
-fn bad(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput {
-        operation: "form cage",
-        reason,
-    }
+fn bad(reason: &'static str) -> FormRefusal {
+    FormRefusal::new("form cage", reason)
 }
 
 fn finite(v: Vec3) -> bool {
-    v.to_array().into_iter().all(f64::is_finite)
+    [v.x, v.y, v.z].into_iter().all(f64::is_finite)
+}
+
+fn array(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+/// `cad_geom::frame::frame` on vectors.
+fn frame(x: Vec3, xy: Vec3) -> Option<[Vec3; 3]> {
+    cad_geom::frame::frame(array(x), array(xy)).map(|axes| axes.map(Vec3::from))
+}
+
+/// `u` carried from tangent `a` to tangent `b` (`cad_geom::frame::transport`), refused in the
+/// Form pipe's words.
+pub(crate) fn transport(u: Vec3, a: Vec3, b: Vec3) -> Result<Vec3> {
+    cad_geom::frame::transport(array(u), array(a), array(b)).map(Vec3::from).map_err(|refused| {
+        FormRefusal::new(
+            "Form pipe",
+            match refused {
+                cad_geom::frame::TransportRefused::Reverses => "pipe path reverses direction",
+                cad_geom::frame::TransportRefused::LostPerpendicular => "pipe frame lost a perpendicular direction",
+            },
+        )
+    })
 }
 
 fn unit(v: Vec3) -> Option<Vec3> {
@@ -68,38 +90,25 @@ fn perpendicular(v: Vec3) -> Result<Vec3> {
 }
 
 /// Check the authored size and sampling metadata independently of cage generation.
-pub fn validate(
-    dimensions: [f64; 3],
-    segments: [usize; 3],
-    radii: [f64; 2],
-    path: &[Vec3],
-) -> Result<()> {
-    if dimensions.iter().any(|v| !(0.1..=10_000.0).contains(v))
-        || segments.iter().any(|n| !(1..=16).contains(n))
-    {
-        return Err(bad(
-            "primitive dimensions must be 0.1..10000 mm and segments 1..16",
-        ));
+pub fn validate(dimensions: [f64; 3], segments: [usize; 3], radii: [f64; 2], path: &[Vec3]) -> Result<()> {
+    // the old record wrapper's path check ran first
+    if path.len() > MAX_PATH_POINTS {
+        return Err(bad("primitive metadata exceeds the path point limit"));
+    }
+    if dimensions.iter().any(|v| !(0.1..=10_000.0).contains(v)) || segments.iter().any(|n| !(1..=16).contains(n)) {
+        return Err(bad("primitive dimensions must be 0.1..10000 mm and segments 1..16"));
     }
     if radii.iter().any(|r| !(0.0..=10_000.0).contains(r))
         || path.len() > MAX_PATH_POINTS
         || path.iter().any(|&p| !finite(p) || p.length() > 100_000.0)
     {
-        return Err(bad(
-            "primitive metadata must contain finite bounded radii and path points",
-        ));
+        return Err(bad("primitive metadata must contain finite bounded radii and path points"));
     }
     Ok(())
 }
 
 /// Generate a bounded cage. Face and vertex ordering are stable across rebuilds.
-pub fn build(
-    kind: Primitive,
-    dimensions: [f64; 3],
-    segments: [usize; 3],
-    radii: [f64; 2],
-    path: &[Vec3],
-) -> Result<CageGeometry> {
+pub fn build(kind: Primitive, dimensions: [f64; 3], segments: [usize; 3], radii: [f64; 2], path: &[Vec3]) -> Result<CageGeometry> {
     validate(dimensions, segments, radii, path)?;
     let [width, _, height] = dimensions;
     let [around, along, _] = segments;
@@ -145,7 +154,7 @@ pub fn radial_box(size: f64, spans: usize) -> Result<CageGeometry> {
 fn pipe_section([u0, v0]: [Vec3; 2], [u1, v1]: [Vec3; 2], t: f64) -> Result<[Vec3; 3]> {
     let u = u0 * (1.0 - t) + u1 * t;
     let v = v0 * (1.0 - t) + v1 * t;
-    affine_fit::frame(u, v).ok_or_else(|| bad("pipe frame flips"))
+    frame(u, v).ok_or_else(|| bad("pipe frame flips"))
 }
 
 fn box_grid(d: [f64; 3], n: [usize; 3], plane: bool) -> CageGeometry {
@@ -160,11 +169,7 @@ fn box_grid(d: [f64; 3], n: [usize; 3], plane: bool) -> CageGeometry {
         ([0, 0, 0], [1, 0, 0], [0, 0, 1], nx, nz),
         ([0, 0, 0], [0, 0, 1], [0, 1, 0], nz, ny),
     ];
-    let frames = if plane {
-        plane_frame.as_slice()
-    } else {
-        box_frames.as_slice()
-    };
+    let frames = if plane { plane_frame.as_slice() } else { box_frames.as_slice() };
     let mut points = Vec::new();
     let mut faces = Vec::new();
     let mut ids = BTreeMap::new();
@@ -172,26 +177,15 @@ fn box_grid(d: [f64; 3], n: [usize; 3], plane: bool) -> CageGeometry {
         for t in 0..nt {
             for s in 0..ns {
                 let mut face = [0; 4];
-                for (slot, (a, b)) in
-                    face.iter_mut()
-                        .zip([(s, t), (s + 1, t), (s + 1, t + 1), (s, t + 1)])
-                {
-                    let k = [
-                        ox + a * ux + b * vx,
-                        oy + a * uy + b * vy,
-                        oz + a * uz + b * vz,
-                    ];
+                for (slot, (a, b)) in face.iter_mut().zip([(s, t), (s + 1, t), (s + 1, t + 1), (s, t + 1)]) {
+                    let k = [ox + a * ux + b * vx, oy + a * uy + b * vy, oz + a * uz + b * vz];
                     let id = *ids.entry(k).or_insert_with(|| {
                         let id = points.len();
                         let [x, y, z] = k;
                         points.push(Vec3::new(
                             (f64::from(x) / f64::from(nx) - 0.5) * dx,
                             (f64::from(y) / f64::from(ny) - 0.5) * dy,
-                            if plane {
-                                0.0
-                            } else {
-                                (f64::from(z) / f64::from(nz) - 0.5) * dz
-                            },
+                            if plane { 0.0 } else { (f64::from(z) / f64::from(nz) - 0.5) * dz },
                         ));
                         id
                     });
@@ -204,28 +198,20 @@ fn box_grid(d: [f64; 3], n: [usize; 3], plane: bool) -> CageGeometry {
     CageGeometry { points, faces }
 }
 fn cylinder(radius: f64, height: f64, sides: usize, layers: usize) -> CageGeometry {
-    let mut c = box_grid(
-        [2.0 * radius, 2.0 * radius, height],
-        [2 * sides, 2 * sides, layers],
-        false,
-    );
+    let mut c = box_grid([2.0 * radius, 2.0 * radius, height], [2 * sides, 2 * sides, layers], false);
     for p in &mut c.points {
         let distance = p.x.abs().max(p.y.abs());
         if distance > radius * 1e-12 {
             let (u, v) = (p.x / distance, p.y / distance);
             let angle = if u.abs() >= v.abs() {
-                if u >= 0.0 {
-                    PI / 4.0 * v
-                } else {
-                    PI - PI / 4.0 * v
-                }
+                if u >= 0.0 { PI / 4.0 * v } else { PI - PI / 4.0 * v }
             } else if v >= 0.0 {
                 PI / 2.0 - PI / 4.0 * u
             } else {
                 -PI / 2.0 + PI / 4.0 * u
             };
-            p.x = distance * det::cos(angle);
-            p.y = distance * det::sin(angle);
+            p.x = distance * f64::cos(angle);
+            p.y = distance * f64::sin(angle);
         }
     }
     c
@@ -238,13 +224,7 @@ fn sphere(radius: f64, longitude: usize, latitude: usize) -> CageGeometry {
         let a = PI * j as f64 / (rings + 1) as f64;
         for i in 0..n {
             let b = TAU * i as f64 / n as f64;
-            points.push(
-                Vec3::new(
-                    det::sin(a) * det::cos(b),
-                    det::sin(a) * det::sin(b),
-                    det::cos(a),
-                ) * radius,
-            );
+            points.push(Vec3::new(f64::sin(a) * f64::cos(b), f64::sin(a) * f64::sin(b), f64::cos(a)) * radius);
         }
     }
     let south = points.len();
@@ -260,25 +240,12 @@ fn sphere(radius: f64, longitude: usize, latitude: usize) -> CageGeometry {
         }
     }
     for i in (0..n).step_by(2) {
-        faces.push(
-            [
-                south,
-                at(rings - 1, i + 2),
-                at(rings - 1, i + 1),
-                at(rings - 1, i),
-            ]
-            .to_vec(),
-        );
+        faces.push([south, at(rings - 1, i + 2), at(rings - 1, i + 1), at(rings - 1, i)].to_vec());
     }
     CageGeometry { points, faces }
 }
 fn torus(major: f64, minor: f64, u: usize, v: usize) -> Result<CageGeometry> {
-    if !major.is_finite()
-        || !minor.is_finite()
-        || minor <= 0.0
-        || major <= minor
-        || major + minor > 10_000.0
-    {
+    if !major.is_finite() || !minor.is_finite() || minor <= 0.0 || major <= minor || major + minor > 10_000.0 {
         return Err(bad("torus requires 0 < minor radius < major radius"));
     }
     let (n, m) = (4 * u, 4 * v);
@@ -287,16 +254,11 @@ fn torus(major: f64, minor: f64, u: usize, v: usize) -> Result<CageGeometry> {
         let a = TAU * i as f64 / n as f64;
         for j in 0..m {
             let b = TAU * j as f64 / m as f64;
-            let r = major + minor * det::cos(b);
-            points.push(Vec3::new(
-                r * det::cos(a),
-                r * det::sin(a),
-                minor * det::sin(b),
-            ));
+            let r = major + minor * f64::cos(b);
+            points.push(Vec3::new(r * f64::cos(a), r * f64::sin(a), minor * f64::sin(b)));
         }
     }
-    let at =
-        |i: usize, j: usize| (i.checked_rem(n).unwrap_or(0)) * m + j.checked_rem(m).unwrap_or(0);
+    let at = |i: usize, j: usize| (i.checked_rem(n).unwrap_or(0)) * m + j.checked_rem(m).unwrap_or(0);
     let mut faces = Vec::with_capacity(n * m);
     for i in 0..n {
         for j in 0..m {
@@ -306,12 +268,7 @@ fn torus(major: f64, minor: f64, u: usize, v: usize) -> Result<CageGeometry> {
     Ok(CageGeometry { points, faces })
 }
 fn tube(outer: f64, inner: f64, height: f64, sides: usize, layers: usize) -> Result<CageGeometry> {
-    if !outer.is_finite()
-        || !inner.is_finite()
-        || inner <= 0.0
-        || outer <= inner
-        || outer > 10_000.0
-    {
+    if !outer.is_finite() || !inner.is_finite() || inner <= 0.0 || outer <= inner || outer > 10_000.0 {
         return Err(bad("tube requires 0 < inner radius < outer radius"));
     }
     let n = 4 * sides;
@@ -321,79 +278,27 @@ fn tube(outer: f64, inner: f64, height: f64, sides: usize, layers: usize) -> Res
         for j in 0..=layers {
             for i in 0..n {
                 let a = TAU * i as f64 / n as f64;
-                points.push(Vec3::new(
-                    radius * det::cos(a),
-                    radius * det::sin(a),
-                    height * (j as f64 / layers as f64 - 0.5),
-                ));
+                points.push(Vec3::new(radius * f64::cos(a), radius * f64::sin(a), height * (j as f64 / layers as f64 - 0.5)));
             }
         }
     }
-    let at = |inside: bool, j: usize, i: usize| {
-        usize::from(inside) * wall + j * n + i.checked_rem(n).unwrap_or(0)
-    };
+    let at = |inside: bool, j: usize, i: usize| usize::from(inside) * wall + j * n + i.checked_rem(n).unwrap_or(0);
     let mut faces = Vec::new();
     for j in 0..layers {
         for i in 0..n {
-            faces.push(
-                [
-                    at(false, j, i),
-                    at(false, j, i + 1),
-                    at(false, j + 1, i + 1),
-                    at(false, j + 1, i),
-                ]
-                .to_vec(),
-            );
-            faces.push(
-                [
-                    at(true, j, i),
-                    at(true, j + 1, i),
-                    at(true, j + 1, i + 1),
-                    at(true, j, i + 1),
-                ]
-                .to_vec(),
-            );
+            faces.push([at(false, j, i), at(false, j, i + 1), at(false, j + 1, i + 1), at(false, j + 1, i)].to_vec());
+            faces.push([at(true, j, i), at(true, j + 1, i), at(true, j + 1, i + 1), at(true, j, i + 1)].to_vec());
         }
     }
     for i in 0..n {
-        faces.push(
-            [
-                at(false, layers, i),
-                at(false, layers, i + 1),
-                at(true, layers, i + 1),
-                at(true, layers, i),
-            ]
-            .to_vec(),
-        );
-        faces.push(
-            [
-                at(false, 0, i + 1),
-                at(false, 0, i),
-                at(true, 0, i),
-                at(true, 0, i + 1),
-            ]
-            .to_vec(),
-        );
+        faces.push([at(false, layers, i), at(false, layers, i + 1), at(true, layers, i + 1), at(true, layers, i)].to_vec());
+        faces.push([at(false, 0, i + 1), at(false, 0, i), at(true, 0, i), at(true, 0, i + 1)].to_vec());
     }
     Ok(CageGeometry { points, faces })
 }
-fn pipe(
-    radius: f64,
-    input: &[Vec3],
-    sides: usize,
-    samples: usize,
-    height: f64,
-) -> Result<CageGeometry> {
-    let default = [
-        Vec3::new(0., 0., -height / 2.),
-        Vec3::ZERO,
-        Vec3::new(height / 3., 0., height / 2.),
-    ];
-    let path = if input.is_empty() {
-        &default[..]
-    } else {
-        input
-    };
+fn pipe(radius: f64, input: &[Vec3], sides: usize, samples: usize, height: f64) -> Result<CageGeometry> {
+    let default = [Vec3::new(0., 0., -height / 2.), Vec3::ZERO, Vec3::new(height / 3., 0., height / 2.)];
+    let path = if input.is_empty() { &default[..] } else { input };
     if !(2..=MAX_PATH_POINTS).contains(&path.len()) {
         return Err(bad("pipe requires 2..128 finite path points"));
     }
@@ -423,20 +328,15 @@ fn pipe(
     let mut previous = *directions.first().ok_or_else(|| bad("empty pipe path"))?;
     let mut u = perpendicular(previous)?;
     for i in 0..path.len() {
-        let tangent = match (
-            i.checked_sub(1).and_then(|j| directions.get(j)),
-            directions.get(i),
-        ) {
-            (Some(a), Some(b)) => {
-                unit(*a + *b).ok_or_else(|| bad("pipe path reverses direction"))?
-            }
+        let tangent = match (i.checked_sub(1).and_then(|j| directions.get(j)), directions.get(i)) {
+            (Some(a), Some(b)) => unit(*a + *b).ok_or_else(|| bad("pipe path reverses direction"))?,
             (Some(a), None) => *a,
             (None, Some(b)) => *b,
             _ => return Err(bad("pipe frame")),
         };
         // Projection loses the transported direction when u meets the next
         // tangent; the existing minimal rotation stays continuous there.
-        u = crate::geom::form_pipe::sweep::transport(u, previous, tangent)?;
+        u = transport(u, previous, tangent)?;
         previous = tangent;
         frames.push((u, tangent.cross(u)));
     }
@@ -444,15 +344,11 @@ fn pipe(
     for p in &mut cage.points {
         let mut distance = p.z + total / 2.0;
         let mut segment = 0;
-        while segment + 1 < lengths.len() && distance > lengths.get(segment).copied().unwrap_or(0.0)
-        {
+        while segment + 1 < lengths.len() && distance > lengths.get(segment).copied().unwrap_or(0.0) {
             distance -= lengths.get(segment).copied().unwrap_or(0.0);
             segment += 1;
         }
-        let length = lengths
-            .get(segment)
-            .copied()
-            .ok_or_else(|| bad("pipe segment"))?;
+        let length = lengths.get(segment).copied().ok_or_else(|| bad("pipe segment"))?;
         let t = (distance / length).clamp(0.0, 1.0);
         let a = *path.get(segment).ok_or_else(|| bad("pipe segment"))?;
         let b = *path.get(segment + 1).ok_or_else(|| bad("pipe segment"))?;
@@ -466,17 +362,15 @@ fn pipe(
 
 /// Displace each control by a fixed distance along its area-weighted incident face normal.
 pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
+    // the old record wrapper's budget check ran first
+    if points.len() > MAX_POINTS || faces.len() > MAX_FACES {
+        return Err(bad("control normal budget exceeded"));
+    }
     if points.len() > MAX_POINTS || faces.len() > MAX_FACES || !distance.is_finite() {
         return Err(bad("control normal budget or distance exceeded"));
     }
     let mut normals = vec![Vec3::ZERO; points.len()];
-    let point = |index| {
-        points
-            .get(index)
-            .copied()
-            .filter(|&p| finite(p))
-            .ok_or_else(|| bad("invalid normal control"))
-    };
+    let point = |index| points.get(index).copied().filter(|&p| finite(p)).ok_or_else(|| bad("invalid normal control"));
     for face in faces {
         let &[a, b, c, d] = face.as_slice() else {
             return Err(bad("control normals require quad faces"));
@@ -489,9 +383,7 @@ pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> 
         normal += b.cross(c);
         normal += c.cross(d);
         for &index in face {
-            *normals
-                .get_mut(index)
-                .ok_or_else(|| bad("invalid normal control"))? += normal;
+            *normals.get_mut(index).ok_or_else(|| bad("invalid normal control"))? += normal;
         }
     }
     points
@@ -511,8 +403,7 @@ pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> 
 /// Construct the two homogeneous rows of a regular ruled strip on an oriented seam.
 /// Positive weights and strictly increasing projected controls certify transversality.
 pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> Result<Vec<[f64; 4]>> {
-    let direction =
-        unit(delta).ok_or_else(|| bad("trim extrusion requires finite nonzero displacement"))?;
+    let direction = unit(delta).ok_or_else(|| bad("trim extrusion requires finite nonzero displacement"))?;
     if !(2..=16_384).contains(&seam.len()) {
         return Err(bad("invalid trim extrusion control count"));
     }
@@ -529,27 +420,19 @@ pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> Result<Vec<[f64; 4]>> {
     let start = *projected.first().ok_or_else(|| bad("empty trim spline"))?;
     let end = *projected.last().ok_or_else(|| bad("empty trim spline"))?;
     let chord = end - start;
-    let axis = unit(chord - direction * chord.dot(direction))
-        .ok_or_else(|| bad("trim extrusion runs along the seam"))?;
-    if projected
-        .windows(2)
-        .any(|pair| matches!(pair, [a, b] if (*b - *a).dot(axis) <= 1e-12))
-    {
+    let axis = unit(chord - direction * chord.dot(direction)).ok_or_else(|| bad("trim extrusion runs along the seam"))?;
+    if projected.windows(2).any(|pair| matches!(pair, [a, b] if (*b - *a).dot(axis) <= 1e-12)) {
         return Err(bad("trim extrusion needs a regular transverse seam"));
     }
     let mut controls = seam.to_vec();
     for (&[x, y, z, w], p) in seam.iter().zip(projected) {
         let q = p + delta;
         if !finite(q) || q.x.abs().max(q.y.abs()).max(q.z.abs()) > 100_000.0 {
-            return Err(bad(
-                "trim extrusion coordinates must remain within 100000 mm",
-            ));
+            return Err(bad("trim extrusion coordinates must remain within 100000 mm"));
         }
         let moved = Vec3::new(x, y, z) + delta * w;
         if !finite(moved) {
-            return Err(bad(
-                "trim extrusion homogeneous controls must remain finite",
-            ));
+            return Err(bad("trim extrusion homogeneous controls must remain finite"));
         }
         controls.push([moved.x, moved.y, moved.z, w]);
     }
@@ -557,6 +440,7 @@ pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> Result<Vec<[f64; 4]>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -583,7 +467,7 @@ mod tests {
         let b = [Vec3::Y, Vec3::Z];
         for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let axes = pipe_section(a, b, t).unwrap();
-            assert!(affine_fit::proper_axes(axes, 1e-12));
+            assert!(cad_geom::frame::proper_axes(axes.map(array), 1e-12));
             assert!(axes[0].cross(a[0] * (1.0 - t) + b[0] * t).length() < 1e-12);
         }
         assert!(pipe_section(a, [-a[0], -a[1]], 0.5).is_err());
@@ -594,10 +478,7 @@ mod tests {
         let path: Vec<_> = (0..17).map(|i| Vec3::Z * f64::from(i)).collect();
         assert!(matches!(
             build(Primitive::Pipe, [8.0; 3], [16, 16, 1], [0.0; 2], &path),
-            Err(SolidError::InvalidInput {
-                reason: "pipe cage exceeds the editable face budget",
-                ..
-            })
+            Err(FormRefusal { reason: "pipe cage exceeds the editable face budget", .. })
         ));
         let valid = build(Primitive::Pipe, [8.0; 3], [16, 13, 1], [0.0; 2], &path).unwrap();
         assert_eq!(valid.faces.len(), 2 * 32 * 32 + 4 * 32 * 13 * 16);
@@ -613,99 +494,49 @@ mod tests {
         assert_eq!(box_cage.points[0], Vec3::new(-4.0, -5.0, 6.0));
         assert!(build(Primitive::Sphere, dims, [usize::MAX; 3], [0.0; 2], &[]).is_err());
         let round = build(Primitive::Quadball, dims, [3; 3], [0.0; 2], &[]).unwrap();
-        assert!(round
-            .points
-            .iter()
-            .all(|point| (point.length() - 4.0).abs() < 1e-12));
+        assert!(round.points.iter().all(|point| (point.length() - 4.0).abs() < 1e-12));
     }
 
     #[test]
     fn flat_quad_control_offsets_follow_their_oriented_normal() {
         let points = [Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y];
-        assert_eq!(
-            offset_controls(&points, &[vec![0, 1, 2, 3]], -0.25).unwrap(),
-            points.map(|point| point - Vec3::Z * 0.25)
-        );
+        assert_eq!(offset_controls(&points, &[vec![0, 1, 2, 3]], -0.25).unwrap(), points.map(|point| point - Vec3::Z * 0.25));
         assert!(offset_controls(&points, &[vec![0, 1, 2, 4]], 0.25).is_err());
     }
 
     #[test]
     fn ruled_strip_keeps_exact_rational_rows_and_rejects_a_parallel_move() {
         let seam = [[0.0, 0.0, 0.0, 1.0], [4.0, 0.0, 0.0, 2.0]];
-        assert_eq!(
-            ruled_strip(&seam, Vec3::Z).unwrap(),
-            [seam[0], seam[1], [0.0, 0.0, 1.0, 1.0], [4.0, 0.0, 2.0, 2.0]]
-        );
+        assert_eq!(ruled_strip(&seam, Vec3::Z).unwrap(), [seam[0], seam[1], [0.0, 0.0, 1.0, 1.0], [4.0, 0.0, 2.0, 2.0]]);
         assert!(ruled_strip(&seam, Vec3::X).is_err());
     }
     #[test]
     fn primitive_pipe_transport_is_continuous_near_the_z_y_negative_z_projection_singularity() {
-        let path = |offset| {
-            [
-                Vec3::ZERO,
-                Vec3::Z * 10.,
-                (Vec3::Z + Vec3::Y) * 10.,
-                Vec3::Y * 10. + Vec3::X * offset,
-            ]
-        };
+        let path = |offset| [Vec3::ZERO, Vec3::Z * 10., (Vec3::Z + Vec3::Y) * 10., Vec3::Y * 10. + Vec3::X * offset];
         let original = path(0.);
         let saved = original;
-        let baseline = build(
-            Primitive::Pipe,
-            [0.4, 0.4, 30.],
-            [1, 3, 1],
-            [0.; 2],
-            &original,
-        )
-        .unwrap();
+        let baseline = build(Primitive::Pipe, [0.4, 0.4, 30.], [1, 3, 1], [0.; 2], &original).unwrap();
         assert_eq!(original, saved);
         for epsilon in [1e-2, 1e-4, 1e-6] {
             let mut pair = Vec::new();
             for sign in [-1., 1.] {
                 let points = path(sign * epsilon);
                 let saved = points;
-                let cage = build(
-                    Primitive::Pipe,
-                    [0.4, 0.4, 30.],
-                    [1, 3, 1],
-                    [0.; 2],
-                    &points,
-                )
-                .unwrap();
+                let cage = build(Primitive::Pipe, [0.4, 0.4, 30.], [1, 3, 1], [0.; 2], &points).unwrap();
                 assert_eq!(points, saved);
-                assert_eq!(
-                    cage.faces, baseline.faces,
-                    "source control/face ordering stays fixed"
-                );
+                assert_eq!(cage.faces, baseline.faces, "source control/face ordering stays fixed");
                 assert_eq!(cage.points.len(), baseline.points.len());
-                let moved = cage
-                    .points
-                    .iter()
-                    .zip(&baseline.points)
-                    .map(|(&p, &q)| p.distance(q))
-                    .fold(0.0_f64, f64::max);
-                assert!(
-                    moved < 4. * epsilon,
-                    "epsilon={epsilon}, sign={sign}, displacement={moved}"
-                );
+                let moved = cage.points.iter().zip(&baseline.points).map(|(&p, &q)| p.distance(q)).fold(0.0_f64, f64::max);
+                assert!(moved < 4. * epsilon, "epsilon={epsilon}, sign={sign}, displacement={moved}");
                 pair.push(cage);
             }
-            let crossed = pair[0]
-                .points
-                .iter()
-                .zip(&pair[1].points)
-                .map(|(&p, &q)| p.distance(q))
-                .fold(0.0_f64, f64::max);
-            assert!(
-                crossed < 8. * epsilon,
-                "nearby opposite perturbations must not roll a section by pi"
-            );
+            let crossed = pair[0].points.iter().zip(&pair[1].points).map(|(&p, &q)| p.distance(q)).fold(0.0_f64, f64::max);
+            assert!(crossed < 8. * epsilon, "nearby opposite perturbations must not roll a section by pi");
         }
     }
 
     #[test]
     fn pipe_transport_keeps_the_planar_limit_proper_without_changing_its_initial_seed() {
-        use crate::geom::form_pipe::sweep::transport;
         assert_eq!(perpendicular(Vec3::Z).unwrap(), Vec3::Y);
         assert_eq!(perpendicular(Vec3::Y).unwrap(), -Vec3::Z);
         assert_eq!(perpendicular(-Vec3::Z).unwrap(), -Vec3::Y);
@@ -719,20 +550,10 @@ mod tests {
         for epsilon in [-1e-3, -1e-5, -1e-7, 0., 1e-7, 1e-5, 1e-3] {
             let tangent = unit(Vec3::Y - Vec3::Z + Vec3::X * epsilon).unwrap();
             let up = transport(first, a, tangent).unwrap();
-            assert!(affine_fit::proper_axes(
-                [up, tangent.cross(up), tangent],
-                1e-12
-            ));
+            assert!(cad_geom::frame::proper_axes([up, tangent.cross(up), tangent].map(array), 1e-12));
             assert!(up.distance(-a) < 2. * epsilon.abs() + 1e-14);
         }
         assert!(transport(Vec3::Y, Vec3::Z, -Vec3::Z).is_err());
-        assert!(build(
-            Primitive::Pipe,
-            [0.4, 0.4, 30.],
-            [1, 3, 1],
-            [0.; 2],
-            &[Vec3::ZERO, Vec3::Z, Vec3::ZERO]
-        )
-        .is_err());
+        assert!(build(Primitive::Pipe, [0.4, 0.4, 30.], [1, 3, 1], [0.; 2], &[Vec3::ZERO, Vec3::Z, Vec3::ZERO]).is_err());
     }
 }

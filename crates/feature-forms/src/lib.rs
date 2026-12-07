@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Mesh;
+pub mod cage;
 pub mod edit;
 pub mod fitting;
 pub mod hierarchy;
@@ -18,7 +19,7 @@ pub mod stencils;
 pub mod symmetry;
 pub mod topology_tools;
 
-pub use solidcraft_geom::form_services::form_cage::{MAX_FACES, MAX_POINTS};
+pub use crate::cage::{MAX_FACES, MAX_POINTS};
 pub const MAX_LEVELS: usize = 4;
 // CAD fitting evaluates a denser grid without exposing it as an editable cage or GPU preview.
 const MAX_EVAL_FACES: usize = 500_000;
@@ -350,17 +351,11 @@ pub fn primitive(kind: &str, size: f64, spans: usize) -> Result<Cage> {
     if !matches!(kind, "box" | "plane" | "sphere") {
         return Err(bad("unknown primitive"));
     }
-    use solidcraft_geom::form_services::form_cage::{CageGeometry, Primitive};
+    use crate::cage::{CageGeometry, Primitive};
     let CageGeometry { points, faces } = if kind == "sphere" {
-        solidcraft_geom::form_services::form_cage::radial_box(size, spans)
+        crate::cage::radial_box(size, spans)
     } else {
-        solidcraft_geom::form_services::form_cage::build(
-            if kind == "plane" { Primitive::Plane } else { Primitive::Box },
-            [size; 3],
-            [spans; 3],
-            [0.0; 2],
-            &[],
-        )
+        crate::cage::build(if kind == "plane" { Primitive::Plane } else { Primitive::Box }, [size; 3], [spans; 3], [0.0; 2], &[])
     }
     .map_err(|e| bad(&e.to_string()))?;
     let cage = Cage { points, faces, ..Default::default() };

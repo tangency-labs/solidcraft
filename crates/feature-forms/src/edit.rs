@@ -78,7 +78,7 @@ impl Cage {
             for &v in face {
                 if let std::collections::btree_map::Entry::Vacant(entry) = duplicates.entry(v) {
                     entry.insert(out.points.len());
-                    out.points.push(solidcraft_geom::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
+                    out.points.push(crate::cage::extrusion::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
                 }
             }
             for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
@@ -114,7 +114,7 @@ impl Cage {
             for v in [a, b] {
                 if let std::collections::btree_map::Entry::Vacant(entry) = duplicates.entry(v) {
                     entry.insert(out.points.len());
-                    out.points.push(solidcraft_geom::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
+                    out.points.push(crate::cage::extrusion::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
                 }
             }
             let face = &self.faces[edge.faces[0]];
@@ -299,8 +299,7 @@ impl Cage {
         if self.points.len().saturating_mul(2) > super::MAX_POINTS || self.faces.len().saturating_mul(2) + walls > super::MAX_FACES {
             return Err(bad("thickened cage exceeds the editing budget"));
         }
-        let moved = solidcraft_geom::form_services::form_cage::offset_controls(&self.points, &self.faces, distance)
-            .map_err(|error| bad(&error.to_string()))?;
+        let moved = crate::cage::offset_controls(&self.points, &self.faces, distance).map_err(|error| bad(&error.to_string()))?;
         let mut out = self.clone();
         let n = self.points.len();
         out.vertex_creases.extend(self.vertex_creases.iter().map(|c| super::VertexCrease { vertex: c.vertex + n, sharpness: c.sharpness }));

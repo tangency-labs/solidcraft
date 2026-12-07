@@ -1,8 +1,7 @@
 //! Rotation-minimizing quad sweeps and closed-loop frame correction.
 
-use super::{bad, length};
+use super::{bad, length, CageGeometry, MAX_FACES, MAX_POINTS};
 use crate::eval::vec::VecExt;
-use crate::geom::form_cage::{CageGeometry, MAX_FACES, MAX_POINTS};
 use crate::math::det;
 use crate::{Result, Vec3};
 use std::f64::consts::{PI, TAU};

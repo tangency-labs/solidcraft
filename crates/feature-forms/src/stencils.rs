@@ -453,14 +453,7 @@ mod tests {
 
     #[test]
     fn step_refuses_forged_incidence_before_evaluating_coordinates() {
-        let cage = solidcraft_geom::form_services::form_cage::build(
-            solidcraft_geom::form_services::form_cage::Primitive::Box,
-            [2.0; 3],
-            [1; 3],
-            [0.0; 2],
-            &[],
-        )
-        .unwrap();
+        let cage = crate::cage::build(crate::cage::Primitive::Box, [2.0; 3], [1; 3], [0.0; 2], &[]).unwrap();
         let (edges, incident) = incidence(&cage.faces, cage.points.len());
         let corners = vec![0.0; cage.points.len()];
         let evaluate =
@@ -486,7 +479,7 @@ mod tests {
         let mut duplicate_edge = edges.clone();
         duplicate_edge[1] = duplicate_edge[0];
         assert!(evaluate(&cage.faces, &duplicate_edge, &incident).is_err());
-        let mut disconnected = solidcraft_geom::form_services::form_cage::CageGeometry { points: cage.points.clone(), faces: cage.faces.clone() };
+        let mut disconnected = crate::cage::CageGeometry { points: cage.points.clone(), faces: cage.faces.clone() };
         let offset = disconnected.points.len() - 1;
         disconnected.points.extend(cage.points.iter().skip(1).copied());
         disconnected.faces.extend(cage.faces.iter().map(|face| face.iter().map(|&id| if id == 0 { 0 } else { id + offset }).collect()));
@@ -504,14 +497,7 @@ mod tests {
 
     #[test]
     fn closed_cube_step_uses_smooth_and_fractional_two_crease_masks() {
-        let cage = solidcraft_geom::form_services::form_cage::build(
-            solidcraft_geom::form_services::form_cage::Primitive::Box,
-            [2.0; 3],
-            [1; 3],
-            [0.0; 2],
-            &[],
-        )
-        .unwrap();
+        let cage = crate::cage::build(crate::cage::Primitive::Box, [2.0; 3], [1; 3], [0.0; 2], &[]).unwrap();
         let (mut edges, incident) = incidence(&cage.faces, cage.points.len());
         let result = step_points(&cage.points, &cage.faces, &edges, &incident, &vec![0.0; cage.points.len()]).unwrap();
         for (&source, actual) in cage.points.iter().zip(&result) {

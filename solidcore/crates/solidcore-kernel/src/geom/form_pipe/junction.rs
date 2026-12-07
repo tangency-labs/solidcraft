@@ -1,8 +1,7 @@
 //! A perforated spherical quad grid attached to the ordered branch rings.
 
-use super::{bad, validate_branch_count};
+use super::{bad, validate_branch_count, CageGeometry, MAX_FACES, MAX_POINTS};
 use crate::eval::vec::VecExt;
-use crate::geom::form_cage::{CageGeometry, MAX_FACES, MAX_POINTS};
 use crate::{Result, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 
