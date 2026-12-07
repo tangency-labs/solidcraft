@@ -462,9 +462,55 @@ fn an_offset_is_refitted_across_its_bases_g1_knot_line_and_not_across_a_turn() {
     match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &turned)], 1e-4, 1e-3).unwrap() {
         Err(TraceSkip::SpeedUnproved {
             part: 0,
-            why: SpeedRefusal::C0Knot,
+            why: SpeedRefusal::KnotJump,
             ..
         }) => {}
         other => panic!("refitted across a turn: {other:?}"),
+    }
+}
+
+/// A net joined at a knot line (the knot once more than its degree, its two rows there one
+/// row twice, as a surface joined to its extension is) is refitted across the line as one that
+/// runs through the row, where it is G1 there.
+#[test]
+fn an_offset_is_refitted_across_its_bases_joined_g1_knot_line() {
+    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::vector2d::Point2;
+    use crate::surface::offset_surface::OffsetSurface;
+    let k = Kernel::default();
+    let (ts, _, c2) = trace_of(path);
+    let row = |x: f64, z: f64| vec![CPoint::new(x, 0.0, 0.0, 1.0), CPoint::new(x, 3.0, z, 1.0)];
+    let net = NlSurface::new(
+        vec![row(0.0, 0.0), row(1.0, 0.25), row(1.0, 0.25), row(2.0, 0.5)],
+        1,
+        1,
+        vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let joined = Surface::from(
+        OffsetSurface::new(
+            &k,
+            0.5,
+            Surface::from(BSplineSurface::from_nurb(net, false)),
+            true,
+            SS_NONE,
+        )
+        .unwrap(),
+    );
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &joined)], 1e-4, 1e-3)
+        .unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    let (f2, s2) = (nl(&fit.curves[0]), nl(&c2));
+    let mut samples: Vec<f64> = (0..=1000).map(|i| f64::from(i) / 1000.0).collect();
+    samples.extend(ts.iter().copied());
+    for t in samples {
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let pa = joined.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+        let pb = joined.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+        assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
     }
 }

@@ -119,6 +119,16 @@ pub enum SpeedRefusal {
     /// The box holds a knot line of an offset's net where the net is only C0 (its normal may
     /// jump there).
     C0Knot,
+    /// A knot line in the box parts the offset's net: a knot past the degree's multiplicity
+    /// whose two rows there are not one ([`MoveBound::speed_over_across_knots`]).
+    KnotParts,
+    /// The rows about a knot line in the box do not hold one weight in each column.
+    KnotWeights,
+    /// The net's legs across a knot line in the box are in no positive ratio: it turns there.
+    KnotTurns,
+    /// The offset's jump across the knot lines in the box, as proved, is not under the
+    /// budget (the net is G1 there only to more than rounding).
+    KnotJump,
     /// The net's partials are not proved over the box (its weights not proved positive, or a
     /// bound not finite).
     PartialsUnproved,
@@ -383,15 +393,11 @@ impl MoveBound {
         }
         let mut jump = 0.0_f64;
         for &kn in &ul {
-            let j = self
-                .knot_line_jump(0, kn, [u0, u1], [v0, v1], d.abs())
-                .ok_or(SpeedRefusal::C0Knot)?;
+            let j = self.knot_line_jump(0, kn, [u0, u1], [v0, v1], d.abs())?;
             jump = round_up(jump + j);
         }
         for &kn in &vl {
-            let j = self
-                .knot_line_jump(1, kn, [u0, u1], [v0, v1], d.abs())
-                .ok_or(SpeedRefusal::C0Knot)?;
+            let j = self.knot_line_jump(1, kn, [u0, u1], [v0, v1], d.abs())?;
             jump = round_up(jump + j);
         }
         let cuts = |lo: f64, hi: f64, lines: &[f64]| -> Vec<[f64; 2]> {
@@ -416,16 +422,20 @@ impl MoveBound {
         if jump.is_finite() {
             Ok((lu, lv, jump))
         } else {
-            Err(SpeedRefusal::C0Knot)
+            Err(SpeedRefusal::KnotJump)
         }
     }
 
     /// An upper bound of the jump of the offset by `d_abs` across the net's knot line `kn` of
     /// direction `c` (0 a line of constant u) within the box, where the net is proved G1
-    /// across it; `None` where it is not.
+    /// across it; the reason where it is not ([`SpeedRefusal`]: a knot line that parts the net,
+    /// rows of other weights, legs in no positive ratio, or a normal not proved).
     ///
-    /// The knot is of multiplicity the degree `p` (more parts the net), at places `f..f+p` of
-    /// the knot vector, so the net runs through row `i = f - 1` there and its partial across
+    /// The knot is of multiplicity the degree `p`, at places `f..f+p` of the knot vector, so
+    /// the net runs through row `i = f - 1` there (or of one more, a net joined there, whose
+    /// rows `f - 1` and `f` must be one, bit for bit: then the piece before ends on row `i`
+    /// and the one after starts on it, and the same holds with row `f + 1` after; more parts
+    /// the net), and its partial across
     /// the line is, from before and after, `S_c^- = a sum_j N_j(t) (P_ij - P_(i-1)j)` and
     /// `S_c^+ = b sum_j N_j(t) (P_(i+1)j - P_ij)` along the line (t the other parameter),
     /// `a = p / (kn - u_i) > 0`, `b > 0`, for a polynomial net; for a rational one whose rows
@@ -447,28 +457,33 @@ impl MoveBound {
         [u0, u1]: [f64; 2],
         [v0, v1]: [f64; 2],
         d_abs: f64,
-    ) -> Option<f64> {
+    ) -> core::result::Result<f64, SpeedRefusal> {
+        use SpeedRefusal::{KnotParts, KnotTurns, KnotWeights, NormalUnproved};
         let n = &self.net;
         let (kv, p, count, ocount) = if c == 0 {
             (&n.u, n.p, n.nu, n.nv)
         } else {
             (&n.v, n.q, n.nv, n.nu)
         };
-        if p == 0 || kv.iter().filter(|&&x| x == kn).count() != p {
-            return None;
+        let m = kv.iter().filter(|&&x| x == kn).count();
+        if p == 0 || m < p || m > p + 1 {
+            return Err(KnotParts);
         }
-        let f = kv.iter().position(|&x| x == kn)?;
-        let i = f.checked_sub(1)?;
-        if i == 0 || i + 1 >= count {
-            return None;
+        let f = kv.iter().position(|&x| x == kn).ok_or(KnotParts)?;
+        // the rows the pieces before and after end and start on: one row for a knot of the
+        // degree's multiplicity, two for one more (a net joined there), which must be one
+        let il = f.checked_sub(1).ok_or(KnotParts)?;
+        let ir = if m == p { il } else { f };
+        if il == 0 || ir + 1 >= count {
+            return Err(KnotParts);
         }
-        let before = *kv.get(i)?;
-        let after = *kv.get(f + p)?;
+        let before = *kv.get(il).ok_or(KnotParts)?;
+        let after = *kv.get(f + m).ok_or(KnotParts)?;
         #[allow(clippy::cast_precision_loss)]
         let pf = p as f64;
         let a = round_up(pf / round_down(kn - before));
         if !(before < kn && kn < after && a.is_finite() && a > 0.0) {
-            return None;
+            return Err(KnotParts);
         }
         let at = |row: usize, j: usize| -> Option<[f64; 4]> {
             let idx = if c == 0 {
@@ -481,10 +496,17 @@ impl MoveBound {
         let mut legs: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(ocount);
         let mut scale = 0.0_f64;
         for j in 0..ocount {
-            let (pm, p0, pp) = (at(i - 1, j)?, at(i, j)?, at(i + 1, j)?);
+            let (Some(pm), Some(p0), Some(q0), Some(pp)) =
+                (at(il - 1, j), at(il, j), at(ir, j), at(ir + 1, j))
+            else {
+                return Err(KnotParts);
+            };
+            if p0 != q0 {
+                return Err(KnotParts);
+            }
             let w = p0[3];
             if !(w > 0.0 && w.is_finite()) || pm[3] != w || pp[3] != w {
-                return None;
+                return Err(KnotWeights);
             }
             let e = |q: [f64; 4]| [q[0] / w, q[1] / w, q[2] / w];
             let (em, e0, ep) = (e(pm), e(p0), e(pp));
@@ -502,7 +524,7 @@ impl MoveBound {
         });
         let lambda = num / den;
         if !(lambda > 0.0 && lambda.is_finite()) {
-            return None;
+            return Err(KnotTurns);
         }
         let mut eps = 0.0_f64;
         for (l, r) in &legs {
@@ -522,15 +544,22 @@ impl MoveBound {
         } else {
             (Ivl::new(u0, u1), Ivl::new(v0.max(before), kn))
         };
-        let part = partials_over(n, su_box, sv_box, 1).ok().flatten()?;
+        let part = partials_over(n, su_box, sv_box, 1)
+            .ok()
+            .flatten()
+            .ok_or(SpeedRefusal::PartialsUnproved)?;
         let (su, sv) = (part.at(1, 0), part.at(0, 1));
         let x_lo = norm_down(cross(su, sv));
         let along = if c == 0 { norm_up(sv) } else { norm_up(su) };
         if x_lo.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
-            return None;
+            return Err(NormalUnproved);
         }
         let jump = round_up(d_abs * round_up(round_up(2.0 * round_up(a * eps)) * along) / x_lo);
-        jump.is_finite().then_some(jump)
+        if jump.is_finite() {
+            Ok(jump)
+        } else {
+            Err(SpeedRefusal::KnotJump)
+        }
     }
 
     /// Upper bounds of `|S_u|` and `|S_v|` over the box: the net's first partials, and for

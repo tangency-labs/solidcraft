@@ -428,7 +428,7 @@ fn uv_budget(
                 Ok((su, sv))
             }
             // (a jump the budget does not cover: the net turns at the line)
-            Ok(_) => Err((0, SpeedRefusal::C0Knot)),
+            Ok(_) => Err((0, SpeedRefusal::KnotJump)),
             Err(whole) => match extension.as_ref() {
                 Some((ext, base)) => split_speed(&speed, ext, base, ub, vb),
                 None => Err((0, whole)),
