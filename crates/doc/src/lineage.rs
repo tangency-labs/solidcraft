@@ -419,7 +419,7 @@ pub(crate) struct ThinWallRoles {
     pub curves: Vec<String>,
     pub distances: [f64; 2],
     /// The free-form pieces of the wall's outline with the curve (index in `curves`) each is an
-    /// offset of and its side, true for the left (`crate::eval::offset_owners`): named
+    /// offset of and its side, true for the left (`solidcraft_sketch::offset_owners`): named
     /// `wall:<curve>:left` or `:right` as a line's or an arc's offset is. Empty for walls that
     /// keep a face per piece (saved before whole curves), whose pieces stay unnamed.
     pub owners: Vec<(cad_values::Seg2, usize, bool)>,
