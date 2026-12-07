@@ -248,6 +248,14 @@ fn bytes(scene: &Scene) -> String {
     serde_json::to_string(scene).unwrap()
 }
 
+/// The scene as its JSON text without its title block, which names the file the design was last
+/// saved as or opened from: what compares a design's sheet with that design opened from a file.
+fn bytes_but_title_block(scene: &Scene) -> String {
+    let mut scene = scene.clone();
+    scene.groups.retain(|group| group.kind != ObjectKind::TitleBlock);
+    bytes(&scene)
+}
+
 /// `record`'s title block text with no cells, in the built-in font: its labels only.
 fn labels(record: &Sheet) -> Set {
     block_text(
@@ -1473,8 +1481,8 @@ fn a_drawing_opened_from_its_file_draws_no_view_when_its_model_shows_the_same() 
 
 /// A deferred drawing opened from its design's file shows its dimensions before an update: the file
 /// keeps none, and a held drawing reads none, so those of the views that came back up to date are read
-/// once, through the frames they came back with. Its first export lists nothing out of date, and the
-/// sheet is as it was saved, with no view drawn.
+/// once, through the frames they came back with. Its first export lists nothing out of date, nothing
+/// waits for an update, and the sheet is as it was saved, with no view drawn.
 #[test]
 fn a_deferred_drawing_opened_from_its_file_shows_its_dimensions_before_an_update() {
     let folder = crate::tests::Folder::new("sheet-lines-deferred");
@@ -1491,7 +1499,8 @@ fn a_deferred_drawing_opened_from_its_file_shows_its_dimensions_before_an_update
     run(&mut opened, "drawing.open", drawing);
     let exported = run(&mut opened, "drawing.export", json!({"sheet": ids::encode(sheet)}));
     assert_eq!(exported["out_of_date"].as_array().map_or(0, Vec::len), 0, "{exported}");
-    assert_eq!(run(&mut opened, "drawing.status", json!({}))["held"], json!(true));
+    let status = run(&mut opened, "drawing.status", json!({}));
+    assert_eq!((&status["waiting"], status.get("held")), (&json!(0), None), "nothing waits for drawing.update: {status}");
     let after = settled(&mut opened, sheet);
     assert_eq!(bytes_of(group_of(&after.scene, dimension)), bytes_of(group_of(&before.scene, dimension)));
     assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (bytes(&before.scene), 0));
@@ -1576,7 +1585,7 @@ fn a_drawing_opened_from_its_file_draws_no_posed_or_exploded_view() {
     run(&mut opened, "doc.open", json!({"path": folder.path("hinge.sc")}));
     run(&mut opened, "drawing.open", drawing);
     let after = settled(&mut opened, sheet);
-    assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (bytes(&before.scene), 0));
+    assert_eq!((bytes_but_title_block(&after.scene), opened.drawing_scenes.projections), (bytes_but_title_block(&before.scene), 0));
 }
 
 /// A drawing not opened since its design was keeps its file's lines through a save: the copy saved
@@ -1763,7 +1772,7 @@ fn opens_with_its_picture(opened: &mut Session, drawing: &Value, sheet: u64, bef
     assert_eq!(picture.rows.as_deref(), Some(rows), "{what}");
     let shown = picture.rows.clone().unwrap();
     let after = settled(opened, sheet);
-    assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (bytes(&before.scene), 0), "{what}");
+    assert_eq!((bytes_but_title_block(&after.scene), opened.drawing_scenes.projections), (bytes_but_title_block(&before.scene), 0), "{what}");
     assert!(Arc::ptr_eq(only_picture(&after).rows.as_ref().unwrap(), &shown), "{what}: the picture was drawn again");
 }
 
@@ -1917,7 +1926,7 @@ fn a_hand_edited_picture_entry_is_refused_not_trusted() {
         assert!(first.stale.is_empty() && picture.stale, "{case}: {picture:?}");
         assert_eq!(picture.rows.is_some(), shown, "{case}");
         let after = settled(&mut s, sheet);
-        assert_eq!((bytes(&after.scene), s.drawing_scenes.projections), (bytes(&before.scene), 0), "{case}");
+        assert_eq!((bytes_but_title_block(&after.scene), s.drawing_scenes.projections), (bytes_but_title_block(&before.scene), 0), "{case}");
         assert_eq!(only_picture(&after).rows.as_deref(), Some(&*rows), "{case}");
     }
 }
