@@ -975,7 +975,9 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
     /// minimisation asked for its single best answer culls with at most
     /// [`SINGLE_MINIMUM_CULL_MARGIN`] once it keeps a solution at its best answer: one
     /// [`SolutionType::SingleValue`] solution whose value lies within [`EFF_ZERO_SQRT`] of
-    /// the best answer so far (`self.solutions`, the list a solve is filling).
+    /// the best answer so far (`self.solutions`, the list a solve is filling), and only when
+    /// every tree it traverses vouches that its boxes hold what its local solves evaluate
+    /// ([`Tree::boxes_hold_pieces`]).
     ///
     /// Callers ask for the nearest point with a tolerance of [`BIG_DOUBLE`] ("none"), which
     /// made the cull keep every span: each was solved from all its guesses only for its
@@ -991,10 +993,19 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
     /// distance) takes solutions up to the bound plus the tolerance while no solution reaches
     /// it, a kept range can join a touching range from a farther span, and the base solver's
     /// leaves record every surviving branch as a [`SolutionType::NodesOnly`] candidate.
+    ///
+    /// Nor does it cap when a tree's boxes hold a fit of the object rather than the object:
+    /// a curve cache's cubic Hermite spans of a curve that is no B-spline (an offset or
+    /// projected curve, say) or a surface cache's bicubic patches of a surface that is none
+    /// (or the net of a procedural definition). A fit is only sampled against the object at
+    /// the cache's approximation tolerance, larger than the margin, and a span too short to
+    /// split is not checked at all, so the object may come nearer than its box by more than
+    /// the margin. There the solve's own tolerance stays, as upstream.
     #[must_use]
     pub fn cull_tolerance(&self) -> f64 {
         if self.operation == SolverOperation::Minimize
             && self.solution_requested == SolutionRequested::Single
+            && self.trees_hold_pieces()
             && self.best_answer_so_far_sq >= 0.0
             && self.solutions.len() == 1
             && self.solutions.get(0).is_some_and(|kept| {
@@ -1007,6 +1018,15 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         } else {
             self.tolerance_3d
         }
+    }
+
+    /// (not upstream, #27545) Whether every tree this solve traverses vouches that its node
+    /// boxes hold what its local solves evaluate ([`Tree::boxes_hold_pieces`]).
+    fn trees_hold_pieces(&self) -> bool {
+        self.trees
+            .iter()
+            .take(self.num_trees)
+            .all(|t| t.is_some_and(Tree::boxes_hold_pieces))
     }
 
     /// `SmGlobalSolver::BranchMayContainAnswers`: false when the node boxes of
@@ -2560,7 +2580,7 @@ mod tests {
     use super::*;
     use crate::geom::extent1d::Extent1d;
     use crate::geom::solution_array::ObjectKind;
-    use crate::geom::tree::TreeNode;
+    use crate::geom::tree::{TreeNode, TreeOwner};
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Obj;
@@ -2657,6 +2677,25 @@ mod tests {
         assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
         s.solution_requested = SolutionRequested::Single;
         s.operation = SolverOperation::Maximize;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.operation = SolverOperation::Minimize;
+
+        // (#27545) only over trees whose boxes hold what their local solves evaluate: a point
+        // tree's do, a cache's of fitted spans do not
+        let point: Tree<Obj> = Tree::from_point(Point3::ZERO, 0.0, false);
+        let fitted: Tree<Obj> = Tree::new(Some(TreeOwner::CurveCache));
+        s.num_trees = 2;
+        s.trees[0] = Some(&point);
+        s.trees[1] = Some(&fitted);
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        let mut exact = fitted.clone();
+        exact.set_boxes_hold_pieces(true);
+        s.trees[1] = Some(&exact);
+        assert_eq!(s.cull_tolerance(), SINGLE_MINIMUM_CULL_MARGIN);
+        s.trees[1] = None;
+        assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
+        s.trees[0] = Some(&fitted);
+        s.trees[1] = Some(&exact);
         assert_eq!(s.cull_tolerance(), BIG_DOUBLE);
     }
 

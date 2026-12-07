@@ -2791,6 +2791,46 @@ mod tests {
         }
     }
 
+    /// The same of an offset curve (#27545 review): its cache's spans are cubic Hermite fits,
+    /// whose boxes hold the fit rather than the curve, so its tree does not vouch for them
+    /// (a B-spline's does) and a nearest point without tolerance culls with the solve's own,
+    /// as upstream; the answer is the one asked with a small tolerance, to the bit.
+    #[test]
+    fn a_nearest_point_on_an_offset_curve_without_tolerance_is_the_one_with_tolerance() {
+        use crate::curve::curve::p5::make_curve_cache;
+        use crate::curve::offset_curve::OffsetCurve;
+        let helix = helix_spline();
+        let ivl = helix.natural_interval();
+        let c = Curve::from(OffsetCurve::new(3, helix_spline(), ivl, Vec3::Z, 2.0, true).unwrap());
+        let k = Kernel::default();
+        let vouches = |curve: &Curve| {
+            make_curve_cache::<u32>(&k, curve, None)
+                .unwrap()
+                .tree()
+                .unwrap()
+                .boxes_hold_pieces()
+        };
+        assert!(vouches(&helix), "a B-spline's spans are pieces of it");
+        assert!(!vouches(&c), "an offset curve's spans are fits");
+        let points = [
+            Vec3::new(0.0, 0.0, 15.0),
+            Vec3::new(12.0, 1.0, 4.0),
+            Vec3::new(-9.5, 3.0, 21.0),
+            Vec3::new(40.0, -25.0, -10.0),
+            Vec3::new(12.0, 0.0, 0.0),
+        ];
+        for p in points {
+            let drop = |tol: f64| {
+                c.drop_point(&k, &ivl, p, None, tol, None, SolverOperation::Minimize)
+                    .unwrap()
+            };
+            let (free, held) = (drop(BIG_DOUBLE), drop(1e-3));
+            assert!(free.success && held.success, "{p:?}");
+            assert_eq!(free.parameter.to_bits(), held.parameter.to_bits(), "{p:?}");
+            assert_eq!(free.distance.to_bits(), held.distance.to_bits(), "{p:?}");
+        }
+    }
+
     /// A nearest point asked with a distance limit short of the curve still finds the point
     /// within the limit plus the tolerance: while no kept solution reaches the limit the
     /// solve culls with its own tolerance, not the capped margin
