@@ -190,8 +190,7 @@ impl Product {
             Self::Assistant => crate::agent_chat::shown(app) && !app.preferences.agent_chat_popped,
             Self::RenderBrowser | Self::RenderLibrary | Self::RenderInspector | Self::RenderShots => render && !crate::render_ui::focused(app),
             Self::SketchOptions => {
-                !render
-                    && (crate::sketch_palette::editing(app) || crate::sketch_palette::image_tool(app) || crate::assemble_snap::bar_shown(app))
+                !render && (crate::sketch_palette::editing(app) || crate::sketch_palette::image_tool(app) || crate::assemble_snap::bar_shown(app))
             }
             Self::Bom => crate::bom_panel::available(app),
             Self::DrawingSheets => {
