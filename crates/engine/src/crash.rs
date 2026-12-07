@@ -834,7 +834,13 @@ fn write_panic_now(state: &State, p: &Panic) {
 /// met first by a queue write or a present, which wgpu-core unwraps instead of losing the device
 /// (`PendingWrites::activate`, #10240). It is the device loss, not a SolidCraft bug.
 fn graphics_device_lost(message: &str, location: &str) -> bool {
-    location.contains("wgpu-core") && message.ends_with(": Lost")
+    let unwrapped = location.contains("wgpu-core") && message.ends_with(": Lost");
+    // wgpu's own panic for an error it can't return, whose cause is the lost device: a lost
+    // device's poll on Vulkan (#27752), met by the thread that releases it.
+    let fatal = location.contains("wgpu_core.rs")
+        && message.starts_with("Error in ")
+        && message.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some("Parent device is lost");
+    unwrapped || fatal
 }
 
 /// Marks a command running on this thread; panics inside it wait for [`command_done`].

@@ -1076,6 +1076,14 @@ fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
     assert!(!graphics_device_lost("called `Result::unwrap()` on an `Err` value: OutOfMemory", linux));
     assert!(!graphics_device_lost("Error in Queue::submit: Validation Error", linux));
     assert!(!graphics_device_lost(lost, "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.1/src/api/queue.rs:1"));
+    // wgpu's panic for a lost device's poll, from the release thread (#27752); its other
+    // fatal errors still are crashes.
+    let backend = "~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/backend/wgpu_core.rs:1924";
+    let poll = "Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost\n";
+    assert!(graphics_device_lost(poll, backend));
+    assert!(!graphics_device_lost(poll, "crates/window-gpu/src/painter.rs:790"), "not inside wgpu");
+    assert!(!graphics_device_lost("Error in Device::poll: Validation Error\n\nCaused by:\n  Out of memory\n", backend));
+    assert!(!graphics_device_lost("Error in Queue::submit: Validation Error", backend));
 }
 
 #[test]
