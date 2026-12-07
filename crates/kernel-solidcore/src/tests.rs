@@ -793,6 +793,58 @@ fn polyhedra_shell_and_draft() {
     assert!(rel(measure(&cup).unwrap().volume, PI * (25.0 * 5.0 - 16.0 * 4.0)) < 1e-4, "cup");
 }
 
+/// #27213: a 60 x 40 x 25 block shelled closed with a wall of 12.49 keeps a sealed cavity
+/// 35.02 x 15.02 x 0.02 (it was refused as leaving no room): 60000 - 35.02 * 15.02 * 0.02 =
+/// 59989.479992, the cavity a void shell of its own. A wall of 12.5, half the height, closes the
+/// cavity: refused, saying how far in a point has to be shown to be (the wall and half the
+/// kernel's resolution, 12.50005 mm) and how far in the search found one (the middle, 12.5 mm).
+#[test]
+fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+    let s = shell(&b, &[], 12.49).unwrap_or_else(|e| panic!("{e}"));
+    let m = measure(&s).unwrap();
+    assert!((m.volume - 59989.479992).abs() < 1e-6, "{}", m.volume);
+    assert_eq!(s.record().shells.len(), 2);
+    let e = shell(&b, &[], 12.5).unwrap_err().to_string();
+    for words in [
+        "shell: the wall may be too thick: no room for a cavity could be shown inside the body: ",
+        "a wall of 12.5 mm needs a point more than 12.50005 mm in",
+    ] {
+        assert!(e.contains(words), "{e}");
+    }
+    let deepest = e.split("the deepest point the search found is ").nth(1).and_then(|r| r.split(" mm").next()).and_then(|d| d.parse::<f64>().ok());
+    assert!(deepest.is_some_and(|d| d > 12.499 && d <= 12.5), "{e}");
+    // the words for each kind of answer the room test gives: the kernel says which. None of them
+    // proves there is no room, so all four share the one heading that says the wall may be too
+    // thick, the sizes, and the remedy; only what the search found differs.
+    let words = |deepest, unproved| {
+        let e = solidcraft_smlib::Error::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest, unproved };
+        crate::offset_backend::refused("shell", Some(2.0), e).to_string()
+    };
+    let full = |found: &str| {
+        format!(
+            "invalid input: shell: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of 2 mm needs a point more than \
+             2.00005 mm in from the faces the wall follows (the wall and half the kernel's resolution); {found}; try a thinner wall"
+        )
+    };
+    assert_eq!(words(Some(1.5), false), full("the deepest point the search found is 1.5 mm in"));
+    // found past what was needed but not proved, and found short of it but between `wall` and
+    // `needs` (no longer worded by comparing the two here)
+    assert_eq!(words(Some(2.5), true), full("a point 2.5 mm in was found, but its distance from the faces could not be proved"));
+    assert_eq!(words(Some(2.00002), false), full("the deepest point the search found is 2.00002 mm in"));
+    assert_eq!(words(None, false), full("the search reached no point inside the body"));
+    // the bare refusals (no sizes) keep the same claim: "may", with the remedy
+    let bare = |op: &str| crate::offset_backend::refused(op, None, solidcraft_smlib::Error::NoRoom).to_string();
+    assert_eq!(
+        bare("thicken"),
+        "invalid input: thicken: the wall may be too thick: no room for a cavity could be shown inside the body; try a thinner wall"
+    );
+    assert_eq!(
+        bare("offset faces"),
+        "invalid input: offset faces: the face may move in too far: no room could be shown inside the body behind it; try a smaller distance"
+    );
+}
+
 /// #14346: a loft through three sections whose corners lie on straight lines has flat sides.
 /// Each is a planar face (an extrude can start on it, a sketch can lie on it), its plane through
 /// the face and facing out of the material, also when the face is recorded as a B-spline patch.
@@ -3745,7 +3797,7 @@ fn a_round_on_a_boss_tilted_a_few_degrees_is_built() {
 fn edge_near(b: &Body, p: Vec3) -> usize {
     let record = b.record();
     let off = |e: &solidcore_record::brep::Edge| {
-        let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).unwrap();
+        let c = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=1024).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 1024.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
@@ -4229,11 +4281,21 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     let body = fillet(&body, &picks, 2.0).unwrap();
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
+    // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
+    // refusal says where and why and names no size, rather than one that does not build.
     for r in [8.0, 5.0] {
-        let Err(KernelError::TooLarge(why)) = fillet(&body, &chain, r) else { panic!("{r}: refused as too large") };
+        let start = std::time::Instant::now();
+        let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
+        let alone = start.elapsed();
+        let start = std::time::Instant::now();
+        let refused = fillet(&body, &chain, r);
+        eprintln!("foot round r {r}: estimate alone {alone:?}, with its one build {:?}", start.elapsed());
+        assert!(matches!(estimated, Err(KernelError::TooLarge(_))), "{r}");
+        let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
-        assert_eq!(named_fit(&why), Some(2.0), "{r}: {why}");
+        assert_eq!(named_fit(&why), None, "{r}: {why}");
     }
+    assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
 }
 
 /// Issue #19602: Boolean cut of a block with a 3.6° tilted jamb less a cylinder.
@@ -4340,7 +4402,7 @@ fn iso_line_crosses_a_quadratic_trim_twice_within_one_sample_step() {
 
 #[test]
 fn iso_line_across_a_round_hole_stops_at_both_sides() {
-    use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+    use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
     let region = Region2 { outer: rect(40.0, 30.0).outer, holes: vec![Loop2::circle(Vec2::new(20.0, 15.0), 5.0).reversed()] };
     let body = extrude(&Plane::XY, &[region], 0.0, 5.0).unwrap().pop().unwrap();
     let (fi, face) = body.record().faces.iter().enumerate().find(|(_, f)| f.loops.len() == 2).unwrap();
@@ -4693,5 +4755,5 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     let draft = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftConeCloses));
     assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
-    assert!(no_room.to_string().contains("the face moves in too far"), "{no_room}");
+    assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
 }

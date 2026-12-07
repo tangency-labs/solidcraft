@@ -6,7 +6,7 @@ use super::Body;
 use crate::{KernelError, Result, guard};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
-use solidcraft_geom::brep::eval::CurveEval;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 use std::sync::Arc;
 
 /// Points along a record edge (ends and three inside).

@@ -5641,7 +5641,7 @@ fn slotted_ball() -> Session {
 /// The record edge passing nearest `p`, sampled along its exact curve.
 fn record_edge_near(body: &solidcraft_kernel::Body, p: cad_values::Vec3) -> usize {
     let off = |e: &solidcraft_kernel::api::record::brep::Edge| {
-        let c = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()).unwrap();
+        let c = solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=256).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 256.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
@@ -6699,6 +6699,264 @@ fn a_loft_end_angle_turns_the_walls_out_of_the_square() {
     let leaning = square_to_circle(&s, "solid.loft", json!({"leave": [{"angle": 20}, null]})).unwrap();
     assert!(leaning.2.is_empty(), "{:?}", leaning.2);
     assert!(leaning.0 > plain.0 * (1.0 + 1e-3), "{} vs {}", leaning.0, plain.0);
+}
+
+/// A disc of radius 10 extruded 10 up as "Stock", and a circle of radius 5 drawn 20 above its
+/// top (#20545): a loft from the top face to the small circle meets the cylinder's wall along
+/// the top rim.
+fn stock_and_small_circle() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "operation": "new", "body_name": "Stock"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Small"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The top's outline drawn again, for a loft from a sketch instead of the face.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Top"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The loft from Stock's top face to the small circle, joined into Stock, with `extra` (whose
+/// `sections` replace those).
+fn neck_params(extra: Value) -> Value {
+    let mut p = json!({"sections": [{"face": [0, 0, 10], "body": "Stock"}, {"sketch": "Small"}], "operation": "join", "name": "Neck"});
+    for (k, v) in extra.as_object().unwrap() {
+        p[k.as_str()] = v.clone();
+    }
+    p
+}
+
+/// The seam on Stock's top rim, measured with `inspect.continuity` on the exact faces: its order
+/// and its worst normal angle (degrees), curvature jump (1/mm) and jump of the curvature's change
+/// (1/mm²).
+fn rim_seam(s: &mut Session) -> (String, f64, f64, f64) {
+    let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let v = run(s, "inspect.continuity", json!({"body": "Stock", "edges": [[h, h, 10.0]], "samples": 65}));
+    let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+    let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
+    (e["order"].as_str().unwrap_or_default().to_string(), at("normal_angle_deg"), at("curvature_jump_per_mm"), at("curvature_change_jump_per_mm2"))
+}
+
+/// Loft's end continuity (#20545), measured across the rim where the loft leaves the extruded
+/// cylinder with `inspect.continuity` at its default tolerances (1°, 0.01 /mm, 0.001 /mm²). g0
+/// passes through the rim with a crease: the straight cone from radius 10 to 5 over 20 turns the
+/// normal by atan(5 / 20) = 14.04°. g1 leaves square to the face, tangent to the wall; g2 also
+/// has the wall's zero curvature up the rim (along the rim both run through the same circle);
+/// g3 also the wall's zero change of it. The order the analysis finds is the one asked: each
+/// asked measure lies four orders of magnitude under its tolerance (what is left is the
+/// analysis's own foot-point precision on the cylinder, not the loft), and the next one above it.
+#[test]
+fn a_loft_meets_the_extrusion_below_its_face_with_the_continuity_asked() {
+    let crease = (5.0_f64 / 20.0).atan().to_degrees();
+    let mut seen = Vec::new();
+    for g in ["g0", "g1", "g2", "g3"] {
+        let mut s = stock_and_small_circle();
+        run(&mut s, "solid.loft", neck_params(json!({"continuity": [g, "g0"]})));
+        let validity = s.model.state().body("Stock").unwrap().body.validity();
+        assert!(validity.is_empty(), "{g}: {validity:?}");
+        let (order, angle, bend, change) = rim_seam(&mut s);
+        seen.push((g, order, angle, bend, change));
+    }
+    for (g, order, angle, bend, change) in &seen {
+        eprintln!("{g}: order {order}, normal angle {angle:.3e} deg, curvature jump {bend:.3e} /mm, its change {change:.3e} /mm2");
+    }
+    for (g, order, angle, bend, change) in &seen {
+        assert_eq!(order, g, "{seen:?}");
+        let k = g[1..].parse::<u8>().unwrap();
+        if k == 0 {
+            assert!((angle - crease).abs() < 1e-6, "{g}: {angle} vs {crease}");
+        } else {
+            assert!(*angle < 1e-4, "{g}: {angle}");
+        }
+        if k >= 2 {
+            assert!(*bend < 1e-6, "{g}: {bend}");
+        }
+        if k >= 3 {
+            assert!(*change < 1e-7, "{g}: {change}");
+        }
+    }
+}
+
+/// Without `continuity`, or with both ends g0, the loft is the one it always was, bit for bit; the
+/// field is saved only above g0, and a design keeps it through saving and reopening and through a
+/// redefine that names none (#20545).
+#[test]
+fn a_loft_s_continuity_defaults_to_g0_and_is_kept() {
+    let from_top = json!([{"sketch": "Top"}, {"sketch": "Small"}]);
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Stock").unwrap().body).unwrap().volume;
+    let mut plain = stock_and_small_circle();
+    run(&mut plain, "solid.loft", neck_params(json!({"sections": from_top.clone()})));
+    let mut g0 = stock_and_small_circle();
+    run(&mut g0, "solid.loft", neck_params(json!({"sections": from_top.clone(), "continuity": ["g0", "g0"]})));
+    assert_eq!(volume(&plain).to_bits(), volume(&g0).to_bits());
+    assert!(!g0.doc.to_json().contains("\"continuity\""), "g0 is not saved");
+    let mut s = stock_and_small_circle();
+    run(&mut s, "solid.loft", neck_params(json!({"sections": from_top.clone(), "continuity": ["g2", "g0"]})));
+    let tangent = volume(&s);
+    assert!(tangent > volume(&plain) * 1.01, "square ends hold more than the cone: {tangent} vs {}", volume(&plain));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(volume(&reopened).to_bits(), tangent.to_bits());
+    let mut again = neck_params(json!({"sections": from_top.clone()}));
+    again.as_object_mut().unwrap().remove("name");
+    run(&mut s, "timeline.redefine", json!({"feature": "Neck", "command": "solid.loft", "params": again}));
+    assert_eq!(volume(&s).to_bits(), tangent.to_bits(), "a redefine without continuity keeps g2");
+    assert_eq!(rim_seam(&mut s).0, "g2");
+}
+
+/// A loft end above g0 on a body's face follows the faces beside it (#20545). Straight walls
+/// square to the face (a disc's cylinder, an ellipse's splines extruded along the face's
+/// normal) take g1 to g3 as the face's extrusion does. Walls drafted at one angle (a disc and a
+/// block extruded with a taper: a cone, and four planes meeting at sharp corners) take g1 to g3
+/// along the face's outline drafted alike, and the seam on the rim is measured: the order the
+/// analysis finds is the one asked, with each asked measure four orders of magnitude under
+/// its tolerance, as on square walls. A block whose top edge is rounded is refused above g0,
+/// naming the end, and the design is left as it was; g0 still builds. A section drawn in a
+/// sketch is never checked.
+#[test]
+fn a_loft_end_above_g0_on_a_face_follows_square_and_drafted_walls() {
+    let stock = |profile: &dyn Fn(&mut Session), extrude: Value| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        profile(&mut s);
+        run(&mut s, "sketch.finish", json!({}));
+        let mut e = json!({"sketch": "Base", "distance": 10, "operation": "new", "body_name": "Stock"});
+        for (k, v) in extrude.as_object().unwrap() {
+            e[k.as_str()] = v.clone();
+        }
+        run(&mut s, "solid.extrude", e);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Small"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let disc = |s: &mut Session| {
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    };
+    let ellipse = |s: &mut Session| {
+        run(s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 6}));
+    };
+    let block = |s: &mut Session| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    };
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Stock").unwrap().body).unwrap().volume;
+    for (what, profile) in [("disc", &disc as &dyn Fn(&mut Session)), ("ellipse", &ellipse)] {
+        for g in ["g1", "g2", "g3"] {
+            let mut s = stock(profile, json!({}));
+            let before = volume(&s);
+            run(&mut s, "solid.loft", neck_params(json!({"continuity": [g, "g0"]})));
+            assert!(volume(&s) > before, "{what}, {g}: the neck is joined on");
+        }
+    }
+    // Drafted walls: the rim point the seam is measured at, on the top face's edge (a positive
+    // taper grows the profile away from the start).
+    let grown = 10.0 * (1.0 + 5.0_f64.to_radians().tan());
+    let shrunk = 10.0 * (1.0 - 5.0_f64.to_radians().tan());
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let mut seen = Vec::new();
+    // (the last entry lofts to the face, so its last end follows the walls)
+    for (what, profile, taper, rim, last) in [
+        ("disc out", &disc as &dyn Fn(&mut Session), "5 deg", [grown * h, grown * h, 10.0], false),
+        ("disc in", &disc, "-5 deg", [shrunk * h, shrunk * h, 10.0], false),
+        ("block in", &block, "-5 deg", [shrunk, 0.0, 10.0], false),
+        ("disc in, last end", &disc, "-5 deg", [shrunk * h, shrunk * h, 10.0], true),
+    ] {
+        for g in ["g1", "g2", "g3"] {
+            let mut s = stock(profile, json!({"taper": taper}));
+            let before = volume(&s);
+            let params = if last {
+                json!({"sections": [{"sketch": "Small"}, {"face": [0, 0, 10], "body": "Stock"}], "continuity": ["g0", g]})
+            } else {
+                json!({"continuity": [g, "g0"]})
+            };
+            run(&mut s, "solid.loft", neck_params(params));
+            assert!(volume(&s) > before, "{what}, {g}: the neck is joined on");
+            let validity = s.model.state().body("Stock").unwrap().body.validity();
+            assert!(validity.is_empty(), "{what}, {g}: {validity:?}");
+            let v = run(&mut s, "inspect.continuity", json!({"body": "Stock", "edges": [rim], "samples": 65}));
+            let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+            let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
+            let order = e["order"].as_str().unwrap_or_default().to_string();
+            seen.push((what, g, order, at("normal_angle_deg"), at("curvature_jump_per_mm"), at("curvature_change_jump_per_mm2")));
+        }
+    }
+    for (what, g, order, angle, bend, change) in &seen {
+        eprintln!("{what} {g}: order {order}, normal angle {angle:.3e} deg, curvature jump {bend:.3e} /mm, its change {change:.3e} /mm2");
+    }
+    for (what, g, order, angle, bend, change) in &seen {
+        assert_eq!(order, g, "{what}: {seen:?}");
+        let k = g[1..].parse::<u8>().unwrap();
+        assert!(*angle < 1e-4, "{what} {g}: {angle}");
+        if k >= 2 {
+            assert!(*bend < 1e-6, "{what} {g}: {bend}");
+        }
+        if k >= 3 {
+            assert!(*change < 1e-7, "{what} {g}: {change}");
+        }
+    }
+    let mut rounded = stock(&block, json!({}));
+    run(&mut rounded, "solid.fillet", json!({"edges": [[10, 0, 10]], "radius": 2, "body": "Stock"}));
+    let before = rounded.doc.to_json();
+    for (ends, which) in [(["g1", "g0"], "first"), (["g0", "g2"], "last")] {
+        let sections = if which == "first" {
+            json!([{"face": [0, 0, 10], "body": "Stock"}, {"sketch": "Small"}])
+        } else {
+            json!([{"sketch": "Small"}, {"face": [0, 0, 10], "body": "Stock"}])
+        };
+        let e = rounded.execute("solid.loft", &neck_params(json!({"sections": sections, "continuity": ends}))).unwrap_err().to_string();
+        assert!(e.contains(&format!("the loft's {which} section is a face whose neighbouring faces are not straight or drafted walls")), "{e}");
+        assert_eq!(rounded.doc.to_json(), before, "{e}");
+    }
+    run(&mut rounded, "solid.loft", neck_params(json!({"continuity": ["g0", "g0"]})));
+    // The same outline drawn in a sketch above the tapered stock is not a face: it is lofted from.
+    let mut s = stock(&disc, json!({"taper": "5 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Top"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 9}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.loft",
+        neck_params(
+            json!({"sections": [{"sketch": "Top"}, {"sketch": "Small"}], "continuity": ["g2", "g0"], "operation": "new", "body_name": "Neck"}),
+        ),
+    );
+}
+
+/// What a loft's continuity is refused with: a word past g3 or not two of them, and beside an end
+/// angle, connectors or guide rails, which it does not take yet; the design is left as it was.
+#[test]
+fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
+    let mut s = stock_and_small_circle();
+    let before = s.doc.to_json();
+    for extra in [
+        json!({"continuity": ["g4", "g0"]}),
+        json!({"continuity": ["g1"]}),
+        json!({"continuity": "g1"}),
+        json!({"continuity": ["fast", "g0"]}),
+        json!({"continuity": ["g1", "g0"], "leave": [{"angle": 10}, null]}),
+    ] {
+        let e = s.execute("solid.loft", &neck_params(extra.clone())).unwrap_err().to_string();
+        assert!(!e.is_empty(), "{extra}");
+        assert_eq!(s.doc.to_json(), before, "{extra}: {e}");
+    }
+}
+
+/// A loft with an end above g0 (#20545) shows no angle or strength arrows at either end: they
+/// measure against the loft without a continuity, which it then is not, as Surface Loft's.
+#[test]
+fn a_loft_with_an_end_above_g0_takes_no_end_arrows() {
+    let s = square_and_circle();
+    let plain = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({}))).unwrap();
+    assert!(plain.ends.iter().all(|e| e.angle_refused.is_none() && e.strength_refused.is_none()), "{:?}", plain.ends);
+    for continuity in [json!(["g1", "g0"]), json!(["g0", "g3"])] {
+        let h = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({"continuity": continuity}))).unwrap();
+        assert_eq!(h.ends.len(), 2);
+        assert!(h.ends.iter().all(|e| e.angle_refused.is_some() && e.strength_refused.is_some()), "{continuity}: {:?}", h.ends);
+    }
 }
 
 /// The handles of the square-to-circle loft, worked out from the command's parameters as a

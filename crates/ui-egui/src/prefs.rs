@@ -4687,6 +4687,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::mass_decimals(&p) {
         p.mass_decimals = Prefs::default().mass_decimals;
     }
+    if !accepted::arcball_sensitivity(&p) {
+        p.arcball_sensitivity = Prefs::default().arcball_sensitivity;
+    }
     if p.orbit_cursor {
         p.orbit_around = OrbitAround::Cursor;
         p.orbit_cursor = false;

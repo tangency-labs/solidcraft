@@ -55,6 +55,7 @@
 //! Not upstream (solidcore's). No recursion.
 
 pub mod bead_end;
+pub mod foot_end;
 pub use bead_end::{bead_pair, face_holds, read_edge_use, BeadEnd};
 use bead_end::{continuing_faces, held_on_any, reach_box, reaching_support};
 

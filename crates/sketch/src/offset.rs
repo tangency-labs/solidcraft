@@ -1,8 +1,8 @@
 //! Associative offsets keep their output entity ids while their source curves move.
 use crate::{ConstraintKind, CurveKind, Shape, Sketch, SketchError, intersections};
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OffsetChain {
@@ -351,9 +351,12 @@ impl Sketch {
         reference: Option<&[Vec2]>,
         analysis: crate::Analysis,
     ) -> Option<crate::SolveReport> {
-        let source =
-            |id: &str| self.offsets.iter().any(|o| o.sources.iter().any(|(s, _)| s == id)) || self.freeform_offsets.iter().any(|o| o.source == id);
-        let output = |id: &str| self.offsets.iter().any(|o| o.owns_output(id)) || self.freeform_offsets.iter().any(|o| o.output == id);
+        let source = |id: &str| {
+            self.offsets.iter().any(|o| o.sources.iter().any(|(s, _)| s == id))
+                || self.freeform_offsets.iter().any(|o| o.source == id)
+                || self.freeform_chain_offsets.iter().any(|o| o.sources.iter().any(|(s, _)| s == id))
+        };
+        let output = |id: &str| self.offsets.iter().any(|o| o.owns_output(id)) || self.is_freeform_offset_output(id);
         let source_points: std::collections::BTreeSet<usize> =
             self.curves.iter().filter(|c| source(&c.id)).flat_map(|c| c.kind.point_ids()).collect();
         let outputs: std::collections::BTreeSet<usize> = self.curves.iter().enumerate().filter(|(_, c)| output(&c.id)).map(|(i, _)| i).collect();

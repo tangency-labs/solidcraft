@@ -15,6 +15,10 @@
 //! - [`crate::record_reads`] after a run shows which callers still read the record of a body
 //!   another kernel holds: the work the decoupling stages have left.
 //!
+//! With `SOLIDCRAFT_LOOPBACK_OPERATIONS=1` as well, the loopback's operations ([`LoopbackKernel`])
+//! are registered as the kernel the router asks first ([`operations_on`]), so every operation it
+//! takes runs through a registered kernel's path and its results must equal solidcore's too.
+//!
 //! Without the variable, a build with the feature makes the very same bodies as one without it.
 
 use std::sync::{Arc, OnceLock};
@@ -38,6 +42,20 @@ pub fn on() -> bool {
         }
         on
     })
+}
+
+/// The variable that, beside `SOLIDCRAFT_KERNEL=loopback`, also registers the loopback's
+/// operations ([`LoopbackKernel`]) as the kernel the router asks first, as the composition root
+/// registers another kernel: `SOLIDCRAFT_LOOPBACK_OPERATIONS=1`.
+pub const OPERATIONS_ENV: &str = "SOLIDCRAFT_LOOPBACK_OPERATIONS";
+
+/// Whether the loopback's operations are registered ([`OPERATIONS_ENV`], with [`on`]), so a run
+/// (the naming corpus, the kernel rig) takes the whole path a registered kernel's results take:
+/// the router asking it, the result held, its history renumbered and checked. Without it the
+/// loopback holds solidcore's results but no operation asks it first. Read once.
+pub fn operations_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var(OPERATIONS_ENV).is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `body`, held by the loopback kernel when `SOLIDCRAFT_KERNEL=loopback` asks for it ([`on`]),
@@ -85,6 +103,16 @@ pub(crate) fn own(body: &Body) -> Option<&Body> {
     body.held_body()?.as_any().downcast_ref::<Loopback>().map(|l| &l.body)
 }
 
+/// `body` as solidcore's own body again, when the loopback kernel holds it ([`hold`]); else
+/// `body` itself. The form [`own`] finds is the body as it was when held: solidcore holds a body
+/// as soon as it makes it ([`Body`]'s `made`), and an operation then sets what it knows of its
+/// result (its history, its faces' construction sources, its rounds) on the held body. So the
+/// body comes back with its own form's record and forms, and everything else the held body's.
+pub(crate) fn unhold(body: Body) -> Body {
+    let Some(form) = own(&body).cloned() else { return body };
+    Body { record: form.record, smlib: form.smlib, ops: form.ops, outline: form.outline, meshes: form.meshes, display_of: form.display_of, ..body }
+}
+
 /// The loopback kernel as the composition root hands it to the router
 /// ([`solidcraft_kernel_api::HeldKernel`]): each operation it takes runs solidcore's on its own
 /// form of the bodies and holds the result, so a registered kernel's whole path (the router
@@ -127,16 +155,29 @@ impl LoopbackKernel {
         })
     }
 
-    /// One body solidcore made on the loopback's own forms, held by the loopback.
+    /// One body solidcore made on the loopback's own forms, held by the loopback. With
+    /// `SOLIDCRAFT_KERNEL=loopback` solidcore's result is held already: it is held as solidcore
+    /// finished it ([`unhold`]), never as the form it was first held in, which lacks what the
+    /// operation set after (its history, so the router renumbers none and the result's faces are
+    /// named from geometry).
     fn hold_made(body: Body) -> Arc<dyn HeldBody> {
-        let body = own(&body).cloned().unwrap_or(body);
-        Arc::new(Loopback { body })
+        Arc::new(Loopback { body: unhold(body) })
     }
 }
 
 impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
+    /// The loopback is solidcore behind the held interface: it builds what solidcore builds.
+    fn continuity_levels(&self, by: solidcraft_kernel_api::Construction) -> solidcraft_kernel_api::ContinuityLevels {
+        crate::continuity_order::solidcore_levels(by)
+    }
+
     fn backend(&self) -> solidcraft_kernel_api::BackendId {
         solidcraft_kernel_api::BackendId(NAME)
+    }
+
+    fn primitive(&self, p: &solidcraft_kernel_api::Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.primitive(p))
     }
 
     fn fillet(
@@ -431,6 +472,78 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::split_faces(Self::own(body)?, &faces, &Self::tool(tool)?))
     }
 
+    fn split_faces_where_crossed(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[u64],
+        tool: &solidcraft_kernel_api::HeldSplitTool<'_>,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<u64>), BackendError>> {
+        let faces = Self::indices(faces)?;
+        let made = crate::splitface::split_faces_where_crossed(Self::own(body)?, &faces, &Self::tool(tool)?);
+        // The loopback's face ids are its record's indices.
+        Some(made.map(|(b, _, missed)| (Self::hold_made(b), missed.into_iter().map(|f| f as u64).collect())).map_err(BackendError::from))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blend_between(
+        &self,
+        a: &dyn HeldBody,
+        picks_a: &[solidcore_record::Vec3],
+        b: &dyn HeldBody,
+        picks_b: &[solidcore_record::Vec3],
+        orders: [u8; 2],
+        crown: [f64; 2],
+        align: Option<[solidcore_record::Vec3; 2]>,
+        seam: Option<[solidcore_record::Vec3; 2]>,
+        samples: usize,
+    ) -> Option<Result<(Arc<dyn HeldBody>, f64), BackendError>> {
+        let order = |o: u8| crate::Continuity::from_order(usize::from(o)).ok_or_else(|| BackendError::Invalid(format!("no continuity of order {o}")));
+        let orders = match (order(orders[0]), order(orders[1])) {
+            (Ok(x), Ok(y)) => [x, y],
+            (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+        };
+        let made = crate::bridge::blend_between(Self::own(a)?, picks_a, Self::own(b)?, picks_b, orders, crown, align, seam, samples, false);
+        Some(made.map(|(blend, gap)| (Self::hold_made(blend), gap)).map_err(BackendError::from))
+    }
+
+    fn patch_edges_on_face(
+        &self,
+        body: &dyn HeldBody,
+        at: &[solidcore_record::Vec3],
+        support: &dyn HeldBody,
+        face: u64,
+        tolerance: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::patch_edges_on_face(Self::own(body)?, at, Self::own(support)?, usize::try_from(face).ok()?, tolerance))
+    }
+
+    fn morph(
+        &self,
+        target: &dyn HeldBody,
+        base: &dyn HeldBody,
+        base_face: u64,
+        control: &dyn HeldBody,
+        control_face: u64,
+        options: &solidcraft_kernel_api::HeldMorph,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcore_ops::morph::{MorphMapMode, MorphOptions, MorphProjection};
+        let options = MorphOptions {
+            projection: options.along.map_or(MorphProjection::Normal, MorphProjection::Direction),
+            map_mode: if options.translate { MorphMapMode::Translate } else { MorphMapMode::NormalToNormal },
+            scale: options.scale,
+            flip_u: options.flip_u,
+            flip_v: options.flip_v,
+            swap_uv: options.swap_uv,
+            tolerance: options.tolerance,
+            faces: match &options.faces {
+                Some(f) => Some(Self::indices(f)?),
+                None => None,
+            },
+        };
+        let (base_face, control_face) = (usize::try_from(base_face).ok()?, usize::try_from(control_face).ok()?);
+        Self::held(crate::morph_surface(Self::own(target)?, Self::own(base)?, base_face, Self::own(control)?, control_face, &options))
+    }
+
     fn split_body(
         &self,
         body: &dyn HeldBody,
@@ -477,7 +590,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         options: &solidcraft_kernel_api::SweepOptions,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
-        Self::held(crate::backend::Solidcore.sweep(plane, region, path, options))
+        Self::held(crate::backend::Solidcore.sweep(plane, region, path, options, solidcraft_kernel_api::ExtrudeSides::AsDrawn))
     }
 
     fn extrude(
@@ -1295,6 +1408,94 @@ mod tests {
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
+    /// With the loopback registered, a split that leaves faces the tool misses whole, a blend
+    /// between edge chains of two bodies it holds, a cap closing a rim on a face of another body
+    /// it holds and a morph from one sheet it holds onto another are made by it, held by it, with
+    /// solidcore's faces, history, missed faces and boundary gap.
+    #[test]
+    fn a_registered_kernel_splits_where_crossed_blends_caps_on_a_face_and_morphs() {
+        use solidcore_record::Plane;
+        let solid = boxed();
+        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+        let plane = crate::SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 12.0), ..Plane::XY });
+        let every: Vec<usize> = (0..solid.face_count()).collect();
+        // Two 40-long boxes 10 apart in y, the second 5 higher: the blend from the first's top
+        // rim to the second's.
+        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 10.0, 10.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(0.0, 20.0, 5.0), Vec3::new(40.0, 30.0, 15.0)).unwrap();
+        let held_of = |x: &Body| hold(Body::from_record_unheld(x.record().clone()).unwrap());
+        let (held_a, held_b) = (held_of(&a), held_of(&b));
+        let blend = |a: &Body, b: &Body, stitch: bool| {
+            crate::blend_between(
+                a,
+                &[Vec3::new(20.0, 10.0, 10.0)],
+                b,
+                &[Vec3::new(20.0, 20.0, 15.0)],
+                [crate::Continuity::G1, crate::Continuity::G2],
+                [0.0, 0.0],
+                None,
+                None,
+                9,
+                stitch,
+            )
+            .unwrap()
+        };
+        // The box with its top deleted, capped again on the box's own top face.
+        let top_at = Vec3::new(5.0, 10.0, 30.0);
+        let rim = [Vec3::new(5.0, 0.0, 30.0), Vec3::new(10.0, 10.0, 30.0), Vec3::new(5.0, 20.0, 30.0), Vec3::new(0.0, 10.0, 30.0)];
+        let top = solid.face_at(top_at, 1e-6).unwrap();
+        let cap = |opened: &Body, support: &Body| crate::patch_edges_on_face(opened, &rim, support, top, 1e-6).unwrap();
+        let opened = crate::remove_faces(&solid, &[top]).unwrap();
+        // A 10 x 10 x 2 block morphed from a square sheet on z = 0 onto the same square at z = 5.
+        let sheet_at = |z: f64| {
+            use solidcore_record::{Loop2, Region2, Vec2};
+            let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]);
+            crate::patch_region(&Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, &Region2 { outer: square, holes: vec![] }).unwrap()
+        };
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).unwrap();
+        let (low, high) = (sheet_at(0.0), sheet_at(5.0));
+        let morph_options = solidcore_ops::morph::MorphOptions { tolerance: 0.05, ..Default::default() };
+        let morph = |block: &Body, low: &Body, high: &Body| crate::morph_surface(block, low, 0, high, 0, &morph_options).unwrap();
+        let want_morph = morph(&block, &low, &high);
+        let (held_block, held_low, held_high) = (held_of(&block), held_of(&low), held_of(&high));
+        let want_split = crate::split_faces_where_crossed(&solid, &every, &plane).unwrap();
+        let want_blend = [blend(&a, &b, false), blend(&a, &b, true)];
+        let want_cap = cap(&opened, &solid);
+        let (got_split, got_blend, got_cap, got_morph) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            let opened = crate::remove_faces(&held, &[top]).unwrap();
+            (
+                crate::split_faces_where_crossed(&held, &every, &plane).unwrap(),
+                [blend(&held_a, &held_b, false), blend(&held_a, &held_b, true)],
+                cap(&opened, &held),
+                morph(&held_block, &held_low, &held_high),
+            )
+        });
+        let ours = |b: &Body| b.held_body().is_some_and(|b| b.as_any().is::<Loopback>());
+        assert!(ours(&got_split.0), "split where crossed: the loopback holds the result");
+        assert_eq!(got_split.0.face_count(), want_split.0.face_count());
+        assert_eq!(got_split.0.history(), want_split.0.history(), "split where crossed: solidcore's history, renumbered");
+        assert_eq!((&got_split.1, &got_split.2), (&want_split.1, &want_split.2), "split where crossed: the face map and the faces missed");
+        assert_eq!(want_split.2.len(), 2, "the plane misses the top and the bottom");
+        for (what, (got, got_gap), (want, want_gap)) in [("blend", &got_blend[0], &want_blend[0]), ("blend stitched", &got_blend[1], &want_blend[1])]
+        {
+            assert!(ours(got), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+            assert_eq!(got_gap, want_gap, "{what}: the boundary gap");
+        }
+        assert!(ours(&got_cap), "cap on a face: the loopback holds the result");
+        assert_eq!((got_cap.face_count(), got_cap.edge_count()), (want_cap.face_count(), want_cap.edge_count()));
+        assert_eq!(got_cap.history(), want_cap.history(), "cap on a face: solidcore's history, renumbered");
+        assert!(ours(&got_morph), "morph: the loopback holds the result");
+        assert_eq!((got_morph.face_count(), got_morph.edge_count()), (want_morph.face_count(), want_morph.edge_count()));
+        let bounds = |b: &Body| crate::measure(b).unwrap().bbox;
+        let (got_box, want_box) = (bounds(&got_morph), bounds(&want_morph));
+        assert!((got_box.min.z - want_box.min.z).abs() < 1e-9 && (want_box.min.z - 5.0).abs() < 0.1, "morph: the block raised 5: {got_box:?}");
+        for body in [&held, &held_a, &held_b, &held_block, &held_low, &held_high] {
+            assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+    }
+
     /// With the loopback registered, sweeps (along a path, along a helix) and lofts (of loops, of
     /// regions, to a point, to a dome) are made by it and held by it, with the faces and the
     /// history solidcore gives the same operation.
@@ -1408,6 +1609,32 @@ mod tests {
         }
     }
 
+    /// With the loopback registered, its primitives carry the history and construction sources
+    /// solidcore gives its own: a box whose far corner is a sum that does not come out exact
+    /// (`2.4 + 4.0`, whose top face the kernel puts at 6.3999999999999995), a cylinder and a
+    /// sphere. A box cut from a lid flush with its top then names its faces as solidcore's does.
+    #[test]
+    fn a_registered_kernels_primitives_carry_construction_sources() {
+        let v = Vec3::new;
+        let make = || {
+            let lid = crate::box_solid(v(100.0, 0.0, 0.0), v(176.8, 89.3, 2.4)).unwrap();
+            let window = crate::box_solid(v(127.4, 84.0, 2.4), v(127.4 + 22.0, 84.0 + 6.0, 2.4 + 4.0)).unwrap();
+            let cut = crate::boolean(&lid, &window, crate::BoolOp::Cut).unwrap().unwrap();
+            let rod = crate::cylinder(v(1.0, 2.0, 0.3), v(0.0, 0.6, 0.8), 1.7, 9.1).unwrap();
+            let ball = crate::sphere(v(0.1, 0.2, 0.3), 2.9).unwrap();
+            [window, cut, rod, ball]
+        };
+        let want = make();
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
+        for (what, got, want) in ["box", "cut flush", "cylinder", "sphere"].into_iter().zip(&got).zip(&want).map(|((w, g), x)| (w, g, x)) {
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.face_sources(), want.face_sources(), "{what}: solidcore's construction sources");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history");
+        }
+        assert!(got[0].held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "the loopback holds the box");
+        assert!(want[0].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "solidcore names every face of its box");
+    }
+
     /// With the loopback registered, a revolution (a part turn and a full turn, as drawn and
     /// with arcs joined) is made by it and held by it, with the faces and the history solidcore
     /// gives the same operation.
@@ -1514,6 +1741,50 @@ mod tests {
         assert_eq!(made.record(), want.record());
         for b in [&held_box, &held_rod] {
             assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// With `SOLIDCRAFT_KERNEL=loopback` solidcore holds a body as soon as it makes it, and the
+    /// operation then sets what it knows of the result (its history, its faces' construction
+    /// sources) on the held body. The loopback's operations hand over their result as finished,
+    /// with its form's record: a result handed over as first held has no history, so the router
+    /// renumbers none and the model names its faces from geometry.
+    #[test]
+    fn a_result_held_while_it_is_made_is_handed_over_finished() {
+        use crate::history::BodyHistory as _;
+        let made = boxed();
+        let history = Arc::new(crate::history::History::identity(&made));
+        let sources = Arc::new(vec![
+            Some(crate::body::FaceSource::Box { producer: Some(7), axis: 2, high: true, plane: solidcore_record::Plane::XY });
+            made.face_count()
+        ]);
+        let first = hold(Body { history: None, face_sources: None, ..made.clone() });
+        assert!(own(&first).is_some_and(|f| f.history.is_none()));
+        let finished = Body { history: Some(history.clone()), face_sources: Some(sources.clone()), ..first };
+        let handed = LoopbackKernel::hold_made(finished);
+        let form = &handed.as_any().downcast_ref::<Loopback>().unwrap().body;
+        assert!(form.held_body().is_none(), "solidcore's own body, not held again");
+        assert_eq!(form.record(), made.record());
+        assert_eq!(form.history.as_deref(), Some(&*history));
+        assert_eq!(form.face_sources.as_deref(), Some(&*sources));
+        let given = handed.history().unwrap().unwrap();
+        assert_eq!(given.faces.len(), made.face_count());
+    }
+
+    /// A body a registered kernel made measures its size as solidcore measures its own (its
+    /// vertices and points along its edges), not by its box, which is bigger where a face bulges
+    /// past its edges: the same size, so the same tolerances and display mesh as solidcore's.
+    #[test]
+    fn a_held_result_measures_its_size_as_solidcore_does() {
+        let shapes = [
+            boxed(),
+            crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 10.0).unwrap(),
+            crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap(),
+            crate::torus(Vec3::new(0.0, 0.0, 0.0), 6.0, 1.5).unwrap(),
+        ];
+        for made in shapes {
+            let held = Body::held(LoopbackKernel::hold_made(made.clone()));
+            assert_eq!(held.size().to_bits(), made.size().to_bits(), "{} faces", made.face_count());
         }
     }
 

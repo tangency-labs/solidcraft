@@ -2881,7 +2881,7 @@ fn hydrate_texture_resources<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
 
     /// A save copies an import's source blob from the container the design came from when the
     /// content has not changed: the file it writes is the one encoding the content writes, and an
@@ -3049,7 +3049,7 @@ mod tests {
             id: 1,
             name: "Scan".into(),
             file: "scan.ply".into(),
-            origin: solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0),
+            origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
             points: Points::new(vec![0.0; n * 3].into()),
             colors: Colors(vec![128; n * 3].into()),
             source_points: n as u64,
@@ -3161,10 +3161,7 @@ mod tests {
     }
 
     fn native_geometry() -> solidcraft_doc::SavedModel {
-        saved_model(vec![
-            solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.))
-                .unwrap(),
-        ])
+        saved_model(vec![solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 20., 30.)).unwrap()])
     }
 
     #[test]
@@ -3652,7 +3649,7 @@ mod tests {
 
     #[test]
     fn model_cache_stores_repeated_parts_once_and_keeps_placed_copies() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let share = solidcraft_kernel::DisplayShare::new(part.clone());
         let mut bodies = vec![part.clone(), part.clone()];
@@ -3680,7 +3677,7 @@ mod tests {
 
     #[test]
     fn the_native_cache_carries_a_mesh_bodys_fan_diagonals() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         // A quad as two triangles with its fan diagonal marked, as an OBJ's reader marks it
         // (#26924): a design reopened from its cache shows the same edges as before saving.
         let body = solidcraft_kernel::mesh_body_with_fan_diagonals(
@@ -3702,7 +3699,7 @@ mod tests {
     /// same (sorted) order, the same numbers.
     #[test]
     fn the_model_cache_manifest_is_what_a_json_tree_writes() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let share = solidcraft_kernel::DisplayShare::new(part.clone());
         let t = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50.5, -0.25, 1e-7, 1.]];
@@ -3720,7 +3717,7 @@ mod tests {
     /// a part of its own and opens with the same records, which build the same body.
     #[test]
     fn an_import_kept_as_records_survives_saving_and_opening() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let brep = solidcraft_kernel::brep_record(&part).unwrap();
         let body = solidcraft_kernel::RecordBody {
@@ -3784,7 +3781,7 @@ mod tests {
     /// it from that cache: the kernel bodies' own encoding keeps no names, the records do.
     #[test]
     fn model_cache_keeps_the_names_of_imported_colours() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let faces = vec![solidcraft_kernel::FacePaint { face: 0, color: [0., 0., 1.], opacity: 1., name: Some("Accent".into()) }];
         let named = part.with_color(Some([0.5, 0.5, 0.5])).with_paint(Some(solidcraft_kernel::Paint {
@@ -3826,7 +3823,7 @@ mod tests {
 
     #[test]
     fn model_cache_keeps_mesh_bodies_with_the_rest_of_the_model() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let corners = [Vec3::ZERO, Vec3::new(10., 0., 0.), Vec3::new(0., 10., 0.), Vec3::new(0., 0., 10.)];
         let tetra = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
             .unwrap()
@@ -3946,7 +3943,7 @@ mod tests {
     /// the failing body and feature rather than misdiagnosing the refusal as file size budget (#21610).
     #[test]
     fn unencodable_body_refusal_identifies_body_and_feature_name() -> Result<()> {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let broken = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.))?.with_paint(Some(solidcraft_kernel::Paint {
             opacity: 1.0,
             faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
@@ -3980,14 +3977,14 @@ mod tests {
 
     /// A box the cache cannot store exactly (a paint on a face it does not have).
     fn unencodable_box() -> solidcraft_kernel::Body {
-        solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 10., 10.))
-            .unwrap()
-            .with_paint(Some(solidcraft_kernel::Paint {
+        solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 10., 10.)).unwrap().with_paint(Some(
+            solidcraft_kernel::Paint {
                 opacity: 1.0,
                 faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
                 name: None,
                 layer: None,
-            }))
+            },
+        ))
     }
 
     /// A model of one feature per entry of `held`, whose state holds the first `held[i]` bodies:
@@ -4017,8 +4014,7 @@ mod tests {
     /// and the note names the body, its feature and why, never the design file budget.
     #[test]
     fn a_body_that_fails_the_round_trip_leaves_out_only_the_states_holding_it() -> Result<()> {
-        let healthy =
-            || solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.));
+        let healthy = || solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 20., 30.));
         // Feature 1 makes a healthy body, feature 2 a body that cannot be stored, feature 3 merges
         // it away: the final state is healthy, the state of feature 2 is not.
         let mut model = held_timeline_model(vec![healthy()?, unencodable_box()], &[1, 2, 1]);
@@ -4061,8 +4057,7 @@ mod tests {
     /// and the refusal names the body and the reason, not the design file budget (#21610).
     #[test]
     fn a_failing_body_in_the_final_state_still_refuses_the_cache_naming_it() -> Result<()> {
-        let healthy =
-            solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.))?;
+        let healthy = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 20., 30.))?;
         let mut model = held_timeline_model(vec![healthy, unencodable_box()], &[1, 2]);
         model.records["model_bodies"][1]["name"] = json!("CoolingFin");
         let metadata = serde_json::to_vec(&json!({"features": [{"id": 1, "name": "Base"}, {"id": 2, "name": "Fin Import"}]})).map_err(invalid)?;
@@ -4158,7 +4153,7 @@ mod tests {
 
     #[test]
     fn native_cache_prededup_encodes_unique_bodies_once_and_preserves_metadata() -> Result<()> {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_kernel::{DisplayShare, FacePaint, Paint};
 
         let base = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))?;
@@ -4211,8 +4206,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn opening_adopts_the_model_with_a_large_point_clouds_properties() {
+        use cad_values::Vec3;
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Floats, On, PointCloud, Points};
-        use solidcraft_kernel::api::record::Vec3;
 
         let mut doc = Document::new("With a scan");
         doc.add_feature(FeatureKind::MeshImport { file: "reference.obj".into(), meshes: vec![mesh()] }, None).unwrap();
@@ -4274,13 +4269,7 @@ mod tests {
     /// document evaluated it.
     fn timeline_model() -> solidcraft_doc::SavedModel {
         let bodies: Vec<_> = (0..40)
-            .map(|i| {
-                solidcraft_kernel::box_solid(
-                    solidcraft_kernel::api::record::Vec3::ZERO,
-                    solidcraft_kernel::api::record::Vec3::new(10. + f64::from(i), 20., 30.),
-                )
-                .unwrap()
-            })
+            .map(|i| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10. + f64::from(i), 20., 30.)).unwrap())
             .collect();
         let records: Vec<Value> = (0..40)
             .map(|i| json!({"name": format!("Body{i}"), "feature": 1 + i / 8, "component": 0, "key": "0000000000000001", "names": 0, "body": i}))
@@ -4849,6 +4838,12 @@ mod tests {
         occt_identity.as_array_mut().unwrap().push(json!("occt"));
         assert_eq!(native_cache::identity_for_kernel("occt"), occt_identity);
         assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
+        // A route that asks a registered kernel for an operation keeps caches of its own; the
+        // all-solidcore route keeps today's identity.
+        let route: std::collections::BTreeMap<String, String> = [("fillet".to_owned(), "probe".to_owned())].into();
+        let routed = native_cache::identity_for_route("solidcore", &route);
+        assert_ne!(routed, native_cache::identity_for_kernel("solidcore"));
+        assert_eq!(routed.as_array().and_then(|a| a.last()), Some(&json!("route:fillet=probe")));
 
         let other = if active == "solidcore" { "occt" } else { "solidcore" };
         manifest["kernel"] = json!(other);
@@ -4996,12 +4991,8 @@ mod tests {
         // The payloads (images among them) need a container; a plain design is also a .json one.
         let (mut payloads, mut plain) = (document(), Document::new("Plain"));
         assert!(write_design_container(&payloads).is_ok() && crate::write_design(&plain).is_ok());
-        let far = solidcraft_doc::NamedView {
-            name: "Far".into(),
-            target: solidcraft_kernel::api::record::Vec3::new(1e12, 0.0, 0.0),
-            distance: 1.0,
-            ..Default::default()
-        };
+        let far =
+            solidcraft_doc::NamedView { name: "Far".into(), target: cad_values::Vec3::new(1e12, 0.0, 0.0), distance: 1.0, ..Default::default() };
         payloads.named_views.push(far.clone());
         plain.named_views.push(far);
         for error in [write_design_container(&payloads).unwrap_err(), crate::write_design(&plain).unwrap_err()] {
@@ -5170,7 +5161,7 @@ mod tests {
     /// Records this build wrote read whole.
     #[test]
     fn a_newer_builds_records_this_build_cannot_read_cost_only_their_import() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let brep = solidcraft_kernel::brep_record(&part).unwrap();
         let face_origin = (0..brep.faces.len() as u64).collect();
@@ -5539,7 +5530,7 @@ mod tests {
             id: 7,
             name: "Scan".into(),
             file: "scan.ply".into(),
-            origin: solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0),
+            origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
             points: Points::new(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into()),
             colors: Colors::default(),
             source_points: 3,
@@ -5963,7 +5954,7 @@ mod tests {
     /// A valid STEP cube, padded with a comment to `length` bytes. `noisy` padding barely
     /// compresses; otherwise it is repetitive like the text of a real large export.
     fn padded_step(length: usize, noisy: bool) -> String {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let cube = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let step = solidcraft_kernel::step_export(&[&cube], "padded").unwrap();
         let (head, tail) = step.split_at(step.find("DATA;").unwrap() + 5);
@@ -6114,13 +6105,7 @@ mod tests {
             encoder.finish().unwrap().len() as u64
         };
         let boxes = (1..=24)
-            .map(|i| {
-                solidcraft_kernel::box_solid(
-                    solidcraft_kernel::api::record::Vec3::ZERO,
-                    solidcraft_kernel::api::record::Vec3::new(10. + f64::from(i), 20., 30.),
-                )
-                .unwrap()
-            })
+            .map(|i| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10. + f64::from(i), 20., 30.)).unwrap())
             .collect::<Vec<_>>();
         let model = saved_model(boxes);
         let doc = document();
@@ -6309,17 +6294,27 @@ mod tests {
 
     #[test]
     fn a_route_is_saved_without_joints_or_other_assembly_records() {
+        use cad_values::Vec3;
         use solidcraft_doc::routes::{CableRoute, RouteAnchor};
-        use solidcraft_kernel::api::record::Vec3;
 
         let mut doc = Document::new("Static cable");
         let id = doc.allocate_id().unwrap();
-        let anchor = |point| RouteAnchor { occurrence: vec![], component: 0, point, radius: None, round: false, sources: vec![] };
+        let anchor = |point| RouteAnchor {
+            occurrence: vec![],
+            component: 0,
+            point,
+            radius: None,
+            round: false,
+            direction: None,
+            slides: false,
+            sources: vec![],
+        };
         doc.cable_routes.push(CableRoute {
             id,
             name: "Cable".into(),
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             od: Some(3.0),
+            lengths: None,
         });
         let plain = crate::write_design(&doc).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
@@ -6353,7 +6348,7 @@ mod tests {
 
     #[test]
     fn saved_sections_round_trip_and_an_old_design_has_none() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
         let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
@@ -6652,7 +6647,7 @@ mod tests {
     #[test]
     #[ignore = "manual IO performance measurement"]
     fn benchmark_step_storage() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         let bodies: Vec<_> = (0..512)
             .map(|i| {
                 let corner = Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
