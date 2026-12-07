@@ -260,6 +260,26 @@ impl AppearanceChain {
     }
 }
 
+/// Where a look a body shows comes from, when no one assigned it in this design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookSource {
+    /// The body's physical material.
+    Material,
+    /// The file the body was imported from.
+    Imported,
+}
+
+/// A look shown on a body, or on one face of it (`face`, a B-rep face index), that no one
+/// assigned in this design: [`Document::shown_unassigned_looks`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownLook {
+    pub look: Look,
+    pub source: LookSource,
+    /// The body's definition name (the name appearances are assigned by).
+    pub body: String,
+    pub face: Option<usize>,
+}
+
 /// The built-in appearance library: (name, colour, opacity).
 #[path = "../embedded/assets/appearances/library.rs"]
 mod defaults;
@@ -384,6 +404,52 @@ impl Document {
             }
         }
         looks
+    }
+
+    /// The looks bodies show that no one assigned in this design (#14856): imported face colours
+    /// that no face look of the design covers, and on a body with no body or component look, its
+    /// physical material's look, else the colour it was imported with. A body look counts only
+    /// where some face has no look of its own. A body is listed by its definition name, once
+    /// however often it is placed; a body with no colour of its own gives nothing.
+    pub fn shown_unassigned_looks(&self, state: &crate::ModelState) -> Vec<ShownLook> {
+        let owners = self.model_body_components(state);
+        let overrides = self.face_overrides_by_body();
+        let mut faces_done = std::collections::HashSet::new();
+        let mut body_done = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (b, owner) in state.bodies.iter().zip(owners) {
+            let name = b.definition_name();
+            if body_done.contains(name) {
+                continue;
+            }
+            // Face looks belong to the definition; a placement's component can only change
+            // whether the body look shows.
+            let mut covered = BTreeSet::new();
+            let mut authored = Vec::new();
+            if let Some(list) = overrides.get(name) {
+                self.apply_face_overrides_from(b, list.iter().copied(), &mut authored);
+            }
+            covered.extend(authored.iter().map(|(face, _)| *face));
+            for (face, look) in self.imported_face_colors(b) {
+                if covered.insert(face) && !faces_done.contains(name) {
+                    out.push(ShownLook { look, source: LookSource::Imported, body: name.to_string(), face: Some(face) });
+                }
+            }
+            faces_done.insert(name.to_string());
+            let chain = self.body_appearance_chain(name, owner);
+            if chain.body.is_some() || chain.component.is_some() || covered.range(..b.body.face_count()).count() >= b.body.face_count().max(1) {
+                continue;
+            }
+            body_done.insert(name.to_string());
+            let shown = match chain.material {
+                Some(look) => Some((look, LookSource::Material)),
+                None => Self::display_look_with_look(b, None).map(|look| (look, LookSource::Imported)),
+            };
+            if let Some((look, source)) = shown {
+                out.push(ShownLook { look, source, body: name.to_string(), face: None });
+            }
+        }
+        out
     }
 
     /// Shared definition appearance for a computed occurrence body whose owning component is already known.

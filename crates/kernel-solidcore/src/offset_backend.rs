@@ -38,6 +38,8 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             KernelError::Invalid(format!("{op}: the face moves in too far: it leaves no room inside the body"))
         }
         SmError::NoRoom => KernelError::Invalid(format!("{op}: the wall is too thick: it leaves no room inside the body")),
+        // How much room the wall needs and how much the kernel found (#27213).
+        SmError::WallLeavesNoRoom { wall, needs, deepest, unproved } => KernelError::Invalid(no_room_words(op, wall, needs, deepest, unproved)),
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
         SmError::WallsTouch => {
             let wall = wall.map(|t| format!(" {t} mm")).unwrap_or_default();
@@ -125,6 +127,26 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         SmError::NoEffect => KernelError::Failed(format!("SMLib made no change: the {op} reported success but moved no face onto its new surface")),
         e => failed(op, "operation", e),
     })
+}
+
+/// The refusal of `op`'s wall of `wall` mm that leaves no cavity: how far in from the faces it
+/// is offset from a point of the body had to be shown to be (`needs`: the wall and half the
+/// kernel's resolution) and what the kernel's search found (`deepest`, not a proof; `unproved`:
+/// a point that deep found whose distance the kernel could not prove), in mm. The kernel decides
+/// which; this only words it.
+fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved: bool) -> String {
+    let mm = crate::blend::trimmed_mm;
+    let found = match deepest {
+        Some(d) if unproved => format!("; a point {} mm in was found, but its distance from the faces could not be proved", mm(d)),
+        Some(d) => format!("; the deepest point the search found is {} mm in", mm(d)),
+        None => "; the search reached no point inside it".to_string(),
+    };
+    format!(
+        "{op}: the wall is too thick: it leaves no room inside the body: a wall of {} mm needs a point more than {} mm in \
+         from the faces the wall follows (the wall and half the kernel's resolution){found}",
+        mm(wall),
+        mm(needs)
+    )
 }
 
 /// How far a selection point may be from the face it picks: the kernel's own picking reach.
