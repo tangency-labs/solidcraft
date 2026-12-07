@@ -1,5 +1,4 @@
 use super::*;
-use crate::tolerance::Rules;
 
 /// Seeds on a motorcycle trace start at the spacing of the boundary it leaves and grow
 /// geometrically to the spacing at its other end (here 0.1 to 1 over 5 mm).

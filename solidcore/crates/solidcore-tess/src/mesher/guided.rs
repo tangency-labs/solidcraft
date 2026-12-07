@@ -1,7 +1,6 @@
 //! Display paths embedded in certified rectangular native surface charts.
 use super::*;
 use crate::Mesh;
-use crate::tolerance::Rules;
 use solidcore::eval::{CurveEval, plan::uv as eval_uv};
 use solidcore::math::det;
 

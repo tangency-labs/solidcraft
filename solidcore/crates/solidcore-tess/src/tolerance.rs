@@ -16,12 +16,12 @@ const MIN_DISPLAY_ANGLE: f64 = std::f64::consts::PI / 180.0;
 pub use cad_mesh::tolerance::{DISPLAY_ANGLE, MeshTolerance};
 
 /// How the mesher reads a [`MeshTolerance`].
-pub(crate) trait Rules {
+pub(crate) trait ToleranceRules {
     /// The planner's chord tolerance and facet angle for a body of size `size`.
     fn rules(&self, size: f64) -> (f64, Option<Turn>);
 }
 
-impl Rules for MeshTolerance {
+impl ToleranceRules for MeshTolerance {
     fn rules(&self, size: f64) -> (f64, Option<Turn>) {
         let tol = if self.chord.is_finite() && self.chord > 0.0 {
             self.chord
