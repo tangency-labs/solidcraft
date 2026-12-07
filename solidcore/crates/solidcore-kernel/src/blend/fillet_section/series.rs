@@ -61,6 +61,11 @@ pub trait GnScalar:
     /// `sm_Sqrt`: `smos_Sqrt` for `double`, the enclosure for `sm_Ivl`.
     #[must_use]
     fn sqrt(self) -> Self;
+    /// Whether `a b` is exactly 0 and a sum may leave it out
+    /// ([`Ivl::product_is_exact_zero`]); never for floating-point numbers.
+    fn product_is_exact_zero(_a: Self, _b: Self) -> bool {
+        false
+    }
 }
 
 impl GnScalar for f64 {
@@ -87,6 +92,9 @@ impl GnScalar for Ivl {
     }
     fn sqrt(self) -> Self {
         Ivl::sqrt(self)
+    }
+    fn product_is_exact_zero(a: Self, b: Self) -> bool {
+        Ivl::product_is_exact_zero(a, b)
     }
 }
 
@@ -327,7 +335,9 @@ fn cauchy_valued_at<T: GnScalar>(
         let xa = ra.iter().skip(k1_lo).take(count);
         let yb = rb.iter().take(k - k1_lo + 1).rev().take(count);
         for (&x, &y) in xa.zip(yb) {
-            sum = sum + x * y;
+            if !T::product_is_exact_zero(x, y) {
+                sum = sum + x * y;
+            }
         }
     }
     sum

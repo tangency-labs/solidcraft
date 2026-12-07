@@ -30,6 +30,12 @@ pub trait Ring:
 {
     /// `Z(double)`.
     fn lift(d: f64) -> Self;
+    /// Whether `a b` is exactly 0 and a sum may leave it out
+    /// ([`Ivl::product_is_exact_zero`]); never for floating-point numbers, whose sums keep
+    /// every term as they are.
+    fn product_is_exact_zero(_a: Self, _b: Self) -> bool {
+        false
+    }
 }
 
 impl Ring for f64 {
@@ -41,6 +47,9 @@ impl Ring for f64 {
 impl Ring for Ivl {
     fn lift(d: f64) -> Self {
         Ivl::from(d)
+    }
+    fn product_is_exact_zero(a: Self, b: Self) -> bool {
+        Ivl::product_is_exact_zero(a, b)
     }
 }
 

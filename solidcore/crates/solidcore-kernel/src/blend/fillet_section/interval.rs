@@ -205,11 +205,16 @@ impl Ivl {
         Self::new(f64::NEG_INFINITY, f64::INFINITY)
     }
 
-    /// The point interval `[0, 0]` exactly (either zero's sign): the operations keep it exact.
+    /// Whether `a b` is exactly 0: one factor is the point interval `[0, 0]` (either zero's
+    /// sign) and the other is finite. A sum may leave such a product out: adding it would
+    /// only widen the sum by its rounding, though nothing was rounded (T-4812: exact zero
+    /// terms of the certificate's series otherwise leave ends `1e-300` from 0 that every
+    /// later product carries). The operations themselves are unchanged.
     #[must_use]
     #[inline]
-    pub fn is_exact_zero(self) -> bool {
-        self.lo == 0.0 && self.hi == 0.0
+    pub fn product_is_exact_zero(a: Self, b: Self) -> bool {
+        let zero = |x: Self| x.lo == 0.0 && x.hi == 0.0;
+        (zero(a) && b.is_finite()) || (zero(b) && a.is_finite())
     }
 
     /// `sm_Checked`: `[a, b]` rounded outward, or the whole line if either is NaN.
@@ -411,14 +416,6 @@ impl Add for Ivl {
     type Output = Self;
     #[inline]
     fn add(self, b: Self) -> Self {
-        // x + 0 is x exactly: no rounding to widen past (an exact zero term of a series
-        // would otherwise leave ends 1e-300 from 0 that every later product carries)
-        if b.is_exact_zero() && self.is_finite() {
-            return self;
-        }
-        if self.is_exact_zero() && b.is_finite() {
-            return b;
-        }
         Self::checked(self.lo + b.lo, self.hi + b.hi)
     }
 }
@@ -427,10 +424,6 @@ impl Sub for Ivl {
     type Output = Self;
     #[inline]
     fn sub(self, b: Self) -> Self {
-        // x - 0 is x exactly (as for the sum)
-        if b.is_exact_zero() && self.is_finite() {
-            return self;
-        }
         Self::checked(self.lo - b.hi, self.hi - b.lo)
     }
 }
@@ -439,10 +432,6 @@ impl Mul for Ivl {
     type Output = Self;
     #[inline]
     fn mul(self, b: Self) -> Self {
-        // x * 0 is 0 exactly for a finite x (as `mul_f64`)
-        if (b.is_exact_zero() && self.is_finite()) || (self.is_exact_zero() && b.is_finite()) {
-            return Self::new(0.0, 0.0);
-        }
         // A point operand (both ends the same bits, as `Ivl::from` makes) gives two distinct
         // end products, not four: the other two are the same products again, which the min
         // and max below take unchanged, so these are the four-product ends bit for bit.
@@ -602,11 +591,27 @@ mod tests {
         Ivl::checked(lo, hi)
     }
 
+    /// T-4812: a product is exactly zero only for an exact zero times a finite interval (so a
+    /// sum may leave it out); a zero times an unbounded or NaN interval, or a product of
+    /// tiny non-zero ends, is not.
+    #[test]
+    fn an_exact_zero_product_is_only_zero_times_finite() {
+        let z = Ivl::from(0.0);
+        let nz = Ivl::new(-0.0, 0.0);
+        let x = Ivl::new(-1.5, 2.25);
+        assert!(Ivl::product_is_exact_zero(z, x) && Ivl::product_is_exact_zero(x, nz));
+        assert!(!Ivl::product_is_exact_zero(z, Ivl::new(1.0, f64::INFINITY)));
+        assert!(!Ivl::product_is_exact_zero(Ivl::new(f64::NAN, 1.0), z));
+        let tiny = Ivl::new(-1.0e-300, 1.0e-300);
+        assert!(!Ivl::product_is_exact_zero(tiny, x));
+        // and leaving it out of a sum keeps the sum inside the one that adds it
+        let s = Ivl::new(0.1, 0.3);
+        let with = s + z * x;
+        assert!(with.lo <= s.lo && s.hi <= with.hi);
+    }
+
     /// A product with a point operand (either side) is the four-product one bit for bit,
-    /// signed zeros, infinities, NaN and subnormal products included; except an exact zero
-    /// times a finite interval, which is `[0, 0]` (T-4812: `0 x = 0` exactly for a finite
-    /// `x`, no rounding to widen past), inside the four-product result. A zero times an
-    /// unbounded or NaN interval keeps the four-product result.
+    /// signed zeros, infinities, NaN and subnormal products included.
     #[test]
     fn a_point_operand_gives_the_four_product_ends_bit_for_bit() {
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
@@ -644,47 +649,13 @@ mod tests {
             for &a in &values {
                 for &b in specials.iter().chain(values.iter().take(40)) {
                     let other = Ivl::new(a.min(b), a.max(b));
-                    let exact_zero = (point.is_exact_zero() && other.is_finite())
-                        || (other.is_exact_zero() && point.is_finite());
-                    for (x, y, what) in [
-                        (other * point, four_products(other, point), "other * point"),
-                        (point * other, four_products(point, other), "point * other"),
-                    ] {
-                        if exact_zero {
-                            assert!(
-                                x.lo == 0.0 && x.hi == 0.0 && y.lo <= 0.0 && 0.0 <= y.hi,
-                                "{what} {other:?} {point:?}: {x:?}, four products {y:?}"
-                            );
-                        } else {
-                            assert!(
-                                same(x, y),
-                                "{what} {other:?} {point:?}: {x:?} against {y:?}"
-                            );
-                        }
-                    }
+                    let (x, y) = (other * point, four_products(other, point));
+                    assert!(same(x, y), "{other:?} * {point:?}: {x:?} against {y:?}");
+                    let (x, y) = (point * other, four_products(point, other));
+                    assert!(same(x, y), "{point:?} * {other:?}: {x:?} against {y:?}");
                 }
             }
         }
-    }
-
-    /// T-4812: an exact zero stays exact. `x + 0`, `0 + x` and `x - 0` are `x` itself and
-    /// `0 x` is `[0, 0]` for a finite `x` (no rounding happened, so nothing to widen past);
-    /// with an unbounded or NaN operand the rounded result is kept.
-    #[test]
-    fn an_exact_zero_operand_stays_exact() {
-        let z = Ivl::from(0.0);
-        let x = Ivl::new(-1.5, 2.25);
-        let same =
-            |a: Ivl, b: Ivl| a.lo.to_bits() == b.lo.to_bits() && a.hi.to_bits() == b.hi.to_bits();
-        assert!(same(x + z, x) && same(z + x, x) && same(x - z, x));
-        assert!(same(x * z, Ivl::new(0.0, 0.0)) && same(z * x, Ivl::new(0.0, 0.0)));
-        // rounded as before: 0 - x, and anything with an unbounded or NaN operand
-        assert!(same(z - x, Ivl::checked(0.0 - x.hi, 0.0 - x.lo)));
-        let open = Ivl::new(1.0, f64::INFINITY);
-        assert!(!same(z * open, Ivl::new(0.0, 0.0)));
-        assert!(same(z + open, Ivl::checked(open.lo, open.hi)));
-        let nan = Ivl::new(f64::NAN, 1.0);
-        assert!(!same(z * nan, Ivl::new(0.0, 0.0)));
     }
 
     /// The integer product is the floating one bit for bit, over every pair of binades

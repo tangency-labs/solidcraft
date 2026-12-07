@@ -263,7 +263,10 @@ impl<Z: Ring> T2Of<Z> {
                     let mut d = zero;
                     for i1 in 0..=i {
                         for j1 in 0..=j {
-                            d = d + a_at(i1, j1) * b_at(i - i1, j - j1);
+                            let (x, y) = (a_at(i1, j1), b_at(i - i1, j - j1));
+                            if !Z::product_is_exact_zero(x, y) {
+                                d = d + x * y;
+                            }
                         }
                     }
                     if let Some(x) = r.c.get_mut(i * wa + j) {
@@ -280,7 +283,10 @@ impl<Z: Ring> T2Of<Z> {
                 let mut d = Z::lift(0.0);
                 for i1 in 0..=i {
                     for j1 in 0..=j {
-                        d = d + self.at(i1, j1) * b.at(i - i1, j - j1);
+                        let (x, y) = (self.at(i1, j1), b.at(i - i1, j - j1));
+                        if !Z::product_is_exact_zero(x, y) {
+                            d = d + x * y;
+                        }
                     }
                 }
                 r.set(i, j, d);
