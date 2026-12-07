@@ -69,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_thicken")
         .contract(&THICKEN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect; targets?"),
+        .params("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); targets?"),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_extend")
@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -577,14 +577,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         let profiles = if sec.get("profiles").is_some() { Some(profiles(sec, cmd)?) } else { None };
         sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new() });
     }
-    let continuity = match p.get("continuity") {
-        None => [Continuity::G0, Continuity::G0],
-        Some(v) => {
-            let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
-            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
-            [word(list.first())?, word(list.get(1))?]
-        }
-    };
+    let continuity = super::features::loft_continuity_param(p, cmd)?;
     let crown = match p.get("crown") {
         None | Some(Value::Null) => [0.0, 0.0],
         Some(v) => {
@@ -607,7 +600,11 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
     if !connectors.is_empty() && sections.iter().any(|sec| sec.body.is_some()) {
         return Err(bad(cmd, "a section picked from a body's edges takes no connector yet: remove the connectors, or draw that section in a sketch"));
     }
-    Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave })
+    let sampled_ends = match p.get("sampled_ends") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`sampled_ends` must be true or false"))?,
+    };
+    Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends })
 }
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1062,6 +1059,10 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "surface.thicken", thicken_body)
+}
+
+fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.thicken";
     let bodies = bodies_param(s, p, cmd)?;
     let thickness = expr(p, "thickness").ok_or_else(|| bad(cmd, "`thickness` is required"))?;
@@ -2777,6 +2778,8 @@ mod tests {
 
     /// Check the command's two original rims and stitch independently made sketch caps.
     /// Keep the checks independent of how the kernel sets the G1 derivative magnitude.
+    /// Ends above g0 are built the way surface lofts saved before #20545's square ends keep
+    /// (`sampled_ends`): along the line between the sections' centres.
     fn circular_surface_loft(ends: Option<[&str; 2]>, offset: f64, reverse: bool, crown: [f64; 2]) -> Session {
         let mut s = Session::default();
         // Equal radii on the offset case make the centre displacement unambiguous:
@@ -2791,6 +2794,7 @@ mod tests {
         let mut params = json!({"sections": names.map(|sketch| json!({"sketch":sketch,"profiles":[0]})), "body_name":"Sheet", "crown": crown});
         if let Some(ends) = ends {
             params["continuity"] = json!(ends);
+            params["sampled_ends"] = json!(true);
         }
         run(&mut s, "surface.loft", params);
         // Off the original +X seam. These points test the command, not agreement
@@ -2871,7 +2875,7 @@ mod tests {
             "surface.loft",
             json!({
                 "sections":[{"sketch":"A","curves":ids},{"sketch":"B","curves":ids}],
-                "body_name":"Walls","continuity":["g1","g0"],"faced":false
+                "body_name":"Walls","continuity":["g1","g0"],"faced":false,"sampled_ends":true
             }),
         );
         // The original clockwise chain has tangent +Y on its west side;
@@ -2893,7 +2897,7 @@ mod tests {
         run(
             &mut s,
             "surface.loft",
-            json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"]}),
+            json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"],"sampled_ends":true}),
         );
         // The west rim is tangent to Y, and its run has no X component.
         // A cancelled centroid moment tips the normal away from X here.
@@ -2921,7 +2925,7 @@ mod tests {
                 run(
                     &mut s,
                     "surface.loft",
-                    json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":continuity,"crown":[crown,crown]}),
+                    json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":continuity,"crown":[crown,crown],"sampled_ends":true}),
                 );
                 for sketch in ["A", "B"] {
                     run(&mut s, "surface.patch", json!({"sketch":sketch,"profiles":[0],"body_name":format!("Cap{sketch}")}));
@@ -2957,7 +2961,7 @@ mod tests {
             run(
                 &mut s,
                 "surface.loft",
-                json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"]}),
+                json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"],"sampled_ends":true}),
             );
             for sketch in ["A", "B"] {
                 run(&mut s, "surface.patch", json!({"sketch":sketch,"profiles":[0],"body_name":format!("Cap{sketch}")}));
@@ -2971,6 +2975,125 @@ mod tests {
                 assert!((volume(&s, "Sheet") - 12.0 * area).abs() < 1e-5);
             }
         }
+    }
+
+    /// A wall extruded 10 up from a circle of radius 10 on XY, and a surface loft "Neck" from
+    /// that circle drawn again at its top (z = 10) to a circle of radius 5 at z = 30, centred
+    /// `aside` along x, with `extra`; with `stitch`, sewn onto the wall as one body, "Wall".
+    fn wall_and_neck(aside: f64, extra: Value, stitch: bool) -> Session {
+        let mut s = Session::default();
+        for (name, z, radius, x) in [("Base", 0, 10, 0.0), ("Top", 10, 10, 0.0), ("Small", 30, 5, aside)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": radius}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "surface.extrude", json!({"sketch": "Base", "profiles": [0], "distance": 10, "body_name": "Wall"}));
+        let mut loft =
+            json!({"sections": [{"sketch": "Top", "profiles": [0]}, {"sketch": "Small", "profiles": [0]}], "name": "Neck", "body_name": "Neck"});
+        for (k, v) in extra.as_object().unwrap() {
+            loft[k.as_str()] = v.clone();
+        }
+        run(&mut s, "surface.loft", loft);
+        if stitch {
+            run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Neck"]}));
+        }
+        s
+    }
+
+    /// The seam on the wall's top rim (z = 10), measured with `inspect.continuity` on the exact
+    /// faces: its order, worst normal angle (degrees), curvature jump (1/mm) and jump of the
+    /// curvature's change (1/mm²).
+    fn rim_seam(s: &mut Session) -> (String, f64, f64, f64) {
+        let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let v = run(s, "inspect.continuity", json!({"body": "Wall", "edges": [[h, h, 10.0]], "samples": 65}));
+        let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+        let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
+        (
+            e["order"].as_str().unwrap_or_default().to_string(),
+            at("normal_angle_deg"),
+            at("curvature_jump_per_mm"),
+            at("curvature_change_jump_per_mm2"),
+        )
+    }
+
+    /// A surface loft through sketch sections meets the straight extrusion of its end section
+    /// with the continuity asked, exactly, as a solid loft does (#20545): measured across the rim
+    /// where it is stitched onto a wall extruded from that section, at `inspect.continuity`'s
+    /// default tolerances (1°, 0.01 /mm, 0.001 /mm²). g0 is the ruled cone from radius 10 to 5
+    /// over 20, a crease of atan(5 / 20) = 14.04°; g1 leaves square to the section's plane,
+    /// tangent to the wall; g2 also has the wall's zero curvature up the rim; g3 also its zero
+    /// change. At crown 0 the order found is the one asked, and the next one above it fails. Each
+    /// order holds at every crown, which only changes how fast the end leaves.
+    #[test]
+    fn a_surface_loft_meets_the_extrusion_of_its_section_with_the_continuity_asked() {
+        let crease = (5.0_f64 / 20.0).atan().to_degrees();
+        let mut seen = Vec::new();
+        for crown in [0.0, -0.9, 3.0] {
+            for g in ["g0", "g1", "g2", "g3"] {
+                let mut s = wall_and_neck(0.0, json!({"continuity": [g, "g0"], "crown": [crown, 0.0]}), true);
+                let (order, angle, bend, change) = rim_seam(&mut s);
+                seen.push((g, crown, order, angle, bend, change));
+            }
+        }
+        for (g, crown, order, angle, bend, change) in &seen {
+            eprintln!("{g}, crown {crown}: order {order}, normal angle {angle:.3e} deg, curvature jump {bend:.3e} /mm, its change {change:.3e} /mm2");
+        }
+        for (g, crown, order, angle, bend, change) in &seen {
+            // The order asked always holds. At crown 0 the next one fails, as for a solid loft's
+            // end; a fuller end (crown 3) leaves the wall so slowly that the bend it keeps falls
+            // under the analysis's curvature tolerance too.
+            assert!(order.as_str() >= *g, "crown {crown}: {seen:?}");
+            if *crown == 0.0 {
+                assert_eq!(order, g, "{seen:?}");
+            }
+            let k = g[1..].parse::<u8>().unwrap();
+            if k == 0 {
+                assert!((angle - crease).abs() < 1e-6, "{g}: {angle} vs {crease}");
+            } else {
+                assert!(*angle < 1e-4, "{g}, crown {crown}: {angle}");
+            }
+            if k >= 2 {
+                assert!(*bend < 1e-6, "{g}, crown {crown}: {bend}");
+            }
+            if k >= 3 {
+                assert!(*change < 1e-7, "{g}, crown {crown}: {change}");
+            }
+        }
+    }
+
+    /// A surface loft saved before square ends (`sampled_ends`, which the format step gives every
+    /// saved surface loft with an end above g0) keeps its surface through reopening and through a
+    /// redefine that keeps its continuity; one that picks other continuity gets square ends, the
+    /// surface a new surface loft with that continuity is, to the bit. With the small circle 3
+    /// aside, the sampled end leaves towards its centre and the square one along the wall, so the
+    /// two are different surfaces.
+    #[test]
+    fn a_surface_loft_saved_with_sampled_ends_keeps_them_until_its_continuity_changes() {
+        let sampled = |s: &Session| matches!(s.doc.find_feature("Neck").unwrap().kind, FeatureKind::SurfaceLoft { sampled_ends: true, .. });
+        let square = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"]}), false);
+        assert!(!sampled(&square));
+        assert!(!square.doc.to_json().contains("sampled_ends"), "a new surface loft saves no mark");
+        let old = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"], "sampled_ends": true}), false);
+        let area_old = area(&old, "Neck");
+        assert!((area_old - area(&square, "Neck")).abs() > 1e-3, "the two ends are different surfaces: {area_old}");
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&old.doc.to_json()).unwrap());
+        assert!(sampled(&old));
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
+        let params = json!({"sections": [{"sketch": "Top", "profiles": [0]}, {"sketch": "Small", "profiles": [0]}], "body_name": "Neck"});
+        run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": params.clone()}));
+        assert!(sampled(&old), "a redefine that names no continuity keeps the sampled ends");
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
+        let mut same = params.clone();
+        same["continuity"] = json!(["G2", "g0"]);
+        run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": same}));
+        assert!(sampled(&old), "nor does one that names the same continuity");
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
+        let mut other = params;
+        other["continuity"] = json!(["g3", "g0"]);
+        run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": other}));
+        assert!(!sampled(&old), "other continuity gets square ends");
+        let new_g3 = wall_and_neck(3.0, json!({"continuity": ["g3", "g0"]}), false);
+        assert_eq!(area(&old, "Neck").to_bits(), area(&new_g3, "Neck").to_bits());
     }
 
     /// A surface loft's walls face out of the region its closed sections bound, as a solid
@@ -3142,8 +3265,8 @@ mod tests {
     /// cleanly refused.
     #[test]
     fn surface_loft_through_3d_sketch_curves_with_guide_rails() {
-        use solidcraft_geom::brep::eval::SurfaceEval;
         use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::services::brep::eval::SurfaceEval;
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Space"}));

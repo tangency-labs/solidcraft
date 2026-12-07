@@ -11,54 +11,26 @@
 //! then has none. At the blend and offset adapters, translated errors retain their association
 //! with the original failure even when their user-facing wording changes.
 
-use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 
 thread_local! {
     static TRANSLATED: RefCell<Option<(crate::KernelError, ErrorCode)>> = const { RefCell::new(None) };
 }
 
-/// A failed kernel call's code as data to keep and send: the call (`"blend"`), the kernel's
-/// stable number for the kind of failure (`kind`, 0 for a failure solidcore-ops decided itself),
-/// the kernel routine that failed (`operation`, a module path; for kind 0, the name of
-/// solidcore-ops' error) and the kernel's class of the error (`class`: `refusal`, `defect`,
-/// `port_failure` or `unclassed`), copied from the kernel's code, never derived here.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ErrorCode {
-    pub call: String,
-    pub kind: u16,
-    pub operation: String,
-    /// A code saved before the class was kept (#22148) has none: it reads as `unclassed`, the
-    /// class that claims nothing, so a report or result saved then still opens.
-    #[serde(default = "unclassed")]
-    pub class: String,
+pub use solidcraft_kernel_api::ErrorCode;
+
+/// The code of a failed call of the solidcore wrapper, as data to keep and send: its call, kind,
+/// routine and class copied over.
+#[must_use]
+pub fn error_code(c: solidcraft_smlib::failure::FailureCode) -> ErrorCode {
+    ErrorCode { call: c.call.to_owned(), kind: c.kind, operation: c.operation.to_owned(), class: c.class.name().to_owned() }
 }
 
-/// The class of a code saved without one: `unclassed`.
-pub(crate) fn unclassed() -> String {
-    "unclassed".to_owned()
-}
-
-impl From<solidcraft_smlib::failure::FailureCode> for ErrorCode {
-    fn from(c: solidcraft_smlib::failure::FailureCode) -> Self {
-        ErrorCode { call: c.call.to_owned(), kind: c.kind, operation: c.operation.to_owned(), class: c.class.name().to_owned() }
-    }
-}
-
-impl ErrorCode {
-    /// A fillet or chamfer whose corner's edges the kernel could not compute: a step of the
-    /// kernel's blend that failed at a corner, told by its kind, never its words.
-    #[must_use]
-    pub fn corner_edges_not_computed(&self) -> bool {
-        self.kind == solidcore_ops::FailureCode::CORNER_EDGES_NOT_COMPUTED
-    }
-}
-
-/// `call · kind · operation`, as a failure signature writes it.
-impl std::fmt::Display for ErrorCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} · {} · {}", self.call, self.kind, self.operation)
-    }
+/// A fillet or chamfer whose corner's edges the kernel could not compute: a step of the kernel's
+/// blend that failed at a corner, told by its kind, never its words.
+#[must_use]
+pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
+    code.kind == solidcore_ops::FailureCode::CORNER_EDGES_NOT_COMPUTED
 }
 
 /// Forgets the last failed call on this thread: before the work whose failure [`code_in`] is
@@ -72,14 +44,14 @@ pub fn clear() {
 /// failed in the kernel, the call it failed with.
 #[must_use]
 pub fn last() -> Option<ErrorCode> {
-    solidcraft_smlib::failure::last().map(|(code, _)| ErrorCode::from(code))
+    solidcraft_smlib::failure::last().map(|(code, _)| error_code(code))
 }
 
 /// The code of the last kernel call that failed on this thread, when `error` (an error's text,
 /// as the application words it) carries that call's error: the failure `error` was made from.
 #[must_use]
 pub fn code_in(error: &str) -> Option<ErrorCode> {
-    solidcraft_smlib::failure::code_in(error).map(ErrorCode::from)
+    solidcraft_smlib::failure::code_in(error).map(error_code)
 }
 
 /// The code associated with this error, including an adapter's translated refusal.
@@ -119,7 +91,7 @@ mod tests {
             (ErrorClass::PortFailure, "port_failure"),
             (ErrorClass::Unclassed, "unclassed"),
         ] {
-            let code = ErrorCode::from(FailureCode { call: "blend", kind: 6, operation: "blend::op", class });
+            let code = error_code(FailureCode { call: "blend", kind: 6, operation: "blend::op", class });
             assert_eq!(code, ErrorCode { call: "blend".into(), kind: 6, operation: "blend::op".into(), class: name.into() });
             assert_eq!(serde_json::to_value(&code).unwrap()["class"], name);
         }
@@ -131,10 +103,10 @@ mod tests {
         use solidcore_record::Vec3;
 
         clear();
-        let code = ErrorCode::from(FailureCode { call: "blend", kind: 6, operation: "blend::original", class: ErrorClass::Refusal });
+        let code = error_code(FailureCode { call: "blend", kind: 6, operation: "blend::original", class: ErrorClass::Refusal });
         let original = remember(KernelError::Failed("original refusal".into()), Some(code.clone()));
         let saved = code_for(&original);
-        let fallback_code = ErrorCode::from(FailureCode { call: "blend", kind: 7, operation: "blend::fallback", class: ErrorClass::Refusal });
+        let fallback_code = error_code(FailureCode { call: "blend", kind: 7, operation: "blend::fallback", class: ErrorClass::Refusal });
         let fallback = remember(KernelError::Failed("fallback refusal".into()), Some(fallback_code.clone()));
         assert_eq!(code_for(&fallback), Some(fallback_code));
         let restored = remember(original, saved);

@@ -146,6 +146,55 @@ impl Construction {
     }
 }
 
+/// The shipped kernel's (solidcore's) table: the orders it builds for each construction. It is
+/// only the fallback for when no registered kernel answers, or when the active one does not build
+/// an order. It is here, not in solidcore's adapter, only so `Continuity::built_by` can be
+/// kernel-api's own method. It goes once the router always answers (`docs/design/kernel-layer.md`
+/// §3, step 6): kernel-api should hold no single kernel's data. The adapter answers with it
+/// (`solidcraft_kernel_solidcore::solidcore_levels`).
+///
+/// HAND-OFF POINT: when solidcore learns a higher order for a construction, raise its `highest`
+/// here; every command, dialog and kernel entry point reads it through the kernel query.
+pub fn shipped_levels(by: Construction) -> ContinuityLevels {
+    let (lowest, highest) = match by {
+        Construction::Patch => (Continuity::G0, Continuity::G4),
+        Construction::Bridge => (Continuity::G0, Continuity::G3),
+        Construction::Network => (Continuity::G0, Continuity::G2),
+        Construction::Match => (Continuity::G1, Continuity::G3),
+        Construction::BlendCurve => (Continuity::G1, Continuity::G4),
+    };
+    ContinuityLevels::new(lowest, highest)
+}
+
+/// An order neither the active kernel nor the kernel we ship builds for a construction: the
+/// refusal names the kernel, the orders it builds and the one asked for.
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NotBuilt(pub String);
+
+impl Continuity {
+    /// This order if it can be built for `by`: by the active kernel ([`crate::asked::active`]),
+    /// or else by the kernel we ship ([`shipped_levels`]), which then builds it and counts the
+    /// fallback ([`crate::asked::fell_back`]). Otherwise a refusal naming the kernel and the
+    /// order. Never a silent downgrade.
+    pub fn built_by(self, by: Construction) -> Result<Continuity, NotBuilt> {
+        let shipped = shipped_levels(by);
+        let Some(kernel) = crate::asked::active() else {
+            return shipped.check(self, by, "solidcore").map_err(NotBuilt);
+        };
+        let levels = kernel.continuity_levels(by);
+        if levels.builds(self) {
+            return Ok(self);
+        }
+        let name = kernel.backend().to_string();
+        if shipped.builds(self) {
+            crate::asked::fell_back(&format!("{} at {}: {name} does not build it", by.what(), self.as_str()));
+            return Ok(self);
+        }
+        levels.check(self, by, &name).map_err(NotBuilt)
+    }
+}
+
 /// The orders a kernel builds exactly for a construction: every order from `lowest` to `highest`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ContinuityLevels {

@@ -10,22 +10,13 @@
 //!
 //! [`HeldKernel::continuity_levels`]: solidcraft_kernel_api::HeldKernel::continuity_levels
 
-use crate::{KernelError, Result};
+use crate::Result;
 pub use solidcraft_kernel_api::{Construction, Continuity, ContinuityLevels};
 
-/// The orders solidcore builds for each construction.
-///
-/// HAND-OFF POINT: when solidcore learns a higher order for a construction, raise its `highest`
-/// here; every command, dialog and kernel entry point reads it through [`continuity_levels`].
+/// The orders solidcore builds for each construction: kernel-api's table of what the kernel we
+/// ship builds ([`solidcraft_kernel_api::continuity::shipped_levels`], the hand-off point).
 pub fn solidcore_levels(by: Construction) -> ContinuityLevels {
-    let (lowest, highest) = match by {
-        Construction::Patch => (Continuity::G0, Continuity::G4),
-        Construction::Bridge => (Continuity::G0, Continuity::G3),
-        Construction::Network => (Continuity::G0, Continuity::G2),
-        Construction::Match => (Continuity::G1, Continuity::G3),
-        Construction::BlendCurve => (Continuity::G1, Continuity::G4),
-    };
-    ContinuityLevels::new(lowest, highest)
+    solidcraft_kernel_api::continuity::shipped_levels(by)
 }
 
 /// The orders the active kernel builds exactly for `by`: the registered kernel's answer, else
@@ -59,7 +50,9 @@ impl Builds for Construction {
     }
 }
 
-/// The check every command and kernel entry point makes before building to an order.
+/// The check every command and kernel entry point makes before building to an order, as a
+/// `KernelError`. `Continuity::built_by` (kernel-api's, an inherent method) is the same check and
+/// wins in method calls; this trait stays for callers that name it, until the next cleanup.
 pub trait BuiltBy: Sized {
     /// This order if it can be built for `by`: by the active kernel, or else by solidcore, which
     /// then builds it and counts the fallback. Otherwise a refusal naming the kernel and the order.
@@ -68,17 +61,7 @@ pub trait BuiltBy: Sized {
 
 impl BuiltBy for Continuity {
     fn built_by(self, by: Construction) -> Result<Continuity> {
-        let Some((kernel, levels)) = crate::route::held_kernel::active_kernel_levels(by) else {
-            return solidcore_levels(by).check(self, by, "solidcore").map_err(KernelError::Invalid);
-        };
-        if levels.builds(self) {
-            return Ok(self);
-        }
-        if solidcore_levels(by).builds(self) {
-            crate::route::held_kernel::fell_back(&format!("{} at {}: {kernel} does not build it", by.what(), self.as_str()));
-            return Ok(self);
-        }
-        levels.check(self, by, &kernel).map_err(KernelError::Invalid)
+        Ok(Continuity::built_by(self, by)?)
     }
 }
 
@@ -110,6 +93,9 @@ mod tests {
         assert!(e.contains("g1, g2 or g3"), "{e}");
         assert!(Continuity::G4.built_by(Construction::Bridge).is_err());
         assert!(Continuity::G4.built_by(Construction::BlendCurve).is_ok());
+        // The trait (named by callers) is the same check as kernel-api's method, as a KernelError.
+        let e = BuiltBy::built_by(Continuity::G3, Construction::Network).unwrap_err();
+        assert!(matches!(&e, crate::KernelError::Invalid(why) if why.contains("not supported yet")), "{e}");
         assert_eq!(Construction::Patch.offered(), Continuity::ALL.to_vec());
         assert_eq!(Construction::Network.offered(), vec![Continuity::G0, Continuity::G1, Continuity::G2]);
         assert_eq!(Construction::BlendCurve.offered().first(), Some(&Continuity::G1));

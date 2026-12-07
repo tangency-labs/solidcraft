@@ -3,8 +3,8 @@
 //! deviation reported on a ruled loft, the cut at a face's boundary, and the refusals.
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3, brep};
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use std::f64::consts::{PI, TAU};
 
 use crate::*;
