@@ -29,14 +29,17 @@ The proposal has three parts:
 
 ## 2. Why now
 
-**The hubs.** Measured on `main` at a33c418c3b (non-test code, top-level `use` items with each name in
-braces counted once; details in #27595):
+**The hubs.** Measured on `main` at bb9874de54. Lines are non-blank, non-comment lines with every
+`#[cfg(test)]` item removed; imported items are top-level `use` names, each name in braces counted once
+(details in #27595):
 
-- 2,979 files. The median file has 3–7 `use` lines and about 230 lines.
-- 55 files are over 2,000 lines. The longest is `doc/src/document.rs` at 7,849 lines.
-- 164 files import more than 30 items. `engine/src/cmd/drawing_view.rs` imports 174.
-- Some files name other modules by full path inline instead of with `use`. `ui-egui/src/canvas.rs` does it
-  211 times. Those dependencies don't show in the import list at all.
+- 2,979 files. The median file has 145 lines of code.
+- 68 files are over 2,000 lines, and 10 are over 5,000. The longest are `doc/src/eval.rs` (23,832),
+  `ui-egui/src/viewport.rs` (11,300) and `ui-egui/src/dialogs.rs` (11,007).
+- 167 files import more than 30 items. `engine/src/cmd/sketch.rs` imports 152.
+- Some files name other modules by full path inline instead of with `use`. `ui-egui/src/viewport.rs` uses
+  452 distinct inline `crate::` paths and `dialogs.rs` 359. Those dependencies don't show in the import list
+  at all.
 
 **How code is written here.** In September to December 2026, 59% of the non-merge commits on `main` carry
 an AI agent's trailer, almost all of them Claude Code. Unmarked commits may be agent-written too, so this is a
@@ -68,16 +71,17 @@ These restate familiar design rules (often called SOLID) in terms that a check o
 
 ## 4. Measures
 
-For each non-test `.rs` file (the code before `#[cfg(test)]`):
+For each `.rs` file outside test folders, with every item under `#[cfg(test)]` removed (a `syn` parse, so a
+test-only helper near the top of a file does not hide the rest of it):
 
 | Measure | How it is counted | Proposed limit |
 |---|---|---|
-| Lines | Lines of code before the tests | 2,000 |
+| Lines | Non-blank, non-comment lines | 2,000 |
 | Imported items | Names brought in by top-level `use`, each name in braces counted once, plus distinct `crate::module` paths written inline | 40 |
 | Exempt | Facade modules that only re-export (`pub use`), generated files, data tables | none |
 
-The limits are a starting point for discussion (§9). They are set so that about 2% of files exceed them
-today, which keeps the list short enough to work through.
+The limits are a starting point for discussion (§9). With them, 68 files (about 2%) are over the line limit
+and 188 over the import limit today, which keeps the list short enough to work through.
 
 ## 5. The ratchet
 
@@ -128,11 +132,11 @@ can run in any order after them.
 | 1b | Module order for `ui-egui` and `engine`, checked by `cargo xtask layers`, with a shrink-only exception list | one PR, after a short discussion of the order |
 | 1c | `cargo xtask clones`, commenting only; tune its threshold on a month of PRs | one PR, then tuning |
 | 2 | Move the file-path comparison into `io::vfs` and switch `engine` and `io` to it (#27594). This is a small first case of "push shared code down". | one or two PRs |
-| 3a | `ui-egui`: replace long inline `crate::` paths with `use` lines in `canvas.rs`, `control.rs`, `navigation.rs`, `dialogs_assembly.rs`. No moves, only visibility. | one PR per file |
-| 3b | `ui-egui/dialogs_assembly.rs`: one module per dialog | one PR per dialog or two |
-| 3c | `engine/cmd/sketch_modify.rs`, `cmd/edit.rs`, `cmd/file.rs`: one module per command family | one PR per family |
-| 3d | `engine/cmd/drawing_view.rs`, `cmd/sketch.rs`, `cmd/inspect.rs`: find why each imports over 100 items; a facade or a narrower seam may be the fix rather than a split | investigation, then PRs |
-| 3e | `doc/document.rs`: separate the data model from lookup and editing helpers. This is the largest and most central file, so it goes last and needs a short design note on its own issue first. | design note, then PRs |
+| 3a | `ui-egui`: replace long inline `crate::` paths with `use` lines in `viewport.rs`, `dialogs.rs`, `toolbar.rs`, `context_menu.rs`, `documents.rs`. No moves, only visibility. | one PR per file |
+| 3b | `ui-egui/dialogs.rs` and `dialogs_assembly.rs`: one module per dialog; `viewport.rs`: drawing, picking and input apart | one PR per dialog or area |
+| 3c | `engine/cmd/features.rs`, `cmd/sketch.rs`, `cmd/sketch_modify.rs`, `cmd/file.rs`: one module per command family | one PR per family |
+| 3d | Files that import over 100 items (`engine/cmd/sketch.rs`, `cmd/features.rs` and others): find why; a facade or a narrower seam may be the fix rather than a split | investigation, then PRs |
+| 3e | `doc/eval.rs` (23,832 lines) and `doc/document.rs`: separate evaluation stages, the data model, and lookup and editing helpers. These are the largest and most central files, so they go last and need a short design note on their own issue first. | design note, then PRs |
 
 ### Rules for every split PR
 
