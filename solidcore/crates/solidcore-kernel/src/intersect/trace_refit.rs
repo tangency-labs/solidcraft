@@ -103,7 +103,9 @@
 //! it), with the offset's proved jump across a C0 knot line in it; a box holding a crease (no
 //! jump proved) is not collapsed. A run is collapsed only where every member's bound plus
 //! its collapse bound is within the budget; the parameters move inside that bound, so every
-//! reader that pairs a member with another curve at one parameter stays within it too.
+//! reader that pairs a member with another curve at one parameter stays within it too. Where a
+//! run is left for want of room (the fit took most of the budget), the family is fitted again
+//! within half the budget and its runs collapsed within the whole.
 //!
 //! **What the caller gets.** `None` (the source stays as it is) where the family is not one the
 //! fitter takes (a member that is not a polynomial B-spline, members on different knots or
@@ -258,8 +260,37 @@ pub fn refit_trace_or_skip(
     budget: f64,
     min_span: f64,
 ) -> Result<core::result::Result<TraceRefit, TraceSkip>> {
-    Ok(fit_family(k, members, budget, min_span)?
-        .map(|fit| collapse_short_runs(k, members, fit, budget, min_span)))
+    let fit = match fit_family(k, members, budget, min_span)? {
+        Ok(fit) => collapse_short_runs(k, members, fit, budget, min_span),
+        Err(why) => return Ok(Err(why)),
+    };
+    if !holds_short_span(&fit, min_span) {
+        return Ok(Ok(fit));
+    }
+    // a run left under the floor for want of room (the fit took most of the budget): the
+    // family fitted within half the budget, its runs collapsed within the whole
+    if let Ok(tight) = fit_family(k, members, 0.5 * budget, min_span)? {
+        let tight = collapse_short_runs(k, members, tight, budget, min_span);
+        if !holds_short_span(&tight, min_span) {
+            return Ok(Ok(tight));
+        }
+    }
+    Ok(Ok(fit))
+}
+
+/// Whether the family's knot vector holds a span under `min_span`.
+fn holds_short_span(refit: &TraceRefit, min_span: f64) -> bool {
+    refit
+        .curves
+        .first()
+        .and_then(polynomial_form)
+        .is_some_and(|(c, _)| {
+            let mut breaks = c.knots().to_vec();
+            breaks.dedup();
+            breaks
+                .windows(2)
+                .any(|w| matches!(w, [a, b] if b - a < min_span))
+        })
 }
 
 /// [`refit_trace_or_skip`] before its runs under the floor are collapsed.
