@@ -1294,7 +1294,7 @@ impl PluginHost for SolidCraftHost {
                 let folders = folders.iter().cloned();
                 let scope = match solidcraft_io::vfs::current_scope() {
                     Some(caller) => solidcraft_io::vfs::PathScope::new(folders).intersect(&caller),
-                    None => solidcraft_io::vfs::PathScope::new_visible_descendants(folders),
+                    None => solidcraft_io::vfs::PathScope::new(folders).without_hidden(),
                 };
                 (scope, Some(resolved))
             }
