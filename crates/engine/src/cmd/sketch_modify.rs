@@ -4,8 +4,8 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use cad_values::{Plane, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_doc::ProfileSel;
 use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within};
 
@@ -222,7 +222,7 @@ fn curve_by_id(sk: &Sketch, id: &str, cmd: &str) -> Result<usize> {
         };
         return Err(bad(cmd, format!("`{id}` is projected from the model — use Break Link on it, then {action} again")));
     }
-    if sk.freeform_offsets.iter().any(|offset| offset.output == id)
+    if sk.is_freeform_offset_output(id)
         || sk.offsets.iter().filter_map(|offset| offset.topology.as_ref()).any(|topology| topology.roles.iter().any(|role| role.output == id))
     {
         return Err(bad(cmd, "break the offset association before editing its output"));
@@ -396,6 +396,8 @@ fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<us
             if pts.len() < 2 {
                 return Err(bad(cmd, "a circle needs two points to split at"));
             }
+            // An arc has no radius of its own for a pattern relation to follow (#27474).
+            sk.release_pattern_radius(ci);
             let mut chain = pts.clone();
             if let Some(f) = pts.first() {
                 chain.push(*f);
@@ -1132,7 +1134,7 @@ fn next_crossing(sk: &Sketch, path: &[Vec2], after: (usize, f64)) -> Option<(usi
 /// Whether trim may change curve `ci` (what [`curve_arg`] accepts, and not an infinite line).
 fn curve_ok(sk: &Sketch, ci: usize) -> bool {
     let Some(c) = sk.curves.get(ci) else { return false };
-    !c.infinite && !sk.is_linked_curve(ci) && !sk.freeform_offsets.iter().any(|offset| offset.output == c.id)
+    !c.infinite && !sk.is_linked_curve(ci) && !sk.is_freeform_offset_output(&c.id)
 }
 
 /// Where segment `a`–`b` crosses segment `c`–`d`: the parameter along `a`–`b` and the point.
@@ -1480,11 +1482,14 @@ pub fn extend_preview(sk: &solidcraft_sketch::Sketch, ci: usize, hover_pos: Vec2
     line_aim(sk, ci, hover_pos).ok().flatten().map(|aim| aim.hit)
 }
 
-/// Which end of line or arc `ci` an Extend at `at` grows, as `sketch.extend` and its previews
+/// Which end of line, arc, conic or open spline `ci` an Extend at `at` grows, as `sketch.extend` and its previews
 /// choose it: `Some(true)` for its `b` end. Unless the sketch has an infinite line (which is cut
 /// short about the cursor), [`extend_preview`] and [`extend_arc_preview`] depend on `at` only
 /// through this choice, so a hover may keep a preview while the cursor stays nearer that end.
 pub fn extend_end_at(sk: &Sketch, ci: usize, at: Vec2) -> Option<bool> {
+    if let Some(at_b) = super::sketch_extend_freeform::spline_end_at(sk, ci, at).or_else(|| super::sketch_extend_freeform::conic_end_at(sk, ci, at)) {
+        return Some(at_b);
+    }
     let (CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. }) = sk.curves.get(ci)?.kind else { return None };
     let (qa, qb) = (sk.point(a)?, sk.point(b)?);
     Some(at.dist(qb) <= at.dist(qa))
@@ -1678,7 +1683,7 @@ fn add_arc_extension(sk: &mut Sketch, ci: usize, aim: &ArcAim, stop: Option<usiz
 /// curve at the hit, or a point held at another line's middle there (a center rectangle's
 /// centre). Joining that point keeps the extension attached to the geometry that is there
 /// instead of laying a second point over it. `None` when the stop needs a new point.
-fn stop_point(sk: &Sketch, ci: usize, q: Vec2) -> Option<usize> {
+pub(super) fn stop_point(sk: &Sketch, ci: usize, q: Vec2) -> Option<usize> {
     sk.curves
         .iter()
         .enumerate()
@@ -1845,8 +1850,16 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         // The line grows past one end, out to the first geometry on the way, or the reach the
         // preview draws when nothing is in the way. A stop where the sketch already has a point
         // (another curve's end) joins that point instead of doubling it.
+        // An open spline grows along its own end span ([`super::sketch_extend_freeform`]).
+        if matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { periodic: false, .. })) {
+            return super::sketch_extend_freeform::extend_spline(sk, ci, at, cmd);
+        }
+        // A conic grows along the conic itself ([`super::sketch_extend_freeform::extend_conic`]).
+        if matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Conic { .. })) {
+            return super::sketch_extend_freeform::extend_conic(sk, ci, at, cmd);
+        }
         let Some(aim) = line_aim(sk, ci, at)? else {
-            return Err(bad(cmd, "only lines and arcs can be extended"));
+            return Err(bad(cmd, "only lines, arcs, conics and open splines can be extended"));
         };
         grow_line(sk, ci, aim)
     })?;
@@ -2673,14 +2686,12 @@ fn kind_name(c: &Curve) -> &'static str {
     }
 }
 
-/// Whether curve `c` can be a side of a corner the command rounds or cuts: fillets take lines,
-/// arcs, conics and open control point splines (`round_corner` and `round_freeform_corner` take
-/// the curved ones), chamfers lines only.
-fn takes_side(sk: &Sketch, c: usize, cmd: &str) -> bool {
-    sk.curves.get(c).is_some_and(|c| match c.kind {
-        CurveKind::Line { .. } => true,
-        CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, control: true, .. } => cmd == "sketch.fillet",
-        _ => false,
+/// Whether curve `c` can be a side of a corner the command rounds or cuts: lines, arcs, conics
+/// and open splines (a fillet's curved ones go to `round_corner` and `round_freeform_corner`, a
+/// chamfer's to `chamfer_freeform_corner`).
+fn takes_side(sk: &Sketch, c: usize, _cmd: &str) -> bool {
+    sk.curves.get(c).is_some_and(|c| {
+        matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. })
     })
 }
 
@@ -2691,9 +2702,9 @@ fn wrong_side(sk: &Sketch, c: usize, cmd: &str) -> crate::EngineError {
     let what = curve.map(kind_name).unwrap_or("no curve");
     let id = curve.map(|c| c.id.as_str()).unwrap_or("?");
     if cmd == "sketch.fillet" {
-        bad(cmd, format!("fillets work on lines, arcs, conics and control point splines: `{id}` is {what}"))
+        bad(cmd, format!("fillets work on lines, arcs, conics and open splines: `{id}` is {what}"))
     } else {
-        bad(cmd, format!("chamfers work on lines: `{id}` is {what}"))
+        bad(cmd, format!("chamfers work on lines, arcs, conics and open splines: `{id}` is {what}"))
     }
 }
 
@@ -2719,7 +2730,7 @@ fn not_two_lines(sk: &Sketch, q: usize, cmd: &str) -> crate::EngineError {
     let lines = at.iter().all(|i| sk.curves.get(*i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. })));
     match at.into_iter().find(|i| !takes_side(sk, *i, cmd)) {
         Some(wrong) => wrong_side(sk, wrong, cmd),
-        None if cmd == "sketch.fillet" && !lines => bad(cmd, "the corner must join exactly two curves (or give the two curves as `a` and `b`)"),
+        None if !lines => bad(cmd, "the corner must join exactly two curves (or give the two curves as `a` and `b`)"),
         None => bad(cmd, "the corner must join exactly two lines (or give the two lines as `a` and `b`)"),
     }
 }
@@ -3575,16 +3586,40 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
                 return Err(bad(cmd, "a corner is listed twice"));
             }
         }
-        // A drawing stores the expressions on the sheet. A model shares named parameters across the selected corners.
-        let first = chamfer_dimension_binding(doc, on_sheet, "chamfer_distance", distance, "mm", cmd)?;
-        let other = match second {
-            ChamferSecond::Equal => first.clone(),
-            ChamferSecond::Distance(value) => chamfer_dimension_binding(doc, on_sheet, "chamfer_second_distance", value, "mm", cmd)?,
-            ChamferSecond::Angle(value) => chamfer_dimension_binding(doc, on_sheet, "chamfer_angle", value, "deg", cmd)?,
-        };
-        let params = [first, other];
+        // A drawing stores the expressions on the sheet. A model shares named parameters across
+        // the selected corners: they are made with the first corner of two lines, which keeps its
+        // sharp corner for the dimensions to measure from.
+        let mut params: Option<[String; 2]> = None;
         let (mut lines, mut kept) = (Vec::new(), Vec::new());
         for q in &corners {
+            // A corner with an arc, a conic or a spline as a side: both sides cut back exactly
+            // and joined by a line. The corner goes, so no dimension measures from it.
+            if corner(sk, q, cmd).is_err() && super::sketch_corner_freeform::curved_corner(sk, q) {
+                let db = match second {
+                    ChamferSecond::Equal => distance,
+                    ChamferSecond::Distance(value) => value,
+                    ChamferSecond::Angle(_) => {
+                        return Err(bad(cmd, "not supported yet: a chamfer by a distance and an angle on a conic or a spline"));
+                    }
+                };
+                if let Some(line) = super::sketch_corner_freeform::chamfer_freeform_corner(sk, q, distance, db, cmd)? {
+                    lines.push(line);
+                    kept.push(CornerKept::default());
+                    continue;
+                }
+            }
+            let params = match &params {
+                Some(params) => params.clone(),
+                None => {
+                    let first = chamfer_dimension_binding(doc, on_sheet, "chamfer_distance", distance, "mm", cmd)?;
+                    let other = match second {
+                        ChamferSecond::Equal => first.clone(),
+                        ChamferSecond::Distance(value) => chamfer_dimension_binding(doc, on_sheet, "chamfer_second_distance", value, "mm", cmd)?,
+                        ChamferSecond::Angle(value) => chamfer_dimension_binding(doc, on_sheet, "chamfer_angle", value, "deg", cmd)?,
+                    };
+                    params.insert([first, other]).clone()
+                }
+            };
             let (l, k) = chamfer_corner(sk, q, cmd, distance, second, &params)?;
             lines.push(l);
             kept.push(k);

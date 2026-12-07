@@ -1712,7 +1712,9 @@ fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
         let content = r["result"]["content"].as_array().unwrap();
         let first = content[0]["text"].as_str().unwrap().to_string();
         assert!(
-            first.starts_with("features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall is too thick"),
+            first.starts_with(
+                "features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall may be too thick: no room for a cavity"
+            ),
             "{first}"
         );
         let body: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
@@ -5215,8 +5217,9 @@ fn describe_command_and_strict_parameter_checking() {
 
 /// Bridged to an app (#9072), the server checks each call against its command's contract before
 /// sending it, as a headless session does: the app's own session checks nothing. `strict` sends
-/// nothing that breaks a contract, `warn` adds `param_warnings` to the app's reply, and a command
-/// this server has no contract for goes to the app unchecked.
+/// nothing that breaks a contract, `warn` adds `param_warnings` to the app's reply, `off` still
+/// refuses a batch that breaks one, and a command this server has no contract for goes to the app
+/// unchecked.
 #[test]
 fn a_bridged_server_checks_calls_at_its_param_check_level() {
     use solidcraft_engine::schema::ParamCheck;
@@ -5271,6 +5274,11 @@ fn a_bridged_server_checks_calls_at_its_param_check_level() {
     assert_eq!(sent("engine.batch"), 1);
 
     let mut s = bridged(ParamCheck::Off);
+    // At `off` a batch is still checked here, as `call_command` checks a call, and nothing is sent.
+    let r = raw_tool(&mut s, "batch", json!({"commands": [good, misspelt]}));
+    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    assert!(text(&r).contains(warning), "{r}");
+    assert_eq!(sent("engine.batch"), 1, "refused unsent: only warn's batch went");
     let r = tool(&mut s, "execute", misspelt);
     assert_eq!(r.get("param_warnings"), None, "{r}");
 }
@@ -7699,6 +7707,43 @@ fn call_command_checks_params_then_runs() {
     assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 2);
     let refused = raw_tool(&mut s, "batch", json!({"commands": [{"command": "find_commands", "params": {"query": "box"}}]}));
     assert!(refused.to_string().contains("call it on its own"), "{refused}");
+}
+
+/// At the default `--param-check off`, a `batch` step is checked against its command's schema
+/// before anything runs, as `call_command` checks a call: a key the command doesn't take would
+/// otherwise be dropped. A `solid.box` cut given `centred: true` and `corner` (the keys a box
+/// placed by its centre has in the timeline) was built from its corner, and the batch said
+/// nothing.
+#[test]
+fn a_batch_step_is_checked_against_its_schema_as_call_command_is() {
+    let mut s = server();
+    let size = json!({"length": 10, "width": 10, "height": 10});
+    let mut stored = size.clone();
+    stored["centred"] = json!(true);
+    stored["corner"] = json!([0, 0, 5]);
+    let why = "unknown key `centred`; did you mean `center`?";
+    let called = raw_tool(&mut s, "call_command", json!({"id": "solid.box", "params": stored}));
+    assert!(called["result"]["content"][0]["text"].as_str().unwrap_or_default().contains(why), "{called}");
+    for step in
+        [json!({"command": "solid.box", "params": stored}), json!({"command": "call_command", "params": {"id": "solid.box", "params": stored}})]
+    {
+        let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": size}, step]}));
+        assert_eq!(r["result"]["isError"], json!(true), "{r}");
+        let reply: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap_or_default()).unwrap();
+        assert_eq!((&reply["failed"]["index"], &reply["completed"], &reply["not_run"]), (&json!(1), &json!(0), &json!([0, 1])), "{reply}");
+        assert!(reply["failed"]["error"].as_str().unwrap_or_default().contains(why), "{reply}");
+    }
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "the refused batches ran nothing");
+
+    // The command's own key centres the box.
+    let mut centred = size.clone();
+    centred["center"] = json!([0, 0, 5]);
+    tool(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": centred}]}));
+    let bbox = tool(&mut s, "measure", json!({}))["bodies"][0]["bbox"].clone();
+    let at = |corner: &str| -> Vec<f64> { bbox[corner].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+    for (got, want) in at("min").iter().chain(&at("max")).zip([-5.0, -5.0, 0.0, 5.0, 5.0, 10.0]) {
+        assert!((got - want).abs() < 1e-9, "{bbox}");
+    }
 }
 
 #[test]

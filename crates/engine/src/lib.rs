@@ -79,9 +79,9 @@ mod view_context;
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, Weak};
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::drawing::Owner;
 use solidcraft_doc::{Document, Model, ModelState};
 
@@ -92,8 +92,11 @@ pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
 pub use cmd::OpenSteps;
+pub use cmd::PlaneNow as AnnotationPlaneNow;
 pub use cmd::ThicknessJob;
 pub use cmd::addition;
+pub use cmd::annotation_plane_now;
+pub use cmd::annotation_view_plane;
 pub use cmd::auto_operation;
 pub use cmd::command_specs;
 pub use cmd::dimension_roles;
@@ -116,7 +119,7 @@ pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
-pub use cmd::use_step_import_store;
+pub use cmd::{use_step_import_store, wait_for_kept_designs};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
 pub use edit_start::SketchDomain;
@@ -863,6 +866,22 @@ pub struct DragPreview {
     pub moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
 }
 
+/// What `motion.play` with `preview` shows its steps over: the design, the world placed before
+/// the first previewed step and the moves not captured then. Each previewed step is a
+/// [`DragPreview`] frame over this world, so the view moves the parts on the GPU and places,
+/// builds and uploads no body, as it does for a joint drag. It stands while the design and those
+/// moves are unchanged; a `motion.play` without `preview` ends it.
+#[derive(Clone, Debug)]
+pub struct PlayPreview {
+    pub design: Arc<Document>,
+    pub world: Arc<solidcraft_doc::ModelState>,
+    pub pending: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The step shown turns parts of a flexible subassembly, shown by their poses
+    /// (`Session::pending_poses`, set by the preview). The GPU moves only occurrences, so such a
+    /// step is drawn from the placed world, as the Motion Study dialog draws it.
+    pub poses: bool,
+}
+
 /// Where the open sketch was entered (`sketch.create`, `sketch.edit`): the design before it and
 /// the undo history then, so `sketch.cancel` can tell the entry still describes the history.
 #[derive(Clone, Debug)]
@@ -1249,6 +1268,8 @@ pub struct Session {
     pub model_focus: bool,
     /// The design as it was when the open sketch was entered, for Cancel Sketch.
     pub(crate) sketch_entry: Option<SketchEntry>,
+    /// Annotate mode, while it is open (`annotation.begin`).
+    pub(crate) annotating: Option<cmd::annotation_mode::AnnotateEntry>,
     /// Sketch temporarily shown while editing a feature that consumes it. View state only.
     pub feature_edit_sketch: Option<u64>,
     pub selection: Vec<Sel>,
@@ -1413,6 +1434,8 @@ pub struct Session {
     pub(crate) row_models: Vec<(u64, Model)>,
     /// A joint drag's frame, drawn before the drag applies it (#6325): see [`DragPreview`].
     pub drag_preview: Option<DragPreview>,
+    /// The steps `motion.play` previews are shown over: see [`PlayPreview`].
+    pub play_preview: Option<PlayPreview>,
     /// Stops the work computing off the window thread for this design, shared with its copies.
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
@@ -1595,6 +1618,10 @@ pub struct Session {
     refreshed_doc: Option<(usize, std::sync::Weak<solidcraft_doc::ModelState>, solidcraft_doc::kernel::Validation, bool)>,
     /// Resolved associative trace inputs, independent of the document revision and view state.
     pub(crate) motion_traces: cmd::motion::associative::Cache,
+    /// File `(modified, len)` stamps captured during the most recent `component.links` check,
+    /// keyed by component id (`None` when a link was not found or skipped). Lets the UI record
+    /// the exact stamp the engine decided `changed` against without re-stating files.
+    pub(crate) last_link_stamps: std::collections::BTreeMap<u64, Option<(std::time::SystemTime, u64)>>,
 }
 
 /// A sketch changed by one frame of an interactive gesture (`live: true`).
@@ -1619,6 +1646,8 @@ pub(crate) struct Checkpoint {
     pub sketching_view: Option<u64>,
     /// The edit to resume, including the timeline position to restore when it ends.
     sketch_entry: Option<SketchEntry>,
+    /// Annotate mode then, with its history.
+    annotating: Option<cmd::annotation_mode::AnnotateEntry>,
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
@@ -2217,6 +2246,7 @@ impl Session {
             save_extension: None,
             model_focus: false,
             sketch_entry: None,
+            annotating: None,
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
@@ -2267,6 +2297,7 @@ impl Session {
             study_model_baseline: None,
             row_models: Vec::new(),
             drag_preview: None,
+            play_preview: None,
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
@@ -2330,6 +2361,7 @@ impl Session {
             body_name_passes: 0,
             refreshed_doc: None,
             motion_traces: Default::default(),
+            last_link_stamps: Default::default(),
             command_check: None,
             crash_journal: false,
             #[cfg(feature = "usage-stats")]
@@ -3063,15 +3095,19 @@ impl Session {
             Some(shown) => shown.as_ref(),
             None => self.doc.as_ref(),
         };
-        let w = solidcraft_doc::world_state_moved_reusing(source, &st, moves, &mut reuse);
+        let w = if self.is_copy {
+            solidcraft_doc::world_state_moved_reusing_keeping_forms(source, &st, moves, &mut reuse)
+        } else {
+            solidcraft_doc::world_state_moved_reusing(source, &st, moves, &mut reuse)
+        };
         if let Ok(mut p) = placed.lock() {
             *p = reuse;
         }
         let w = w.map_err(EngineError::from).and_then(|w| self.authored_sketches(w)).map(|w| self.sketch_copies(source, w, moves)).map(Arc::new);
-        if let Ok(mut c) = self.world_cache.lock() {
-            *c = Some(WorldCache {
+        let prev = if let Ok(mut c) = self.world_cache.lock() {
+            c.replace(WorldCache {
                 doc: self.doc.clone(),
-                model: st,
+                model: st.clone(),
                 pending_moves: self.pending_moves.clone(),
                 pending_poses: self.pending_poses.clone(),
                 drag_moves: drag.clone(),
@@ -3080,7 +3116,25 @@ impl Session {
                 world: w.as_ref().map(Arc::clone).map_err(ToString::to_string),
                 placed,
                 frames: Arc::default(),
-            });
+            })
+        } else {
+            None
+        };
+        if !self.is_copy
+            && let Some(prev) = prev
+            && let Ok(old_world) = prev.world
+        {
+            let mut keep_ids: std::collections::HashSet<usize> = st.bodies.iter().map(|b| b.body.solid_id()).collect();
+            if let Ok(new_world) = &w {
+                for b in &new_world.bodies {
+                    keep_ids.insert(b.body.solid_id());
+                }
+            }
+            for b in &old_world.bodies {
+                if !keep_ids.contains(&b.body.solid_id()) {
+                    b.body.release_kernel_form();
+                }
+            }
         }
         w
     }
@@ -3110,7 +3164,7 @@ impl Session {
                 for sketch in w.sketches.iter_mut().filter(|sk| self.doc.feature(sk.feature).is_some_and(|f| f.component == self.active_component)) {
                     let sketch = Arc::make_mut(sketch);
                     let plane = sketch.plane;
-                    sketch.plane = solidcore_record::Plane::new(
+                    sketch.plane = cad_values::Plane::new(
                         solidcraft_doc::apply_point(&delta, plane.origin),
                         solidcraft_doc::apply_vector(&delta, plane.x),
                         solidcraft_doc::apply_vector(&delta, plane.y),
@@ -3341,6 +3395,56 @@ impl Session {
     pub fn release_left(&mut self) {
         if !self.is_copy {
             self.model.release_left();
+            self.release_superseded_world_cache();
+        }
+    }
+
+    /// Release kernel forms of superseded `WorldCache` placed bodies when the cached world no
+    /// longer matches the active session state, while keeping active placed bodies intact.
+    fn release_superseded_world_cache(&self) {
+        let st = self.model.state();
+        let stale = self.world_cache.lock().ok().and_then(|cache| {
+            let entry = cache.as_ref()?;
+            if entry.matches(self, &st) {
+                return None;
+            }
+            Some((entry.world.as_ref().ok().cloned(), entry.placed.clone()))
+        });
+        let Some((old_world, placed)) = stale else { return };
+        let held_sources = self.model.held_solid_ids();
+        let mut keep_ids = held_sources.clone();
+        if let Ok(placed_guard) = placed.lock() {
+            placed_guard.retain_reusable_ids(&held_sources, &mut keep_ids);
+            placed_guard.release_superseded(&keep_ids);
+        }
+        if let Some(world) = old_world {
+            for b in &world.bodies {
+                if !keep_ids.contains(&b.body.solid_id()) {
+                    b.body.release_kernel_form();
+                }
+            }
+        }
+    }
+
+    /// Release all kernel forms (`smlib`, `ops`) held by this session's model and `WorldCache`,
+    /// while preserving all B-rep records and display meshes. Intended for an idle tab moving to
+    /// the background; copies do nothing because their source session still owns those forms.
+    pub fn release_background_forms(&mut self) {
+        if self.is_copy {
+            return;
+        }
+        self.model.release_background_forms();
+        let cached =
+            self.world_cache.lock().ok().and_then(|cache| cache.as_ref().map(|entry| (entry.world.as_ref().ok().cloned(), entry.placed.clone())));
+        if let Some((world, placed)) = cached {
+            if let Some(world) = world {
+                for b in &world.bodies {
+                    b.body.release_kernel_form();
+                }
+            }
+            if let Ok(placed) = placed.lock() {
+                placed.release_kernel_forms();
+            }
         }
     }
 
@@ -3467,7 +3571,7 @@ impl Session {
         // after the model rebuild so a parameter change updates the placements (#12116).
         // Only a design with such a Pattern is touched, and only when the placements change: the
         // live document stays the same document otherwise (undo, checkpoints and Save rely on it).
-        let patterns_components = self.doc.features.iter().any(|f| self.doc.is_component_pattern(f.id));
+        let patterns_components = has_component_pattern(&self.doc);
         if patterns_components {
             let state = self.model.state();
             let mut doc = (*self.doc).clone();
@@ -5164,6 +5268,7 @@ impl Session {
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             sketch_entry: self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch).cloned(),
+            annotating: self.annotating.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
@@ -5222,6 +5327,7 @@ impl Session {
             }
         }
         self.sketch_entry = c.sketch_entry.filter(|entry| Some(entry.sketch) == self.active_sketch);
+        self.annotating = c.annotating;
         self.active_sheet_sketch =
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;
@@ -5304,6 +5410,7 @@ impl Session {
             save_extension: self.save_extension,
             model_focus: self.model_focus,
             sketch_entry: self.sketch_entry.clone(),
+            annotating: self.annotating.clone(),
             feature_edit_sketch: self.feature_edit_sketch,
             selection: self.selection.clone(),
             selection_all_bodies: self.selection_all_bodies,
@@ -5361,6 +5468,7 @@ impl Session {
             study_model_baseline: None,
             row_models: self.row_models.clone(),
             drag_preview: None,
+            play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
@@ -5428,6 +5536,7 @@ impl Session {
             body_name_passes: 0,
             refreshed_doc: None,
             motion_traces: self.motion_traces.clone(),
+            last_link_stamps: Default::default(),
             command_check: self.command_check.clone(),
             crash_journal: false,
             #[cfg(feature = "usage-stats")]
@@ -5447,6 +5556,177 @@ impl Session {
     /// off the other views as its sheet will.
     pub(crate) fn scratch_for_preview(&self) -> Session {
         Session { drawing_scenes: drawing_scene::preview_cache(self), ..self.scratch() }
+    }
+
+    /// Lightweight scratch copy for `component.links` inspection off the UI thread: shares `doc`
+    /// by `Arc`, preserves `path` and plugin/command-check state read by `list_links`, and leaves
+    /// `model`, `row_models`, `world_cache`, and other evaluated/view state empty.
+    pub fn scratch_for_links(&self) -> Session {
+        Session {
+            stop: self.stop.clone(),
+            is_copy: true,
+            forms_prototype: None,
+            background_checks: false,
+            defer_edit_refresh: false,
+            deferred_edits: Vec::new(),
+            deferred_dirty: false,
+            doc: Arc::clone(&self.doc),
+            model: Model::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            redo_watch: None,
+            pattern_edit: None,
+            construct_only: false,
+            active_sketch: None,
+            sketching_view: None,
+            view_context: ViewContext::default(),
+            sketch_finish_events: Default::default(),
+            sketch_finish_sequence: 0,
+            sketch_finish_pending: false,
+            sketch_by_person: None,
+            edit_source_sketch: None,
+            prepared_edit_source: None,
+            edit_entry_depth: 0,
+            edit_start_sequence: 0,
+            prepared_edit_intent: None,
+            active_sheet_sketch: None,
+            open_drawing: None,
+            drawing_files: std::collections::BTreeMap::new(),
+            save_extension: None,
+            model_focus: false,
+            sketch_entry: None,
+            annotating: None,
+            feature_edit_sketch: None,
+            selection: Vec::new(),
+            selection_all_bodies: false,
+            path: self.path.clone(),
+            source_path: self.path.clone().or_else(|| self.source_path.clone()),
+            ids: self.ids.clone(),
+            uid: self.uid,
+            disk: None,
+            read_only: self.read_only,
+            provenance_chain: None,
+            provenance: None,
+            signing_allowed: false,
+            screen_pictures: Arc::default(),
+            user_named: self.user_named,
+            open_preview: None,
+            open_stale: None,
+            provisional: self.provisional,
+            saved: Arc::clone(&self.doc),
+            log: Vec::new(),
+            revision: self.revision,
+            visibility_revision: self.visibility_revision,
+            browser_stamp: self.browser_stamp,
+            document_id: self.document_id.clone(),
+            design_revision: self.design_revision.clone(),
+            design_state: self.design_state.clone(),
+            followed: None,
+            auto_project: self.auto_project,
+            project_construction: self.project_construction,
+            disabled_plugins: self.disabled_plugins.clone(),
+            plugin_limits: self.plugin_limits,
+            plugin_state: {
+                let mut state = self.plugin_state.clone();
+                state.link_reads = Default::default();
+                state.link_read_source = state.link_changes.clone();
+                state
+            },
+            plugin_forms_interactive: self.plugin_forms_interactive,
+            param_check: self.param_check,
+            easyprint_upload: None,
+            keep_print_faces: self.keep_print_faces,
+            appearance_library: None,
+            linked_bodies: self.linked_bodies,
+            live_links: None,
+            live_drag: false,
+            active_component: 0,
+            active_occurrence_path: None,
+            pending_moves: Default::default(),
+            pending_move_records: Vec::new(),
+            pending_joint_bases: Default::default(),
+            last_capture_state: None,
+            exploded: Default::default(),
+            pending_poses: None,
+            config_baseline: None,
+            study_model_baseline: None,
+            row_models: Vec::new(),
+            drag_preview: None,
+            play_preview: None,
+            world_cache: Default::default(),
+            overhang_plate: Default::default(),
+            joints_settled: None,
+            joint_issues: Default::default(),
+            hold_after_body_move: std::collections::BTreeSet::new(),
+            made_bodies: MadeBodies::new(),
+            names_pinned: None,
+            occurrence_visibility_cache: Default::default(),
+            opacity_cache: Default::default(),
+            opacity_base: Default::default(),
+            disabled_cache: Default::default(),
+            design_hidden_cache: Default::default(),
+            visibility_index_cache: Default::default(),
+            consumed_sketches_cache: Default::default(),
+            removed_later_cache: Default::default(),
+            occurrence_bodies_cache: Default::default(),
+            placement_index_cache: Default::default(),
+            dirty_cache: Default::default(),
+            clearance_cache: Default::default(),
+            body_renames: Vec::new(),
+            body_name_change: None,
+            contact_meshes: Default::default(),
+            doc_generation: self.doc_generation,
+            clipboard: Vec::new(),
+            sketch_clipboard: None,
+            appearance_clipboard: None,
+            foreign_copy: None,
+            section: Vec::new(),
+            section_hidden: Vec::new(),
+            section_folder: None,
+            section_slices: Default::default(),
+            section_hatch: true,
+            colored_components: None,
+            analysis: None,
+            continuity: Vec::new(),
+            isocurves: Vec::new(),
+            control_nets: Vec::new(),
+            comb: None,
+            thickness: Default::default(),
+            thickness_kept_count: Default::default(),
+            thickness_request: 0,
+            thickness_limits: [None, None],
+            status_order: Vec::new(),
+            status_activation: Vec::new(),
+            single_surface_analysis: true,
+            latest_analysis: None,
+            checkpoints: Vec::new(),
+            next_checkpoint: 1,
+            replacements: 0,
+            visibility: Default::default(),
+            camera: None,
+            render_viewport: None,
+            render_jobs: Default::default(),
+            drawing_scenes: Default::default(),
+            saved_visibility: Default::default(),
+            scratch_visibility: None,
+            dimension_values: Default::default(),
+            opened_import: None,
+            evaluations: 0,
+            #[cfg(test)]
+            body_name_passes: 0,
+            refreshed_doc: None,
+            motion_traces: Default::default(),
+            last_link_stamps: Default::default(),
+            command_check: self.command_check.clone(),
+            crash_journal: false,
+            #[cfg(feature = "usage-stats")]
+            count_usage: false,
+        }
+    }
+
+    /// File stamps captured by the most recent `component.links` execution on this session.
+    pub fn last_link_stamps(&self) -> &std::collections::BTreeMap<u64, Option<(std::time::SystemTime, u64)>> {
+        &self.last_link_stamps
     }
 
     /// Evaluate a feature dialog's complete transaction, including the dependent timeline.
@@ -6103,10 +6383,33 @@ impl Session {
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
         self.model = computed.model;
+        let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).
         self.joint_issues = computed.joint_issues;
         self.release_left();
-        self.world_cache = computed.world_cache;
+        if !self.is_copy
+            && let Ok(Some(prev)) = prev_world_cache.into_inner()
+        {
+            let mut keep_ids = self.model.held_solid_ids();
+            if let Ok(current) = self.world_cache.lock()
+                && let Some(active) = current.as_ref()
+                && let Ok(world) = &active.world
+            {
+                for b in &world.bodies {
+                    keep_ids.insert(b.body.solid_id());
+                }
+            }
+            if let Ok(world) = &prev.world {
+                for b in &world.bodies {
+                    if !keep_ids.contains(&b.body.solid_id()) {
+                        b.body.release_kernel_form();
+                    }
+                }
+            }
+            if let Ok(placed) = prev.placed.lock() {
+                placed.release_superseded(&keep_ids);
+            }
+        }
         self.forms_prototype = computed.forms_prototype;
         let replaces = |part| {
             Some(part) == implicit_part
@@ -6160,6 +6463,7 @@ impl Session {
             .or_else(|| self.sketch_entry.take().filter(|entry| Some(entry.sketch) == self.active_sketch));
         self.active_sheet_sketch = computed.active_sheet_sketch;
         self.open_drawing = computed.open_drawing;
+        self.adopt_annotating(computed.annotating.take());
         self.prune_sheet_sketch_edit();
         drawing_scene::forget_closed(self);
         if self.model_focus == computed.model_focus {
@@ -6489,6 +6793,20 @@ pub fn script_steps(script: &Value) -> Result<&Vec<Value>> {
     Ok(list)
 }
 
+/// Whether any feature is a component pattern. Only a Pattern can be one, so the id lookup
+/// behind `is_component_pattern` runs for Patterns alone, not for every feature. The answer is
+/// the same: another feature answers yes only when the first feature holding its id is a
+/// component Pattern, and that Pattern is looked up itself.
+fn has_component_pattern(doc: &solidcraft_doc::Document) -> bool {
+    doc.features.iter().any(|f| {
+        matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. }) && {
+            #[cfg(test)]
+            refresh_pattern_tests::count_check();
+            doc.is_component_pattern(f.id)
+        }
+    })
+}
+
 #[cfg(test)]
 mod boolean_regression_tests;
 #[cfg(test)]
@@ -6539,6 +6857,8 @@ mod profile_curves_tests;
 mod profile_fallback_tests;
 #[cfg(test)]
 mod profile_refs_tests;
+#[cfg(test)]
+mod refresh_pattern_tests;
 #[cfg(test)]
 mod sketch_edit_removed_tests;
 #[cfg(test)]
@@ -6776,6 +7096,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         home_view,
         saved_sections,
         notes,
+        annotations,
         welds,
         visibility,
         drawings,
@@ -6783,12 +7104,16 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         plane_extents,
         view_frame,
         plugin_data,
+        markup_images,
         linked_bodies_left_out,
         container_generator,
+        kernel,
     } = a;
     *plugin_data == b.plugin_data
+        && *markup_images == b.markup_images
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
+        && *kernel == b.kernel
         && *render == b.render
         && *format == b.format
         && *format_pending == b.format_pending
@@ -6833,6 +7158,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *notes == b.notes
+        && *annotations == b.annotations
         && *welds == b.welds
         && *visibility == b.visibility
         && *drawings == b.drawings

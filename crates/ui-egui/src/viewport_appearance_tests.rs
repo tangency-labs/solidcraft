@@ -1,7 +1,7 @@
 use super::build_scene;
 use crate::{Services, SolveApp};
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::{Vec2Geom as _, Vec3Geom as _};
 use solidcraft_engine::{Session, doc, kernel};
 
@@ -691,7 +691,7 @@ fn bodies_out_of_the_view_are_not_drawn() {
     frames.frame(crate::scale_tests::view_frame(&app, SIZE, (1, &slot), (0, &none)));
     let both = frames.stats().triangles;
     assert_eq!(both, near + far, "both boxes in view");
-    app.cam.target = solidcore_record::Vec3::new(5.0, 5.0, 5.0);
+    app.cam.target = cad_values::Vec3::new(5.0, 5.0, 5.0);
     app.cam.distance = 40.0;
     frames.frame(crate::scale_tests::view_frame(&app, SIZE, (1, &slot), (0, &none)));
     assert_eq!(frames.stats().triangles, near, "the far box is not drawn");
@@ -1708,4 +1708,75 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
         h.frames(2);
         assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} uses the raw piece under the cursor");
     }
+}
+
+/// The edge overlay leaves a 1.2-pixel white stroke shaded at board scale.
+/// The same stroke still draws lines up close and in explicit wireframe.
+#[test]
+fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.set_origin_shown(false);
+    app.ui.ground_shadow = false;
+    app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Board"], "color": "#17563a"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ink"], "color": "#ffffff"})).unwrap();
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = std::f64::consts::FRAC_PI_4;
+    for (distance, style, scale, ink_edge, markers) in [
+        (75.0, 0, 1.0, false, false),
+        (7.5, 0, 1.0, true, false),
+        (75.0, 2, 1.0, true, false),
+        (75.0, 0, 2.0, true, false),
+        (75.0, 0, 1.0, false, true),
+    ] {
+        app.preferences.vertex_markers = markers;
+        app.cam.distance = distance;
+        app.ui.visual_style = style;
+        app.viewport.set_pixels_per_point(scale);
+        let scene = build_scene(&app).merged();
+        let lines = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+        let ink = |line: &[u8]| {
+            [4, 16].into_iter().all(|at| {
+                let y = f32::from_le_bytes(line[at..at + 4].try_into().unwrap());
+                (11.999..12.101).contains(&y)
+            })
+        };
+        assert!(lines.iter().any(|line| !ink(line) && line_color(&scene, line)[3] != 0), "the board keeps its edges");
+        assert_eq!(
+            lines.iter().any(|line| ink(line) && line[..12] != line[12..24] && line_color(&scene, line)[3] != 0),
+            ink_edge,
+            "distance {distance}, style {style}, scale {scale}"
+        );
+        assert_eq!(
+            lines.iter().any(|line| ink(line) && line[..12] == line[12..24] && line_color(&scene, line)[3] != 0),
+            markers,
+            "vertex markers follow their setting even when a body's ordinary edges are suppressed"
+        );
+        if style == 0 {
+            let vertices = scene.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>().0;
+            assert!(vertices.iter().any(|vertex| vertex_color(&scene, vertex) == [255; 4]), "the stroke keeps its white faces");
+        }
+    }
+    app.cam.roll = 0.0;
+    app.run(
+        "solid.move",
+        json!({
+            "bodies": ["Ink"], "axis": [0,0,1], "origin": [25,12.05,0], "angle": "45 deg"
+        }),
+    )
+    .unwrap();
+    let world = crate::open_meshing::shown_world(&app);
+    let (_, masked) = super::thin_edges(&app, &world);
+    assert!(masked.contains("Ink"), "a model-space turn keeps the stroke thin");
+    assert!(!masked.contains("Board"), "the board keeps its edges");
+
+    let before_rename = super::base_scene_key(&app, &world);
+    app.run("body.rename", json!({"body": "Ink", "name": "Lettering"})).unwrap();
+    let previous_names = std::collections::BTreeMap::from([("Lettering", "Ink")]);
+    let renamed = crate::open_meshing::shown_world(&app);
+    assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
+    assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
 }

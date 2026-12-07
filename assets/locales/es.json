@@ -3809,7 +3809,6 @@
   "nav.touchpad.zoom": "Zoom (desplazamiento vertical o gesto de pellizco)",
   "nav.touchscreen.help": "Arrastra un dedo para orbitar, dos dedos para desplazar y pellizca para hacer zoom. Desactívalo para usar la asignación del ratón al arrastrar con el dedo.",
   "nav.touchscreen.label": "Navegación táctil",
-  "nav.upright_orbit_unrolls.help": "Si la vista está girada sobre su eje (Mirar a un boceto en un plano inclinado, o las flechas de giro del cubo de vista), al orbitar vuelve a ponerse derecha mientras arrastras, y el modelo gira hacia donde va el puntero. Desactivado: una vista girada conserva su giro al orbitar, así que una vista boca abajo sigue boca abajo.",
   "nav.upright_orbit_unrolls.label": "Orbitar endereza una vista girada",
   "navbar.agent_chat": "Panel de chat del Asistente",
   "navbar.agent_cursor": "Mostrar cursor del agente",
