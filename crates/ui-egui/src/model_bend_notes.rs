@@ -7,7 +7,9 @@
 //!   default it sits up and to the right of the bend.
 //! - A note whose bend is gone stays where it was last drawn, marked lost (✕).
 //! - The Annotations folder's Bend Notes kind (its menu, and the group's eye) shows or hides them
-//!   all; a note's own `hidden` hides it alone. They stay out of the way while a sketch is edited.
+//!   all; a note's own `hidden` hides it alone, and a note on an annotation plane (the one that
+//!   sees its bend end-on, `Document::bend_note_plane`) hides with that plane. They stay out of
+//!   the way while a sketch is edited.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -74,7 +76,9 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 last.get(&note.id).cloned()
             });
             let (anchor, text) = last.map_or((None, None), |(a, t)| (Some(a), Some(t)));
-            Shown { id: note.id, text, lost, anchor, at: note.at, hidden: note.hidden }
+            // A note on an annotation plane hides with its plane.
+            let plane_hidden = note.plane.is_some_and(|p| doc.annotations.planes.iter().any(|a| a.id == p && a.hidden));
+            Shown { id: note.id, text, lost, anchor, at: note.at, hidden: note.hidden || plane_hidden }
         })
         .collect();
     let shown = Arc::new(shown);

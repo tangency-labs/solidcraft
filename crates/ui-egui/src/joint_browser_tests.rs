@@ -1172,6 +1172,8 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     h.frames(2);
     assert!(!crate::model_weld_symbols::shown(&h.app), "the group's eye hides them");
     assert!(crate::model_weld_symbols::drawn_rect(id).is_none());
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+}
 
 /// RFC 0025 §4.6: a sheet's bend notes are drawn at their bends with the bend's own text, and listed
 /// under Bend Notes in the root's Annotations folder; that group's eye hides them all, one undo step.

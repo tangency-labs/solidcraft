@@ -8,7 +8,8 @@
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_feature_sheet_metal::flat::{round_axis, same_axis};
+use solidcraft_feature_sheet_metal::flat::{plane_along_axis, round_axis, same_axis};
+use solidcraft_geom::PlaneGeom;
 
 use crate::Document;
 use crate::eval::Model;
@@ -17,6 +18,10 @@ use crate::model_ref::{ModelFace, Status};
 
 /// Bend notes a design may hold.
 pub const MAX_BEND_NOTES: usize = 1000;
+
+/// A bend note lies on an annotation plane seen along its bend: one whose normal is within this
+/// many degrees of the bend's axis, so the bend shows there as its arc (RFC 0025 §4.6).
+pub const PLANE_ALONG_BEND_DEG: f64 = 15.0;
 
 /// Where a bend's note shows. Its text is the bend's own ([`Document::bend_note_shown`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,9 +92,9 @@ impl Document {
     }
 
     /// The inner face of each bend of sheet-metal body `body` (the design's own), by persistent
-    /// name, in the bend table's order: what Bend Notes adds a note on. A bend whose face has no
-    /// name is left out.
-    pub fn bend_faces(&self, model: &Model, body: &str) -> crate::Result<Vec<ModelFace>> {
+    /// name, in the bend table's order, with the direction of its axis: what Bend Notes adds a
+    /// note on. A bend whose face has no name is left out.
+    pub fn bend_faces(&self, model: &Model, body: &str) -> crate::Result<Vec<(ModelFace, Vec3)>> {
         let state = model.state();
         let sheet = state
             .surface_sheets
@@ -102,12 +107,28 @@ impl Document {
             let pick = crate::drawing::dimension::EdgePick::Point(inner);
             if let Ok(face) = self.face_reference(model, &pick, &[])
                 && face.body == body
-                && !faces.contains(&face)
+                && !faces.iter().any(|(f, _)| *f == face)
             {
-                faces.push(face);
+                faces.push((face, bend.axis.1));
             }
         }
         Ok(faces)
+    }
+
+    /// The annotation plane of `component` a note on a bend whose axis runs `way` lies on: the
+    /// first whose normal is along the axis within [`PLANE_ALONG_BEND_DEG`]. None: no plane sees
+    /// the bend so, and the note faces the screen.
+    pub fn bend_note_plane(&self, model: &Model, component: u64, way: Vec3) -> Option<u64> {
+        let planes: Vec<_> = self.annotations.planes.iter().filter(|p| p.component == component).collect();
+        if planes.is_empty() {
+            return None;
+        }
+        let state = model.state();
+        let vals = self.param_values().0;
+        planes
+            .into_iter()
+            .find(|p| self.annotation_plane_frame(&vals, &state, p).is_ok_and(|f| plane_along_axis(f.normal(), way, PLANE_ALONG_BEND_DEG)))
+            .map(|p| p.id)
     }
 }
 
