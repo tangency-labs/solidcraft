@@ -679,7 +679,7 @@ fn one_pass(
     stop()?;
     report.slivers_removed +=
         remove_slivers(points, tris, reach, &mut report.triangles_removed, pieces);
-    let laid = unfold(points, tris, &mut report.triangles_removed);
+    let laid = unfold(points, tris, &mut report.triangles_removed, pieces);
     report.folds_laid_flat += laid;
     if laid > 0 {
         report.slivers_removed +=
@@ -2347,8 +2347,16 @@ const MOST_PATCH: usize = 256;
 /// flat patch round each fold (the facets in that plane, ring by ring, until the patch's rim is
 /// one simple loop) is laid again ear by ear over its rim's corners, all facing the way most of
 /// the patch faces. The patch is flat, so its shape does not change; corners inside it, which
-/// only the folded facets used, are left out. Returns how many folds were laid flat.
-fn unfold(points: &[V3], tris: &mut Vec<Tri>, dropped: &mut usize) -> usize {
+/// only the folded facets used, are left out. Each facet taken out is recorded in `splits` with
+/// each facet laid in its place, turned to run the way it ran (#26940), so [`by_nesting`] still
+/// counts its vote on the way its shell was given: once, as the way it looked against the way
+/// the new facets look. Returns how many folds were laid flat.
+fn unfold(
+    points: &[V3],
+    tris: &mut Vec<Tri>,
+    dropped: &mut usize,
+    splits: &mut Vec<(Tri, Tri)>,
+) -> usize {
     let mut unfolded = 0;
     for _ in 0..MOST_SLIVER_ROUNDS {
         let mut along: HashMap<(u32, u32), usize> = HashMap::new();
@@ -2448,6 +2456,31 @@ fn unfold(points: &[V3], tris: &mut Vec<Tri>, dropped: &mut usize) -> usize {
                 }
                 if let Some(slot) = gone.get_mut(*f) {
                     *slot = true;
+                }
+            }
+            // Each facet taken out becomes the facets laid in its place, which all face one
+            // way: it is recorded with each of them, turned to run its way (as it looked with
+            // them or against them), so its vote follows them through the later passes. One
+            // with no area looked neither way and has no vote, as before. A new facet over the
+            // same corners as one taken out is not recorded against it: that one votes through
+            // the new facet itself, which is where the vote looks first.
+            let mut facing = [0.0; 3];
+            for [a, b, c] in &fill {
+                let n = area_vector(points, *a, *b, *c);
+                facing = [facing[0] + n[0], facing[1] + n[1], facing[2] + n[2]];
+            }
+            for t in patch.iter().filter_map(|f| tris.get(*f)) {
+                let [a, b, c] = *t;
+                let looks = dot(area_vector(points, a, b, c), facing);
+                if looks == 0.0 || !looks.is_finite() {
+                    continue;
+                }
+                for new in &fill {
+                    if sorted_tri(*new) == sorted_tri(*t) {
+                        continue;
+                    }
+                    let [p, q, r] = *new;
+                    splits.push((*t, if looks > 0.0 { *new } else { [p, r, q] }));
                 }
             }
             // The patch laid again has fewer facets where corners inside it are left out.
@@ -2836,6 +2869,34 @@ fn by_nesting(
         }
         return Ok(work);
     }
+    // Each shell's facets in the order its probes take them (#26939): by their corners' places,
+    // each facet's corners sorted, so neither the order the facets come in nor where each
+    // facet starts changes which probe decides. For shells that do not cross, any probe that
+    // decides gives the same answer, so this changes no result; for crossing shells (a
+    // self-intersecting mesh) it makes the answer the same whatever the facet order. Made for a
+    // shell the first time it is probed, and kept: most shells (given looking out) never are.
+    // Each facet keyed, and each one sorted, is charged to the work, and so polled.
+    let probe_order: std::cell::RefCell<HashMap<usize, Vec<Tri>>> =
+        std::cell::RefCell::new(HashMap::new());
+    let probes_of = |me: usize, work: &mut u64| -> Result<(), RepairError> {
+        if probe_order.borrow().contains_key(&me) {
+            return Ok(());
+        }
+        let Some((_, mine)) = shell_tris.get(me) else {
+            return Ok(());
+        };
+        let mut keyed: Vec<([V3; 3], Tri)> = Vec::new();
+        for t in mine {
+            charge(work, 1, cancelled)?;
+            keyed.push((corners_in_order(points, *t), *t));
+        }
+        keyed.sort_by(|(a, _), (b, _)| cmp_corners(a, b));
+        charge(work, keyed.len() as u64, cancelled)?;
+        probe_order
+            .borrow_mut()
+            .insert(me, keyed.into_iter().map(|(_, t)| t).collect());
+        Ok(())
+    };
     let tree = ShellTree::new(&bounds, &mut work, cancelled)?;
     let mut flip: BTreeSet<usize> = BTreeSet::new();
     // Grids of each shell's facets seen along the axes, made the first time a point is read
@@ -2857,9 +2918,16 @@ fn by_nesting(
                        grids: &mut Views,
                        work: &mut u64|
      -> Result<Option<bool>, RepairError> {
-        let (Some((_, mine)), Some(my_bounds), Some((_, theirs))) =
-            (shell_tris.get(me), bounds.get(me), shell_tris.get(other))
-        else {
+        // `mine` in the probes' order picks the probes; every reading of a shell takes its
+        // facets as `shell_tris` holds them, since the grids kept for it index those
+        probes_of(me, work)?;
+        let order = probe_order.borrow();
+        let (Some(mine), Some((_, my_own)), Some(my_bounds), Some((_, theirs))) = (
+            order.get(&me),
+            shell_tris.get(me),
+            bounds.get(me),
+            shell_tris.get(other),
+        ) else {
             return Ok(None);
         };
         // A facet centre of this shell, weighed where it is: a point of a shell that lies
@@ -2889,12 +2957,23 @@ fn by_nesting(
         'probe: for stage in 0..3u8 {
             if stage == 1 {
                 let mut seen: BTreeSet<u32> = BTreeSet::new();
-                for corner in mine.iter().flatten() {
+                // each facet's corners in their sorted order, as the facets are (above)
+                let in_order = mine.iter().flat_map(|t| {
+                    let mut c = *t;
+                    c.sort_by(|i, j| {
+                        cmp_point(
+                            &points.get(*i as usize).copied().unwrap_or_default(),
+                            &points.get(*j as usize).copied().unwrap_or_default(),
+                        )
+                    });
+                    c
+                });
+                for corner in in_order {
                     charge(work, 1, cancelled)?;
-                    if !seen.insert(*corner) {
+                    if !seen.insert(corner) {
                         continue;
                     }
-                    let Some(at) = points.get(*corner as usize).copied() else {
+                    let Some(at) = points.get(corner as usize).copied() else {
                         continue;
                     };
                     let reading = read_at(other, theirs, at, grids, work)?;
@@ -2928,10 +3007,13 @@ fn by_nesting(
                     })
                     .fold(f64::INFINITY, f64::min);
                 let step = (nudge * area2.sqrt()).min(1e-3 * thinnest);
+                // the centre summed over the corners in their sorted order, so it is the same
+                // point wherever the facet starts
+                let [p, q, r] = corners_in_order(points, *t);
                 let at = [
-                    (a[0] + b[0] + c[0]) / 3.0 - step * n[0],
-                    (a[1] + b[1] + c[1]) / 3.0 - step * n[1],
-                    (a[2] + b[2] + c[2]) / 3.0 - step * n[2],
+                    (p[0] + q[0] + r[0]) / 3.0 - step * n[0],
+                    (p[1] + q[1] + r[1]) / 3.0 - step * n[1],
+                    (p[2] + q[2] + r[2]) / 3.0 - step * n[2],
                 ];
                 if nudge == 0.0 {
                     charge(work, 1, cancelled)?;
@@ -2945,7 +3027,7 @@ fn by_nesting(
                     }
                 }
                 if nudge > 0.0 {
-                    match read_at(me, mine, at, grids, work)? {
+                    match read_at(me, my_own, at, grids, work)? {
                         Reading::Number(own) if own > 0.75 => {}
                         _ => continue,
                     }
@@ -2978,10 +3060,11 @@ fn by_nesting(
         listed: None,
         dense: false,
     };
-    // The shells a ray up from a corner of shell `me` meets, whose bounds hold its, after
-    // `last`, smallest first; `None` where more than [`Views::FEW`] facets lie by the ray. A
-    // shell `me` lies inside holds that corner, so the ray leaves it through a facet over the
-    // corner: one whose shadow's bounds hold the corner's, with a corner no lower. So a shell
+    // The shells a ray from a corner of shell `me` meets, whose bounds hold its, after
+    // `last`, smallest first; `None` where more than [`Views::FEW`] facets lie by the ray
+    // along every axis. A shell `me` lies inside holds that corner, so the ray leaves it
+    // through a facet over the corner: one whose shadow's bounds hold the corner's, with a
+    // corner no lower. So a shell
     // with no such facet holds no corner of `me`, and is passed over, however its bounds lie
     // (a ring round `me`, its hole holding `me`, holds `me`'s bounds and not `me`).
     let crossed = |me: usize,
@@ -3009,13 +3092,42 @@ fn by_nesting(
                     owners.push(shell);
                 }
             }
-            let grid = FacetGrid::new(points, &facets, work, cancelled)?;
-            grids.all = Some((grid, facets, owners));
+            grids.all = Some((facets, owners));
         }
-        let Some((grid, facets, owners)) = grids.all.as_ref() else {
+        // The ray runs up the first axis (z, then x, then y) along which at most
+        // [`Views::FEW`] facets lie by it, as [`reading_over`] chooses for one shell: shells
+        // laid across z (rings round x) put the shadows of many over a ray up z, and few over
+        // one along their own axis (#26934). Each axis's grid is made the first time it is
+        // asked. Turning the axes keeps every facet's shadow and which side of it a point lies
+        // on, so a shell round the corner has a facet over it along every axis.
+        let mut chosen: Option<(Vec<usize>, usize)> = None;
+        for axis in 0..3usize {
+            grids.turn_for(points, axis, work, cancelled)?;
+            let corners = Views::along(&grids.turned, points, axis);
+            let Some(slot) = grids.all_grids.get_mut(axis) else {
+                continue;
+            };
+            if slot.is_none() {
+                let Some((facets, _)) = grids.all.as_ref() else {
+                    return Ok(None);
+                };
+                *slot = Some(FacetGrid::new(corners, facets, work, cancelled)?);
+            }
+            let Some(grid) = slot.as_ref() else {
+                continue;
+            };
+            let at = Views::turn(corner, axis);
+            if let Some(near) = grid.near([at[0], at[1]], Views::FEW, work, cancelled)? {
+                chosen = Some((near, axis));
+                break;
+            }
+        }
+        let Some((near, axis)) = chosen else {
             return Ok(None);
         };
-        let Some(near) = grid.near([corner[0], corner[1]], Views::FEW, work, cancelled)? else {
+        let corners = Views::along(&grids.turned, points, axis);
+        let up = Views::turn(corner, axis)[2];
+        let Some((facets, owners)) = grids.all.as_ref() else {
             return Ok(None);
         };
         let mut found: BTreeSet<(u64, usize)> = BTreeSet::new();
@@ -3026,8 +3138,8 @@ fn by_nesting(
             };
             let over = t
                 .iter()
-                .filter_map(|c| points.get(*c as usize))
-                .any(|q| q[2] >= corner[2]);
+                .filter_map(|c| corners.get(*c as usize))
+                .any(|q| q[2] >= up);
             let holds = bounds.get(*shell).is_some_and(|(l, h)| {
                 l.iter().zip(&lo).all(|(a, b)| a <= b) && h.iter().zip(&hi).all(|(a, b)| b <= a)
             });
@@ -3404,6 +3516,32 @@ impl ShellTree {
     }
 }
 
+/// Two points in a fixed total order: by x, then y, then z ([`f64::total_cmp`]).
+fn cmp_point(a: &V3, b: &V3) -> std::cmp::Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.total_cmp(y))
+        .find(|o| o.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// A facet's corners, sorted by [`cmp_point`]: the same whichever corner the facet starts at.
+/// A corner missing from `points` reads as the origin.
+fn corners_in_order(points: &[V3], t: Tri) -> [V3; 3] {
+    let mut c = t.map(|i| points.get(i as usize).copied().unwrap_or_default());
+    c.sort_by(cmp_point);
+    c
+}
+
+/// Two facets' sorted corners ([`corners_in_order`]) in a fixed total order.
+fn cmp_corners(a: &[V3; 3], b: &[V3; 3]) -> std::cmp::Ordering {
+    a.iter()
+        .zip(b)
+        .map(|(p, q)| cmp_point(p, q))
+        .find(|o| o.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
 /// A search of a [`ShellTree`] for the shells whose bounds hold `inner`, under way, smallest
 /// first: the nodes and shells still to look at, each by the size of the smallest shell it can
 /// give (its bounds' three extents summed), the smallest taken next.
@@ -3566,9 +3704,12 @@ struct Views {
     /// A grid of each shell's facets seen along each axis, by shell and axis (0 along z, 1
     /// along x, 2 along y).
     grids: HashMap<(usize, usize), FacetGrid>,
-    /// A grid of every shell's facets seen along z, with the facets and the shell of each,
-    /// made the first time a search for the shells round one gives many ([`Round`]).
-    all: Option<(FacetGrid, Vec<Tri>, Vec<usize>)>,
+    /// Every shell's facets, with the shell of each, gathered the first time a search for the
+    /// shells round one gives many ([`Round`]).
+    all: Option<(Vec<Tri>, Vec<usize>)>,
+    /// A grid of those facets seen along each axis (0 along z, 1 along x, 2 along y), made the
+    /// first time a ray along that axis is asked (#26934).
+    all_grids: [Option<FacetGrid>; 3],
 }
 
 impl Views {
@@ -3582,6 +3723,35 @@ impl Views {
             1 => [p[1], p[2], p[0]],
             2 => [p[2], p[0], p[1]],
             _ => p,
+        }
+    }
+
+    /// Makes the corners turned round for `axis` the first time they are needed, each
+    /// charged.
+    fn turn_for(
+        &mut self,
+        points: &[V3],
+        axis: usize,
+        work: &mut u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), RepairError> {
+        if let Some(turned) = axis.checked_sub(1).and_then(|k| self.turned.get_mut(k)) {
+            if turned.is_empty() {
+                for p in points {
+                    charge(work, 1, cancelled)?;
+                    turned.push(Views::turn(*p, axis));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The corners as a ray along `axis` sees them: `points` along z, else as turned round
+    /// ([`Views::turn_for`] made them).
+    fn along<'a>(turned: &'a [Vec<V3>; 2], points: &'a [V3], axis: usize) -> &'a [V3] {
+        match axis.checked_sub(1) {
+            Some(k) => turned.get(k).map_or(points, Vec::as_slice),
+            None => points,
         }
     }
 }
@@ -3606,18 +3776,8 @@ fn reading_over(
     let mut best: Option<(Vec<usize>, usize)> = None;
     for most in [Views::FEW, usize::MAX] {
         for axis in 0..3usize {
-            if let Some(turned) = axis.checked_sub(1).and_then(|k| views.turned.get_mut(k)) {
-                if turned.is_empty() {
-                    for p in points {
-                        charge(work, 1, cancelled)?;
-                        turned.push(Views::turn(*p, axis));
-                    }
-                }
-            }
-            let corners = match axis.checked_sub(1) {
-                Some(k) => views.turned.get(k).map_or(points, Vec::as_slice),
-                None => points,
-            };
+            views.turn_for(points, axis, work, cancelled)?;
+            let corners = Views::along(&views.turned, points, axis);
             if let std::collections::hash_map::Entry::Vacant(slot) =
                 views.grids.entry((shell, axis))
             {
@@ -3646,10 +3806,7 @@ fn reading_over(
     }
     let reading = match best {
         Some((listed, axis)) => {
-            let corners = match axis.checked_sub(1) {
-                Some(k) => views.turned.get(k).map_or(points, Vec::as_slice),
-                None => points,
-            };
+            let corners = Views::along(&views.turned, points, axis);
             let at = Views::turn(at, axis);
             ray_reading_over(corners, facets, &listed, at, work, cancelled)?
         }

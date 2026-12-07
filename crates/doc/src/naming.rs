@@ -19,7 +19,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::history_names::Names;
@@ -313,7 +313,7 @@ impl Drop for NameCell {
 pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
     EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, is_split_piece_match, legacy_name, locate_edge, locate_face,
-    locate_face_on_body, locate_one, locate_vertex,
+    locate_face_on_body, locate_one, locate_vertex, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 
@@ -766,6 +766,7 @@ pub(crate) fn inherited_edge_predecessor(b: &ModelBody, edge: usize) -> Option<(
         | FeatureKind::Cone { operation: Operation::Join, .. }
         | FeatureKind::Sphere { operation: Operation::Join, .. }
         | FeatureKind::Torus { operation: Operation::Join, .. }
+        | FeatureKind::Wedge { operation: Operation::Join, .. }
         | FeatureKind::Extrude { operation: Operation::Join, .. }
         | FeatureKind::Revolve { operation: Operation::Join, .. }
         | FeatureKind::Sweep { operation: Operation::Join, .. }
@@ -958,6 +959,7 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
             | FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Sphere { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Cone { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
@@ -2097,7 +2099,7 @@ mod tests {
         let ss = crate::SolvedSketch {
             feature: 1,
             name: "S".into(),
-            plane: solidcore_record::Plane::XY,
+            plane: cad_values::Plane::XY,
             sketch,
             report,
             profiles,
@@ -2210,8 +2212,8 @@ mod tests {
         let st = ModelState::default().with_bodies(vec![plate, pin]);
         assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()));
         let inputs = [
-            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a },
-            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b },
+            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a, issues: Vec::new() },
+            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b, issues: Vec::new() },
         ];
         let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
         let carried = carried_face_names(&st, &imp.bodies);

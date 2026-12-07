@@ -73,24 +73,30 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured, Reading, SilhouetteSide, Sphere};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::{Curve, Frame, Loop};
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::brep::{Curve, Frame, Loop};
 
 use super::coverage::{edge_makers, face_maker};
 use super::length_format::{LengthFormat, fractional_inches};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
-use crate::display_units::unit_scale;
+use crate::display_units::{NumberFormat, unit_scale};
+use crate::expr;
 use crate::format::MAX_REAL;
+use crate::tolerance::{
+    DimensionStyle, DimensionValue, DimensionWarning, Repeat, Role, Tolerance, TolerancePresentation, ToleranceText, format_dimension,
+    format_limits_pair,
+};
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
 use crate::appearance::face_index_at;
+pub use crate::model_ref::{Candidate, EdgeEnd, ModelEdge, ModelFace, ModelPoint, Reference, Status};
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, MAX_NAME_LEN, Rounds};
@@ -242,6 +248,10 @@ pub const MAX_SET_TARGETS: usize = 64;
 /// U+2300 isn't in the bundled fonts, so it would print as a missing glyph.
 pub(crate) const DIAMETER_SIGN: &str = "Ø";
 
+/// A tolerance or ISO 286 fit code on a single dimension (#26390): the one type sketch dimensions,
+/// model annotations and drawing dimensions share (RFC 0025, §4.3), saved as drawings always saved it.
+pub use solidcraft_sketch::DimensionTolerance;
+
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +271,9 @@ pub struct Dimension {
     /// Shown instead of the number, which is still worked out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_text: Option<String>,
+    /// Tolerance or ISO 286 fit code on this dimension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<DimensionTolerance>,
     /// What it last read (model millimetres, or radians for an angle), as of the last save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_good: Option<f64>,
@@ -377,82 +390,6 @@ pub struct Silhouette {
     pub side: SilhouetteSide,
 }
 
-/// An edge of a body, by its persistent name.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelEdge {
-    pub body: String,
-    /// The feature that made the body.
-    pub origin_feature: u64,
-    pub name: String,
-    /// The occurrences the body is placed through, from the top; empty for the design's own body.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub path: Vec<u64>,
-}
-
-/// A face of a body, by its persistent name, as [`ModelEdge`] names an edge.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelFace {
-    pub body: String,
-    /// The feature that made the body.
-    pub origin_feature: u64,
-    /// The face's persistent name.
-    pub name: String,
-    /// As [`ModelEdge::path`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub path: Vec<u64>,
-}
-
-/// One end of an edge, as it runs along its curve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EdgeEnd {
-    /// Where the edge starts.
-    Start,
-    /// Where the edge ends.
-    End,
-}
-
-/// A corner's `end_of_first` as saved: `start` or `end`, or `true` or `false` as the first
-/// version of it wrote, where `true` was the end the first edge runs to.
-fn end_of_first<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<EdgeEnd>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Saved {
-        End(EdgeEnd),
-        Runs(bool),
-    }
-    Ok(match Option::<Saved>::deserialize(d)? {
-        Some(Saved::End(end)) => Some(end),
-        Some(Saved::Runs(true)) => Some(EdgeEnd::End),
-        Some(Saved::Runs(false)) | None => None,
-    })
-}
-
-/// A point of a body: a corner, the end its named edges share, or with `centre` the centre of the
-/// circle or arc its one named edge is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelPoint {
-    pub body: String,
-    /// The feature that made the body.
-    pub origin_feature: u64,
-    /// The persistent names of the edges that meet there, or of the circle or arc.
-    pub edges: Vec<String>,
-    /// The centre of the circle or arc `edges` names, not a corner.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub centre: bool,
-    /// Of a corner whose named edges share more than one end (the two halves of a hole's rim,
-    /// whose vertices have no other edge): which end of the first named edge it is. Without it
-    /// such a corner reads ambiguous, as it did before it was saved.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_of_first")]
-    pub end_of_first: Option<EdgeEnd>,
-    /// As [`ModelEdge::path`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub path: Vec<u64>,
-}
-
 /// Where a dimension's text sits.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -530,6 +467,7 @@ impl Drawing {
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a chain shows its members' numbers, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
+                require(d.tolerance.is_none(), || "a chain shows its members' numbers, never a tolerance".into())?;
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
                 d.kind.set().map_or(Ok(()), |set| check_set_targets(set, targets.len()))?;
@@ -537,6 +475,7 @@ impl Drawing {
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a set shows each target's number, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
+                require(d.tolerance.is_none(), || "a set shows each target's number, never a tolerance".into())?;
             }
             DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } => check_face(face)?,
             DimensionKind::Silhouettes { a, b, direction } => {
@@ -565,6 +504,9 @@ impl Drawing {
         require(d.from_model.as_ref().is_none_or(name_fits), || {
             format!("the model dimension it shows is named in 1 to {MAX_MODEL_NAME_BYTES} bytes, without control characters")
         })?;
+        if let Some(tolerance) = &d.tolerance {
+            tolerance.validate(d.kind.is_angle()).map_err(DocError::Invalid)?;
+        }
         match &d.override_text {
             Some(text) => {
                 require(!text.is_empty() && text.len() <= MAX_TEXT_BYTES, || {
@@ -611,13 +553,13 @@ pub fn check_set_targets(set: SetKind, targets: usize) -> Result<()> {
 }
 
 /// An edge reference's rules (a balloon's edge keeps them too).
-pub(super) fn check_edge(edge: &ModelEdge) -> Result<()> {
+pub(crate) fn check_edge(edge: &ModelEdge) -> Result<()> {
     check_body(&edge.body, edge.origin_feature, &edge.path)?;
     check_edge_name(&edge.name)
 }
 
 /// A point reference's rules.
-pub(super) fn check_face(face: &ModelFace) -> Result<()> {
+pub(crate) fn check_face(face: &ModelFace) -> Result<()> {
     check_body(&face.body, face.origin_feature, &face.path)?;
     check_reference_name(&face.name)
 }
@@ -676,6 +618,17 @@ fn check_direction(direction: LinearDirection, reading: Reading) -> Result<()> {
     require(reading == Reading::Projected || direction == LinearDirection::Aligned, || "a true length is measured aligned".into())
 }
 
+/// Formatted tolerance runs ready for paper layout (`drawing_dimension_paper`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedTolerance {
+    /// Single-line suffix on the same baseline as the nominal (e.g. `±0.10` or `H7`).
+    Inline(String),
+    /// Unequal deviations stacked beside the nominal (upper above lower).
+    Stacked { before: String, upper: String, lower: String, after: String },
+    /// Upper and lower limits stacked in place of the nominal (upper above lower).
+    Limits { before: String, upper: String, lower: String, after: String },
+}
+
 /// A dimension as the model has it now ([`Document::resolve_dimensions`]): never saved.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
@@ -694,6 +647,10 @@ pub struct Resolved {
     /// What its number is, whenever it was measured, a chain's members aside: a sphere's says
     /// whether it is drawn as a diameter or a radius.
     pub label: Option<LabelKind>,
+    /// Structured tolerance layout when the dimension displays a tolerance or fit code.
+    pub tolerance: Option<ResolvedTolerance>,
+    /// Warnings about how the dimension reads (such as rounding moving the nominal outside tolerance).
+    pub warnings: Vec<String>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its
     /// order, each as it reads and its text: empty unless measured, and for other kinds. `measured`
     /// is then the chain's overall, or the set's farthest target.
@@ -716,75 +673,6 @@ pub struct Member {
     pub measured: Measured,
     /// Its number in the drawing's units with the chain's decimals.
     pub text: String,
-}
-
-/// Where a dimension, or a balloon's edge, stands with the model.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Status {
-    /// Measured.
-    Ok,
-    /// Measured, and showing the text given instead of its number.
-    Overridden,
-    /// A name finds several things, and none is chosen: at most [`MAX_CANDIDATES`] of them, in
-    /// the model's order.
-    Ambiguous(Vec<Candidate>),
-    /// A feature it depends on is suppressed or rolled back.
-    Suppressed,
-    /// A feature it depends on failed: why. It comes back when that feature works again.
-    Failed(String),
-    /// What it measures is gone: why, and at most [`MAX_CANDIDATES`] leads to what took its place,
-    /// offered and never taken.
-    Lost(String, Vec<Candidate>),
-    /// Found, but the view can't measure it so: why (such as an angle to a line the view sees
-    /// end-on).
-    Unmeasurable(String),
-}
-
-impl Status {
-    /// Lost, and why, with no leads: its body or occurrence is gone, or its edges no longer meet.
-    pub(crate) fn lost(why: impl Into<String>) -> Status {
-        Status::Lost(why.into(), Vec::new())
-    }
-}
-
-/// One of the things an ambiguous name finds, or a lead a lost one lists.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Candidate {
-    /// An edge of the body, by its index (as a `{body, index}` reference names it).
-    Edge { body: String, index: usize },
-    /// A point where the named edges meet, in the design's frame.
-    Corner(Vec3),
-    /// A face of the body, by its index (as a `{body, index}` face pick names it).
-    Face { body: String, index: usize },
-}
-
-/// One model reference a record keeps ([`DimensionKind::references`], a note's anchor's), for
-/// [`Document::finds_one`], its path and what it covers.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Reference<'a> {
-    Edge(&'a ModelEdge),
-    Point(&'a ModelPoint),
-    Face(&'a ModelFace),
-}
-
-impl<'a> Reference<'a> {
-    /// The occurrences its body is placed through, as [`ModelEdge::path`].
-    pub fn path(self) -> &'a [u64] {
-        match self {
-            Reference::Edge(edge) => &edge.path,
-            Reference::Point(point) => &point.path,
-            Reference::Face(face) => &face.path,
-        }
-    }
-
-    /// Its body's name, as its definition names it.
-    pub fn body(self) -> &'a str {
-        match self {
-            Reference::Edge(edge) => &edge.body,
-            Reference::Point(point) => &point.body,
-            Reference::Face(face) => &face.body,
-        }
-    }
 }
 
 /// How a command names an edge (or a face) to measure, before it is saved by name
@@ -850,7 +738,11 @@ impl Document {
         let not_straight = || DocError::Invalid(format!("edge {edge} of `{}` isn't straight: give a straight edge", b.name));
         // The model's edges are listed in the record's order, so the pick's index is the record's.
         let record = b.body.record();
-        let line = record.edges.get(edge).filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Line { .. })).ok_or_else(not_straight)?;
+        let line = record
+            .edges
+            .get(edge)
+            .filter(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. }))
+            .ok_or_else(not_straight)?;
         let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| Vec3::from(v.point));
         let [Some(start), Some(end)] = line.vertices.map(vertex) else { return Err(not_straight()) };
         let frame = self.body_frame_at(b, path)?;
@@ -1165,6 +1057,15 @@ impl Document {
         }
     }
 
+    /// The cylinder `face` lies on, as the view through `basis` shows it: its two silhouettes, and
+    /// which of them lie on the body's faces on that cylinder, as a `cylinder` or `silhouettes`
+    /// dimension reads them. A whole cylinder has both; a fillet's quarter round only one.
+    pub fn seen_cylinder(&self, model: &Model, face: &ModelFace, basis: &Plane) -> std::result::Result<SeenCylinder, Status> {
+        let on = Lookup::new(self, model).on_cylinder(face)?;
+        let way = measure::silhouette_side(basis, on.cylinder.axis).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+        Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.covers(way), on.covers(-way)] })
+    }
+
     /// Whether `reference` still finds on `model` (this design's) the one edge, corner or face it
     /// names, neither lost nor cut into pieces: a repair keeps such a reference, whatever else its
     /// dimension lost.
@@ -1175,11 +1076,21 @@ impl Document {
     /// The point `pick` names, as [`Document::edge_reference`] names an edge: a corner by the edges
     /// that meet there, a centre by its circle or arc. A point must be the end of 2 to
     /// [`MAX_VERTEX_EDGES`] edges of one body, edges given must meet at one point, and a centre's
-    /// edge must be a circle or an arc.
+    /// edge must be a circle or an arc. Every placed body counts. A view that hides one of them
+    /// uses [`Document::corner_reference_drawn`].
     pub fn corner_reference(&self, model: &Model, pick: &CornerPick, path: &[u64]) -> Result<ModelPoint> {
+        self.corner_reference_drawn(model, pick, path, |_| true)
+    }
+
+    /// As [`Document::corner_reference`], except a point is taken from the bodies `drawn` keeps
+    /// when any body meeting there is one of them. A body the view hides then doesn't make a
+    /// shared corner ambiguous (#25952). When none of the bodies there are drawn, they all stay,
+    /// so a corner only a hidden body has is still named and the view can say it doesn't draw
+    /// that part. Edges and a centre are named as they are given: the caller already chose the body.
+    pub fn corner_reference_drawn(&self, model: &Model, pick: &CornerPick, path: &[u64], drawn: impl Fn(&str) -> bool) -> Result<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edges) = match pick {
-            CornerPick::Point(p) => picker.corner_at(*p)?,
+            CornerPick::Point(p) => picker.corner_at(*p, &drawn)?,
             CornerPick::Edges(picks) => {
                 // One past the most a corner names, so the record's rule refuses the rest.
                 let picked = picks.iter().take(MAX_VERTEX_EDGES + 1).map(|e| picker.edge(e)).collect::<Result<Vec<_>>>()?;
@@ -1324,6 +1235,17 @@ struct OnSurface {
     /// The kernel's tolerance for faces on one surface of the body.
     tol: f64,
     exact: bool,
+}
+
+/// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeenCylinder {
+    pub cylinder: Cylinder,
+    /// The way from the axis to one of its two silhouettes on the view, a unit vector square to the
+    /// axis and to the view's normal; the other silhouette is the opposite way.
+    pub way: Vec3,
+    /// Whether the silhouette `way`, then the one opposite, lies on the body's faces on the cylinder.
+    pub on: [bool; 2],
 }
 
 /// The cylinder a face lies on as the model has it now ([`Lookup::on_cylinder`]).
@@ -1576,14 +1498,14 @@ impl<'a> Lookup<'a> {
         let length = |m: Measured| length_in_format(m.value, units, d.decimals, format);
         let number = measured.zip(label).map(|(m, kind)| reading_label_in(kind, m.value, units, d.decimals, format));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
+        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
         Resolved {
             status,
-            text: match &d.override_text {
-                Some(text) => Some(text_shown(text, number.as_deref())),
-                None => number.clone(),
-            },
+            text,
             number,
             label,
+            tolerance,
+            warnings,
             members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
             exact,
             points,
@@ -2363,6 +2285,182 @@ fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
     }
 }
 
+fn label_prefix(kind: LabelKind) -> &'static str {
+    match kind {
+        LabelKind::Length | LabelKind::Angle => "",
+        LabelKind::Radius => "R",
+        LabelKind::Diameter => DIAMETER_SIGN,
+        LabelKind::SphericalRadius => "SR",
+        LabelKind::SphericalDiameter => "SØ",
+    }
+}
+
+/// Whether `plus` and `minus` represent a symmetric ± tolerance (`plus == minus > 0`).
+fn is_symmetric(plus: f64, minus: f64) -> bool {
+    plus > 0.0 && (plus - minus).abs() <= 1e-12 * plus.abs().max(1.0)
+}
+
+/// The fewest decimal places in `0..=MAX_DECIMALS` needed to keep `display_val` within 1e-9 relative.
+fn needed_decimals(display_val: f64) -> u8 {
+    if !display_val.is_finite() {
+        return 0;
+    }
+    let abs = display_val.abs();
+    let tol = 1e-9 * abs.max(1.0);
+    for p in 0..=MAX_DECIMALS {
+        let factor = 10_f64.powi(i32::from(p));
+        let rounded = (abs * factor).round() / factor;
+        if (abs - rounded).abs() <= tol {
+            return p;
+        }
+    }
+    MAX_DECIMALS
+}
+
+/// Splits a valid `override_text` containing a single `{value}` token into `(before, after)`.
+fn split_single_value_template(text: &str) -> Option<(String, String)> {
+    let pieces = text_pieces(text).ok()?;
+    let pos = pieces.iter().position(|p| *p == TextPiece::Value)?;
+    if pieces[pos + 1..].contains(&TextPiece::Value) {
+        return None;
+    }
+    let collect = |slice: &[TextPiece]| -> String {
+        slice
+            .iter()
+            .filter_map(|p| match p {
+                TextPiece::Words(w) => Some(w.as_str()),
+                TextPiece::Value => None,
+            })
+            .collect()
+    };
+    Some((collect(&pieces[..pos]), collect(&pieces[pos + 1..])))
+}
+
+/// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings
+/// from `measured` and `label` in `units`.
+fn resolve_display(
+    d: &Dimension,
+    measured: Option<Measured>,
+    label: Option<LabelKind>,
+    number: Option<&str>,
+    units: &str,
+) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
+    let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
+    let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
+        return (plain_fallback(), None, Vec::new());
+    };
+    if d.override_text.as_deref().is_some_and(|t| !text_shows_value(t)) {
+        return (d.override_text.clone(), None, Vec::new());
+    }
+    let is_angle = kind == LabelKind::Angle;
+    let unit = if is_angle { "deg" } else { units };
+    let expr_kind = if is_angle { expr::Kind::Angle } else { expr::Kind::Length };
+    let display_scale = if is_angle { 180.0 / PI } else { unit_scale(units).0 };
+    let prefix = label_prefix(kind);
+    let suffix = if is_angle { "°" } else { "" };
+    let wrap_override = |core: &str| match d.override_text.as_deref() {
+        Some(tpl) => text_shown(tpl, Some(core)),
+        None => core.to_string(),
+    };
+    let mut warnings = Vec::new();
+    match tol {
+        DimensionTolerance::Fit { fit } => {
+            let core = format!("{num_str} {fit}");
+            (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
+        }
+        DimensionTolerance::PlusMinus { plus, minus } => {
+            let tol_decimals = d.decimals.max(needed_decimals(*plus * display_scale)).max(needed_decimals(*minus * display_scale)).min(MAX_DECIMALS);
+            let style = DimensionStyle {
+                unit: unit.into(),
+                number: NumberFormat::default(),
+                decimals: d.decimals,
+                tolerance_decimals: tol_decimals,
+                repeat: Repeat::Times,
+            };
+            let tol_enum = if is_symmetric(*plus, *minus) {
+                Tolerance::Symmetric { deviation: *plus }
+            } else {
+                Tolerance::Deviations { upper: *plus, lower: -*minus }
+            };
+            let value = DimensionValue {
+                nominal: m.value,
+                kind: expr_kind,
+                tolerance: tol_enum,
+                presentation: TolerancePresentation::Deviations,
+                role: Role::Normal,
+                indicator: None,
+                count: 1,
+                not_to_scale: false,
+            };
+            let Ok(formatted) = format_dimension(&value, &style) else {
+                return (plain_fallback(), None, warnings);
+            };
+            if formatted.warnings.contains(&DimensionWarning::RoundingOutsideTolerance) {
+                warnings.push("rounding the dimension value puts the unrounded measurement outside its tolerance".into());
+            }
+            match formatted.tolerance {
+                ToleranceText::Symmetric(sym) => {
+                    let sym = format!("{sym}{suffix}");
+                    let core = format!("{num_str} {sym}");
+                    (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(sym)), warnings)
+                }
+                ToleranceText::Stacked { upper, lower } => {
+                    let upper = if upper == "0" { upper } else { format!("{upper}{suffix}") };
+                    let lower = if lower == "0" { lower } else { format!("{lower}{suffix}") };
+                    let core = format!("{num_str} {upper}/{lower}");
+                    match d.override_text.as_deref() {
+                        Some(tpl) => match split_single_value_template(tpl) {
+                            Some((pre, post)) => (
+                                Some(format!("{pre}{core}{post}")),
+                                Some(ResolvedTolerance::Stacked { before: format!("{pre}{num_str}"), upper, lower, after: post }),
+                                warnings,
+                            ),
+                            None => (Some(text_shown(tpl, Some(&core))), None, warnings),
+                        },
+                        None => (
+                            Some(core),
+                            Some(ResolvedTolerance::Stacked { before: num_str.to_string(), upper, lower, after: String::new() }),
+                            warnings,
+                        ),
+                    }
+                }
+                _ => (plain_fallback(), None, warnings),
+            }
+        }
+        DimensionTolerance::Limits { upper, lower } => {
+            let tol_decimals = d.decimals.max(needed_decimals(*upper * display_scale)).max(needed_decimals(*lower * display_scale)).min(MAX_DECIMALS);
+            let style = DimensionStyle {
+                unit: unit.into(),
+                number: NumberFormat::default(),
+                decimals: d.decimals,
+                tolerance_decimals: tol_decimals,
+                repeat: Repeat::Times,
+            };
+            let Ok((upper_str, lower_str)) = format_limits_pair(*upper, *lower, expr_kind, &style) else {
+                return (plain_fallback(), None, warnings);
+            };
+            let upper_s = format!("{upper_str}{suffix}");
+            let lower_s = format!("{lower_str}{suffix}");
+            let core = format!("{prefix}{upper_s}/{prefix}{lower_s}");
+            match d.override_text.as_deref() {
+                Some(tpl) => match split_single_value_template(tpl) {
+                    Some((pre, post)) => (
+                        Some(format!("{pre}{core}{post}")),
+                        Some(ResolvedTolerance::Limits { before: format!("{pre}{prefix}"), upper: upper_s, lower: lower_s, after: post }),
+                        warnings,
+                    ),
+                    None => (Some(text_shown(tpl, Some(&core))), None, warnings),
+                },
+                None => (
+                    Some(core),
+                    Some(ResolvedTolerance::Limits { before: prefix.to_string(), upper: upper_s, lower: lower_s, after: String::new() }),
+                    warnings,
+                ),
+            }
+        }
+    }
+}
+
 /// Two faces' unit directions are one surface's past this cosine: a cylinder's axes, a cone's axes
 /// and, as the cosine of their difference, a cone's half-angles ([`Curved::same`]).
 const SAME_WAY: f64 = 1.0 - 1e-9;
@@ -2528,8 +2626,10 @@ impl<'a> Picker<'a> {
         }
     }
 
-    /// The corner at `p`: the body whose edges end there, and those edges.
-    fn corner_at(&mut self, p: Vec3) -> Result<(usize, Vec<usize>)> {
+    /// The corner at `p`: the body whose edges end there, and those edges. Bodies `drawn` turns
+    /// away are set aside when another body at `p` is drawn, so a corner two bodies share is the
+    /// one the view draws (#25952). When none of the bodies there are drawn, every body stays.
+    fn corner_at(&mut self, p: Vec3, drawn: impl Fn(&str) -> bool) -> Result<(usize, Vec<usize>)> {
         let mut found: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         for i in 0..self.state.bodies.len() {
             if self.placed(i).is_none() {
@@ -2548,6 +2648,12 @@ impl<'a> Picker<'a> {
             found.retain(|(_, _, exact)| *exact);
         }
         let mut found: Vec<(usize, Vec<usize>)> = found.into_iter().map(|(i, edges, _)| (i, edges)).collect();
+        // After the exact corner has won: a body the view does not draw does not make that corner
+        // ambiguous. If the view draws none of them, they all stay, and the caller names the hidden one.
+        let shown: Vec<_> = found.iter().filter(|(i, _)| self.state.bodies.get(*i).is_some_and(|b| drawn(&b.name))).cloned().collect();
+        if !shown.is_empty() {
+            found = shown;
+        }
         let corner = at(&EdgePick::Point(p));
         match found.pop() {
             Some(_) if !found.is_empty() => Err(DocError::Invalid(format!("{corner} is a corner of more than one body: give its edges"))),

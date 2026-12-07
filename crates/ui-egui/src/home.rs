@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use solidcraft_engine::Session;
+use solidcraft_engine::io::vfs::same_path_text;
 
 use crate::SolveApp;
 use crate::start_page;
@@ -144,7 +145,9 @@ impl HomeState {
         // Opened or saved just now, so reachable: the Mac App Store build keeps a bookmark to
         // reopen it after a relaunch (#26091). A no-op in every other build.
         solidcraft_bookmarks::remember(std::path::Path::new(path));
-        self.recent.retain(|p| p != path);
+        // The same file spelt another way (`D:/a.sc` and `D:\a.sc` on Windows) is one entry (#27583).
+        // Text only: the list is kept on the window thread, and a recent design may be on a slow share.
+        self.recent.retain(|p| !same_path_text(p, path));
         self.recent.insert(0, path.to_string());
         self.recent.truncate(MAX_RECENT);
         self.opened_at.insert(path.to_string(), web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
@@ -156,7 +159,7 @@ impl HomeState {
         #[cfg(not(target_arch = "wasm32"))]
         self.present_asked.remove(path);
         // Opening or saving a design undoes an earlier removal from the list.
-        self.forgotten.remove(path);
+        self.forgotten.retain(|p| !same_path_text(p, path));
         // A fresh open or save earns another attempt at the picture.
         self.failed.remove(path);
     }
@@ -165,8 +168,8 @@ impl HomeState {
     /// rebuilds the list from its stored designs (the web build) does not add it back.
     pub fn forget(&mut self, path: &str) {
         solidcraft_bookmarks::forget(std::path::Path::new(path));
-        self.recent.retain(|p| p != path);
-        self.opened_at.remove(path);
+        self.recent.retain(|p| !same_path_text(p, path));
+        self.opened_at.retain(|p, _| !same_path_text(p, path));
         self.thumbs.remove(path);
         self.signed.remove(path);
         *self.generation.entry(path.to_string()).or_default() += 1;
@@ -1941,6 +1944,39 @@ mod tests {
         app.load_prefs(&serde_json::json!({ "recent": listed }).to_string());
         assert_eq!(app.home.recent[..3], ["/d/a.sc", "/d/b.sc", "/d/0.sc"]);
         assert_eq!(app.home.recent.len(), MAX_RECENT);
+    }
+
+    /// One file spelt two ways is one entry (#27583): saving it again moves its entry to the top,
+    /// removing it removes both spellings, and saved preferences that hold both show it once.
+    /// Redundant separators and `.` count on every desktop; `/` against `\` and the drive
+    /// letter's case count on Windows only, where they name the same file.
+    #[test]
+    fn one_design_spelt_two_ways_is_listed_once() {
+        let spellings: Vec<(&str, &str)> = if cfg!(windows) {
+            vec![(r"D:\d\a.sc", "D:/d/a.sc"), (r"D:\d\a.sc", r"d:\d\a.sc"), (r"D:\d\a.sc", r"D:\d\.\a.sc")]
+        } else {
+            vec![("/d/a.sc", "/d/./a.sc"), ("/d/a.sc", "/d//a.sc")]
+        };
+        for (one, other) in spellings {
+            let mut h = HomeState::default();
+            h.add_recent(one);
+            h.add_recent("/d/b.sc");
+            h.add_recent(other);
+            assert_eq!(h.recent, [other, "/d/b.sc"], "{one} and {other}");
+            assert_eq!(h.opened_at.len(), 2, "{one} and {other}");
+            h.forget(one);
+            assert_eq!(h.recent, ["/d/b.sc"], "{one} and {other}");
+            assert!(h.opened_at.keys().all(|p| p == "/d/b.sc"), "{one} and {other}");
+
+            let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            app.load_prefs(&serde_json::json!({ "recent": [one, "/d/b.sc", other] }).to_string());
+            assert_eq!(app.home.recent, [one, "/d/b.sc"], "{one} and {other}");
+        }
+        // Different files stay apart, and case beyond the drive letter is never folded.
+        assert!(!same_path_text("/d/a.sc", "/d/b.sc"));
+        assert!(!same_path_text("/d/A.sc", "/d/a.sc"));
+        #[cfg(not(windows))]
+        assert!(!same_path_text("/d/a\\b.sc", "/d/a/b.sc"), "a backslash is part of a Unix file name");
     }
 
     /// Samples build in the background and make a picture; picking one opens its design.
