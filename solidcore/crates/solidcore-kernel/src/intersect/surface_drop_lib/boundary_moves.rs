@@ -285,6 +285,14 @@ impl MoveBound {
         })
     }
 
+    /// For an offset, the domain of the net its bound reads (its base's, or its extension's):
+    /// [`MoveBound::speed_over`] proves nothing over a box past it. `None` for a B-spline
+    /// surface, whose bound reads its own net wherever it is asked.
+    #[must_use]
+    pub fn offset_domain(&self) -> Option<Extent2d> {
+        self.offset.as_ref().map(|(_, d)| *d)
+    }
+
     /// Upper bounds of `|S_u|` and `|S_v|` over the box `[u0, u1] x [v0, v1]` (rounding
     /// included), or `None` where they are not proved ([`MoveBound::lipschitz`]'s cases: a box
     /// outside an offset's net, or holding a C0 knot of it, or weights or `|N|` not proved

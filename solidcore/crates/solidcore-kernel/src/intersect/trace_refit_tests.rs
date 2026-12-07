@@ -345,3 +345,37 @@ fn a_trace_past_an_offsets_base_is_bounded_on_its_extension() {
         assert!(gap <= fit.bounds[0], "at {t}: {gap} > {}", fit.bounds[0]);
     }
 }
+
+/// An offset with no extension reads its base's net only: a trace starting on the base's edge
+/// `u = 0` is refitted with its span boxes and its fit inside the base's domain (a closed loft's
+/// offset wraps at its seam rather than extending: the boxes the growth carries past the seam are
+/// cut back to the base), or left as it is.
+#[test]
+fn an_offsets_trace_on_its_bases_edge_stays_on_the_base() {
+    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::vector2d::Point2;
+    use crate::surface::offset_surface::OffsetSurface;
+    let k = Kernel::default();
+    let s = Surface::from(OffsetSurface::new(&k, 0.5, saddle(), true, SS_NONE).unwrap());
+    let (ts, _, c2) = trace_of(from_the_edge);
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &s)], 1e-4, 1e-3).unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    let (f2, s2) = (nl(&fit.curves[0]), nl(&c2));
+    for q in f2.cpts() {
+        assert!(
+            (0.0..=1.0).contains(&q.x) && (0.0..=1.0).contains(&q.y),
+            "{q:?}"
+        );
+    }
+    let mut samples: Vec<f64> = (0..=1000).map(|i| f64::from(i) / 1000.0).collect();
+    samples.extend(ts.iter().copied());
+    for t in samples {
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let pa = s.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+        let pb = s.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+        assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
+    }
+}

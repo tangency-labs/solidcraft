@@ -66,6 +66,7 @@
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::vector2d::Point2;
 use crate::intersect::surface_drop_lib::boundary_moves::MoveBound;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -349,7 +350,27 @@ fn uv_budget(
     // an offset that evaluates past its base's domain on the extension it holds: the
     // extension's bound there (module docs)
     let extension = MoveBound::of_offset_extension(k, s);
-    let domain = s.natural_uv_domain_with_nurb(k)?;
+    // the domain both curves must stay in: the surface's own, and for an offset that holds no
+    // extension (or wraps or clamps past its base, a periodic or singular one) only the part of
+    // it on its base's net, where its bound reads (a closed loft's offset: its seam at u = 0 = 1)
+    let natural = s.natural_uv_domain_with_nurb(k)?;
+    let domain = match (speed.offset_domain(), &extension) {
+        (Some(base), None) => {
+            let (u0, u1) = (
+                natural.u_min().max(base.u_min()),
+                natural.u_max().min(base.u_max()),
+            );
+            let (v0, v1) = (
+                natural.v_min().max(base.v_min()),
+                natural.v_max().min(base.v_max()),
+            );
+            if !(u0 <= u1 && v0 <= v1) {
+                return Ok(Err(TraceSkip::OffDomain { member }));
+            }
+            Extent2d::from_points(Point2::new(u0, v0), Point2::new(u1, v1))
+        }
+        _ => natural,
+    };
     if !inside(c, &domain) {
         return Ok(Err(TraceSkip::OffDomain { member }));
     }
