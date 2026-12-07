@@ -3459,6 +3459,10 @@ pub enum FeatureKind {
         /// is. Designs saved before To Next carry none.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         to_next: bool,
+        /// Sweep each run of spans of one spline or ellipse as one wall, as Extrude's solid walls
+        /// are. Designs saved before keep a wall per span, so their stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.
@@ -6538,6 +6542,12 @@ pub struct Document {
     /// (`format/pending/certify-geometry.rs`); written only when on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub certify_geometry: bool,
+    /// The kernel route the design was last saved on, when it was not all solidcore
+    /// ([`crate::kernel_stamp`], `format/pending/design-kernel-route.rs`): left out otherwise, so
+    /// the designs built on solidcore keep their bytes. Opening it on another route says what
+    /// differs; nothing reads it to build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<crate::kernel_stamp::DesignKernel>,
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
@@ -7046,6 +7056,7 @@ impl Document {
             name: name.into(),
             units: default_units(),
             certify_geometry: false,
+            kernel: None,
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),

@@ -87,7 +87,7 @@ pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: 
 }
 
 /// The degree of a free-form segment (a conic or a Bézier), none for a line or an arc.
-fn free_form_degree(s: &Seg2) -> Option<u8> {
+pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
     match *s {
         Seg2::Conic { .. } => Some(2),
         Seg2::Cubic { .. } => Some(3),

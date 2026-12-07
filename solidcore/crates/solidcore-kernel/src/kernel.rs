@@ -638,7 +638,7 @@ impl WorkCounters {
 
     /// Procedural blends recertified as a record's faces got their definitions back
     /// (`surface::procedural_blend::convert::definition_surface`): each certificate that
-    /// ran, not each blend [`Kernel::recertify_memo`] answered. Not the fork's (a test's
+    /// ran, not each blend [`Kernel::certificates`] answered. Not the fork's (a test's
     /// witness that an unchanged blend is certified once, #17640).
     #[must_use]
     pub fn blends_recertified(&self) -> u64 {
@@ -1764,14 +1764,16 @@ pub struct Kernel {
     /// ([`crate::geom::check_memo::CheckMemo`]), on with [`Kernel::memoize_curve_caches`]. A [`RefCell`]: it is never borrowed across a
     /// computation, and a hit returns what working it out again returns.
     pub check_memo: RefCell<crate::geom::check_memo::CheckMemo>,
-    /// Not upstream: the memo of the procedural blends this kernel recertified as it gave a
-    /// record's faces their definitions back
-    /// ([`crate::surface::procedural_blend::convert::RecertifyMemo`]), on with
-    /// [`Kernel::memoize_curve_caches`]. Shared through an [`Arc`] (a kernel a boolean
-    /// copies for its workers keeps the certificates the parent finished: a hit returns
-    /// what recertifying the same blend again returns, so sharing it changes no answer),
-    /// and a [`Mutex`], as the copies run on their own threads.
-    pub recertify_memo: Arc<Mutex<crate::surface::procedural_blend::convert::RecertifyMemo>>,
+    /// Not upstream (check-once): the kernel's certificates, one store for every proof whose
+    /// answer is a fact about content ([`crate::geom::certificates`]): a blend or offset face's
+    /// record recertified, an offset net's distance from its offset. Each answer is kept by the
+    /// digest of everything its proof reads, so the proof runs once and the record's writer, its
+    /// reader and the next operation read the answer. On with [`Kernel::memoize_curve_caches`].
+    /// Shared through an [`Arc`] (a kernel a boolean copies for its workers keeps the
+    /// certificates the parent finished: a hit returns what proving the same numbers again
+    /// returns, so sharing it changes no answer), and a [`Mutex`], as the copies run on their
+    /// own threads.
+    pub certificates: crate::geom::certificates::SharedCertificates,
     /// Not upstream: the fork's `thread_local` count of open blend operation scopes
     /// (`t_lOperationScopes`; [`crate::blend::fillet_section::section::OperationScope`]).
     /// Shared, so that a scope can outlive a borrow of the kernel (a fillet session holds
@@ -1847,8 +1849,8 @@ impl Default for Kernel {
 }
 
 /// Not upstream: the memos whose entries are facts about content, true on any kernel, so
-/// that kernels may share them: the procedural blends recertified
-/// ([`Kernel::recertify_memo`]), the loop area signs certified
+/// that kernels may share them: the certificates
+/// ([`Kernel::certificates`]), the loop area signs certified
 /// ([`crate::mass::loop_area::LoopAreaMemo`]), the neighbourhoods a check found clean
 /// ([`crate::geom::check_memo`]), and of [`Caches`] the curves' property analyses, the trim
 /// gap bounds and the edge/face fit gaps. Each entry is keyed by every bit of what its answer
@@ -1861,7 +1863,7 @@ impl Default for Kernel {
 /// stations a blend solved last) stays its own.
 #[derive(Debug, Default)]
 pub struct SharedMemos {
-    recertify: Arc<Mutex<crate::surface::procedural_blend::convert::RecertifyMemo>>,
+    certificates: crate::geom::certificates::SharedCertificates,
     loop_area: crate::mass::loop_area::LoopAreaMemo,
     check_clean: crate::geom::check_memo::CleanDigests,
     curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
@@ -1875,7 +1877,7 @@ impl Clone for SharedMemos {
     /// The same memos: what a kernel holding either works out, both answer.
     fn clone(&self) -> Self {
         SharedMemos {
-            recertify: Arc::clone(&self.recertify),
+            certificates: Arc::clone(&self.certificates),
             loop_area: self.loop_area.shared(),
             check_clean: Arc::clone(&self.check_clean),
             curve_analysis: Arc::clone(&self.curve_analysis),
@@ -1893,7 +1895,7 @@ impl Kernel {
     #[must_use]
     pub fn shared_memos(&self) -> SharedMemos {
         SharedMemos {
-            recertify: Arc::clone(&self.recertify_memo),
+            certificates: Arc::clone(&self.certificates),
             loop_area: self.loop_area_memo.borrow().shared(),
             check_clean: self.check_memo.borrow().clean_digests(),
             curve_analysis: Arc::clone(&self.caches.curve_analysis),
@@ -1907,7 +1909,7 @@ impl Kernel {
     /// Reads and keeps the entries of `memos` from now on, in place of this kernel's own
     /// ([`SharedMemos`]). Its per-call state is untouched.
     pub fn share_memos(&mut self, memos: &SharedMemos) {
-        self.recertify_memo = Arc::clone(&memos.recertify);
+        self.certificates = Arc::clone(&memos.certificates);
         *self.loop_area_memo.get_mut() = memos.loop_area.shared();
         self.check_memo.get_mut().share_clean(&memos.check_clean);
         self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
@@ -1976,7 +1978,7 @@ impl Kernel {
             )),
             // (shared with the parent: a hit returns what recertifying the same blend again
             // returns, so the certificates the parent finished serve the copy's workers too)
-            recertify_memo: Arc::clone(&k.recertify_memo),
+            certificates: Arc::clone(&k.certificates),
             // (inside the caller's operation: a scope opened on the copy keeps its memo)
             blend_operation_scopes: Arc::new(core::sync::atomic::AtomicU32::new(
                 k.blend_operation_scopes.load(Ordering::Relaxed),
@@ -2052,7 +2054,7 @@ impl Kernel {
             blend_w_memo: RefCell::default(),
             loop_area_memo: RefCell::default(),
             check_memo: RefCell::default(),
-            recertify_memo: Arc::default(),
+            certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             blend_face_log: None,

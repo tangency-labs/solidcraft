@@ -289,6 +289,7 @@ pub use body::SurfaceKind;
 pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
+pub use body::open_stretches_among;
 pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
@@ -339,8 +340,13 @@ pub use continuity::SeamVerdict;
 pub use continuity::SeamWorst;
 pub use continuity::pick_edges;
 pub use continuity::seam_diagnostics;
+pub use continuity_order::Builds;
+pub use continuity_order::BuiltBy;
 pub use continuity_order::Construction;
 pub use continuity_order::Continuity;
+pub use continuity_order::ContinuityLevels;
+pub use continuity_order::continuity_levels;
+pub use continuity_order::solidcore_levels;
 pub use corner_g2::CURVATURE_SHARE;
 pub use corner_g2::DEFAULT_SETBACK_FACTOR;
 pub use curvature_comb::CombTooth;
@@ -439,6 +445,7 @@ pub use measure::levels_along;
 pub use measure::levels_along_direction;
 pub use measure::line_meets_box;
 pub use measure::measure;
+pub use measure::measure_inertia;
 pub use measure::measure_many;
 pub use measure::measure_mass;
 pub use measure::measure_mass_many;
@@ -525,7 +532,6 @@ pub use route::chamfer;
 pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
-pub use route::curves;
 pub use route::cylinder;
 pub use route::draft;
 pub use route::extrude;
@@ -553,8 +559,6 @@ pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
 pub use route::offset_faces;
-pub use route::points;
-pub use route::projection;
 pub use route::query;
 pub use route::revolve;
 pub use route::revolve_joining_arcs;
@@ -585,7 +589,7 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
@@ -731,7 +735,7 @@ pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
-pub use surface_kind::walls_square_to;
+pub use surface_kind::walls_draft_to;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
@@ -754,6 +758,7 @@ pub use surfaces::copy_faces;
 pub use surfaces::extend;
 pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
+pub use surfaces::extrude_sheet_whole_curves;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
@@ -844,13 +849,14 @@ pub enum KernelError {
     CoordinateCeiling,
     #[error("the operation failed: {0}")]
     Failed(String),
-    /// A call of the solidcore wrapper that failed, with the wrapper's error kept whole: `call`
-    /// names the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note`
-    /// is what a caller said after it (the tangent chain a blend cannot end at, a hint), empty
-    /// where none did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so
-    /// a caller reads the cause from `error` and never from the words.
+    /// A call of the solidcore wrapper that failed, with the wrapper's error kept as the
+    /// interface's data ([`call_error`]: its words and the status it stands for): `call` names
+    /// the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note` is what
+    /// a caller said after it (the tangent chain a blend cannot end at, a hint), empty where none
+    /// did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so a caller
+    /// reads the cause from `error`'s status and never from the words.
     #[error("the operation failed: {}", wrapper_words(.call, .error, .note))]
-    Wrapper { call: String, error: Box<solidcraft_smlib::Error>, note: String },
+    Wrapper { call: String, error: solidcraft_kernel_api::CallError, note: String },
     /// A blend or other size too large for the geometry around it (a smaller size may work);
     /// shown like any feature that isn't supported yet.
     #[error("the operation failed: not supported yet: {0}")]
@@ -882,6 +888,11 @@ pub enum KernelError {
     /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
     #[error("invalid input: {0}")]
     Datum(solidcore_ops::datum::DatumRefusal),
+    /// An operation the route sends to another kernel (`kernel`) that it did not make (`why`:
+    /// it does not take it, failed, or an operand is not its body), refused because the run
+    /// asks for no fallback to solidcore (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`, a measurement).
+    #[error("the operation failed: {op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore")]
+    Refused { op: String, kernel: String, why: String },
 }
 
 /// The words of [`KernelError::WallFolds`] after "invalid input: ". A largest wall that rounds
@@ -902,8 +913,25 @@ pub(crate) fn fold_words(op: &str, largest: &Option<f64>, at: &Option<[f64; 3]>)
     }
 }
 
+/// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
+/// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
+/// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
+/// carries; `None` where it names none.
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
+    use solidcore_ops::Error as Ops;
+    use solidcraft_smlib::Error as SmError;
+    let status = match error {
+        SmError::Status(s)
+        | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
+        | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+        _ => None,
+    };
+    solidcraft_kernel_api::CallError { words: error.to_string(), status }
+}
+
 /// The words of [`KernelError::Wrapper`] after "the operation failed: ".
-pub(crate) fn wrapper_words(call: &str, error: &solidcraft_smlib::Error, note: &str) -> String {
+pub(crate) fn wrapper_words(call: &str, error: &solidcraft_kernel_api::CallError, note: &str) -> String {
     format!("{call}: {error}{note}")
 }
 
@@ -916,6 +944,13 @@ const BREP_COORDINATE_CEILING: &str = "non-finite or excessive coordinate";
 pub const MAX_LOFT_RAILS: usize = 16;
 
 /// The mesher's error as the kernel's: the same words.
+/// An order the kernels do not build (`Continuity::built_by`) is invalid input.
+impl From<solidcraft_kernel_api::NotBuilt> for KernelError {
+    fn from(e: solidcraft_kernel_api::NotBuilt) -> Self {
+        KernelError::Invalid(e.0)
+    }
+}
+
 impl From<solidcore_tess::TessError> for KernelError {
     fn from(e: solidcore_tess::TessError) -> KernelError {
         match e {
@@ -980,7 +1015,7 @@ impl KernelError {
     pub(crate) fn smlib(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
         match (e.panic(), e.wrapper()) {
             (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
-            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: Box::new(error.clone()), note: String::new() },
+            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: call_error(error), note: String::new() },
             (None, None) => KernelError::Failed(format!("{context}: {e}")),
         }
     }
@@ -1008,20 +1043,11 @@ impl KernelError {
     }
 
     /// The status a failed call of the solidcore wrapper ([`KernelError::Wrapper`]) stands for,
-    /// read from its error's fields: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-    /// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
-    /// carries. `None` for a wrapper error that names none, and for every other error.
-    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+    /// as [`call_error`] read it from the wrapper's error. `None` for a wrapper error that names
+    /// none, and for every other error.
     pub fn wrapper_status(&self) -> Option<i32> {
-        use solidcore_ops::Error as Ops;
-        use solidcraft_smlib::Error as SmError;
         let KernelError::Wrapper { error, .. } = self else { return None };
-        match &**error {
-            SmError::Status(s)
-            | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
-            | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
-            _ => None,
-        }
+        error.status
     }
 
     /// The largest fitting size in mm named by a [`KernelError::TooLarge`] refusal, if any.
@@ -1212,10 +1238,16 @@ pub fn kernel_route() -> KernelRoute {
     if backend != "solidcore" {
         versions.insert(backend.to_owned(), built_in);
     }
+    let routed = solidcraft_kernel_api::asked::route();
     let route = match route::held_kernel::registered() {
         Some((name, version)) => {
             versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
-            format!("{} first, {backend} the rest", name.0)
+            // The route in words (which operations go where), its rest on this backend.
+            let words = if routed.is_all_solidcore() { format!("{} first, solidcore the rest", name.0) } else { routed.words() };
+            match words.strip_suffix("solidcore the rest") {
+                Some(head) => format!("{head}{backend} the rest"),
+                None => words,
+            }
         }
         None if backend == "solidcore" => "all solidcore".to_owned(),
         // The loopback holds every body; Open CASCADE takes only the operations it supports.
@@ -1223,6 +1255,25 @@ pub fn kernel_route() -> KernelRoute {
         None => format!("{backend} first, solidcore the rest"),
     };
     KernelRoute { route, versions }
+}
+
+/// The route this process runs, as a design records it (`docs/design/kernel-layer.md` §5): each
+/// operation not on solidcore by name, `*` for the kernel asked first for the rest
+/// ([`solidcraft_kernel_api::route::Route::spelling`]). Empty on the all-solidcore route, so a
+/// design built on it records nothing; a backend the router runs itself (the loopback, Open
+/// CASCADE) is `*` then.
+pub fn route_spelling() -> std::collections::BTreeMap<String, String> {
+    let spelling = solidcraft_kernel_api::asked::route().spelling();
+    match active_backend() {
+        backend if spelling.is_empty() && backend != "solidcore" => std::collections::BTreeMap::from([("*".to_owned(), backend.to_owned())]),
+        _ => spelling,
+    }
+}
+
+/// A route a design records ([`route_spelling`]) in words, for what a report says: `all
+/// solidcore` for an empty one.
+pub fn route_spelling_words(spelling: &std::collections::BTreeMap<String, String>) -> String {
+    solidcraft_kernel_api::route::Route::from_spelling(spelling).0.words()
 }
 
 /// The backend whose persistent geometry caches can be trusted. An experimental

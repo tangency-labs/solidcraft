@@ -251,6 +251,37 @@ pub fn install_kernel() -> Option<&'static str> {
     solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
 }
 
+/// The CLI's leading `--kernel NAME`, `--kernel-route SPEC` and `--kernel-fallback
+/// solidcore|refuse` (before the command), taken out of `args`: the kernel asked first, the
+/// route and what happens to an operation the routed kernel does not make, over
+/// `SOLIDCRAFT_KERNEL`, `SOLIDCRAFT_KERNEL_ROUTE` and `SOLIDCRAFT_KERNEL_FALLBACK`
+/// (`docs/design/kernel-layer.md` §8). A command's own `--kernel` (the rig's) comes after the
+/// command and is left alone.
+fn kernel_flags(args: &mut Vec<String>) -> Result<KernelFlags, String> {
+    let mut flags = KernelFlags::default();
+    while let Some(flag) = args.first().filter(|a| matches!(a.as_str(), "--kernel" | "--kernel-route" | "--kernel-fallback")).cloned() {
+        let Some(value) = args.get(1).cloned() else { return Err(format!("{flag} needs a value")) };
+        args.drain(..2);
+        match flag.as_str() {
+            "--kernel" => flags.kernel = Some(value),
+            "--kernel-route" => flags.route = Some(value),
+            _ => {
+                solidcraft_engine::kernel::held_kernel::fallback_of(&value).map_err(|e| format!("--kernel-fallback: {e}"))?;
+                flags.fallback = Some(value);
+            }
+        }
+    }
+    Ok(flags)
+}
+
+/// The CLI's leading kernel flags ([`kernel_flags`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct KernelFlags {
+    kernel: Option<String>,
+    route: Option<String>,
+    fallback: Option<String>,
+}
+
 /// After a run with another kernel registered: every fallback to solidcore it made, and the
 /// records of held bodies read, so no operation ran on solidcore unseen.
 fn report_kernel(kernel: &str) {
@@ -259,6 +290,15 @@ fn report_kernel(kernel: &str) {
     solidcraft_engine::note!("kernel {kernel}: {total} fallback(s) to solidcore");
     for (what, n) in &fallbacks {
         solidcraft_engine::note!("  {n:>6}  {what}");
+    }
+    for ((op, by), c) in solidcraft_engine::kernel::held_kernel::counts() {
+        solidcraft_engine::note!(
+            "  {op} on {by}: {} made, {} declined, {} failed, {} on operands not its own",
+            c.made,
+            c.declined,
+            c.failed,
+            c.not_held
+        );
     }
     let reads = solidcraft_engine::kernel::record_reads();
     solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
@@ -272,6 +312,13 @@ pub fn run() -> ExitCode {
         args.remove(0);
     }
     logger::init(&mut args);
+    let kernel_flags = match kernel_flags(&mut args) {
+        Ok(flags) => flags,
+        Err(e) => {
+            solidcraft_engine::note!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
     // Each design's work runs with its own "Certify geometry", as in the app; the kernel rig's
@@ -279,7 +326,12 @@ pub fn run() -> ExitCode {
     if args.first().map(String::as_str) != Some("kernel-cases") {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
-    let kernel = install_kernel();
+    let kernel = solidcraft_engine::kernel::held_kernel::install_with(
+        compiled_kernels(),
+        kernel_flags.kernel.as_deref(),
+        kernel_flags.route.as_deref(),
+        kernel_flags.fallback.as_deref(),
+    );
     // Designs that hold STEP files open from the converted imports this build kept (the rig's
     // cases read every file themselves).
     if args.first().map(String::as_str) != Some("kernel-cases") {
@@ -699,7 +751,9 @@ fn read_session(
         // the model and that decision come from one file.
         let (doc, saved) = solidcraft_engine::io::read_design_with_model(&bytes).map_err(|e| format!("{path}: {e}"))?;
         // `--profile` (or SOLIDCRAFT_PROFILE) records the evaluation, as before the model was taken.
-        let saved = if solidcraft_engine::profile::enabled() { None } else { saved };
+        // Asked of this command, not read off the process-wide profiler, which a kernel case
+        // running beside it switches on too.
+        let saved = if profiling::asked() { None } else { saved };
         for warning in
             solidcraft_engine::cmd::component_link_open_warning(&doc, path).into_iter().chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
         {
@@ -2412,6 +2466,26 @@ mod tests {
         read_session, skipped_body_lines,
     };
 
+    /// The leading `--kernel`, `--kernel-route` and `--kernel-fallback` are the CLI's; a
+    /// command's own come after it.
+    #[test]
+    fn the_leading_kernel_flags_are_the_clis() {
+        let mut args: Vec<String> =
+            ["--kernel-route", "fillet=probe", "--kernel", "alt", "--kernel-fallback", "refuse", "kernel-cases", "--kernel", "x"]
+                .map(String::from)
+                .to_vec();
+        let want = super::KernelFlags { kernel: Some("alt".to_owned()), route: Some("fillet=probe".to_owned()), fallback: Some("refuse".to_owned()) };
+        assert_eq!(super::kernel_flags(&mut args), Ok(want));
+        assert_eq!(args, ["kernel-cases", "--kernel", "x"]);
+        let mut none: Vec<String> = vec!["run".to_owned()];
+        assert_eq!(super::kernel_flags(&mut none), Ok(super::KernelFlags::default()));
+        assert!(super::kernel_flags(&mut vec!["--kernel".to_owned()]).is_err());
+        assert!(
+            super::kernel_flags(&mut ["--kernel-fallback", "never"].map(String::from).to_vec()).is_err(),
+            "a fallback it cannot read stops the run"
+        );
+    }
+
     /// A file removed when the test ends, failed or not.
     struct Temp(std::path::PathBuf);
 
@@ -2425,6 +2499,8 @@ mod tests {
     /// does, instead of evaluating its timeline again; the design is the one saved.
     #[test]
     fn a_design_saved_with_its_model_is_opened_without_evaluating() {
+        // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
+        let _profiler = super::kernel_cases::profiler_lock();
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-read-session-{}.solidcraft", std::process::id())));
         let mut built = Session::default();
         built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
@@ -2439,15 +2515,11 @@ mod tests {
             |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).sum::<f64>();
         assert_eq!(volume(&s).to_bits(), volume(&built).to_bits());
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
-        // `--profile` records the evaluation, so the timeline is evaluated as before.
-        struct Profiling;
-        impl Drop for Profiling {
-            fn drop(&mut self) {
-                solidcraft_engine::profile::set_enabled(false);
-            }
-        }
-        let _profiling = Profiling;
-        solidcraft_engine::profile::set_enabled(true);
+        // `--profile` records the evaluation, so the timeline is evaluated as before. Asked of
+        // the command, not read off the process-wide profiler: the kernel cases these tests run
+        // beside switch it on to count their own work, and a design opened meanwhile was
+        // evaluated (this test failed only with the whole library running).
+        let _asked = super::profiling::asked_for_test();
         let s = read_session(&path.0.to_string_lossy(), solidcraft_engine::schema::ParamCheck::Off, solidcraft_engine::kernel::Validation::default())
             .unwrap();
         assert!(s.model.last_recomputed > 0, "evaluated while profiling");
