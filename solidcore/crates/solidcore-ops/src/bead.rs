@@ -965,6 +965,7 @@ fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
                 at: None,
                 face: site.and_then(|s| s.face.and(s.at)).map(|p| [p.x, p.y, p.z]),
                 why: None,
+                builds: false,
             };
             return sized_on(k, b, edge.map(TargetEdge::id), too_large);
         }
