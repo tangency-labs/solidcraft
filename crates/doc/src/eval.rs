@@ -17275,6 +17275,19 @@ fn with_slivers(
     taken.then_some(tools)
 }
 
+/// Whether a loft end on the section drawn in sketch `sketch` meets the faces beside it the way
+/// its end continuity says (#20545): always, for a sketch that is not on a body's face; on a face
+/// (a face section's sketch, attached to it), when every face beside it is a straight wall square
+/// to it (`kernel::walls_square_to`), the walls the square end's prism runs along.
+fn loft_end_meets_its_face_walls(doc: &Document, st: &ModelState, sketch: u64) -> Result<bool> {
+    let Some(FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(anchor), .. }, .. }) = doc.feature(sketch).map(|f| &f.kind) else {
+        return Ok(true);
+    };
+    let Some(body) = doc.anchored_body(st, &anchor.target) else { return Ok(true) };
+    let (faces, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
+    Ok(faces.iter().all(|face| kernel::walls_square_to(&body.body, *face).unwrap_or(false)))
+}
+
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
 /// `to_body` is the bodies the To Object extents run to (an extrude: one per side), when found.
 #[allow(clippy::too_many_arguments)]
@@ -18658,6 +18671,22 @@ fn feature_tools_with_constructor(
                 }
                 secs.push((ss.plane, r.clone()));
                 sketches.push(ss);
+            }
+            // An end above g0 meets the straight extrusion of its section square to its plane
+            // (#20545). On a body's face, that is the faces beside it only where they are such
+            // walls; anywhere else it would crease against them, so it is refused (exact, or not
+            // offered).
+            for (end, g) in continuity.iter().enumerate() {
+                let at = if end == 0 { sections.first() } else { sections.last() };
+                if *g != kernel::Continuity::G0
+                    && let Some(sec) = at
+                    && !loft_end_meets_its_face_walls(doc, st, sec.sketch.0)?
+                {
+                    let which = if end == 0 { "first" } else { "last" };
+                    return Err(DocError::Invalid(format!(
+                        "not supported yet: the loft's {which} section is a face whose neighbouring faces are not straight walls square to it, so an end above g0 cannot follow them: set that end to g0"
+                    )));
+                }
             }
             // Its caps are the first and last sections, its sides named by the curves they run
             // between. The pieces of one drawn curve are one curve for the loft (#17014).

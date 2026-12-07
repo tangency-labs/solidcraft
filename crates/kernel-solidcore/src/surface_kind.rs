@@ -569,6 +569,67 @@ pub fn face_neighbours(b: &Body, face: usize) -> Vec<usize> {
     out
 }
 
+/// Whether every face beside the planar face `face` of `b` is a straight wall square to it: a
+/// plane square to it, a cylinder whose axis runs along its normal, or a spline that is a straight
+/// extrusion along its normal (each row of its net the first one moved along the normal, at the
+/// same weights). Those are the walls a loft end square to the face meets with G1, G2 and G3
+/// exactly (#20545): the end's prism is the wall itself. A drafted wall, a cone, a round or any
+/// other face is not. `None` when `face` is not a plane (or out of range, or of a mesh body).
+pub fn walls_square_to(b: &Body, face: usize) -> Option<bool> {
+    let Some(FaceSurface::Plane { normal, .. }) = face_surface(b, face) else { return None };
+    let n = normal.vec();
+    Some(face_neighbours(b, face).into_iter().all(|f| wall_along(b, f, n)))
+}
+
+/// The sine of the largest angle a wall may be off square and still count as square: the
+/// kernel's angular tolerance for parallel directions.
+const SQUARE_SINE: f64 = 1e-9;
+
+/// Whether face `face` of `b` is a straight wall along the unit direction `n`.
+fn wall_along(b: &Body, face: usize, n: Vec3) -> bool {
+    match face_surface(b, face) {
+        Some(FaceSurface::Plane { normal, .. }) => normal.vec().dot(n).abs() <= SQUARE_SINE,
+        Some(FaceSurface::Cylinder { axis, .. }) => axis.vec().cross(n).length() <= SQUARE_SINE,
+        Some(_) => false,
+        None => b.record().faces.get(face).is_some_and(|f| extruded_along(&f.surface, n)),
+    }
+}
+
+/// Whether the B-spline surface `s` is a straight extrusion along the unit direction `n`: along
+/// u or along v, every row of its net is the first row moved by one vector along `n`, with the
+/// same weights. Such a surface is C(v) + f(u) n (or with u and v the other way round).
+fn extruded_along(s: &Surface, n: Vec3) -> bool {
+    let net: Vec<Vec<[f64; 4]>> = match s {
+        Surface::Spline { points, .. } => points.iter().map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.clone(),
+        _ => return false,
+    };
+    let columns = net.first().map_or(0, Vec::len);
+    if net.len() < 2 || columns < 2 || net.iter().any(|row| row.len() != columns) {
+        return false;
+    }
+    let flipped: Vec<Vec<[f64; 4]>> = (0..columns).map(|j| net.iter().filter_map(|row| row.get(j).copied()).collect()).collect();
+    rows_moved_along(&net, n) || rows_moved_along(&flipped, n)
+}
+
+/// Whether every row of `net` (homogeneous points) is its first row moved by one vector along
+/// `n`, at the same weights, to a tolerance relative to the net's size.
+fn rows_moved_along(net: &[Vec<[f64; 4]>], n: Vec3) -> bool {
+    let point = |h: &[f64; 4]| (h[3] > 0.0 && h[3].is_finite()).then(|| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
+    let Some(first) = net.first() else { return false };
+    let Some(base) = first.iter().map(point).collect::<Option<Vec<Vec3>>>() else { return false };
+    let size = base.iter().map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs())).fold(1.0_f64, f64::max);
+    let tol = 1e-9 * size;
+    net.iter().skip(1).all(|row| {
+        let Some(moved) = row.iter().map(point).collect::<Option<Vec<Vec3>>>() else { return false };
+        let same_weights = row.iter().zip(first).all(|(a, b)| (a[3] - b[3]).abs() <= 1e-12 * b[3].abs().max(1.0));
+        let Some(d) = moved.first().zip(base.first()).map(|(a, b)| *a - *b) else { return false };
+        same_weights
+            && d.cross(n).length() <= tol
+            && moved.iter().zip(&base).all(|(a, b)| (*a - *b - d).length() <= tol)
+    })
+}
+
 /// The circle edge `edge` (in the order of [`Body::edges`] and the tessellated mesh's edges)
 /// lies on, if its curve is a circle or an arc of one: exactly from a circle record, and for any
 /// other curve when its points all lie on one circle (a circle held as a rational spline). `None`
