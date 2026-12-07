@@ -4543,7 +4543,7 @@ pub mod cam;
 
 #[path = "joints_placed.rs"]
 pub(crate) mod placed;
-pub use placed::{Inside, PlacedCopy, PlacedPose, both_datums, frame_snap};
+pub use placed::{Inside, PlacedCopy, PlacedPose, both_datums, frame_snap, occurrence_worlds};
 
 #[path = "joints_edge.rs"]
 pub(crate) mod edge;
