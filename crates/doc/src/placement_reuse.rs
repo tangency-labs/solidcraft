@@ -1061,6 +1061,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         annotations: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
+        // Review pictures: no feature reads them.
+        markup_images: _,
         // Display only: where a plugin's canvas is drawn shapes nothing.
         plugin_screens: _,
         // Container provenance is informational and cannot affect geometry.
@@ -1069,6 +1071,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         kernel: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
+        bend_notes: _,
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
         && *format == b.format
