@@ -96,10 +96,12 @@ pub(super) fn build(k: &mut Kernel, mesh: &TriMesh) -> std::result::Result<Brep,
     for (g, sides) in rims.iter().enumerate() {
         let &(normal, _) = planes.get(g).ok_or_else(|| invalid("missing facet plane"))?;
         let loops = face_loops(mesh, sides, &owner, normal)?;
-        let first = loops.first().and_then(|l| l.first()).copied().ok_or_else(|| invalid("empty facet boundary"))?;
+        let outer = loops.first().map_or(&[][..], Vec::as_slice);
+        let first = outer.first().copied().ok_or_else(|| invalid("empty facet boundary"))?;
         let frame = MeshPlane::from_normal(first, normal).ok_or_else(|| invalid("invalid facet plane"))?.frame();
-        let surface = native::plane_surface(&frame, &loops.iter().flatten().copied().collect::<Vec<_>>())?;
-        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let domain = native::plane_bounds(&frame, loops.iter().flatten().copied())?;
+        let support = solidcore_ops::faceted::plane_support_bounds(k, &frame, domain, outer, topology::ZONE, topology::COINCIDENT);
+        let surface = native::plane_surface(&frame, &support);
         polygons.push(loops.clone());
         let mut wires = Vec::new();
         for lp in loops {

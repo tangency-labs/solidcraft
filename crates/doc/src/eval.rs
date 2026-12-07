@@ -4971,6 +4971,19 @@ fn missing_sketches_digest(doc: &Document, f: &Feature, st: &ModelState) -> u64 
     if any { h.finish() } else { 0 }
 }
 
+/// What the kind of plane its sketch lies on adds to the keys of a hole at points of a sketch:
+/// a spot inside a body stays where the sketch puts it on a derived plane and moves back to the
+/// surface otherwise ([`hole_from_inside`]), and the sketch's key holds its solved plane and
+/// geometry, not which kind of plane that is. Nothing for a hole whose spots move back.
+fn hole_start_digest(doc: &Document, f: &Feature) -> u64 {
+    if hole_from_inside(doc, f) {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "hole starts at its sketch's plane".hash(&mut h);
+    h.finish()
+}
+
 impl EvalKey {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -4992,7 +5005,8 @@ impl EvalKey {
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
             ^ depth_digest(st)
-            ^ missing_sketches_digest(doc, f, st);
+            ^ missing_sketches_digest(doc, f, st)
+            ^ hole_start_digest(doc, f);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st);
         let read = f.reads(doc, vals, st).or_else(|| hole_reads(vals, f, st));
@@ -17045,6 +17059,21 @@ fn centered_extrude(
     named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), caps, cap_synonyms, thin })
 }
 
+/// The region `r` of `ss` swept along `segs`. With `whole_curves` each run of spans of one spline
+/// or ellipse (and of lines in one straight line) is one wall, as Extrude's walls are (#11687): a
+/// profile with a fit spline through five points made four walls of it, each joint an edge. A
+/// sweep saved before keeps a wall per segment, so its stored face names resolve.
+fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &kernel::SweepControl, whole_curves: bool) -> Result<Body> {
+    if !whole_curves {
+        return Ok(kernel::sweep_with(&ss.plane, r, segs, ctl)?);
+    }
+    let curves = crate::config::ExactSketchCurves::new(ss);
+    let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
+        curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
+    };
+    Ok(kernel::sweep_whole_sides(&ss.plane, r, segs, ctl, &one_curve)?)
+}
+
 /// [`centered_extrude`] with its faces named by `roles`: `region` extruded straight from `start`
 /// to `end` along `plane`'s normal.
 fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: crate::lineage::ProfileRoles<'_>) -> Result<Vec<Traced>> {
@@ -18796,10 +18825,27 @@ fn feature_tools_with_constructor(
             }
             // Its caps are the first and last sections, its sides named by the curves they run
             // between. The pieces of one drawn curve are one curve for the loft (#17014).
-            let body = if let Some(line) = centerline {
+            // One guide rail through the middle of every section, touching none of their
+            // outlines, cannot guide the loft: it is the loft's centerline, and the loft follows
+            // it as one (T-5169). A rail on the outlines stays a guide.
+            let rail_centerline = match (centerline, &rails[..]) {
+                (None, [only])
+                    if connectors.is_empty()
+                        && !crate::LoftEndLeave::any_set(leave)
+                        && *continuity == [kernel::Continuity::G0; 2]
+                        && secs.iter().all(|(_, r)| r.holes.is_empty()) =>
+                {
+                    let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
+                    let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
+                    let polylines = rail_polylines(doc, st, std::slice::from_ref(only), f.component, start)?;
+                    polylines.first().is_some_and(|rail| kernel::loft_rail_runs_through_middles(&outlines, rail)).then_some(only)
+                }
+                _ => None,
+            };
+            let body = if let Some(line) = centerline.as_ref().or(rail_centerline) {
                 // The loft follows the centerline between its sections like a sweep along its
                 // path (#20229). With guide rails too, and through sections with holes, it waits.
-                if !rails.is_empty() {
+                if rail_centerline.is_none() && !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
                 }
                 if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
@@ -18850,7 +18896,21 @@ fn feature_tools_with_constructor(
             };
             Ok(vec![roles.tool(body)])
         }
-        FeatureKind::Sweep { sketch, profiles, path_sketch, path, path_body, path_edges, orientation, twist, scale, rails, rail_fit, .. } => {
+        FeatureKind::Sweep {
+            sketch,
+            profiles,
+            path_sketch,
+            path,
+            path_body,
+            path_edges,
+            orientation,
+            twist,
+            scale,
+            rails,
+            rail_fit,
+            whole_curves,
+            ..
+        } => {
             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
@@ -18861,7 +18921,7 @@ fn feature_tools_with_constructor(
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
                 let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                return regions.iter().map(|r| Ok(tool(r, kernel::sweep_with(&ss.plane, r, &segs, &ctl)?))).collect();
+                return regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect();
             }
             // Each path curve in the sketch it is in, mapped into the feature's frame: the path
             // may join the curves of several sketches (#16168). The profile and the path are read
@@ -18893,7 +18953,7 @@ fn feature_tools_with_constructor(
             if let Some(path) = points {
                 return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, &path, &ctl)?))).collect();
             }
-            regions.iter().map(|r| Ok(tool(r, kernel::sweep_with(&ss.plane, r, &segs, &ctl)?))).collect()
+            regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
         }
         FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {
             let r = val(vals, diameter, Kind::Length)? / 2.0;
