@@ -868,7 +868,8 @@ fn rib_tool_normal(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, d
 /// Extrude's wall `half` to each side of the curves covers (`solidcraft_sketch::thin_wall_regions`:
 /// lines and arcs moved exactly, free-form pieces by cubics within 0.1 µm, square ends). With
 /// each segment of its outline, for a free-form one, the curve (index in `ids`) and side it runs
-/// beside, so the pieces of one curve's offset are swept as one wall. None when the curves do
+/// beside ([`crate::eval::offset_owners`]), so the pieces of one curve's offset are swept as one
+/// wall. None when the curves do
 /// not make one band (a wall thicker than a curve bends, curves that do not meet end to end):
 /// the sampled band is kept then.
 fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
@@ -884,34 +885,7 @@ fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Regio
         return None;
     }
     let region = regions.pop()?;
-    // Free-form offsets are fitted within 1e-4 mm of the exact offset: a piece whose middle lies
-    // `half` from exactly one curve, within well over that, is that curve's offset on that side.
-    let close = 1e-3_f64.max(half * 1e-6);
-    let owner = |s: &Seg2| -> Option<(usize, bool)> {
-        if matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
-            return None;
-        }
-        let m = s.point_at(0.5);
-        let mut found = None;
-        for (k, pieces) in curves.iter().enumerate() {
-            let near = pieces
-                .iter()
-                .map(|p| {
-                    let u = p.closest_param(m);
-                    (p.point_at(u).dist(m), p, u)
-                })
-                .min_by(|x, y| x.0.total_cmp(&y.0));
-            let Some((d, p, u)) = near else { continue };
-            if (d - half).abs() <= close {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some((k, p.derivative(u).cross(m - p.point_at(u)) > 0.0));
-            }
-        }
-        found
-    };
-    let owners = region.outer.segs.iter().chain(region.holes.iter().flat_map(|h| h.segs.iter())).map(|s| (*s, owner(s))).collect();
+    let owners = crate::eval::offset_owners(&curves, &region, half, half);
     Some((region, owners))
 }
 

@@ -17286,6 +17286,43 @@ pub(crate) fn thin_regions(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, th
     solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
+/// Each segment of a thin wall's `region` (outline, then holes), for a free-form one with the
+/// curve of `curves` it is an offset of and the side, true for the left of the curve as drawn: a
+/// piece whose middle lies `left` or `right` from exactly one curve, within 1 µm (the offsets
+/// are fitted within 0.1 µm, `solidcraft_sketch::thin_wall_regions`; which side is `left`
+/// depends on the way the wall walks its chain, so either distance counts). Lines and arcs, and a piece
+/// near two curves alike, have none. The pieces of one curve's offset on one side go into a
+/// sweep as one wall.
+pub(crate) fn offset_owners(curves: &[Vec<cad_values::Seg2>], region: &Region2, left: f64, right: f64) -> Vec<(cad_values::Seg2, Option<(usize, bool)>)> {
+    use cad_values::Seg2;
+    let close = 1e-3_f64.max(left.max(right) * 1e-6);
+    let owner = |s: &Seg2| -> Option<(usize, bool)> {
+        if matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
+            return None;
+        }
+        let m = s.point_at(0.5);
+        let mut found = None;
+        for (k, pieces) in curves.iter().enumerate() {
+            let near = pieces
+                .iter()
+                .map(|p| {
+                    let u = p.closest_param(m);
+                    (p.point_at(u).dist(m), p, u)
+                })
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+            let Some((d, p, u)) = near else { continue };
+            if (d - left).abs() <= close || (d - right).abs() <= close {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((k, p.derivative(u).cross(m - p.point_at(u)) > 0.0));
+            }
+        }
+        found
+    };
+    region.outer.segs.iter().chain(region.holes.iter().flat_map(|h| h.segs.iter())).map(|s| (*s, owner(s))).collect()
+}
+
 /// The body one side of an extrude To Object from `sketch`, authored in `component`, runs to:
 /// the body of the face that side's end is found on, as the extrude finds it
 /// ([`object_face_at_level`]). The first side's pick is `extent.to`, the second side's (Two
