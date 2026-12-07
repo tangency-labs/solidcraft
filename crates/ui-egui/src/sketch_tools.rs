@@ -1600,7 +1600,7 @@ pub fn image_placement_finished(tool: &Tool) -> bool {
 
 pub fn hint(id: &str) -> Option<String> {
     if id == sketch_biarc_ui::COMMAND {
-        return Some(tr("sketch.biarc.point").to_string());
+        return Some(tr!("sketch.biarc.point").to_string());
     }
     if solidcraft_engine::cmd::construction_line_mode(id).is_some() {
         return Some(crate::sketch_construction::hint(id));
