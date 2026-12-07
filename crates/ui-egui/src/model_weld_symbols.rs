@@ -6,8 +6,8 @@
 //! (`symbol_drawing::Weld::draw`, painted by [`crate::weld_symbol_paint`]).
 //!
 //! - The arrow touches the joint (its middle, or where `along` puts it); the leader runs from the
-//!   symbol's elbow, which sits where the saved offset puts it, else beside the arrow toward the
-//!   side the leader comes from.
+//!   symbol's elbow, which sits where the saved offset puts it, else up and to the right of the
+//!   arrow.
 //! - The symbol faces the screen and keeps its size at any zoom, as notes and frames do.
 //! - The Annotations folder's Weld Symbols kind (its menu, and the group's eye) shows or hides
 //!   them all; they stay out of the way while a sketch is edited.
@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use cad_values::Vec3;
-use egui::{FontId, Pos2, Stroke, vec2};
+use egui::{FontId, Stroke, vec2};
 use solidcraft_engine::doc::weld::WeldRecord;
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
 use solidcraft_feature_weld::symbol_drawing as weld;
@@ -31,7 +31,7 @@ pub(crate) const WELDS: &str = "welds";
 /// The symbol's lettering height on paper, mm: its scale on screen makes it the body font's size.
 const HEIGHT_MM: f64 = 3.5;
 
-/// Where the elbow sits from the arrow by default, screen points: along the leader's side, then up.
+/// Where the elbow sits from the arrow by default, screen points: right, then up.
 const ELBOW_OUT: f32 = 36.0;
 const ELBOW_UP: f32 = 28.0;
 
@@ -124,34 +124,22 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     for w in worked(app).iter() {
         let Some(place) = w.place else { continue };
         let Some(arrow) = proj.to_screen(Vec3::from(place.arrow)) else { continue };
+        // The elbow where its saved place puts it, else up and to the right of the arrow.
         let elbow = match place.elbow {
             Some(e) => proj.to_screen(Vec3::from(e)),
-            None => default_elbow(proj, &place, arrow),
+            None => Some(arrow + vec2(ELBOW_OUT, -ELBOW_UP)),
         };
         let Some(elbow) = elbow else { continue };
         let measure = |text: &str, height: f64| f64::from(painter.layout_no_wrap(text.into(), FontId::proportional(height as f32), ink).size().x);
         let Ok(drawing) = w.symbol.draw(w.convention, style, format_number, measure) else { continue };
         // The leader, with its arrowhead on the joint.
-        painter.line_segment([elbow, arrow], Stroke::new(1.2, ink));
-        let back = (elbow - arrow).normalized() * 9.0;
-        let across = vec2(-back.y, back.x) * 0.38;
-        painter.add(egui::Shape::convex_polygon(vec![arrow, arrow + back + across, arrow + back - across], ink, Stroke::NONE));
+        painter.arrow(elbow, arrow - elbow, Stroke::new(1.2, ink));
         let ink_box =
             crate::weld_symbol_paint::paint(&drawing, |p| elbow + vec2(p[0] as f32, -p[1] as f32) * pixels_per_mm, pixels_per_mm, ink, 1.0, painter);
         let rect = ink_box.union(egui::Rect::from_two_pos(elbow, arrow));
         DRAWN.with(|d| d.borrow_mut().push((w.id, rect)));
         crate::scenario::publish_target(&format!("weld_symbol:{}", w.id), rect);
     }
-}
-
-/// The elbow's default place: out from the arrow toward the side the leader comes from, as the
-/// view sees that side, then up, so the reference line reads beside the joint.
-fn default_elbow(proj: &Proj, place: &Resolved, arrow: Pos2) -> Option<Pos2> {
-    let [x, y, z] = place.arrow;
-    let [sx, sy, sz] = place.side;
-    let off = proj.to_screen(Vec3::new(x + sx * 10.0, y + sy * 10.0, z + sz * 10.0)).map(|p| p - arrow);
-    let out = off.filter(|v| v.length() > 0.5).map_or(vec2(1.0, 0.0), |v| v.normalized());
-    Some(arrow + out * ELBOW_OUT + vec2(0.0, -ELBOW_UP))
 }
 
 /// A dimension's text as the weld panel writes it: trailing zeros left out.
