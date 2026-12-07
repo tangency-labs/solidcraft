@@ -3394,6 +3394,11 @@ impl SolveApp {
         // In Annotate mode, Dimension (its Annotate button, its key) dimensions on an annotation
         // plane (RFC 0025): one Dimension command, as the shared controls have it.
         if id == model_gdt::DIMENSION && model_gdt::dimensions_on_a_plane(self) {
+            // An open editor puts its timeline back first, then the mode begins.
+            if self.editing_state.is_some() || self.applying.is_some() {
+                dialogs::cancel(self);
+            }
+            model_gdt::enter_mode_for(self, id);
             model_gdt::start_dimension(self);
             return;
         }
