@@ -2559,7 +2559,10 @@ pub(crate) fn band_breaks_through_the_part_cached(
 
 #[cfg(test)]
 mod tests {
-    use super::{least_on_arc, segment_enters_triangle, Band, ConcaveFill, SectionShape};
+    use super::{
+        least_on_arc, leave_foreign_sections_unjudged, segment_enters_triangle, Band, ConcaveFill,
+        SectionShape,
+    };
     use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::topology::FaceId;
@@ -2699,5 +2702,60 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// T-4812's sliver rim, rounded 2 on its edge along a round 10 (the reaches measured there,
+    /// to 0.01): 32 sections whose ball centres lie 4.4 to 7.5 from the edge, but the one at
+    /// station 26 solved to a ball touching the faces' extensions 31.8 away, wholly outside the
+    /// part. It is not the band's section: left unjudged, the band does not cut the part there.
+    #[test]
+    fn a_section_far_past_both_neighbours_is_not_judged_a_cut() {
+        let mut reaches = vec![
+            4.81, 4.87, 4.94, 5.03, 5.12, 5.21, 5.27, 5.29, 5.30, 5.28, 5.21, 5.10, 5.00, 4.94,
+            4.95, 5.05, 5.27, 5.66, 6.41, 6.05, 6.32, 6.59, 7.12, 6.78, 7.47, 6.50, 6.17, 5.57,
+            6.27, 5.27, 4.75, 4.40,
+        ];
+        reaches[26] = 31.78;
+        let mut states = vec![0_u8; 32];
+        states[26] = 1;
+        leave_foreign_sections_unjudged(&mut states, &reaches);
+        assert_eq!(states[26], 2);
+        assert!(states.iter().enumerate().all(|(i, &s)| i == 26 || s == 0));
+    }
+
+    /// Two foreign sections side by side are each judged against the sections that keep
+    /// material either side of the pair, not against each other.
+    #[test]
+    fn foreign_sections_side_by_side_are_judged_against_the_band_around_them() {
+        let mut reaches = vec![5.0; 8];
+        reaches[3] = 30.0;
+        reaches[4] = 29.0;
+        let mut states = vec![0_u8; 8];
+        states[3] = 1;
+        states[4] = 1;
+        leave_foreign_sections_unjudged(&mut states, &reaches);
+        assert_eq!(states, vec![0, 0, 0, 2, 2, 0, 0, 0]);
+    }
+
+    /// A real cut stays a cut: the run of sections through a bridge (the round r 9 of
+    /// `wr696_band_cuts`) is the band's own, its ball centres as far from the edge as those of
+    /// the sections that keep material either side; so is a section whose centre is somewhat
+    /// farther (under twice), and one at an end with no section kept beyond it.
+    #[test]
+    fn a_cutting_run_as_far_out_as_its_neighbours_stays_a_cut() {
+        let reaches = vec![12.7; 8];
+        let mut states = vec![0, 0, 1, 1, 1, 0, 0, 1];
+        let before = states.clone();
+        leave_foreign_sections_unjudged(&mut states, &reaches);
+        assert_eq!(states, before);
+        let mut reaches = vec![5.0; 6];
+        reaches[2] = 9.9;
+        let mut states = vec![0, 0, 1, 0, 0, 0];
+        leave_foreign_sections_unjudged(&mut states, &reaches);
+        assert_eq!(states[2], 1);
+        // no section keeps material: nothing to judge the run against
+        let mut states = vec![1_u8; 4];
+        leave_foreign_sections_unjudged(&mut states, &[5.0, 50.0, 5.0, 5.0]);
+        assert_eq!(states, vec![1; 4]);
     }
 }
