@@ -254,7 +254,7 @@ pub use imp::*;
 /// where everything is reachable, and folders whose descendants must have visible names.
 /// Design folders (the open design's, and those an agent opened or saved a design in, #7181)
 /// count only when [`design_folder_refusal`] has nothing against them. Explicitly approved
-/// folders can also exclude hidden descendants through [`PathScope::new_visible_descendants`].
+/// folders can also exclude hidden descendants through [`PathScope::without_hidden`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PathScope {
     roots: Vec<std::path::PathBuf>,
@@ -535,27 +535,18 @@ impl PathScope {
         &self.rejected
     }
 
-    /// Explicitly approved folders whose descendants must have visible names. The roots
-    /// themselves may be hidden or inside AppData: they were approved, not inferred from a design.
-    pub fn new_visible_descendants(roots: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
-        let mut out = PathScope::default();
-        for r in roots.into_iter().filter_map(|r| canonical(&r)) {
-            if !out.design_roots.contains(&r) {
-                out.design_roots.push(r);
-            }
-        }
-        out
-    }
-
-    /// Confine access to paths accepted by both scopes, retaining hidden-name restrictions.
+    /// Confine access to paths accepted by both scopes, retaining hidden-name restrictions: a
+    /// folder of a scope made [`PathScope::without_hidden`] keeps hidden names out of reach.
     pub fn intersect(&self, other: &PathScope) -> PathScope {
         let mut out = PathScope::default();
+        // Whether `s` reaches everything below `root`: a named folder above it, hidden names included.
+        let reaches_all = |s: &PathScope, root: &std::path::Path| !s.roots_skip_hidden && s.roots.iter().any(|r| root.starts_with(r));
         for root in self.roots.iter().chain(&self.design_roots).chain(&other.roots).chain(&other.design_roots) {
             if !self.contains(root) || !other.contains(root) {
                 continue;
             }
-            // All descendants count only when both scopes have an explicit ancestor.
-            let explicit = self.roots.iter().any(|r| root.starts_with(r)) && other.roots.iter().any(|r| root.starts_with(r));
+            // All descendants count only when both scopes reach all of them.
+            let explicit = reaches_all(self, root) && reaches_all(other, root);
             let roots = if explicit { &mut out.roots } else { &mut out.design_roots };
             if !roots.contains(root) {
                 roots.push(root.clone());
@@ -1795,7 +1786,7 @@ mod tests {
         check(&exception, root.join(".other/new.sc"), false);
 
         // Inferred design-folder eligibility must not reject an explicitly approved hidden root.
-        let visible = PathScope::new_visible_descendants([approved.clone()]);
+        let visible = PathScope::new([approved.clone()]).without_hidden();
         check(&visible, approved.join("new.sc"), true);
         check(&visible, approved.join(".private/new.sc"), false);
         check(&visible, base.join("other/new.sc"), false);
@@ -1803,6 +1794,55 @@ mod tests {
         let approved_intersection = explicit_approved.intersect(&visible);
         check(&approved_intersection, approved.join("new.sc"), true);
         check(&approved_intersection, approved.join(".private/new.sc"), false);
+    }
+
+    #[test]
+    fn path_scope_intersection_keeps_hidden_names_out_when_either_scope_does() {
+        use super::PathScope;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = (0_u64..)
+            .find_map(|n| {
+                let path = super::temp_dir().join(format!("solidcraft-vfs-intersection-hidden-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => Some(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create fixture {}: {e}", path.display()),
+                }
+            })
+            .unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("project");
+        let sub = root.join("sub");
+        for dir in [root.join(".hidden"), sub.join(".private")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let scopes = [
+            ("named", PathScope::new([root.clone()])),
+            ("named, hidden names out", PathScope::new([root.clone()]).without_hidden()),
+            ("design folder", PathScope::default().with_design_folder(&root)),
+            ("named sub, hidden names out", PathScope::new([sub.clone()]).without_hidden()),
+            ("named sub", PathScope::new([sub.clone()])),
+        ];
+        assert!(!scopes[2].1.design_roots().is_empty(), "fixture is an eligible automatic design folder");
+        let paths = [root.join("new.sc"), root.join(".hidden/new.sc"), sub.join("new.sc"), sub.join(".private/new.sc")];
+        let allowed = |scope: &PathScope, path: &std::path::Path| scope.check(&path.to_string_lossy()).is_ok();
+        // A path is in the intersection exactly when both scopes accept it, in either order.
+        for (a_name, a) in &scopes {
+            for (b_name, b) in &scopes {
+                let both = a.intersect(b);
+                for path in &paths {
+                    assert_eq!(allowed(&both, path), allowed(a, path) && allowed(b, path), "{} in {a_name} and {b_name}", path.display());
+                }
+            }
+        }
+        let same_folder = PathScope::new([root.clone()]).intersect(&PathScope::new([root.clone()]).without_hidden());
+        assert!(allowed(&same_folder, &root.join("new.sc")));
+        assert!(!allowed(&same_folder, &root.join(".hidden/new.sc")));
     }
 
     /// A save follows a symbolic link to the file it points to (#845), so the link's target is
