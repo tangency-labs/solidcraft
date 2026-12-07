@@ -23103,8 +23103,8 @@ fn pattern_total_extent(
         let n = pattern_count(vals, count.ok_or_else(|| DocError::Invalid("pattern count is missing".into()))?)?;
         let total = val(vals, extent.as_deref().ok_or_else(|| DocError::Invalid("total length is missing".into()))?, Kind::Length)?;
         let invalid = |e: kernel::api::affine::AffineRefused| DocError::Invalid(e.to_string());
-        let [x, y] = kernel::route::affine::orthonormal_axes(dir.0.into(), [0.0, 1.0, 0.0]).map_err(invalid)?;
-        let [z, _] = kernel::route::affine::frame_axes(y, x).map_err(invalid)?;
+        let [x, y] = solidcraft_kernel::affine::orthonormal_axes(dir.0.into(), [0.0, 1.0, 0.0]).map_err(invalid)?;
+        let [z, _] = solidcraft_kernel::affine::frame_axes(y, x).map_err(invalid)?;
         // Columns are the query axes: this expresses a body in the direction's frame.
         let query = [
             [x[0], y[0], z[0], 0.0],
@@ -23122,7 +23122,7 @@ fn pattern_total_extent(
             });
         }
         let bb = bounds.ok_or_else(|| DocError::Invalid("total length requires a seed body".into()))?;
-        let width = kernel::route::affine::extent_along(bb.min.into(), bb.max.into(), &crate::IDENTITY, [1.0, 0.0, 0.0])
+        let width = solidcraft_kernel::affine::extent_along(bb.min.into(), bb.max.into(), &crate::IDENTITY, [1.0, 0.0, 0.0])
             .map_err(|e| DocError::Invalid(format!("invalid seed bounds: {e:?}")))?;
         let travel = total - width;
         if !total.is_finite() || total <= 0.0 || total >= 1e9 || !travel.is_finite() || travel < 0.0 || (n == 1 && travel.abs() > 1e-9) {
