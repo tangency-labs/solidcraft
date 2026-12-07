@@ -525,7 +525,7 @@ fn redefine_with(s: &mut Session, command: &str, feature: &str, params: Value) -
 /// What a feature that makes one body does with New Component, for Sweep and Loft alike:
 /// it follows the component through save, undo and suppress, and the edit moves it between
 /// New Body and New Component and back.
-fn new_component_round_trip(mut s: Session, command: &str, params: fn(Value) -> Value, feature: &str, volume_of_body: f64) {
+fn new_component_round_trip(mut s: Session, command: &str, params: &dyn Fn(Value) -> Value, feature: &str, body: &str, volume_of_body: f64) {
     let before = s.doc.clone();
     let undo = s.undo.len();
     let r = run(&mut s, command, params(json!({"operation": "new_component", "component_name": "Part"})));
@@ -534,11 +534,11 @@ fn new_component_round_trip(mut s: Session, command: &str, params: fn(Value) -> 
     assert_eq!(s.active_component, 0, "the active component stays");
     assert_eq!(s.undo.len(), undo + 1, "one step to undo");
     assert_eq!(s.doc.find_feature(feature).unwrap().component, component);
-    assert_eq!(component_of(&s, "Body1"), component);
-    assert!((volume(&s, "Body1") - volume_of_body).abs() < 1.0, "{}", volume(&s, "Body1"));
+    assert_eq!(component_of(&s, body), component);
+    assert!((volume(&s, body) - volume_of_body).abs() < 1.0, "{}", volume(&s, body));
 
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-    assert_eq!(component_of(&reopened, "Body1"), component);
+    assert_eq!(component_of(&reopened, body), component);
     assert_eq!(reopened.doc.component_started_by(reopened.doc.find_feature(feature).unwrap().id), Some(component));
 
     run(&mut s, "timeline.suppress", json!({"feature": feature}));
@@ -550,24 +550,24 @@ fn new_component_round_trip(mut s: Session, command: &str, params: fn(Value) -> 
     assert_eq!(component_name(&s, component), "Renamed");
 
     redefine_with(&mut s, command, feature, params(json!({"operation": "new", "new_component": false}))).unwrap();
-    assert_eq!(component_of(&s, "Body1"), 0);
+    assert_eq!(component_of(&s, body), 0);
     assert_eq!(s.doc.components.len(), before.components.len(), "the emptied component is gone");
-    assert!((volume(&s, "Body1") - volume_of_body).abs() < 1.0);
+    assert!((volume(&s, body) - volume_of_body).abs() < 1.0);
 
     redefine_with(&mut s, command, feature, params(json!({"operation": "new_component", "component_name": "Again"}))).unwrap();
     let again = s.doc.find_component("Again").unwrap();
-    assert_eq!(component_of(&s, "Body1"), again);
+    assert_eq!(component_of(&s, body), again);
     assert_eq!(errors(&s), Vec::<String>::new());
 }
 
 #[test]
 fn a_sweep_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
-    new_component_round_trip(sweep_setup(), "solid.sweep", sweep_params, "W", SWEPT);
+    new_component_round_trip(sweep_setup(), "solid.sweep", &sweep_params, "W", "Body1", SWEPT);
 }
 
 #[test]
 fn a_loft_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
-    new_component_round_trip(loft_setup(), "solid.loft", loft_params, "L", LOFTED);
+    new_component_round_trip(loft_setup(), "solid.loft", &loft_params, "L", "Body1", LOFTED);
 }
 
 #[test]
@@ -579,4 +579,57 @@ fn a_sweep_or_loft_that_joins_or_cuts_refuses_new_component_true() {
     let mut s = sweep_setup();
     let err = s.execute("solid.sweep", &sweep_params(json!({"operation": "cut", "new_component": true}))).unwrap_err();
     assert!(err.to_string().contains("new_component"), "{err}");
+}
+
+/// The volume of the body a plain (New Body) `command` makes from `shape`.
+fn plain_volume(command: &str, shape: &Value) -> f64 {
+    let mut s = Session::default();
+    let mut params = shape.clone();
+    if let Some(map) = params.as_object_mut() {
+        map.insert("body_name".into(), json!("Part"));
+    }
+    run(&mut s, command, params);
+    volume(&s, "Part")
+}
+
+fn primitive(shape: Value) -> impl Fn(Value) -> Value {
+    move |extra: Value| {
+        let mut p = shape.clone();
+        if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        p
+    }
+}
+
+#[test]
+fn each_primitive_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    use std::f64::consts::PI;
+    let cases = [
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10}), 1000.0),
+        ("solid.cylinder", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0),
+        ("solid.sphere", json!({"radius": 5}), 4.0 / 3.0 * PI * 125.0),
+        ("solid.torus", json!({"major": 10, "minor": 2}), 2.0 * PI * PI * 10.0 * 4.0),
+        ("solid.cone", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0 / 3.0),
+        // The wedge's volume is read from a plain one made the same way.
+        ("solid.wedge", json!({"length": 10, "width": 10, "height": 10, "top_x_min": 0, "top_x_max": 10, "top_z_min": 0, "top_z_max": 5}), f64::NAN),
+    ];
+    for (command, shape, volume) in cases {
+        let volume = if volume.is_nan() { plain_volume(command, &shape) } else { volume };
+        let mut shape = shape;
+        if let Some(map) = shape.as_object_mut() {
+            map.insert("name".into(), json!("P"));
+            map.insert("body_name".into(), json!("Part"));
+        }
+        let params = primitive(shape);
+        new_component_round_trip(Session::default(), command, &params, "P", "Part", volume);
+    }
+}
+
+#[test]
+fn a_primitive_that_joins_refuses_new_component_true() {
+    let mut s = Session::default();
+    let err = s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "operation": "join", "new_component": true})).unwrap_err();
+    assert!(err.to_string().contains("new_component"), "{err}");
+    assert!(s.doc.features.is_empty());
 }

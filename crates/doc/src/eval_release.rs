@@ -188,6 +188,41 @@ impl Model {
         }
     }
 
+    /// Solid identities of every body currently held by this model (active shown state plus any
+    /// results kept behind the history marker).
+    pub fn held_solid_ids(&self) -> HashSet<usize> {
+        let shown = self.state();
+        let mut ids = HashSet::with_capacity(shown.bodies.len());
+        for b in &shown.bodies {
+            ids.insert(b.body.solid_id());
+        }
+        for (_, _, r) in self.rolled_results.values() {
+            for b in &r.state.bodies {
+                ids.insert(b.body.solid_id());
+            }
+        }
+        ids
+    }
+
+    /// Release kernel forms of superseded moved bodies held by this model's `FrameBodies` cache,
+    /// preserving any solid still present in `shown` or `rolled_results`.
+    fn release_superseded_frame_bodies(&self, shown: &Arc<ModelState>) {
+        let Ok(fb) = self.frame_bodies.lock() else { return };
+        if fb.is_empty() {
+            return;
+        }
+        let mut keep_ids = HashSet::with_capacity(shown.bodies.len());
+        for b in &shown.bodies {
+            keep_ids.insert(b.body.solid_id());
+        }
+        for (_, _, r) in self.rolled_results.values() {
+            for b in &r.state.bodies {
+                keep_ids.insert(b.body.solid_id());
+            }
+        }
+        fb.release_superseded(&keep_ids);
+    }
+
     /// Lets go of the kernel forms ([`kernel::KernelForms::release`]) of the noted bodies this
     /// model no longer shows: its superseded intermediate states, earlier states, and states its
     /// copies evaluated, wherever the cache still keeps them. Only the active shown state and
@@ -209,11 +244,21 @@ impl Model {
         let shown_stale = self.results.iter().rev().find(|r| !r.skipped).is_some_and(|r| r.stale);
         let held_now = self.held_now(&shown);
         let held_addrs: HashSet<usize> = held_now.iter().copied().collect();
-        let Ok(mut cache) = self.cache.lock() else { return };
+        let frame_dirty = self.frame_bodies.lock().is_ok_and(|mut fb| fb.take_dirty());
+        let Ok(mut cache) = self.cache.lock() else {
+            if frame_dirty {
+                self.release_superseded_frame_bodies(&shown);
+            }
+            return;
+        };
         let noted = &mut cache.noted;
         let made_again = noted.made_again.load(Ordering::Acquire);
         let due = std::mem::take(&mut noted.fresh) | (noted.made_again_seen != made_again) | (noted.released_for != held_now);
         if !due {
+            drop(cache);
+            if frame_dirty {
+                self.release_superseded_frame_bodies(&shown);
+            }
             return;
         }
         noted.made_again_seen = made_again;
@@ -232,6 +277,7 @@ impl Model {
         cache.release_passes += 1;
         // The forms are let go without the cache's lock: freeing them holds no evaluation up.
         drop(cache);
+        self.release_superseded_frame_bodies(&shown);
         if unresolved.is_empty() {
             return;
         }
@@ -270,6 +316,26 @@ impl Model {
                     entry.witness = Some(witness);
                 }
             }
+        }
+    }
+
+    /// Release all kernel forms (`smlib`, `ops`) held by this model, including its active state,
+    /// rolled-back results, and frame-placed copies, while keeping every B-rep record and display
+    /// mesh intact. Intended for an idle tab that has moved to the background: forms rebuild on
+    /// demand from their B-rep records when the tab is next edited.
+    pub fn release_background_forms(&self) {
+        self.release_left();
+        let shown = self.state();
+        for b in &shown.bodies {
+            b.body.release_kernel_form();
+        }
+        for (_, _, r) in self.rolled_results.values() {
+            for b in &r.state.bodies {
+                b.body.release_kernel_form();
+            }
+        }
+        if let Ok(fb) = self.frame_bodies.lock() {
+            fb.release_kernel_forms();
         }
     }
 }
