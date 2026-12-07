@@ -381,6 +381,109 @@ impl OpsRefusal {
     }
 }
 
+/// Weak counterpart to [`RecordCell`] for cache keys that compare body identity without pinning
+/// the B-rep record or lazy-move wrapper alive after the owning model drops.
+#[derive(Clone, Debug)]
+enum WeakRecord {
+    Ready(std::sync::Weak<Brep>),
+    Moved { cell: std::sync::Weak<LazyMove>, source: std::sync::Weak<Brep>, made: Option<std::sync::Weak<Brep>>, motion: crate::placement::Rigid },
+    Held(std::sync::Weak<crate::held::HeldCell>),
+}
+
+impl WeakRecord {
+    fn of(record: &RecordCell) -> Self {
+        match record {
+            RecordCell::Ready(r) => Self::Ready(std::sync::Arc::downgrade(r)),
+            RecordCell::Moved(m) => Self::Moved {
+                cell: std::sync::Arc::downgrade(m),
+                source: std::sync::Arc::downgrade(&m.source),
+                made: m.made.get().map(std::sync::Arc::downgrade),
+                motion: m.motion,
+            },
+            RecordCell::Held(h) => Self::Held(std::sync::Arc::downgrade(h)),
+        }
+    }
+
+    fn matches(&self, other: &RecordCell) -> bool {
+        match (self, other) {
+            (Self::Ready(a), RecordCell::Ready(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
+            (Self::Moved { cell, source, motion, .. }, RecordCell::Moved(b)) => {
+                std::ptr::eq(cell.as_ptr(), std::sync::Arc::as_ptr(b))
+                    || (std::ptr::eq(source.as_ptr(), std::sync::Arc::as_ptr(&b.source)) && *motion == b.motion)
+            }
+            (Self::Moved { cell, made, .. }, RecordCell::Ready(r)) => {
+                made.as_ref().is_some_and(|m| std::ptr::eq(m.as_ptr(), std::sync::Arc::as_ptr(r)))
+                    || cell.upgrade().is_some_and(|m| m.made.get().is_some_and(|m| std::sync::Arc::ptr_eq(m, r)))
+            }
+            (Self::Ready(r), RecordCell::Moved(m)) => m.made.get().is_some_and(|made| std::ptr::eq(r.as_ptr(), std::sync::Arc::as_ptr(made))),
+            (Self::Held(a), RecordCell::Held(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
+            (Self::Held(_), _) | (_, RecordCell::Held(_)) => false,
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Ready(r) => r.strong_count() > 0,
+            Self::Moved { cell, source, made, .. } => {
+                cell.strong_count() > 0 || source.strong_count() > 0 || made.as_ref().is_some_and(|m| m.strong_count() > 0)
+            }
+            Self::Held(h) => h.strong_count() > 0,
+        }
+    }
+}
+
+/// A weak identity for a [`Body`] ([`Body::weak_identity`]): matches the same body as
+/// [`Body::same`] without keeping its B-rep record, display mesh, or kernel forms alive, while
+/// preventing pointer reuse (ABA) as long as this key lives.
+#[derive(Clone, Debug)]
+pub struct WeakBodyIdentity {
+    record: WeakRecord,
+    mesh: Option<std::sync::Weak<crate::meshbody::TriMesh>>,
+    color: Option<[f32; 3]>,
+    paint: Option<std::sync::Weak<Paint>>,
+    splits: Option<std::sync::Weak<Vec<Vec<Vec3>>>>,
+    face_sources: Option<std::sync::Weak<Vec<Option<FaceSource>>>>,
+    regularization_protected: bool,
+}
+
+impl WeakBodyIdentity {
+    /// Whether the referenced body's geometry (record or mesh) is still alive anywhere.
+    pub fn is_alive(&self) -> bool {
+        self.record.is_alive() && self.mesh.as_ref().is_none_or(|m| m.strong_count() > 0)
+    }
+
+    /// Whether `body` is the same body as the one this identity came from ([`Body::same`]).
+    pub fn matches(&self, body: &Body) -> bool {
+        self.record.matches(&body.record)
+            && match (&self.mesh, &body.mesh) {
+                (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.color == body.color
+            && same_weak_shared(&self.paint, &body.paint)
+            && same_weak_shared(&self.splits, &body.splits)
+            && same_weak_shared(&self.face_sources, &body.face_sources)
+            && self.regularization_protected == body.regularization_protected
+    }
+}
+
+/// Heap bytes allocated inside a [`solidcore_record::brep::Curve`] (points/knots/homogeneous buffers).
+pub fn record_curve_heap_bytes(curve: &solidcore_record::brep::Curve) -> usize {
+    match curve {
+        solidcore_record::brep::Curve::Polyline { points } => points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>()),
+        solidcore_record::brep::Curve::Spline { knots, points } => knots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>())),
+        solidcore_record::brep::Curve::RationalSpline { knots, homogeneous } => knots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(homogeneous.capacity().saturating_mul(std::mem::size_of::<[f64; 4]>())),
+        _ => 0,
+    }
+}
+
 /// A body's kernel forms ([`Body::kernel_forms`]) without the body: what lets them go once the
 /// body is only kept somewhere to find its result again. It keeps neither the body nor its forms.
 #[derive(Clone, Debug)]
@@ -761,6 +864,16 @@ fn span_of(record: &Brep) -> f64 {
 fn same_shared<T: PartialEq>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync::Arc<T>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Weak counterpart to [`same_shared`]: same allocation without touching refcounts, else upgrade
+/// and compare contents if still alive.
+fn same_weak_shared<T: PartialEq>(a: &Option<std::sync::Weak<T>>, b: &Option<std::sync::Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)) || a.upgrade().is_some_and(|a| &a == b),
         (None, None) => true,
         _ => false,
     }
@@ -1745,6 +1858,20 @@ impl Body {
             && same_shared(&self.splits, &other.splits)
             && same_shared(&self.face_sources, &other.face_sources)
             && self.regularization_protected == other.regularization_protected
+    }
+
+    /// A weak identity for caches ([`WeakBodyIdentity`]) that matches [`Body::same`] without
+    /// retaining the body's B-rep record, display mesh, or kernel forms.
+    pub fn weak_identity(&self) -> WeakBodyIdentity {
+        WeakBodyIdentity {
+            record: WeakRecord::of(&self.record),
+            mesh: self.mesh.as_ref().map(std::sync::Arc::downgrade),
+            color: self.color,
+            paint: self.paint.as_ref().map(std::sync::Arc::downgrade),
+            splits: self.splits.as_ref().map(std::sync::Arc::downgrade),
+            face_sources: self.face_sources.as_ref().map(std::sync::Arc::downgrade),
+            regularization_protected: self.regularization_protected,
+        }
     }
 
     /// The very same shape (shared record or mesh), whatever its colour, paint or face splits.

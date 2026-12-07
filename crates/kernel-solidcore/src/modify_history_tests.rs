@@ -647,14 +647,25 @@ mod smlib {
     /// tangency-labs/solidcore#380: a closed shell whose wall leaves no room inside the body is
     /// refused before SMLib's offset sees it, by the body's own inradius (the L's legs are 15
     /// wide, the largest ball fits at the inner corner: 15 * sqrt(2) / (1 + sqrt(2)) = 8.79),
-    /// never by its box (whose half extent, 10, the old guard used).
+    /// never by its box (whose half extent, 10, the old guard used). The deepest point the
+    /// search reports is what it found, not the inradius (#27213: "found", not "is"): measured
+    /// 8.784922, 0.0019 short of the inner corner's 8.786797.
     #[test]
     fn a_wall_with_no_room_inside_is_refused() {
         let b = ell();
+        // 15 sqrt 2 / (1 + sqrt 2) = 8.786797..., rounded up
+        let inradius = 8.786_8;
         for t in [8.8, 9.5, 12.0] {
-            let e = offset_backend::shell(&b, &[], t).unwrap_err();
-            assert!(e.to_string().contains("no room"), "{t}: {e}");
+            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
+            assert!(e.contains("no room"), "{t}: {e}");
+            let deepest =
+                e.split("the deepest point the search found is ").nth(1).and_then(|r| r.split(" mm").next()).and_then(|d| d.parse::<f64>().ok());
+            assert!(deepest.is_some_and(|d| d > 8.78 && d <= inradius), "{t}: {e}");
         }
+        // 8.78 leaves a cavity 0.0136 across at the inner corner: the room test finds it, and
+        // the offset is what refuses it (an edge of the wall closes to nothing)
+        let e = offset_backend::shell(&b, &[], 8.78).unwrap_err().to_string();
+        assert!(!e.contains("no room") && e.contains("closes to nothing"), "{e}");
         let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], 8.8).unwrap_err();
         assert!(e.to_string().contains("no room"), "{e}");
     }

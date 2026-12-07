@@ -8902,7 +8902,7 @@ fn world_state_moved_reusing_and_body_frames_match_nested_assembly() {
         assert_eq!(wname, &wb.name);
         assert_eq!(def, wb.definition_name());
         assert_eq!(*comp, wb.component);
-        assert_eq!(*mat, wb.source_transform);
+        assert_eq!(*mat, *wb.source_transform);
     }
 
     // Sketches and constructions belong only to each component's primary (first) placement.
@@ -8944,6 +8944,72 @@ fn world_state_moved_reusing_and_body_frames_match_nested_assembly() {
     for ((ax, ay), (ex, ey)) in moved_xy.iter().zip([(10.0, 10.0), (10.0, 40.0), (200.0, 10.0), (200.0, 40.0)]) {
         assert!((ax - ex).abs() < 1e-9 && (ay - ey).abs() < 1e-9, "({ax}, {ay}) vs ({ex}, {ey})");
     }
+}
+
+#[test]
+fn placed_bodies_release_superseded_kernel_forms_while_keeping_active() {
+    let mut doc = Document::new("placed bodies release");
+    let comp_a = doc.add_component(Some("CompA"), 0).unwrap();
+    let comp_b = doc.add_component(Some("CompB"), 0).unwrap();
+    let occ_a = doc.occurrence_of(comp_a).unwrap().id;
+    let occ_b = doc.occurrence_of(comp_b).unwrap().id;
+    doc.occurrences.iter_mut().find(|o| o.id == occ_a).unwrap().transform = rigid(Vec3::new(20.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    doc.occurrences.iter_mut().find(|o| o.id == occ_b).unwrap().transform = rigid(Vec3::new(60.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+
+    let feat_a = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BoxA"),
+        )
+        .unwrap();
+    doc.feature_mut(feat_a).unwrap().component = comp_a;
+    let feat_b = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("BoxB"),
+        )
+        .unwrap();
+    doc.feature_mut(feat_b).unwrap().component = comp_b;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let st = model.state();
+    let mut cache = PlacedBodies::default();
+    let empty = BTreeMap::new();
+    let world1 = world_state_moved_reusing(&doc, &st, &empty, &mut cache).unwrap();
+    let a1 = world1.bodies.iter().find(|b| b.component == comp_a).unwrap().clone();
+    let b1 = world1.bodies.iter().find(|b| b.component == comp_b).unwrap().clone();
+
+    assert!(a1.body.smlib_refusal().is_none());
+    assert!(a1.body.nearest_face(Vec3::new(25.0, 5.0, 15.0)).is_some());
+    assert!(b1.body.smlib_refusal().is_none());
+    assert!(b1.body.nearest_face(Vec3::new(65.0, 5.0, 15.0)).is_some());
+    assert!(a1.body.holds_kernel_form());
+    assert!(b1.body.holds_kernel_form());
+
+    let mut moves = BTreeMap::new();
+    moves.insert(occ_a, rigid(Vec3::new(45.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    let world2 = world_state_moved_reusing(&doc, &st, &moves, &mut cache).unwrap();
+    assert!(!a1.body.holds_kernel_form(), "superseded placed copy must release its kernel forms");
+    assert!(b1.body.holds_kernel_form(), "reused active placed copy must retain its kernel forms");
+    let b2 = world2.bodies.iter().find(|b| b.component == comp_b).unwrap();
+    assert!(b2.body.holds_kernel_form());
 }
 
 #[test]
@@ -11257,6 +11323,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 centerline: None,
                 connectors: Vec::new(),
                 leave: [None, None],
+                continuity: [kernel::Continuity::G0; 2],
             },
             None,
         )
@@ -11946,6 +12013,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 centerline: None,
                 connectors,
                 leave,
+                continuity: [kernel::Continuity::G0; 2],
             },
             None,
         )

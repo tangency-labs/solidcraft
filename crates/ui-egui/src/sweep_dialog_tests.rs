@@ -4,10 +4,10 @@ use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
 use crate::viewport::Hit;
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, PathEntry, SweepOrientation};
-use solidcraft_kernel::api::record::Vec3;
 
 /// A square `Q` on XY and a path `P` 40 up the Z axis; the square's sketch id.
 fn setup(h: &mut Harness) -> u64 {
@@ -596,4 +596,37 @@ fn a_sweep_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
     let d = h.app.dialog.as_ref().unwrap();
     assert!(matches!(d.kind, Kind::Sweep { operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
     assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Rod"));
+}
+
+#[test]
+fn a_box_from_the_dialog_can_make_a_new_component_and_coil_does_not_offer_it() {
+    use crate::dialogs_new_component::{NEW_COMPONENT, primitive_offers};
+    assert!(["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone"].into_iter().all(primitive_offers));
+    assert!(!primitive_offers("solid.coil"));
+    let mut h = Harness::new();
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.box"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Primitive { operation, fields, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = NEW_COMPONENT;
+    for (key, value) in fields.iter_mut() {
+        if matches!(*key, "length" | "width" | "height") {
+            *value = "10".into();
+        }
+    }
+    d.op_auto.manual = true;
+    d.extra.insert("component_name".into(), json!(" Block "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let component = h.app.session.doc.find_component("Block").unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(feature.kind, FeatureKind::Box { .. }));
+    assert_eq!(feature.component, component);
+    let name = feature.name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Primitive { operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
+    assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Block"));
 }
