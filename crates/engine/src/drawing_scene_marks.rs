@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
-    CircularEdge, MAX_GROUP_EDGES, MarkCandidate, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
+    CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_feature_drawing::drawing_centre_mark;
@@ -155,11 +155,14 @@ pub(super) fn groups(
                 Some(Ok(shown)) => shown,
                 Some(Err(why)) => return Err(bad(CMD, format!("cannot scan shown bodies: {}", why.name()))),
             };
-            let (edges, candidates) = scan(&shown.of_view(&drawing_view::DrawnView::new(s, view.clone())), &view)?;
+            let (edges, candidates, lines) = scan(&shown.of_view(&drawing_view::DrawnView::new(s, view.clone())), &view)?;
             let resolved = resolve_exclusions(&s.doc, &s.model, &rule.exclude).map_err(|e| bad(CMD, e.to_string()))?;
+            let rims = lines.iter().flat_map(|line| line.indices.iter().zip(&line.sources));
             let by_index: BTreeMap<_, _> = edges
                 .iter()
-                .map(|edge| ((edge.edge.body.clone(), edge.edge.origin_feature, edge.edge.path.clone(), edge.index), &edge.edge))
+                .map(|edge| (edge.index, &edge.edge))
+                .chain(rims.map(|(index, edge)| (*index, edge)))
+                .map(|(index, edge)| ((edge.body.clone(), edge.origin_feature, edge.path.clone(), index), edge))
                 .collect();
             let mut excluded = BTreeSet::new();
             for (saved, found) in rule.exclude.iter().zip(resolved) {
@@ -169,12 +172,10 @@ pub(super) fn groups(
                     excluded.insert((edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone()));
                 }
             }
-            let dropped: Vec<bool> = candidates
-                .iter()
-                .map(|mark| {
-                    mark.sources.iter().any(|edge| excluded.contains(&(edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone())))
-                })
-                .collect();
+            let is_excluded = |sources: &[solidcraft_doc::drawing::dimension::ModelEdge]| {
+                sources.iter().any(|edge| excluded.contains(&(edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone())))
+            };
+            let dropped: Vec<bool> = candidates.iter().map(|mark| is_excluded(&mark.sources)).collect();
             let mut out: Vec<Mark> = candidates
                 .iter()
                 .zip(&dropped)
@@ -197,6 +198,17 @@ pub(super) fn groups(
                     *id,
                     Ok(bolt_circle_group(*id, centre, circle.diameter / 2.0 * frame.scale().factor(), view.line_group.value, iso)),
                 ));
+            }
+            // The centre line of each round feature the view sees from the side, kept unless one of
+            // its rims is excluded.
+            for line in lines.iter().filter(|line| !is_excluded(&line.sources)) {
+                let [a, b] = line.ends.map(|end| frame.to_paper(end) + *at);
+                let drawn = drawing_centre_mark::centre_line(a, b, AUTO_OVERSHOOT_MM).map(|segment| Group {
+                    object: *id,
+                    kind: ObjectKind::CentreMark,
+                    items: vec![stroke(segment, view.line_group.value, iso)],
+                });
+                out.push(automatic(*id, drawn.map_err(|e| e.to_string())));
             }
             Ok(out)
         })();
@@ -303,11 +315,11 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
     marks
 }
 
-/// Eligible sources for a saved view, independent of exclusions.
-pub(super) fn candidates(s: &Session, id: u64) -> Result<Vec<MarkCandidate>> {
+/// Eligible marks and lines for a saved view, independent of exclusions.
+pub(super) fn candidates(s: &Session, id: u64) -> Result<(Vec<MarkCandidate>, Vec<LineCandidate>)> {
     let drawing = s.drawing(CMD)?;
     if drawing.view(id).and_then(crate::drawing_view::no_model_edges).is_some() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let view = drawing.resolve_view(id).map_err(|e| bad(CMD, e.to_string()))?;
     if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, id) {
@@ -316,14 +328,17 @@ pub(super) fn candidates(s: &Session, id: u64) -> Result<Vec<MarkCandidate>> {
     let copy = (!s.pending_moves.is_empty()).then(|| super::designed(s));
     let shown = match drawing_view::shown(copy.as_ref().unwrap_or(s)) {
         Ok(shown) => shown,
-        Err(Unmeasured::NoBodies) => return Ok(Vec::new()),
+        Err(Unmeasured::NoBodies) => return Ok((Vec::new(), Vec::new())),
         Err(why) => return Err(bad(CMD, format!("cannot scan shown bodies: {}", why.name()))),
     };
-    scan(&shown.of_view(&drawing_view::DrawnView::new(s, view.clone())), &view).map(|(_, marks)| marks)
+    scan(&shown.of_view(&drawing_view::DrawnView::new(s, view.clone())), &view).map(|(_, marks, lines)| (marks, lines))
 }
 
-fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec<MarkCandidate>)> {
+/// The shown bodies' circular edges, the marks they group into, and the centre lines of the round
+/// features the view sees from the side.
+fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec<MarkCandidate>, Vec<LineCandidate>)> {
     let mut edges = Vec::new();
+    let mut lines = Vec::new();
     for item in &shown.bodies {
         let Some(body) = shown.body(item) else { return Err(bad(CMD, "a shown body no longer exists")) };
         if body.body.is_mesh() {
@@ -333,9 +348,10 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
         if edges.len() > MAX_GROUP_EDGES {
             return Err(bad(CMD, format!("more than {MAX_GROUP_EDGES} automatic-mark edges to group")));
         }
+        lines.extend(axis_lines(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?);
     }
     let marks = group_candidates(&edges).map_err(|e| bad(CMD, e.to_string()))?;
-    Ok((edges, marks))
+    Ok((edges, marks, lines))
 }
 
 /// The common paper construction for manual marks and later automatic marks.
@@ -361,7 +377,7 @@ pub(super) fn bolt_circle_group(id: u64, centre: Vec2, radius: f64, line_group: 
     Group { object: id, kind: ObjectKind::CentreMark, items }
 }
 
-fn stroke(line: solidcore_record::Seg2, line_group: LineGroup, iso: bool) -> Item {
+fn stroke(line: cad_values::Seg2, line_group: LineGroup, iso: bool) -> Item {
     let (a, b) = (line.start(), line.end());
     let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
     let d = LineKind::Centre.width_mm(line_group);

@@ -1,4 +1,4 @@
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::measure;
 use solidcraft_sketch::{ConstraintKind, Sketch};
@@ -3096,6 +3096,70 @@ fn a_midplane_parallel_to_a_world_plane_takes_that_world_planes_frame() {
     assert!(built.x.dist(Vec3::X) < 1e-9 && built.y.dist(Vec3::Y) < 1e-9, "the midplane takes the world XY frame: {built:?}");
 }
 
+/// #27437: two parallel planes tilted slightly from a world axis (e.g. 1e-6 to 1e-3 rad) must
+/// keep their tilted midplane rather than snapping onto the axis-aligned world plane through the
+/// world origin.
+#[test]
+fn a_midplane_between_slightly_tilted_parallel_planes_keeps_its_tilt_and_origin() {
+    use solidcraft_geom::PlaneGeom;
+
+    let st = ModelState::default();
+    for tilt in [1e-6, 1e-4, 1e-3, 1.04e-3, 1e-2] {
+        let n = Vec3::new(1.0, tilt, 0.0).normalized().unwrap();
+        let pa = Plane::from_normal(Vec3::new(-32.0, 0.0, 9.0), n).unwrap();
+        let pb = Plane::from_normal(Vec3::new(75.0, 0.1, 9.0), n).unwrap();
+        let mut doc = Document::new("tilted-midplane");
+        let a = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pa } }, Some("A")).unwrap();
+        let b = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pb } }, Some("B")).unwrap();
+        let mid = doc
+            .add_feature(
+                FeatureKind::ConstructionPlane {
+                    plane: PlaneRef::Midplane {
+                        a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
+                        b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
+                        old_frame: false,
+                    },
+                },
+                Some("M"),
+            )
+            .unwrap();
+        let vals = doc.param_values().0;
+        let built = doc.resolve_plane_in(&vals, &PlaneRef::Construction { feature: mid.into(), placement: None }, 0, 0, Some(&st)).unwrap();
+        let expected = solidcraft_kernel::datum::midplane(&pa, &pb).unwrap();
+        assert!(built.normal().dist(n) < 1e-12, "tilt={tilt}: expected normal {n:?}, got {:?} (origin {:?})", built.normal(), built.origin);
+        assert!(built.origin.dist(expected.origin) < 1e-9, "tilt={tilt}: expected origin {:?}, got {:?}", expected.origin, built.origin);
+        // Must sit halfway between A and B along the tilted normal.
+        let da = (pa.origin - built.origin).dot(n);
+        let db = (pb.origin - built.origin).dot(n);
+        assert!((da + db).abs() < 1e-9, "tilt={tilt}: midplane not halfway between A ({da}) and B ({db})");
+    }
+
+    // Parallel planes with only floating-point rounding noise off a world axis still take that
+    // world plane's frame (#18260).
+    let n = Vec3::new(1.0, 1e-15, 0.0).normalized().unwrap();
+    let pa = Plane::from_normal(Vec3::new(-32.0, 0.0, 9.0), n).unwrap();
+    let pb = Plane::from_normal(Vec3::new(75.0, 0.1, 9.0), n).unwrap();
+    let mut doc = Document::new("world-aligned-midplane");
+    let a = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pa } }, Some("A")).unwrap();
+    let b = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pb } }, Some("B")).unwrap();
+    let mid = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Midplane {
+                    a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
+                    b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
+                    old_frame: false,
+                },
+            },
+            Some("M"),
+        )
+        .unwrap();
+    let vals = doc.param_values().0;
+    let built = doc.resolve_plane_in(&vals, &PlaneRef::Construction { feature: mid.into(), placement: None }, 0, 0, Some(&st)).unwrap();
+    assert!(built.origin.dist(Vec3::new(21.5, 0.0, 0.0)) < 1e-9, "world-aligned midplane origin on X axis: {built:?}");
+    assert!(built.x.dist(Plane::YZ.x) < 1e-9 && built.y.dist(Plane::YZ.y) < 1e-9, "world-aligned midplane takes YZ frame: {built:?}");
+}
+
 /// #18260: a design saved before the midplane took a world plane's frame keeps it. The pending
 /// format change marks every midplane of an older design, so the sketch drawn on it opens
 /// where it was drawn; a design saved now takes the world plane's frame.
@@ -3435,6 +3499,39 @@ fn empty_boolean_targets_without_overlap_keep_plain_message() {
         model.evaluate(&doc);
         assert_eq!(model.result(cut).unwrap().error.as_deref(), Some("there is no body to cut or intersect"));
     }
+}
+
+/// #27041: each step of a timeline keeps its own list of bodies for as long as the timeline is
+/// kept. A step that adds a body to the list it starts from (cloned at its exact length) grows
+/// it, and a growing list doubles, so 800 separate boxes kept room for up to twice their bodies
+/// at every step: about 280 MB. Every kept step's lists are exactly as long as they need to be.
+#[test]
+fn every_step_keeps_its_bodies_in_a_list_of_their_exact_size() {
+    let mut doc = Document::new("Boxes");
+    for i in 0..40 {
+        cube(&mut doc, Vec3::new(f64::from(i) * 30.0, 0.0, 0.0), [20.0; 3], Operation::NewBody);
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert_eq!(m.state().bodies.len(), 40);
+    for (i, r) in m.results.iter().enumerate() {
+        assert!(r.error.is_none(), "step {i}: {:?}", r.error);
+        assert_eq!(r.state.bodies.len(), i + 1);
+        assert_eq!(r.state.bodies.capacity(), r.state.bodies.len(), "step {i}");
+    }
+}
+
+/// #27041: every step keeps its own copy of every body, so a body's frame is kept behind one
+/// pointer, the identity behind none, not inline (two 4x4 matrices were 264 bytes of each body).
+/// It reads back as the matrix it was given, the identity as the identity.
+#[test]
+fn a_body_keeps_its_frame_behind_one_pointer() {
+    let turn = crate::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.5);
+    assert_eq!(*crate::SharedMat::new(turn), turn);
+    assert_eq!(*crate::SharedMat::from(crate::IDENTITY), crate::IDENTITY);
+    assert_eq!(crate::SharedMat::new(crate::IDENTITY), crate::SharedMat::IDENTITY);
+    assert_eq!(*crate::SharedMat::default(), crate::IDENTITY);
+    assert_eq!(std::mem::size_of::<crate::SharedMat>(), std::mem::size_of::<usize>());
 }
 
 /// A box of `size` at `corner`, made with `operation`.
@@ -4357,8 +4454,8 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
         Vec2::new(-4., 3.),
     ];
     let source = solidcraft_kernel::extrude_planar_regions(
-        &solidcore_record::Plane::XY,
-        &[solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&outline), holes: vec![] }],
+        &cad_values::Plane::XY,
+        &[cad_values::Region2 { outer: cad_values::Loop2::polygon(&outline), holes: vec![] }],
         0.,
         5.,
     )
@@ -4408,7 +4505,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
         })
         .unwrap();
     let solidcraft_kernel::FaceSurface::Plane { normal, .. } = spot.surface.unwrap() else { panic!("planar wall") };
-    let plane = solidcore_record::Plane::from_normal(spot.point, normal.vec()).unwrap();
+    let plane = cad_values::Plane::from_normal(spot.point, normal.vec()).unwrap();
     let sketch = doc
         .add_feature(
             FeatureKind::Sketch {
