@@ -3372,6 +3372,7 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
         || app.viewport.joint_handles.is_some()
         || app.viewport.text_drag.is_some()
         || crate::occurrence_drag::active(app)
+        || crate::occurrence_rotate::active(app)
         || crate::joint_drag::cancellable(app)
 }
 
@@ -3382,6 +3383,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     if crate::joint_handles::cancel(app)
         || crate::sketch_text_move::cancel_drag(app)
         || crate::occurrence_drag::cancel(app)
+        || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
     {
         return true;
@@ -3855,6 +3857,20 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 {
                     app.last_escape = None;
                     if let Err(why) = app.run("annotation.finish", json!({})) {
+                        app.set_status(why, true);
+                    }
+                    continue;
+                }
+                // And Assemble mode, as Annotate mode.
+                if again
+                    && !repeat
+                    && app.tool.is_none()
+                    && app.dialog.is_none()
+                    && crate::workspace::focused_sketch(app).is_none()
+                    && app.session.assembling()
+                {
+                    app.last_escape = None;
+                    if let Err(why) = app.run("assemble.finish", json!({})) {
                         app.set_status(why, true);
                     }
                     continue;

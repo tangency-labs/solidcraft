@@ -1270,6 +1270,8 @@ pub struct Session {
     pub(crate) sketch_entry: Option<SketchEntry>,
     /// Annotate mode, while it is open (`annotation.begin`).
     pub(crate) annotating: Option<cmd::annotation_mode::AnnotateEntry>,
+    /// Assemble mode, while it is open (`assemble.begin`): the design it was entered in.
+    pub(crate) assembling: Option<String>,
     /// Sketch temporarily shown while editing a feature that consumes it. View state only.
     pub feature_edit_sketch: Option<u64>,
     pub selection: Vec<Sel>,
@@ -2243,6 +2245,7 @@ impl Session {
             model_focus: false,
             sketch_entry: None,
             annotating: None,
+            assembling: None,
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
@@ -5406,6 +5409,7 @@ impl Session {
             model_focus: self.model_focus,
             sketch_entry: self.sketch_entry.clone(),
             annotating: self.annotating.clone(),
+            assembling: self.assembling.clone(),
             feature_edit_sketch: self.feature_edit_sketch,
             selection: self.selection.clone(),
             selection_all_bodies: self.selection_all_bodies,

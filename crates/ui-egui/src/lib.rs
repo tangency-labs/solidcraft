@@ -205,6 +205,7 @@ pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
 pub(crate) mod motion;
 pub mod occurrence_drag;
+pub mod occurrence_rotate;
 #[cfg(test)]
 mod pattern_arrow_tests;
 #[cfg(test)]
