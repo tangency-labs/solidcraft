@@ -306,6 +306,77 @@ pub fn region_reach_lower(_region: &Region2, _from: Vec2, _along: PlaneDirection
     None
 }
 
+/// `regions` on `plane` extruded from `start` to `end` along its normal.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude(_plane: &Plane, _regions: &[Region2], _start: f64, _end: f64) -> Result<Vec<Body>> {
+    refused("extrude")
+}
+
+/// `body` turned by `angle` about `axis` through `origin`, then moved by `translate`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn transform(_body: &Body, _translate: Vec3, _origin: Vec3, _axis: Vec3, _angle: f64) -> Result<Body> {
+    refused("transform")
+}
+
+/// `f` run with a panic in it caught, as the solidcore build guards a feature's kernel work: its
+/// answer or refusal as it is, a panic as the internal error naming `what`.
+///
+/// # Errors
+/// `f`'s, or [`KernelError::Internal`] when it panics.
+pub fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let words = p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+        Err(KernelError::Internal(format!("{what}: {words}")))
+    })
+}
+
+/// The stub build's face offsets, as `solidcraft_kernel::surfaces` in the solidcore build.
+pub mod surfaces {
+    use super::{Body, Result, refused};
+
+    /// Faces `picked` of `body` offset by `distance`, stitched within `tolerance`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn offset_faces(_body: &Body, _picked: &[usize], _distance: f64, _tolerance: f64) -> Result<Body> {
+        refused("offset")
+    }
+}
+
+/// The stub build's joining of pieces, as `solidcraft_kernel::ops` in the solidcore build.
+pub mod ops {
+    use super::{Body, Result, refused};
+
+    /// Bodies apart from each other as one body of several pieces: none for no pieces, the one
+    /// piece as it is, and otherwise refused, since joining needs a kernel.
+    ///
+    /// # Errors
+    /// Two or more pieces, in the stub build.
+    pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
+        match pieces.len() {
+            0 => Ok(None),
+            1 => Ok(pieces.into_iter().next()),
+            _ => refused("join"),
+        }
+    }
+}
+
+/// The stub build's cap test, as `solidcraft_kernel::splitface` in the solidcore build.
+pub mod splitface {
+    use super::{Body, Plane, unanswered};
+
+    /// Whether `body` has a planar face square to `plane`'s normal at `height`: counted, and
+    /// false, since the stub reads no face's surface.
+    #[must_use]
+    pub fn has_cap_at(_body: &Body, _plane: &Plane, _height: f64, _span: f64) -> bool {
+        unanswered("splitface::has_cap_at", false)
+    }
+}
+
 /// The label of face `face` of `b`: counted, since the stub reads no face's surface.
 #[must_use]
 pub fn face_label(_b: &Body, _face: usize) -> FaceLabel {
@@ -363,5 +434,25 @@ mod tests {
         );
         assert!(boolean(&body, &body, BoolOp::Union).is_err());
         assert_eq!(body.vertex_point(0), None);
+    }
+
+    /// The plastic features' calls: refused in the stub's words, a lone piece passed through, and
+    /// a feature's panic caught as the internal error.
+    #[test]
+    fn plastic_calls_refuse_or_pass_through() {
+        let body = Body::held(std::sync::Arc::new(Held));
+        let words = |r: Result<Body>| r.map(|_| ()).unwrap_err().to_string();
+        let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        assert_eq!(words(transform(&body, o, o, z, 1.0)), "the operation failed: transform: this build has no geometry kernel");
+        assert_eq!(words(surfaces::offset_faces(&body, &[0], 1.0, 1e-6)), "the operation failed: offset: this build has no geometry kernel");
+        assert!(extrude(&Plane::XY, &[], 0.0, 1.0).is_err());
+        assert!(matches!(ops::join_pieces(Vec::new()), Ok(None)));
+        assert_eq!(ops::join_pieces(vec![body.clone()]).ok().flatten().map(|b| b.face_count()), Some(6));
+        assert!(ops::join_pieces(vec![body.clone(), body.clone()]).is_err());
+        assert!(!splitface::has_cap_at(&body, &Plane::XY, 0.0, 1.0));
+        assert_eq!(guard("lip", || Ok(3)), Ok(3));
+        #[allow(clippy::panic)]
+        let caught = guard::<()>("lip", || panic!("boom"));
+        assert_eq!(caught, Err(KernelError::Internal("lip: boom".into())));
     }
 }
