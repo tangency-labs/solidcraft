@@ -48,6 +48,7 @@
 //! cell, whole or trimmed, is measured against the outline as drawn and left solid when it comes
 //! nearer than a web.
 
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::Loop2;
@@ -57,7 +58,7 @@ use solidcraft_math::prelude::*;
 use super::exact;
 use super::free::{self, Cell as FreeCell, intersections};
 use super::lattice::Lattice;
-use super::region::{Convex, Loop, Prim, Region, clip_halfplane, keepout_loops, poly_area, poly_centroid};
+use super::region::{Bounds, Convex, Loop, Prim, Region, clip_halfplane, keepout_loops, poly_area, poly_centroid};
 use super::region::{ring_next, ring_prev};
 use super::{CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, lattice_loops, points_to_prims, push};
 
@@ -81,6 +82,16 @@ const MITER_MOST: f64 = 0.05;
 const RIM_TOL: f64 = 1e-6;
 /// The mantissa bits of an `f64`: a hash's top 53 bits as a fraction in `[0, 1)`.
 const MANTISSA_BITS: u32 = 53;
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`loops_cross`] on this thread, to count the work in tests.
+    static LOOPS_CROSS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "voronoi_tests.rs"]
+mod tests;
 
 /// The splitmix64 finaliser: every bit of the input moves about half the bits of the output.
 fn mix(mut x: u64) -> u64 {
@@ -331,30 +342,40 @@ fn inset_loops(loops: &[Loop], (fields, keepouts): (bool, bool), w: f64) -> Opti
     }
     // Keep-outs left as drawn although asked to move.
     let mut stuck: Vec<bool> = roles.iter().zip(&moved).map(|(&k, m)| k && keepouts && m.is_none()).collect();
+    let mut now: Vec<Loop> = loops
+        .iter()
+        .zip(&moved)
+        .zip(&stuck)
+        .map(|((lp, m), &s)| match m {
+            Some(m) if !s => m.clone(),
+            _ => lp.clone(),
+        })
+        .collect();
+    // Whether two loops cross depends on those two loops alone, and a loop only changes when it is
+    // left as drawn: what was found for a pair stands until one of the two is blamed.
+    let mut known: BTreeMap<(usize, usize), bool> = BTreeMap::new();
     loop {
-        let now: Vec<Loop> = loops
-            .iter()
-            .zip(&moved)
-            .zip(&stuck)
-            .map(|((lp, m), &s)| match m {
-                Some(m) if !s => m.clone(),
-                _ => lp.clone(),
-            })
-            .collect();
         let role = |k: usize| roles.get(k).copied().unwrap_or(false);
         let is_moved = |k: usize| moved.get(k).is_some_and(Option::is_some) && !stuck.get(k).copied().unwrap_or(true);
         // A moved keep-out that crosses another loop, or nests differently, would turn a
         // keep-out into field: it is left as drawn.
         let mut blame: Vec<usize> = Vec::new();
-        for (i, a) in now.iter().enumerate() {
-            for (j, b) in now.iter().enumerate().skip(i + 1) {
-                if loops_cross(a, b) {
-                    let mine = [i, j].into_iter().filter(|&k| role(k) && is_moved(k));
-                    let before = blame.len();
-                    blame.extend(mine);
-                    if blame.len() == before {
-                        return None;
-                    }
+        for (i, j) in bounds_overlapping(&now) {
+            let (Some(a), Some(b)) = (now.get(i), now.get(j)) else { continue };
+            let crossed = match known.get(&(i, j)) {
+                Some(&c) => c,
+                None => {
+                    let c = loops_cross(a, b);
+                    known.insert((i, j), c);
+                    c
+                }
+            };
+            if crossed {
+                let mine = [i, j].into_iter().filter(|&k| role(k) && is_moved(k));
+                let before = blame.len();
+                blame.extend(mine);
+                if blame.len() == before {
+                    return None;
                 }
             }
         }
@@ -377,14 +398,75 @@ fn inset_loops(loops: &[Loop], (fields, keepouts): (bool, bool), w: f64) -> Opti
             if let Some(s) = stuck.get_mut(k) {
                 *s = true;
             }
+            if let (Some(slot), Some(lp)) = (now.get_mut(k), loops.get(k)) {
+                *slot = lp.clone();
+            }
+            known.retain(|&(i, j), _| i != k && j != k);
         }
     }
 }
 
+/// The pairs `(i, j)`, `i < j`, in that order, of loops whose bounds overlap: the only pairs
+/// [`loops_cross`] can find crossing (it starts by the same test on the same bounds). A sweep along
+/// x finds them; bounds that are not finite fall back to every pair.
+fn bounds_overlapping(loops: &[Loop]) -> Vec<(usize, usize)> {
+    let bounds: Vec<Bounds> = loops.iter().map(Loop::bounds).collect();
+    let mut pairs = Vec::new();
+    if !bounds.iter().all(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())) {
+        for i in 0..loops.len() {
+            for j in i + 1..loops.len() {
+                pairs.push((i, j));
+            }
+        }
+        return pairs;
+    }
+    let mut order: Vec<usize> = (0..bounds.len()).collect();
+    order.sort_by(|&a, &b| match (bounds.get(a), bounds.get(b)) {
+        (Some(p), Some(q)) => p.x0.total_cmp(&q.x0).then(a.cmp(&b)),
+        _ => a.cmp(&b),
+    });
+    for (n, &i) in order.iter().enumerate() {
+        let Some(bi) = bounds.get(i) else { continue };
+        for &j in order.iter().skip(n + 1) {
+            let Some(bj) = bounds.get(j) else { continue };
+            if bj.x0 > bi.x1 {
+                break;
+            }
+            if bi.overlaps(bj, 0.0) {
+                pairs.push((i.min(j), i.max(j)));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs
+}
+
 /// Whether two loops cross or touch.
 fn loops_cross(a: &Loop, b: &Loop) -> bool {
+    #[cfg(test)]
+    LOOPS_CROSS_CALLS.with(|c| c.set(c.get() + 1));
     a.bounds().overlaps(&b.bounds(), 0.0)
         && a.prims.iter().any(|p| b.prims.iter().any(|q| p.bounds().overlaps(&q.bounds(), 0.0) && !intersections(p, q).is_empty()))
+}
+
+/// The corners of an opening's loop (the opening on its left) that a bit of radius `r` cannot
+/// cut: sharp ones, and rounds tighter than `r`. A corner or round at a point `drawn` accepts
+/// follows an edge as it was drawn, and is not counted.
+fn tight_corners(prims: &[Prim], r: f64, drawn: &dyn Fn(Vec2) -> bool) -> (usize, usize) {
+    let n = prims.len();
+    let sharp = (0..n)
+        .filter(|&k| {
+            let (Some(p), Some(q)) = (prims.get(k), prims.get(ring_next(k, n))) else { return false };
+            let (u, v) = (p.direction_at(p.end()), q.direction_at(q.start()));
+            u.cross(v).atan2(u.dot(v)) > MITER_MOST && !drawn(p.end())
+        })
+        .count();
+    let small = prims
+        .iter()
+        .filter(|p| matches!(**p, Prim::Arc { r: at, sweep, .. } if sweep > MITER_MOST && at < r - ROUND_TOL))
+        .filter(|p| !(drawn(p.start()) && drawn(p.end())))
+        .count();
+    (sharp, small)
 }
 
 /// A trimmed cell's piece as a convex polygon, when it is one of straight sides.
@@ -525,6 +607,17 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
     let Some(bounds) = region.bounds() else {
         return Ok(out);
     };
+    let (mut sharp, mut small) = (0, 0);
+    // Whether `x` lies on an edge that is trimmed freely, as it was drawn.
+    let drawn = |x: Vec2| {
+        region.prims.iter().zip(&region.keepout).any(|(p, &k)| (if k { keepout_clip } else { field_clip }) == Clip::Free && p.distance(x) <= RIM_TOL)
+    };
+    let mut count = |pieces: &[(Vec<Prim>, f64)]| {
+        for (prims, _) in pieces {
+            let (a, b) = tight_corners(prims, spec.corner_radius, &drawn);
+            (sharp, small) = (sharp + a, small + b);
+        }
+    };
     // A cell reaches up to a pitch past its lattice cell.
     for (i, j) in lat.cells_in(&bounds.grown(lat.p))? {
         let Some((c, poly)) = cell_polygon(&lat, spec, i, j) else {
@@ -577,6 +670,9 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
                     out.warnings.push(format!("cell ({i}, {j}) would leave a rim thinner than the web and was left solid"));
                     continue;
                 }
+                if spec.corner_radius > 0.0 {
+                    count(&pieces);
+                }
                 push(&mut out, spec, (i, j, c), CellKind::Whole, loops, area);
             }
             continue;
@@ -626,11 +722,20 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
             Some(pieces) => {
                 let area: f64 = pieces.iter().map(|p| p.1).sum();
                 if area > MIN_AREA {
+                    if spec.corner_radius > 0.0 {
+                        count(&pieces);
+                    }
                     push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
                 }
             }
             None => out.warnings.push(format!("cell ({i}, {j}) could not be trimmed to the field and was left solid")),
         }
+    }
+    if sharp + small > 0 {
+        out.warnings.push(format!(
+            "{sharp} corners are sharp and {small} are rounded under the corner radius of {} mm: a bit of that radius cannot cut them (clip `whole` leaves out the cells at the edge)",
+            spec.corner_radius
+        ));
     }
     Ok(out)
 }

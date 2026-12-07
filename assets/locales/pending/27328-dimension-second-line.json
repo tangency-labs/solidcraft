@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.drawing_dimension_tool.second": "Pick a second line to dimension the distance to it."
+  },
+  "ar": {
+    "ui.drawing_dimension_tool.second": "اختر خطًا ثانيًا لتحديد بُعد المسافة إليه."
+  },
+  "de": {
+    "ui.drawing_dimension_tool.second": "Wählen Sie eine zweite Linie, um den Abstand zu ihr zu bemaßen."
+  },
+  "es": {
+    "ui.drawing_dimension_tool.second": "Selecciona una segunda línea para acotar la distancia hasta ella."
+  },
+  "fr": {
+    "ui.drawing_dimension_tool.second": "Sélectionnez une deuxième ligne pour coter la distance jusqu'à elle."
+  },
+  "he": {
+    "ui.drawing_dimension_tool.second": "בחרו קו שני כדי למדוד את המרחק אליו."
+  },
+  "ja": {
+    "ui.drawing_dimension_tool.second": "2 本目の線を選ぶと、その線までの距離の寸法になります。"
+  },
+  "ko": {
+    "ui.drawing_dimension_tool.second": "두 번째 선을 선택하면 그 선까지의 거리 치수를 만듭니다."
+  },
+  "vi": {
+    "ui.drawing_dimension_tool.second": "Hãy chọn đường thứ hai để ghi kích thước khoảng cách đến đường đó."
+  },
+  "zh": {
+    "ui.drawing_dimension_tool.second": "请选择第二条线，以标注到该线的距离。"
+  }
+}

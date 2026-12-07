@@ -6,9 +6,9 @@
 //! `name = expression`, which also defines the user parameter `name` (#7567).
 
 use crate::ui_kit::{Container, Surface};
+use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition};
 use solidcraft_engine::geom::prelude::*;
@@ -285,6 +285,14 @@ fn construction_length(t: &Tool, b: &DimBox) -> bool {
 /// The id of the `i`th value box of the tool being drawn.
 pub(crate) fn box_id(i: usize) -> egui::Id {
     egui::Id::unique(("sc_dim", i))
+}
+
+/// Whether the active tool has an unlocked live value box focused (typing replaces its
+/// cursor-driven preview). Design Undo/Redo must reach the model rather than `TextEdit`'s empty
+/// local history.
+pub(crate) fn unlocked_box_focused(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let Some(t) = app.tool.as_ref() else { return false };
+    (0..t.dims.len()).any(|i| !t.dims[i].locked && ctx.memory(|m| m.has_focus(box_id(i))))
 }
 
 /// Where the preview and the value boxes put the tool's next point for the hover `p`: for a
@@ -837,6 +845,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
         return;
     }
     let Some(mut t) = app.tool.take() else { return };
+    // Undo/Redo triggered outside the viewport (for example the Undo button) still leaves a line
+    // or tangent arc chain pointing at the removed curve's end until `rejoin` updates `pts`.
+    crate::sketch_line_arc::rejoin(app, &mut t);
     // A pick whose curve the Undo button took away goes before the boxes are decided (#23086).
     if crate::sketch_tools::drop_gone_picks(app, &mut t) {
         app.set_tool_hint(crate::tools::hint(t.cmd));
@@ -1099,6 +1110,20 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
             quiet = true;
         }
     }
+    // Restore keyboard focus to the primary box if a stage > 0 tool lost focus without a dialog,
+    // menu, or another widget claiming it (for example after Undo, a toolbar button, or Enter on
+    // an invalid expression).
+    let unclaimed_stage_focus = !t.pts.is_empty()
+        && !t.dims.is_empty()
+        && source.is_none()
+        && ui.ctx().memory(|m| m.focused().is_none())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && !crate::ui_kit::Menu::any_open(ui.ctx())
+        && app.dialog.is_none()
+        && !app.ui.palette_open
+        && !app.prefs_window.shell.open
+        && ui.ctx().memory(|m| m.top_modal_layer().is_none());
+    let focus = focus || unclaimed_stage_focus;
     for (i, b) in t.dims.iter_mut().enumerate() {
         if quiet {
             continue;
@@ -1168,7 +1193,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                     // `Response::has_focus` is false while the window is not the focused one, which
                     // would drop a script's Enter (`ui.key`) sent from another window.
                     any_focused |= ui.memory(|m| m.has_focus(r.id)) || r.has_focus() || r.lost_focus() || focus;
-                    if has_focus && ui.is_sizing_pass() {
+                    // A newly activated field receives focus inside this sizing pass too.
+                    // Preserve that request until the area becomes visible.
+                    if (has_focus || (focus && i == 0)) && ui.is_sizing_pass() {
                         ui.ctx().data_mut(|d| d.insert_temp(refocus, Some(id)));
                     }
                 });

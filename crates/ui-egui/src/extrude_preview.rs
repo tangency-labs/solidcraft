@@ -3,8 +3,8 @@ use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::{Seg2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec3};
 use solidcraft_engine::{Sel, doc::Document, geom::Aabb3};
 
 use crate::{
@@ -85,7 +85,9 @@ impl StraightPreview {
         if !distance.is_finite() || distance.abs() > 1e6 {
             return None;
         }
+        // New Component builds the same material as New Body.
         let operation = params.get("operation").and_then(Value::as_str).unwrap_or("new");
+        let operation = if solidcraft_engine::doc::Operation::names_new_component(operation) { "new" } else { operation };
         if !matches!(operation, "new" | "join" | "cut" | "intersect") {
             return None;
         }
@@ -167,10 +169,14 @@ impl StraightPreview {
             points: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            routes: None,
+            evaluated: None,
             report: None,
             tapered: Vec::new(),
+            grown: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
+            plates: Vec::new(),
             replaced: Vec::new(),
             outlines: Vec::new(),
             error: crate::preview::extrusion_target_error(&app.session, commands, &app.session.model.state()),

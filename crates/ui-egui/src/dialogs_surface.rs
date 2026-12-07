@@ -6,13 +6,14 @@ use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Field, Numeric};
 
+pub(crate) use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-pub(crate) use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Construction, Continuity};
+use solidcraft_panel_layout::continuity::{self, Levels};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, OP_LABELS, OPS, op_index};
@@ -42,11 +43,21 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"thickness": thickness, "symmetric": symmetric, "operation": OPS.get(*operation).copied().unwrap_or("new")});
         // `to_object`: the edges go up to the plane, face or body in the To Object input, not a
         // distance. An extension back to the surface's own bounds shows as Distance.
+        // `mode`: how the surface goes on past its edges, as the Continuity row shows it: 0
+        // natural (the default, not sent), 1 tangent (G1), 2 curvature (G2); a law extension (3)
+        // is kept as stored, with its angle.
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
-            FeatureKind::SurfaceExtend { distance, up_to, .. }) {
+            FeatureKind::SurfaceExtend { distance, up_to, mode, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
             to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
-        } => if *to_object { json!({}) } else { json!({"distance": distance}) };
+            mode: usize = 0 => extend_mode_index(*mode),
+        } => {
+            let mut p = if *to_object { json!({}) } else { json!({"distance": distance}) };
+            if let Some(word) = EXTEND_MODES.get(*mode).filter(|_| (1..EXTEND_LAW).contains(mode)) {
+                p["mode"] = json!(word);
+            }
+            p
+        };
         Fair("surface.fair", "ui.fair_surface_title", [("Surface or faces", BODIES | FACES, true)],
             FeatureKind::SurfaceFair { strength, iterations, keep_edges, tolerance, .. }) {
             strength: f64 = 1.0 => *strength,
@@ -56,8 +67,8 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"strength": strength, "iterations": iterations, "keep_edges": keep_edges});
         Match("surface.match", "ui.match_surface_title", [("Surface or face", BODIES | FACES, true), ("Target", BODIES | FACES, false), ("Target edges", EDGES, true)],
             FeatureKind::SurfaceMatch { order, .. }) {
-            order: usize = 1 => MATCH_CONTINUITY.iter().position(|(_, word)| *word == order.as_str()).unwrap_or(1),
-        } => json!({"order": MATCH_CONTINUITY.get(*order).map_or("g2", |(_, word)| *word)});
+            order: Continuity = Continuity::G2 => *order,
+        } => json!({"order": order.as_str()});
         Morph("surface.morph", "ui.morph_surface_title", [("Surface or faces", BODIES | FACES, true), ("ui.morph_base_surface", BODIES | FACES, false), ("ui.morph_target_surface", BODIES | FACES, false)],
             FeatureKind::SurfaceMorph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original, .. }) {
             map_mode: usize = 0 => usize::from(matches!(map_mode, solidcraft_engine::doc::MorphMapMode::Translate)),
@@ -74,6 +85,37 @@ crate::dialog_descriptor::dialog_descriptors! {
             "swap_uv": swap_uv,
             "keep_original": keep_original,
         });
+        // The two faces are picked, each where its surface is kept (#24974): the command takes a
+        // point on each, which also says which side of the other surface stays.
+        Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
+            FeatureKind::SurfaceFillet { radius, trim, extend, .. }) {
+            radius: String = "2 mm".into() => radius.to_string(),
+            trim: usize = 0 => trim_index(trim),
+            extend: bool = false => *extend,
+        } => trim_params(json!({"radius": radius, "extend": extend}), *trim);
+        // `ctype`: an index into [`crate::dialogs::CHAMFER_TYPES`]; `distance2` and `angle` are
+        // sent for their type only.
+        Chamfer("surface.chamfer", "cmd.surface_chamfer", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
+            FeatureKind::SurfaceChamfer { distance, distance2, angle, flip, trim, extend, .. }) {
+            distance: String = "2 mm".into() => distance.to_string(),
+            ctype: usize = 0 => if distance2.is_some() { 1 } else { usize::from(angle.is_some()) * 2 },
+            distance2: String = "2 mm".into() => distance2.as_ref().map_or_else(|| "2 mm".into(), |d| d.to_string()),
+            angle: String = "45 deg".into() => angle.as_ref().map_or_else(|| "45 deg".into(), |a| a.to_string()),
+            flip: bool = false => *flip,
+            trim: usize = 0 => trim_index(trim),
+            extend: bool = false => *extend,
+        } => {
+            let mut p = json!({"distance": distance, "extend": extend});
+            match *ctype {
+                1 => p["distance2"] = json!(distance2),
+                2 => p["angle"] = json!(angle),
+                _ => {}
+            }
+            if *ctype > 0 {
+                p["flip"] = json!(flip);
+            }
+            trim_params(p, *trim)
+        };
         ; custom {
             /// `direction`: an index into [`EXTRUDE_SIDES`]; `to_object`: the extent is To Object
             /// (the To Object input holds the pick), with `to_offset` past it (empty: none);
@@ -191,28 +233,44 @@ impl Surf {
     }
 }
 
-/// The one control that chooses a continuity order, wherever one is chosen: a dropdown of
-/// `allowed` (what the construction builds, `Construction::offered`). Its labels are the orders'
-/// plain words and its hover text a line per order naming its code, both from the kernel's one
-/// table of orders; a value not in `allowed` shows the first. Tokens: `row, dropdown`.
+/// The levels `allowed` offers, for the shared continuity picker (`allowed` is a construction's
+/// run of orders, `Construction::offered`).
+pub(crate) fn levels(allowed: &[Continuity]) -> Levels {
+    let order = |g: Option<&Continuity>| g.map_or(Continuity::G1.order(), |g| g.order());
+    Levels::new(order(allowed.first()), order(allowed.last()))
+}
+
+/// The continuity picker's hover text in the user's language: a line per level, then `note`.
+pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
+    levels.help(|id| solidcraft_ui_text::tr_by_id(id).to_string(), note)
+}
+
+/// The one control that chooses a continuity order, wherever one is chosen: the shared
+/// continuity picker (`solidcraft_panel_layout::continuity`, also `ui_kit::continuity`) over
+/// `allowed` (what the construction builds, `Construction::offered`). Its labels name the order
+/// and its code, "Curvature (G2)", and its hover text has a line per order; a value not in
+/// `allowed` shows the first. Tokens: `row, dropdown`.
 pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
-    continuity_row_explained(host, label, id, value, allowed, &continuity_tip(allowed))
+    continuity_row_noted(host, label, id, value, allowed, None)
 }
 
-/// [`continuity_row`] whose hover text says what each order builds there (`tip`, which names
-/// each order's code), for a choice whose orders stand for constructions (a fillet's corners).
-pub(crate) fn continuity_row_explained(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity], tip: &str) {
-    let labels: Vec<_> = allowed.iter().map(|order| order.label_id()).collect();
-    let mut index = allowed.iter().position(|order| order == value).unwrap_or(0);
-    render(host, [Field::choice(id, label, &mut index, &labels).with_help(tip)]);
-    if let Some(selected) = allowed.get(index) {
-        *value = *selected;
+/// [`continuity_row`] with a feature's own line under the orders' hover lines (what a patch does
+/// at a corner).
+pub(crate) fn continuity_row_noted(
+    host: &mut impl ToolBody,
+    label: &str,
+    id: &str,
+    value: &mut Continuity,
+    allowed: &[Continuity],
+    note: Option<&str>,
+) {
+    let mut level = value.order();
+    let levels = levels(allowed);
+    let help = continuity_help(levels, note);
+    continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
+    if let Some(chosen) = Continuity::from_order(level) {
+        *value = chosen;
     }
-}
-
-/// The hover text of a continuity choice: each order's own line, which names its code.
-pub(crate) fn continuity_tip(allowed: &[Continuity]) -> String {
-    allowed.iter().map(|g| solidcraft_ui_text::tr_by_id(g.tip_id())).collect::<Vec<_>>().join("\n")
 }
 
 /// What each dialog's continuity rows offer: the orders its construction builds, from the
@@ -221,11 +279,10 @@ fn patch_orders() -> Vec<Continuity> {
     Construction::Patch.offered()
 }
 
-/// The patch's hover text: each order's line, then what the patch reaches at a corner whose
-/// faces meet each other with different curvatures (tangent only: no surface smooth at the corner
-/// has both curvatures there).
-fn patch_continuity_tip() -> String {
-    format!("{}\n{}", continuity_tip(&patch_orders()), tr!("ui.patch_continuity_corner_tip"))
+/// The patch's own hover line: what it reaches at a corner whose faces meet each other with
+/// different curvatures (tangent only: no surface smooth at the corner has both curvatures there).
+fn patch_corner_note() -> String {
+    tr!("ui.patch_continuity_corner_tip").to_string()
 }
 
 fn blend_orders() -> Vec<Continuity> {
@@ -238,8 +295,44 @@ pub(crate) fn boundary_orders() -> Vec<Continuity> {
     Construction::Network.offered()
 }
 
-/// The continuity of a surface matched to its target's edge chain.
-const MATCH_CONTINUITY: [(&str, &str); 3] = [("Tangent (G1)", "g1"), ("Curvature (G2)", "g2"), ("Curvature change (G3)", "g3")];
+/// What Surface Fillet and Surface Chamfer leave of the two surfaces: both cut back and sewn,
+/// only the first, or neither (the round or bevel alone).
+const FILLET_TRIMS: [(&str, &str); 3] = [("Both", "both"), ("ui.surface_fillet_trim_first", "first"), ("None", "none")];
+
+/// A saved trim as an index into [`FILLET_TRIMS`].
+fn trim_index(trim: &solidcraft_engine::doc::FilletTrim) -> usize {
+    use solidcraft_engine::doc::FilletTrim;
+    match trim {
+        FilletTrim::Both => 0,
+        FilletTrim::First => 1,
+        FilletTrim::None => 2,
+    }
+}
+
+/// `p` with the trim at `index`; the default (both) is left out, as the feature saves it.
+fn trim_params(mut p: Value, index: usize) -> Value {
+    if let Some((_, word)) = FILLET_TRIMS.get(index).filter(|_| index > 0) {
+        p["trim"] = json!(word);
+    }
+    p
+}
+
+/// One of the two faces of a Surface Fillet or Chamfer as the command takes it: its body and the
+/// picked point, which also chooses the side of the other surface that is kept.
+fn fillet_face(picks: &[Sel], which: &str) -> Result<Value, String> {
+    match picks.first() {
+        Some(Sel::Face { body, point, .. }) => Ok(json!({"body": body, "point": pt(*point)})),
+        _ => Err(format!("pick a face of the {which} surface, on the side to keep")),
+    }
+}
+
+/// The rows Surface Fillet and Surface Chamfer share: what is left of the two surfaces, and
+/// whether a surface that stops short is extended to meet the other.
+fn fillet_trim_rows(host: &mut impl ToolBody, trim: &mut usize, extend: &mut bool) -> bool {
+    let enter = render(host, [Field::choice("fillet_trim", "ui.trim", trim, &FILLET_TRIMS.map(|(label, _)| label))]);
+    render(host, [Field::section("fillet_options", "Options", true, vec![Field::toggle("extend", "Extend to meet", extend)])]);
+    enter
+}
 
 /// What a boundary surface becomes: a body of its own, or part of the body of its edges.
 const BOUNDARY_OPS: [&str; 2] = ["New Body", "Join"];
@@ -249,6 +342,25 @@ const UNTRIM_HOLES: [&str; 3] = ["All", "Picked", "None"];
 
 /// How far Extend goes: a distance, or up to a picked plane, face or body.
 const EXTENTS: [&str; 2] = ["Distance", "To Object"];
+
+/// Extend's `mode` words by the dialog's index: natural, then tangent (G1) and curvature (G2), the
+/// Continuity row's levels, then law, which the dialog keeps but does not offer.
+const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
+const EXTEND_LAW: usize = 3;
+
+/// The levels an extension builds beside Natural: Tangent (G1) and Curvature (G2).
+const EXTEND_LEVELS: Levels = Levels::new(1, 2);
+
+/// A stored extension's mode as an index into [`EXTEND_MODES`].
+fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode) -> usize {
+    use solidcraft_engine::doc::ExtendMode;
+    match mode {
+        ExtendMode::Natural => 0,
+        ExtendMode::Tangent => 1,
+        ExtendMode::Curvature => 2,
+        ExtendMode::Law => EXTEND_LAW,
+    }
+}
 
 /// Extend's pick input for what the edges go up to: Extrude's To Object label, taking what
 /// `surface.extend`'s `up_to` takes.
@@ -386,7 +498,24 @@ pub(crate) fn rows(
             render(host, [Field::section("fair_options", "Options", true, vec![Field::toggle("keep_edges", "ui.fair_keep_edges", keep_edges)])]);
         }
         Surf::Match { order } => {
-            enter |= render(host, [Field::choice("match_order", "Continuity", order, &MATCH_CONTINUITY.map(|(label, _)| label))]);
+            continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
+        }
+        Surf::Fillet { radius, trim, extend } => {
+            enter |= render(host, [Field::positive("radius", "Radius", radius, "")]);
+            enter |= fillet_trim_rows(host, trim, extend);
+        }
+        Surf::Chamfer { distance, ctype, distance2, angle, flip, trim, extend } => {
+            render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &crate::dialogs::CHAMFER_TYPES)]);
+            enter |= render(host, [Field::positive("distance", if *ctype == 0 { "Distance" } else { "Distance 1" }, distance, "")]);
+            match *ctype {
+                1 => enter |= render(host, [Field::positive("distance_2", "ui.distance_2", distance2, "")]),
+                2 => enter |= render(host, [Field::expr("angle", "ui.angle", angle, "")]),
+                _ => {}
+            }
+            if *ctype > 0 {
+                render(host, [Field::toggle("flip", "Flip", flip)]);
+            }
+            enter |= fillet_trim_rows(host, trim, extend);
         }
         Surf::Morph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original } => {
             enter |=
@@ -416,15 +545,26 @@ pub(crate) fn rows(
             let mut dir = usize::from(*symmetric);
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
-            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS)]);
+            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS).reveals(&[crate::dialogs::targets::TARGETS])]);
         }
-        Surf::Extend { distance, to_object } => {
+        Surf::Extend { distance, to_object, mode } => {
             let mut extent = usize::from(*to_object);
-            render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS)]);
+            render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
             *to_object = extent == 1;
             drafts.pick(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
             if !*to_object {
                 enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+            }
+            // The shared continuity picker, with Natural (the surface itself) first. A law
+            // extension has no row and stays as it was.
+            if *mode != EXTEND_LAW {
+                let mut level = (*mode > 0).then_some(*mode);
+                // Natural's own hover line first, then a line per level.
+                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(EXTEND_LEVELS, None));
+                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, EXTEND_LEVELS, &help, |field| {
+                    render(host, [field])
+                });
+                *mode = level.unwrap_or(0);
             }
         }
         Surf::Revolve { angle, symmetric, .. } => {
@@ -457,7 +597,7 @@ pub(crate) fn rows(
                 0
             };
             let old_extent = extent;
-            render(host, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS)]);
+            render(host, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS).reveals(&[crate::dialogs::TO_OBJECT])]);
             *to_object = extent == 1;
             *to_next = extent == 2;
             // The To Object input, the same one Extrude picks its object in.
@@ -519,7 +659,7 @@ pub(crate) fn rows(
             );
         }
         Surf::Patch { continuity } => {
-            continuity_row_explained(host, "Continuity", "pa_cont", continuity, &patch_orders(), &patch_continuity_tip());
+            continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
         }
         Surf::Blend { continuity, bulge, stitch } => {
             let [from, to] = continuity;
@@ -1038,6 +1178,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             put(&mut p, &[("tolerance", tolerance)]);
             ("surface.fair", p)
         }
+        Surf::Fillet { .. } | Surf::Chamfer { .. } => {
+            let a = fillet_face(items(inputs, 0), "first")?;
+            let b = fillet_face(items(inputs, 1), "second")?;
+            let cmd = if matches!(k, Surf::Fillet { .. }) { "surface.fillet" } else { "surface.chamfer" };
+            (cmd, json!({"a": a, "b": b}))
+        }
         Surf::Match { .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             if items(inputs, 1).len() != 1 {
@@ -1544,6 +1690,12 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             }
             (Surf::simple_restore(kind)?, fill)
         }
+        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
+            // Each face comes back at its saved point, on its own body: the point is also the
+            // side that is kept.
+            let face = |f: &FaceAt| crate::dialogs::face_sel_on(s, Some(f.body.as_ref()), f.point.0);
+            (Surf::simple_restore(kind)?, vec![vec![face(a)?], vec![face(b)?]])
+        }
         FeatureKind::SurfaceMorph { body, faces, base, base_face, control, control_face, projection, .. } => {
             let source = if faces.is_empty() {
                 vec![Sel::Body { name: body.to_string() }]
@@ -1595,10 +1747,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::SurfaceExtend { edges, mode, angle, up_to, neighbours, .. } => {
-            // The dialog edits the edges and the distance or the plane, face or body they go up to; the
-            // rest (a law extension's angle too) is kept as it was.
+            // The dialog edits the edges, the distance or the plane, face or body they go up to, and
+            // the continuity; the rest (a law extension with its angle too) is kept as it was.
+            // Natural, tangent and curvature are the Continuity row's; a law extension is kept.
             let mut extra = Map::new();
-            if !mode.is_natural() {
+            if *mode == solidcraft_engine::doc::ExtendMode::Law {
                 extra.insert("mode".into(), json!(mode));
             }
             if let Some(a) = angle {
@@ -1778,34 +1931,36 @@ mod tests {
         assert_eq!(app.session.doc.to_json(), before);
     }
 
-    /// Whether `text` names a continuity by its code (G0 … G4).
-    fn coded(text: &str) -> bool {
-        Continuity::ALL.iter().any(|g| text.contains(g.code()))
-    }
-
-    /// The Patch, Blend and Boundary rows offer what their construction builds, from G0; every
-    /// order's label is a word in each complete catalogue (and the RTL ones), never a code, and
-    /// its hover line names the code for those who know it.
+    /// The Patch, Blend, Boundary and Match rows are the kit's one continuity picker over what
+    /// their construction builds. Every level reads as its friendly name with its code after it
+    /// ("Curvature (G2)", owner's decision of 2026-12-06) in each complete catalogue and the RTL
+    /// ones, its hover line names the code, and the kit's word for it is the kernel's.
     #[test]
-    fn continuity_rows_are_words_and_keep_the_codes_for_the_hover_text() {
+    fn continuity_rows_name_the_level_then_its_code() {
         crate::i18n::install();
         for orders in [patch_orders(), blend_orders(), boundary_orders()] {
             assert_eq!(orders.first(), Some(&Continuity::G0), "{orders:?}");
         }
         assert_eq!(blend_orders().last(), Some(&Continuity::G3), "a blend builds up to G3 today");
+        assert_eq!(levels(&Construction::Match.offered()).labels(), &["Tangent (G1)", "Curvature (G2)", "Curvature change (G3)"]);
+        for g in Continuity::ALL {
+            assert_eq!(continuity::word(g.order()), g.as_str());
+        }
         for lang in ["en", "ar", "he", "ja", "zh", "de", "ko"] {
             let locale = solidcraft_ui_text::Locale::for_language(lang);
             for g in Continuity::ALL {
-                let (label, tip) = (locale.text(g.label_id()), locale.text(g.tip_id()));
-                assert!(label != g.label_id() && tip != g.tip_id(), "{lang}: {g:?} has no text");
-                assert!(!coded(label), "{lang}: the {g:?} label names a code: {label}");
+                let key = continuity::label(g.order());
+                let (label, tip) = (locale.label(key), locale.text(continuity::tip_id(g.order())));
+                if ["ar", "he", "ja", "zh"].contains(&lang) {
+                    assert_ne!(label, key, "{lang}: {g:?} has no label");
+                }
+                assert!(label.contains(g.code()), "{lang}: the {g:?} label names its code: {label}");
                 assert!(tip.contains(g.code()), "{lang}: the {g:?} hover text names its code: {tip}");
             }
         }
-        assert_eq!(continuity_tip(&blend_orders()).lines().count(), 4);
-        // The patch's hover text adds what it does at a corner whose faces' curvatures differ.
-        let tip = patch_continuity_tip();
-        assert_eq!(tip.lines().count(), patch_orders().len() + 1, "{tip}");
-        assert!(tip.lines().last().is_some_and(|l| l.contains("corner") && l.contains("G1")), "{tip}");
+        assert_eq!(continuity_help(levels(&blend_orders()), None).lines().count(), 4);
+        // The patch's own line says what it does at a corner whose faces' curvatures differ.
+        let note = patch_corner_note();
+        assert!(note.contains("corner") && note.contains("G1"), "{note}");
     }
 }

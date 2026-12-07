@@ -21,7 +21,7 @@ const WORKSPACES: [(&str, &str, &str); 5] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Product {
+pub(super) enum Product {
     Browser,
     History,
     Assistant,
@@ -242,6 +242,7 @@ impl Product {
                 entries
             }
             Self::Assistant => vec![
+                ("follow-opened-tabs", "ui.agent_follow_opened_tabs_tip", "eye"),
                 ("new-chat", "ui.agent_chat_new", "new"),
                 #[cfg(not(target_arch = "wasm32"))]
                 ("export-chat", "ui.agent_chat_export", "export"),
@@ -269,7 +270,7 @@ impl Product {
         };
         entries.into_iter().map(|(id, key, icon)| HeaderActionSpec { id: ControlId(id.into()), label_key: key.into(), icon: icon.into() }).collect()
     }
-    fn presentation(self, app: &crate::SolveApp) -> PanelPresentation {
+    pub(super) fn presentation(self, app: &crate::SolveApp) -> PanelPresentation {
         if self == Self::SketchOptions {
             return crate::sketch_palette::shared_presentation(app).unwrap_or_else(|| self.empty_presentation());
         }
@@ -317,6 +318,7 @@ impl Product {
                 .header_actions()
                 .into_iter()
                 .map(|action| {
+                    let follow_action = action.id.0 == "follow-opened-tabs";
                     #[cfg(not(target_arch = "wasm32"))]
                     let enabled = action.id.0 != "export-chat" || app.agent_chat.can_export_conversation();
                     #[cfg(target_arch = "wasm32")]
@@ -326,7 +328,7 @@ impl Product {
                         label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
                         enabled,
                         disabled_reason: (!enabled).then(|| tr!("ui.agent_chat_export_empty").into()),
-                        pressed: None,
+                        pressed: follow_action.then_some(app.preferences.agent_follow_opened_tabs),
                     }
                 })
                 .collect(),
@@ -402,7 +404,15 @@ impl Product {
                 // The view options have no header button, so they are rows of the panel's ⋯ menu,
                 // under a View heading.
                 presentation.menu_heading = Some(tr!("ui.tab_view").into());
+                let folds = crate::browser::MENU_FOLDS.map(|(id, label, _)| RuntimeAction {
+                    id: ControlId(id.into()),
+                    label: solidcraft_ui_text::tr_by_id(label).into(),
+                    enabled: true,
+                    disabled_reason: None,
+                    pressed: None,
+                });
                 std::iter::once(search)
+                    .chain(folds)
                     .chain(crate::browser::menu_toggles(app).into_iter().map(|(id, label, on)| RuntimeAction {
                         id: ControlId(id.into()),
                         label: solidcraft_ui_text::tr_by_id(label).into(),
@@ -714,6 +724,9 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
                 }
             }
             Product::Assistant => match action.action.0.as_str() {
+                "follow-opened-tabs" => {
+                    app.preferences.agent_follow_opened_tabs = !app.preferences.agent_follow_opened_tabs;
+                }
                 "new-chat" => crate::agent_chat::request_new_chat(app),
                 #[cfg(not(target_arch = "wasm32"))]
                 "export-chat" => crate::agent_chat::request_export(&mut app.agent_chat),
