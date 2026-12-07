@@ -429,7 +429,14 @@ fn with_a_face_selected_pulling_one_of_its_edges_fillets_them_all() {
     assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { .. }]), "{:?}", h.app.session.selection);
     let name = drag_across(&mut h, [20.0, 0.0, 20.0], false);
     assert!(name.as_deref().is_some_and(|n| n.starts_with("Fillet")), "{name:?}");
-    assert_eq!(last_blend_edges(&h), 4);
+    // The fillet keeps the selected face itself (its boundary edges are rounded on every replay),
+    // not four edge points; the measured faces below show all four edges rounded.
+    match &h.app.session.doc.features.last().unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::Fillet { faces, edges, .. } => {
+            assert_eq!((faces.len(), edges.len()), (1, 0), "faces {faces:?}, edges {edges:?}");
+        }
+        other => panic!("not a fillet: {other:?}"),
+    }
     let measured = h.app.session.execute("inspect.measure", &json!({})).unwrap();
     assert_eq!(measured["bodies"][0]["faces"].as_u64(), Some(10), "four rounds round the top: {measured}");
 }
