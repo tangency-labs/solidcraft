@@ -39,6 +39,11 @@ pub struct Turn {
     checkpoint: Option<u64>,
     /// The turn's undo step on top of the history, as [`crate::occurrence_drag`] keeps one.
     step: Option<Arc<Document>>,
+    /// The document the turn began in: switching documents (Ctrl+Tab) stops it.
+    document: String,
+    /// The turn has stopped (Finish, Esc, undo, a document switch) while the button is still
+    /// down: the button stays the turn's until it is let go, so the camera does not jump.
+    spent: bool,
 }
 
 /// Whether a right-button press holds a part: the right button belongs to it, not to the camera
@@ -49,7 +54,7 @@ pub fn holds(app: &SolveApp) -> bool {
 
 /// Whether a part is turning.
 pub fn active(app: &SolveApp) -> bool {
-    app.viewport.occurrence_turn.as_ref().is_some_and(|t| t.turning)
+    app.viewport.occurrence_turn.as_ref().is_some_and(|t| t.turning && !t.spent)
 }
 
 /// The point to turn the placement `path` about, in world coordinates: the centre of the box
@@ -71,7 +76,8 @@ fn centre_of(app: &SolveApp, path: &[u64]) -> Option<Vec3> {
 }
 
 /// Each frame, before the camera reads the pointer: a right-button press on a free part marks it,
-/// and a marked press that has moved turns it.
+/// and a marked press that has moved turns it. With several view tiles, the tile the press
+/// began in turns the part, with its own camera.
 pub fn track(app: &mut SolveApp, ui: &egui::Ui, rect: Rect) {
     let (pressed, down, could_click, origin, pos, mods, others) = ui.input(|i| {
         (
@@ -98,17 +104,41 @@ pub fn track(app: &mut SolveApp, ui: &egui::Ui, rect: Rect) {
         }
     }
     let Some(t) = app.viewport.occurrence_turn.clone() else { return };
+    let here = origin.is_some_and(|a| rect.contains(a));
+    let p = pos.filter(|p| p.is_finite());
     if !down {
+        // The release frame's own move counts too.
+        if here
+            && t.turning
+            && !t.spent
+            && let Some(p) = p
+        {
+            turn_to(app, rect, &t, p);
+        }
         end(app);
         return;
     }
-    // Something else took the pointer (a context menu held open, a tool or dialog), or undo was
-    // pressed mid-turn and took its step: the turn stops where it is.
-    if !free(app) || t.step.as_ref().is_some_and(|doc| !app.session.undo.last().is_some_and(|step| Arc::ptr_eq(&step.doc, doc))) {
-        end(app);
+    if !here || t.spent {
         return;
     }
-    let Some(p) = pos.filter(|p| p.is_finite()) else { return };
+    // Another document came up without `leave`: its history is not the turn's to touch.
+    if app.session.document_id != t.document {
+        if let Some(t) = app.viewport.occurrence_turn.as_mut() {
+            t.spent = true;
+            t.checkpoint = None;
+        }
+        return;
+    }
+    // Something else took the pointer (a context menu held open, a tool or dialog), Assemble mode
+    // ended, or undo was pressed mid-turn and took its step: the turn stops where it is.
+    if !free(app)
+        || !app.session.assembling()
+        || t.step.as_ref().is_some_and(|doc| !app.session.undo.last().is_some_and(|step| Arc::ptr_eq(&step.doc, doc)))
+    {
+        stop(app);
+        return;
+    }
+    let Some(p) = p else { return };
     if !t.turning {
         if could_click {
             return;
@@ -146,7 +176,8 @@ fn begin(app: &mut SolveApp, rect: Rect, a: Pos2) {
     let Some(centre) = s.occurrence_placement(&path).ok().and_then(|x| mat_inverse(&x.world)).map(|inv| apply_point(&inv, world)) else {
         return;
     };
-    app.viewport.occurrence_turn = Some(Turn { path, centre, last: a, turning: false, checkpoint: None, step: None });
+    let document = s.document_id.clone();
+    app.viewport.occurrence_turn = Some(Turn { path, centre, last: a, turning: false, checkpoint: None, step: None, document, spent: false });
 }
 
 /// Turn the part by the pointer's move since last frame.
@@ -183,20 +214,31 @@ fn turn_to(app: &mut SolveApp, rect: Rect, t: &Turn, p: Pos2) {
 
 /// Let go: the part stays as it was turned, its position captured.
 pub fn end(app: &mut SolveApp) {
-    if let Some(Turn { checkpoint: Some(checkpoint), .. }) = app.viewport.occurrence_turn.take() {
+    stop(app);
+    app.viewport.occurrence_turn = None;
+}
+
+/// The turn stops where it is, its position captured, and its checkpoint is let go. The press
+/// keeps the right button until it is let go. The documents call it before another one comes up.
+pub fn stop(app: &mut SolveApp) {
+    let Some(t) = app.viewport.occurrence_turn.as_mut() else { return };
+    t.spent = true;
+    if let Some(checkpoint) = t.checkpoint.take() {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": true}));
     }
 }
 
 /// Escape: the part turns back, and the turn leaves no undo step. True when a turn was cancelled.
 pub fn cancel(app: &mut SolveApp) -> bool {
-    let Some(t) = app.viewport.occurrence_turn.take() else { return false };
-    if !t.turning {
+    let Some(t) = app.viewport.occurrence_turn.as_mut() else { return false };
+    if !t.turning || t.spent {
         return false;
     }
-    match t.checkpoint {
+    t.spent = true;
+    let (checkpoint, step) = (t.checkpoint.take(), t.step.is_some());
+    match checkpoint {
         Some(checkpoint) => drop(app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint}))),
-        None if t.step.is_some() => drop(app.session.execute("edit.undo", &json!({}))),
+        None if step => drop(app.session.execute("edit.undo", &json!({}))),
         None => {}
     }
     true

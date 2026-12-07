@@ -92,7 +92,7 @@ fn ungrounded_designs_stay_ungrounded_through_new_parts_and_reopening() {
 
 /// Assemble mode (#28099): `assemble.begin` enters it and changes nothing in the design; a move and
 /// a spin in it are one undo step each, with the part's position captured; `assemble.finish`
-/// leaves it and keeps the parts where they went. Create Sketch leaves it too.
+/// leaves it and keeps the parts where they went. Create Sketch and a sheet sketch leave it too.
 #[test]
 fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
     let mut s = Session::default();
@@ -120,6 +120,12 @@ fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
     run(&mut s, "assemble.begin", json!({}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     assert!(!s.assembling(), "Create Sketch leaves Assemble mode");
+    // So does a sketch on a drawing's sheet.
+    run(&mut s, "assemble.begin", json!({}));
+    let drawing = run(&mut s, "drawing.create", json!({}));
+    assert!(s.assembling());
+    run(&mut s, "drawing.sketch.create", json!({"owner": drawing["sheets"][0]["id"]}));
+    assert!(!s.assembling(), "a sheet sketch leaves Assemble mode");
 }
 
 #[test]
@@ -146,6 +152,9 @@ fn rotate_turns_a_free_part_about_a_world_line_and_refuses_bad_turns() {
     assert!(s.execute("occurrence.drag", &json!({"occurrence": first, "rotate": turn})).is_err());
     for bad in [
         json!({"occurrence": b, "rotate": {"origin": [0, 0, 0], "axis": [0, 0, 0], "angle": 1}}),
+        // Too short to give a direction: it would have turned about Z.
+        json!({"occurrence": b, "rotate": {"origin": [0, 0, 0], "axis": [1e-300, 0, 0], "angle": 1}}),
+        json!({"occurrence": b, "rotate": null}),
         json!({"occurrence": b, "rotate": {"origin": [0, 0, 0], "axis": [0, 0, 1]}}),
         json!({"occurrence": b, "rotate": {"origin": [0, 0, 0], "axis": [0, 0, 1], "angle": 1, "spin": 2}}),
         json!({"occurrence": b, "rotate": [0, 0, 1]}),
