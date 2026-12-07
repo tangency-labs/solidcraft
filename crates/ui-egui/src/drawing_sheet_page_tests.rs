@@ -3312,7 +3312,8 @@ fn a_detail_region_keeps_its_size_when_its_parent_is_rescaled() {
     let detail = selected_detail(&mut h, &front, json!({"circle": {"centre": [140, 180], "radius": 10}}));
     let radius = |h: &Harness| match h.app.session.drawing("drawing.inspect").unwrap().view(detail).unwrap().kind {
         solidcraft_engine::doc::drawing::view::ViewKind::Detail {
-            boundary: solidcraft_engine::doc::drawing::view::DetailBoundary::Circle { radius, .. }, ..
+            boundary: solidcraft_engine::doc::drawing::view::DetailBoundary::Circle { radius, .. },
+            ..
         } => radius,
         _ => panic!("a circular detail"),
     };

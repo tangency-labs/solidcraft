@@ -103,7 +103,14 @@ fn grip_at(shape: Shape, at: OnScreen, screen: Pos2) -> Option<Grip> {
 }
 
 /// A drag starting on the selected detail's region: its view, what it took and the outline.
-fn press(app: &SolveApp, response: &egui::Response, at: OnScreen, drawing: &Drawing, objects: &[SheetObject], stale: &[u64]) -> Option<(u64, Grip, Shape, Vec2)> {
+fn press(
+    app: &SolveApp,
+    response: &egui::Response,
+    at: OnScreen,
+    drawing: &Drawing,
+    objects: &[SheetObject],
+    stale: &[u64],
+) -> Option<(u64, Grip, Shape, Vec2)> {
     let screen = response.ctx.input(|input| input.pointer.press_origin())?;
     if crate::shell::covered(app, screen) {
         return None;
@@ -118,7 +125,14 @@ pub(super) fn owns(app: &SolveApp, response: &egui::Response, at: OnScreen, draw
 }
 
 /// A drag that starts on the selected detail's region (`None`: it isn't the region's).
-pub(super) fn start(app: &SolveApp, response: &egui::Response, at: OnScreen, drawing: &Drawing, objects: &[SheetObject], stale: &[u64]) -> Option<Drag> {
+pub(super) fn start(
+    app: &SolveApp,
+    response: &egui::Response,
+    at: OnScreen,
+    drawing: &Drawing,
+    objects: &[SheetObject],
+    stale: &[u64],
+) -> Option<Drag> {
     let (view, grip, from, pointer) = press(app, response, at, drawing, objects, stale)?;
     Some(Drag { view, grip, from, pointer, live: from, revision: app.session.revision })
 }
@@ -274,7 +288,9 @@ mod tests {
         let Shape::Rectangle(b) = reshape(small, Grip::Side((1, 0)), Vec2::new(0.5, 0.25), Vec2::new(0.1, 0.0), false) else { panic!("a rectangle") };
         assert!((b.max.x - 0.6).abs() < 1e-12 && b.min.x == 0.0, "{b:?}");
         let circle = Shape::Circle { centre: Vec2::ZERO, radius: 0.25 };
-        let Shape::Circle { radius, .. } = reshape(circle, Grip::Radius, Vec2::new(0.25, 0.0), Vec2::new(0.1, 0.0), false) else { panic!("a circle") };
+        let Shape::Circle { radius, .. } = reshape(circle, Grip::Radius, Vec2::new(0.25, 0.0), Vec2::new(0.1, 0.0), false) else {
+            panic!("a circle")
+        };
         assert!((radius - 0.35).abs() < 1e-12, "{radius}");
     }
 }
