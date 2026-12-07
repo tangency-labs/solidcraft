@@ -342,7 +342,6 @@ pub use continuity::SeamWorst;
 pub use continuity::pick_edges;
 pub use continuity::seam_diagnostics;
 pub use continuity_order::Builds;
-pub use continuity_order::BuiltBy;
 pub use continuity_order::Construction;
 pub use continuity_order::Continuity;
 pub use continuity_order::ContinuityLevels;
