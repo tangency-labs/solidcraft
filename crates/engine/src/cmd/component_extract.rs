@@ -1224,7 +1224,7 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, &sc);
     let d = s.doc_mut();
-    let id = d.add_feature(sf.kind, Some(&stem))?;
+    let id = d.add_feature_in(sf.kind, Some(&stem), comp)?;
     if let Some(i) = d.feature_index(id)
         && i != at
     {
@@ -1233,7 +1233,6 @@ pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
-        f.component = comp;
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
         f.link_faces = faces;
     }

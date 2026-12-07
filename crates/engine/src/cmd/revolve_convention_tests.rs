@@ -447,6 +447,37 @@ fn each_component_turns_about_its_own_axis_of_a_shared_name() {
     check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
 }
 
+/// Renaming one component's axis carries its own revolve to the new name, and leaves the other
+/// component's revolve on the axis of the old name (#11258).
+#[test]
+fn renaming_one_components_axis_leaves_the_other_components_revolve_on_its_own() {
+    let mut s = Session::default();
+    let a = run(&mut s, "component.create", json!({"name":"A"}))["component"].as_u64().unwrap();
+    let turn_a = turn_about_own_axis(&mut s, 0.0);
+    let axis_a = s.doc.features.iter().find(|f| f.component == a && f.name == "Axis1").unwrap().id;
+    let b = run(&mut s, "component.create", json!({"name":"B","parent":0}))["component"].as_u64().unwrap();
+    let turn_b = turn_about_own_axis(&mut s, 50.0);
+    run(&mut s, "timeline.rename", json!({"feature":axis_a,"name":"AxisA"}));
+    let axis_of = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { name }, .. } => name.to_string(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(axis_of(&s, turn_a), "AxisA");
+    assert_eq!(axis_of(&s, turn_b), "Axis1");
+    let check = |s: &Session| {
+        let v = volumes(s);
+        for c in [a, b] {
+            assert!((v[&c] - 60.0 * PI).abs() < 0.05, "component {c}: {v:?}");
+        }
+    };
+    check(&s);
+    run(&mut s, "timeline.compute_all", json!({}));
+    check(&s);
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(axis_of(&reopened, turn_a), "AxisA");
+    check(&reopened);
+}
+
 /// The two vertical sides of one rectangle are different axes. A two-point rectangle numbers
 /// the max-x side and the min-x side separately; a 120° revolve about each must contain a point
 /// swept about that side and not the point swept about the other (#7452).

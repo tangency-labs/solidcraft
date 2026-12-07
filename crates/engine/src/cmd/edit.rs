@@ -783,21 +783,25 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if name == old {
         return reply(cmd, TimelineRenameResult { feature: id, name: name.to_string(), param_warnings: Vec::new() });
     }
-    // A name that more than one feature holds cannot be resolved to one of them: the references
-    // that name it are left as they are, so they keep reading the feature that kept the name.
-    let held_by_one = s.doc.features.iter().filter(|f| f.name == old).count() == 1;
-    let names = if held_by_one { BTreeMap::from([(old.clone(), name.to_string())]) } else { BTreeMap::new() };
+    // The references that follow are those that find this feature by the old name: a reference
+    // looks in its own feature's component first, then in the whole design (#11258). A reference
+    // that finds another component's feature of the old name keeps reading that feature.
+    let finds_this = |reader: &Feature| {
+        let named = |f: &&Feature| f.name == old;
+        let found = s.doc.features.iter().filter(named).find(|f| f.component == reader.component);
+        found.or_else(|| s.doc.features.iter().find(named)).is_some_and(|f| f.id == id)
+    };
+    let readers: std::collections::BTreeSet<u64> = s.doc.features.iter().filter(|f| finds_this(f)).map(|f| f.id).collect();
+    let names = BTreeMap::from([(old.clone(), name.to_string())]);
     let sketches = BTreeMap::new();
     let doc = s.doc_mut();
     if let Some(f) = doc.feature_mut(id) {
         f.name = name.to_string();
     }
-    for f in doc.features.iter_mut() {
+    for f in doc.features.iter_mut().filter(|f| readers.contains(&f.id)) {
         f.kind.remap_refs(&sketches, &names);
     }
-    if held_by_one {
-        doc.rename_feature_keys(&old, name);
-    }
+    doc.rename_feature_keys(&old, name, &readers);
     // The hidden list follows in `Session::refresh_from` (undo and redo too).
     for sel in &mut s.selection {
         if let Sel::Plane { name: n } = sel
@@ -1729,7 +1733,7 @@ fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, componen
                 if let Some(entries) = skips.as_array_mut() {
                     for item in entries {
                         if let Some(name) = item.get(1).and_then(Value::as_str) {
-                            let id = doc.seed_feature(name).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?.id;
+                            let id = doc.seed_feature_in(name, component).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?.id;
                             item[1] = json!(id);
                         }
                     }

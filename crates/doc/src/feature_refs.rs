@@ -96,11 +96,13 @@ impl crate::Document {
     /// Rename feature `old` to `new` where the design names it outside the features' own
     /// references (`remap_refs`): sketch projections of a construction plane (#4353). The
     /// features are the rename command's to change; feature references inside features are keyed
-    /// by id since #1134 and follow a rename on their own.
-    pub fn rename_feature_keys(&mut self, old: &str, new: &str) {
+    /// by id since #1134 and follow a rename on their own. Only the sketches in `readers` change:
+    /// those whose references find the renamed feature, since a name belongs to the component that
+    /// holds the feature (#11258).
+    pub fn rename_feature_keys(&mut self, old: &str, new: &str, readers: &std::collections::BTreeSet<u64>) {
         let names = BTreeMap::from([(old.to_string(), new.to_string())]);
         let (ids, bodies) = (BTreeMap::new(), BTreeMap::new());
-        for f in &mut self.features {
+        for f in self.features.iter_mut().filter(|f| readers.contains(&f.id)) {
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
                 for link in &mut sketch.links {
                     crate::clipboard::remap_link(&mut link.source, &ids, &names, &bodies, 0);
