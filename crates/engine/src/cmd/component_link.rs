@@ -1614,6 +1614,9 @@ fn remember_failed_design_read(key: FailedDesignKey, reason: FailedDesignReason)
 }
 
 #[cfg(test)]
+static FAILED_DESIGN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 fn clear_failed_design_reads() {
     if let Ok(mut cache) = FAILED_DESIGN_READS.lock() {
         cache.clear();
@@ -2569,6 +2572,11 @@ fn saved_errored_feature(doc: &Document, saved: &solidcraft_doc::SavedModel, val
         return None;
     }
     let marker = doc.marker.unwrap_or(usize::MAX);
+    // Features whose cached fingerprint depends on compile-time Cargo flags (`mesh-convert`)
+    // decline the fast path so a cache written without the feature falls back to full adoption.
+    if doc.features.iter().enumerate().any(|(i, f)| !f.suppressed && i < marker && matches!(f.kind, FeatureKind::MeshConvert { .. })) {
+        return None;
+    }
     let mut first_error: Option<String> = None;
     for (i, (f, r)) in doc.features.iter().zip(features).enumerate() {
         if r.get("id").and_then(Value::as_u64) != Some(f.id) {
@@ -10893,6 +10901,7 @@ mod tests {
 
     #[test]
     fn errored_linked_design_fast_fails_from_current_cache_in_update_links_and_link_mode() {
+        let _failed_guard = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-fast-fail-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -10953,6 +10962,7 @@ mod tests {
 
     #[test]
     fn repeated_update_links_and_link_mode_hit_error_cache_and_invalidate_on_fix() {
+        let _failed_guard = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-error-cache-invalidation-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -11032,11 +11042,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn saved_errored_feature_declines_fast_path_for_mesh_convert() {
+        let validation = solidcraft_kernel::Validation::default();
+        let validation_str = match validation {
+            solidcraft_kernel::Validation::Off => "off",
+            solidcraft_kernel::Validation::Normal => "normal",
+            solidcraft_kernel::Validation::Strict => "strict",
+        };
+        let mut doc = Document::new("MeshConvertPart");
+        let mc_id = doc
+            .add_feature(
+                FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false },
+                None,
+            )
+            .unwrap();
+        let active_saved = solidcraft_doc::SavedModel {
+            records: json!({
+                "validation": validation_str,
+                "tolerance_heal": solidcraft_kernel::heals_tolerance_defects(),
+                "states": [],
+                "named_faces": [],
+                "features": [{
+                    "id": mc_id,
+                    "skipped": false,
+                    "errored": true,
+                    "error": "Convert Mesh is not available in this build",
+                }],
+            }),
+            bodies: Vec::new(),
+        };
+        assert_eq!(
+            saved_errored_feature(&doc, &active_saved, validation),
+            None,
+            "active MeshConvert must decline fast-fail so Cargo-feature differences fall back to Model::adopt",
+        );
+
+        // Suppressed MeshConvert must not prevent an unrelated errored feature from fast-failing.
+        doc.feature_mut(mc_id).unwrap().suppressed = true;
+        let mut other_session = Session::default();
+        run(&mut other_session, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box"}));
+        let box_feat = other_session.doc.features.pop().unwrap();
+        let other_id = doc.add_feature(box_feat.kind, None).unwrap();
+        let suppressed_saved = solidcraft_doc::SavedModel {
+            records: json!({
+                "validation": validation_str,
+                "tolerance_heal": solidcraft_kernel::heals_tolerance_defects(),
+                "states": [],
+                "named_faces": [],
+                "features": [
+                    {"id": mc_id, "skipped": true, "errored": false},
+                    {"id": other_id, "skipped": false, "errored": true, "error": "cannot build feature"},
+                ],
+            }),
+            bodies: Vec::new(),
+        };
+        assert_eq!(saved_errored_feature(&doc, &suppressed_saved, validation).as_deref(), Some("cannot build feature"));
+    }
+
     /// `--release` A+B benchmark comparing cold full evaluation of a multi-feature errored linked
     /// `.sc` design against (B1) saved-cache fast-fail and (B2) repeated negative-cache hits.
     #[test]
     #[ignore]
     fn bench_errored_linked_design_fast_fail_ab() {
+        let _failed_guard = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-bench-errored-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
