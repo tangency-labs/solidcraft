@@ -8128,7 +8128,7 @@ fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>) -> bool {
         .dialog
         .as_ref()
         .and_then(|d| d.marked.as_ref())
-        .and_then(|_| app.viewport.hover.as_ref())
+        .and(app.viewport.hover.as_ref())
         .and_then(|hit| candidate(app, std::slice::from_ref(hit)))
         .map(|(_, sel)| sel);
     if let Some(d) = app.dialog.as_mut() {
