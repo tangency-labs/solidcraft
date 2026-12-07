@@ -89,11 +89,10 @@ pub const fn which(_op: OpKind) -> Which {
     return Which::Stub;
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "solidcore")]
     #[test]
     fn this_build_runs_every_operation_on_solidcore() {
         for &op in OpKind::ALL {
