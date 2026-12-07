@@ -1255,3 +1255,21 @@ original card overlays. Bands mix this fill with 6% `form_primary`; outlines use
 `container_border(dialog_border)`, rules use `dialog_rule`, hover uses `hover`, and selection
 uses `selected_bg` with a derived accent wash. Page switches use `field`, `selected_bg` and
 `form_primary` through control strokes. Gallery: Tables → Table.
+
+## Described UI on touch hosts
+
+Platform startup can call `SolveApp::set_ui_host(UiHost::Touch)` before presenting the first
+frame. Desktop is the default. This host choice is independent of saved layout preferences;
+lifting a finger or connecting a keyboard does not change it. `ui.describe` reports the
+selected host's capabilities, including Finger/Pen input, coarse precision and Tablet screen.
+
+The first touch role presenter is `present::touch_status_line`. It reads the same StatusLine
+module as `present::status_line` and posts to the same intent queue. Actions have 48-point
+targets. The bar reserves 64 points, including padding and space for a horizontal scroll bar.
+Readouts remain complete and can be reached by swiping when they do not fit. The status-bar
+preference stays off by default. Existing status handles and accessible names are preserved.
+
+This first step does not supply the generic touch presenters for all node kinds. The status
+actions still open the existing Units and Navigation menus. Sheets, generic touch controls
+and the CommandCatalog ribbon presenter are separate migrations. The host does not change
+the platform's input adapter or the viewport's navigation and picking paths.
