@@ -3210,10 +3210,11 @@ fn a_variable_round_runs_from_the_end_nearest_a_point() {
 
 /// A cubic radius law that falls steeply along a straight edge (T-5031's shape: a 20 mm box's
 /// top edge, the law's control radii 15.5, 4.2, 2.5, 2.5, 4.4 with a knot at the middle)
-/// builds one valid body. The round's skin is held to the tolerance against its balls over
-/// every span (#15256), in rounds that add stations; the round took 14 to 22 s. Its volume
-/// lies between the constant rounds' of the law's least and largest control radii (the law
-/// stays inside its control radii, and a round of a larger radius cuts more away).
+/// builds one valid body, with "Certify geometry" on and off. The round's skin is held to the
+/// tolerance against its balls over every span (#15256), in rounds that add stations; the
+/// round took 14 to 22 s. Its volume lies between the constant rounds' of the law's least and
+/// largest control radii (the law stays inside its control radii, and a round of a larger
+/// radius cuts more away).
 #[test]
 fn a_steep_spline_law_round_on_a_box_edge_builds() {
     all_fixes();
@@ -3221,24 +3222,29 @@ fn a_steep_spline_law_round_on_a_box_edge_builds() {
     let (at, start) = ([20.0, 10.0, 20.0], [20.0, 0.0, 20.0]);
     let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
     let radii = [15.5, 4.2, 2.5, 2.5, 4.4];
-    let b = cube();
-    let e = edge_at(&b, at);
-    let t = std::time::Instant::now();
-    fillet_variable_from(&b, e, start, 3, &knots, &radii).unwrap();
-    eprintln!(
-        "T-5031 shape: round {:.0} ms",
-        t.elapsed().as_secs_f64() * 1e3
-    );
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
     // the cut of a constant round of r on the 20 long edge: 20 r^2 (1 - pi / 4)
     let cut = |r: f64| 20.0 * r * r * (1.0 - PI / 4.0);
-    let v = volume(&b);
-    assert!(
-        8000.0 - cut(15.5) < v && v < 8000.0 - cut(2.5),
-        "{v} not between {} and {}",
-        8000.0 - cut(15.5),
-        8000.0 - cut(2.5)
-    );
+    for certify in [true, false] {
+        let b = cube();
+        let e = edge_at(&b, at);
+        let t = std::time::Instant::now();
+        solidcore_ops::session::certifying(certify, || {
+            fillet_variable_from(&b, e, start, 3, &knots, &radii)
+        })
+        .unwrap();
+        eprintln!(
+            "T-5031 shape, certify {certify}: round {:.0} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{certify}");
+        let v = volume(&b);
+        assert!(
+            8000.0 - cut(15.5) < v && v < 8000.0 - cut(2.5),
+            "certify {certify}: {v} not between {} and {}",
+            8000.0 - cut(15.5),
+            8000.0 - cut(2.5)
+        );
+    }
 }
 
 /// A variable round of a closed edge, a cylinder's top or bottom rim: a smooth law from 2 at
