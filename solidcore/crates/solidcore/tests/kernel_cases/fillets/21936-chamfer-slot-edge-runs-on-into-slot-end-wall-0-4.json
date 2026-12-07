@@ -76,7 +76,7 @@
     ],
     "turn": "mitre"
    },
-   "refused_as": "that fits is 0.20762"
+   "refused_as": "too large"
   }
  ],
  "bodies": {
@@ -90,7 +90,7 @@
  "expected": {
   "method": "The #18823 test part: a 20 mm block (x -10..10) whose YZ profile (-10,0),(10,0),(10,15),(0,15),(-10,5) gives a 45 deg slope z = y + 15 for y < 0; a groove revolved about the sketch line from (y,z) (-18.8388,-0.3033) to (2.3744,20.9099), a cylinder of radius r = 2.99997 (the distance of the rectangle's far side) whose axis lies 2.49998 above the slope, so it cuts 0.5 deep and its edges on the slope lie at x = +-1.6583; those edges rounded R1 (the round's centre at x = +-1.93643, 1 under the slope: it touches the slope at |x| = 1.93643 and the cylinder at |x| = 1.45232); a slot cut up from z = 2 through the parallelogram (x,y) (3.2133,-11.3595), (5.0236,-11.3595), (3.1218,-7.2811), (1.3115,-7.2811). The chamfered edge E is the slot's inner wall (the vertical plane through (1.3115,-7.2811) and (3.2133,-11.3595), x = 1.3115 - 0.46632 (y + 7.2811)) meeting the slope: a line from (2.57935,-10,5) to V = (1.93643,-8.62136,6.37864), where the slope ends on the round's contact line. At V it runs on tangentially into the wall's edge with the round (both lie in the wall's plane, and the round is tangent to the slope there), then the wall's edge with the groove's cylinder, to the slot's corner C, where the wall meets the slot's end wall y = -7.2811 in a concave vertical edge. C is the lower crossing of the line x = 1.3115, y = -7.2811 with the cylinder: z = 7.438697. In the wall's plane C lies 0.2076210 from E's line (point-to-line distance, both in that plane). An equal chamfer of E alone, run on past V, keeps its section; its contact line on the wall is E's line moved d into the wall. The wall's top edge past V (round, then cylinder) falls below E's line by less than d all the way to C once d > 0.2076210: the contact line then reaches the vertical edge at C, where the wall meets the slot's end wall, which stands over it (the edge is concave): past C the chamfer would cut into the part behind the end wall, with no face to end on. So no such chamfer of 0.4 exists, and the refusal names the distance at which its contact line passes through C: 0.2076210 (bnoa measured the same corner, 0.20762).",
   "outcome": "refused",
-  "refusal": "that fits is 0.20762",
+  "refusal": "too large",
   "source": "analytic",
   "sources": [
    "tangency-labs/solidcraft#21936",

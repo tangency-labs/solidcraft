@@ -1,0 +1,50 @@
+{
+  "en": {
+    "dialog.dimension_name_driven": "Name the driven dimension",
+    "dialog.dimension_name_driven_empty": "Enter a name for the dimension",
+    "dialog.dimension_name_driven_note": "The driven dimension keeps this name, and the name goes into {param}'s value.",
+    "dialog.dimension_name_driven_taken": "`{name}` is the name of the dimension being made"
+  },
+  "ar": {
+    "dialog.dimension_name_driven": "سمِّ البُعد المُشتق",
+    "dialog.dimension_name_driven_empty": "أدخل اسمًا للبُعد",
+    "dialog.dimension_name_driven_note": "يحتفظ البُعد المُشتق بهذا الاسم، ويُدرج الاسم في قيمة {param}.",
+    "dialog.dimension_name_driven_taken": "`{name}` هو اسم البُعد قيد الإنشاء"
+  },
+  "de": {
+    "dialog.dimension_name_driven": "Das abhängige Maß benennen",
+    "dialog.dimension_name_driven_empty": "Geben Sie einen Namen für das Maß ein",
+    "dialog.dimension_name_driven_note": "Das abhängige Maß behält diesen Namen, und der Name wird in den Wert von {param} eingefügt.",
+    "dialog.dimension_name_driven_taken": "`{name}` ist der Name des Maßes, das gerade erstellt wird"
+  },
+  "he": {
+    "dialog.dimension_name_driven": "תן שם למידה המונעת",
+    "dialog.dimension_name_driven_empty": "הזן שם למידה",
+    "dialog.dimension_name_driven_note": "המידה המונעת שומרת על השם הזה, והשם נכנס לערך של {param}.",
+    "dialog.dimension_name_driven_taken": "`{name}` הוא שם המידה שנוצרת כעת"
+  },
+  "ja": {
+    "dialog.dimension_name_driven": "従動寸法に名前を付ける",
+    "dialog.dimension_name_driven_empty": "寸法の名前を入力してください",
+    "dialog.dimension_name_driven_note": "従動寸法はこの名前を保持し、名前が {param} の値に挿入されます。",
+    "dialog.dimension_name_driven_taken": "`{name}` は作成中の寸法の名前です"
+  },
+  "ko": {
+    "dialog.dimension_name_driven": "종속 치수에 이름 지정",
+    "dialog.dimension_name_driven_empty": "치수 이름을 입력하세요",
+    "dialog.dimension_name_driven_note": "종속 치수는 이 이름을 유지하며, 이름이 {param}의 값에 삽입됩니다.",
+    "dialog.dimension_name_driven_taken": "`{name}`은(는) 만들고 있는 치수의 이름입니다"
+  },
+  "vi": {
+    "dialog.dimension_name_driven": "Đặt tên cho kích thước tham chiếu",
+    "dialog.dimension_name_driven_empty": "Nhập tên cho kích thước",
+    "dialog.dimension_name_driven_note": "Kích thước tham chiếu giữ tên này, và tên được chèn vào giá trị của {param}.",
+    "dialog.dimension_name_driven_taken": "`{name}` là tên của kích thước đang được tạo"
+  },
+  "zh": {
+    "dialog.dimension_name_driven": "为被驱动尺寸命名",
+    "dialog.dimension_name_driven_empty": "请输入尺寸名称",
+    "dialog.dimension_name_driven_note": "被驱动尺寸将保留此名称，并将名称插入 {param} 的数值中。",
+    "dialog.dimension_name_driven_taken": "`{name}` 是正在创建的尺寸的名称"
+  }
+}

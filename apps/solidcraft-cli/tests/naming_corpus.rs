@@ -24,10 +24,10 @@ use solidcraft_engine::geom::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::{FaceAttachmentStatus, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, naming};
-use solidcraft_engine::kernel::api::record::Vec3;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -469,7 +469,16 @@ fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option
             }
         }
         let summary: Vec<String> = counts.iter().map(|(how, n)| format!("{n} {}", how.words())).collect();
-        let report = format!("naming corpus on {kernel} against solidcore, {} designs: {}\n{details}", results.len(), summary.join(", "));
+        // What the run on the kernel fell back to solidcore for, by kind, as it counted them: the
+        // operations it has yet to take.
+        let said = String::from_utf8_lossy(&run.stderr);
+        let fell: Vec<&str> = said
+            .lines()
+            .skip_while(|l| !(l.starts_with("kernel ") && l.contains("fallback(s) to solidcore")))
+            .take_while(|l| l.starts_with("kernel ") || l.starts_with("  "))
+            .collect();
+        let fell = if fell.is_empty() { String::new() } else { format!("{}\n", fell.join("\n")) };
+        let report = format!("naming corpus on {kernel} against solidcore, {} designs: {}\n{details}{fell}", results.len(), summary.join(", "));
         match std::env::var_os("NAMING_CORPUS_KERNEL_REPORT") {
             Some(path) => std::fs::write(&path, &report)
                 .map_err(|e| format!("NAMING_CORPUS_KERNEL_REPORT: could not write {}: {e}", Path::new(&path).display()))?,
@@ -593,8 +602,9 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         "NAMING_CORPUS_KERNEL compares with solidcore: unset SOLIDCRAFT_KERNEL (it is `{asked}`)"
     );
     // The kernel `SOLIDCRAFT_KERNEL` names, as the CLI registers it (none by default, and none for
-    // the loopback, which the router handles itself).
-    solidcraft_cli::install_kernel();
+    // the loopback, which the router handles itself, unless `SOLIDCRAFT_LOOPBACK_OPERATIONS=1`
+    // registers its operations).
+    let registered = solidcraft_cli::install_kernel();
     let designs = designs();
     // Every design is built twice, as two jobs: (design, which build). The heaviest go first.
     for heavy in HEAVIEST {
@@ -632,6 +642,15 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
     }
     if let Some(report) = record_reads_report() {
         eprintln!("{report}");
+    }
+    // What fell back to solidcore with a kernel registered, by kind: the operations it has yet to
+    // take.
+    if let Some(kernel) = registered {
+        let fallbacks = solidcraft_kernel::held_kernel::fallbacks();
+        eprintln!("kernel {kernel}: {} fallback(s) to solidcore", fallbacks.iter().map(|(_, n)| n).sum::<u64>());
+        for (what, n) in &fallbacks {
+            eprintln!("  {n:>6}  {what}");
+        }
     }
     let mut problems = Vec::new();
     if let Some((report, verdict)) = kernel_report(&results) {

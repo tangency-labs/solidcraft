@@ -177,7 +177,10 @@ expressions, patterns, texts and equation curves of the sketch can't use its own
 dimensions.
 
 While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
-does for a driving one.
+does for a driving one. Clicking a driven dimension that has no name yet, in the sketch you are
+editing, asks for a name first, suggesting one from the sketch and what the dimension measures
+(`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
+it, or Esc to go back to the value without it.
 
 ## Checking a design across a parameter's range
 

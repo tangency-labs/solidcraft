@@ -729,6 +729,14 @@ impl PrimitiveCreation {
         } else {
             end_tangents_of(&section_planes, ends, a.brep(brep)?.tolerance())?
         };
+        // Not upstream: a drafted end leans outward from one loop's inside; a hole's inside is
+        // the other way, so not with holes.
+        if layer_count > 1 && end_tangents.iter().flatten().any(|e| e.angle != 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a drafted loft end needs sections without holes",
+            ));
+        }
         // Not upstream: an angle or a strength at an end conditions both ends of the free skin
         // once it is built. An angle turns about one loop's tangent: not with holes.
         let leaves = leaves_of(ends)?;
