@@ -14,6 +14,7 @@ use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlaneD
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{BodyDistance, FaceLabel, MaterialSides, Members, PointClass};
+pub use solidcraft_kernel_api::face_surface::FaceSurface;
 pub use solidcraft_kernel_api::{Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
@@ -140,6 +141,17 @@ impl Body {
     pub fn size(&self) -> f64 {
         let d = self.held.bounds().map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt());
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
+    }
+
+    /// The exact box of the body's faces, edges and vertices, as its kernel measures it.
+    ///
+    /// # Errors
+    /// A kernel that gives no box: the stub measures no record.
+    pub fn exact_bounds(&self) -> Result<cad_geom::Aabb3> {
+        match self.held.bounds() {
+            Some([lo, hi]) => Ok(cad_geom::Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }),
+            None => refused("the exact box of the body"),
+        }
     }
 
     /// A mesh of the body within `tolerance`.
@@ -312,6 +324,20 @@ impl Body {
     /// Always, in the stub build.
     pub fn face_square_level(&self, _face_index: usize, _direction: Vec3, _origin: Vec3) -> Result<Option<SquareFaceLevel>> {
         refused("square face level")
+    }
+}
+
+/// The surface of face `face` (in face order), if it is one of the analytic kinds, as the
+/// kernel that holds the body gives it; `None` past the faces or where its kernel gives none.
+#[must_use]
+pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
+    let id = b.numbered()?.1.face_id(face)?;
+    match b.held.face_surface(id)? {
+        Ok(s) => FaceSurface::from_held(s),
+        Err(e) => {
+            log::warn!("the body {} holds gives no surface for face {face} ({e})", b.held.backend());
+            None
+        }
     }
 }
 
