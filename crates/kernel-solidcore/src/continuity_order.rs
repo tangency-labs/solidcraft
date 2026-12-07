@@ -88,5 +88,11 @@ mod tests {
         for by in [Construction::Fillet, Construction::FilletCorner, Construction::Extend] {
             assert_eq!(by.offered(), [Continuity::G1, Continuity::G2], "{by:?}");
         }
+        // A loft's ends: free to curvature change, square to the section, what Loft and Surface
+        // Loft offered when they counted under Bridge.
+        assert_eq!(Construction::LoftEnds.offered(), [Continuity::G0, Continuity::G1, Continuity::G2, Continuity::G3]);
+        assert_eq!(Construction::LoftEnds.offered(), Construction::Bridge.offered());
+        let e = Continuity::G4.built_by(Construction::LoftEnds).unwrap_err().to_string();
+        assert!(e.contains("a loft's ends") && e.contains("g0, g1, g2 or g3"), "{e}");
     }
 }
