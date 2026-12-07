@@ -70,7 +70,7 @@ use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, WeldGap};
 use crate::error::{
-    ErrorKind, Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace,
+    Bound, ErrorKind, Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace,
     TargetVertex,
 };
 use crate::geom::axis2_placement::Axis2Placement;
@@ -207,7 +207,7 @@ fn toes_on_faces(
         return Err(
             Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::LegPastFace))
                 .or_at(site)
-                .with_fit(Fit::new(fit, FitMeasure::Leg, edge))
+                .with_fit(Fit::closed(fit, FitMeasure::Leg, Bound::AtMost, edge))
                 .into_error(),
         );
     }
@@ -471,7 +471,12 @@ fn sagitta_refusal(edge: EdgeId, bound: f64) -> SolidError {
     };
     Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::BeadCutsFace))
         .or_at(Site::edge(edge))
-        .with_fit(Fit::new(fit, FitMeasure::Sagitta, Some(edge)))
+        .with_fit(Fit::closed(
+            fit,
+            FitMeasure::Sagitta,
+            Bound::AtMost,
+            Some(edge),
+        ))
         .into_error()
 }
 
@@ -2405,7 +2410,7 @@ fn smallest_sagitta_fit(
                 BeadJoint::Edge { edge, .. } => Some(TargetEdge::of_target(*edge)),
                 BeadJoint::Faces { .. } => None,
             };
-            fit = Fit::new(size, FitMeasure::Sagitta, edge);
+            fit = Fit::closed(size, FitMeasure::Sagitta, Bound::AtMost, edge);
             failure.site = Site::default();
             failure.site.edge = edge;
         }

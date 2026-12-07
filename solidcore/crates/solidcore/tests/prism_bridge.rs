@@ -10,7 +10,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore::error::Reason;
+use solidcore::error::{Bound, Reason};
 use solidcore::math::det;
 use solidcore::math::{Point2, Vec2};
 use solidcore::prism::bridge::{bridge, Bridge};
@@ -227,6 +227,10 @@ fn a_bridge_the_walls_cannot_take_is_refused() {
     let reason = |e: SolidError| e.failure().map(|f| f.reason.clone());
     let deep = bridge(&k, &round(-5.0, 0.0, 5.0), &round(5.0, 0.0, 5.0), UP, 5.0).unwrap_err();
     let fit = deep.fit().map(|f| f.size).unwrap();
+    // at most, and met at the fit itself: a face lowered by the fit builds
+    let bound = deep.fit().map(|f| (f.bound, f.inclusive));
+    assert_eq!(bound, Some((Bound::AtMost, true)));
+    assert!(bridge(&k, &round(-5.0, 0.0, 5.0), &round(5.0, 0.0, 5.0), UP, fit).is_ok());
     assert!(
         matches!(reason(deep), Some(Reason::Fill(FillFailure::FaceBelowRoot { below })) if below == 5.0)
     );

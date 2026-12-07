@@ -39,7 +39,7 @@
 
 use crate::math::det;
 
-use crate::error::{Failure, Fit, FitMeasure, Reason, Result, SolidError};
+use crate::error::{Bound, Failure, Fit, FitMeasure, Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2, TWO_PI};
 use crate::prism::profile::Seg2;
@@ -139,7 +139,7 @@ pub fn bridge(k: &Kernel, left: &Seg2, right: &Seg2, up: Vec2, below: f64) -> Re
         let fit = shallower - 2.0 * eps;
         let failure = Failure::new(OP, Reason::Fill(FillFailure::FaceBelowRoot { below }));
         let failure = if fit > 0.0 {
-            failure.with_fit(Fit::new(fit, FitMeasure::Distance, None))
+            failure.with_fit(Fit::closed(fit, FitMeasure::Distance, Bound::AtMost, None))
         } else {
             failure
         };
