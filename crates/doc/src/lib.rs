@@ -76,6 +76,7 @@ pub use inline_params::Defined;
 pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
+pub mod kernel_stamp;
 mod lineage;
 pub mod manufacturing_intent;
 mod mesh_reconstruct;
