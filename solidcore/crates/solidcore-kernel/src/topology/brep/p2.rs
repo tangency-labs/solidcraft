@@ -2176,6 +2176,55 @@ pub fn ray_fire(
     )
 }
 
+/// [`ray_fire`] whose solve finds the face surface caches `faces` holds from earlier solves
+/// of `b` in the same state, and keeps those it makes for the next
+/// ([`crate::query::brep::solve_mutable_brep_point_kept`]; upstream's
+/// `smsurf_GetSurfaceCache` finds a face's cache an earlier ray fire made): the same answer,
+/// without each face's trimmed cache made again for each ray.
+///
+/// # Errors
+///
+/// As [`ray_fire`].
+#[allow(clippy::too_many_arguments)] // one upstream routine
+pub fn ray_fire_kept(
+    k: &Kernel,
+    b: &mut Brep,
+    brep_id: BrepId,
+    cache: &BrepCache,
+    faces: &crate::query::brep::KeptFaceCaches,
+    keys: &dyn Fn(CacheObject) -> ObjectRef,
+    owner_of: &dyn Fn(ObjectRef) -> Option<ObjectRef>,
+    start: Point3,
+    direction: Vec3,
+    ray_zone_tol_3d: f64,
+    answer_limit: Option<f64>,
+) -> Result<RayFireResult> {
+    ray_fire_with_solver(
+        k,
+        b,
+        start,
+        direction,
+        ray_zone_tol_3d,
+        answer_limit,
+        |b, point, options| {
+            let identity = crate::query::brep::BrepIdentity {
+                brep_id,
+                keys,
+                owner_of,
+            };
+            crate::query::brep::solve_mutable_brep_point_kept(
+                k,
+                b.into(),
+                &identity,
+                cache,
+                faces,
+                point,
+                options,
+            )
+        },
+    )
+}
+
 /// Shared numeric ray selection and sector classification; the caller supplies the
 /// solve's geometry access, including mutable lazy preparation when available.
 pub(crate) fn ray_fire_with_solver(

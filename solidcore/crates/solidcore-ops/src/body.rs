@@ -129,24 +129,12 @@ impl RayState {
 impl RayCache {
     /// The cache `slot` keeps when it was made under `k`'s settings from `b` in the state it
     /// is in now, else the one made for `b` keyed by `keys` (as a ray fire without a kept
-    /// cache makes it, `BrepQuery::cache`), kept in `slot` from now on.
+    /// cache makes it, `BrepQuery::cache`), kept in `slot` from now on; with the face surface
+    /// caches kept beside it: those the earlier rays' solves made while the B-rep was in the
+    /// state it is in now, else none.
     ///
     /// # Errors
     /// Those of the cache's build ([`make_brep_cache`]); the slot is then left empty.
-    pub(crate) fn kept<'c>(
-        slot: &'c mut Option<RayCache>,
-        k: &Kernel,
-        b: &Brep,
-        keys: &dyn Fn(CacheObject) -> ObjectRef,
-    ) -> solidcore::Result<&'c BrepCache> {
-        Ok(Self::kept_with_faces(slot, k, b, keys)?.0)
-    }
-
-    /// [`RayCache::kept`] with the face surface caches kept beside it: those the earlier
-    /// rays' solves made while the B-rep was in the state it is in now, else none.
-    ///
-    /// # Errors
-    /// As [`RayCache::kept`].
     pub(crate) fn kept_with_faces<'c>(
         slot: &'c mut Option<RayCache>,
         k: &Kernel,
@@ -1650,6 +1638,142 @@ mod tests {
         plate
     }
 
+    /// A ray over the B-rep lent copy on write ([`Brep::with_rollback_on_write`], as
+    /// `face_hit_by_ray` lends it) answers as the same ray over the B-rep snapshotted first
+    /// ([`Brep::with_rollback`], before #28100's follow-up), and leaves the B-rep exactly as
+    /// that one does, kept and refused: on a box, the union whose rays make trims, a plate
+    /// with seven blind holes, and the box and the plate with every UV trim dropped (each
+    /// ray's solve makes trims, attaching each may raise tolerances and fill gap caches). Once
+    /// the trims a ray reads are made, a kept ray that does not lie along a face writes nothing
+    /// (no snapshot is taken) on the box, the union and the plate; one along a face still
+    /// copies the B-rep (its coincident stretch is classified by `point_3d_classify`, which
+    /// leases the face's trimmed cache from its surface: a write). (On the stripped bodies
+    /// rays still write on the second pass: answered and put back the same, only not cheaper.)
+    #[test]
+    fn a_ray_lent_copy_on_write_answers_and_leaves_the_body_as_one_snapshotted_first() {
+        use solidcore::query::brep::{BrepQuery, Ray};
+        use solidcore::topology::BrepEdit;
+        // origin, direction, whether the ray lies along a face
+        type Rays = Vec<([f64; 3], [f64; 3], bool)>;
+        fn stripped(mut b: Brep) -> Brep {
+            let uses: Vec<_> = b.edgeuses().ids().collect();
+            for eu in uses {
+                b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            }
+            b
+        }
+        // the B-rep's value, its caches left out (a snapshot's start empty)
+        fn value(b: &Brep) -> String {
+            format!("{:?}", b.snapshot().unwrap())
+        }
+        fn fire(
+            k: &Kernel,
+            mut b: BrepEdit<'_>,
+            slot: &mut Option<RayCache>,
+            ray: Ray,
+        ) -> solidcore::Result<(Option<String>, bool)> {
+            let query = BrepQuery::of_brep(&b);
+            let (cache, faces) =
+                RayCache::kept_with_faces(slot, k, &b, query.effective_identity().keys)?;
+            let hit = query.first_face_hit_in(k, &mut b, cache, faces, ray)?;
+            Ok((hit.map(|h| format!("{h:?}")), b.wrote()))
+        }
+        let mut k = Kernel::default();
+        let down = [0.0, 0.0, -1.0];
+        let box_rays: Rays = vec![
+            ([3.0, 4.0, 20.0], down, false),
+            ([10.0, 4.0, 20.0], down, true),
+            ([0.0, 0.0, 20.0], down, true),
+            ([-5.0, 0.0, 10.0], [1.0, 0.0, 0.0], true),
+            ([20.0, 20.0, 20.0], [-1.0, -1.0, -1.0], false),
+            ([50.0, 50.0, 20.0], down, false),
+        ];
+        let plate_rays: Rays = (0..7)
+            .flat_map(|i| {
+                let x = 6.0 + 8.0 * f64::from(i);
+                [
+                    ([x, 10.0, 20.0], down, false),
+                    ([x + 2.0, 10.0, 20.0], down, true),
+                    ([x, 10.0, 6.0], [1.0, 0.0, 0.0], false),
+                ]
+            })
+            .chain([([-5.0, 10.0, 4.0], [1.0, 0.0, 0.0], false)])
+            .collect();
+        let bx = primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let plate = holed_plate(&mut k, 7);
+        let bodies: Vec<(&str, Brep, Rays)> = vec![
+            (
+                "box",
+                bx.clone_standing_for_self().unwrap(),
+                box_rays.clone(),
+            ),
+            (
+                "union",
+                united(&mut k),
+                vec![
+                    ([3.0, 4.0, 20.0], down, false),
+                    ([12.0, 5.0, 20.0], down, false),
+                    ([10.0, 9.0, 20.0], down, true),
+                    ([30.0, 5.0, 5.0], [-1.0, 0.0, 0.0], false),
+                ],
+            ),
+            (
+                "plate",
+                plate.clone_standing_for_self().unwrap(),
+                plate_rays.clone(),
+            ),
+            ("stripped box", stripped(bx), box_rays),
+            ("stripped plate", stripped(plate), plate_rays),
+        ];
+        let mut wrote_some = false;
+        let mut wrote_again = Vec::new();
+        for (name, brep, rays) in bodies {
+            for keep in [true, false] {
+                let mut cow = brep.clone_standing_for_self().unwrap();
+                let mut snap = brep.clone_standing_for_self().unwrap();
+                assert_eq!(value(&cow), value(&snap), "{name}: two copies differ");
+                let start = value(&cow);
+                let (mut cow_slot, mut snap_slot) = (None, None);
+                for pass in 0..2 {
+                    for &(o, d, along) in &rays {
+                        let ray =
+                            Ray::new(Vec3::new(o[0], o[1], o[2]), Vec3::new(d[0], d[1], d[2]))
+                                .unwrap();
+                        let lazy = cow
+                            .with_rollback_on_write(|b| fire(&k, b, &mut cow_slot, ray), |_| keep);
+                        let first = snap.with_rollback(
+                            |b| fire(&k, BrepEdit::new(b), &mut snap_slot, ray),
+                            |_| keep,
+                        );
+                        let at = format!("{name}, keep {keep}, pass {pass}, ray {o:?} {d:?}");
+                        let wrote = lazy.as_ref().is_ok_and(|r| r.1);
+                        wrote_some |= wrote;
+                        assert_eq!(
+                            lazy.as_ref().map(|r| &r.0).map_err(ToString::to_string),
+                            first.as_ref().map(|r| &r.0).map_err(ToString::to_string),
+                            "{at}"
+                        );
+                        assert_eq!(value(&cow), value(&snap), "{at}: the B-reps differ");
+                        if !keep {
+                            assert_eq!(value(&cow), start, "{at}: not put back");
+                        }
+                        if keep && pass == 1 && wrote && !along && !name.starts_with("stripped") {
+                            wrote_again.push(at);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrote_again.is_empty(),
+            "kept rays wrote again: {wrote_again:#?}"
+        );
+        assert!(
+            wrote_some,
+            "no ray made a lazy edit: the write path is untested"
+        );
+    }
+
     /// The first face a ray meets over the B-rep cache the body keeps for its rays (shared
     /// with `fire_ray`) is the one over a cache made for the body as it stands, on a box, a
     /// sphere, the union whose rays make trims and a plate with seven blind holes: rays
@@ -1739,7 +1863,15 @@ mod tests {
                     );
                     hits += usize::from(matches!(kept, Ok(Some(_))));
                 }
-                let _ = body.fire_rays(&order, &rays);
+                // `fire_ray` over the kept B-rep and face caches answers as over a body
+                // made as it stands
+                let now = body.lock().clone_standing_for_self().unwrap();
+                let fresh = Body::new(now);
+                let fired = body.fire_rays(&order, &rays).map(|f| format!("{f:?}"));
+                let made = fresh
+                    .fire_rays(&fresh.own_order(), &rays)
+                    .map(|f| format!("{f:?}"));
+                assert_eq!(fired, made, "{name}, pass {pass}: fire_rays");
             }
             assert!(
                 hits >= rays.len(),

@@ -97,6 +97,7 @@
 mod ray;
 
 pub use ray::solve_mutable_brep_point;
+pub(crate) use ray::solve_mutable_brep_point_kept;
 pub use ray::PreparationRequest;
 pub use ray::RayPreparation;
 pub(crate) use ray::RaySurfaceContext;
@@ -135,7 +136,7 @@ use crate::topology::brep::{p1 as bp1, p2 as bp2};
 use crate::topology::brep_cache::{
     arena_identity, make_brep_cache, BrepCache, BrepObjects, CacheObject, CacheSource,
 };
-use crate::topology::{edge, face, vertex, Brep, BrepId, FaceId, NamingScheme, RegionId};
+use crate::topology::{edge, face, vertex, Brep, BrepEdit, BrepId, FaceId, NamingScheme, RegionId};
 
 const OP_TIGHT_BOX: &str = "query::brep::calculate_tight_bounding_box";
 const OP_CLASSIFY: &str = "query::brep::BrepQuery::point_3d_classify";
@@ -1108,9 +1109,9 @@ impl<'a> BrepQuery<'a> {
             tolerance,
             None,
             |b, point, options| {
-                ray::solve_mutable_brep_point_kept(
+                solve_mutable_brep_point_kept(
                     k,
-                    b,
+                    b.into(),
                     &identity,
                     cache,
                     &self.face_caches,
@@ -1145,7 +1146,7 @@ impl<'a> BrepQuery<'a> {
     /// solve and the surface's evaluation.
     pub fn first_face_hit(&self, k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Option<FaceRayHit>> {
         let cache = self.cache(k, b)?;
-        self.first_face_hit_in(k, b, cache, &self.face_caches, ray)
+        self.first_face_hit_in(k, &mut BrepEdit::new(b), cache, &self.face_caches, ray)
     }
 
     /// (Not upstream) [`Self::first_face_hit`] walking `cache`, a B-rep cache of `b` that its
@@ -1161,7 +1162,7 @@ impl<'a> BrepQuery<'a> {
     pub fn first_face_hit_in(
         &self,
         k: &Kernel,
-        b: &mut Brep,
+        b: &mut BrepEdit<'_>,
         cache: &BrepCache,
         faces: &KeptFaceCaches,
         ray: Ray,
@@ -1169,9 +1170,9 @@ impl<'a> BrepQuery<'a> {
         let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
         let identity = self.effective_identity();
         let vectors = [ray.direction];
-        let solutions = ray::solve_mutable_brep_point_kept(
+        let solutions = solve_mutable_brep_point_kept(
             k,
-            b,
+            b.reborrow(),
             &identity,
             cache,
             faces,
@@ -1272,23 +1273,30 @@ impl<'a> BrepQuery<'a> {
         tolerance: f64,
     ) -> Result<Option<EntityRef>> {
         let cache = self.cache(k, b)?;
-        self.entity_at_in(k, b, cache, &self.face_caches, point, tolerance)
+        self.entity_at_in(
+            k,
+            &mut BrepEdit::new(b),
+            cache,
+            &self.face_caches,
+            point,
+            tolerance,
+        )
     }
 
     /// [`Self::entity_at`] walking `cache` and `faces` ([`Self::first_face_hit_in`]'s).
     fn entity_at_in(
         &self,
         k: &Kernel,
-        b: &mut Brep,
+        b: &mut BrepEdit<'_>,
         cache: &BrepCache,
         faces: &KeptFaceCaches,
         point: Point3,
         tolerance: f64,
     ) -> Result<Option<EntityRef>> {
         let identity = self.effective_identity();
-        let solutions = ray::solve_mutable_brep_point_kept(
+        let solutions = solve_mutable_brep_point_kept(
             k,
-            b,
+            b.reborrow(),
             &identity,
             cache,
             faces,
@@ -1400,9 +1408,9 @@ impl<'a> BrepQuery<'a> {
             } else {
                 let b = target.mutable()?;
                 let cache = self.cache(k, b)?;
-                ray::solve_mutable_brep_point_kept(
+                solve_mutable_brep_point_kept(
                     k,
-                    b,
+                    b.into(),
                     &identity,
                     cache,
                     &self.face_caches,
@@ -1458,9 +1466,9 @@ impl<'a> BrepQuery<'a> {
                     point_zone_tol_3d,
                     None,
                     |b, point, options| {
-                        ray::solve_mutable_brep_point_kept(
+                        solve_mutable_brep_point_kept(
                             k,
-                            b,
+                            b.into(),
                             &identity,
                             cache,
                             &self.face_caches,

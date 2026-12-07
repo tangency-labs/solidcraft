@@ -1307,11 +1307,13 @@ impl Body {
         // the B-rep cache the body keeps for its rays (#24499), shared with `fire_ray`, and
         // the face caches its solves made: made once, not once a ray, while the body is as
         // they were made from
-        let hit = with_body_rays("face_hit_by_ray", self, |k, b, kept| {
-            let query = BrepQuery::of_brep(b);
+        // the B-rep lent copy on write: a ray whose solve makes no lazy edit (the trims and
+        // face caches already made) copies nothing
+        let hit = with_body_rays("face_hit_by_ray", self, |k, mut b, kept| {
+            let query = BrepQuery::of_brep(&b);
             let (cache, faces) =
-                RayCache::kept_with_faces(kept, k, b, query.effective_identity().keys)?;
-            query.first_face_hit_in(k, b, cache, faces, ray)
+                RayCache::kept_with_faces(kept, k, &b, query.effective_identity().keys)?;
+            query.first_face_hit_in(k, &mut b, cache, faces, ray)
         })?;
         let Some(hit) = hit else {
             return Ok(None);
@@ -1671,16 +1673,21 @@ impl Body {
         direction: [f64; 3],
     ) -> Result<Option<RayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body_rays("fire_ray", self, |k, b, kept| {
+        let hit = with_body_rays("fire_ray", self, |k, mut b, kept| {
+            // its solve reads the B-rep mutably: the snapshot is taken first, as before
+            let b = b.edit()?;
             let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
             let query = BrepQuery::of_brep(b);
             let identity = query.effective_identity();
-            let cache = RayCache::kept(kept, k, b, identity.keys)?;
-            let fired = solidcore::topology::brep::p2::ray_fire(
+            // the face caches its solves make kept with the B-rep cache, for the next ray (as
+            // `face_hit_by_ray` keeps them)
+            let (cache, faces) = RayCache::kept_with_faces(kept, k, b, identity.keys)?;
+            let fired = solidcore::topology::brep::p2::ray_fire_kept(
                 k,
                 b,
                 identity.brep_id,
                 cache,
+                faces,
                 identity.keys,
                 identity.owner_of,
                 ray.origin(),

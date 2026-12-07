@@ -843,7 +843,7 @@ pub fn point_classify(
 ) -> Result<()> {
     point_classify_with_topology(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         uv,
         pc,
@@ -907,7 +907,7 @@ pub(crate) fn point_classify_requested(
 
 pub(crate) fn point_classify_live(
     k: &Kernel,
-    b: &mut Brep,
+    b: crate::topology::BrepEdit<'_>,
     f: FaceId,
     uv: Point2,
     pc: &mut PointClassification<EntityRef>,
@@ -988,7 +988,7 @@ pub(crate) fn point_classify_indexed(
 ) -> Result<()> {
     point_classify_with_topology(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         uv,
         pc,
@@ -1097,7 +1097,7 @@ fn classify_by_trim_cache(
                     unit: "surface.surface_cache_p1",
                 });
             }
-            QueryTopology::Mutable(b) if own => face_cache_tree(k, b, f, tsc)?,
+            QueryTopology::Mutable(b) if own => face_cache_tree(k, b.edit()?, f, tsc)?,
             QueryTopology::Mutable(_) => tsc.build_tree(k)?,
         }
     }
