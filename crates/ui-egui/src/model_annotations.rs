@@ -16,13 +16,13 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
 use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self, Style};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -58,7 +58,7 @@ pub(crate) struct Placed {
 
 thread_local! {
     /// Each shown plane's plane as last worked out, by the same key as [`PLACED`].
-    static PLANES: RefCell<Option<(usize, usize, Arc<Vec<(u64, solidcraft_kernel::api::record::Plane)>>)>> = const { RefCell::new(None) };
+    static PLANES: RefCell<Option<(usize, usize, Arc<Vec<(u64, cad_values::Plane)>>)>> = const { RefCell::new(None) };
     /// The annotations as last worked out, for the design and model state they were worked out
     /// from (by identity).
     static PLACED: RefCell<Option<(usize, usize, Arc<Vec<Placed>>)>> = const { RefCell::new(None) };
@@ -116,7 +116,7 @@ pub(crate) fn placed(app: &SolveApp) -> Arc<Vec<Placed>> {
 }
 
 /// Each shown annotation plane's plane, worked out with [`placed`].
-fn plane_frames(app: &SolveApp) -> Arc<Vec<(u64, solidcraft_kernel::api::record::Plane)>> {
+fn plane_frames(app: &SolveApp) -> Arc<Vec<(u64, cad_values::Plane)>> {
     let _ = placed(app);
     let state = app.session.model.state();
     let key = (Arc::as_ptr(&app.session.doc) as usize, Arc::as_ptr(&state) as usize);

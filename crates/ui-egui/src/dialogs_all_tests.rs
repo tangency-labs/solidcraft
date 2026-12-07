@@ -974,7 +974,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Target" if command == "mesh.reduce" => return None, // segmented target modes
         "ui.fair_strength" | "ui.fair_iterations" => return None,
         "Size" if matches!(command, "solid.cylinder" | "solid.sphere") => return None, // Diameter | Radius
-        "Continuity" | "Corners" | "Cells" | "Profile" => return None,
+        "Continuity" | "Start continuity" | "End continuity" | "Corners" | "Cells" | "Profile" => return None,
         "Operation" if command == "solid.mirror" => return None,
         "Operation" | "Type" | "Orientation" | "Move Type" | "Object Type" | "Rule" | "Rim Edge" | "Catch Direction" | "Shape" | "Holes" | "Size"
         | "Bend Line Position" | "From Snap" | "To Snap" | "Joint" | "Joint 1" | "Joint 2" | "Gear 1" | "Gear 2" | "Pinion" | "Rack" | "Screw"
@@ -1153,7 +1153,7 @@ fn a_dialog_takes_features_from_the_browser_history_rows() {
     assert!(h.app.session.selection.is_empty(), "a dialog pick does not replace the ordinary selection");
 }
 
-form_case!(loft, "solid.loft", ["Operation"]);
+form_case!(loft, "solid.loft", ["Operation", "Start continuity", "End continuity"]);
 form_case!(sweep, "solid.sweep", ["Orientation"]);
 form_case!(offset_plane, "construct.plane.offset", ["Distance"]);
 form_case!(midplane, "construct.plane.midplane", []);
@@ -1878,7 +1878,7 @@ form_case!(combine, "solid.combine", ["Operation"]);
 form_case!(surface_extrude, "surface.extrude", ["Distance", "Direction"]);
 form_case!(surface_revolve, "surface.revolve", ["Angle", "Direction"]);
 form_case!(surface_sweep, "surface.sweep", ["Orientation"]);
-form_case!(surface_loft, "surface.loft", []);
+form_case!(surface_loft, "surface.loft", ["Start continuity", "End continuity"]);
 form_case!(surface_patch, "surface.patch", ["Continuity"]);
 form_case!(surface_unstitch, "surface.unstitch", []);
 form_case!(surface_reverse, "surface.reverse_normal", []);
@@ -4919,6 +4919,34 @@ fn editing_a_pattern_of_components_sends_components_not_occurrences() {
     assert_eq!(params["components"], json!(["Pin"]), "{params}");
     assert!(params.get("occurrences").is_none(), "an edit must not send picked placements: {params}");
     h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+}
+
+/// A new pattern of a component's first placement sends `components`, so it is a timeline
+/// feature that can be reopened; a pattern of a later placement is placed once
+/// (`occurrences`), as the engine keeps no feature for that (#22942).
+#[test]
+fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let params_for = |h: &Harness, path: Vec<u64>| {
+        let mut p = json!({});
+        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], false, &mut p);
+        p
+    };
+    let p = params_for(&h, vec![first]);
+    assert_eq!(p["components"], json!(["Peg"]), "{p}");
+    assert!(p.get("occurrences").is_none(), "{p}");
+    h.app.run("solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"})).unwrap();
+    assert!(h.app.session.doc.features.iter().any(|f| f.name == "Row"), "the pattern is in the timeline");
+    // A second placement of the same component is placed once, as before.
+    let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let p = params_for(&h, vec![second]);
+    assert_eq!(p["occurrences"], json!([[second]]), "{p}");
+    assert!(p.get("components").is_none(), "{p}");
 }
 
 #[test]

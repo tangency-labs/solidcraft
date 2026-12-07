@@ -56,7 +56,6 @@ crates/solidcore-kernel/src/geom/form_curves.rs	eval::pcurve	1
 crates/solidcore-kernel/src/geom/form_curves.rs	eval::plan	1
 crates/solidcore-kernel/src/geom/form_curves.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_curves/sampling.rs	eval::ray_tensor	3
-crates/solidcore-kernel/src/geom/form_fill/basis.rs	eval::plan::basis	3
 crates/solidcore-kernel/src/geom/form_fill/basis.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::plan::partials	2
 crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::surface	1
@@ -66,10 +65,8 @@ crates/solidcore-kernel/src/geom/form_fill/quad_cap.rs	eval::plan	1
 crates/solidcore-kernel/src/geom/form_fill/quad_cap.rs	eval::planar_tensor	1
 crates/solidcore-kernel/src/geom/form_fill/quad_cap.rs	eval::surface	1
 crates/solidcore-kernel/src/geom/form_fill/quad_cap.rs	eval::uv	1
-crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval	2
 crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval::pcurve	1
 crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval::plan	3
-crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval::plan::basis	2
 crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval::plan::uv	3
 crates/solidcore-kernel/src/geom/form_fill/rechart/chart.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_fill/regularity.rs	eval::ray_spline	4
@@ -106,13 +103,11 @@ crates/solidcore-kernel/src/geom/object.rs	topology::topology_traverser	1
 crates/solidcore-kernel/src/geom/object.rs	topology::vertex	1
 crates/solidcore-kernel/src/geom/parameter_line.rs	eval::pcurve	2
 crates/solidcore-kernel/src/geom/parameter_line.rs	eval::plan	1
-crates/solidcore-kernel/src/geom/parameter_line.rs	eval::plan::basis	3
 crates/solidcore-kernel/src/geom/parameter_line.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/rim_coincidence.rs	eval::spline	1
 crates/solidcore-kernel/src/geom/spline_interpolation.rs	eval::plan	3
 crates/solidcore-kernel/src/geom/spline_space.rs	eval::pcurve	2
 crates/solidcore-kernel/src/geom/spline_space.rs	eval::plan	1
-crates/solidcore-kernel/src/geom/spline_space.rs	eval::plan::basis	2
 crates/solidcore-kernel/src/geom/spline_space.rs	eval::ray_spline	1
 crates/solidcore-kernel/src/geom/tol.rs	curve::curve::p2	1
 crates/solidcore-kernel/src/geom/tol.rs	nurbs::math	1
