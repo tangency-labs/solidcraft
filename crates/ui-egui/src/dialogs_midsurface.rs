@@ -10,9 +10,9 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::{BODIES, FACES, SelInput, items};
-use crate::ui_kit;
-use crate::ui_kit::expr_row;
+use crate::tool_form::Field;
 
 /// A pair the analysis proposes.
 #[derive(Clone, Debug, PartialEq)]
@@ -168,35 +168,43 @@ fn analyse(app: &mut SolveApp, o: &mut MidOpts, body: Option<String>) {
 
 /// The rows: the limit, Find Pairs, the pairs with their checkboxes and notes, the options and
 /// the summary. True when Enter was pressed in a field.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, o: &mut MidOpts, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, o: &mut MidOpts, inputs: &[SelInput]) -> bool {
     let body = body_of(inputs);
     // A cleared Body clears the proposal too, so picking the solid again asks afresh.
     if body != o.analysed {
         analyse(app, o, body.clone());
     }
-    let mut enter = expr_row(ui, solidcraft_ui_text::tr("ui.midsurface.max_thickness"), &mut o.max_thickness);
-    if ui_kit::button(ui, solidcraft_ui_text::tr("ui.midsurface.find_pairs"), ui_kit::Button::Small).clicked() {
+    let mut enter = render(host, [Field::expr("midsurface_max_thickness", "ui.midsurface.max_thickness", &mut o.max_thickness, "")]);
+    let mut find = false;
+    render(host, [Field::action("midsurface_find_pairs", "ui.midsurface.find_pairs", true, &mut find)]);
+    if find {
         analyse(app, o, body);
     }
     if !o.pairs.is_empty() {
-        ui_kit::text(ui, solidcraft_ui_text::tr("ui.midsurface.pairs_hint"), ui_kit::Text::Hint("midsurface_pairs"));
-        for pair in &mut o.pairs {
-            ui_kit::checkbox(ui, &pair.label, &mut pair.build);
-            for note in &pair.notes {
-                ui_kit::text(ui, note, ui_kit::Text::Note("midsurface_note"));
-            }
+        let ids: Vec<(String, Vec<String>)> = o
+            .pairs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (format!("midsurface_pair_{i}"), (0..p.notes.len()).map(|n| format!("midsurface_pair_{i}_note_{n}")).collect()))
+            .collect();
+        let mut fields = vec![Field::hint("midsurface_pairs", solidcraft_ui_text::tr("ui.midsurface.pairs_hint"))];
+        for (Proposed { label, notes, build, .. }, (id, note_ids)) in o.pairs.iter_mut().zip(&ids) {
+            fields.push(Field::toggle(id, label, build));
+            fields.extend(notes.iter().zip(note_ids).map(|(note, note_id)| Field::hint(note_id, note)));
         }
+        render(host, fields);
     }
-    enter |= expr_row(ui, solidcraft_ui_text::tr("ui.midsurface.suppress_holes_below"), &mut o.suppress_holes_below);
-    let (carry, stitch, keep) = (
-        solidcraft_ui_text::tr("ui.midsurface.carry_holes"),
-        solidcraft_ui_text::tr("ui.midsurface.stitch"),
-        solidcraft_ui_text::tr("ui.midsurface.keep_original"),
+    enter |= render(host, [Field::expr("midsurface_suppress_holes_below", "ui.midsurface.suppress_holes_below", &mut o.suppress_holes_below, "")]);
+    render(
+        host,
+        [
+            Field::toggle("midsurface_carry_holes", "ui.midsurface.carry_holes", &mut o.carry_holes),
+            Field::toggle("midsurface_stitch", "ui.midsurface.stitch", &mut o.stitch),
+            Field::toggle("midsurface_keep_original", "ui.midsurface.keep_original", &mut o.keep_original),
+        ],
     );
-    ui_kit::options(ui, "midsurface_options", &mut [(carry, &mut o.carry_holes), (stitch, &mut o.stitch), (keep, &mut o.keep_original)]);
-    for line in &o.summary {
-        ui_kit::text(ui, line, ui_kit::Text::Note("midsurface_summary"));
-    }
+    let summary_ids: Vec<String> = (0..o.summary.len()).map(|i| format!("midsurface_summary_{i}")).collect();
+    render(host, o.summary.iter().zip(&summary_ids).map(|(line, id)| Field::hint(id, line)));
     enter
 }
 
