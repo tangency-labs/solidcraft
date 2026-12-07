@@ -978,8 +978,16 @@ pub(crate) fn repick_align(
             AlignPick::Point(v) => side_pick(&st, Some(v), key, &format!("{key}_face")).map_err(|why| bad(cmd, why))?,
             AlignPick::Face(v) => {
                 let fp = vec3(v).ok_or_else(|| bad(cmd, format!("`{key}_face` must be [x, y, z]")))?;
-                let facet = || (key == "to").then(|| super::face::mesh_facet(&st, fp)).flatten().filter(|_| face_pick(&st, fp).is_none()).map(|(_, n)| n);
-                (fp, Some(planar_face_normal(&st, fp).or_else(facet).ok_or_else(|| bad(cmd, format!("`{key}_face` must be on a planar face of a solid body")))?))
+                let facet =
+                    || (key == "to").then(|| super::face::mesh_facet(&st, fp)).flatten().filter(|_| face_pick(&st, fp).is_none()).map(|(_, n)| n);
+                (
+                    fp,
+                    Some(
+                        planar_face_normal(&st, fp)
+                            .or_else(facet)
+                            .ok_or_else(|| bad(cmd, format!("`{key}_face` must be on a planar face of a solid body")))?,
+                    ),
+                )
             }
         };
         let opposite = matches!((was, other), (Some(a), Some(b)) if a * -1.0 == b);

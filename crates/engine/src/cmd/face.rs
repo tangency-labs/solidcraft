@@ -97,7 +97,13 @@ pub(crate) fn mesh_facet(st: &solidcraft_doc::ModelState, p: Vec3) -> Option<(St
     if !near_face(&m, d) || !st.body(&name)?.body.is_mesh() {
         return None;
     }
-    let normal = m.triangles.iter().zip(&m.tri_face).filter(|(_, tf)| **tf == f).filter_map(|(t, _)| m.tri(t)).find_map(|[a, b, c]| (b - a).cross(c - a).normalized());
+    let normal = m
+        .triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == f)
+        .filter_map(|(t, _)| m.tri(t))
+        .find_map(|[a, b, c]| (b - a).cross(c - a).normalized());
     normal.map(|n| (name, n))
 }
 
