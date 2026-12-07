@@ -394,14 +394,29 @@ fn bodies(st: &ModelState) -> impl Iterator<Item = &ModelBody> {
     st.bodies.iter().filter(|b| !b.body.is_mesh())
 }
 
-/// The construction geometry called `name` that `wanted` reads: an axis reference finds the axis
-/// and a point reference the point, so a plane that shares the name with an axis does not shadow
-/// it (#11258). A name that only the wrong kind has keeps the message the caller gives.
-fn construct_of<'a>(st: &'a ModelState, name: &str, wanted: impl Fn(&ConstructGeom) -> bool) -> Result<&'a ConstructGeom> {
-    st.construct
-        .iter()
-        .find(|c| c.name == name && wanted(&c.geom))
-        .or_else(|| st.construct.iter().find(|c| c.name == name))
+/// The construction called `name` that a feature of `component` reads (#11258). A name belongs to
+/// the component that holds the feature, so the constructions of `component` are searched, and
+/// the whole design only when `component` has none of that name. Without a document the
+/// component of a construction is not known, and the whole design is searched. Among those, the
+/// kind `wanted` reads wins: an axis reference finds the axis and a point reference the point,
+/// so a plane that shares the name does not shadow it.
+pub(crate) fn named_construct<'a>(
+    doc: Option<&Document>,
+    st: &'a ModelState,
+    name: &str,
+    component: u64,
+    wanted: impl Fn(&ConstructGeom) -> bool,
+) -> Option<&'a Construct> {
+    let named: Vec<&Construct> = st.construct.iter().filter(|c| c.name == name).collect();
+    let own = |c: &Construct| doc.is_some_and(|d| d.feature(c.feature).map_or(0, |f| f.component) == component);
+    let pool: Vec<&Construct> = if named.iter().any(|c| own(c)) { named.into_iter().filter(|c| own(c)).collect() } else { named };
+    pool.iter().find(|c| wanted(&c.geom)).or(pool.first()).copied()
+}
+
+/// The geometry of [`named_construct`] for the reading feature's component. A name that only the
+/// wrong kind has keeps the message the caller gives.
+fn construct_of<'a>(ctx: &Ctx<'a>, name: &str, wanted: impl Fn(&ConstructGeom) -> bool) -> Result<&'a ConstructGeom> {
+    named_construct(Some(ctx.doc), ctx.st, name, ctx.component, wanted)
         .map(|c| &c.geom)
         .ok_or_else(|| DocError::Unknown(format!("construction `{name}`")))
 }
@@ -722,7 +737,7 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             }
             best.map(|(_, v)| v).ok_or_else(|| bad("there is no vertex"))
         }
-        GeoRef::ConstructPoint { name } => match construct_of(ctx.st, name, |g| matches!(g, ConstructGeom::Point(_)))? {
+        GeoRef::ConstructPoint { name } => match construct_of(ctx, name, |g| matches!(g, ConstructGeom::Point(_)))? {
             ConstructGeom::Point(p) => Ok(*p),
             _ => Err(bad(format!("`{name}` is not a point"))),
         },
@@ -1173,7 +1188,7 @@ pub(crate) fn line(ctx: &Ctx, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             };
             Ok((Vec3::ZERO, d))
         }
-        GeoRef::Axis { name } => match construct_of(ctx.st, name, |g| matches!(g, ConstructGeom::Axis { .. }))? {
+        GeoRef::Axis { name } => match construct_of(ctx, name, |g| matches!(g, ConstructGeom::Axis { .. }))? {
             ConstructGeom::Axis { origin, dir } => Ok((*origin, *dir)),
             _ => Err(bad(format!("`{name}` is not an axis"))),
         },
@@ -1611,7 +1626,10 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
             }
             GeoRef::Snap { of, .. } => source_bodies(ctx, &[of]),
             GeoRef::Axis { name } | GeoRef::ConstructPoint { name } => {
-                ctx.st.construct.iter().find(|c| c.name.as_str() == AsRef::<str>::as_ref(name)).map(|c| c.bodies.clone()).unwrap_or_default()
+                let axis = matches!(g, GeoRef::Axis { .. });
+                let wanted =
+                    |geom: &ConstructGeom| if axis { matches!(geom, ConstructGeom::Axis { .. }) } else { matches!(geom, ConstructGeom::Point(_)) };
+                named_construct(Some(ctx.doc), ctx.st, name, ctx.component, wanted).map(|c| c.bodies.clone()).unwrap_or_default()
             }
             _ => Vec::new(),
         };

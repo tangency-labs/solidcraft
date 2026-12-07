@@ -1272,7 +1272,8 @@ fn resolve_uncached(
             } else {
                 // Resolved to the feature's id here, once (#1134); a name that finds no feature
                 // dangles below, as it did when the reference carried the name.
-                let feature = doc.find_feature(name).map(|f| crate::FeatureId(f.id)).unwrap_or(crate::FeatureId::DANGLING);
+                let author = frame.map_or(0, |(author, _)| *author);
+                let feature = doc.find_feature_in(name, author).map(|f| crate::FeatureId(f.id)).unwrap_or(crate::FeatureId::DANGLING);
                 PlaneRef::Construction { feature, placement: None }
             };
             let other = doc.resolve_plane_in(vals, &pr, 0, 0, Some(st)).map_err(|_| lost(&format!("plane {name}")))?;
@@ -3503,7 +3504,8 @@ pub fn resolve_model_plane(
                 let pr = if Plane::named(name.as_str()).is_some() {
                     PlaneRef::Origin { name: name.clone() }
                 } else {
-                    let feature = doc.find_feature(name.as_str()).map(|f| crate::FeatureId(f.id)).unwrap_or(crate::FeatureId::DANGLING);
+                    let author = frame.map_or(0, |(author, _)| *author);
+                    let feature = doc.find_feature_in(name.as_str(), author).map(|f| crate::FeatureId(f.id)).unwrap_or(crate::FeatureId::DANGLING);
                     PlaneRef::Construction { feature, placement: None }
                 };
                 let owner = match &pr {

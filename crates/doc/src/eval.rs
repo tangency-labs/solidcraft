@@ -4716,8 +4716,8 @@ impl PlacementReads {
         }
     }
 
-    fn link(&mut self, doc: &Document, st: Option<&ModelState>, source: &solidcraft_sketch::LinkSource) {
-        self.link_with_pins(doc, st, source, &std::collections::BTreeSet::new());
+    fn link(&mut self, doc: &Document, comp: u64, st: Option<&ModelState>, source: &solidcraft_sketch::LinkSource) {
+        self.link_with_pins(doc, comp, st, source, &std::collections::BTreeSet::new());
     }
 
     /// [`PlacementReads::link`], omitting source sketches whose relative placement to the author
@@ -4725,6 +4725,7 @@ impl PlacementReads {
     fn link_with_pins(
         &mut self,
         doc: &Document,
+        comp: u64,
         st: Option<&ModelState>,
         source: &solidcraft_sketch::LinkSource,
         pinned_sketches: &std::collections::BTreeSet<u64>,
@@ -4754,23 +4755,23 @@ impl PlacementReads {
                 self.body(doc, st, body);
             }
             L::Intersection { a, b } => {
-                self.link_with_pins(doc, st, a, pinned_sketches);
-                self.link_with_pins(doc, st, b, pinned_sketches);
+                self.link_with_pins(doc, comp, st, a, pinned_sketches);
+                self.link_with_pins(doc, comp, st, b, pinned_sketches);
             }
             L::FaceOffset { body, from, .. } => {
                 self.body(doc, st, body);
-                self.link_with_pins(doc, st, from, pinned_sketches);
+                self.link_with_pins(doc, comp, st, from, pinned_sketches);
             }
             // In the sketch's own frame: the component's origin, axes and planes, its own axes, text.
             // A construction point is kept in its own component's frame: the sketch reads where
             // that component is placed (#12075).
-            L::Plane { name } if Plane::named(name).is_none() => match doc.find_feature(name) {
+            L::Plane { name } if Plane::named(name).is_none() => match doc.find_feature_in(name, comp) {
                 Some(plane) => {
                     self.components.insert(plane.component);
                 }
                 None => self.all = true,
             },
-            L::ConstructionPoint { name } => match doc.find_feature(name) {
+            L::ConstructionPoint { name } => match doc.find_feature_in(name, comp) {
                 Some(point) => {
                     self.components.insert(point.component);
                 }
@@ -4778,7 +4779,7 @@ impl PlacementReads {
             },
             L::Plane { name } => {
                 if Plane::named(name).is_none() {
-                    match doc.find_feature(name) {
+                    match doc.find_feature_in(name, comp) {
                         Some(plane) => {
                             self.components.insert(plane.component);
                         }
@@ -4791,7 +4792,7 @@ impl PlacementReads {
                     if let Some(datum) = crate::construct::DatumRef::parse_key(name) {
                         self.paths.push(datum.path);
                     } else {
-                        match doc.find_feature(name) {
+                        match doc.find_feature_in(name, comp) {
                             Some(axis) => {
                                 self.components.insert(axis.component);
                             }
@@ -4817,7 +4818,7 @@ impl PlacementReads {
         use crate::construct::GeoRef as G;
         match g {
             G::Point { .. } | G::Origin | G::World { .. } | G::Datum { .. } => {}
-            G::Axis { name } | G::ConstructPoint { name } => match doc.find_feature(name.as_ref()) {
+            G::Axis { name } | G::ConstructPoint { name } => match doc.find_feature_in(name.as_ref(), comp) {
                 Some(feat) => {
                     if feat.component != comp {
                         self.components.insert(feat.component);
@@ -5471,7 +5472,7 @@ impl Feature {
                     Some(())
                 }
                 crate::AxisRef::Construction { name } => {
-                    if !doc.find_feature(name.as_ref()).is_some_and(|x| x.component == self.component) {
+                    if !doc.find_feature_in(name.as_ref(), self.component).is_some_and(|x| x.component == self.component) {
                         return None;
                     }
                     Some(())
@@ -6779,7 +6780,7 @@ fn geo_construction_owners(doc: &Document, comp: u64, g: &crate::construct::GeoR
     match g {
         crate::construct::GeoRef::Plane { plane } => plane_construction_owners(doc, comp, plane, out),
         crate::construct::GeoRef::Axis { name } | crate::construct::GeoRef::ConstructPoint { name } => {
-            if let Some(owner) = doc.find_feature(name.as_ref()).map(|f| f.component)
+            if let Some(owner) = doc.find_feature_in(name.as_ref(), comp).map(|f| f.component)
                 && owner != comp
             {
                 out.insert(owner);
@@ -7035,9 +7036,11 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         // The Coil reads the axis in its own frame, using the same owner as axis evaluation.
         let owner = match axis {
             AxisRef::World { .. } => Some(0),
-            AxisRef::Construction { name } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { name } } => {
-                st.and_then(|st| st.construct.iter().find(|c| c.name == *name)).map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component))
-            }
+            AxisRef::Construction { name } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { name } } => st
+                .and_then(|st| {
+                    crate::construct::named_construct(Some(doc), st, name, f.component, |g| matches!(g, crate::construct::ConstructGeom::Axis { .. }))
+                })
+                .map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component)),
             AxisRef::SketchLine { sketch: Some(sketch), .. } => doc.feature(*sketch).map(|s| s.component),
             AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } } => {
                 reads.paths.push(path.clone());
@@ -7069,7 +7072,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 }
             }
             AxisRef::Construction { name } => {
-                if let Some(owner) = doc.find_feature(name.as_ref()).map(|feature| feature.component)
+                if let Some(owner) = doc.find_feature_in(name.as_ref(), f.component).map(|feature| feature.component)
                     && owner != f.component
                 {
                     reads.components.insert(owner);
@@ -7367,7 +7370,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                             }
                         }
                         AxisRef::Construction { name } => {
-                            if let Some(owner) = doc.find_feature(name.as_ref()).map(|feature| feature.component)
+                            if let Some(owner) = doc.find_feature_in(name.as_ref(), src.component).map(|feature| feature.component)
                                 && owner != src.component
                             {
                                 reads.components.insert(owner);
@@ -7505,18 +7508,18 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                         }
                     }
                     has_captured_anchor = true;
-                    reads.link_with_pins(doc, st, &link.source, &pinned);
+                    reads.link_with_pins(doc, f.component, st, &link.source, &pinned);
                     continue;
                 }
                 match &link.placement {
                     // Read at that placement, not at its component's first one.
                     Some(p) => reads.placed.push((p.author.clone(), p.source.clone())),
-                    None => reads.link(doc, st, &link.source),
+                    None => reads.link(doc, f.component, st, &link.source),
                 }
             }
             // The face's placement can move independently of the sketch's component.
             for plane in sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()) {
-                reads.link(doc, st, &plane.source);
+                reads.link(doc, f.component, st, &plane.source);
             }
         }
         // Each end is read as a sketch on a face is: in the frame it was capped in, its member
@@ -14752,10 +14755,7 @@ fn line_in_sketch_plane(ss: &SolvedSketch, origin: Vec3, dir: Vec3) -> Result<(V
 /// in the world: the frame a sketch is evaluated in, its component's placement or the placement
 /// of the face it is attached to (#12075). The point is kept in its own component's frame.
 pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, name: &str, author: u64, frame: &Mat) -> Result<Vec3> {
-    let c = st
-        .construct
-        .iter()
-        .find(|c| c.name == name)
+    let c = crate::construct::named_construct(Some(doc), st, name, author, |g| matches!(g, crate::construct::ConstructGeom::Point(_)))
         .ok_or_else(|| DocError::Unknown(format!("construction point `{name}` (it must come earlier in the timeline)")))?;
     let crate::construct::ConstructGeom::Point(p) = &c.geom else {
         return Err(DocError::Invalid(format!("`{name}` is not a construction point")));
@@ -14789,10 +14789,7 @@ pub(crate) fn construction_axis_in_frame(doc: &Document, st: &ModelState, name: 
 }
 
 fn construction_axis_in_with(doc: Option<&Document>, st: &ModelState, name: &str, author: u64, frame: Option<&Mat>) -> Result<(Vec3, Vec3)> {
-    let c = st
-        .construct
-        .iter()
-        .find(|c| c.name == name)
+    let c = crate::construct::named_construct(doc, st, name, author, |g| matches!(g, crate::construct::ConstructGeom::Axis { .. }))
         .ok_or_else(|| DocError::Unknown(format!("construction axis `{name}` (it must come earlier in the timeline)")))?;
     let crate::construct::ConstructGeom::Axis { origin, dir } = &c.geom else {
         return Err(DocError::Invalid(format!("`{name}` is not a construction axis")));
@@ -18609,15 +18606,19 @@ fn feature_tools_with_constructor(
             let mut picked_diameter = None;
             let (base, direction) = match axis_ref {
                 Some(AxisRef::Construction { name }) => {
+                    let found = crate::construct::named_construct(Some(doc), st, name, f.component, |g| {
+                        matches!(g, crate::construct::ConstructGeom::Axis { .. })
+                    });
                     let recorded = sketch.and_then(|sk| {
                         let profile_owner = doc.feature(sk.0)?.component;
-                        let axis = st.construct.iter().find(|axis| axis.name == *name)?;
-                        (doc.feature(axis.feature)?.component == profile_owner).then(|| crate::body_transfer::profile_frame(doc, f, sk.0)).flatten()
+                        (doc.feature(found?.feature)?.component == profile_owner).then(|| crate::body_transfer::profile_frame(doc, f, sk.0)).flatten()
                     });
                     if let Some(frame) = recorded {
                         // The axis belongs to the transferred profile: read both through the
                         // same recorded boundary, not the profile's current component placement.
-                        let (origin, direction) = construction_axis_in(None, st, name, f.component)?;
+                        let Some(crate::construct::ConstructGeom::Axis { origin, dir: direction }) = found.map(|c| c.geom.clone()) else {
+                            return Err(DocError::Invalid(format!("`{name}` is not a construction axis")));
+                        };
                         // line_in_frame maps into its argument's local frame. Its argument must
                         // therefore be the inverse of the owner-to-feature transfer frame.
                         let inverse = solidcraft_kernel::affine::inverse(&frame)

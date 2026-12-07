@@ -674,7 +674,7 @@ fn find(
     layouts: &mut BTreeMap<u64, Layout>,
     r: &TrimMemberRef,
 ) -> Result<Found> {
-    let mf = doc.find_feature(&r.feature).ok_or_else(|| DocError::Unknown(format!("feature `{}`", r.feature)))?;
+    let mf = doc.find_feature_in(&r.feature, f.component).ok_or_else(|| DocError::Unknown(format!("feature `{}`", r.feature)))?;
     if !matches!(mf.kind, FeatureKind::FrameMember { .. }) {
         return Err(DocError::Invalid(format!("`{}` is not a frame member feature", r.feature)));
     }
