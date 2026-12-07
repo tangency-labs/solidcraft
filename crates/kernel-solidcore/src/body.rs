@@ -1754,6 +1754,14 @@ impl Body {
         self.record.arc().clone()
     }
 
+    /// Whether the body is one manifold solid, as SMLib checks its form ([`Body::smlib`]).
+    ///
+    /// # Errors
+    /// SMLib's refusal of the record, or of the check, in its words.
+    pub fn is_manifold_solid(&self) -> Result<bool> {
+        self.smlib()?.is_manifold_solid().map_err(|error| KernelError::Failed(error.to_string()))
+    }
+
     /// The body in SMLib, built from its record the first time it is asked for. The record is
     /// SMLib's own form (`SmBrepData`), imported as given: a record SMLib refuses is an error that
     /// names why, never repaired here.

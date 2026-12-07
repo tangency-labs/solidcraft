@@ -8,7 +8,7 @@
 
 pub use crate::ops::machinability::{Corner, Gap, MAX_SETUPS, Report, Round, ThinWall, Undercut};
 
-use solidcraft_kernel::body::Body;
+use solidcraft_kernel::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
 
 /// The rounds, sharp corners, undercuts, thin walls and gaps of `body` against `setups` (directions

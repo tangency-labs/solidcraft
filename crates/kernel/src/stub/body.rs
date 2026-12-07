@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
-use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlaneDirection, SquareFaceLevel};
+use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlanarFaceOn, PlaneDirection, SquareFaceLevel};
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{BodyDistance, FaceLabel, MaterialSides, Members, PointClass};
@@ -152,6 +152,37 @@ impl Body {
             Some([lo, hi]) => Ok(cad_geom::Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }),
             None => refused("the exact box of the body"),
         }
+    }
+
+    /// How many shells of faces the body has, from the topology its kernel gives (none, counted,
+    /// where it gives none).
+    #[must_use]
+    pub fn shell_count(&self) -> usize {
+        self.topology().face_shell_count()
+    }
+
+    /// Whether the body is one manifold solid.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it checks no body.
+    pub fn is_manifold_solid(&self) -> Result<bool> {
+        refused("whether the body is a manifold solid")
+    }
+
+    /// Every face within `reach` of `p`, by its exact distance to the trimmed face.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn faces_within(&self, _p: Vec3, _reach: f64) -> Result<Vec<(usize, f64)>> {
+        refused("the faces within reach of a point")
+    }
+
+    /// The area of face `face_index`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_area(&self, _face_index: usize) -> Result<Option<f64>> {
+        refused("the area of a face")
     }
 
     /// A mesh of the body within `tolerance`.
@@ -341,6 +372,28 @@ pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
     }
 }
 
+/// The closest points between faces `faces` of `a` and faces `to` of `b`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> Result<Option<BodyDistance>> {
+    refused("the closest points between faces")
+}
+
+/// Every planar face of `body` lying in `plane` within `tolerance`.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn planar_faces_on(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<PlanarFaceOn>> {
+    refused("planar faces on a plane")
+}
+
+/// Whether `a` and `b` share area: counted, and not decided, in the stub build.
+#[must_use]
+pub fn regions_overlap(_a: &Region2, _b: &Region2, _eps: f64) -> Option<bool> {
+    unanswered("regions_overlap", None)
+}
+
 /// `a` combined with `b` by `op`.
 ///
 /// # Errors
@@ -495,6 +548,9 @@ pub mod surfaces {
 /// The stub build's joining of pieces, as `solidcraft_kernel::ops` in the solidcore build.
 pub mod ops {
     use super::{Body, Result, refused};
+
+    /// The boolean operations and the plain body edits, as the solidcore build's `ops` names them.
+    pub use super::{BoolOp, transform_matrix, union_all};
 
     /// Bodies apart from each other as one body of several pieces: none for no pieces, the one
     /// piece as it is, and otherwise refused, since joining needs a kernel.
