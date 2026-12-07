@@ -31,6 +31,7 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 pub use solidcore_record as record;
 
 pub mod affine;
+pub mod asked;
 pub mod continuity;
 pub mod curves;
 pub mod developables;

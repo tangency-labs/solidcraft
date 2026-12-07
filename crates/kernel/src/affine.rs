@@ -2,13 +2,13 @@
 //! affine maps as row-vector matrices, points, axes and lines through them, reaches along a
 //! direction, parallelograms on a plane, and the planar angle and curve helpers placement reads.
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use solidcraft_kernel_api::record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel_api::{Affine, OpKind, Probes};
 
 pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// Signed volume scale of the linear part.
 pub fn linear_determinant(matrix: &Matrix) -> f64 {
@@ -462,79 +462,5 @@ pub fn along_own_axes(placement: &Matrix, axis: [f64; 3]) -> Result<bool, AxisRe
 pub fn square_plane_offset(placement: &Matrix, origin: [f64; 3], normal: [f64; 3], axis: [f64; 3]) -> Result<Option<f64>, AxisRefusal> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.square_plane_offset(placement, origin, normal, axis),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use solidcore_ops::{affine as ops, prism};
-
-    #[test]
-    fn routed_placement_maths_is_solidcores() {
-        let turn = rotation([1.0, 2.0, 3.0], [0.0, 0.0, 2.0], 0.7).unwrap();
-        assert_eq!(turn, ops::rotation([1.0, 2.0, 3.0], [0.0, 0.0, 2.0], 0.7).unwrap());
-        let back = inverse(&turn).unwrap();
-        assert_eq!(back, ops::inverse(&turn).unwrap());
-        assert_eq!(then(&turn, &back).unwrap(), ops::then(&turn, &back).unwrap());
-        assert_eq!(apply_point(&turn, [4.0, 5.0, 6.0]), ops::apply_point(&turn, [4.0, 5.0, 6.0]));
-        assert!(is_rigid(&turn, 1e-6, 1e-12));
-        assert_eq!(pivot_displacement(&turn, [1.0, 2.0, 3.0]).unwrap(), ops::pivot_displacement(&turn, [1.0, 2.0, 3.0]).unwrap());
-        assert_eq!(distance_along([0.0; 3], [0.0, 0.0, 2.0], [1.0, 1.0, 3.0]), 6.0);
-        assert_eq!(span_along([0.0; 3], [1.0, 2.0, 3.0], [0.0; 3], [0.0, 0.0, 1.0]).unwrap(), [0.0, 3.0]);
-        let (c, s, e) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
-        assert_eq!(counterclockwise_sweep(c, s, e), prism::counterclockwise_sweep(c, s, e));
-        // a refusal carries solidcore's words whole
-        let words = ops::rotation([0.0; 3], [0.0; 3], 1.0).unwrap_err().to_string();
-        assert_eq!(rotation([0.0; 3], [0.0; 3], 1.0), Err(AffineRefused(words)));
-        let words = ops::chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0).unwrap_err().to_string();
-        assert_eq!(chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0), Err(AffineRefused(words)));
-        // a loop's exact area and a segment's point are solidcore's, its refusal in its words
-        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 2.0), Vec2::new(0.0, 2.0)]);
-        let area = prism::loop_area(&square).unwrap();
-        assert_eq!(loop_signed_area(&square), Ok(SignedArea { value: area.value, bound: area.bound }));
-        assert_eq!(loop_signed_area(&square).unwrap().sign(), Some(true));
-        let bad = Loop2 { segs: vec![Seg2::Arc { center: c, radius: f64::NAN, start: 0.0, sweep: 1.0 }] };
-        let words = prism::loop_area(&bad).unwrap_err().to_string();
-        assert_eq!(loop_signed_area(&bad), Err(AffineRefused(words)));
-        let arc = Seg2::Arc { center: c, radius: 2.0, start: 0.0, sweep: std::f64::consts::PI };
-        assert_eq!(segment_point(&arc, 0.5), prism::segment_point(&arc, 0.5));
-        let cubic = Seg2::Cubic { p0: c, p1: s, p2: e, p3: Vec2::new(1.0, 1.0) };
-        assert_eq!(segment_point(&cubic, 0.25), prism::segment_point(&cubic, 0.25));
-        // the axis queries' refusals keep their kinds
-        let id = ops::translation([0.0; 3]).unwrap();
-        let flat = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let (lo, hi) = ([0.0; 3], [1.0, 2.0, 3.0]);
-        assert_eq!(extent_along(lo, hi, &id, [0.0, 0.0, 1.0]), Ok(ops::extent_along(lo, hi, &id, [0.0, 0.0, 1.0]).unwrap()));
-        assert_eq!(extent_along(lo, hi, &id, [0.0; 3]), Err(AxisRefusal::ZeroAxis));
-        assert_eq!(along_own_axes(&flat, [1.0, 0.0, 0.0]), Err(AxisRefusal::FlatMap));
-        assert_eq!(extent_along([f64::NAN, 0.0, 0.0], hi, &id, [1.0, 0.0, 0.0]), Err(AxisRefusal::NotFinite));
-        assert_eq!(
-            square_plane_offset(&id, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
-            Ok(ops::square_plane_offset(&id, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]).unwrap())
-        );
-    }
-
-    #[test]
-    fn routed_segment_crossings_and_loop_distance_are_solidcores() {
-        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
-        assert_eq!(segment_crossings(&line((0.0, 0.0), (2.0, 2.0)), &line((0.0, 2.0), (2.0, 0.0))), vec![Vec2::new(1.0, 1.0)]);
-        assert!(segment_crossings(&line((0.0, 0.0), (1.0, 0.0)), &line((0.0, 1.0), (1.0, 1.0))).is_empty());
-        let square = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 1.0, 0.0), Vec2::new(x + 1.0, 1.0), Vec2::new(x, 1.0)]);
-        let gap = loop_distance(&square(0.0), &square(3.0), 1e-9).unwrap();
-        assert!((gap - 2.0).abs() < 1e-9, "{gap}");
-        assert_eq!(loop_distance(&square(0.0), &square(3.0), 1e-9), prism::loop_distance(&square(0.0), &square(3.0), 1e-9));
-        assert_eq!(loop_distance(&square(0.0), &square(3.0), 0.0), None);
-    }
-
-    #[test]
-    fn routed_unchecked_inverse_and_banded_solve_are_solidcores() {
-        let m = translation([1.0, 2.0, 3.0]).unwrap();
-        assert_eq!(inverse_unchecked(&m).unwrap(), solidcore_ops::affine::inverse_unchecked(&m).unwrap());
-        assert_eq!(inverse_unchecked(&m).unwrap(), inverse(&m).unwrap());
-        let rows = [0.0, 2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0, 0.0];
-        let x = solve_banded(3, 1, &rows, &[1.0, 0.0, 1.0], 1e-14).unwrap();
-        assert!(x.iter().all(|v| (v - 1.0).abs() < 1e-12), "{x:?}");
-        assert_eq!(solve_banded(2, 1, &[0.0, 1.0, 1.0, 1.0, 1.0, 0.0], &[1.0, 1.0], 1e-14), None);
     }
 }

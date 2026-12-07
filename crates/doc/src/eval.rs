@@ -3187,6 +3187,9 @@ pub struct Model {
     resolved_occurrences: BTreeMap<u64, Mat>,
     /// Post-marker joint snapshots from active `CapturePosition` features `< marker`.
     resolved_joints: BTreeMap<u64, crate::CapturedJoint>,
+    /// The solids the results an evaluation starts from hold, counted once per state: a
+    /// superseded body keeps its kernel forms while one of them holds it.
+    held_solids: release::HeldSolids,
 }
 
 /// A failed sketch built for its editor (#12085): `shown` is the final state `base` with that
@@ -8717,11 +8720,12 @@ impl Model {
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
-        // untouched while a scratch copy evaluates (#19629). Built lazily only when a feature
-        // actually supersedes a body in this pass, avoiding an O(features × bodies) scan on
-        // every incremental edit (#24011).
+        // untouched while a scratch copy evaluates (#19629). The solids they hold are brought up
+        // to date only when a feature actually supersedes a body in this pass (#24011), and then
+        // only for the states that changed since the last count (the last evaluation that needed
+        // it), not every body of every state (#27041).
         let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
-        let mut kept_before: Option<std::collections::HashSet<usize>> = None;
+        let mut held_synced = false;
         self.context = base_ctx;
         // Certify geometry is not part of a feature's fingerprint. Reusing the results after it
         // changes would keep a fast blend's unchecked faces once it is on, and would skip naming
@@ -9666,17 +9670,11 @@ impl Model {
                                 while let Some(body) = cur {
                                     let id = body.solid_id();
                                     if !held_now.contains(&id) {
-                                        let kept = kept_before.get_or_insert_with(|| {
-                                            #[cfg(test)]
-                                            cost_tests::count(|c| c.kept_before_scanned += self.results.len());
-                                            self.results
-                                                .iter()
-                                                .map(|r| &r.state)
-                                                .chain(rolled_states.iter())
-                                                .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
-                                                .collect()
-                                        });
-                                        if !kept.contains(&id) {
+                                        if !held_synced {
+                                            held_synced = true;
+                                            self.held_solids.sync(self.results.iter().map(|r| &r.state).chain(rolled_states.iter()));
+                                        }
+                                        if !self.held_solids.holds(id) {
                                             body.release_kernel_form();
                                             // A check still running may make this form again: see `let_go`.
                                             if checks.running() {
