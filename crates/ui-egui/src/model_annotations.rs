@@ -59,6 +59,8 @@ pub(crate) struct Placed {
     component: u64,
     /// Drawn: its plane is shown and has a place (now, or when it was last found).
     shown: bool,
+    /// Its plane, for the edge-on fade.
+    plane: solidcraft_kernel::api::record::Plane,
 }
 
 /// One annotation plane as it was last worked out.
@@ -114,6 +116,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         let now = (!plane.sketch.links.is_empty()).then(|| Arc::new(solidcraft_engine::annotation_plane_now(&app.session, plane)));
         let sketch = now.as_ref().map_or(&plane.sketch, |n| &n.sketch);
         let standard = doc.annotations.standard_in_use(plane.component, &doc.units);
+        let plane_component = plane.component;
         let to_world = |p: Vec2| frame.map_or(Vec3::new(p.x, p.y, 0.0), |f| f.to_world(p));
         let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls| {
             let Ok(layout) = layout else { return };
@@ -133,7 +136,9 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
                 _ => leader_end(plane, controls, end),
             };
             let shown = !plane.hidden && frame.is_some();
-            all.push(Placed { id, kind, layout, at: to_world(Vec2::new(at[0], at[1])), end, lost, component: plane.component, shown });
+            let at = to_world(Vec2::new(at[0], at[1]));
+            let plane = frame.unwrap_or(solidcraft_kernel::api::record::Plane::XY);
+            all.push(Placed { id, kind, layout, at, end, lost, component: plane_component, shown, plane });
         };
         for datum in &plane.datums {
             let identifier = gdt::DatumIdentifier { standard, letters: datum.letters.clone() };
@@ -185,23 +190,41 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
     let t = Tokens::get();
     for p in placed(app).iter().filter(|p| !app.session.folder_hidden(&folder_key(p.component))) {
+        let fade = edge_on_fade(proj, &p.plane);
+        if fade <= 0.0 {
+            continue;
+        }
         let Some(rect) = screen_rect(p, proj) else { continue };
-        let ink = if p.lost { t.warning } else { t.text };
+        let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
         if let Some(end) = p.end.and_then(|e| proj.to_screen(e)) {
             leader(painter, rect, end, p.kind, ink);
         }
-        painter.rect_filled(rect.expand(3.0), 2.0, t.panel);
+        painter.rect_filled(rect.expand(3.0), 2.0, t.panel.gamma_multiply(fade));
         crate::drawing_workspace::gdt::paint_layout(painter, rect, &p.layout, ink);
         if p.lost {
             // ✕ by the box's top-right corner: a lost reference, kept where it was last found.
             let c = rect.right_top() + vec2(8.0, -2.0);
             let r = 4.0;
-            let stroke = Stroke::new(1.8, t.warning);
+            let stroke = Stroke::new(1.8, ink);
             painter.line_segment([c + vec2(-r, -r), c + vec2(r, r)], stroke);
             painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
         }
     }
 }
+
+/// How much of an annotation plane shows as the view turns it edge-on (RFC 0025, §5.3): all of it
+/// from 25° off edge-on, fading to nothing within 10° of edge-on, where what lies in the plane can't
+/// be read. A plane seen square on, from either side, shows fully.
+pub(crate) fn edge_on_fade(proj: &Proj, plane: &solidcraft_kernel::api::record::Plane) -> f32 {
+    let Some(cos) = solidcraft_kernel::direction_cosine(proj.cam.back().into(), plane.normal().into()) else { return 1.0 };
+    let off_edge_on = cos.abs().min(1.0).asin().to_degrees();
+    ((off_edge_on - FADE_GONE_DEG) / (FADE_FULL_DEG - FADE_GONE_DEG)).clamp(0.0, 1.0) as f32
+}
+
+/// Within this angle of edge-on, a plane's annotations are gone.
+const FADE_GONE_DEG: f64 = 10.0;
+/// From this angle off edge-on, they show fully.
+const FADE_FULL_DEG: f64 = 25.0;
 
 /// A leader from the box's nearest side to `end`, finished as the standards finish one: a frame's
 /// arrowhead, a datum's filled triangle.

@@ -1035,3 +1035,32 @@ fn a_lost_annotation_plane_keeps_its_annotations_in_place_and_hidden_ones_still_
     assert!(crate::model_annotations::placed(&h.app).is_empty(), "a hidden plane draws nothing");
     assert!(crate::scenario::handle_at("status:warning:[A]").is_some(), "hidden, it still reads lost: {:?}", crate::scenario::handles("status:"));
 }
+
+/// RFC 0025, §5.3: an annotation plane's dimensions draw on the model and fade as the plane turns
+/// edge-on, gone within 10° of it; a drag on one's value moves its text on its plane, as in a
+/// sketch, in one undo step.
+#[test]
+fn a_plane_dimension_fades_edge_on_and_its_text_drags_on_its_plane() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "top"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("sketch.dimension", json!({"sketch": plane, "entities": [{"edge": [40, 0, 30], "body": "Box"}], "text_at": [40, -10]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    h.frames(3);
+    let (_, id, at) = crate::dim_view::model_drawn().into_iter().find(|d| d.0 == plane).expect("drawn, seen square on");
+    let text = |h: &Harness| h.app.session.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.id == id).and_then(|c| c.text);
+    let (before, undo) = (text(&h), h.app.session.undo.len());
+    h.step(&json!({"drag": [[at.x, at.y], [at.x + 60.0, at.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let after = text(&h);
+    assert!(after.is_some() && after != before, "the text moved on the plane: {before:?} -> {after:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+    assert!(h.app.session.doc.annotations.planes[0].sketch.constraints.iter().all(|c| !c.kind.is_dimension() || c.driven), "still driven");
+    // Seen edge-on, from the front, the top plane's dimensions are gone.
+    h.call("ui.view", json!({"view": "front"}));
+    h.settle();
+    h.frames(3);
+    assert!(crate::dim_view::model_drawn().iter().all(|d| d.0 != plane), "{:?}", crate::dim_view::model_drawn());
+}
