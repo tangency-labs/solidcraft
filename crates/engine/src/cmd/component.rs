@@ -6,8 +6,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::bom;
 use solidcraft_doc::metadata::{BOM_QUANTITY, VIRTUAL};
 use solidcraft_doc::{CapturedJoint, CapturedOccurrenceMove, Document, Expr, Feature, FeatureKind, Mat, MoveSpace, Occurrence};
@@ -178,7 +178,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
-        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, from its tessellation) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's mesh does not close, total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
+        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
     CommandSpec::new("body.collision", "Collision Shape", crate::checked!("body.collision", properties::body_collision))
         .icon("body")
         .contract(&properties::BODY_COLLISION_CONTRACT)
@@ -189,6 +189,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&properties::BODY_EDGE_LINES_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyEdgeLinesResult>)
         .params("body: its name, or bodies: several names; show?: bool (default true): false draws the bodies without their edge lines in every visual style (an overlay such as a thin label), true draws them as the style says; saved in the design"),
+    CommandSpec::new("body.triangle_edges", "Triangle Edges", crate::checked!("body.triangle_edges", properties::body_triangle_edges))
+        .icon("eye")
+        .contract(&properties::BODY_TRIANGLE_EDGES_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::component::BodyTriangleEdgesResult>)
+        .params("body: a mesh body's name, or bodies: several; show?: bool (default true): true draws each side of their triangles as a faint line in every visual style, edge lines shown or not, to inspect a mesh; false draws only their outlines; refused for a body that is not a mesh; saved in the design"),
     CommandSpec::new("component.physical_override", "Mass Override", crate::checked!("component.physical_override", properties::physical_override))
         .icon("measure")
         .contract(&properties::PHYSICAL_OVERRIDE_CONTRACT)
@@ -2050,11 +2055,11 @@ pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
         // box gets is for one that moves or is pasted into a turned component, which keeps its
         // place in the world (`transform_geometry` on that path).
         let box_turn = match kind {
-            FeatureKind::Box { turn, .. } => Some(*turn),
+            FeatureKind::Box { turn, .. } | FeatureKind::Wedge { turn, .. } => Some(*turn),
             _ => None,
         };
         kind.transform_geometry(&inv);
-        if let (Some(kept), FeatureKind::Box { turn, .. }) = (box_turn, kind) {
+        if let (Some(kept), FeatureKind::Box { turn, .. } | FeatureKind::Wedge { turn, .. }) = (box_turn, kind) {
             *turn = kept;
         }
     }
