@@ -2591,6 +2591,17 @@ fn a_click_on_a_face_shows_the_dimensions_that_made_it() {
     h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
     h.settle();
     assert_eq!(h.app.viewport.edit_feature, None, "a click inside a command picks for it");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.app.dialog = None;
+    h.settle();
+
+    // Preferences › Sketch can turn it off: the click only selects.
+    assert!(crate::prefs::Prefs::default().dimensions_on_face_click, "on by default");
+    h.call("ui.prefs", json!({"dimensions_on_face_click": false}));
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "the face is selected");
+    assert_eq!(h.app.viewport.edit_feature, None, "with the preference off a click shows nothing");
 }
 
 /// In an assembly a click on a component's face picks it and shows no dimensions: there a click

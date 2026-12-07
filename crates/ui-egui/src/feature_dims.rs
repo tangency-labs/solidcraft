@@ -398,7 +398,7 @@ pub(crate) fn cancel() {
 /// so only a face of the active component shows them; Edit Dimensions in a face's menu still
 /// shows any.
 pub(crate) fn face_clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>) {
-    if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
+    if !app.preferences.dimensions_on_face_click || app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
         return;
     }
     let doc = &app.session.doc;
@@ -514,7 +514,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
         } else {
             format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), shown_text(app, &s.input, s.input.value))
         };
-        let galley = painter.layout_no_wrap(words, FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)), colour);
+        let galley =
+            painter.layout_no_wrap(words, FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)), colour);
         painter.rect_filled(s.text, 2.0, tk.panel.gamma_multiply(if lit { 0.9 } else { 0.6 }));
         painter.galley(s.text.min + vec2(2.0, 2.0), galley, Color32::PLACEHOLDER);
         solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), s.text.center());
@@ -547,26 +548,30 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
     let mut apply = false;
     let mut close = false;
     let ctx = ui.ctx().clone();
-    crate::ui_kit::Container::new(&ctx, crate::ui_kit::Surface::Canvas).area(egui::Id::unique("feature_value_edit")).fixed_pos(edit.at).order(egui::Order::Foreground).show(&ctx, |ui| {
-        crate::ui_kit::Container::show_backing(ui, crate::ui_kit::Container::popup_frame(ui.style()), |ui| {
-            ui.horizontal(|ui| {
-                crate::ui_kit::text(ui, solidcraft_ui_text::tr_label(edit.input.label), crate::ui_kit::Text::Inline);
-                let r = crate::ui_kit::cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
-                solidcraft_ui_registry::publish_handle("feature_value_edit", r.rect.center());
-                if !edit.focused {
-                    r.request_focus();
-                    edit.focused = true;
-                }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    close = true;
-                } else if r.lost_focus() {
-                    // Enter applies; focus going elsewhere (a click outside) leaves it as it was.
-                    apply = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    close = true;
-                }
+    crate::ui_kit::Container::new(&ctx, crate::ui_kit::Surface::Canvas)
+        .area(egui::Id::unique("feature_value_edit"))
+        .fixed_pos(edit.at)
+        .order(egui::Order::Foreground)
+        .show(&ctx, |ui| {
+            crate::ui_kit::Container::show_backing(ui, crate::ui_kit::Container::popup_frame(ui.style()), |ui| {
+                ui.horizontal(|ui| {
+                    crate::ui_kit::text(ui, solidcraft_ui_text::tr_label(edit.input.label), crate::ui_kit::Text::Inline);
+                    let r = crate::ui_kit::cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
+                    solidcraft_ui_registry::publish_handle("feature_value_edit", r.rect.center());
+                    if !edit.focused {
+                        r.request_focus();
+                        edit.focused = true;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    } else if r.lost_focus() {
+                        // Enter applies; focus going elsewhere (a click outside) leaves it as it was.
+                        apply = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        close = true;
+                    }
+                });
             });
         });
-    });
     if close {
         app.esc_handled = true;
         EDIT.with(|e| *e.borrow_mut() = None);

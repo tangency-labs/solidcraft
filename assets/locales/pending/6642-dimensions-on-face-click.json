@@ -1,0 +1,6 @@
+{
+  "en": {
+    "prefs.dimensions_on_face_click": "Click a face to show its dimensions",
+    "prefs.dimensions_on_face_click_help": "A click on a face shows the dimensions that made it, to drag or type. Off: a click only selects; Edit Dimensions in the face's menu still shows them."
+  }
+}
