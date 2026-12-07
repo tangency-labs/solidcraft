@@ -243,6 +243,32 @@ fn a_numbered_material_copy_is_reused_for_its_own_name_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A material name the 128-character cut leaves ending in a space is trimmed after the cut (#25169
+/// review, raised by CodeRabbit): 127 `a`s and ` b` come in as the 127 `a`s, a design material
+/// the design finds again by name, so the body weighs with the file's 7 g/cm³, not the default's.
+#[test]
+fn a_material_name_cut_before_a_space_is_trimmed() {
+    let dir = temp_dir("material-cut");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    let path = dir.join("single.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": path}));
+    let long = format!("{} b", "a".repeat(127));
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("DESCRIPTIVE_REPRESENTATION_ITEM('Steel','Steel')", &format!("DESCRIPTIVE_REPRESENTATION_ITEM('{long}','{long}')"))
+        .replace("POSITIVE_RATIO_MEASURE(7.85)", "POSITIVE_RATIO_MEASURE(7.0)");
+    std::fs::write(&path, text).unwrap();
+    let mut n = Session::default();
+    run(&mut n, "file.insert_step", json!({"path": path}));
+    let body = n.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    let name = "a".repeat(127);
+    assert_eq!(n.doc.user_materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), [name.as_str()]);
+    assert_eq!((n.doc.body_material(&body), n.doc.density(&body)), (name, 7.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Physical materials go out as STEP material properties and come back (#25169): a Steel plate
 /// comes in as built-in Steel (7.85 g/cm³), a body of a design material as that material with its
 /// density, made in the new design (once, however often the file is inserted), and a body of the

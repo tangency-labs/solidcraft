@@ -809,9 +809,11 @@ fn assign_materials(s: &mut Session, feature: u64, stated: &[(&str, &solidcraft_
 /// - with a name alone: the built-in or design material of that name, if there is one;
 /// - with a density alone, or a density no material may have: none (nothing names it).
 ///
-/// Names are compared without regard to ASCII case; a name is cut to 128 characters.
+/// Names are compared without regard to ASCII case; a name is cut to 128 characters, and trimmed
+/// again after the cut, as the design trims a name it looks up ([`solidcraft_doc::Document::user_material`]).
 fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::FileMaterial) -> Option<String> {
-    let name: String = m.name.as_deref()?.trim().chars().take(128).collect();
+    let cut: String = m.name.as_deref()?.trim().chars().take(128).collect();
+    let name = cut.trim_end().to_string();
     if name.is_empty() {
         return None;
     }
