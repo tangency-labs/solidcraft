@@ -28,3 +28,13 @@ pub fn find_span(knots: &[f64], p: usize, n: usize, u: f64) -> Option<usize> {
     }
     Some(k)
 }
+
+/// Reverse explicit spline metadata by reflecting the knot domain about zero.
+/// Negation preserves narrow intervals beside large finite endpoints exactly.
+#[must_use]
+pub fn reversed_metadata(knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    (
+        knots.iter().rev().map(|k| -k).collect(),
+        weights.iter().rev().copied().collect(),
+    )
+}
