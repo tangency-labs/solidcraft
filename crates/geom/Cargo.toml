@@ -10,8 +10,6 @@ workspace = true
 
 [dependencies]
 solidcraft-math = { workspace = true }
-# The neutral placement maths, whose value types (the unit vector, the box) this crate re-exports.
-cad-geom = { workspace = true }
 solidcraft-kernel-services = { workspace = true }
 cad-values = { workspace = true }
 cad-mesh = { workspace = true }
