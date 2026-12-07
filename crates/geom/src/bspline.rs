@@ -1314,8 +1314,7 @@ impl<const N: usize> CurveN<N> {
     /// (global interpolation, The NURBS Book A9.1: clamped, interior knots by averaging the
     /// parameters).
     pub fn interpolate(params: &[f64], points: &[[f64; N]], degree: usize) -> SplineResult<CurveN<N>> {
-        let fit = solidcraft_kernel_services::form_cage::interpolate_curve(params, points, degree)
-            .map_err(|error| SplineError::Invalid(error.to_string()))?;
+        let fit = cad_nurbs::interpolation::curve(params, points, degree).map_err(|error| SplineError::Invalid(error.to_string()))?;
         Ok(CurveN { degree, knots: fit.knots, ctrl: fit.controls })
     }
 
