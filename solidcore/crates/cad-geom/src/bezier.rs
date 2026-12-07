@@ -170,7 +170,9 @@ impl SpaceBezier {
     pub fn new(ctrl: &[HPoint]) -> Option<SpaceBezier> {
         let n = u8::try_from(ctrl.len().checked_sub(1)?).ok()?;
         if !(1..=MAX_BEZIER_DEGREE as u8).contains(&n)
-            || ctrl.iter().any(|q| !q.is_finite() || !(q.w > 0.0))
+            || ctrl
+                .iter()
+                .any(|q| !q.is_finite() || q.w.is_nan() || q.w <= 0.0)
         {
             return None;
         }
@@ -219,7 +221,16 @@ impl SpaceBezier {
     pub fn derivative(&self, x: f64) -> Option<Vec3> {
         let c = self.ctrl();
         let n = self.degree() as f64;
-        let hodograph: Vec<HPoint> = c.windows(2).map(|w| (w[1] - w[0]) * n).collect();
+        let hodograph: Vec<HPoint> = c
+            .windows(2)
+            .map(|w| {
+                if let [a, b] = w {
+                    (*b - *a) * n
+                } else {
+                    HPoint::ZERO
+                }
+            })
+            .collect();
         let (h, d) = (bezier_point(c, x), bezier_point(&hodograph, x));
         (h.w.abs() > f64::MIN_POSITIVE)
             .then(|| (d.xyz() * h.w - h.xyz() * d.w) * (1.0 / (h.w * h.w)))
@@ -227,6 +238,7 @@ impl SpaceBezier {
     }
 
     /// The span the other way round.
+    #[must_use]
     pub fn reversed(&self) -> SpaceBezier {
         let mut r = *self;
         if let Some(c) = r.p.get_mut(..=self.degree()) {
@@ -319,7 +331,13 @@ impl SpaceBezier {
             .max(1e-12);
         let bend = c
             .windows(3)
-            .map(|w| len((w[0] - w[1] * 2.0 + w[2]).xyz()))
+            .map(|w| {
+                if let [a, b, c] = w {
+                    len((*a - *b * 2.0 + *c).xyz())
+                } else {
+                    0.0
+                }
+            })
             .fold(0.0, f64::max)
             * n
             * (n - 1.0).max(1.0)
@@ -347,7 +365,7 @@ mod tests {
             .unwrap(),
             SpaceBezier::new(&[
                 h(5.0, 0.0, 0.0, 1.0),
-                h(5.0, 5.0, 1.0, 0.7071067811865476),
+                h(5.0, 5.0, 1.0, std::f64::consts::FRAC_1_SQRT_2),
                 h(0.0, 5.0, 2.0, 1.0),
             ])
             .unwrap(),
