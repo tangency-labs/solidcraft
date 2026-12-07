@@ -1710,6 +1710,11 @@ fn edge_middle(rec: &Faces, e: usize) -> Option<Vec3> {
     CurveEval::new(edge.parameters()).ok().and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
 }
 
+/// The point halfway along record edge `e` of `body`, if it has one.
+pub(crate) fn edge_point(body: &Body, e: usize) -> Option<Vec3> {
+    edge_middle(&Faces::of(body).ok()?, e)
+}
+
 /// How far from a face's surface a point may lie for its normal there.
 fn normal_reach(rec: &Faces) -> f64 {
     rec.rec.tolerance.max(1e-7) * 10.0
@@ -2002,85 +2007,37 @@ fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
     Some(into_b.dot(rec.normal_at(ua.face as usize, p, accept)?) < 0.0)
 }
 
-/// Before blending exactly `edges` (the record's edges `picks` took, in order): refuses an edge
-/// whose faces meet tangentially (a smooth edge, nothing to round), and names the first edge a
-/// picked one runs on into tangentially without being blended with it, if any (tangent
-/// propagation off). SMLib blends the picked edges alone where it can end a blend there (a round
-/// ending on the round it runs into); where it can't, [`with_continuation`] says why.
-pub(crate) fn unfinished_chain(body: &Body, picks: &[Vec3], edges: &[usize], hidden: &[bool]) -> Result<Option<Vec3>> {
-    let rec = Faces::of(body)?;
-    let at = |i: usize| picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-    if let Some(i) = smooth_joins(body, edges)?.iter().position(|smooth| *smooth) {
-        return Err(KernelError::Invalid(format!("the edge at {} is smooth: its faces meet tangentially, so there is nothing to round", at(i))));
-    }
+/// After a blend of exactly `edges` (the record's edges the picks took) has FAILED: the middle
+/// of the first edge one of them runs on into tangentially that is not blended with them, if
+/// any (solidcore's walk, [`chain_of`]; `hidden` marks the edges a pick passes over). Asked
+/// only once the blend has failed, never before it: it decides nothing, it only names why a
+/// tangent chain cut short may be the cause ([`with_continuation`]). A walk that fails names
+/// nothing.
+fn continued_into(body: &Body, edges: &[usize], hidden: &[bool]) -> Option<Vec3> {
+    let rec = Faces::of(body).ok()?;
     let mut seeds: Vec<usize> = Vec::new();
     for &e in edges {
         if !seeds.contains(&e) {
             seeds.push(e);
         }
     }
-    Ok(chain_of(&rec, &seeds, hidden)?.get(seeds.len()).and_then(|&next| edge_middle(&rec, next)))
+    chain_of(&rec, &seeds, hidden).ok()?.get(seeds.len()).and_then(|&next| edge_middle(&rec, next))
 }
 
-/// Before rounding exactly `edges` (the record's edges `picks` took, in order), edge i at radius
-/// `radii[i]`: refuses a round too small to change the part. Across a crease whose faces' normals
-/// turn by δ, a round of radius r lies r·(sec(δ/2) − 1) (≈ r·δ²/8) inside the sharp edge at its
-/// middle, the farthest it moves the part; below the edge's tolerance the round is the edge
-/// itself to the model's accuracy (SMLib refuses to build it). That is so all along the edge
-/// exactly when its faces meet within δ_r = 2·arccos(1 / (1 + tolerance / r)) all along it,
-/// solidcore's exact test at that angle ([`edges_within`]); only then is the round refused (an
-/// edge solidcore leaves undecided is not). The message names the faces' turn δ at the edge's
-/// middle (solidcore's outward normals there, [`solidcore_ops::Body::face_normal_at_edge`]) and
-/// the smallest radius that rounds it there, tolerance / (sec(δ/2) − 1), rounded up to the
-/// micrometre: at that radius δ_r is under δ, so the edge is not within it all along and this
-/// check passes it.
-pub(crate) fn rounds_too_small(body: &Body, picks: &[Vec3], edges: &[usize], radii: &[f64]) -> Result<()> {
-    let rec = Faces::of(body)?;
-    let mut form = None;
-    for (i, (&e, &r)) in edges.iter().zip(radii).enumerate() {
-        let Some(edge) = rec.rec.edges.get(e) else { continue };
-        let [ua, ub] = edge.uses.as_slice() else { continue };
-        if ua.face == ub.face {
-            continue;
-        }
-        let tolerance = edge.tolerance.max(rec.rec.tolerance);
-        // The turn under which a round of radius r stays within the tolerance of its edge.
-        let within = 2.0 * (1.0 / (1.0 + tolerance / r)).acos();
-        if !(within > TANGENT && within < std::f64::consts::FRAC_PI_2) {
-            continue;
-        }
-        // The turn at the edge's middle first, which rules out every edge but a near-smooth one.
-        let form = match &form {
-            Some(form) => form,
-            None => match body.ops_body_result("a round's size", || KernelError::Invalid("a mesh body has no rounds".into())) {
-                Ok(f) => form.insert(f),
-                Err(_) => return Ok(()),
-            },
-        };
-        let (ops, order) = &**form;
-        let normal = |f: u32| ops.face_normal_at_edge(order, e, f as usize).ok().map(|n| n.value);
-        let (Some(na), Some(nb)) = (normal(ua.face), normal(ub.face)) else { continue };
-        let turn = crate::angle_between_deg(na, nb).to_radians();
-        let reach = 1.0 / (0.5 * turn).cos() - 1.0;
-        if !(turn > TANGENT && turn < within && reach.is_finite() && reach > 0.0) {
-            continue;
-        }
-        if edges_within(body, &[e], within)?.first() != Some(&Some(true)) {
-            continue;
-        }
-        let at = picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-        let smallest = (tolerance / reach * 1e3).ceil() / 1e3;
-        return Err(KernelError::Invalid(format!(
-            "a round of radius {r} mm on the edge at {at} is too small: its faces turn only {:.2}° across the edge, so the round stays within the model's tolerance ({tolerance} mm) of it and changes nothing; the smallest radius that rounds this edge is {smallest:.3} mm",
-            turn.to_degrees()
-        )));
+/// A blend's failure `e` on exactly `edges` of `body` (the record's edges the picks took),
+/// with the tangent-chain note where a picked edge continues tangentially into an edge left
+/// out ([`continued_into`], asked only now): solidcore blends a tangent chain as one sequence
+/// and could not end the blend there, so the reason and the way out are named. A failure that
+/// already says so (solidcore's typed `ContinuesInto`) is left as it is.
+pub(crate) fn noting_continuation(e: KernelError, body: &Body, edges: &[usize], hidden: &[bool]) -> KernelError {
+    if e.to_string().contains("continues tangentially") {
+        return e;
     }
-    Ok(())
+    with_continuation(e, continued_into(body, edges, hidden))
 }
 
 /// A blend's failure where a picked edge continues tangentially into `next`, an edge left out
-/// ([`unfinished_chain`]): SMLib rounds a tangent chain as one sequence and could not end the
-/// blend there, so the reason and the way out are named.
+/// ([`continued_into`]): the note is appended, the failure's kind and code kept.
 pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelError {
     let Some(p) = next else { return e };
     let code = crate::failure::code_for(&e);
@@ -4380,24 +4337,33 @@ mod tests {
 
     /// A round lies r·(sec(δ/2) − 1) inside the crease it replaces (δ the faces' turn): below the
     /// edge's tolerance it changes nothing and is refused as too small, naming the smallest
-    /// radius that rounds. The block's edges are held to 2e-5 mm (SMLib's intersection tolerance
-    /// for a part this size, twice its zone tolerance of 1e-5). At 1° an R0.4 round would lie
-    /// 0.4 · (sec 0.5° − 1) = 0.015 µm in, under it: the smallest is 2e-5 / (sec 0.5° − 1) =
-    /// 0.52523 mm, named rounded up. At 3° the R2 round is 0.685 µm in and builds: one face more,
-    /// the top that much lower, removing 20 · r²(tan(δ/2) − δ/2) = 4.786e-4 mm³.
+    /// radius that rounds. solidcore decides it (its `round_too_small`) at the tolerance its own
+    /// form of the block holds the edge to, its zone tolerance of 1e-5 mm (the record says 2e-5,
+    /// SMLib's intersection tolerance for a part this size). At 1° the smallest is
+    /// 1e-5 / (sec 0.5° − 1) = 0.26262 mm, named rounded up: R0.2 lies 0.0076 µm in and is
+    /// refused; R0.4 lies 0.015 µm in, over it, and builds, removing 20 · r²(tan(δ/2) − δ/2) =
+    /// 7.09e-7 mm³. At 3° the R2 round is 0.685 µm in and builds: one face more, the top that
+    /// much lower, removing 4.786e-4 mm³.
     #[test]
     fn a_round_too_small_to_change_the_part_is_refused_naming_the_smallest_that_rounds() {
         let (gentle, crease) = roof(0.5);
         let rec = Faces::of(&gentle).unwrap().rec;
         assert!(rec.tolerance == 2e-5 && rec.edges.iter().all(|e| e.tolerance == 2e-5), "{}", rec.tolerance);
         let turn = 1f64.to_radians();
-        let smallest = 2e-5 / (1.0 / (0.5 * turn).cos() - 1.0);
-        assert!((smallest - 0.52523).abs() < 1e-5, "{smallest}");
-        let e = fillet(&gentle, &[crease], 0.4).unwrap_err().to_string();
+        let smallest = 1e-5 / (1.0 / (0.5 * turn).cos() - 1.0);
+        assert!((smallest - 0.26262).abs() < 1e-5, "{smallest}");
+        let e = fillet(&gentle, &[crease], 0.2).unwrap_err().to_string();
         assert!(
-            e.contains("is too small") && e.contains("turn only 1.00°") && e.contains("the smallest radius that rounds this edge is 0.526 mm"),
+            e.contains("is too small") && e.contains("turn only 1.00°") && e.contains("the smallest radius that rounds this edge is 0.263 mm"),
             "{e}"
         );
+        let r = 0.4;
+        let rounded = fillet(&gentle, &[crease], r).unwrap();
+        assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
+        assert_eq!(rounded.face_count(), gentle.face_count() + 1);
+        let removed = 20.0 * r * r * ((0.5 * turn).tan() - 0.5 * turn);
+        let gone = crate::measure(&gentle).unwrap().volume - crate::measure(&rounded).unwrap().volume;
+        assert!((gone - removed).abs() < 1e-8, "{gone} vs {removed}");
 
         let (steeper, crease) = roof(1.5);
         let (r, turn) = (2.0, 3f64.to_radians());
@@ -4411,7 +4377,7 @@ mod tests {
         assert!(((before.volume - after.volume) - removed).abs() < 1e-6, "{} vs {removed}", before.volume - after.volume);
     }
 
-    /// At 1° the crease rounds from 0.526 mm: R2 lies 0.076 µm in and R20 0.76 µm, and each
+    /// At 1° the crease rounds from 0.263 mm: R2 lies 0.076 µm in and R20 0.76 µm, and each
     /// builds, removing 20 · r²(tan(δ/2) − δ/2).
     /// A box 104 x 64 x 42 hollowed 2 mm from the inside, open at the bottom: 1668's thin wall.
     fn thin_walled_case() -> Body {
