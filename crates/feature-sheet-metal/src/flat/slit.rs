@@ -67,6 +67,16 @@ const IN_LINE: f64 = 1e-6;
 /// 0.1° is slit as if it were that sharp.
 const MIN_HALF_SINE: f64 = 1e-3;
 
+/// How deep [`inside_corner_slit`] cuts into the panel at an inside corner where two flanges
+/// bend `angle` with inside `radius` from a sheet `thickness` thick, their bends starting `offset`
+/// farther out of the material than the edges (#27365): the bends' outside setback
+/// (R + T) tan(θ/2) plus one thickness of relief, less the offset. Never negative: with the bends
+/// wholly outside the panel the slit still parts the flat flanges by its gap-length end.
+#[must_use]
+pub fn inside_corner_depth(radius: f64, thickness: f64, angle: f64, offset: f64) -> f64 {
+    ((radius + thickness) * (angle / 2.0).tan() + thickness - offset).max(0.0)
+}
+
 /// The slit that parts two flanges at an inside corner of a panel (#11903): where two straight
 /// edges of a panel's region (`outer` less `holes`) meet at `corner`, running from it to `a` and to `b`, and the panel's
 /// material does not fill the angle between them (a corner of a hole, or one the outline turns

@@ -1270,13 +1270,6 @@ impl SurfaceSheet {
         Ok(open)
     }
 
-    /// The bend starts `offset` farther out of the material (see `flanges_on`). Keep
-    /// the same thickness of relief beyond it. Even when no inward depth remains,
-    /// the gap-length end of the slit still parts the flat flanges at the corner.
-    pub(crate) fn inside_corner_depth(radius: f64, thickness: f64, angle: f64, offset: f64) -> f64 {
-        ((radius + thickness) * (angle / 2.0).tan() + thickness - offset).max(0.0)
-    }
-
     /// Slits the inside corners where two of `edges`, straight free edges one feature flanges
     /// together, meet: a corner of a hole, or a corner the outline turns in at (an L's), where
     /// the two flanges, each laid flat beside its edge, would run into each other (#11903). The
@@ -6636,7 +6629,7 @@ mod tests {
         let hole = [v(50.0, 50.0), v(150.0, 50.0), v(150.0, 150.0), v(50.0, 150.0)];
         for offset in [0.0, 5.0, -3.0, 8.0] {
             let (mut sheet, edges) = plate_with_edges(&outer, &[&hole], &[v(100.0, 50.0), v(50.0, 100.0)]);
-            let depth = crate::SurfaceSheet::inside_corner_depth(1.0, 2.0, PI / 2.0, offset);
+            let depth = solidcraft_feature_sheet_metal::flat::inside_corner_depth(1.0, 2.0, PI / 2.0, offset);
             let spread = PI / 2.0 * (1.0 + 0.44 * 2.0) - 2.0;
             let cut_edges = sheet.slit_inside_corners(&edges, depth, spread).unwrap();
             // Exact line endpoints of the terminal wall, in the mirrored panel chart.
