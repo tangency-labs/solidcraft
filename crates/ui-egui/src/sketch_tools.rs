@@ -3244,7 +3244,8 @@ pub(crate) enum Fixed {
 /// Where the Fix glyphs of geometry fixed by its own flag go: every fixed curve (a line, arc,
 /// circle, spline…) at its middle, and every fixed point (one placed by parameters, say) that no
 /// locked curve already shows as fixed. The origin and projected geometry are always fixed
-/// and draw none; neither do an equation curve's fit points, which its formulas place.
+/// and draw none; neither do an equation curve's fit points or an offset's points, which their
+/// formulas or source curves place.
 fn fixed_anchors(sk: &solidcraft_engine::sketch::Sketch) -> Vec<(String, Fixed, Vec2, Option<Vec2>)> {
     let mut out = Vec::new();
     for (ci, cu) in sk.curves.iter().enumerate() {
@@ -3267,8 +3268,15 @@ fn fixed_anchors(sk: &solidcraft_engine::sketch::Sketch) -> Vec<(String, Fixed, 
             }
         }
     }
+    let mut offset_pinned = vec![false; sk.points.len()];
+    sk.mark_offset_pinned_points(&mut offset_pinned);
     for (pi, pt) in sk.points.iter().enumerate() {
-        if pi != 0 && pt.fixed && pt.link.is_none() && !shown_by_curve.get(pi).copied().unwrap_or(false) {
+        if pi != 0
+            && pt.fixed
+            && pt.link.is_none()
+            && !shown_by_curve.get(pi).copied().unwrap_or(false)
+            && (pt.exprs.is_some() || !offset_pinned.get(pi).copied().unwrap_or(false))
+        {
             out.push((pt.id.clone(), Fixed::Point(pi), pt.pos, None));
         }
     }
@@ -4034,6 +4042,28 @@ mod glyph_zoom_tests {
         h.settle();
         h.frames(2);
         assert!(shown().is_empty(), "released geometry keeps a Fix glyph: {:?}", shown());
+    }
+
+    #[test]
+    fn offset_endpoints_do_not_show_undeletable_fix_glyphs() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "Y", "expression": "30 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        // Analytic offset of a rectangle and convex offset of a rounded rectangle.
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -12], "p1": [20, 12]})).unwrap();
+        h.app.run("sketch.offset", json!({"curves": ["l1"], "distance": 5, "side": [0, 25]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [50, -12], "p1": [80, 12]})).unwrap();
+        h.app.run("sketch.fillet", json!({"points": ["l9.start", "l9.end", "l10.end", "l11.end"], "radius": "2 mm"})).unwrap();
+        h.app.run("sketch.offset", json!({"curves": ["l9"], "distance": 1, "side": [65, 0]})).unwrap();
+        // A point placed by an expression still shows its own Fix glyph.
+        h.app.run("sketch.point", json!({"point": [0, "Y"], "id": "p_expr", "connect": false})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.settle();
+        h.frames(2);
+        let shown: Vec<String> = super::fixed_glyph_positions().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(shown, vec!["p_expr".to_string()], "offset endpoints must not draw Fix glyphs: {shown:?}");
     }
 
     #[test]
