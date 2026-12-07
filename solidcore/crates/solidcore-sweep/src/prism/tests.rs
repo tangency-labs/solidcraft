@@ -4685,20 +4685,20 @@ mod arc_conversion_regressions {
     }
 
     #[test]
-    fn translated_conic_keeps_its_rational_definition_in_public_arc_conversion() {
+    fn translated_conic_far_from_the_origin_is_its_exact_ellipse_in_public_arc_conversion() {
+        // The quarter of the ellipse centred at (C+1, 0) with semi-axes 3 (along X) and 2, at
+        // C = 2^52 where the coordinates' cells are 1 wide. Built from the apex, its axes come
+        // out exactly (see profile_conic_ellipse_keeps_local_displacements_far_from_the_origin),
+        // so it is written as that ELLIPSE, counter-clockwise, through the stored end points.
         let c = det::powi(2.0_f64, 52);
         let w = 0.5_f64.sqrt();
         let a = Vec2::new(c + 4.0, 0.0);
         let apex = Vec2::new(c + 4.0, 2.0);
         let b = Vec2::new(c + 1.0, 2.0);
-        for (a, apex, b) in [
-            (a, apex, b),
-            (
-                Vec2::new(a.y, a.x),
-                Vec2::new(apex.y, apex.x),
-                Vec2::new(b.y, b.x),
-            ),
-        ] {
+        let center = Vec2::new(c + 1.0, 0.0);
+        for swap in [false, true] {
+            let flip = |p: Vec2| if swap { Vec2::new(p.y, p.x) } else { p };
+            let (a, apex, b, center) = (flip(a), flip(apex), flip(b), flip(center));
             for (start, end) in [(a, b), (b, a)] {
                 let segs = [
                     Seg2::Line {
@@ -4717,19 +4717,29 @@ mod arc_conversion_regressions {
                     PathStyle::Exact,
                     scalar_encoding(Some),
                 )
-                .expect("finite conic must retain its rational definition");
-                assert_eq!(
-                    shapes,
-                    vec![
-                        PathShape::Line(Vec2::ZERO, start),
-                        PathShape::Spline {
-                            degree: 2,
-                            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-                            ctrl: vec![start, apex, end],
-                            weights: Some(vec![1.0, w, 1.0]),
-                        },
-                    ],
-                    "refusing an unrepresentable ellipse must not lose or move source geometry"
+                .expect("a finite elliptic conic converts");
+                assert_eq!(shapes.first(), Some(&PathShape::Line(Vec2::ZERO, start)));
+                let Some(&PathShape::Ellipse {
+                    c: at_center,
+                    major,
+                    ratio,
+                    t0,
+                    t1,
+                }) = shapes.get(1)
+                else {
+                    panic!("not an ellipse: {shapes:?}")
+                };
+                assert!(at_center.dist(center) < 1e-12, "{shapes:?}");
+                assert!((major.length_hypot() - 3.0).abs() < 1e-12, "{shapes:?}");
+                assert!((ratio - 2.0 / 3.0).abs() < 1e-12, "{shapes:?}");
+                let at =
+                    |t: f64| at_center + major * det::cos(t) + major.perp() * (ratio * det::sin(t));
+                // Each end lands in its stored point's cell (C+4, C+1 or 0, 2 exactly).
+                let ends = [at(t0), at(t1)];
+                assert!(
+                    (ends[0].dist(start) < 1e-9 && ends[1].dist(end) < 1e-9)
+                        || (ends[0].dist(end) < 1e-9 && ends[1].dist(start) < 1e-9),
+                    "{ends:?} != {start:?}, {end:?}"
                 );
             }
         }
