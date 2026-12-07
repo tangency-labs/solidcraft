@@ -1416,7 +1416,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
         // A ruled surface's kept direction is used above, or dropped with its mode.
-        for (k, v) in extra.iter().filter(|(k, _)| !(cmd == "surface.ruled" && k.as_str() == "direction")) {
+        // The Component name goes with New Component only (`dialogs_new_component::apply`).
+        for (k, v) in
+            extra.iter().filter(|(k, _)| !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME)
+        {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }

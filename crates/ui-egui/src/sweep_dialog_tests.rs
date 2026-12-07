@@ -679,3 +679,31 @@ fn a_pipe_thicken_and_boundary_fill_reopen_on_new_component_and_keep_it_on_ok() 
         assert_eq!(h.app.session.doc.component_started_by(f.id), Some(component), "{feature}");
     }
 }
+
+#[test]
+fn a_thicken_edited_from_new_component_back_to_new_body_leaves_its_component() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    let s = &mut h.app.session;
+    let mut run = |command: &str, params: serde_json::Value| s.execute(command, &params).unwrap();
+    run("sketch.create", json!({"plane": "XY", "name": "S"}));
+    run("sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+    run("sketch.finish", json!({}));
+    run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"}));
+    run(
+        "surface.thicken",
+        json!({"bodies": ["Sheet"], "thickness": 2, "name": "Slab", "body_name": "Slab", "operation": "new_component", "component_name": "Slab part"}),
+    );
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Slab"}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Surface(Surf::Thicken { operation, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = 0;
+    d.op_auto.manual = true;
+    h.frames(2);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let f = h.app.session.doc.find_feature("Slab").unwrap();
+    assert_eq!(f.component, 0, "back in the parent component");
+    assert_eq!(h.app.session.doc.component_started_by(f.id), None);
+}
