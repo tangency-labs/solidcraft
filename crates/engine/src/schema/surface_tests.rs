@@ -87,7 +87,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ReverseNormalParams>(), &with(&["body", "faces"]));
     assert_keys(
         input_schema_for::<ThickenParams>(),
-        &with(&["all_bodies_touched", "bodies", "operation", "symmetric", "targets", "thickness", "touching"]),
+        &with(&["all_bodies_touched", "bodies", "component_name", "new_component", "operation", "symmetric", "targets", "thickness", "touching"]),
     );
     assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "distance", "faces", "stays_surface", "tolerance"]));
     assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "holes", "in_place", "outer"]));
@@ -489,6 +489,7 @@ fn surface_loft_contract_and_reply() {
             "participants",
             "rail_fit",
             "rails",
+            "sampled_ends",
             "sections",
             "stays_surface",
         ],

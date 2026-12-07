@@ -312,6 +312,46 @@ pub struct ExactRound {
     pub(crate) map: LeaderMap,
 }
 
+/// Not upstream (check-once): the content digest ([`crate::geom::content`]) of everything an
+/// exact round's definition evaluates: its class, its supports' own digests, its radius,
+/// section order, chamfer, sagitta, leader, class inputs and leader map. So the faces of a round
+/// a later feature leaves as they were are met as clean by the body check, not tested against
+/// the exact round again at every step after it. A support with no digest of its own (another
+/// blend) leaves the round with none, as before.
+impl crate::geom::content::Content for ExactRound {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            class,
+            supports,
+            radius,
+            order,
+            chamfer,
+            sagitta,
+            leader,
+            inputs,
+            map,
+        } = self;
+        d.tag(0xE7AC);
+        for support in supports {
+            support.as_ref().content(d)?;
+        }
+        d.f64(*radius);
+        d.u64(u64::from(*order));
+        d.f64(*sagitta);
+        match leader {
+            Some(leader) => {
+                d.bool(true);
+                leader.content(d)?;
+            }
+            None => d.bool(false),
+        }
+        // (plain numbers and tags: their derived debug text writes every double so that it
+        // reads back exactly)
+        let _ = std::fmt::write(d, format_args!("{class:?}|{chamfer:?}|{inputs:?}|{map:?}"));
+        Some(())
+    }
+}
+
 impl ExactRound {
     /// A definition of class `class` on copies of `supports`.
     ///
@@ -808,6 +848,58 @@ mod tests {
     use crate::surface::procedural_blend::chamfer::ChamferSize;
     use crate::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
     use crate::surface::procedural_blend::record::ChamferSizeRecord;
+
+    /// check-once: a face keeping an exact round (here a chamfer's chord between two planes) has
+    /// a content digest, so the body check keeps it clean: the same for its copy, another for
+    /// other sizes, and another again for its bare net.
+    #[test]
+    fn a_face_keeping_an_exact_round_has_a_digest() {
+        use crate::geom::content::{Content, Digest};
+        let k = Kernel::default();
+        let domain = Extent2d::from_points(Point2::new(-2.0, -2.0), Point2::new(2.0, 2.0));
+        let plane = |origin, along| {
+            let mut plane = Plane::new(origin, along, Vec3::Z, Vec2::new(1.0, 1.0), &domain);
+            plane.make_nurb().unwrap();
+            Surface::from(plane)
+        };
+        let ray = Vec3::new(0.6, 0.8, 0.0);
+        let supports = [plane(Vec3::ZERO, Vec3::X), plane(Vec3::ZERO, ray)];
+        let wedge = det::acos(0.6);
+        let face = |[d0, d1]: [f64; 2]| {
+            let foot0 = Vec3::X * d0;
+            let foot1 = ray * d1;
+            let centre = Point3::new(d0, (d1 - d0 * ray.x) / ray.y, 0.0);
+            let mut net = plane(foot0, (foot1 - foot0).unitize().unwrap());
+            let size = ChamferDefinition::new(ChamferSize::Distances([d0, d1]), wedge).unwrap();
+            let inputs = ClassInputs {
+                uv: [Point2::new(d0, 0.0), Point2::new(d1, 0.0)],
+                offsets: [-centre.y, (centre - foot1).dot(ray.cross(Vec3::Z))],
+                centre,
+                tol: 1e-8,
+                ball_on_collapsed: false,
+                radii_can_change: false,
+            };
+            let bare = net.clone();
+            let def =
+                ExactRound::chord(&k, [&supports[0], &supports[1]], size, None, inputs).unwrap();
+            net.set_exact_round(Some(def));
+            (net, bare)
+        };
+        let digest = |s: &Surface| {
+            let mut d = Digest::new();
+            s.content(&mut d).map(|()| d.finish())
+        };
+        let (a, bare) = face([1.0, 0.25]);
+        let id = digest(&a);
+        assert!(id.is_some(), "a face keeping an exact round has a digest");
+        assert_eq!(id, digest(&a.clone()), "its copy has the same");
+        assert_ne!(
+            id,
+            digest(&face([1.0, 0.5]).0),
+            "other sizes, another digest"
+        );
+        assert_ne!(id, digest(&bare), "the bare net is another content");
+    }
 
     #[test]
     fn a_chamfer_record_retains_which_side_of_each_foot_its_centre_lies_on() {

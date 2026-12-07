@@ -39,7 +39,7 @@ fn towards(from: Option<&Vec3>, to: Option<&Vec3>) -> Option<Vec3> {
 /// two ends: its tangent there, turned to point away from its other end. `natural` says which
 /// end of the interval `at` is when both are at the same place (a closed curve).
 fn exact_leaving(piece: &WireCurve, at: Vec3, natural: WireEnd) -> Option<Vec3> {
-    let eval = solidcraft_geom::brep::eval::CurveEval::new(&piece.curve).ok()?;
+    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(&piece.curve).ok()?;
     let [t0, t1] = piece.interval;
     let (d0, d1) = (eval.point(t0)?.dist(at), eval.point(t1)?.dist(at));
     let at_first = match natural {
