@@ -723,7 +723,9 @@ fn read_session(
         // the model and that decision come from one file.
         let (doc, saved) = solidcraft_engine::io::read_design_with_model(&bytes).map_err(|e| format!("{path}: {e}"))?;
         // `--profile` (or SOLIDCRAFT_PROFILE) records the evaluation, as before the model was taken.
-        let saved = if solidcraft_engine::profile::enabled() { None } else { saved };
+        // Asked of this command, not read off the process-wide profiler, which a kernel case
+        // running beside it switches on too.
+        let saved = if profiling::asked() { None } else { saved };
         for warning in
             solidcraft_engine::cmd::component_link_open_warning(&doc, path).into_iter().chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
         {
@@ -2474,15 +2476,11 @@ mod tests {
             |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).sum::<f64>();
         assert_eq!(volume(&s).to_bits(), volume(&built).to_bits());
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
-        // `--profile` records the evaluation, so the timeline is evaluated as before.
-        struct Profiling;
-        impl Drop for Profiling {
-            fn drop(&mut self) {
-                solidcraft_engine::profile::set_enabled(false);
-            }
-        }
-        let _profiling = Profiling;
-        solidcraft_engine::profile::set_enabled(true);
+        // `--profile` records the evaluation, so the timeline is evaluated as before. Asked of
+        // the command, not read off the process-wide profiler: the kernel cases these tests run
+        // beside switch it on to count their own work, and a design opened meanwhile was
+        // evaluated (this test failed only with the whole library running).
+        let _asked = super::profiling::asked_for_test();
         let s = read_session(&path.0.to_string_lossy(), solidcraft_engine::schema::ParamCheck::Off, solidcraft_engine::kernel::Validation::default())
             .unwrap();
         assert!(s.model.last_recomputed > 0, "evaluated while profiling");
