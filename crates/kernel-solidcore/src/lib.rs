@@ -289,6 +289,7 @@ pub use body::SurfaceKind;
 pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
+pub use body::open_stretches_among;
 pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
@@ -439,6 +440,7 @@ pub use measure::levels_along;
 pub use measure::levels_along_direction;
 pub use measure::line_meets_box;
 pub use measure::measure;
+pub use measure::measure_inertia;
 pub use measure::measure_many;
 pub use measure::measure_mass;
 pub use measure::measure_mass_many;
@@ -581,7 +583,7 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
@@ -727,7 +729,7 @@ pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
-pub use surface_kind::walls_square_to;
+pub use surface_kind::walls_draft_to;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
@@ -1208,10 +1210,16 @@ pub fn kernel_route() -> KernelRoute {
     if backend != "solidcore" {
         versions.insert(backend.to_owned(), built_in);
     }
+    let routed = solidcraft_kernel_api::asked::route();
     let route = match route::held_kernel::registered() {
         Some((name, version)) => {
             versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
-            format!("{} first, {backend} the rest", name.0)
+            // The route in words (which operations go where), its rest on this backend.
+            let words = if routed.is_all_solidcore() { format!("{} first, solidcore the rest", name.0) } else { routed.words() };
+            match words.strip_suffix("solidcore the rest") {
+                Some(head) => format!("{head}{backend} the rest"),
+                None => words,
+            }
         }
         None if backend == "solidcore" => "all solidcore".to_owned(),
         // The loopback holds every body; Open CASCADE takes only the operations it supports.

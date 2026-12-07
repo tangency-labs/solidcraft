@@ -763,6 +763,23 @@ pub fn sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64) -> 
     proved_net_bound(k, base, net, &OffsetMap::default(), d)
 }
 
+/// Keeps `bound` as [`sheet_bound`]'s answer for `base`, `net` and `d` in the kernel's
+/// certificates, for a builder that took it on every patch of the net while building it (the
+/// same value bit for bit): the sheet's record writer and reader then read it instead of proving
+/// it ([`crate::geom::certificates::Proof::OffsetNet`]). Keeps nothing where a net has no NURBS
+/// form.
+pub fn keep_sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64, bound: f64) {
+    let Ok(Some(base)) = as_b_spline(k, base) else {
+        return;
+    };
+    let (Some(s), Some(g)) = (base.gw_nurb(), net.gw_nurb()) else {
+        return;
+    };
+    if let Ok((g, map)) = OffsetMap::default().oriented(g) {
+        crate::offset::construction::sheets::keep_offset_net_bound(k, s, &g, map, d, bound);
+    }
+}
+
 /// The most partials in either parameter [`OffsetDefinition::evaluate_definition_partials`]
 /// gives: the base's partials one order higher reach the B-spline evaluation's cap
 /// ([`MAX_DERIVATIVE`]); three, the order an offset's normal derivative needs.
@@ -967,6 +984,29 @@ mod tests {
             a,
             digest(&Surface::from(bare.clone())),
             "the net without its definition is another content"
+        );
+    }
+
+    /// check-once: a bound the builder took on every patch of the net it made, kept with
+    /// `keep_sheet_bound`, is what the sheet's proof reads back on that kernel: the same bits, one
+    /// hit, no proof run.
+    #[test]
+    fn a_sheet_bound_the_builder_kept_is_read_not_proved() {
+        use crate::geom::certificates::lock;
+        let base = parabola();
+        let made = certified_offset(&Kernel::default(), &base, 2.0, 1e-6).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(base, false));
+        let net = BSplineSurface::from_nurb(made.surface.clone(), false);
+        let proved = sheet_bound(&Kernel::default(), &base, &net, 2.0).unwrap();
+        let told = Kernel::default();
+        keep_sheet_bound(&told, &base, &net, 2.0, proved);
+        let before = lock(&told).counts();
+        let read = sheet_bound(&told, &base, &net, 2.0).unwrap();
+        assert_eq!(read.to_bits(), proved.to_bits());
+        assert_eq!(
+            lock(&told).counts(),
+            (before.0 + 1, before.1),
+            "read, not proved"
         );
     }
 
