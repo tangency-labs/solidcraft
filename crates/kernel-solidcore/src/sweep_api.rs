@@ -7,30 +7,15 @@ use solidcraft_kernel_api::{PathSpan, PointPiece, SweepOptions};
 use crate::point_path::{PathPiece, PointPath};
 use crate::{PathSeg, Result, SweepControl};
 
-pub(crate) fn span(s: &PathSeg) -> PathSpan {
-    match *s {
-        PathSeg::Line { a, b } => PathSpan::Line { a, b },
-        PathSeg::Arc { a, center, axis, angle } => PathSpan::Arc { a, center, axis, angle },
-        PathSeg::Curve { plane, seg } => PathSpan::Curve { plane, seg },
-        PathSeg::Bezier(b) => PathSpan::Bezier(b),
-    }
-}
-
+/// The path as the kernel interface takes it: the same segments ([`PathSeg`] is
+/// [`PathSpan`]).
 pub(crate) fn spans(path: &[PathSeg]) -> Vec<PathSpan> {
-    path.iter().map(span).collect()
+    path.to_vec()
 }
 
-pub(crate) fn seg(s: &PathSpan) -> Result<PathSeg> {
-    Ok(match s {
-        PathSpan::Line { a, b } => PathSeg::Line { a: *a, b: *b },
-        PathSpan::Arc { a, center, axis, angle } => PathSeg::Arc { a: *a, center: *center, axis: *axis, angle: *angle },
-        PathSpan::Curve { plane, seg } => PathSeg::Curve { plane: *plane, seg: *seg },
-        PathSpan::Bezier(b) => PathSeg::Bezier(*b),
-    })
-}
-
+/// The path as this crate takes it: the same segments.
 pub(crate) fn segs(path: &[PathSpan]) -> Result<Vec<PathSeg>> {
-    path.iter().map(seg).collect()
+    Ok(path.to_vec())
 }
 
 pub(crate) fn options(c: &SweepControl) -> SweepOptions {

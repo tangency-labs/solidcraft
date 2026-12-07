@@ -31,7 +31,7 @@ fn lerp2(a: Vec2, b: Vec2, t: f64) -> Vec2 {
     a + (b - a) * t
 }
 
-fn cross3(a: Vec3, o: Vec3) -> Vec3 {
+pub(crate) fn cross3(a: Vec3, o: Vec3) -> Vec3 {
     Vec3::new(
         a.y * o.z - a.z * o.y,
         a.z * o.x - a.x * o.z,

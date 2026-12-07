@@ -14,6 +14,7 @@ pub mod constraint;
 pub mod det;
 pub mod exact;
 pub mod interval;
+pub mod path;
 pub mod planar;
 pub mod sketch;
 pub mod vector;
