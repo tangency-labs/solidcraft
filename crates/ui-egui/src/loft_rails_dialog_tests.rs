@@ -81,7 +81,7 @@ fn a_rail_picked_in_the_surface_loft_dialog_is_kept_through_an_edit() {
     h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
     h.frames(8);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_fit: 0 })), "{:?}", d.kind);
+    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_fit: 0, .. })), "{:?}", d.kind);
     assert_eq!(d.inputs[1].items, vec![Sel::SketchCurve { id: "out".into(), sketch: Some(rail_sketch) }]);
     ok(&mut h);
     assert_eq!(rails(&h).0.len(), 1);
@@ -98,13 +98,7 @@ fn curves_that_share_an_id_are_picked_from_their_own_sketches() {
     h.app.run("sketch.arc.three_point", json!({"start": [-10, 0], "end": [-10, -40], "through": [-15, -20], "id": "out"})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let left = h.app.session.doc.find_feature("L").unwrap().id;
-    let hit = |sketch: u64, id: &str| Hit::SketchCurve {
-        sketch,
-        id: id.into(),
-        straight: false,
-        point: solidcraft_kernel::api::record::Vec3::ZERO,
-        ink_frame: None,
-    };
+    let hit = |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: cad_values::Vec3::ZERO, ink_frame: None };
     h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
     h.frames(3);
     let d = h.app.dialog.as_mut().unwrap();

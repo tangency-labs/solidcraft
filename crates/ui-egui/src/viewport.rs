@@ -490,6 +490,10 @@ pub struct ViewportState {
     /// be saved as the snap point it is after other points have woken (`snap_wake::snapped`).
     pub snapped: Vec<(Sel, solidcraft_engine::snap::SnapPoint)>,
     pub mouse: Option<Pos2>,
+    /// The live pointer while a camera drag is captured, including outside the viewport. Unlike
+    /// `mouse` (cleared when the pointer leaves), this stays valid for arcball projection, where
+    /// `previous = current - delta` must use the pointer's real position, not the press origin.
+    pub nav_pointer: Option<Pos2>,
     /// Box selection being dragged.
     pub boxsel: Option<BoxSel>,
     /// Where that box's drag was pressed: egui forgets it in the release frame (#26394).
@@ -2187,7 +2191,8 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
 
 /// Each body of a world state as the refinement sees it, whatever the view: its id
 /// ([`crate::display_lod::body_id`]) and whether it may be refined (not a mesh, and its box is
-/// its own), with the ids of every body (the refinement's cache keeps only theirs).
+/// its own), with the ids of every body and of what their refinements are made of
+/// ([`crate::display_lod::source_id`]): the refinement's cache keeps only theirs.
 pub(crate) struct LodBodies {
     pub(crate) bodies: Vec<(usize, bool)>,
     pub(crate) live: std::collections::HashSet<usize>,
@@ -2210,7 +2215,7 @@ pub(crate) fn lod_bodies(
                 (crate::display_lod::body_id(b).0, own_box && !b.body.is_mesh())
             })
             .collect();
-        let live = bodies.iter().map(|(id, _)| *id).collect();
+        let live = bodies.iter().map(|(id, _)| *id).chain(st.bodies.iter().map(|b| crate::display_lod::source_id(b).0)).collect();
         std::sync::Arc::new(LodBodies { bodies, live })
     };
     let Ok(mut held) = app.viewport.lod_bodies.lock() else { return make() };
@@ -10744,6 +10749,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.viewport.boxsel.is_none()
             && !sketch_dragging(app)
             && !crate::joint_drag::active(app)
+            && !crate::dialogs_motion::playing(app)
             && !joint_handle_pointer
             && !navigating
             && !dragging_layer
@@ -11776,6 +11782,32 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::sketch3d::drag_end();
         }
     }
+    // Dragging an annotation plane dimension's value moves its text on its plane, as in a sketch
+    // (RFC 0025): `sketch.dimension_text`, one undo step for the whole drag.
+    if app.tool.is_none()
+        && app.dialog.is_none()
+        && !ink_drag
+        && primary_nav.is_none()
+        && mode.is_none()
+        && crate::sketch_view::active_sketch(app).is_none()
+        && !held
+    {
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        {
+            crate::dim_view::plane_drag_start(app, &proj, a);
+        }
+        if let Some(plane) = crate::dim_view::dragged_plane() {
+            if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
+                && let Some(q) = drag_at.and_then(|p| crate::dim_view::on_plane(&proj, &plane, p))
+            {
+                crate::dim_view::drag_to(app, q);
+            }
+            if resp.drag_stopped() {
+                crate::dim_view::drag_end();
+            }
+        }
+    }
     // A sketch drag whose release never came (focus lost, a tool or dialog took over) ends here,
     // so the model does not stay behind its sketch until the next command. Not while CAD input
     // is held back (an issue report's capture): a release then belongs to the report, and the
@@ -11804,6 +11836,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must
             // still keep a modified drag from moving a part.
             && !(mods.shift || mods.command || mods.ctrl || mods.alt)
+            // An annotation plane dimension's text took the drag (above).
+            && !crate::dim_view::dragging()
             && let Some(a) = ui.input(|i| i.pointer.press_origin())
             && rect.contains(a)
             && !crate::shell::covered(app, a)
@@ -11949,6 +11983,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     overlays(app, &painter, &proj);
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
+    crate::model_annotations::draw(app, &painter, &proj);
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press();
@@ -14342,7 +14377,7 @@ fn axis_hit(tips: &[crate::view_compass::Tip], p: Pos2) -> Option<usize> {
 }
 
 /// Dragging anywhere on the view navigator orbits about the selected origin or the camera target
-/// (or the model's visible center on the custom Navigation Cube, #26176). A stationary press
+/// (or the model's visible center on the custom Navigator, #26176). A stationary press
 /// on a tip chooses its view. Floating windows own their input over the gizmo.
 fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cube: bool) -> bool {
     if !compass_enabled(app) {
@@ -14430,11 +14465,15 @@ fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_v
     }
     crate::scenario::publish_rect("axis_view:outer", axis_rect(app, rect));
     let orbiting = axis_view_orbit(app, ui, rect, false);
+    let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
     let compass = crate::view_compass::Compass {
         clip: rect,
         centre: axis_center(app, rect),
         axes: view_axes(&app.cam),
-        hover: ui.input(|i| i.pointer.hover_pos()).filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p)),
+        hover: (!dragging)
+            .then(|| ui.input(|i| i.pointer.hover_pos()))
+            .flatten()
+            .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p)),
         orbiting,
         snap_hint: !app.preferences.free_orbit,
         home_label: solidcraft_ui_text::tr_label("Home view").to_owned(),

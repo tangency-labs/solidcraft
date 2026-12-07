@@ -251,6 +251,20 @@ pub fn install_kernel() -> Option<&'static str> {
     solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
 }
 
+/// The CLI's leading `--kernel NAME` and `--kernel-route SPEC` (before the command), taken out
+/// of `args`: the kernel asked first and the route, over `SOLIDCRAFT_KERNEL` and
+/// `SOLIDCRAFT_KERNEL_ROUTE` (`docs/design/kernel-layer.md` §8). A command's own `--kernel`
+/// (the rig's) comes after the command and is left alone.
+fn kernel_flags(args: &mut Vec<String>) -> Result<(Option<String>, Option<String>), String> {
+    let (mut kernel, mut route) = (None, None);
+    while let Some(flag) = args.first().filter(|a| *a == "--kernel" || *a == "--kernel-route").cloned() {
+        let Some(value) = args.get(1).cloned() else { return Err(format!("{flag} needs a value")) };
+        args.drain(..2);
+        if flag == "--kernel" { kernel = Some(value) } else { route = Some(value) }
+    }
+    Ok((kernel, route))
+}
+
 /// After a run with another kernel registered: every fallback to solidcore it made, and the
 /// records of held bodies read, so no operation ran on solidcore unseen.
 fn report_kernel(kernel: &str) {
@@ -259,6 +273,9 @@ fn report_kernel(kernel: &str) {
     solidcraft_engine::note!("kernel {kernel}: {total} fallback(s) to solidcore");
     for (what, n) in &fallbacks {
         solidcraft_engine::note!("  {n:>6}  {what}");
+    }
+    for ((op, by), c) in solidcraft_engine::kernel::held_kernel::counts() {
+        solidcraft_engine::note!("  {op} on {by}: {} made, {} declined, {} failed", c.made, c.declined, c.failed);
     }
     let reads = solidcraft_engine::kernel::record_reads();
     solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
@@ -272,6 +289,13 @@ pub fn run() -> ExitCode {
         args.remove(0);
     }
     logger::init(&mut args);
+    let (kernel_flag, route_flag) = match kernel_flags(&mut args) {
+        Ok(flags) => flags,
+        Err(e) => {
+            solidcraft_engine::note!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
     // Each design's work runs with its own "Certify geometry", as in the app; the kernel rig's
@@ -279,7 +303,7 @@ pub fn run() -> ExitCode {
     if args.first().map(String::as_str) != Some("kernel-cases") {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
-    let kernel = install_kernel();
+    let kernel = solidcraft_engine::kernel::held_kernel::install_with(compiled_kernels(), kernel_flag.as_deref(), route_flag.as_deref());
     // Designs that hold STEP files open from the converted imports this build kept (the rig's
     // cases read every file themselves).
     if args.first().map(String::as_str) != Some("kernel-cases") {
@@ -2411,6 +2435,17 @@ mod tests {
         MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, known_args, measure_ok, one_positional, parse_exec_args,
         read_session, skipped_body_lines,
     };
+
+    /// The leading `--kernel` and `--kernel-route` are the CLI's; a command's own come after it.
+    #[test]
+    fn the_leading_kernel_flags_are_the_clis() {
+        let mut args: Vec<String> = ["--kernel-route", "fillet=probe", "--kernel", "alt", "kernel-cases", "--kernel", "x"].map(String::from).to_vec();
+        assert_eq!(super::kernel_flags(&mut args), Ok((Some("alt".to_owned()), Some("fillet=probe".to_owned()))));
+        assert_eq!(args, ["kernel-cases", "--kernel", "x"]);
+        let mut none: Vec<String> = vec!["run".to_owned()];
+        assert_eq!(super::kernel_flags(&mut none), Ok((None, None)));
+        assert!(super::kernel_flags(&mut vec!["--kernel".to_owned()]).is_err());
+    }
 
     /// A file removed when the test ends, failed or not.
     struct Temp(std::path::PathBuf);
