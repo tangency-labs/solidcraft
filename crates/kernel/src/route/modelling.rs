@@ -350,7 +350,7 @@ fn held_make_each(
 /// `op` on a body the registered kernel holds ([`super::held_kernel`]), made by that kernel and
 /// held by it, with its history renumbered and checked over `[body]`. `None` when no kernel is
 /// registered, it does not hold the body, or it does not take the operation: solidcore runs it.
-fn held_one(
+pub(crate) fn held_one(
     body: &Body,
     op: OpKind,
     ask: impl FnOnce(
@@ -361,9 +361,94 @@ fn held_one(
     held_one_with(body, op, |k, h| ask(k, h).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
 }
 
+/// Whether `body` is held by the registered kernel that is active, so [`held_one`] asks that
+/// kernel for an operation on it (a caller checks its inputs first then, as solidcore's would).
+pub(crate) fn held_by_active(body: &Body) -> bool {
+    body.held_body().is_some_and(|held| super::held_kernel::active_backend() == Some(held.backend()))
+}
+
+/// A body the registered kernel makes from profiles alone, `what` naming the operation (a
+/// surface body), held by it with its history renumbered and checked over no operands. `None`
+/// when no kernel is registered or it does not take the operation: solidcore runs it.
+pub(crate) fn held_make_named(
+    what: &str,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+    ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<Body>> {
+    super::held_kernel::run(what, ask).map(made_from_nothing)
+}
+
+/// [`held_one`] for an operation `what` names that has no [`OpKind`] of its own (a surface
+/// operation).
+pub(crate) fn held_one_named(
+    body: &Body,
+    what: &str,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+        &dyn solidcraft_kernel_api::HeldBody,
+    ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<Body>> {
+    if !held_by_active(body) {
+        return None;
+    }
+    let held = body.held_body()?;
+    let made = super::held_kernel::run(what, |k| ask(k, held))?;
+    Some(made_from(made, body))
+}
+
+/// The pieces the registered kernel made of `body` (`what` naming the operation), each held by
+/// it with its history renumbered and checked over `[body]`, and an optional last piece likewise.
+#[allow(clippy::type_complexity)]
+pub(crate) fn held_pieces_named(
+    body: &Body,
+    what: &str,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+        &dyn solidcraft_kernel_api::HeldBody,
+    ) -> Option<
+        std::result::Result<
+            (Vec<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>>, Option<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>>),
+            solidcraft_kernel_api::BackendError,
+        >,
+    >,
+) -> Option<Result<(Vec<Body>, Option<Body>)>> {
+    if !held_by_active(body) {
+        return None;
+    }
+    let held = body.held_body()?;
+    let (pieces, rest) = super::held_kernel::run(what, |k| ask(k, held))?;
+    let pieces = pieces.into_iter().map(|m| made_from(m, body)).collect::<Result<Vec<_>>>();
+    Some(pieces.and_then(|p| Ok((p, rest.map(|m| made_from(m, body)).transpose()?))))
+}
+
+/// One body the registered kernel made of `bodies` (all held by it; `what` naming the
+/// operation), held by it, with its history renumbered and checked over `bodies`. `None` when a
+/// body is not the active kernel's: solidcore runs it.
+pub(crate) fn held_of_many(
+    bodies: &[&Body],
+    what: &str,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+        &[&dyn solidcraft_kernel_api::HeldBody],
+    ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<Body>> {
+    if bodies.is_empty() || !bodies.iter().all(|b| held_by_active(b)) {
+        return None;
+    }
+    let held: Vec<&dyn solidcraft_kernel_api::HeldBody> = bodies.iter().map(|b| b.held_body()).collect::<Option<_>>()?;
+    let made = super::held_kernel::run(what, |k| ask(k, &held))?;
+    let result = Body::held(made);
+    Some(match result.kernel_history(Some(bodies)) {
+        Some(Ok(history)) => result.with_history(history, bodies),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    })
+}
+
 /// [`held_one`] for an operation that also gives back what it says of its inputs (`T`: the
 /// picks a fillet left out, say).
-fn held_one_with<T>(
+pub(crate) fn held_one_with<T>(
     body: &Body,
     op: OpKind,
     ask: impl FnOnce(

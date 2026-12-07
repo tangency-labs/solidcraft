@@ -12,8 +12,8 @@
 //! Seated at a hole, its cone lies in the hole's 90 degree countersink: pick the rim where the
 //! countersink meets the bore.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::thread_forms::{self, ThreadItem};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::threads as kernel_threads;
@@ -2161,7 +2161,7 @@ mod tests {
 
     use crate::Session;
     use crate::params::vec3;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         match s.execute(id, &p) {
@@ -2170,7 +2170,7 @@ mod tests {
         }
     }
 
-    fn bbox(s: &Session, prefix: &str) -> (solidcore_record::Vec3, solidcore_record::Vec3) {
+    fn bbox(s: &Session, prefix: &str) -> (cad_values::Vec3, cad_values::Vec3) {
         let st = s.world_state().unwrap();
         let comp = s.doc.components.iter().find(|c| c.name.starts_with(prefix)).map(|c| c.id).unwrap_or(0);
         let b = st
@@ -2761,7 +2761,7 @@ mod tests {
         // 3.72 down, where it meets the shank.
         let st = s.world_state().unwrap();
         let points: Vec<_> = st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).collect();
-        let radius = |p: &solidcore_record::Vec3| p.x.hypot(p.y);
+        let radius = |p: &cad_values::Vec3| p.x.hypot(p.y);
         let rim = points.iter().filter(|p| p.z > -0.01).map(radius).fold(0.0, f64::max);
         let shank = points.iter().filter(|p| p.z < -3.8).map(radius).fold(0.0, f64::max);
         // The cone's foot is the highest ring of the shank's radius below the top; the mesh
@@ -2920,8 +2920,8 @@ mod tests {
         assert_eq!(Some(joint.a.occurrence), washer["occurrence"].as_u64());
         // The seating face is X = 41.6: the 20 mm shank runs along -X and the 8 mm head along +X.
         let (lo, hi) = bbox(&s, "SHCS M8x20");
-        assert!(lo.dist(solidcore_record::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
-        assert!(hi.dist(solidcore_record::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
+        assert!(lo.dist(cad_values::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
+        assert!(hi.dist(cad_values::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
     }
 
     /// #11729: placed at a point, the part's seating plane is at `point` and `direction` points
@@ -3314,8 +3314,8 @@ mod tests {
                     assert!(s.model.state().threads.iter().any(|t| t.designation == "M8" && (t.pitch - 1.25).abs() < 1e-9), "{family} {units}");
                 }
                 if family == "dowel_pin" {
-                    assert!(b.0.dist(solidcore_record::Vec3::new(10., 46., 56.)) < 1e-6, "{b:?}");
-                    assert!(b.1.dist(solidcore_record::Vec3::new(40., 54., 64.)) < 1e-6, "{b:?}");
+                    assert!(b.0.dist(cad_values::Vec3::new(10., 46., 56.)) < 1e-6, "{b:?}");
+                    assert!(b.1.dist(cad_values::Vec3::new(40., 54., 64.)) < 1e-6, "{b:?}");
                 }
                 bounds.push(b);
             }

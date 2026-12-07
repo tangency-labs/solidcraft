@@ -108,6 +108,35 @@ fn a_fillet_between_two_parts_builds_from_its_record() {
     same_moved(&build(false), &build(true), "fillet");
 }
 
+/// T264: a 20 × 6 tab through a slot 0.3 wider all round, 3 mm out on top, its four sides and the
+/// plate's top picked: one fillet across the clearance round the tab, its corners wrapped (the
+/// legs-2.5 triangle along 52 mm and turned a quarter round each corner, 178.862 mm³).
+#[test]
+fn a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record() {
+    let plate =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0]);
+    let sides = [
+        ([10.0, 0.0, 1.5], [1.0, 0.0, 0.0], [15.0, 0.0, 0.0]),
+        ([-10.0, 0.0, 1.5], [-1.0, 0.0, 0.0], [-15.0, 0.0, 0.0]),
+        ([0.0, 3.0, 1.5], [0.0, 1.0, 0.0], [0.0, 8.0, 0.0]),
+        ([0.0, -3.0, 1.5], [0.0, -1.0, 0.0], [0.0, -8.0, 0.0]),
+    ];
+    let line: Vec<WeldPick> =
+        sides.iter().flat_map(|&(t, n, p)| [face("tab", face_at(&tab, n, t), t), face("plate", face_at(&plate, UP, p), p)]).collect();
+    let s = saved("fillet", &[("z", 2.5)], vec![("line", line)], |s| {
+        s.face = "flat".into();
+        s.size_by_leg = true;
+    });
+    let bodies = built(&s, &[("tab", &tab), ("plate", &plate)]);
+    assert_eq!(bodies.len(), 1);
+    let v = bodies[0].volume_at(1e-9).unwrap();
+    assert!((v - 178.862_461_737_446_84).abs() < 1e-4, "{v}");
+    assert_eq!(bodies[0].lumps().unwrap().len(), 1);
+}
+
 #[test]
 fn a_butt_weld_between_two_plates_builds_from_its_record() {
     let build = |there: bool| {

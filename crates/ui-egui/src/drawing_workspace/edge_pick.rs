@@ -3,6 +3,7 @@
 //! for each place the pointer rests ([`hovered`]), and how the drawing commands name it
 //! ([`Picked::edge`]). One tool is in hand at a time, so they share the one hover.
 use serde_json::{Value, json};
+use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
     doc::drawing::dimension::EdgePick,
     drawing_scene,
@@ -41,6 +42,10 @@ pub(crate) struct Picked {
     /// Its stroke on paper, as the view drew it when it was picked: the draft ends with the
     /// revision, so it never outlives a moved view.
     pub(super) stroke: Vec<Seg2>,
+    /// For an outline, the cylinder its face lies on as the view shows it and which of its
+    /// silhouettes the stroke is, read once at the click ([`with_outline`]); none for an edge, a
+    /// hover, or a face on no cylinder.
+    pub(super) outline: Option<DrawingOutline>,
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
@@ -129,6 +134,12 @@ impl Picked {
         matches!(self.of, Of::Outline(_))
     }
 
+    /// Whether it is the outline of only part of a cylinder in its view, such as a fillet's
+    /// quarter round: one of the cylinder's silhouettes is not on the body, so it has no diameter.
+    pub(super) fn is_part_of_cylinder(&self) -> bool {
+        self.outline.is_some_and(|outline| !outline.whole())
+    }
+
     /// Whether `other` is this pick again: the same edge, or the same outline line (a cylinder's two
     /// outline lines share their face, so their strokes tell them apart).
     pub(super) fn same(&self, other: &Picked) -> bool {
@@ -163,7 +174,17 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
     };
-    Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path })))
+    Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path, outline: None })))
+}
+
+/// `picked` with its outline read ([`Picked::outline`]): for an outline, the cylinder its face
+/// lies on in `view` and which of its silhouettes the picked stroke is, from a point in the
+/// stroke's middle. Read once at the click, since a hover need not know.
+pub(super) fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked {
+    let Of::Outline(face) = picked.of else { return picked };
+    let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
+    let outline = at.and_then(|at| solidcraft_engine::cmd::drawing_outline(&app.session, view, &picked.body, face, &picked.path, at));
+    Picked { outline, ..picked }
 }
 
 /// Paints a picked edge's stroke, so the picks show.

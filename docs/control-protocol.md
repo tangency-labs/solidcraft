@@ -1206,6 +1206,8 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 
 | Method | Params | Notes |
 |---|---|---|
+| `ui.describe` | `module?`, `all?: false` | Returns the module frame, desktop host capabilities, module trees and translated strings. Set `all: true` to include registered hidden modules. |
+| `ui.intent` | `{node,instance,act,phase}` or `{intents:[…]}` | Posts to the desktop intent queue. The reply carries the applying frame, one outcome per input in order and the effects returned for those inputs. |
 | `ui.inspect` | — | UI state, pending file picker (`file_picker_busy`; compatibility alias `file_dialog_open`, no path), what is hidden (`visibility`: bodies, origin and construction items, sketches, joints (`hidden_joints`, joint ids); set it with the `browser.visibility` command; and what is drawn below 100% opacity (`opacity`); set that with `browser.opacity`), viewport rect, camera, the active tool (its command id), the open dialog (`dialog`, below, or else the "Recover unsaved design?" prompt shown after an unclean exit as `{kind: "recover_unsaved", title, designs: [{id, name, path, features, saved_at, autosaved}], actions: ["recover", "discard", "later"]}`, answered with `ui.recover`), the windows open beside the model (`windows`, each named by what opens it: the `ui.start` command `parameters.change`, `document.metadata`, `sketch.inspect`, `assembly.bom` or `material.properties.validate`, or the `ui.help` item `about`, `updates`, `shortcuts`, `crashes`, `report`, or `messages`), what is under the pointer (`hover`, in the form of a selection item: `{"type": "edge", "body", "index", "mid", "point"}`, or null), the status line (`status`: text and whether it is an error), renderer, timings, what the GPU drew last frame (`draw`: `draw_calls`, `triangles`, `line_segments`, `supersampled`, and `gpu`: the GPU time of the view's own render passes in a recent frame, `{span_us, slowest, slowest_us, passes, each}` (the span from the first pass's start to the last one's end, the longest pass by its label and its time, how many passes had valid timestamps, and `each`: every pass asked to be timed in order as `{pass, us}`: `us` is the pass's share of the span, from the end of the passes before it (or its own start, if later) to its end, as a tiled GPU starts a pass before the one before it has finished; null where the device gave no valid timestamps for it, as when a driver merges the pass into the one before it), only while the frame-rate readout (`show_frame_rate`) is on and the device has timestamp queries, else null; `draw` is null without a GPU) and the graphics `adapter`, live preview (`active`, `busy`, `error`, `ms`, bodies it stands in for), and in the Drawing workspace the sheet page (`sheet_page`, null without a drawing open): `drawing`, `sheet`, `size_mm`, `zoom` (1 is 100 %, true size), `points_per_mm`, `true_size_points_per_mm`, `visible_mm` ([x0, y0, x1, y1] on paper), `sheet_colour`, `paper` and `ink` as shown, the scene's `generation`, each view's state (`views`: `view`, `status`, `out_of_date`, `words`), the views whose first lines are still being worked out and show Projecting… (`waiting_views`), `working`, what is under the pointer (`hover`: `object`, `kind`, `on_edge`, and `lit` when it is drawn in the accent colour, as a sketch shows what the pointer is over) and why the sheet is drawn coarser (`error`) |
 | `ui.set` | any `UiState` field (`tab`, `perspective`, `showGrid`, `dark`, `layout`, `pickMode` (the selection mode `select.mode` sets: `faces`, `bodies`, `features`, `parts`, `components` or `sketch`; the older flags are each about one mode: `pickComponents: true` sets `parts`, `pickBodies: true` sets `bodies` (components first), and `false` goes back to `faces` from its own mode; any other value is refused; a `pickMode` beside them wins), …), and the browser's view of the design, saved with it: `showOrigin` (the Origin folder's eye), `showSketches` (the design's Sketches folder, `c0/sketches` in `hiddenFolders`), `hiddenBodies`, `hiddenOrigin`, `hiddenSketches`, `shownSketches`, `hiddenJoints`, `hiddenFolders`, `hiddenProfiles`, `shownDims`, `lockedBodies` (whole lists; `browser.visibility` changes single items) | `dark: false` switches to the light theme; `layout: "floating"` (default) or `"compact"` (`"docked"` is also accepted) selects the transient shell layout without saving a preference. Scenarios use `{"call":"ui.set","params":{"layout":"docked"}}` |
 | `ui.view` | `view`: `front`, `back`, `top`, `bottom`, `left`, `right`, `iso`, `home`, `fit`; `animate` (bool, default false: snap) | `home` goes to the design's own Home view when it keeps one (`view.set_home`), else to the iso view framing the model. On the drawing sheet page: `fit` and `home` show the whole sheet, `actual_size` shows it at 100 % (true size); other views are refused |
@@ -1320,6 +1322,37 @@ API endpoint, to an agent with a model option, and to a legacy agent that listed
 `customModels` says whether this agent takes one. Otherwise it is ignored. A model an agent refuses
 leaves its previous model and adds a notice. `modelsNote` says why an endpoint's models could not be
 listed, or is `null`.
+
+### Described UI
+
+Use the stable `NodeId` and the module's `instance` from `ui.describe` to address an item.
+The response's `caps` describe the desktop host the agent is driving. Visible modules use
+the last module frame's settled trees. Hidden modules are described on demand. The trees
+keep their message IDs and arguments. Look up an ID in `strings` for the text in the current
+locale, with its arguments applied. If the returned trees use the same ID with different
+arguments, its entry is the translated template and each occurrence carries its own arguments.
+Label-keyed handles such as `dialog:<label>` will be retired over time.
+
+With the status bar enabled and a design open, read the status line, activate its Units
+action using the reported instance, then read the updated tree.
+
+```jsonl
+{"id":1,"method":"ui.describe","params":{"module":"status"}}
+{"id":2,"method":"ui.intent","params":{"node":"status/units","instance":{"module":"status","instance":0},"act":"activate","phase":"commit"}}
+{"id":3,"method":"ui.describe","params":{"module":"status"}}
+```
+
+Wait for each reply. The second reports `{"results":[{"node":"status/units","outcome":"handled"}],"effects":[],"frame":12}`
+if frame 12 routed the activation to the module. A module can ignore an activation after
+checking current state. A disabled catalog command and a command that starts can both
+return `handled` with no effects. To confirm execution, check the resulting UI or command state.
+In the third reply the `status/units` action has
+`pressed: true` while the Units menu is open. Sending the activation again closes it.
+
+An obsolete instance reports `stale`, an unknown target reports `unroutable`, and an
+invalid module description reports `invalid`. Malformed input produces an error before
+any member of the batch is posted. Adjacent live sets for the same node and instance
+coalesce across producers. Earlier previews report `handled` with no effects.
 
 ### The Assistant bridge
 
