@@ -4324,24 +4324,33 @@ mod tests {
 
     /// A round lies r·(sec(δ/2) − 1) inside the crease it replaces (δ the faces' turn): below the
     /// edge's tolerance it changes nothing and is refused as too small, naming the smallest
-    /// radius that rounds. The block's edges are held to 2e-5 mm (SMLib's intersection tolerance
-    /// for a part this size, twice its zone tolerance of 1e-5). At 1° an R0.4 round would lie
-    /// 0.4 · (sec 0.5° − 1) = 0.015 µm in, under it: the smallest is 2e-5 / (sec 0.5° − 1) =
-    /// 0.52523 mm, named rounded up. At 3° the R2 round is 0.685 µm in and builds: one face more,
-    /// the top that much lower, removing 20 · r²(tan(δ/2) − δ/2) = 4.786e-4 mm³.
+    /// radius that rounds. solidcore decides it (its `round_too_small`) at the tolerance its own
+    /// form of the block holds the edge to, its zone tolerance of 1e-5 mm (the record says 2e-5,
+    /// SMLib's intersection tolerance for a part this size). At 1° the smallest is
+    /// 1e-5 / (sec 0.5° − 1) = 0.26262 mm, named rounded up: R0.2 lies 0.0076 µm in and is
+    /// refused; R0.4 lies 0.015 µm in, over it, and builds, removing 20 · r²(tan(δ/2) − δ/2) =
+    /// 7.09e-7 mm³. At 3° the R2 round is 0.685 µm in and builds: one face more, the top that
+    /// much lower, removing 4.786e-4 mm³.
     #[test]
     fn a_round_too_small_to_change_the_part_is_refused_naming_the_smallest_that_rounds() {
         let (gentle, crease) = roof(0.5);
         let rec = Faces::of(&gentle).unwrap().rec;
         assert!(rec.tolerance == 2e-5 && rec.edges.iter().all(|e| e.tolerance == 2e-5), "{}", rec.tolerance);
         let turn = 1f64.to_radians();
-        let smallest = 2e-5 / (1.0 / (0.5 * turn).cos() - 1.0);
-        assert!((smallest - 0.52523).abs() < 1e-5, "{smallest}");
-        let e = fillet(&gentle, &[crease], 0.4).unwrap_err().to_string();
+        let smallest = 1e-5 / (1.0 / (0.5 * turn).cos() - 1.0);
+        assert!((smallest - 0.26262).abs() < 1e-5, "{smallest}");
+        let e = fillet(&gentle, &[crease], 0.2).unwrap_err().to_string();
         assert!(
-            e.contains("is too small") && e.contains("turn only 1.00°") && e.contains("the smallest radius that rounds this edge is 0.526 mm"),
+            e.contains("is too small") && e.contains("turn only 1.00°") && e.contains("the smallest radius that rounds this edge is 0.263 mm"),
             "{e}"
         );
+        let r = 0.4;
+        let rounded = fillet(&gentle, &[crease], r).unwrap();
+        assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
+        assert_eq!(rounded.face_count(), gentle.face_count() + 1);
+        let removed = 20.0 * r * r * ((0.5 * turn).tan() - 0.5 * turn);
+        let gone = crate::measure(&gentle).unwrap().volume - crate::measure(&rounded).unwrap().volume;
+        assert!((gone - removed).abs() < 1e-8, "{gone} vs {removed}");
 
         let (steeper, crease) = roof(1.5);
         let (r, turn) = (2.0, 3f64.to_radians());
@@ -4355,7 +4364,7 @@ mod tests {
         assert!(((before.volume - after.volume) - removed).abs() < 1e-6, "{} vs {removed}", before.volume - after.volume);
     }
 
-    /// At 1° the crease rounds from 0.526 mm: R2 lies 0.076 µm in and R20 0.76 µm, and each
+    /// At 1° the crease rounds from 0.263 mm: R2 lies 0.076 µm in and R20 0.76 µm, and each
     /// builds, removing 20 · r²(tan(δ/2) − δ/2).
     /// A box 104 x 64 x 42 hollowed 2 mm from the inside, open at the bottom: 1668's thin wall.
     fn thin_walled_case() -> Body {
