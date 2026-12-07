@@ -58,16 +58,14 @@ pub(crate) struct Shown {
 thread_local! {
     /// The welds as last worked out, keyed by the design and the model they were worked out on.
     static WORKED: RefCell<Option<(usize, usize, Arc<Vec<Shown>>)>> = const { RefCell::new(None) };
-    /// Where each symbol was drawn last (screen): its id, the ink's box with the leader, the
-    /// symbol's own ink and where its elbow sat.
+    /// Where each symbol was drawn last (screen): its id, the symbol's own ink and where its elbow
+    /// sat.
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
 }
 
 /// One symbol as it was drawn last (screen).
 struct Drawn {
     id: u64,
-    /// The ink and the leader.
-    rect: egui::Rect,
     /// The symbol's own ink, what a press picks.
     ink: egui::Rect,
     elbow: egui::Pos2,
@@ -125,15 +123,9 @@ pub(crate) fn shown(app: &SolveApp) -> bool {
     !app.session.folder_hidden(&folder_key(0)) && !app.session.folder_hidden(&kind_key(0, WELDS))
 }
 
-/// Where weld `id`'s symbol was drawn last (screen).
-#[cfg(test)]
-pub(crate) fn drawn_rect(id: u64) -> Option<egui::Rect> {
-    DRAWN.with(|d| d.borrow().iter().find(|drawn| drawn.id == id).map(|drawn| drawn.rect))
-}
-
 /// Where weld `id`'s symbol's own ink was drawn last (screen).
 #[cfg(test)]
-pub(crate) fn drawn_ink(id: u64) -> Option<egui::Rect> {
+pub(crate) fn drawn_rect(id: u64) -> Option<egui::Rect> {
     DRAWN.with(|d| d.borrow().iter().find(|drawn| drawn.id == id).map(|drawn| drawn.ink))
 }
 
@@ -199,8 +191,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.arrow(elbow, arrow - elbow, Stroke::new(1.2, ink));
         let ink_box =
             crate::weld_symbol_paint::paint(&drawing, |p| elbow + vec2(p[0] as f32, -p[1] as f32) * pixels_per_mm, pixels_per_mm, ink, 1.0, painter);
-        let rect = ink_box.union(egui::Rect::from_two_pos(elbow, arrow));
-        DRAWN.with(|d| d.borrow_mut().push(Drawn { id: w.id, rect, ink: ink_box, elbow }));
+        DRAWN.with(|d| d.borrow_mut().push(Drawn { id: w.id, ink: ink_box, elbow }));
         // Its handle is the symbol itself, what a press picks.
         crate::scenario::publish_target(&format!("weld_symbol:{}", w.id), ink_box);
     }

@@ -1189,7 +1189,7 @@ fn dragging_a_weld_symbol_moves_its_elbow_in_the_welds_frame_in_one_step() {
         .unwrap();
     h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
     h.frames(3);
-    let before = crate::model_weld_symbols::drawn_ink(id).expect("the symbol is drawn");
+    let before = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
     let (from, to) = (before.center(), before.center() + egui::vec2(80.0, 0.0));
     let steps = h.app.session.undo.len();
     h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
@@ -1199,7 +1199,7 @@ fn dragging_a_weld_symbol_moves_its_elbow_in_the_welds_frame_in_one_step() {
     assert!(offset[0] > 1.0 && offset[1] > 0.0 && offset[2] == 0.0, "moved on the face-on plane, right and still above: {offset:?}");
     assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
     assert!(crate::dim_view::dragged().is_none(), "the drag ended");
-    let after = crate::model_weld_symbols::drawn_ink(id).expect("still drawn");
+    let after = crate::model_weld_symbols::drawn_rect(id).expect("still drawn");
     assert!((after.center().x - to.x).abs() < 4.0 && (after.center().y - to.y).abs() < 4.0, "drawn where it was dropped: {after:?} vs {to:?}");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.welds[0].symbol_place, None);
