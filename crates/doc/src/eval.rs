@@ -18825,10 +18825,27 @@ fn feature_tools_with_constructor(
             }
             // Its caps are the first and last sections, its sides named by the curves they run
             // between. The pieces of one drawn curve are one curve for the loft (#17014).
-            let body = if let Some(line) = centerline {
+            // One guide rail through the middle of every section, touching none of their
+            // outlines, cannot guide the loft: it is the loft's centerline, and the loft follows
+            // it as one (T-5169). A rail on the outlines stays a guide.
+            let rail_centerline = match (centerline, &rails[..]) {
+                (None, [only])
+                    if connectors.is_empty()
+                        && !crate::LoftEndLeave::any_set(leave)
+                        && *continuity == [kernel::Continuity::G0; 2]
+                        && secs.iter().all(|(_, r)| r.holes.is_empty()) =>
+                {
+                    let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
+                    let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
+                    let polylines = rail_polylines(doc, st, std::slice::from_ref(only), f.component, start)?;
+                    polylines.first().is_some_and(|rail| kernel::loft_rail_runs_through_middles(&outlines, rail)).then_some(only)
+                }
+                _ => None,
+            };
+            let body = if let Some(line) = centerline.as_ref().or(rail_centerline) {
                 // The loft follows the centerline between its sections like a sweep along its
                 // path (#20229). With guide rails too, and through sections with holes, it waits.
-                if !rails.is_empty() {
+                if rail_centerline.is_none() && !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
                 }
                 if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {

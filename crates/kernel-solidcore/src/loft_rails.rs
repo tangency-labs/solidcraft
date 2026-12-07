@@ -624,7 +624,7 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
                     let (g, on, d) = nearest_on(&section.curves, hit).ok_or_else(|| KernelError::Failed("loft rails: section".into()))?;
                     if d > tol {
                         return Err(KernelError::Invalid(format!(
-                            "a guide rail crosses section {}'s plane {d:.3} mm from its curves: a rail has to pass through every section",
+                            "a guide rail crosses section {}'s plane {d:.3} mm from its curves: a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)",
                             i + 1
                         )));
                     }
@@ -656,6 +656,37 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
             Err(_) => Err(first_error),
         },
     }
+}
+
+/// Whether `rail` runs through the middle of every one of `sections` (closed loops on their
+/// planes, in loft order) rather than along their outlines: from one end, it crosses each
+/// section's plane in order inside the loop and away from its curves (T-5169). Such a rail cannot
+/// guide the loft, as it touches no section, but it is the loft's centerline: one curve from the
+/// middle of the first section to the middle of the last, as a sweep's path runs.
+pub fn loft_rail_runs_through_middles(sections: &[(Plane, solidcore_record::Loop2)], rail: &[Vec3]) -> bool {
+    let Ok(secs) =
+        sections.iter().map(|(plane, lp)| Section::of(plane, &lp.segs, (0..lp.segs.len()).map(|i| vec![i]).collect())).collect::<Result<Vec<_>>>()
+    else {
+        return false;
+    };
+    let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+    for p in secs.iter().flat_map(|s| s.curves.iter().flat_map(|c| points(c).0)) {
+        if !p.is_finite() {
+            return false;
+        }
+        bounds.add(p);
+    }
+    let tol = (bounds.diagonal() * 1e-4).max(1e-6);
+    let Ok(pts) = crate::sweep_path::clean(rail) else { return false };
+    let through = |points: &[Vec3]| {
+        let mut cursor = (0usize, 0.0f64);
+        sections.iter().zip(&secs).all(|((plane, lp), sec)| {
+            let Some((hit, at)) = crate::sweep_path::rail_crossing(points, plane.origin, plane.normal(), cursor, tol) else { return false };
+            cursor = at;
+            lp.contains(plane.to_local(hit)) && nearest_on(&sec.curves, hit).is_some_and(|(_, _, d)| d > tol)
+        })
+    };
+    sections.len() >= 2 && (through(&pts) || through(&pts.iter().rev().copied().collect::<Vec<_>>()))
 }
 
 /// Where each of `rails` meets each of `sections` (planar sections as given, each its plane and
