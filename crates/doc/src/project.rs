@@ -1431,6 +1431,11 @@ fn projected_wires(
     let from = segs.first().map(|s| ss.plane.to_world(s.start())).unwrap_or(at);
     let toward = if (at - from).dot(normal) < 0.0 { normal * -1.0 } else { normal };
     let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
+    // Each curve without the joints it runs through smoothly: the same curve on fewer control
+    // points (the projection gives its rational pieces in Bézier form), the moves within rounding
+    // of the body's size, as an intersection curve's pieces are.
+    let tolerance = 1e-9 * size.max(1.0);
+    let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
     joined_wires(first_hits(target, curves, toward)?, size * 1e-6)
 }
 
