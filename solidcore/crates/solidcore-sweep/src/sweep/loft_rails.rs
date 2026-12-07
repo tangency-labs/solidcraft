@@ -420,6 +420,88 @@ fn take_partner_weights(sections: &mut [Vec<(Plain, NurbCurve)>]) -> Result<()> 
     Ok(())
 }
 
+/// Put compatible rational splines over the product of their denominators.
+/// Multiplying all four homogeneous coordinates by the other denominators leaves
+/// each curve and its parameter unchanged. Bernstein products are exact to rounding.
+fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
+    use crate::nurbs::bezier::{func_multiply_crv_4d, product_matrix};
+    let pieces = curves
+        .iter()
+        .map(NurbCurve::decompose_bez)
+        .collect::<Result<Vec<_>>>()?;
+    let spans = pieces.first().map_or(0, Vec::len);
+    let mut outputs = Vec::new();
+    for (own, source) in pieces.iter().enumerate() {
+        let mut points = Vec::new();
+        let mut knots = Vec::new();
+        let mut degree = 0;
+        for span in 0..spans {
+            let piece = source
+                .get(span)
+                .ok_or_else(|| invalid("compatible section spans"))?;
+            let mut cp = piece.cpts().to_vec();
+            if !piece.is_rational() {
+                for p in &mut cp {
+                    p.w = 1.0;
+                }
+            }
+            degree = piece.degree();
+            for (other, column) in pieces.iter().enumerate() {
+                if other == own {
+                    continue;
+                }
+                let factor = column
+                    .get(span)
+                    .ok_or_else(|| invalid("compatible section spans"))?;
+                let weights: Vec<_> = factor
+                    .cpts()
+                    .iter()
+                    .map(|p| if factor.is_rational() { p.w } else { 1.0 })
+                    .collect();
+                let next = degree
+                    .checked_add(factor.degree())
+                    .ok_or_else(|| invalid("section degree"))?;
+                let pm = product_matrix(factor.degree(), degree)?;
+                let mut out = vec![CPoint::new(0.0, 0.0, 0.0, 0.0); next + 1];
+                func_multiply_crv_4d(
+                    &weights,
+                    factor.degree(),
+                    &cp,
+                    degree,
+                    &pm,
+                    0,
+                    next,
+                    &mut out,
+                )?;
+                cp = out;
+                degree = next;
+            }
+            let lo = *piece
+                .knots()
+                .first()
+                .ok_or_else(|| invalid("section knots"))?;
+            if span == 0 {
+                knots.extend(std::iter::repeat_n(lo, degree + 1));
+                points.extend(cp);
+            } else {
+                knots.extend(std::iter::repeat_n(lo, degree));
+                points.extend(cp.into_iter().skip(1));
+            }
+        }
+        let hi = source
+            .last()
+            .and_then(|p| p.knots().last())
+            .copied()
+            .ok_or_else(|| invalid("section knots"))?;
+        knots.extend(std::iter::repeat_n(hi, degree + 1));
+        outputs.push(NurbCurve::new(points, degree, knots)?);
+    }
+    for (curve, out) in curves.iter_mut().zip(outputs) {
+        *curve = out;
+    }
+    Ok(())
+}
+
 /// The sections' curves (`given`: each section's, in order) as plain curves, a straight curve
 /// given its partner's weights ([`take_partner_weights`]). Refused as `unpaired` unless every
 /// section's k-th curve pairs with the others' ([`Plain::pairs`]).
@@ -455,6 +537,23 @@ fn paired_sections(
             }
             let mut curves: Vec<_> = plains.iter().map(|(_, n)| n.clone()).collect();
             crate::nurbs::crv_tool::p2::make_compatible_exact(&mut curves)?;
+            // Preserve the existing refusal for a bent polynomial partner. This
+            // conversion unifies rational denominators, rather than assigning an
+            // arc's weights to a polynomial curve.
+            if plains
+                .iter()
+                .all(|(p, _)| p.is_rational() || collinear(&p.points))
+                && curves.windows(2).any(|pair| match pair {
+                    [a, b] => a.cpts().iter().zip(b.cpts()).any(|(x, y)| {
+                        let x = if a.is_rational() { x.w } else { 1.0 };
+                        let y = if b.is_rational() { y.w } else { 1.0 };
+                        (x - y).abs() > 1e-9 * (1.0 + x.abs())
+                    }),
+                    _ => false,
+                })
+            {
+                common_denominators(&mut curves)?;
+            }
             for (section, curve) in sections.iter_mut().zip(curves) {
                 let rational = curve.is_rational();
                 let mut points = Vec::new();

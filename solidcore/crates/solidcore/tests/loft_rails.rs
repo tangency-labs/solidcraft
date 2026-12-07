@@ -981,3 +981,69 @@ fn mixed_line_arc_sections_with_three_and_four_rails() {
         }
     }
 }
+
+#[test]
+fn different_rational_sections_with_three_rails() {
+    let points = |z| {
+        [
+            Point3::new(1.0, 0.0, z),
+            Point3::new(0.0, 1.0, z),
+            Point3::new(-1.0, 0.0, z),
+            Point3::new(0.0, -1.0, z),
+        ]
+    };
+    let section = |z, rounded| {
+        let pts = points(z);
+        (0..4)
+            .map(|i| {
+                let a = pts[i];
+                let b = pts[(i + 1) % 4];
+                if i != rounded {
+                    return line(a, b);
+                }
+                Curve::from(
+                    BSplineCurve::create_canonical(&CanonicalData {
+                        dim: 3,
+                        degree: 2,
+                        control_points: &[a, Point3::new(a.x + b.x, a.y + b.y, z), b],
+                        form: BSplineCurveForm::Unspecified,
+                        knot_multiplicities: &[3, 3],
+                        knots: &[0.0, 1.0],
+                        knot_type: KnotType::Unspecified,
+                        weights: Some(&[1.0, if z == 0.0 { det::sqrt(0.5) } else { 0.8 }, 1.0]),
+                        trim: None,
+                    })
+                    .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let lower = section(0.0, 0);
+    let upper = section(10.0, 0);
+    let sections = [
+        RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Z,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: Point3::new(0.0, 0.0, 10.0),
+            normal: Vec3::Z,
+            curves: upper.iter().collect(),
+        },
+    ];
+    let rails: Vec<_> = points(0.0)
+        .into_iter()
+        .zip(points(10.0))
+        .map(|(a, b)| line(a, b))
+        .collect();
+    let count = 3;
+    let mut k = Kernel::default();
+    let refs: Vec<_> = rails.iter().take(count).collect();
+    let made = loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(1e-3)).unwrap();
+    assert_eq!(made.bounds.len(), count);
+    for (rail, bound) in refs.iter().zip(&made.bounds) {
+        assert!(*bound <= 1e-3);
+        assert!(sampled_off(&k, &made, rail, 50) <= 1e-3);
+    }
+}

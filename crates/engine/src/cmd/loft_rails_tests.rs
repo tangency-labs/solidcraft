@@ -558,3 +558,31 @@ fn a_loft_to_a_tilted_ellipse_along_two_rails_builds() {
     }
     assert!(measure(&s, "Solid").volume > 0.0);
 }
+
+#[test]
+fn different_piece_counts_and_arc_weights_with_three_rails() {
+    let mut s = Session::default();
+    for (name, z, bulge) in [("Lower", 0, 10), ("Upper", 20, 8)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [0, 10], "through": [bulge, bulge], "id": "bow"}));
+        let points = if z == 0 { json!([[0, 10], [-10, 0], [0, -10], [10, 0]]) } else { json!([[0, 10], [-5, 5], [-10, 0], [0, -10], [10, 0]]) };
+        run(&mut s, "sketch.line", json!({"points": points, "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"name": "Guides", "plane": "XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let ids: Vec<String> = [[10, 0], [0, 10], [0, -10]]
+        .iter()
+        .map(|[x, y]| run(&mut s, "sketch.spline3d", json!({"points": [[x, y, 0], [x, y, 20]]}))["curves"][0].as_str().unwrap().to_string())
+        .collect();
+    run(&mut s, "sketch.finish", json!({}));
+    let rails: Vec<_> = ids.iter().map(|id| json!({"sketch": "Guides", "curves": [id]})).collect();
+    run(
+        &mut s,
+        "solid.loft",
+        json!({"sections": [{"sketch": "Lower"}, {"sketch": "Upper"}], "operation": "new", "body_name": "Railed", "rails": rails}),
+    );
+    let m = measure(&s, "Railed");
+    assert!(m.volume > 4000.0);
+    assert!((m.bbox.min.z).abs() < 1e-6 && (m.bbox.max.z - 20.0).abs() < 1e-6);
+}
