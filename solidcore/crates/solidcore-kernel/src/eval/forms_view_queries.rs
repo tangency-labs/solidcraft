@@ -31,81 +31,8 @@ pub fn ring_angle(delta: Vec3, x: Vec3, y: Vec3) -> f64 {
     det::atan2(delta.dot(y), delta.dot(x))
 }
 
-/// A ray in the frame of a watertight triangle test: its dominant axis becomes z; x and
-/// y follow it cyclically, swapped to keep the frame right-handed when the ray runs towards −z.
-pub struct RayFrame {
-    o: Vec3,
-    kx: usize,
-    ky: usize,
-    kz: usize,
-    s: [f64; 3],
-}
-
-fn comp(v: Vec3, k: usize) -> f64 {
-    match k {
-        0 => v.x,
-        1 => v.y,
-        _ => v.z,
-    }
-}
-
-impl RayFrame {
-    /// `None` for a direction that is zero or not finite.
-    pub fn new(o: Vec3, dir: Vec3) -> Option<RayFrame> {
-        let a = [dir.x.abs(), dir.y.abs(), dir.z.abs()];
-        let kz = if a[0] >= a[1] && a[0] >= a[2] {
-            0
-        } else if a[1] >= a[2] {
-            1
-        } else {
-            2
-        };
-        let dz = comp(dir, kz);
-        if !(dz.is_finite() && dz != 0.0) {
-            return None;
-        }
-        let (mut kx, mut ky) = ((kz + 1) % 3, (kz + 2) % 3);
-        if dz < 0.0 {
-            std::mem::swap(&mut kx, &mut ky);
-        }
-        Some(RayFrame {
-            o,
-            kx,
-            ky,
-            kz,
-            s: [comp(dir, kx) / dz, comp(dir, ky) / dz, 1.0 / dz],
-        })
-    }
-
-    /// A vertex in the ray's frame: (x, y) across the ray, z scaled along it.
-    fn frame(&self, p: Vec3) -> (f64, f64, f64) {
-        let q = p - self.o;
-        let z = comp(q, self.kz);
-        (
-            comp(q, self.kx) - self.s[0] * z,
-            comp(q, self.ky) - self.s[1] * z,
-            self.s[2] * z,
-        )
-    }
-
-    /// The distance along the ray to triangle `[pa, pb, pc]` (`None`: missed, or not in front).
-    pub fn hit(&self, [pa, pb, pc]: [Vec3; 3]) -> Option<f64> {
-        let ((ax, ay, az), (bx, by, bz), (cx, cy, cz)) =
-            (self.frame(pa), self.frame(pb), self.frame(pc));
-        let u = cx * by - cy * bx;
-        let v = ax * cy - ay * cx;
-        let w = bx * ay - by * ax;
-        if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
-            return None;
-        }
-        let det = u + v + w;
-        if det == 0.0 {
-            return None;
-        }
-        let t = (u * az + v * bz + w * cz) / det;
-        (t.is_finite() && t > 1e-9).then_some(t)
-    }
-}
+/// The watertight ray-triangle frame moved to `cad_geom::ray_frame`; this path keeps it.
+pub use cad_geom::ray_frame::RayFrame;
 
 /// Column-major homogeneous projection and its screen rectangle.
 #[derive(Clone, Copy)]
