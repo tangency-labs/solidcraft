@@ -32,6 +32,7 @@ pub mod assemble;
 pub mod curves;
 #[cfg(feature = "solidcore")]
 pub mod developables;
+pub mod evaluate;
 #[cfg(feature = "solidcore")]
 pub mod dxf;
 #[cfg(feature = "solidcore")]
