@@ -338,10 +338,3 @@ pub fn body_with_history(finished: Finished, assembly: &Assembly, from: &Body, f
     Ok(crate::record::attach(body, &crate::record::counts(&[from]), faces, &edges))
 }
 
-/// Whether the face `face` of `b` has its natural normal out of the material.
-pub(crate) fn natural_out(b: &Brep, face: usize) -> Option<bool> {
-    b.shells.iter().find_map(|s| match s {
-        Shell::Faces { faces, .. } => faces.iter().find(|f| f.face as usize == face).map(|f| f.forward),
-        _ => None,
-    })
-}

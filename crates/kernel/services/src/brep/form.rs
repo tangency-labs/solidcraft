@@ -170,9 +170,9 @@ pub fn extent(label: &Surface, loops: &[Vec<(&Curve, [f64; 2], bool)>]) -> Optio
     (lo[0] < hi[0] && lo[1] < hi[1]).then_some([[lo[0], hi[0]], [lo[1], hi[1]]])
 }
 
-/// kernel-api's forms run on `cad-geom`'s vector maths; these pin it bit for bit to the
-/// application maths' `Vec3Geom` the forms were written on, so every form is the one built before
-/// the move.
+/// kernel-api's forms and `brep_values::surf_from` run on `cad-geom`'s vector maths (kernel-api's
+/// `vec_maths`); these pin it bit for bit to the application maths' `Vec3Geom` they were written
+/// on, so every form and surface is the one built before the move.
 #[cfg(test)]
 mod tests {
     use cad_values::Vec3;
@@ -212,6 +212,7 @@ mod tests {
             }
             for &b in vs.iter().step_by(7) {
                 assert!(same(cad_geom::vector::dot(a.into(), b.into()), a.dot(b)), "dot {a:?} {b:?}");
+                assert!(same(cad_geom::vector::length((a - b).into()), a.dist(b)), "dist {a:?} {b:?}");
                 let (o, m) = (Vec3::from(cad_geom::vector::cross(a.into(), b.into())), a.cross(b));
                 assert!([(o.x, m.x), (o.y, m.y), (o.z, m.z)].iter().all(|&(p, q)| same(p, q)), "cross {a:?} {b:?}");
             }

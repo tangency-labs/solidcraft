@@ -22,35 +22,9 @@
 //! re-exports it and keeps `extent`, the one part that needs the record's evaluators.
 
 use crate::record::brep::{Curve, Frame, Surface};
+use crate::vec_maths::VecMaths;
 use cad_values::Vec3;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, TAU};
-
-/// The vector maths these forms take, on `cad-geom`'s: the same operations, in the same order, as
-/// the application maths' `Vec3Geom` they were written on (`dot` and `len2` sum x, y, z in that
-/// order, `len` is the square root of that sum, `normalized` divides by it above `1e-9`), so every
-/// form is bit-identical to the one built before the move. A test in the kernel services pins the
-/// two together.
-trait VecMaths {
-    fn dot(self, o: Vec3) -> f64;
-    fn cross(self, o: Vec3) -> Vec3;
-    fn len(self) -> f64;
-    fn normalized(self) -> Option<Vec3>;
-}
-
-impl VecMaths for Vec3 {
-    fn dot(self, o: Vec3) -> f64 {
-        cad_geom::vector::dot(self.into(), o.into())
-    }
-    fn cross(self, o: Vec3) -> Vec3 {
-        cad_geom::vector::cross(self.into(), o.into()).into()
-    }
-    fn len(self) -> f64 {
-        cad_geom::vector::length(self.into())
-    }
-    fn normalized(self) -> Option<Vec3> {
-        cad_geom::UnitVec3::new(self).map(cad_geom::UnitVec3::vec)
-    }
-}
 
 /// Rounding room on an angle at a quarter's end.
 const SLACK: f64 = 1e-12;
