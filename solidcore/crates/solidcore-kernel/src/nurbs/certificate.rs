@@ -674,6 +674,16 @@ pub fn span_bound(
     Ok(worst)
 }
 
+/// The Bézier patches of `surf` that [`span_bound`] takes, decomposed once for every span a
+/// caller bounds on it ([`BezierPatches::of`]).
+///
+/// # Errors
+///
+/// Those of [`BezierPatches::of`].
+pub fn patches_of(k: &Kernel, surf: &Surface) -> Result<BezierPatches> {
+    BezierPatches::of(k, surf)
+}
+
 /// The surface's point nearest `q` that the certificate starts from, and its parameters: a
 /// node, not trusted (the bound holds whatever it is).
 ///
