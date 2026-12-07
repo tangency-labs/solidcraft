@@ -4,9 +4,9 @@ use crate::placement;
 use solidcore_ops::{label, pcurve, record_check as check};
 use solidcore_record::Vec3;
 use solidcore_record::brep::*;
-use solidcraft_geom::brep::{eval, form};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::Projections as _;
+use solidcraft_kernel_services::brep::{eval, form};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 fn segment(a: f64, b: f64) -> Curve2 {
