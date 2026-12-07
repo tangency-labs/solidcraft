@@ -2986,7 +2986,8 @@ impl SolveApp {
     pub(crate) fn repeat_refusal(&self) -> Option<String> {
         let (id, label) = self.last_command.as_ref()?;
         let spec = solidcraft_engine::find_command(id)?;
-        if workspace::starts_a_sketch(self, id) {
+        // On the ANNOTATE tab, Dimension dimensions the model: it needs no sketch.
+        if workspace::starts_a_sketch(self, id) || (id == "sketch.dimension" && model_gdt::dimensions_on_a_plane(self)) {
             return None;
         }
         // The refusal is compared, not the predicate: the 3D sketch tools give the same one.
