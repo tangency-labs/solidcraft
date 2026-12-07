@@ -924,9 +924,13 @@ fn rectangular_pattern_total_length_includes_seed_and_keeps_default_spacing() {
 fn rectangular_pattern_total_length_uses_directional_geometry_bounds() {
     let mut s = Session::default();
     run(&mut s, "solid.sphere", json!({"radius": 5, "body_name": "Ball"}));
-    run(&mut s, "solid.pattern.rectangular", json!({
-        "bodies": ["Ball"], "dir1": [3, 4, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm"
-    }));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({
+            "bodies": ["Ball"], "dir1": [3, 4, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm"
+        }),
+    );
     let solidcraft_doc::FeatureKind::Pattern { pattern, .. } = &s.doc.features.last().unwrap().kind else { panic!("no pattern") };
     let matrices = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), pattern).unwrap();
     assert_eq!(matrices.len(), 2);
@@ -941,10 +945,14 @@ fn rectangular_pattern_total_length_follows_parameters_and_both_directions() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
     run(&mut s, "solid.box", json!({"length": "width", "width": 10, "height": 10, "body_name": "Cube"}));
-    run(&mut s, "solid.pattern.rectangular", json!({
-        "bodies": ["Cube"], "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm",
-        "dir2": [0, 1, 0], "distance2": "count_total", "count2": 2, "extent2": "40 mm"
-    }));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({
+            "bodies": ["Cube"], "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm",
+            "dir2": [0, 1, 0], "distance2": "count_total", "count2": 2, "extent2": "40 mm"
+        }),
+    );
     let reach = |s: &mut Session| {
         let boxes = body_boxes(s);
         assert_eq!(boxes.len(), 6);

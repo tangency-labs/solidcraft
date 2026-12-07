@@ -4950,10 +4950,9 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
     let alignment = super::alignment_param(p, if k == "1" { "alignment" } else { "alignment2" }, cmd).unwrap_or_default();
     let distance = match p.get(key("distance").as_str()) {
         None | Some(Value::Null) => PatternDistance::default(),
-        Some(v) => v
-            .as_str()
-            .and_then(PatternDistance::from_word)
-            .ok_or_else(|| bad(cmd, format!("`{}` must be count_spacing, count_extent, spacing_extent, count_list or count_total", key("distance"))))?,
+        Some(v) => v.as_str().and_then(PatternDistance::from_word).ok_or_else(|| {
+            bad(cmd, format!("`{}` must be count_spacing, count_extent, spacing_extent, count_list or count_total", key("distance")))
+        })?,
     };
     let copy_at_end = match p.get(key("copy_at_end").as_str()) {
         None | Some(Value::Null) => false,

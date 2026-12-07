@@ -23051,9 +23051,8 @@ fn pattern_total_extent(
 ) -> Result<crate::PatternKind> {
     use crate::PatternDistance as D;
     let mut resolved = pattern.clone();
-    let crate::PatternKind::Rectangular {
-        dir1, dir2, distance1, distance2, extent1, extent2, count1, count2, spacing1, spacing2, ..
-    } = &mut resolved
+    let crate::PatternKind::Rectangular { dir1, dir2, distance1, distance2, extent1, extent2, count1, count2, spacing1, spacing2, .. } =
+        &mut resolved
     else {
         return Ok(resolved);
     };
@@ -23092,10 +23091,9 @@ fn pattern_total_extent(
     // Resolving Direction 1 must not complete an otherwise incomplete Direction 2.
     let mut unused_spacing: crate::Expr = "0 mm".into();
     let second_spacing = if *distance2 == D::CountTotal { spacing2.get_or_insert_with(|| "0 mm".into()) } else { &mut unused_spacing };
-    for (distance, extent, count, dir, spacing) in [
-        (distance1, extent1, Some(count1.as_str()), Some(*dir1), spacing1),
-        (distance2, extent2, count2.as_deref(), *dir2, second_spacing),
-    ] {
+    for (distance, extent, count, dir, spacing) in
+        [(distance1, extent1, Some(count1.as_str()), Some(*dir1), spacing1), (distance2, extent2, count2.as_deref(), *dir2, second_spacing)]
+    {
         if *distance != D::CountTotal {
             continue;
         }
@@ -23106,12 +23104,7 @@ fn pattern_total_extent(
         let [x, y] = solidcraft_kernel::affine::orthonormal_axes(dir.0.into(), [0.0, 1.0, 0.0]).map_err(invalid)?;
         let [z, _] = solidcraft_kernel::affine::frame_axes(y, x).map_err(invalid)?;
         // Columns are the query axes: this expresses a body in the direction's frame.
-        let query = [
-            [x[0], y[0], z[0], 0.0],
-            [x[1], y[1], z[1], 0.0],
-            [x[2], y[2], z[2], 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
+        let query = [[x[0], y[0], z[0], 0.0], [x[1], y[1], z[1], 0.0], [x[2], y[2], z[2], 0.0], [0.0, 0.0, 0.0, 1.0]];
         let mut bounds: Option<solidcraft_geom::Aabb3> = None;
         for (body, frame) in &seeds {
             let moved = kernel::transform_matrix(body, crate::mat_mul(&query, frame))?;

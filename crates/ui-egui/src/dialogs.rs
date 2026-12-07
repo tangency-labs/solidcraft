@@ -5553,13 +5553,8 @@ pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
     (PatternDistance::CountList, "ui.pattern_count_list"),
 ];
 
-pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] = [
-    PATTERN_DISTANCES[0],
-    PATTERN_DISTANCES[1],
-    (PatternDistance::CountTotal, "ui.pattern_count_total"),
-    PATTERN_DISTANCES[2],
-    PATTERN_DISTANCES[3],
-];
+pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
+    [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
 
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
