@@ -2286,8 +2286,10 @@ fn compact_refused_trim(
         return Ok(created);
     };
     let passes = |c: &BSplineCurve| -> Result<bool> {
-        Ok(ignored(c.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?
-            .unwrap_or(false))
+        Ok(
+            ignored(c.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?
+                .unwrap_or(false),
+        )
     };
     let domain = created.curve.natural_interval();
     let floor = COMPACT_SPAN_SHARE * (domain.max() - domain.min());
@@ -2297,12 +2299,14 @@ fn compact_refused_trim(
     // only a drop with a span under the floor is checked here: the refit changes nothing
     // else, and every other trim is left to the body check as before
     let (knots, _) = dense.knots(None)?;
-    if !knots.iter().zip(knots.iter().skip(1)).any(|(a, b)| b - a < floor) {
+    if !knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .any(|(a, b)| b - a < floor)
+    {
         return Ok(created);
     }
-    if ignored(dense.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?
-        .unwrap_or(true)
-    {
+    if ignored(dense.assert_valid_on(k, None, true, ObjectKey(0), Some(surface)))?.unwrap_or(true) {
         return Ok(created);
     }
     let members = [TraceMember::OnSurface(&created.curve, surface)];
@@ -7133,11 +7137,7 @@ mod tests {
             .map(|i| {
                 let g = (flat[i + 1] + flat[i + 2] + flat[i + 3]) / 3.0;
                 let s = (g - t0) / (t1 - t0);
-                Vec3::new(
-                    p0.x + s * (p1.x - p0.x),
-                    p0.y + s * (p1.y - p0.y),
-                    0.0,
-                )
+                Vec3::new(p0.x + s * (p1.x - p0.x), p0.y + s * (p1.y - p0.y), 0.0)
             })
             .collect();
         let mut dense = BSplineCurve::create_canonical(&CanonicalData {
@@ -7187,8 +7187,10 @@ mod tests {
             let t = t0 + (t1 - t0) * f64::from(i) / 100.0;
             let a = made.curve.evaluate_point(&k, t).unwrap();
             let s = (t - t0) / (t1 - t0);
-            let gap =
-                crate::math::det::hypot(a.x - (p0.x + s * (p1.x - p0.x)), a.y - (p0.y + s * (p1.y - p0.y)));
+            let gap = crate::math::det::hypot(
+                a.x - (p0.x + s * (p1.x - p0.x)),
+                a.y - (p0.y + s * (p1.y - p0.y)),
+            );
             assert!(gap <= made.max_dist_to_surf + 1e-12, "at {t}: {gap:e}");
         }
         // the box's own trim passes the check and is kept to the bit
