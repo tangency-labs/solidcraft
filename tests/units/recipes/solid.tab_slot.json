@@ -17,9 +17,9 @@
       }
     },
     "field": ".bit_diameter",
-    "note": "reads the radius of the first relief's cylinder face in Bottom (model.faces index 6) = bit_diameter / 2",
+    "note": "reads the radius of the first cylinder face in Bottom, by kind rather than index (the boolean's face order shifts with the value): every relief cylinder has radius bit_diameter / 2",
     "read": {
-      "path": "faces.6.cylinder.radius",
+      "path": "faces.[surface_type=cylinder].cylinder.radius",
       "query": {
         "command": "model.faces",
         "params": {
@@ -28,8 +28,13 @@
       }
     },
     "recorded": {
-      "skip": "a run with units failed: 1.905",
-      "unit": 1.905
+      "number": "design",
+      "reads": {
+        "number": 1.905,
+        "text": 1.905,
+        "unit": 1.905
+      },
+      "text": "design"
     },
     "setup": [
       {

@@ -1,4 +1,4 @@
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::measure;
 use solidcraft_sketch::{ConstraintKind, Sketch};
@@ -3437,6 +3437,39 @@ fn empty_boolean_targets_without_overlap_keep_plain_message() {
     }
 }
 
+/// #27041: each step of a timeline keeps its own list of bodies for as long as the timeline is
+/// kept. A step that adds a body to the list it starts from (cloned at its exact length) grows
+/// it, and a growing list doubles, so 800 separate boxes kept room for up to twice their bodies
+/// at every step: about 280 MB. Every kept step's lists are exactly as long as they need to be.
+#[test]
+fn every_step_keeps_its_bodies_in_a_list_of_their_exact_size() {
+    let mut doc = Document::new("Boxes");
+    for i in 0..40 {
+        cube(&mut doc, Vec3::new(f64::from(i) * 30.0, 0.0, 0.0), [20.0; 3], Operation::NewBody);
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert_eq!(m.state().bodies.len(), 40);
+    for (i, r) in m.results.iter().enumerate() {
+        assert!(r.error.is_none(), "step {i}: {:?}", r.error);
+        assert_eq!(r.state.bodies.len(), i + 1);
+        assert_eq!(r.state.bodies.capacity(), r.state.bodies.len(), "step {i}");
+    }
+}
+
+/// #27041: every step keeps its own copy of every body, so a body's frame is kept behind one
+/// pointer, the identity behind none, not inline (two 4x4 matrices were 264 bytes of each body).
+/// It reads back as the matrix it was given, the identity as the identity.
+#[test]
+fn a_body_keeps_its_frame_behind_one_pointer() {
+    let turn = crate::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.5);
+    assert_eq!(*crate::SharedMat::new(turn), turn);
+    assert_eq!(*crate::SharedMat::from(crate::IDENTITY), crate::IDENTITY);
+    assert_eq!(crate::SharedMat::new(crate::IDENTITY), crate::SharedMat::IDENTITY);
+    assert_eq!(*crate::SharedMat::default(), crate::IDENTITY);
+    assert_eq!(std::mem::size_of::<crate::SharedMat>(), std::mem::size_of::<usize>());
+}
+
 /// A box of `size` at `corner`, made with `operation`.
 fn cube(doc: &mut Document, corner: Vec3, size: [f64; 3], operation: Operation) -> u64 {
     let [length, width, height] = size.map(|x| Expr::new(x.to_string()));
@@ -4357,8 +4390,8 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
         Vec2::new(-4., 3.),
     ];
     let source = solidcraft_kernel::extrude_planar_regions(
-        &solidcore_record::Plane::XY,
-        &[solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&outline), holes: vec![] }],
+        &cad_values::Plane::XY,
+        &[cad_values::Region2 { outer: cad_values::Loop2::polygon(&outline), holes: vec![] }],
         0.,
         5.,
     )
@@ -4408,7 +4441,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
         })
         .unwrap();
     let solidcraft_kernel::FaceSurface::Plane { normal, .. } = spot.surface.unwrap() else { panic!("planar wall") };
-    let plane = solidcore_record::Plane::from_normal(spot.point, normal.vec()).unwrap();
+    let plane = cad_values::Plane::from_normal(spot.point, normal.vec()).unwrap();
     let sketch = doc
         .add_feature(
             FeatureKind::Sketch {

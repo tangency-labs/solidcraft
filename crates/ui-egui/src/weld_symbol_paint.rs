@@ -7,8 +7,8 @@
 //!
 //! This app-layer adapter uses geom::weld::Drawing. Shared viewport-egui/ui-kit cannot depend
 //! on geom (L0), and geom cannot depend on egui; the overlay's app host calls this module.
+use cad_values::Seg2;
 use egui::{Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2};
-use solidcore_record::Seg2;
 use solidcraft_engine::geom::{
     Seg2Geom,
     paper::{Dashes, Item},

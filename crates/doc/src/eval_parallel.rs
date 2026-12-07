@@ -692,7 +692,7 @@ fn stamp_local(
 mod tests {
     use super::*;
     use crate::{BodyName, Model, Operation, Position, ThreadInfo};
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     type BodySnap = (String, u64, u64, usize, u64, u64, Vec<String>);
     type ResultSnap = (u64, Option<String>, Option<String>, bool);
