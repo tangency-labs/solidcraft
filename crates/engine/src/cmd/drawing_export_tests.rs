@@ -2585,7 +2585,8 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     let (entities, _) = dxf_entities(&dxf);
     let kinds: BTreeSet<&str> = entities.iter().map(|(kind, ..)| kind.as_str()).collect();
     assert!(["TEXT", "MTEXT", "HATCH"].iter().all(|kind| !kinds.contains(kind)), "a DXF's words are its runs' outlines: {kinds:?}");
-    let pdf = exported(&mut s, json!({"sheet": sheet, "format": "pdf"}));
+    // Unstamped: a PDF is stamped with the design's metadata unless asked not to, which the scene doesn't hold.
+    let pdf = exported(&mut s, json!({"sheet": sheet, "format": "pdf", "stamp": false}));
     let none: [&dyn Pictures; 1] = [&NoPictures];
     let options = PdfOptions { title: Some(d.name.clone()), ..PdfOptions::default() };
     let pictures = PdfPictures { pages: &none, dpi: DEFAULT_DPI };
