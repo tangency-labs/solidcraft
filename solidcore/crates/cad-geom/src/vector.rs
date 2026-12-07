@@ -126,3 +126,10 @@ pub fn length_and_unit(v: [f64; 3]) -> Option<(f64, [f64; 3])> {
         unit_of_nonzero(scaled, len_sq),
     ))
 }
+
+/// The length, `sqrt` of [`length_squared`] (no scaling: see [`length_and_unit`] for that).
+#[must_use]
+#[inline]
+pub fn length(v: [f64; 3]) -> f64 {
+    non_negative_sqrt(length_squared(v))
+}

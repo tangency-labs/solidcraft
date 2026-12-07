@@ -210,3 +210,132 @@ pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Option<[[f64; 3]; 2]> {
     let (_, x) = vector::length_and_unit(vector::cross(y, d))?;
     Some([x, vector::cross(d, x)])
 }
+
+/// The corners of a parallelogram on a plane (a picture pinned to points of a sketch): its bottom
+/// edge from `bl` to `br`; its top-left corner `top_left` when it may stretch, else `aspect`
+/// (height over width) times the bottom edge's length from `bl`, square to the edge and on its
+/// left looking down the unit `normal`. Bottom-left, bottom-right, top-right, top-left; `None`
+/// when they give no area (an edge not finite or under a nanometre, or the edges within a
+/// microradian of one line).
+#[must_use]
+pub fn rect_of_aspect(
+    bl: [f64; 3],
+    br: [f64; 3],
+    top_left: Option<[f64; 3]>,
+    normal: [f64; 3],
+    aspect: f64,
+) -> Option<[[f64; 3]; 4]> {
+    let along = vector::sub(br, bl);
+    let up = match top_left {
+        Some(tl) => vector::sub(tl, bl),
+        None => vector::scaled(vector::cross(normal, along), aspect),
+    };
+    let (width, height) = (vector::length(along), vector::length(up));
+    let ok = width > 1e-9
+        && height > 1e-9
+        && width.is_finite()
+        && height.is_finite()
+        && vector::length(vector::cross(along, up)) > 1e-6 * width * height;
+    if !ok {
+        return None;
+    }
+    Some([bl, br, vector::add(br, up), vector::add(bl, up)])
+}
+
+/// How a rectangle `aspect` times as high as wide fits a frame pinned at `bl`, `br` and `tl`: its
+/// width, and whether `tl` lies off the rectangle's own top-left corner by more than a millionth
+/// of (1 + its larger side). `None` when the frame gives no area ([`rect_of_aspect`]).
+#[must_use]
+pub fn fit_aspect(bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)> {
+    let (along, up) = (vector::sub(br, bl), vector::sub(tl, bl));
+    let normal = vector::unit(vector::cross(along, up))?;
+    rect_of_aspect(bl, br, Some(tl), normal, aspect)?;
+    let width = vector::length(along);
+    let height = width * aspect;
+    let own = vector::add(bl, vector::scaled(vector::cross(normal, along), aspect));
+    let stretched = vector::length(vector::sub(tl, own)) > 1e-6 * (1.0 + width.max(height));
+    Some((width, stretched))
+}
+
+/// A quad lifted off its own plane on both sides (a decal drawn just off its face): `corners`
+/// bottom-left, bottom-right, top-right, top-left. Its unit normal (bottom edge × left edge), the
+/// corners moved `lift` along it and `lift` against it; `None` for numbers that are not finite or
+/// edges that give no normal.
+#[must_use]
+pub fn offset_quad(
+    corners: [[f64; 3]; 4],
+    lift: f64,
+) -> Option<([f64; 3], [[f64; 3]; 4], [[f64; 3]; 4])> {
+    if !(corners.iter().all(|p| finite3(*p)) && lift.is_finite()) {
+        return None;
+    }
+    let [bl, br, _, tl] = corners;
+    let normal = vector::unit(vector::cross(vector::sub(br, bl), vector::sub(tl, bl)))?;
+    let off = vector::scaled(normal, lift);
+    Some((
+        normal,
+        corners.map(|p| vector::add(p, off)),
+        corners.map(|p| vector::sub(p, off)),
+    ))
+}
+
+/// `corner + s u + t v`: a point of the parallelogram on `u` and `v` at texture coordinates.
+#[must_use]
+pub fn parallelogram_point(corner: [f64; 3], u: [f64; 3], v: [f64; 3], s: f64, t: f64) -> [f64; 3] {
+    vector::add(
+        vector::add(corner, vector::scaled(u, s)),
+        vector::scaled(v, t),
+    )
+}
+
+/// The sine of the angle to a plane's normal below which [`plane_onto_line`] takes a line as
+/// square to the plane.
+pub const PLANE_ONTO_LINE_SQUARE_SIN: f64 = 1e-6;
+
+/// The plane through `origin` with unit square axes `x`, `y`, brought onto the line through `at`
+/// along the unit `dir`: tilted by the least turn that makes it parallel to the line, then moved
+/// along its normal to hold it. The new origin and axes; `None` for numbers that are not finite or
+/// a line within [`PLANE_ONTO_LINE_SQUARE_SIN`] of the normal.
+#[must_use]
+pub fn plane_onto_line(
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    at: [f64; 3],
+    dir: [f64; 3],
+) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    if ![origin, x, y, at, dir].into_iter().all(finite3) {
+        return None;
+    }
+    let n = vector::cross(x, y);
+    let along = vector::sub(n, vector::scaled(dir, vector::dot(dir, n)));
+    if vector::length(along) <= PLANE_ONTO_LINE_SQUARE_SIN {
+        return None;
+    }
+    let to = vector::unit(along)?;
+    let k = vector::cross(n, to);
+    let (sin, cos) = (vector::length(k), vector::dot(n, to));
+    let (x, y) = match vector::unit(k) {
+        Some(k) if sin > 1e-12 => {
+            let tilt = |v: [f64; 3]| {
+                vector::add(
+                    vector::add(
+                        vector::scaled(v, cos),
+                        vector::scaled(vector::cross(k, v), sin),
+                    ),
+                    vector::scaled(k, vector::dot(k, v) * (1.0 - cos)),
+                )
+            };
+            (tilt(x), tilt(y))
+        }
+        _ => (x, y),
+    };
+    Some((
+        vector::sub(
+            origin,
+            vector::scaled(to, vector::dot(to, vector::sub(origin, at))),
+        ),
+        x,
+        y,
+    ))
+}

@@ -741,7 +741,7 @@ fn finite3(v: Vec3) -> bool {
 /// The sine of the angle to a plane's normal below which [`plane_onto_line`] takes a line as
 /// square to the plane: nearer than that, which way the plane tilts would come from rounding in
 /// the line's direction.
-pub const PLANE_ONTO_LINE_SQUARE_SIN: f64 = 1e-6;
+pub const PLANE_ONTO_LINE_SQUARE_SIN: f64 = cad_geom::affine::PLANE_ONTO_LINE_SQUARE_SIN;
 
 /// Not upstream: the plane through `origin` with the unit, square axes `x` and `y` brought onto
 /// the line through `at` along the unit direction `dir`, as a plane at an angle through an axis
@@ -758,25 +758,18 @@ pub fn plane_onto_line(
     at: Point3,
     dir: Vec3,
 ) -> Option<(Point3, Vec3, Vec3)> {
-    if ![origin, x, y, at, dir].into_iter().all(finite3) {
-        return None;
-    }
-    let n = x.cross(y);
-    let along = n - dir * dir.dot(n);
-    if along.length() <= PLANE_ONTO_LINE_SQUARE_SIN {
-        return None;
-    }
-    let to = along.unitize().ok()?;
-    let k = n.cross(to);
-    let (sin, cos) = (k.length(), n.dot(to));
-    let (x, y) = match k.unitize() {
-        Ok(k) if sin > 1e-12 => {
-            let tilt = |v: Vec3| v * cos + k.cross(v) * sin + k * (k.dot(v) * (1.0 - cos));
-            (tilt(x), tilt(y))
-        }
-        _ => (x, y),
-    };
-    Some((origin - to * to.dot(origin - at), x, y))
+    let (o, x, y) = cad_geom::affine::plane_onto_line(
+        origin.to_array(),
+        x.to_array(),
+        y.to_array(),
+        at.to_array(),
+        dir.to_array(),
+    )?;
+    Some((
+        Vec3::from_array(o),
+        Vec3::from_array(x),
+        Vec3::from_array(y),
+    ))
 }
 
 /// Not upstream: the corners of a parallelogram on a plane, such as a reference image pinned to
@@ -794,21 +787,14 @@ pub fn rect_of_aspect(
     normal: Vec3,
     aspect: f64,
 ) -> Option<[Point3; 4]> {
-    let along = br - bl;
-    let up = match top_left {
-        Some(tl) => tl - bl,
-        None => normal.cross(along) * aspect,
-    };
-    let (width, height) = (along.length(), up.length());
-    let ok = width > 1e-9
-        && height > 1e-9
-        && width.is_finite()
-        && height.is_finite()
-        && along.cross(up).length() > 1e-6 * width * height;
-    if !ok {
-        return None;
-    }
-    Some([bl, br, br + up, bl + up])
+    cad_geom::affine::rect_of_aspect(
+        bl.to_array(),
+        br.to_array(),
+        top_left.map(Vec3::to_array),
+        normal.to_array(),
+        aspect,
+    )
+    .map(|c| c.map(Vec3::from_array))
 }
 
 /// Not upstream: the opposite corner of an axis-aligned rectangle, from its anchor and cursor.
@@ -819,69 +805,14 @@ pub fn rect_of_aspect(
 /// Returns `None` for non-finite numbers, non-positive sizes, overflow or a collapsed square.
 #[must_use]
 pub fn rectangle_corner(
-    [ax, ay]: [f64; 2],
-    [hx, hy]: [f64; 2],
+    a: [f64; 2],
+    h: [f64; 2],
     centered: bool,
     square: bool,
     width: Option<f64>,
     height: Option<f64>,
 ) -> Option<[f64; 2]> {
-    if ![ax, ay, hx, hy].iter().all(|v| v.is_finite())
-        || !width
-            .into_iter()
-            .chain(height)
-            .all(|v| v.is_finite() && v > 0.0)
-    {
-        return None;
-    }
-    let (dx, dy) = (hx - ax, hy - ay);
-    if !(dx.is_finite() && dy.is_finite()) {
-        return None;
-    }
-    let scale = if centered { 0.5 } else { 1.0 };
-    let (mut x, mut y) = (
-        width.map_or_else(|| dx.abs(), |w| w * scale),
-        height.map_or_else(|| dy.abs(), |h| h * scale),
-    );
-    if square && !(width.is_some() && height.is_some()) {
-        let side = width.or(height).map_or_else(|| x.max(y), |s| s * scale);
-        (x, y) = (side, side);
-    }
-    let corner = [
-        ax + if dx < 0.0 { -x } else { x },
-        ay + if dy < 0.0 { -y } else { y },
-    ];
-    let [cx, cy] = corner;
-    (corner.iter().all(|v| v.is_finite()) && (!square || (cx != ax && cy != ay))).then_some(corner)
-}
-
-struct RectangleFrame {
-    edge: [f64; 2],
-    cursor: [f64; 2],
-    normal: [f64; 2],
-    length: f64,
-    height: f64,
-}
-
-fn rectangle_frame(a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<RectangleFrame> {
-    if !a.iter().chain(&b).chain(&h).all(|v| v.is_finite()) {
-        return None;
-    }
-    let ([ax, ay], [bx, by], [hx, hy]) = (a, b, h);
-    let (dx, dy, vx, vy) = (bx - ax, by - ay, hx - ax, hy - ay);
-    let length = det::hypot(dx, dy);
-    if !(length.is_finite() && length > 0.0 && vx.is_finite() && vy.is_finite()) {
-        return None;
-    }
-    let (nx, ny) = (-dy / length, dx / length);
-    let height = nx * vx + ny * vy;
-    height.is_finite().then_some(RectangleFrame {
-        edge: [dx, dy],
-        cursor: [vx, vy],
-        normal: [nx, ny],
-        length,
-        height,
-    })
+    cad_geom::planar::rectangle_corner(a, h, centered, square, width, height)
 }
 
 /// Not upstream: a three-point rectangle's base length and signed perpendicular cursor height.
@@ -893,7 +824,7 @@ pub fn rectangle_three_point_dimensions(
     b: [f64; 2],
     h: [f64; 2],
 ) -> Option<(f64, f64)> {
-    rectangle_frame(a, b, h).map(|frame| (frame.length, frame.height))
+    cad_geom::planar::rectangle_three_point_dimensions(a, b, h)
 }
 
 /// Not upstream: the rectangle on the edge from `a` to `b`, with the cursor `h` choosing its
@@ -912,33 +843,7 @@ pub fn rectangle_three_point(
     h: [f64; 2],
     square: bool,
 ) -> Option<[[f64; 2]; 4]> {
-    let RectangleFrame {
-        edge: [dx, dy],
-        cursor: [vx, vy],
-        normal: [nx, ny],
-        height,
-        ..
-    } = rectangle_frame(a, b, h)?;
-    let ([ax, ay], [bx, by]) = (a, b);
-    // For a square the unnormalised quarter turn is exact when the base coordinates are exact.
-    let (ox, oy) = if square {
-        let sign = if crate::geom::expansion::diff_products_sign(dx, vy, dy, vx)? < 0 {
-            -1.0
-        } else {
-            1.0
-        };
-        (-dy * sign, dx * sign)
-    } else {
-        if height == 0.0 {
-            return None;
-        }
-        (nx * height, ny * height)
-    };
-    let far_b = [bx + ox, by + oy];
-    let far_a = [ax + ox, ay + oy];
-    let corners = [a, b, far_b, far_a];
-    (corners.iter().flatten().all(|v| v.is_finite()) && far_b != b && far_a != a && far_b != far_a)
-        .then_some(corners)
+    cad_geom::planar::rectangle_three_point(a, b, h, square)
 }
 
 /// Not upstream: how a rectangle `aspect` (height over width) times as high as wide fits a frame
@@ -948,14 +853,7 @@ pub fn rectangle_three_point(
 /// no area, as [`rect_of_aspect`] refuses it.
 #[must_use]
 pub fn fit_aspect(bl: Point3, br: Point3, tl: Point3, aspect: f64) -> Option<(f64, bool)> {
-    let (along, up) = (br - bl, tl - bl);
-    let normal = along.cross(up).unitize().ok()?;
-    rect_of_aspect(bl, br, Some(tl), normal, aspect)?;
-    let width = along.length();
-    let height = width * aspect;
-    let own = bl + normal.cross(along) * aspect;
-    let stretched = (tl - own).length() > 1e-6 * (1.0 + width.max(height));
-    Some((width, stretched))
+    cad_geom::affine::fit_aspect(bl.to_array(), br.to_array(), tl.to_array(), aspect)
 }
 
 /// Not upstream: a quad offset from its own plane on both sides, such as a decal drawn just off
@@ -965,13 +863,12 @@ pub fn fit_aspect(bl: Point3, br: Point3, tl: Point3, aspect: f64) -> Option<(f6
 /// against it; `None` for a coordinate or lift not finite, or corners whose edges give no normal.
 #[must_use]
 pub fn offset_quad(corners: [Point3; 4], lift: f64) -> Option<(Vec3, [Point3; 4], [Point3; 4])> {
-    if !(corners.iter().all(|p| finite3(*p)) && lift.is_finite()) {
-        return None;
-    }
-    let [bl, br, _, tl] = corners;
-    let normal = (br - bl).cross(tl - bl).unitize().ok()?;
-    let off = normal * lift;
-    Some((normal, corners.map(|p| p + off), corners.map(|p| p - off)))
+    let (n, front, back) = cad_geom::affine::offset_quad(corners.map(Vec3::to_array), lift)?;
+    Some((
+        Vec3::from_array(n),
+        front.map(Vec3::from_array),
+        back.map(Vec3::from_array),
+    ))
 }
 
 /// Not upstream: the point `s` along the edge `u` and `t` along the edge `v` of the
@@ -979,7 +876,13 @@ pub fn offset_quad(corners: [Point3; 4], lift: f64) -> Option<(Vec3, [Point3; 4]
 /// coordinates place a point on the quad it is drawn on.
 #[must_use]
 pub fn parallelogram_point(corner: Point3, u: Vec3, v: Vec3, s: f64, t: f64) -> Point3 {
-    corner + u * s + v * t
+    Vec3::from_array(cad_geom::affine::parallelogram_point(
+        corner.to_array(),
+        u.to_array(),
+        v.to_array(),
+        s,
+        t,
+    ))
 }
 
 /// Not upstream: the most turns [`nearest_in_plane`] takes to slide a surface's point back onto
@@ -3456,6 +3359,365 @@ mod cad_geom_pins {
                 fa(Transform::frame_axes(v(a), v(b))),
                 fa(before::frame_axes(v(a), v(b))),
                 "{a:?} {b:?}"
+            );
+        }
+    }
+
+    /// Slice 3's kernel code from before it called cad-geom, verbatim.
+    #[allow(clippy::all, clippy::pedantic)]
+    mod before3 {
+        use crate::math::finite3;
+        use crate::math::{Point3, Vec3};
+
+        pub fn diff_products_sign(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<i32> {
+            fn product_key(a: f64, b: f64) -> (i32, (i32, u128)) {
+                let (sa, ea) = significand_exponent(a);
+                let (sb, eb) = significand_exponent(b);
+                let product = u128::from(sa) * u128::from(sb);
+                if product == 0 {
+                    return (0, (0, 0));
+                }
+                let sign = if a.is_sign_negative() == b.is_sign_negative() {
+                    1
+                } else {
+                    -1
+                };
+                // Nonzero u128 has 0..=127 leading zeros, so the shift cannot overflow.
+                let shift = product.leading_zeros();
+                (sign, (ea + eb + 127 - shift as i32, product << shift))
+            }
+
+            if ![a1, b1, a2, b2].into_iter().all(f64::is_finite) {
+                return None;
+            }
+
+            let (s1, p1) = product_key(a1, b1);
+            let (s2, p2) = product_key(a2, b2);
+            Some(match s1.cmp(&s2) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Equal => match p1.cmp(&p2) {
+                    std::cmp::Ordering::Less => -s1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => s1,
+                },
+            })
+        }
+
+        fn significand_exponent(value: f64) -> (u64, i32) {
+            let bits = value.to_bits();
+            let fraction = bits & ((1_u64 << 52) - 1);
+            let exponent = ((bits >> 52) & 0x7ff) as i32;
+            if exponent == 0 {
+                (fraction, -1074)
+            } else {
+                (fraction | (1_u64 << 52), exponent - 1075)
+            }
+        }
+
+        struct RectangleFrame {
+            edge: [f64; 2],
+            cursor: [f64; 2],
+            normal: [f64; 2],
+            length: f64,
+            height: f64,
+        }
+
+        fn rectangle_frame(a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<RectangleFrame> {
+            if !a.iter().chain(&b).chain(&h).all(|v| v.is_finite()) {
+                return None;
+            }
+            let ([ax, ay], [bx, by], [hx, hy]) = (a, b, h);
+            let (dx, dy, vx, vy) = (bx - ax, by - ay, hx - ax, hy - ay);
+            let length = crate::math::det::hypot(dx, dy);
+            if !(length.is_finite() && length > 0.0 && vx.is_finite() && vy.is_finite()) {
+                return None;
+            }
+            let (nx, ny) = (-dy / length, dx / length);
+            let height = nx * vx + ny * vy;
+            height.is_finite().then_some(RectangleFrame {
+                edge: [dx, dy],
+                cursor: [vx, vy],
+                normal: [nx, ny],
+                length,
+                height,
+            })
+        }
+
+        pub fn plane_onto_line(
+            origin: Point3,
+            x: Vec3,
+            y: Vec3,
+            at: Point3,
+            dir: Vec3,
+        ) -> Option<(Point3, Vec3, Vec3)> {
+            if ![origin, x, y, at, dir].into_iter().all(finite3) {
+                return None;
+            }
+            let n = x.cross(y);
+            let along = n - dir * dir.dot(n);
+            if along.length() <= 1e-6 {
+                return None;
+            }
+            let to = along.unitize().ok()?;
+            let k = n.cross(to);
+            let (sin, cos) = (k.length(), n.dot(to));
+            let (x, y) = match k.unitize() {
+                Ok(k) if sin > 1e-12 => {
+                    let tilt = |v: Vec3| v * cos + k.cross(v) * sin + k * (k.dot(v) * (1.0 - cos));
+                    (tilt(x), tilt(y))
+                }
+                _ => (x, y),
+            };
+            Some((origin - to * to.dot(origin - at), x, y))
+        }
+
+        pub fn rect_of_aspect(
+            bl: Point3,
+            br: Point3,
+            top_left: Option<Point3>,
+            normal: Vec3,
+            aspect: f64,
+        ) -> Option<[Point3; 4]> {
+            let along = br - bl;
+            let up = match top_left {
+                Some(tl) => tl - bl,
+                None => normal.cross(along) * aspect,
+            };
+            let (width, height) = (along.length(), up.length());
+            let ok = width > 1e-9
+                && height > 1e-9
+                && width.is_finite()
+                && height.is_finite()
+                && along.cross(up).length() > 1e-6 * width * height;
+            if !ok {
+                return None;
+            }
+            Some([bl, br, br + up, bl + up])
+        }
+
+        pub fn rectangle_corner(
+            [ax, ay]: [f64; 2],
+            [hx, hy]: [f64; 2],
+            centered: bool,
+            square: bool,
+            width: Option<f64>,
+            height: Option<f64>,
+        ) -> Option<[f64; 2]> {
+            if ![ax, ay, hx, hy].iter().all(|v| v.is_finite())
+                || !width
+                    .into_iter()
+                    .chain(height)
+                    .all(|v| v.is_finite() && v > 0.0)
+            {
+                return None;
+            }
+            let (dx, dy) = (hx - ax, hy - ay);
+            if !(dx.is_finite() && dy.is_finite()) {
+                return None;
+            }
+            let scale = if centered { 0.5 } else { 1.0 };
+            let (mut x, mut y) = (
+                width.map_or_else(|| dx.abs(), |w| w * scale),
+                height.map_or_else(|| dy.abs(), |h| h * scale),
+            );
+            if square && !(width.is_some() && height.is_some()) {
+                let side = width.or(height).map_or_else(|| x.max(y), |s| s * scale);
+                (x, y) = (side, side);
+            }
+            let corner = [
+                ax + if dx < 0.0 { -x } else { x },
+                ay + if dy < 0.0 { -y } else { y },
+            ];
+            let [cx, cy] = corner;
+            (corner.iter().all(|v| v.is_finite()) && (!square || (cx != ax && cy != ay)))
+                .then_some(corner)
+        }
+
+        pub fn rectangle_three_point_dimensions(
+            a: [f64; 2],
+            b: [f64; 2],
+            h: [f64; 2],
+        ) -> Option<(f64, f64)> {
+            rectangle_frame(a, b, h).map(|frame| (frame.length, frame.height))
+        }
+
+        pub fn rectangle_three_point(
+            a: [f64; 2],
+            b: [f64; 2],
+            h: [f64; 2],
+            square: bool,
+        ) -> Option<[[f64; 2]; 4]> {
+            let RectangleFrame {
+                edge: [dx, dy],
+                cursor: [vx, vy],
+                normal: [nx, ny],
+                height,
+                ..
+            } = rectangle_frame(a, b, h)?;
+            let ([ax, ay], [bx, by]) = (a, b);
+            // For a square the unnormalised quarter turn is exact when the base coordinates are exact.
+            let (ox, oy) = if square {
+                let sign = if diff_products_sign(dx, vy, dy, vx)? < 0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                (-dy * sign, dx * sign)
+            } else {
+                if height == 0.0 {
+                    return None;
+                }
+                (nx * height, ny * height)
+            };
+            let far_b = [bx + ox, by + oy];
+            let far_a = [ax + ox, ay + oy];
+            let corners = [a, b, far_b, far_a];
+            (corners.iter().flatten().all(|v| v.is_finite())
+                && far_b != b
+                && far_a != a
+                && far_b != far_a)
+                .then_some(corners)
+        }
+
+        pub fn fit_aspect(bl: Point3, br: Point3, tl: Point3, aspect: f64) -> Option<(f64, bool)> {
+            let (along, up) = (br - bl, tl - bl);
+            let normal = along.cross(up).unitize().ok()?;
+            rect_of_aspect(bl, br, Some(tl), normal, aspect)?;
+            let width = along.length();
+            let height = width * aspect;
+            let own = bl + normal.cross(along) * aspect;
+            let stretched = (tl - own).length() > 1e-6 * (1.0 + width.max(height));
+            Some((width, stretched))
+        }
+
+        pub fn offset_quad(
+            corners: [Point3; 4],
+            lift: f64,
+        ) -> Option<(Vec3, [Point3; 4], [Point3; 4])> {
+            if !(corners.iter().all(|p| finite3(*p)) && lift.is_finite()) {
+                return None;
+            }
+            let [bl, br, _, tl] = corners;
+            let normal = (br - bl).cross(tl - bl).unitize().ok()?;
+            let off = normal * lift;
+            Some((normal, corners.map(|p| p + off), corners.map(|p| p - off)))
+        }
+
+        pub fn parallelogram_point(corner: Point3, u: Vec3, v: Vec3, s: f64, t: f64) -> Point3 {
+            corner + u * s + v * t
+        }
+    }
+
+    /// Slice 3: rectangles, pinned pictures, decals and planes onto lines, against the kernel's
+    /// code; and the exact sign of a difference of products.
+    #[test]
+    fn cad_geom_rectangles_and_planes_are_bit_identical_to_the_kernels() {
+        let mut g = Gen(0x0003_CAD6);
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let b3 = |p: [f64; 3]| bits3(p);
+        let b2 = |p: [f64; 2]| p.map(Canon::canon);
+        for _ in 0..N {
+            let (a, b, c, d, e) = (g.v(), g.v(), g.v(), g.v(), g.v());
+            let (s, t, w) = (g.f(), g.f(), g.f());
+            let (p2, q2, r2) = ([a[0], a[1]], [b[0], b[1]], [c[0], c[1]]);
+            assert_eq!(
+                cad_geom::exact::diff_products_sign(s, t, w, a[0]),
+                before3::diff_products_sign(s, t, w, a[0])
+            );
+            assert_eq!(
+                cad_geom::exact::significand_exponent(s),
+                before3::significand_exponent(s)
+            );
+            let flags = g.next();
+            let (centered, square) = (flags & 1 == 1, flags & 2 == 2);
+            let (wid, hei) = (
+                if flags & 4 == 4 { Some(t) } else { None },
+                if flags & 8 == 8 { Some(w) } else { None },
+            );
+            assert_eq!(
+                cad_geom::planar::rectangle_corner(p2, q2, centered, square, wid, hei).map(b2),
+                before3::rectangle_corner(p2, q2, centered, square, wid, hei).map(b2)
+            );
+            assert_eq!(
+                cad_geom::planar::rectangle_three_point_dimensions(p2, q2, r2)
+                    .map(|(l, h)| (l.canon(), h.canon())),
+                before3::rectangle_three_point_dimensions(p2, q2, r2)
+                    .map(|(l, h)| (l.canon(), h.canon()))
+            );
+            assert_eq!(
+                cad_geom::planar::rectangle_three_point(p2, q2, r2, square).map(|c| c.map(b2)),
+                before3::rectangle_three_point(p2, q2, r2, square).map(|c| c.map(b2))
+            );
+            let tl = if flags & 16 == 16 { Some(c) } else { None };
+            assert_eq!(
+                cad_geom::affine::rect_of_aspect(a, b, tl, d, s).map(|c| c.map(b3)),
+                before3::rect_of_aspect(v(a), v(b), tl.map(v), v(d), s)
+                    .map(|c| c.map(|p| b3(p.to_array())))
+            );
+            assert_eq!(
+                cad_geom::affine::fit_aspect(a, b, c, s).map(|(x, y)| (x.canon(), y)),
+                before3::fit_aspect(v(a), v(b), v(c), s).map(|(x, y)| (x.canon(), y))
+            );
+            let quad = [a, b, c, d];
+            assert_eq!(
+                cad_geom::affine::offset_quad(quad, s).map(|(n, f, k)| (
+                    b3(n),
+                    f.map(b3),
+                    k.map(b3)
+                )),
+                before3::offset_quad(quad.map(v), s).map(|(n, f, k)| (
+                    b3(n.to_array()),
+                    f.map(|p| b3(p.to_array())),
+                    k.map(|p| b3(p.to_array()))
+                ))
+            );
+            assert_eq!(
+                b3(cad_geom::affine::parallelogram_point(a, b, c, s, t)),
+                b3(before3::parallelogram_point(v(a), v(b), v(c), s, t).to_array())
+            );
+            // planes onto lines: unit square axes and a unit direction, often near the normal
+            let x = cad_geom::vector::unit(b).unwrap_or([1.0, 0.0, 0.0]);
+            let y =
+                cad_geom::vector::unit(cad_geom::vector::cross(x, c)).unwrap_or([0.0, 1.0, 0.0]);
+            let dir = if flags & 32 == 32 {
+                cad_geom::vector::unit([
+                    x[1] * y[2] - x[2] * y[1] + 1e-7 * s,
+                    x[2] * y[0] - x[0] * y[2],
+                    x[0] * y[1] - x[1] * y[0],
+                ])
+                .unwrap_or(e)
+            } else {
+                cad_geom::vector::unit(e).unwrap_or(e)
+            };
+            assert_eq!(
+                cad_geom::affine::plane_onto_line(a, x, y, d, dir).map(|(o, p, q)| (
+                    b3(o),
+                    b3(p),
+                    b3(q)
+                )),
+                before3::plane_onto_line(v(a), v(x), v(y), v(d), v(dir)).map(|(o, p, q)| (
+                    b3(o.to_array()),
+                    b3(p.to_array()),
+                    b3(q.to_array())
+                ))
+            );
+            // and the kernel's entry points, now over cad-geom
+            assert_eq!(
+                crate::math::rectangle_three_point(p2, q2, r2, square).map(|c| c.map(b2)),
+                before3::rectangle_three_point(p2, q2, r2, square).map(|c| c.map(b2))
+            );
+            assert_eq!(
+                crate::math::plane_onto_line(v(a), v(x), v(y), v(d), v(dir)).map(|(o, p, q)| (
+                    b3(o.to_array()),
+                    b3(p.to_array()),
+                    b3(q.to_array())
+                )),
+                before3::plane_onto_line(v(a), v(x), v(y), v(d), v(dir)).map(|(o, p, q)| (
+                    b3(o.to_array()),
+                    b3(p.to_array()),
+                    b3(q.to_array())
+                ))
             );
         }
     }
