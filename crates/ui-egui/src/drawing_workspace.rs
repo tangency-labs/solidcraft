@@ -393,7 +393,10 @@ pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
 }
 
 pub fn can_open_options(id: &str) -> bool {
-    Tool::for_command(id).is_some() || matches!(id, "drawing.sheet.add" | "drawing.sheet.set" | "drawing.set") || runs_for_the_sheet(id) || to_sheet(id).is_some()
+    Tool::for_command(id).is_some()
+        || matches!(id, "drawing.sheet.add" | "drawing.sheet.set" | "drawing.set")
+        || runs_for_the_sheet(id)
+        || to_sheet(id).is_some()
 }
 
 /// Planned ribbon ids whose click runs a working command on the open drawing (#18995). The ids
