@@ -1300,6 +1300,17 @@ impl Body {
         self.record.arc()
     }
 
+    /// The body's record ([`Body::record`]), read the same way and counted where it was asked,
+    /// under the name every build has: a build with no record of its own (the stub kernel's)
+    /// refuses here, so a caller that can do without the record says so in one place.
+    ///
+    /// # Errors
+    /// None in this build.
+    #[track_caller]
+    pub fn try_record(&self) -> Result<&Brep> {
+        Ok(self.record())
+    }
+
     /// A body another kernel holds in its own form ([`solidcraft_kernel_api::HeldBody`]): it
     /// stays there, and its record is made only when something reads it ([`Body::record`]).
     /// Its box is the kernel's when it gives one ([`solidcraft_kernel_api::HeldBody::bounds`]).
@@ -3313,6 +3324,29 @@ impl Body {
             log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
         }
         Ok(plan)
+    }
+
+    /// The display plan a GPU viewport evaluates at `t` ([`solidcraft_kernel_api::DisplayPlan`]): solidcore's
+    /// plan ([`Body::mesh_plan_shared`], the same allocation), or the plan the kernel holding the
+    /// body gives ([`solidcraft_kernel_api::HeldBody::display_plan`]) when its faces are numbered
+    /// as its record's. `None` when there is none (a mesh body, a plan refused, a kernel that
+    /// gives none): the viewport draws the body's mesh.
+    pub fn display_plan(&self, t: &MeshTolerance) -> Option<std::sync::Arc<dyn solidcraft_kernel_api::DisplayPlan>> {
+        if self.held_body().is_none() {
+            return self.mesh_plan_shared(t).ok().map(|plan| plan as std::sync::Arc<dyn solidcraft_kernel_api::DisplayPlan>);
+        }
+        // A plan in the kernel's own face ids would light and pick the wrong faces: its mesh is
+        // drawn instead, which the router numbers.
+        if matches!(&self.record, RecordCell::Held(cell) if cell.numbering().is_some()) {
+            return None;
+        }
+        match self.held_answer(|h| h.display_plan(t.chord, t.angle))? {
+            Ok(plan) => Some(plan),
+            Err(e) => {
+                log::warn!("a held body gave no display plan: {e}");
+                None
+            }
+        }
     }
 
     /// The mesh of `plan`, a plan [`Body::mesh_plan`] made of this body: what [`Body::mesh`]

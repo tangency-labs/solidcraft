@@ -50,7 +50,7 @@ fn net_order(c: &BoundaryCurve) -> Result<ops_net::Continuity> {
         KernelError::Invalid(why) => KernelError::Invalid(format!("{}: {why}", c.label)),
         other => other,
     };
-    match c.continuity.built_by(Construction::Network).map_err(named)? {
+    match crate::continuity_order::built_by(c.continuity, Construction::Network).map_err(named)? {
         Continuity::G0 => Ok(ops_net::Continuity::G0),
         Continuity::G1 => Ok(ops_net::Continuity::G1),
         Continuity::G2 => Ok(ops_net::Continuity::G2),

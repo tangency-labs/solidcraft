@@ -1905,16 +1905,16 @@ fn drawn_plan(
     app: &SolveApp,
     b: &solidcraft_engine::doc::ModelBody,
     opaque: bool,
-) -> Option<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>> {
+) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
     let shaded = app.ui.visual_style != 2;
     (shaded && opaque && app.viewport.gpu.is_some_and(|g| g.tess))
         .then(|| match refined(app, b) {
-            Some((plan, _)) => Some(plan),
+            Some((plan, _)) => Some(plan as std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>),
             None if repeated_copy(app, b) => None,
             None => b.gpu_plan_at(crate::prefs::drawn_quality(app)),
         })
         .flatten()
-        .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(plan).is_ok())
+        .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(&**plan).is_ok())
 }
 
 /// The faces an end can be, by body (its place in the world state) ([`member_ends`]), with the
@@ -2964,7 +2964,8 @@ fn reindex_block(block: CachedBlock, draws: &[BodyDraw]) -> CachedBlock {
             if let Some(list) = runs.get_mut(slot) {
                 crate::gpu::extend_runs(list, at);
             }
-            if class == TriClass::Opaque && d.closed {
+            // A closed body's see-through faces count too, as `BlockBuilder` files them (#20870).
+            if matches!(class, TriClass::Opaque | TriClass::Glass) && d.closed {
                 crate::gpu::extend_runs(&mut closed, at);
             }
         }
@@ -4594,8 +4595,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         });
         for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
             let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
-            let (mode, phase) =
-                owners.get(k).map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern(&ss.sketch, curve, &ss.plane, &pts));
+            let (mode, phase) = owners
+                .get(k)
+                .map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern_drawn(app, sid, &ss.sketch, curve, &ss.plane, &pts));
             let segs = sketch_segments(&pts, mode, unit, phase);
             let haloed = (app.preferences.sketch_halo && !active && !faded && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
                 || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED);
@@ -8125,6 +8127,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
     }
     crate::dialogs_assembly::resolve_alignment_order(&app.session, &mut d, None);
     crate::model_notes::picked(&mut d, hit);
+    crate::model_gdt::picked(&mut d, hit);
     if let crate::dialogs::Kind::PathPlane { sketch, .. } = &mut d.kind {
         *sketch = match hit {
             Hit::SketchCurve { sketch, .. } => Some(*sketch),
@@ -8840,8 +8843,8 @@ struct HoverBlock {
     block: crate::gpu::SceneBlock,
     /// Whole bodies the model draws from their plans: reused like the block when the camera
     /// moves (they are the model's own evaluated triangles, not a copy of them).
-    hover_planned: Vec<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>>,
-    selected_planned: Vec<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>>,
+    hover_planned: Vec<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>>,
+    selected_planned: Vec<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>>,
     /// CPU-built bodies: their triangles in the model scene's blocks, reused the same way.
     hover_blocks: Vec<crate::gpu::BlockTris>,
     selected_blocks: Vec<crate::gpu::BlockTris>,
@@ -8873,7 +8876,7 @@ fn highlight_plan(
     app: &SolveApp,
     b: &solidcraft_engine::doc::ModelBody,
     active_bodies: &Option<ActiveBodyNames>,
-) -> Option<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>> {
+) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
     if crate::render_workspace::active(app) {
         return None;
     }
@@ -8888,16 +8891,20 @@ fn highlight_plan(
 fn wireframe_highlight_plan(
     app: &SolveApp,
     b: &solidcraft_engine::doc::ModelBody,
-) -> Option<std::sync::Arc<solidcraft_kernel::services::tess::TessPlan>> {
+) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
     if app.ui.visual_style != 2 || crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
         return None;
     }
     app.viewport
         .gpu
         .is_some_and(|g| g.tess)
-        .then(|| refined(app, b).map(|(plan, _)| plan).or_else(|| b.gpu_plan_at(crate::prefs::drawn_quality(app))))
+        .then(|| {
+            refined(app, b)
+                .map(|(plan, _)| plan as std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>)
+                .or_else(|| b.gpu_plan_at(crate::prefs::drawn_quality(app)))
+        })
         .flatten()
-        .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(plan).is_ok())
+        .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(&**plan).is_ok())
 }
 
 /// Whether the model draws a whole body opaque on the GPU, rather than building it on the CPU:
@@ -9862,7 +9869,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && let Some(ci) = ss.sketch.curve_index(id)
                 {
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
-                        let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, pts);
+                        let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, pts);
                         for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
@@ -9888,7 +9895,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         }
                     } else {
                         for pts in &crate::sketch_display::curve_sample(app, ss.feature, ci, &ss.plane, &display_proj(app)).parts {
-                            let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, pts);
+                            let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, ci, &ss.plane, pts);
                             for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
                                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                             }
@@ -9939,8 +9946,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             parts
         });
         for (k, (pts, _, cons)) in lines.into_iter().enumerate() {
-            let (mode, phase) =
-                owners.get(k).map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern(&ss.sketch, curve, &ss.plane, &pts));
+            let (mode, phase) = owners.get(k).map_or((u8::from(cons), 0.0), |&curve| {
+                crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
+            });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
             }
@@ -9957,8 +9965,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             parts
         });
         for (k, (pts, _, cons)) in lines.into_iter().enumerate() {
-            let (mode, phase) =
-                owners.get(k).map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern(&ss.sketch, curve, &ss.plane, &pts));
+            let (mode, phase) = owners.get(k).map_or((u8::from(cons), 0.0), |&curve| {
+                crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
+            });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
                 feedback.line(a.to_f32(), b.to_f32(), hover_edge_col, 3.0, true);
             }
@@ -10750,6 +10759,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !sketch_dragging(app)
             && !crate::joint_drag::active(app)
             && !crate::dialogs_motion::playing(app)
+            && !joint_motions::playing_preview(app)
             && !joint_handle_pointer
             && !navigating
             && !dragging_layer
@@ -11284,6 +11294,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
+            } else if app.tool.is_none() && crate::model_gdt::click(app, &proj, p) {
+                // The GD&T tool's place on its plane, or a placed frame or datum opened in it.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
                 // A note's callout: selected, or edited in place on a double-click.
             } else if crate::pencil::tap_ends_chain(app, &proj, p) {
@@ -11820,6 +11832,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let _ = app.session.execute("sketch.drag_end", &json!({}));
         crate::sketch_text_move::end_drag(app);
     }
+    // A plane dimension's drag whose release the plane block skipped (a tool opened mid-drag,
+    // Space navigation) ends here, so it can't move that dimension on a later drag.
+    if crate::dim_view::dragged_plane().is_some() && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
+        crate::dim_view::drag_end();
+    }
     if crate::sketch_text_handles::dragging(app) && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::sketch_text_handles::drag_end(app);
     }
@@ -11986,6 +12003,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
     crate::model_annotations::draw(app, &painter, &proj);
+    crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press();
@@ -13549,7 +13567,7 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                     crate::tools::paint_sketch_path(&part, mode, phase, painter, proj, Stroke::new(3.0, col));
                 } else {
                     for part in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, proj).parts {
-                        let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, part);
+                        let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, part);
                         crate::tools::paint_sketch_path(part, mode, phase, painter, proj, Stroke::new(3.0, col));
                     }
                 }
@@ -14133,7 +14151,7 @@ pub(crate) fn note_callouts(app: &SolveApp, painter: &egui::Painter, proj: &Proj
         .doc
         .notes
         .iter()
-        .filter(|n| !n.hidden && Some(n.id) != editing)
+        .filter(|n| !n.hidden && Some(n.id) != editing && crate::model_annotations::note_shown(app, n))
         .filter_map(|n| {
             let anchor = proj.to_screen(n.anchor)?;
             let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), t.text, NOTE_WRAP_WIDTH);
@@ -14301,6 +14319,8 @@ pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
             crate::view_angles::show(app, ui, rect);
         }
     }
+    crate::review_pins::poll(app, ui.ctx());
+    crate::review_pins::show(app, ui, rect);
     crate::navigation_bar_view::show(app, ui, rect);
 }
 
@@ -16520,7 +16540,7 @@ mod tests {
         let bx = st.body("Box").unwrap().clone();
         let q = solidcraft_engine::doc::display_quality::current();
         let box_plan = bx.gpu_plan_at(q).unwrap();
-        assert!(rounded.gpu_plan_at(q).unwrap().faces.iter().any(|f| !f.poles.is_empty()), "the round reaches a higher-order pole");
+        assert!(rounded.gpu_plan_at(q).unwrap().faces().iter().any(|f| !f.poles.is_empty()), "the round reaches a higher-order pole");
         for refined in [false, true] {
             if refined {
                 assert!(app.viewport.lod.lock().unwrap().force(&rounded, q, 1));
@@ -18192,6 +18212,53 @@ mod tests {
         drop(mesh);
         simplified.prune();
         assert!(simplified.0.lock().unwrap().is_empty());
+    }
+
+    /// #20870: a cached block whose bodies only change class (an opacity edit) has its runs
+    /// regenerated, and what a section's crossing count, fill and cap draw of it
+    /// ([`crate::gpu::BlockBytes::closed`]) is then what building it afresh gives: a closed body
+    /// turned see-through keeps its triangles there, so its cut stays capped.
+    #[test]
+    fn a_class_only_edit_of_a_cached_block_keeps_a_see_through_body_in_the_section_count() {
+        use crate::gpu::TriClass;
+        let part =
+            solidcraft_engine::doc::ModelBody::new("Part".into(), solidcraft_engine::kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap(), 1);
+        let mesh = part.mesh();
+        let faces = mesh.tri_face.iter().copied().max().map_or(0, |f| f as usize + 1);
+        let draw = |class: TriClass| BodyDraw {
+            name: "Part".into(),
+            id: 0,
+            mesh: mesh.clone(),
+            place: None,
+            face_colors: std::sync::Arc::from([]),
+            body_color: crate::gpu::PaletteIndex(0),
+            face_classes: std::sync::Arc::from(vec![class; faces]),
+            faded: false,
+            closed: true,
+            on_gpu: false,
+            slot_base: 0,
+            edge: crate::gpu::PaletteIndex(1),
+            hidden_edge: crate::gpu::PaletteIndex(2),
+            motion: crate::gpu::UNMOVED_SLOT,
+            edge_tol: 0.0,
+            simplified: SimplifiedEdges::default(),
+            edges_shared: false,
+            wire: false,
+            no_edges: false,
+            running_on: Default::default(),
+            values: None,
+            triangle_edge: None,
+        };
+        let build = |d: &BodyDraw, out: &mut crate::gpu::BlockBuilder| d.build(out, true, false, false, false);
+        let all = 0..u32::try_from(3 * mesh.triangles.len()).unwrap();
+        let opaque = build_block(&[draw(TriClass::Opaque)], true, &build);
+        assert_eq!(*opaque.bytes.closed, vec![all.clone()], "a closed opaque body is all in the count");
+        let glass = [draw(TriClass::Glass)];
+        let fresh = build_block(&glass, true, &build);
+        let reindexed = reindex_block(opaque, &glass);
+        assert_eq!(*reindexed.bytes.glass, vec![all.clone()], "the body is see-through now");
+        assert_eq!(*reindexed.bytes.closed, *fresh.bytes.closed, "the reindexed block counts what a fresh one does");
+        assert_eq!(*reindexed.bytes.closed, vec![all], "the see-through body is all in the count");
     }
 
     /// On a device that evaluates plans, the placements of a part placed many times are drawn
@@ -20845,7 +20912,10 @@ mod tests {
             assert!(mesh.triangles.len() > body.plan_mesh().unwrap().triangles.len() * 2);
             let scene = build_scene(&app).merged();
             if tess {
-                assert!(std::sync::Arc::ptr_eq(&scene.planned[0].plan, &plan), "faces drawn from the refined plan");
+                assert!(
+                    std::sync::Arc::ptr_eq(&scene.planned[0].plan, &(plan as std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>)),
+                    "faces drawn from the refined plan"
+                );
             } else {
                 assert_eq!(scene.tris.len(), mesh.triangles.len() * 3 * crate::gpu::TRI_SIZE, "faces built from the refined mesh");
                 assert!(scene.tris.len() > before.tris.len());

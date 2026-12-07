@@ -113,8 +113,45 @@ pub(crate) fn moved_bodies(app: &SolveApp) -> Vec<usize> {
 /// Follow the drag under way: whether this frame draws it by moving its bodies, and each
 /// carrier's move.
 pub(crate) fn follow(app: &mut SolveApp) {
+    // A `motion.play` preview of a design since changed, or over moves since changed (an exploded
+    // view shown, a free move), shows nothing any more: its frame and poses go, so they don't draw
+    // over the new moves, and the next drag or study starts from the design.
+    let s = &mut app.session;
+    if let Some(shown) = s.play_preview.as_ref().filter(|p| !Arc::ptr_eq(&p.design, &s.doc) || p.pending != s.pending_moves) {
+        if s.drag_preview.as_ref().is_some_and(|d| Arc::ptr_eq(&d.design, &shown.design)) {
+            s.drag_preview = None;
+        }
+        if shown.poses {
+            s.pending_poses = None;
+        }
+        s.play_preview = None;
+    }
     let motions = app.viewport.joint_motions.take();
     app.viewport.joint_motions = next(app, motions);
+}
+
+/// The design, world and uncaptured moves the frames shown now began on: a joint drag's, a joint
+/// handle drag's, the Motion Study dialog's steps or the steps `motion.play` previews.
+fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
+    crate::joint_drag::began_on(app)
+        .or_else(|| crate::joint_handles::began_on(app))
+        .or_else(|| crate::dialogs_motion::began_on(app))
+        // A step that shows poses is drawn from the placed world: the GPU moves only occurrences.
+        .or_else(|| play_preview(app).filter(|p| !p.poses).map(|p| (&p.design, &p.world, &p.pending)))
+}
+
+/// The steps `motion.play` previews, while one is shown on this design over the moves it began on.
+fn play_preview(app: &SolveApp) -> Option<&solidcraft_engine::PlayPreview> {
+    let s = &app.session;
+    s.play_preview.as_ref().filter(|p| {
+        Arc::ptr_eq(&p.design, &s.doc) && p.pending == s.pending_moves && s.drag_preview.as_ref().is_some_and(|d| Arc::ptr_eq(&d.design, &p.design))
+    })
+}
+
+/// A study is being played as a preview (`motion.play` with `preview`): nothing under the pointer
+/// lights up, as during a joint drag, so its steps pick nothing from the moving parts.
+pub(crate) fn playing_preview(app: &SolveApp) -> bool {
+    play_preview(app).is_some()
 }
 
 /// The motions for this frame of the drag under way (`motions`: the last frame's), its bodies
@@ -122,8 +159,7 @@ pub(crate) fn follow(app: &mut SolveApp) {
 /// none without a drag whose frames are shown, on another design, with other uncaptured moves, or
 /// without a GPU.
 fn next(app: &SolveApp, motions: Option<DragMotions>) -> Option<DragMotions> {
-    let (doc, world, pending) =
-        crate::joint_drag::began_on(app).or_else(|| crate::joint_handles::began_on(app)).or_else(|| crate::dialogs_motion::began_on(app))?;
+    let (doc, world, pending) = began_on(app)?;
     if !Arc::ptr_eq(doc, &app.session.doc) || *pending != app.session.pending_moves || app.viewport.gpu.is_none() {
         return None;
     }
@@ -349,8 +385,7 @@ fn lit_moves(l: &DragMotions, s: &Sel) -> bool {
 /// began on (a drag that ended, or another design's tab, has none).
 fn drawn(app: &SolveApp) -> Option<&DragMotions> {
     let l = app.viewport.joint_motions.as_ref().filter(|l| l.on)?;
-    let (doc, _, _) =
-        crate::joint_drag::began_on(app).or_else(|| crate::joint_handles::began_on(app)).or_else(|| crate::dialogs_motion::began_on(app))?;
+    let (doc, _, _) = began_on(app)?;
     (Arc::ptr_eq(doc, &app.session.doc) && Arc::ptr_eq(&l.doc, doc)).then_some(l)
 }
 

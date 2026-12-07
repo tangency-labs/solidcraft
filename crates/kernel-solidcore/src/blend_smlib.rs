@@ -309,7 +309,6 @@ mod imp {
         let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
         if matches!(kind, Kind::Round(_)) {
             crate::blend::rounds_too_small(body, edges, &picked.edges, sizes)?;
-            crate::blend::rounds_into_hollow(body, edges, &picked.edges, sizes)?;
         }
         let tol = pick_tolerance(body);
         let Kind::Round(turn) = kind else {
@@ -450,7 +449,6 @@ mod imp {
         let picked = resolve(body, edges)?;
         let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
         crate::blend::rounds_too_small(body, edges, &picked.edges, sizes)?;
-        crate::blend::rounds_into_hollow(body, edges, &picked.edges, sizes)?;
         let corners = corner_vertices(body, setbacks.iter().map(|(p, _)| *p))?;
         let distances: Vec<f64> = setbacks.iter().map(|(_, d)| *d).collect();
         let tol = pick_tolerance(body);
@@ -659,7 +657,7 @@ mod imp {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
-                SmError::TooLarge { size, kind, at, face, why } => {
+                SmError::TooLarge { size, kind, at, face, why, builds } => {
                     let mut beside = match at {
                         Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
                         None => String::new(),
@@ -670,11 +668,17 @@ mod imp {
                     if let Some(why) = why {
                         beside = format!("{beside}: {}", why.words_for(kind));
                     }
+                    // A size solidcore built at is named as one it builds at; else its estimate of
+                    // the largest that fits.
+                    // A size solidcore built at is named as one it builds at; else its estimate of
+                    // the largest that fits, or none where that estimate was built and refused (0).
                     let fits = match kind {
-                        solidcraft_smlib::FitKind::Scale => crate::blend::scale_fit_note(size),
-                        kind => crate::blend::largest_fit_note(kind.word(), size),
+                        _ if !(size > 0.0) => String::new(),
+                        solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
+                        kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
+                        kind => format!("; {}", crate::blend::largest_fit_note(kind.word(), size)),
                     };
-                    KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}; {fits}"))
+                    KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}{fits}"))
                 }
                 SmError::Unported(why) => KernelError::Invalid(format!("not supported yet: {why}")),
                 // Not too large: a longer setback. Named as building only where solidcore's fill
@@ -960,7 +964,8 @@ mod tests {
         assert!(imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[2.0; 8]).is_ok(), "a 2 mm chamfer fits the 2.5 mm rounds");
         let e = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[3.0; 8]).unwrap_err();
         let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        assert!(text.contains("the largest distance that fits is 2.5"), "{text}");
+        // 2.5, the rounds' radius, as a distance solidcore built the chamfer at
+        assert!(text.contains("it builds at a distance of 2.5 mm"), "{text}");
         assert!(!text.contains("ball") && !text.contains("roll"), "{text}");
     }
 
@@ -986,7 +991,8 @@ mod tests {
         let clear = on_base(6.5);
         let e = imp::blend(&clear, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(17.5, -6.5, 15.0)], &[2.0]).unwrap_err();
         let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        assert!(text.contains("the largest radius that fits is 0.99"), "{text}");
+        // 0.99, solidcore's estimate, as a radius it built the round at
+        assert!(text.contains("it builds at a radius of 0.99 mm"), "{text}");
     }
 
     /// A fixed-angle chamfer's refusal identifies the edge, limiting top face and first
