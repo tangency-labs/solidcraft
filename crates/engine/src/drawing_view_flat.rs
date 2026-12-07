@@ -185,11 +185,7 @@ pub fn bend_note_items(flat: &Flat, frame: &ViewFrame, notes: &[(usize, String)]
     for (number, text) in notes {
         let Some(&(a, b, _, _)) = flat.bends.iter().find(|bend| bend.3 == *number) else { continue };
         let (a, b) = (map.apply(a), map.apply(b));
-        let Some(mut along) = (b - a).normalized() else { continue };
-        // Read from below or from the right, as a drawing's text is.
-        if along.x < -1e-9 || (along.x.abs() <= 1e-9 && along.y < 0.0) {
-            along = -along;
-        }
+        let Some(along) = solidcraft_feature_drawing::bend_note::reading_way(a, b) else { continue };
         let set = Text::set(Some(text), TEXT_MM, lettering, &TextStyle::default());
         if set.runs.is_empty() {
             continue;

@@ -1,9 +1,10 @@
-//! SolidCraft drawing paper maths: section reach, paper gaps, stroke runs, the centre mark, how far a round reaches and whether arcs span a circle.
+//! SolidCraft drawing paper maths: section reach, a bend note's reading way, paper gaps, stroke runs, the centre mark, how far a round reaches and whether arcs span a circle.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 pub mod arc_span;
+pub mod bend_note;
 pub mod drawing_centre_mark;
 pub mod gdt_leader;
 pub mod leader;
