@@ -156,7 +156,7 @@ impl Space {
             return Err(SolidError::nurbs(OP, NurbsFailure::Storage));
         }
         let mut work = 16_384;
-        crate::eval::ray_spline::Axis::validate(&knots, n, &mut work)
+        cad_nurbs::clamped::validate(&knots, n, &mut work)
             .map_err(|_| SolidError::nurbs(OP, NurbsFailure::Knots))?;
         Ok(Self { degree, knots })
     }
@@ -1177,7 +1177,8 @@ mod tests {
     fn ordered_fill_refuses_hostile_dimensions_shapes_and_singular_systems_with_standard_errors() {
         use crate::error::nurbs::LinearSolveFailure as F;
         use crate::geom::ordered_solve::{Band, Normal, MAX_SHARED_UNKNOWNS};
-        let check = |error: SolidError, reason: F| {
+        let check = |error: F, reason: F| {
+            let error: SolidError = crate::geom::ordered_solve::error(error);
             assert_eq!(
                 error.nurbs_failure(),
                 Some(&NurbsFailure::LinearSolve(reason))
