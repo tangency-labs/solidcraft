@@ -34,12 +34,34 @@ pub struct BodyLook {
     pub color: Option<String>,
 }
 
+/// Whether `tail` is the keys of a `--body` spec: at least one part between commas, and every
+/// one of them says `key=value`. A bare word is not a key, so `Bracket:2` is still read as the
+/// name `Bracket` and the key `2`, which is the error it has always been.
+fn is_key_list(tail: &str) -> bool {
+    let mut any = false;
+    for part in tail.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+        if !part.contains('=') {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// `NAME:key=value[,key=value]`, or `NAME` on its own (which says nothing and is an error:
-/// a body is named here to change how it is drawn).
+/// a body is named here to change how it is drawn). A body name may hold a colon of its own
+/// (`Bracket:2`), so the keys are what says where the name ends.
 pub fn parse_body(spec: &str) -> Result<BodyLook, String> {
-    let (name, rest) = spec
-        .split_once(':')
+    // The name is everything before the last colon that keys follow. A spec with no keys after
+    // any colon is split at the first one, which is how it has always been read and reported.
+    let at = spec
+        .match_indices(':')
+        .rev()
+        .find(|&(at, _)| is_key_list(&spec[at + 1..]))
+        .map(|(at, _)| at)
+        .or_else(|| spec.find(':'))
         .ok_or_else(|| format!("--body `{spec}` must be NAME:key=value (`Target:opacity=0.3`, `Tool:color=#cc3333`, keys separated by commas)"))?;
+    let (name, rest) = (&spec[..at], &spec[at + 1..]);
     let name = name.trim();
     if name.is_empty() {
         return Err(format!("--body `{spec}` names no body"));
