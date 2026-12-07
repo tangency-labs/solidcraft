@@ -2,18 +2,18 @@
 //! `solidcraft_kernel::curves`: free curves queried, fit and control splines checked and fitted,
 //! pcurves evaluated, point lists matched.
 
-use solidcore_record::brep::{Curve, Curve2};
-use solidcore_record::projection::PlanarSpline;
-use solidcore_record::{Plane, Seg2, Vec2};
+use solidcraft_kernel_api::record::brep::{Curve, Curve2};
+use solidcraft_kernel_api::record::projection::PlanarSpline;
+use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 use solidcraft_kernel_api::{Curves, OpKind};
 
-pub use solidcore_record::curve_query::{
+pub use solidcraft_kernel_api::curves::{CurveRefused, CurveSample};
+pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };
-pub use solidcraft_kernel_api::curves::{CurveRefused, CurveSample};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// Where each piece (a curve over its interval) crosses `plane`, in the plane's coordinates.
 pub fn piece_plane_crossings(pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
@@ -104,15 +104,15 @@ pub fn curve_interval(curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) 
 
 /// The interval of `edge` on its own curve ([`curve_interval`] of its curve, NURBS form and
 /// interval).
-pub fn edge_curve_interval(edge: &solidcore_record::brep::Edge) -> Option<[f64; 2]> {
+pub fn edge_curve_interval(edge: &solidcraft_kernel_api::record::brep::Edge) -> Option<[f64; 2]> {
     curve_interval(&edge.curve, edge.nurbs.as_ref(), edge.interval)
 }
 
 /// The point of `curve` at parameter `t` in its own parameter, for every kind of curve (a traced
 /// intersection curve too). `None` where `t` is not finite or the curve does not evaluate there.
-pub fn curve_point(curve: &Curve, t: f64) -> Option<solidcore_record::Vec3> {
+pub fn curve_point(curve: &Curve, t: f64) -> Option<solidcraft_kernel_api::record::Vec3> {
     match which(OpKind::Curves) {
-        Which::Solidcore => Solidcore.curve_points(curve, &[t])?.pop()?.map(solidcore_record::Vec3::from),
+        Which::Solidcore => Solidcore.curve_points(curve, &[t])?.pop()?.map(solidcraft_kernel_api::record::Vec3::from),
     }
 }
 
@@ -369,63 +369,23 @@ pub fn spline_degree_reduced(s: &Spline) -> Option<Spline> {
 mod tests {
     use super::*;
 
+    /// A routed spline answers through the one kernel that holds it: evaluated, split, cut into
+    /// Bézier pieces, reduced and clamped.
     #[test]
-    fn a_routed_seg_curve_is_solidcores() {
-        use solidcore_ops::sweep::Curve as Placed;
-        let p = Vec2::new;
-        let segs = [
-            Seg2::Line { a: p(0.0, 0.0), b: p(3.0, 4.0) },
-            Seg2::Arc { center: p(0.0, 0.0), radius: 2.0, start: 0.0, sweep: 1.0 },
-            Seg2::Arc { center: p(0.0, 0.0), radius: 2.0, start: 0.0, sweep: 0.0 },
-        ];
-        for seg in &segs {
-            let direct = Placed::from_seg2(seg, &Plane::XY).map(|c| c.to_record().map(|r| r.curve).map_err(|e| CurveRefused(e.to_string())));
-            assert_eq!(seg_curve(seg, &Plane::XY), direct.transpose());
-        }
-    }
-    use solidcore_ops::{curve, fit_projection};
-
-    #[test]
-    fn routed_curves_are_solidcores() {
-        let arc = arc_through([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]).unwrap();
-        assert_eq!(arc, curve::arc_through([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]).unwrap());
-        let near = closest_point(&arc, [0.0, 2.0, 0.0], 1e-9).unwrap();
-        assert_eq!(near, curve::closest_point(&arc, [0.0, 2.0, 0.0], 1e-9).unwrap());
-        let len = arc_length(&arc, None).unwrap();
-        assert_eq!(len, curve::arc_length(&arc, None).unwrap());
-        let sample = point_at_arc_length(&arc, None, false, len * 0.5).unwrap();
-        assert_eq!(sample.point, curve::point_at_arc_length(&arc, None, false, len * 0.5).unwrap().point);
-        let cubic = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [3.0, 2.0, 0.0], [4.0, 0.0, 0.0]];
-        assert_eq!(cubic_pieces(cubic).unwrap(), curve::cubic_pieces(cubic).unwrap());
-        let pts = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(2.0, 0.0), Vec2::new(3.0, 1.0)];
-        assert_eq!(fit_beziers(&pts, false).unwrap(), fit_projection::fit_beziers(&pts, false).unwrap());
-        assert_eq!(fit_splines(&pts, false, 100).unwrap(), fit_projection::fit_splines(&pts, false, 100).unwrap());
-        // a refusal carries solidcore's words whole
-        let words = curve::arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]).unwrap_err().to_string();
-        assert_eq!(arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]), Err(CurveRefused(words)));
-    }
-
-    #[test]
-    fn routed_splines_are_solidcores() {
-        use solidcore_ops::spline as direct;
+    fn a_routed_spline_is_read_and_cut_by_its_kernel() {
         let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         let control = [[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]];
         let s = spline(3, &knots, &control).unwrap();
-        let d = direct::spline(3, &knots, &control).unwrap();
-        assert_eq!(spline_derivatives(&s, 0.5, 1, true).unwrap(), direct::derivatives(&d, 0.5, 1, true).unwrap());
         assert_eq!(spline_derivatives(&s, 0.5, 1, true).unwrap(), vec![[2.0, 1.5], [4.5, 0.0]]);
         assert_eq!((spline_degree(&s), spline_knots(&s), spline_control(&s)), (3, knots.to_vec(), control.to_vec()));
-        assert_eq!(spline_max_degree(), direct::MAX_DEGREE);
         let uniform: Vec<f64> = (0..10).map(f64::from).collect();
         assert_eq!(knot_span(3, &uniform, 4.0, true), Some(4));
         assert_eq!(knot_span(3, &uniform, 4.0, false), Some(3));
-        assert_eq!(basis_functions(3, &uniform, 4.0, true), direct::basis_functions(3, &uniform, 4.0, true));
         let (a, b) = spline_split(&s, 0.5).unwrap();
         assert_eq!(spline_bezier_pieces(&a).unwrap().len(), 1);
         assert_eq!(spline_point(&b, 0.75, true).unwrap(), spline_point(&s, 0.75, true).unwrap());
         assert!(spline_distance_bound(&s, &s).unwrap() < 1e-9);
         assert_eq!(spline_degree(&spline_degree_reduced(&s).unwrap()), 2);
         assert_eq!(spline_degree(&spline_clamped(&s, [0.0, 1.0]).unwrap()), 3);
-        assert_eq!(spline(3, &knots, &[]).unwrap_err().0, direct::spline(3, &knots, &[]).unwrap_err().to_string());
     }
 }

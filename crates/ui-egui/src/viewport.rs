@@ -11531,7 +11531,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let finger_hold = crate::select_other::holding(app);
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
             if crate::dim_view::placing_radial(app).is_some() {
-                crate::context_menu::open_for(app, p, crate::context_menu::Target::DimensionPlacement);
+                // Placing a dimension on a circle or arc: the view's own menu, with Switch to
+                // Radius / Diameter at its top (`context_menu::viewport_items`).
+                crate::context_menu::open(app, p, held_mods);
             } else if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
                     crate::tools::finish(app);
@@ -11782,6 +11784,32 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::sketch3d::drag_end();
         }
     }
+    // Dragging an annotation plane dimension's value moves its text on its plane, as in a sketch
+    // (RFC 0025): `sketch.dimension_text`, one undo step for the whole drag.
+    if app.tool.is_none()
+        && app.dialog.is_none()
+        && !ink_drag
+        && primary_nav.is_none()
+        && mode.is_none()
+        && crate::sketch_view::active_sketch(app).is_none()
+        && !held
+    {
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        {
+            crate::dim_view::plane_drag_start(app, &proj, a);
+        }
+        if let Some(plane) = crate::dim_view::dragged_plane() {
+            if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
+                && let Some(q) = drag_at.and_then(|p| crate::dim_view::on_plane(&proj, &plane, p))
+            {
+                crate::dim_view::drag_to(app, q);
+            }
+            if resp.drag_stopped() {
+                crate::dim_view::drag_end();
+            }
+        }
+    }
     // A sketch drag whose release never came (focus lost, a tool or dialog took over) ends here,
     // so the model does not stay behind its sketch until the next command. Not while CAD input
     // is held back (an issue report's capture): a release then belongs to the report, and the
@@ -11810,6 +11838,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must
             // still keep a modified drag from moving a part.
             && !(mods.shift || mods.command || mods.ctrl || mods.alt)
+            // An annotation plane dimension's text took the drag (above).
+            && !crate::dim_view::dragging()
             && let Some(a) = ui.input(|i| i.pointer.press_origin())
             && rect.contains(a)
             && !crate::shell::covered(app, a)
