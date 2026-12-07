@@ -176,17 +176,16 @@
 use super::definition_box::{definition_partials_over_box, GnDefFace, GnDefs};
 use super::form::{binom, gn_form_normalized, GnSectionFormT};
 use super::interval::{cmax, cmin, round_down, round_up, Ivl};
-use super::series::{GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, V3, VZ};
+use super::series::{GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, VZ};
 use super::station::{
-    ders_basis_flat, gn_evaluate_point_ref, gn_evaluate_vn, gn_jacobian_ref, gn_solve_station_with,
-    gn_top_jets, knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials,
-    StationOptions,
+    gn_evaluate_point_ref, gn_evaluate_vn, gn_jacobian_ref, gn_solve_station_with, gn_top_jets,
+    knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials, StationOptions,
 };
 use super::tay::{
     gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayScalar, TAY,
 };
 use super::taylor_model::Tm;
-use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
+use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::krawczyk::{contraction_in, k_operator, radii_in};
 pub use crate::geom::nurbs_enclosure::{
@@ -4379,8 +4378,10 @@ pub fn gn_certify_span_reusing(
 #[cfg(test)]
 #[allow(clippy::needless_range_loop)]
 mod tests {
+    use super::super::series::V3;
     use super::super::station::{as_b_spline, gn_solve_station_counted, nurbs_partials, vec3};
     use super::*;
+    use crate::error::blend::SectionDegeneracy;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::extent2d::Extent2d;
     use crate::math::det;

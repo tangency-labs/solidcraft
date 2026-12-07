@@ -30,6 +30,7 @@ pub struct Mat<T> {
 }
 
 impl<T: GnScalar> Mat<T> {
+    /// A `rows` by `cols` matrix of zeros.
     pub fn zeros(rows: usize, cols: usize) -> Self {
         Self {
             cols,
@@ -46,6 +47,7 @@ impl<T: GnScalar> Mat<T> {
         Some(i * self.cols + j)
     }
 
+    /// The entry at `(i, j)`, 0 outside the matrix.
     pub fn at(&self, i: isize, j: isize) -> T {
         self.index(i, j)
             .and_then(|x| self.data.get(x))
@@ -53,6 +55,7 @@ impl<T: GnScalar> Mat<T> {
             .unwrap_or_else(|| T::of(0.0))
     }
 
+    /// Sets the entry at `(i, j)`; an index outside the matrix is not written.
     pub fn set(&mut self, i: isize, j: isize, v: T) {
         if let Some(x) = self.index(i, j).and_then(|x| self.data.get_mut(x)) {
             *x = v;
