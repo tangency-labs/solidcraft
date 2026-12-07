@@ -459,6 +459,23 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)), "cloning and comparing read nothing");
     }
 
+    /// A held body's solid id names its record cell: making its record when it is first read,
+    /// making its SMLib form and letting it go keep the id, as for a lazily moved copy (#27041).
+    #[test]
+    fn a_held_body_keeps_its_solid_id_when_its_record_is_made_and_through_its_kernel_forms() {
+        let (_, held) = held_box();
+        let id = held.solid_id();
+        assert!(!held.record().faces.is_empty());
+        assert_eq!(held.held_record_reads(), Some((true, 1)));
+        assert_eq!(held.solid_id(), id, "making the record when it is read keeps the id");
+        held.smlib().unwrap();
+        assert!(held.holds_kernel_form());
+        held.release_kernel_form();
+        assert!(!held.holds_kernel_form());
+        assert_eq!(held.solid_id(), id, "letting the forms go keeps the id");
+        assert_eq!(held.clone().solid_id(), id, "a clone shares the id");
+    }
+
     #[test]
     fn a_held_body_reads_as_the_record_it_exports_made_once() {
         let (solid, held) = held_box();

@@ -5,8 +5,8 @@
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::Result;
 use crate::body::Body;

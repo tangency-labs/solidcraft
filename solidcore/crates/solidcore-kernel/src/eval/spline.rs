@@ -22,8 +22,8 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Surface as NlSurface;
 use crate::nurbs::srf_nurb::EuclidNet;
 
-/// The highest spline degree the evaluator takes.
-pub const MAX_SPLINE_DEGREE: usize = 16;
+/// The highest spline degree the evaluator takes (`cad-nurbs`, shared with the applications).
+pub use cad_nurbs::MAX_SPLINE_DEGREE;
 /// Most knots in one evaluable knot vector. A record spline of `131_072` controls has at most
 /// degree 16, so at most `131_089` knots; `262_144` covers that.
 pub const MAX_EVAL_KNOTS: usize = 1 << 18;
