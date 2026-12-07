@@ -477,6 +477,7 @@ mod tests {
                 w: std::f64::consts::FRAC_1_SQRT_2,
             })
             .collect();
+        let quarters_start = quarters[0].start();
         let svg = write_svg(&[SvgShape::Curve(quarters)], "mm", 1.0).unwrap();
         let d = path_d(&svg);
         assert!(!d.contains('L') && d.ends_with('Z'), "{d}");
@@ -489,9 +490,12 @@ mod tests {
             assert!((arc[2] + 30.0).rem_euclid(180.0).min(180.0 - (arc[2] + 30.0).rem_euclid(180.0)) < 1e-3, "{arc:?}");
             assert_eq!((arc[3], arc[4]), (0.0, 0.0), "{arc:?}");
         }
-        // Read back (on the page's frame), each arc is one cubic between neighbouring axis ends
-        // and through the ellipse at its middle. A quarter of an ellipse as one cubic is off it
-        // by at most 2.7e-4 of the longer semi-axis (5.4e-3 here); the file keeps four decimals.
+        // Read back, the arcs are cubics (the reader cuts an arc into pieces of at most a quarter
+        // turn, so a quarter rounded a hair past one is two). The reader's frame is the sketch's
+        // moved by the page's corner, so moving the first point back onto the first quarter's
+        // start puts every piece back. Each piece's ends and middle then lie on the ellipse: a
+        // quarter of an ellipse as one cubic is off it by at most 2.7e-4 of the longer semi-axis
+        // (5.4e-3 here), and the file keeps four decimals.
         let read = crate::read_svg(&svg).unwrap();
         let cubics: Vec<[Vec2; 4]> = read
             .iter()
@@ -504,17 +508,18 @@ mod tests {
                 other => panic!("not a cubic: {other:?}"),
             })
             .collect();
-        assert_eq!(cubics.len(), 4, "{read:?}");
-        let ends: Vec<Vec2> = cubics.iter().map(|c| c[0]).collect();
-        let page_center = (ends[0] + ends[1] + ends[2] + ends[3]) * 0.25;
-        let (pu, pv) = (ends[0] - page_center, ends[1] - page_center);
-        assert!((pu.len() - 20.0).abs() < 1e-3 && (pv.len() - 10.0).abs() < 1e-3, "{pu:?} {pv:?}");
+        assert!((4..=8).contains(&cubics.len()), "{read:?}");
+        let shift = cubics[0][0] - quarters_start;
+        let off = |p: Vec2| {
+            let q = p - shift - center;
+            let (x, y) = ((q.x * u.x + q.y * u.y) / 400.0, (q.x * v.x + q.y * v.y) / 100.0);
+            ((x * x + y * y).sqrt() - 1.0).abs() * 20.0
+        };
         for (i, [p0, p1, p2, p3]) in cubics.iter().copied().enumerate() {
-            assert!(p3.dist(ends[(i + 1) % 4]) < 1e-3, "{cubics:?}");
-            let q = (p0 + p1 * 3.0 + p2 * 3.0 + p3) * 0.125 - page_center;
-            let (x, y) = ((q.x * pu.x + q.y * pu.y) / 400.0, (q.x * pv.x + q.y * pv.y) / 100.0);
-            let off = ((x * x + y * y).sqrt() - 1.0).abs() * 20.0;
-            assert!(off < 6e-3, "piece {i}: {off} mm off the ellipse");
+            let mid = (p0 + p1 * 3.0 + p2 * 3.0 + p3) * 0.125;
+            for (what, p) in [("start", p0), ("middle", mid), ("end", p3)] {
+                assert!(off(p) < 6e-3, "piece {i} {what}: {} mm off the ellipse", off(p));
+            }
         }
     }
 }
