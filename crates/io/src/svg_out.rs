@@ -230,15 +230,7 @@ impl Page {
         // The page's Y points down, so a counter-clockwise turn here has SVG's sweep flag 0 (as
         // `arc_to`) and the axis's angle changes sign.
         let rotation = -major.angle().to_degrees();
-        Some(format!(
-            "A{} {} {} {} {} {}",
-            self.len(rx),
-            self.len(rx * ratio),
-            num(rotation),
-            u8::from(sweep > PI),
-            u8::from(!ccw),
-            self.xy(s.end())
-        ))
+        Some(format!("A{} {} {} {} {} {}", self.len(rx), self.len(rx * ratio), num(rotation), u8::from(sweep > PI), u8::from(!ccw), self.xy(s.end())))
     }
 }
 
@@ -319,7 +311,8 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
             }
             SvgShape::Curve(segs) => {
                 let mut d = page.segs_d(segs);
-                let closed = segs.first().zip(segs.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= 1e-9 * (1.0 + first.start().len()));
+                let closed =
+                    segs.first().zip(segs.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= 1e-9 * (1.0 + first.start().len()));
                 if closed && !d.is_empty() {
                     d.push('Z');
                 }
