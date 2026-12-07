@@ -19,6 +19,10 @@ pub struct Look {
     pub color: [u8; 3],
     #[serde(default = "opaque")]
     pub opacity: f64,
+    /// The library entry it was copied from (`appearance.assign` with `entry`): a look with a receipt
+    /// equals only a look with the same receipt, so `library.entry.update` replaces exactly its copies.
+    #[serde(default, skip_serializing_if = "crate::library_origin::unsaved")]
+    pub origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pbr: Option<crate::pbr_appearance::PbrParameters>,
 }
@@ -29,6 +33,8 @@ struct LookWire {
     color: [u8; 3],
     #[serde(default = "opaque")]
     opacity: f64,
+    #[serde(default, deserialize_with = "crate::library_origin::read")]
+    origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default)]
     pbr: Option<crate::pbr_appearance::PbrParameters>,
 }
@@ -39,7 +45,7 @@ impl TryFrom<LookWire> for Look {
         if value.pbr.is_some() && value.opacity != 1.0 {
             return Err("opaque PBR requires opacity 1; refraction/transmission is not supported".into());
         }
-        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr })
+        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr, origin: value.origin })
     }
 }
 
@@ -68,14 +74,14 @@ pub fn unnamed_colour(color: [u8; 3], opacity: f64) -> String {
 
 impl Look {
     pub fn custom(color: [u8; 3], opacity: f64) -> Look {
-        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None }
+        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None, origin: None }
     }
 
     /// A colour read from a file: called what the file calls it, else [`unnamed_colour`].
     pub fn imported(color: [u8; 3], opacity: f64, name: Option<&str>) -> Look {
         let opacity = opacity.clamp(0.0, 1.0);
         let name = name.map_or_else(|| unnamed_colour(color, opacity), str::to_string);
-        Look { name, color, opacity, pbr: None }
+        Look { name, color, opacity, pbr: None, origin: None }
     }
 
     /// The name to write with this look's colour in a file (a STEP `COLOUR_RGB` name): its own,
@@ -88,6 +94,12 @@ impl Look {
             return Err(crate::DocError::Invalid("opaque PBR requires opacity 1".into()));
         }
         self.pbr.map(|p| p.surface(self.color).map_err(|e| crate::DocError::Invalid(e.to_string()))).transpose()
+    }
+    /// Whether this look is the one `wanted` describes: equal to it, or equal but for a library receipt
+    /// `wanted` doesn't name. So a look given by its values finds the copies of a library entry too,
+    /// and a look given with its receipt finds only that entry's copies.
+    pub fn matches(&self, wanted: &Look) -> bool {
+        self == wanted || (wanted.origin.is_none() && self.origin.is_some() && Look { origin: None, ..self.clone() } == *wanted)
     }
     /// Colour as 0–1 fractions.
     pub fn rgb(&self) -> [f32; 3] {
@@ -179,7 +191,8 @@ impl Appearances {
     }
 
     /// Build a replacement without changing the source. Equality includes the label and
-    /// every optical value. Physical-material defaults are deliberately outside this scope.
+    /// every optical value, and the library receipt when `from` has one ([`Look::matches`]).
+    /// Physical-material defaults are deliberately outside this scope.
     /// `None` means no change, allowing callers to preserve history and revision.
     pub fn replacing(&self, from: &Look, to: &Look, scope: Option<&AppearanceScope>) -> crate::Result<Option<(Self, usize)>> {
         self.check_budget()?;
@@ -194,25 +207,25 @@ impl Appearances {
         }
         let body_in_scope = |body: &str| scope.is_none_or(|s| s.bodies.contains(body));
         let component_in_scope = |id: &u64| scope.is_none_or(|s| s.components.contains(id));
-        let count = self.bodies.iter().filter(|(body, look)| body_in_scope(body) && *look == from).count()
-            + self.faces.iter().filter(|face| body_in_scope(&face.body) && &face.look == from).count()
-            + self.components.iter().filter(|(id, look)| component_in_scope(id) && *look == from).count();
+        let count = self.bodies.iter().filter(|(body, look)| body_in_scope(body) && look.matches(from)).count()
+            + self.faces.iter().filter(|face| body_in_scope(&face.body) && face.look.matches(from)).count()
+            + self.components.iter().filter(|(id, look)| component_in_scope(id) && look.matches(from)).count();
         if count == 0 {
             return Ok(None);
         }
         let mut replaced = self.clone();
         for (body, look) in &mut replaced.bodies {
-            if body_in_scope(body) && look == from {
+            if body_in_scope(body) && look.matches(from) {
                 *look = to.clone();
             }
         }
         for face in &mut replaced.faces {
-            if body_in_scope(&face.body) && &face.look == from {
+            if body_in_scope(&face.body) && face.look.matches(from) {
                 face.look = to.clone();
             }
         }
         for (id, look) in &mut replaced.components {
-            if component_in_scope(id) && look == from {
+            if component_in_scope(id) && look.matches(from) {
                 *look = to.clone();
             }
         }
@@ -293,20 +306,21 @@ pub fn library(name: &str) -> Option<Look> {
     LIBRARY
         .iter()
         .find(|(n, _, _)| n.eq_ignore_ascii_case(name.trim()))
-        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None })
+        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None, origin: None })
         .or_else(|| {
             let (name, color, metallic, roughness) = OPAQUE_FINISHES.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name.trim()))?;
             let pbr = crate::pbr_appearance::PbrParameters::new(*metallic, *roughness, 1.5).ok()?;
-            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr) })
+            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr), origin: None })
         })
         .or_else(|| crate::appearance_pack::find(name)?.opaque_look().ok())
 }
 
-/// The look a physical material gives a body that has no appearance of its own.
+/// The look a physical material gives a body that has no appearance of its own: its row's look in
+/// [`crate::MATERIALS`], by its exact name.
 pub fn material_look(material: &str) -> Option<Look> {
-    let color = crate::material_color(material)?;
-    let opacity = if material == "Glass" { 0.25 } else { 1.0 };
-    Some(Look { name: material.to_string(), color, opacity, pbr: None })
+    let (_, _, look) = crate::MATERIALS.iter().find(|(name, ..)| *name == material)?;
+    let (color, opacity) = (*look)?;
+    Some(Look { name: material.to_string(), color, opacity, pbr: None, origin: None })
 }
 
 impl Document {
@@ -1090,8 +1104,9 @@ mod tests {
         assert_eq!(library("abs - red").map(|l| l.color), Some([196, 40, 40]));
         assert!(library("Glass - Clear").is_some_and(|l| l.opacity < 0.5));
         assert!(library("nope").is_none());
-        assert_eq!(material_look("Brass").map(|l| l.color), crate::material_color("Brass"));
+        assert_eq!(material_look("Brass").map(|l| l.color), Some([208, 172, 88]));
         assert!(material_look("Glass").is_some_and(|l| l.opacity < 1.0));
+        assert!(material_look("glass").is_none(), "a material's look is found by its exact name");
         assert_eq!(Look::custom([1, 2, 3], 7.0).opacity, 1.0);
         assert_eq!(Look::custom([255, 0, 16], 1.0).hex(), "#ff0010");
     }

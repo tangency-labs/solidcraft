@@ -492,8 +492,11 @@ fn require_keys(schema: &mut Schema, keys: &[&str]) {
     schema.insert("required".into(), Value::Array(required));
 }
 
+/// `material.assign` takes its bodies and one of `material` and `entry`.
 fn bodies_and_material_required(schema: &mut Schema) {
-    require_keys(schema, &["bodies", "material"]);
+    require_keys(schema, &["bodies"]);
+    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}]));
+    schema.insert("not".into(), json!({"required": ["material", "entry"]}));
 }
 
 /// The message of a handler's parameter error, for a reader the contract shares.
@@ -1451,6 +1454,11 @@ pub struct MaterialAssignParams {
     #[serde(default, deserialize_with = "material_name", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "material_schema")]
     pub material: Option<String>,
+    /// A library material entry's id (`library.entry.list`), in place of `material`: it is copied
+    /// into the design with a receipt (`library.entry.status`) and assigned in the same undo step.
+    /// One of SolidCraft's old built-in materials (Steel, ...) is named, not copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 fn material_bodies_schema(_: &mut SchemaGenerator) -> Schema {
@@ -1468,6 +1476,13 @@ pub struct MaterialAssignResult {
     pub bodies: Vec<String>,
     /// The material's name as the design has it.
     pub material: String,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// Whether an earlier copy of the entry was used; absent when nothing was copied (an old
+    /// built-in material is named, not copied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

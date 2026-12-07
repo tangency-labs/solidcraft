@@ -22,7 +22,7 @@ advanced rendering. The result reports `analysis_solver_available: false` and
 | `material.list` | Retains the 14 built-in density rows and includes engineering details for design-owned materials that have a card. Read-only. |
 | `material.properties.validate` | Reviews a supplied candidate without saving or assigning it. |
 
-The `physical_card` value is the schema-1 card object described below. Its typed
+The `physical_card` value is the schema 1, 2 or 3 card object described below. Its typed
 wrapper revalidates input during commands and deserialization. Invalid data refuses
 before changes to the material name, body/configuration references, assigned
 density, appearance or undo history. Renaming, optical edits and density-only
@@ -39,8 +39,8 @@ does not supply optical properties or mechanical axes for a body.
 
 New files declare the `physical-material-cards` pending format change. Older
 designs without a card need no data migration and retain unspecified engineering
-properties. The last released reader refuses the newer format; a pending build
-without this descriptor refuses the unknown change. No historical format number
+properties. The last release opens a newer design with a warning and keeps what
+it can't read (`crates/doc/src/newer_file.rs`). No historical format number
 or previous migration is repurposed.
 
 Engineering constants such as elastic moduli can exceed the geometry coordinate
@@ -56,13 +56,13 @@ supported; explicit v1 export refuses any card or PBR loss before writing, inclu
 empty cards whose designation/source information matters. See [local material
 libraries](book/src/dev/local-libraries.md) for copy, collision, file and size contracts.
 
-## Contract (standalone card schema 1)
+## Contract (standalone card schemas 1 and 2)
 
 ### Candidate review window
 
 Search for **Validate Physical Material Data** in the command palette (or use
 `ui.start` with `material.properties.validate`) to open the candidate reviewer.
-Paste a schema-1 card object and choose **Review card**. The existing engine
+Paste a card object and choose **Review card**. The existing engine
 validator checks it; the window shows known properties in SI units, unknown
 properties, per-property conditions and source claims as inert text. Material-local
 axes do not assign a frame to a body. Isotropic G/K come from the engine report.
@@ -92,6 +92,10 @@ Source IDs remain stable in the form; source titles, type, license and reference
 are editable. Sources still in use cannot be removed. Changing elasticity model
 clears its numeric draft fields and requires explicit values for the new model.
 
+The draft edits schema 1 cards only. A schema 2 or 3 card shows every value in the panel,
+with a note that the card is kept as it is. Name and density stay editable, and
+Save and Duplicate keep the card unchanged.
+
 **Save** runs one `material.create` or `material.edit` command and keeps that change
 with normal undo/redo, without assigning the material to any selected body.
 **Cancel** closes the panel and discards only an unsaved draft; it never rolls back
@@ -114,7 +118,7 @@ that a numerical card is engineering certification.
 Local file import remains a separate operation. No dataset or rendering capability
 is supplied by reviewing or saving a card.
 
-A card has `schema_version: 1`, `designation`, `family` (`wood`, `polymer`, `glass`,
+A card has `schema_version` (1, or 2 or 3 as described below), `designation`, `family` (`wood`, `polymer`, `glass`,
 `metal`, `other`), `sources` and `properties`. Source IDs are exact, case-sensitive
 local references. Each source has `id`, `title`, `kind` (`user_supplied`,
 `measurement`, `public_reference`, `illustrative`), optional `license` and
@@ -160,7 +164,7 @@ Moisture is kg water / kg dry material and can exceed one. It is not a wet-mass
 fraction. Unspecified temperature/state, wood moisture or polymer strain rate are
 reported in `unspecified_conditions`; they are not guessed or replaced by zero.
 The validation report also returns `missing_condition_fields`, a map from each
-incomplete property kind to its exact absent field names. Temperature and state
+incomplete property label to its exact absent field names. Temperature and state
 apply to every family; wood additionally checks dry-basis moisture and polymers
 strain rate, following the same reporting policy as `unspecified_conditions`.
 For example, a wood density with temperature and state but no moisture reports
@@ -171,14 +175,110 @@ Older serialized validation reports without the map deserialize with an empty
 map; regenerate validation from the card to obtain the missing-field detail.
 The family label does not certify that a chosen constitutive model fits a material.
 Scalar strengths are individual measurements, not a three-dimensional failure
-envelope. Typed strength directions and test methods remain a separate extension.
+envelope. Schema 2 adds a direction and a test method to each value.
+
+## Card schema 2
+
+A card says `schema_version: 2` when it uses anything below, and only then. A card
+that fits schema 1 must say 1; a card that needs 2 and says 1 is refused with the
+first thing that needs 2. A schema 1 card saves with the same bytes as before, so
+its library revision and linked-body fingerprint stay the same.
+
+The card itself may add three optional fields:
+
+| Field | Meaning |
+|---|---|
+| `description` | Free text up to 4,096 bytes; line breaks and tabs are allowed. |
+| `designations` | Up to 32 other names for the same material, 128 bytes each. |
+| `similar_to` | Up to 32 names of similar materials, 128 bytes each. Similar is not equal. |
+
+Each property may add `basis`, the kind of value it is: `minimum`, `typical`,
+`nominal`, `characteristic`, `a_basis`, `b_basis` or `maximum`. A property without
+a basis is listed in the report's `unspecified_basis`; nothing is guessed.
+Conditions may add `direction` and `method`. The direction is one of `axis1`,
+`axis2`, `axis3`, `longitudinal`, `radial`, `tangential`, `xy`, `xz` or `z`. The
+last three name a printed part's build directions. The method is free text up to
+256 bytes, such as the name of a test standard. Neither is checked against a
+standard.
+
+Schema 2 adds seven property kinds:
+
+| `data.kind` | Explicit fields | Admission range |
+|---|---|---|
+| `elongation_break` | `ratio` (strain at break, 0.05 for 5%) | above 0, at most 100 |
+| `proof_stress`, `flexural_strength`, `flexural_modulus`, `tensile_modulus` | `pa` | above 0, at most 1e15 Pa |
+| `hardness` | `scale`, `value` | see below |
+| `heat_deflection` | `k`, optional `load_pa` | k above 0, at most 20,000 K; load above 0, at most 1e9 Pa |
+
+Hardness scales are `brinell` and `vickers` (above 0, at most 1e5), `rockwell_b`
+(0 to 130), and `rockwell_c`, `shore_a` and `shore_d` (0 to 100). A hardness value
+on one scale is never converted to another. A heat deflection value without its
+test load is listed under `load_pa` in `missing_condition_fields`.
+
+A kind may repeat when the repeats differ in direction, basis, hardness scale or
+heat deflection load. Each property has a label made of its kind and those
+qualifiers, such as `tensile_strength:z:minimum` or `hardness:shore_d`. Report maps
+use the label as their key. Two values with the same label are refused; at other
+temperatures they need temperature tables, which come later. Density, elasticity,
+thermal conductivity, thermal expansion and specific heat never repeat and take no
+direction. Heat deflection takes no direction either.
+
+Schema 2 needs the `material-card-v2` pending format change. The last release
+opens such a design with a warning, leaves its design-owned materials out (bodies
+use the default material) and keeps them. Saving puts them back unless a material
+was made in that release.
+
+## Card schema 3
+
+Schema 3 holds the design values of wrought metal, as handbooks of aerospace
+materials such as MIL-HDBK-5J give them (#27576). A card says `schema_version: 3`
+when it uses anything below, and only then, by the same rule as schema 2: a card
+that fits schema 2 says 2, and a card that needs 3 and says 1 or 2 is refused with
+the first thing that needs 3.
+
+Conditions may add:
+
+| Field | Meaning |
+|---|---|
+| `direction` | Two more grain directions: `long_transverse` (across the rolling direction, in the width) and `short_transverse` (through the thickness). `longitudinal` is the rolling or extrusion direction, as before. |
+| `product_form` | The form the value holds for: `sheet`, `plate`, `bar` (with rod and rolled shapes), `wire`, `tube`, `extrusion`, `forging`, `hand_forging` or `casting`. |
+| `thickness_min_m`, `thickness_max_m` | The thickness range the value holds for, in metres: above 0, at most 10 m, the least first. Either may be left out when the source gives only one end. |
+
+Schema 3 adds four property kinds:
+
+| `data.kind` | Explicit fields | Admission range |
+|---|---|---|
+| `compressive_yield_strength` | `pa` | above 0, at most 1e15 Pa |
+| `bearing_ultimate_strength`, `bearing_yield_strength` | `pa`, `edge_distance_ratio` | above 0, at most 1e15 Pa; ratio above 0, at most 100 |
+| `compression_modulus` | `pa` | above 0, at most 1e15 Pa |
+
+`compressive_yield_strength` is the 0.2 % offset yield in compression;
+`compressive_strength` stays the ultimate. A bearing value is the strength of a
+hole's edge under a pin, at the ratio of the hole centre's distance from the edge
+to the hole's diameter (e/D). Its label names that ratio, such as
+`bearing_yield_strength:e_d_1.5:a_basis`, so the values at e/D = 1.5 and 2.0
+repeat without a clash. `compression_modulus` is Young's modulus in compression
+when a source gives it apart from the tensile one; `elasticity` stays the complete
+stiffness. The four kinds take a direction and repeat like the other strengths.
+
+Schema 3 needs the `material-card-v3` pending format change, and the last release
+treats it as it treats schema 2.
+
+The built-in library's MIL-HDBK-5J cards use schema 3. Each value's `state` names
+the handbook table and page, and the printed number before its exact conversion to
+SI. A, B and S basis map to `a_basis`, `b_basis` and `minimum`; the handbook's
+elastic constants and densities are typical values. The handbook's thermal curves
+and its shear modulus G are left off. MIL-HDBK-5J is no longer current: MMPDS
+replaced it in 2004, so a design checks these values against the current
+specification.
 
 ## Admission limits
 
 Before cloning/deserializing JSON: at most 2,048 nodes, depth 12, 32 array entries
 or object fields and a 256 KiB conservative accounting budget (32 bytes per node
-plus string/key bytes). The typed record allows 32 sources and 16 properties;
-duplicate source IDs or property kinds and unknown fields are rejected.
+plus string/key bytes). The typed record allows 32 sources and 32 properties;
+duplicate source IDs, repeats that schemas 2 and 3 do not allow and unknown fields are
+rejected.
 
 Text limits in UTF-8 bytes: designation/title 256, source ID 128, license 512,
 reference 2,048 and state 1,024; controls and blank text are rejected. All numeric
@@ -223,8 +323,8 @@ still required. No assigned mass, saved material or appearance changes.
 ## Next phases and references
 
 Portable engineering-card catalog v2 copies the validated records above. Scalar v1
-remains a strict compatibility format. Curves,
-uncertainty, hardness scales, viscoelasticity and failure criteria remain later work.
+remains a strict compatibility format. Curves, temperature tables, value ranges,
+uncertainty, viscoelasticity and failure criteria remain later work.
 Visual PBR/texture/environment consumption uses the renderer contract requested
 in #813, with #909/#837 input utilities; accepting physical data advertises none
 of those capabilities.
@@ -286,8 +386,9 @@ claims are preserved, not certified, and this does not add an analysis solver.
 
 The single pending descriptor is `material-engineering-cards.rs`. The build
 assigns the pending format automatically; no released number, history or migration
-is edited. Older designs keep absent cards as unknown. Older readers refuse the
-newer saved format rather than silently losing engineering records.
+is edited. Older designs keep absent cards as unknown. The last release opens a
+newer design with a warning and keeps the engineering records it can't read.
+Schema 2 cards add `material-card-v2.rs`, and schema 3 cards `material-card-v3.rs`.
 
 Only `user_materials[].physical_card` receives the typed SI admission needed for
 elastic moduli above coordinate limits. Other numeric/depth limits, including the

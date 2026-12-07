@@ -263,6 +263,7 @@ pub(crate) mod inspect;
 mod interference;
 pub(crate) mod joints;
 mod libraries;
+mod library_copy;
 mod limit_warnings;
 mod machinability;
 pub mod mass_properties;

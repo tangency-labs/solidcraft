@@ -35,7 +35,7 @@ pub struct DirectionalModulusParams {
 /// The card, checked by the handler (`admit_card`), with its messages.
 pub(super) fn card_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "A schema_version 1 engineering material card in SI units (see docs/physical-material-cards.md).",
+        "description": "A schema_version 1, 2 or 3 engineering material card in SI units (see docs/physical-material-cards.md). Version 2 adds a basis, a direction and a test method per property, and more property kinds. Version 3 adds grain directions across the rolling direction, compressive yield and bearing strength, compression modulus, and a product form and thickness range per property.",
         "type": "object"
     })
 }
@@ -133,11 +133,14 @@ pub struct CardValidation {
     pub property_kinds: Vec<String>,
     /// The shear and bulk moduli an isotropic card's numbers imply.
     pub isotropic_moduli: Option<CardModuli>,
-    /// The property kinds given without every condition they hold at (temperature, state, and
-    /// moisture for wood or strain rate for polymers).
+    /// The labels of the properties given without every condition they hold at (temperature,
+    /// state, moisture for wood, strain rate for polymers, a heat deflection value's load).
     pub unspecified_conditions: Vec<String>,
-    /// Per property kind: the condition fields it lacks.
+    /// Per property label: the condition fields it lacks. A label is the property's kind, then
+    /// what tells its repeats apart (`tensile_strength:z`, `hardness:shore_a`).
     pub missing_condition_fields: BTreeMap<String, Vec<String>>,
+    /// The labels of the properties that don't say their basis (minimum, typical, ...).
+    pub unspecified_basis: Vec<String>,
     /// The sources the card's properties cite, which still need review.
     pub source_review_required: Vec<String>,
     /// Always false: there is no analysis solver.
@@ -155,6 +158,7 @@ impl From<Validation> for CardValidation {
             isotropic_moduli,
             unspecified_conditions,
             missing_condition_fields,
+            unspecified_basis,
             source_review_required,
             analysis_solver_available,
             rendering_properties_available,
@@ -165,6 +169,7 @@ impl From<Validation> for CardValidation {
             isotropic_moduli: isotropic_moduli.map(|IsotropicModuli { shear_pa, bulk_pa }| CardModuli { shear_pa, bulk_pa }),
             unspecified_conditions,
             missing_condition_fields,
+            unspecified_basis,
             source_review_required,
             analysis_solver_available,
             rendering_properties_available,

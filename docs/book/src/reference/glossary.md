@@ -629,6 +629,21 @@ its provenance, not its place.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
 
+### library receipt
+
+What a design's copy of a *library entry* keeps about where it came from: the library, the entry,
+the entry's revision then, and a hash of the values copied.
+
+The design owns the copy; the receipt only lets SolidCraft say whether the library has a newer
+revision or the copy was changed in the design, and update the copy. A copy from a library file
+(`library.apply`) has no receipt.
+
+- **In SolidCraft:** `solidcraft_doc::library_origin::LibraryOrigin`, the `origin` key of a design
+  material and of a look; `library.entry.status`, `library.entry.update`.
+- **Don't use:** link (a design's link to another file is something else), reference, source.
+- **Elsewhere:** library link, catalog origin.
+- **For translators:** a note of where a copy came from; not a shop receipt or a payment.
+
 ### line group
 
 The set of line widths a drawing's lines are drawn in, named by the width of its wide line.
@@ -692,6 +707,23 @@ A material sets mass, centre of gravity and strength values. How the body looks 
 - **Don't use:** material for a render or visual material.
 - **Elsewhere:** material, physical material.
 - **For translators:** not an appearance.
+
+### material card
+
+A record of a *material*'s engineering values, each with its source and the conditions it was
+measured under.
+
+A card is checked when it is read and never changes the density used for mass. Schema 2 adds a
+*value basis*, a direction and a test method to each value, and more kinds of value. Schema 3
+adds the design values of wrought metal: grain directions across the rolling direction,
+compressive yield and bearing strength, compression modulus, and the product form and thickness
+range a value holds for.
+
+- **In SolidCraft:** `solidcraft_doc::physical_material::MaterialCard`; the `physical_card` key of
+  `material.create`, `material.edit` and `user_materials`; `material.properties.validate`.
+- **Don't use:** datasheet (that is a supplier's document), material data sheet.
+- **Elsewhere:** material card, material record, engineering data.
+- **For translators:** a record of values; not a playing card or a card in the user interface.
 
 ### material library
 
@@ -1284,6 +1316,20 @@ The default. It mixes freely with a *Linked design*: a `.sc` may link part and a
 - **Don't use:** hybrid design, single-file mode.
 - **Elsewhere:** multi-body part file.
 - **For translators:** one file holds all of the design.
+
+### value basis
+
+What kind of number a value on a *material card* is: a least, greatest, typical, stated or
+statistical value.
+
+A value with no basis is reported as unspecified; nothing is assumed. The A and B bases are the
+statistical lower bounds that 99% and 90% of a population meet with 95% confidence.
+
+- **In SolidCraft:** the `basis` key of a card property (`minimum`, `typical`, `nominal`,
+  `characteristic`, `a_basis`, `b_basis`, `maximum`); the report's `unspecified_basis` list.
+- **Don't use:** value type, quality (both mean other things).
+- **Elsewhere:** basis, design allowable basis, value type.
+- **For translators:** the basis of a number; not a base plane or a base feature.
 
 ### view angles
 

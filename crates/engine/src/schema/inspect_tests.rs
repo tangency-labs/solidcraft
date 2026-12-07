@@ -400,7 +400,7 @@ fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "items", "mode", "names_only", "within"]);
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
-    assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "material"]);
+    assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "material"]);
     assert_keys(input_schema_for::<SketchInspectParams>(), &["sketch"]);
     assert_keys(input_schema_for::<DocumentRevisionParams>(), &[]);
 }
@@ -533,7 +533,7 @@ fn the_types_read_each_key_as_the_handler_does() {
 }
 
 /// The schemas say what the handlers need: `material.assign` can't do without `bodies` and
-/// `material`, though its type leaves them to the handler's message; `inspect.measure` takes
+/// `material` or `entry` (one of them), though its type leaves them to the handler's message; `inspect.measure` takes
 /// bodies or items.
 #[test]
 fn the_schemas_take_what_the_handlers_read() {
@@ -552,6 +552,9 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"bodies": ["A"]}), false),
             (json!({"bodies": [], "material": "Steel"}), false),
             (json!({"bodies": ["A"], "material": 4}), false),
+            (json!({"bodies": ["A"], "entry": "user.shop/material-steel"}), true),
+            (json!({"bodies": ["A"], "material": "Steel", "entry": "user.shop/material-steel"}), false),
+            (json!({"bodies": ["A"], "entry": 4}), false),
         ],
     );
     takes(

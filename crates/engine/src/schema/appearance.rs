@@ -36,6 +36,10 @@ pub struct AppearanceAssignParams {
     /// Components, by name or id, or a placement's name (`K:2`).
     #[serde(default)]
     pub components: Option<StringList>,
+    /// A library appearance entry's id (`library.entry.list`), in place of the look keys: its
+    /// look, copied into the design with a receipt (`library.entry.status`).
+    #[serde(default)]
+    pub entry: Option<String>,
     /// A library appearance's name or a starter recipe's name or stable `starter.*` id (see
     /// `appearance.library`). In the app, also a look's name or entry ID in the local library
     /// the Appearance panel keeps; a name several of its looks share is refused. With `color`
@@ -250,6 +254,9 @@ pub struct AppearanceAssignResult {
     /// The components, by id.
     pub components: Vec<u64>,
     pub appearance: Option<LookReply>,
+    /// The library entry the look was copied from, when `entry` gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

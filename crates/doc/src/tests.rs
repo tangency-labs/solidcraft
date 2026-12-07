@@ -2512,7 +2512,7 @@ fn a_body_reads_the_material_its_mass_is_computed_with() {
     let usable = [("Walnut", 0.65), ("Mote", f64::MIN_POSITIVE), ("Limit", MAX_DENSITY)];
     let unusable = [("Broken", -3.0), ("Weightless", 0.0), ("Beyond", MAX_DENSITY.next_up())];
     for (name, density) in usable.into_iter().chain(unusable) {
-        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None });
+        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None, origin: None });
     }
     // (body, its assignment as stored, the material it reads and weighs, that material's density)
     let cases = [
@@ -2800,6 +2800,73 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     assert_eq!(doc.body_material("AB_mir"), "Steel");
     doc.materials.insert("B".into(), "Brass".into());
     assert_eq!(doc.body_material("AB_mir"), DEFAULT_MATERIAL);
+}
+
+/// #12982: a design material and a look copied from a library keep their receipts through a save
+/// and a reopen, and a design without receipts saves no `origin` key at all.
+#[test]
+fn library_receipts_save_and_read_back_exactly() {
+    use crate::appearance::Look;
+    use crate::library_origin::LibraryOrigin;
+    let hex = |c: char| c.to_string().repeat(64);
+    let mut doc = Document::new("receipts");
+    doc.user_materials.push(UserMaterial { name: "Plain".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    assert!(!doc.to_json().contains("\"origin\""), "a design without receipts saves none");
+    let origin = LibraryOrigin::new("user.shop/material-s355", &hex('a'), &hex('b')).unwrap();
+    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 7.85, origin: Some(origin), appearance: None, physical_card: None });
+    let receipt = LibraryOrigin::new("user.shop/appearance-oak", &hex('c'), &hex('d'));
+    let look = Look { origin: receipt, ..Look::custom([180, 120, 70], 1.0) };
+    doc.appearances.bodies.insert("Body1".into(), look.clone());
+    let back = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.user_materials, doc.user_materials);
+    assert_eq!(back.appearances.bodies.get("Body1"), Some(&look));
+    let entry = back.user_materials.get(1).and_then(|m| m.origin.as_ref()).map(LibraryOrigin::entry);
+    assert_eq!(entry, Some("user.shop/material-s355"));
+    // A look given by its values finds the copy; the copy's receipt is not found in a plain look.
+    assert!(look.matches(&Look::custom([180, 120, 70], 1.0)));
+    assert!(!Look::custom([180, 120, 70], 1.0).matches(&look));
+}
+
+/// #12982: a receipt a file holds in a shape no receipt has (the wrong length or case of a hash, an
+/// entry of another library, a 10 KB id, a missing or unknown key) never stops the design from
+/// opening and is never trusted: it reads as damaged and the next save leaves it out.
+#[test]
+fn a_damaged_library_receipt_reads_as_damaged_and_is_not_saved() {
+    let hex = "a".repeat(64);
+    let good = serde_json::json!({"library": "user.shop", "entry": "user.shop/material-s355", "revision": hex, "values": hex});
+    let mut damaged = vec![serde_json::json!("a receipt"), serde_json::json!({"library": "user.shop"}), serde_json::json!(7)];
+    let changes = [
+        ("revision", serde_json::json!("a".repeat(63))),
+        ("values", serde_json::json!("A".repeat(64))),
+        ("entry", serde_json::json!("user.other/material-s355")),
+        ("library", serde_json::json!("x".repeat(10_000))),
+        ("entry", serde_json::json!(format!("user.shop/{}", "y".repeat(10_000)))),
+        ("values", serde_json::json!(5)),
+        ("extra", serde_json::json!(true)),
+    ];
+    for (key, value) in changes {
+        let mut origin = good.clone();
+        origin[key] = value;
+        damaged.push(origin);
+    }
+    let mut doc = Document::new("damaged");
+    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    doc.appearances.bodies.insert("Body1".into(), crate::appearance::Look::custom([1, 2, 3], 1.0));
+    let saved: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    for origin in damaged {
+        let mut file = saved.clone();
+        file["user_materials"][0]["origin"] = origin.clone();
+        file["appearances"]["bodies"]["Body1"]["origin"] = origin.clone();
+        let read = Document::from_json(&file.to_string()).unwrap_or_else(|e| panic!("{origin}: {e}"));
+        let material = read.user_materials.first().and_then(|m| m.origin.as_ref());
+        let look = read.appearances.bodies.get("Body1").and_then(|l| l.origin.as_ref());
+        assert!(material.is_some_and(|o| o.is_damaged()) && look.is_some_and(|o| o.is_damaged()), "{origin}");
+        assert!(!read.to_json().contains("\"origin\""), "{origin}: a damaged receipt is not saved");
+    }
+    let mut file = saved;
+    file["user_materials"][0]["origin"] = good;
+    let read = Document::from_json(&file.to_string()).unwrap();
+    assert!(read.user_materials[0].origin.as_ref().is_some_and(|o| !o.is_damaged()), "the well-formed receipt reads");
 }
 
 #[test]
@@ -6990,7 +7057,9 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
     // Body 0: explicit body look + two overrides on face 0 (later wins) + one on face 1.
     doc.appearances.bodies.insert(name0.clone(), Look::custom([10, 20, 30], 0.8));
     // Component A (owns body 1): named component look.
-    doc.appearances.components.insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None });
+    doc.appearances
+        .components
+        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, origin: None });
     // Body 2 (in comp_b): physical material fallback.
     doc.materials.insert(name2.clone(), "Copper".into());
 

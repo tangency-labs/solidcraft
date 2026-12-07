@@ -8669,7 +8669,13 @@ mod tests {
 
             let mut edited = Session::default();
             run(&mut edited, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
-            edited.doc_mut().user_materials.push(UserMaterial { name: "CustomMat".into(), density: 3.4, appearance: None, physical_card: None });
+            edited.doc_mut().user_materials.push(UserMaterial {
+                name: "CustomMat".into(),
+                origin: None,
+                density: 3.4,
+                appearance: None,
+                physical_card: None,
+            });
             run(&mut edited, "material.assign", json!({"bodies": ["Block"], "material": "CustomMat"}));
             run(&mut edited, "file.save", json!({"path": part}));
 
@@ -8713,7 +8719,13 @@ mod tests {
         // Rewrite the child with a custom material and a new appearance.
         let mut updated = Session::default();
         run(&mut updated, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
-        updated.doc_mut().user_materials.push(UserMaterial { name: "CustomMat".into(), density: 3.4, appearance: None, physical_card: None });
+        updated.doc_mut().user_materials.push(UserMaterial {
+            name: "CustomMat".into(),
+            origin: None,
+            density: 3.4,
+            appearance: None,
+            physical_card: None,
+        });
         run(&mut updated, "material.assign", json!({"bodies": ["Block"], "material": "CustomMat"}));
         updated.doc_mut().appearances.bodies.insert("Block".into(), solidcraft_doc::appearance::Look::custom([20, 40, 60], 1.0));
         run(&mut updated, "file.save", json!({"path": part}));

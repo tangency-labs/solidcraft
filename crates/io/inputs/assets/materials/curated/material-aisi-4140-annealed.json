@@ -1,0 +1,91 @@
+{
+  "id": "material-aisi-4140-annealed",
+  "look": "appearance-steel-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "AISI 4140, annealed",
+    "family": "metal",
+    "description": "The only grade value is the 42CrMo4 page's \"+A\" hardness. The density, elasticity and expansion are the same page's \"Other properties (typical values)\" block. They are reused because this is the same page and the same grade: the page names AISI 4140 as 42CrMo4's equivalent.\nOvako's page says its data are general guidance only, with no warranty.",
+    "designations": [
+      "AISI 4140",
+      "42CrMo4 +A"
+    ],
+    "sources": [
+      {
+        "id": "S41",
+        "title": "Ovako AB, Steel Navigator, \"42CrMo4\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from Ovako AB's public page; the page is not copied or redistributed.",
+        "reference": "https://steelnavigator.ovako.com/steel-grades/42crmo4"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 241
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"241 HB typical\"; 42CrMo4 \"+A\", \"Round bar\", \"25 < 160\""
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7800
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Other properties (typical values)\"; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 210000000000,
+            "poisson_ratio": 0.3
+          }
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Other properties (typical values)\"; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000012,
+            0.000012,
+            0.000012
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Average CTE 20-300°C\""
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

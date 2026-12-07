@@ -77,6 +77,7 @@ pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
 pub mod kernel_stamp;
+pub mod library_origin;
 mod lineage;
 mod mesh_reconstruct;
 pub mod metadata;

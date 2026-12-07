@@ -7,12 +7,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{DocError, Result};
 
+/// Everything a schema 2 card adds is optional and left out when empty, so a schema 1 card
+/// saves the same bytes as before schema 2 existed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialCard {
+    /// 1, or 2 when the card holds anything schema 1 can't (`needed_version`).
     pub schema_version: u32,
     pub designation: String,
     pub family: Family,
+    /// Schema 2: free text about the material. Line breaks and tabs are allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Schema 2: the same grade under other names, which search treats as this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub designations: Vec<String>,
+    /// Schema 2: near equivalents, which are not the same grade.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub similar_to: Vec<String>,
     pub sources: Vec<Source>,
     pub properties: Vec<Property>,
 }
@@ -79,8 +91,13 @@ pub struct Property {
     pub source_id: String,
     #[serde(default)]
     pub conditions: Conditions,
+    /// Schema 2: what the value promises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<Basis>,
 }
 
+/// Schema 1's four fields are written even when empty (`null`): their bytes are in library
+/// revisions. Schema 2's fields are left out when empty.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Conditions {
@@ -89,6 +106,89 @@ pub struct Conditions {
     pub moisture_dry_basis_kg_kg: Option<f64>,
     pub strain_rate_per_s: Option<f64>,
     pub state: Option<String>,
+    /// Schema 2: the direction the value was measured in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+    /// Schema 2: the test method as text, such as "ISO 527-2, 1A" or "HBW 10/3000".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Schema 3: the product form the value holds for, such as sheet or extrusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_form: Option<ProductForm>,
+    /// Schema 3: the thinnest stock the value holds for, in metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_min_m: Option<f64>,
+    /// Schema 3: the thickest stock the value holds for, in metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_max_m: Option<f64>,
+}
+
+/// The form a metal was made into. A design value of wrought metal depends on it.
+/// `bar` includes rod and rolled shapes, and `tube` includes pipe.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductForm {
+    Sheet,
+    Plate,
+    Bar,
+    Wire,
+    Tube,
+    Extrusion,
+    Forging,
+    HandForging,
+    Casting,
+}
+
+/// What a value promises (MatML calls it a qualifier). A and B basis are the 95 % lower
+/// confidence bounds on the 1st and 10th percentile.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    Minimum,
+    Typical,
+    Nominal,
+    Characteristic,
+    ABasis,
+    BBasis,
+    Maximum,
+}
+
+/// The direction a value was measured in: the card's material axes, wood's grain axes, or a
+/// printed part's layers (`xy` in the layer, `z` across the layers). Wrought metal's grain
+/// directions are `longitudinal` (the direction of rolling or extrusion), and, from schema 3,
+/// `long_transverse` (across it, in the width) and `short_transverse` (through the thickness).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Axis1,
+    Axis2,
+    Axis3,
+    Longitudinal,
+    Radial,
+    Tangential,
+    Xy,
+    Xz,
+    Z,
+    LongTransverse,
+    ShortTransverse,
+}
+
+impl Direction {
+    fn since_version_3(self) -> bool {
+        matches!(self, Self::LongTransverse | Self::ShortTransverse)
+    }
+}
+
+/// A hardness scale: Brinell (HBW), Vickers (HV), Rockwell B and C (HRB, HRC), Shore A and D.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardnessScale {
+    Brinell,
+    Vickers,
+    RockwellB,
+    RockwellC,
+    ShoreA,
+    ShoreD,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -98,6 +198,21 @@ pub enum MaterialAxes {
     WoodLrt,
 }
 
+/// One property's value, in SI units. The kinds from `ElongationBreak` on are schema 2:
+/// - `ElongationBreak`: strain at break as a ratio (0.58 is 58 %).
+/// - `ProofStress`: a fastener's stress under its proof load (ISO 898-1 Sp). Rp0.2 is `YieldStrength`.
+/// - `Hardness`: a hardness number on its scale.
+/// - `HeatDeflection`: heat deflection temperature (ISO 75), with its test stress when it is known.
+/// - `FlexuralStrength` and `FlexuralModulus`: ISO 178 values.
+/// - `TensileModulus`: Young's modulus from a tensile test in one direction, as printed parts'
+///   sheets give it. `Elasticity` stays the complete stiffness.
+///
+/// The kinds from `CompressiveYieldStrength` on are schema 3:
+/// - `CompressiveYieldStrength`: the compressive stress at 0.2 % offset (Fcy). `CompressiveStrength`
+///   is the ultimate.
+/// - `BearingUltimateStrength` and `BearingYieldStrength`: a pin bearing on the edge of a hole (Fbru,
+///   Fbry), at the ratio of the hole centre's distance from the edge to the hole's diameter (e/D).
+/// - `CompressionModulus`: Young's modulus in compression (Ec), when it differs from the tensile one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PropertyData {
@@ -110,6 +225,17 @@ pub enum PropertyData {
     ThermalConductivity { w_m_k: [f64; 3], axes: MaterialAxes },
     ThermalExpansion { per_k: [f64; 3], axes: MaterialAxes },
     SpecificHeat { j_kg_k: f64 },
+    ElongationBreak { ratio: f64 },
+    ProofStress { pa: f64 },
+    Hardness { scale: HardnessScale, value: f64 },
+    HeatDeflection { k: f64, load_pa: Option<f64> },
+    FlexuralStrength { pa: f64 },
+    FlexuralModulus { pa: f64 },
+    TensileModulus { pa: f64 },
+    CompressiveYieldStrength { pa: f64 },
+    BearingUltimateStrength { pa: f64, edge_distance_ratio: f64 },
+    BearingYieldStrength { pa: f64, edge_distance_ratio: f64 },
+    CompressionModulus { pa: f64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -141,10 +267,13 @@ pub struct Validation {
     pub property_kinds: Vec<String>,
     pub isotropic_moduli: Option<IsotropicModuli>,
     pub unspecified_conditions: Vec<String>,
-    /// Property kind -> absent condition fields under the existing family policy.
+    /// Property label -> absent condition fields under the existing family policy.
     /// Empty when reading an older report that did not include this detail.
     #[serde(default)]
     pub missing_condition_fields: BTreeMap<String, Vec<String>>,
+    /// The labels of properties that don't say their basis. Empty in an older report.
+    #[serde(default)]
+    pub unspecified_basis: Vec<String>,
     pub source_review_required: Vec<String>,
     pub analysis_solver_available: bool,
     pub rendering_properties_available: bool,
@@ -158,6 +287,19 @@ fn text(value: &str, limit: usize, field: &str) -> Result<()> {
         return Err(invalid(format!("{field}: expected nonempty text of at most {limit} UTF-8 bytes without controls")));
     }
     Ok(())
+}
+/// Like `text`, but line breaks and tabs are allowed: a description is written in paragraphs.
+fn prose(value: &str, limit: usize, field: &str) -> Result<()> {
+    if value.trim().is_empty() || value.len() > limit || value.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        return Err(invalid(format!(
+            "{field}: expected nonempty text of at most {limit} UTF-8 bytes without controls other than line breaks and tabs"
+        )));
+    }
+    Ok(())
+}
+/// The name a value of one of the card's enums is saved under, such as `shore_a`.
+pub fn schema_id(value: &impl Serialize) -> String {
+    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 fn number(value: f64, low: f64, high: f64, field: &str) -> Result<()> {
     if !value.is_finite() || value < low || value > high {
@@ -234,14 +376,88 @@ impl PropertyData {
             Self::ThermalConductivity { .. } => "thermal_conductivity",
             Self::ThermalExpansion { .. } => "thermal_expansion",
             Self::SpecificHeat { .. } => "specific_heat",
+            Self::ElongationBreak { .. } => "elongation_break",
+            Self::ProofStress { .. } => "proof_stress",
+            Self::Hardness { .. } => "hardness",
+            Self::HeatDeflection { .. } => "heat_deflection",
+            Self::FlexuralStrength { .. } => "flexural_strength",
+            Self::FlexuralModulus { .. } => "flexural_modulus",
+            Self::TensileModulus { .. } => "tensile_modulus",
+            Self::CompressiveYieldStrength { .. } => "compressive_yield_strength",
+            Self::BearingUltimateStrength { .. } => "bearing_ultimate_strength",
+            Self::BearingYieldStrength { .. } => "bearing_yield_strength",
+            Self::CompressionModulus { .. } => "compression_modulus",
         }
+    }
+    /// A kind card schema 2 doesn't have.
+    fn since_version_3(&self) -> bool {
+        matches!(
+            self,
+            Self::CompressiveYieldStrength { .. }
+                | Self::BearingUltimateStrength { .. }
+                | Self::BearingYieldStrength { .. }
+                | Self::CompressionModulus { .. }
+        )
+    }
+    /// A kind card schema 1 doesn't have.
+    fn since_version_2(&self) -> bool {
+        matches!(
+            self,
+            Self::ElongationBreak { .. }
+                | Self::ProofStress { .. }
+                | Self::Hardness { .. }
+                | Self::HeatDeflection { .. }
+                | Self::FlexuralStrength { .. }
+                | Self::FlexuralModulus { .. }
+                | Self::TensileModulus { .. }
+        )
+    }
+    /// A kind a card holds once. Elasticity and the thermal values carry their own axes, and
+    /// one density keeps the density comparison unambiguous.
+    fn single(&self) -> bool {
+        matches!(
+            self,
+            Self::Density { .. }
+                | Self::Elasticity { .. }
+                | Self::ThermalConductivity { .. }
+                | Self::ThermalExpansion { .. }
+                | Self::SpecificHeat { .. }
+        )
+    }
+    /// A test value that can differ with the direction it was measured in.
+    fn takes_direction(&self) -> bool {
+        !self.single() && !matches!(self, Self::HeatDeflection { .. })
     }
     fn validate(&self) -> Result<Option<IsotropicModuli>> {
         match self {
             Self::Density { kg_m3 } => positive(*kg_m3, 1e6, "density.kg_m3")?,
             Self::Elasticity { model } => return model.validate(),
-            Self::TensileStrength { pa } | Self::CompressiveStrength { pa } | Self::YieldStrength { pa } | Self::ShearStrength { pa } => {
-                positive(*pa, 1e15, self.kind())?
+            Self::TensileStrength { pa }
+            | Self::CompressiveStrength { pa }
+            | Self::YieldStrength { pa }
+            | Self::ShearStrength { pa }
+            | Self::ProofStress { pa }
+            | Self::FlexuralStrength { pa }
+            | Self::FlexuralModulus { pa }
+            | Self::TensileModulus { pa }
+            | Self::CompressiveYieldStrength { pa }
+            | Self::CompressionModulus { pa } => positive(*pa, 1e15, self.kind())?,
+            Self::BearingUltimateStrength { pa, edge_distance_ratio } | Self::BearingYieldStrength { pa, edge_distance_ratio } => {
+                positive(*pa, 1e15, self.kind())?;
+                positive(*edge_distance_ratio, 100., "edge_distance_ratio")?;
+            }
+            Self::ElongationBreak { ratio } => positive(*ratio, 100., "elongation_break.ratio")?,
+            // Brinell and Vickers numbers start above zero; Rockwell B runs to 130 by its definition.
+            Self::Hardness { scale, value } => match scale {
+                HardnessScale::Brinell | HardnessScale::Vickers => positive(*value, 1e5, "hardness.value")?,
+                HardnessScale::RockwellB => number(*value, 0., 130., "hardness.value")?,
+                HardnessScale::RockwellC | HardnessScale::ShoreA | HardnessScale::ShoreD => number(*value, 0., 100., "hardness.value")?,
+            },
+            Self::HeatDeflection { k, load_pa } => {
+                positive(*k, 20000., "heat_deflection.k")?;
+                if let Some(load) = load_pa {
+                    positive(*load, 1e9, "heat_deflection.load_pa")?;
+                }
             }
             Self::ThermalConductivity { w_m_k, .. } => {
                 for k in w_m_k {
@@ -259,14 +475,111 @@ impl PropertyData {
     }
 }
 
+impl Property {
+    /// The property's name in reports: its kind, then what tells its repeats apart, such as
+    /// `tensile_strength:z`, `hardness:shore_a`, `yield_strength:minimum` or
+    /// `bearing_yield_strength:e_d_1.5`. A schema 1 property's label is its kind. No two properties
+    /// of a valid card share a label.
+    pub fn label(&self) -> String {
+        let mut parts = vec![self.data.kind().to_string()];
+        match &self.data {
+            PropertyData::Hardness { scale, .. } => parts.push(schema_id(scale)),
+            PropertyData::HeatDeflection { load_pa: Some(load), .. } => parts.push(format!("{load}_pa")),
+            PropertyData::BearingUltimateStrength { edge_distance_ratio, .. } | PropertyData::BearingYieldStrength { edge_distance_ratio, .. } => {
+                parts.push(format!("e_d_{edge_distance_ratio}"))
+            }
+            _ => {}
+        }
+        parts.extend(self.conditions.direction.map(|d| schema_id(&d)));
+        parts.extend(self.basis.map(|b| schema_id(&b)));
+        parts.join(":")
+    }
+}
+
 impl MaterialCard {
+    /// The oldest card schema that holds this card. A reader never rewrites a card's version, so
+    /// a card's bytes, and the revisions and fingerprints made from them, never move under it.
+    pub fn needed_version(&self) -> u32 {
+        if self.version_3_use().is_some() {
+            3
+        } else if self.version_2_use().is_some() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// The first thing the card holds that schema 2 can't.
+    fn version_3_use(&self) -> Option<&'static str> {
+        self.properties.iter().find_map(|property| {
+            let c = &property.conditions;
+            if property.data.since_version_3() {
+                Some(property.data.kind())
+            } else if c.direction.is_some_and(Direction::since_version_3) {
+                Some("a grain direction across the rolling direction")
+            } else if c.product_form.is_some() {
+                Some("a product form")
+            } else if c.thickness_min_m.is_some() || c.thickness_max_m.is_some() {
+                Some("a thickness range")
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The first thing the card holds that schema 1 can't. Repeats and more than 16 properties
+    /// need no check of their own: schema 1's nine kinds can only repeat by a direction or a
+    /// basis, and the labels refuse any other repeat.
+    fn version_2_use(&self) -> Option<&'static str> {
+        for property in &self.properties {
+            if property.data.since_version_2() {
+                return Some(property.data.kind());
+            }
+            for (used, what) in [
+                (property.basis.is_some(), "a basis"),
+                (property.conditions.direction.is_some(), "a direction"),
+                (property.conditions.method.is_some(), "a test method"),
+            ] {
+                if used {
+                    return Some(what);
+                }
+            }
+        }
+        [
+            (self.description.is_some(), "a description"),
+            (!self.designations.is_empty(), "other designations"),
+            (!self.similar_to.is_empty(), "similar designations"),
+        ]
+        .into_iter()
+        .find_map(|(used, what)| used.then_some(what))
+    }
+
     pub fn validate(&self) -> Result<Validation> {
-        if self.schema_version != 1 {
-            return Err(invalid("unsupported material card schema_version (expected 1)"));
+        let (version, needed) = (self.schema_version, self.needed_version());
+        if !(1..=3).contains(&version) {
+            return Err(invalid("unsupported material card schema_version (expected 1, 2 or 3)"));
+        }
+        if version < needed {
+            let what = if needed == 3 { self.version_3_use() } else { self.version_2_use() };
+            return Err(invalid(format!("material card uses {}: use schema_version {needed}", what.unwrap_or("newer data"))));
+        }
+        if version > needed {
+            return Err(invalid(format!("material card fits schema_version {needed}: use schema_version {needed}")));
         }
         text(&self.designation, 256, "designation")?;
-        if self.sources.len() > 32 || self.properties.len() > 16 {
-            return Err(invalid("material card exceeds 32 sources or 16 properties"));
+        if self.sources.len() > 32 || self.properties.len() > 32 {
+            return Err(invalid("material card exceeds 32 sources or 32 properties"));
+        }
+        if let Some(description) = &self.description {
+            prose(description, 4096, "description")?;
+        }
+        for (list, field) in [(&self.designations, "designations"), (&self.similar_to, "similar_to")] {
+            if list.len() > 32 {
+                return Err(invalid(format!("{field}: at most 32 designations")));
+            }
+            for designation in list {
+                text(designation, 128, field)?;
+            }
         }
         let mut sources = BTreeSet::new();
         for source in &self.sources {
@@ -283,20 +596,40 @@ impl MaterialCard {
             }
         }
         let mut kinds = BTreeSet::new();
+        // Each label with the temperature its value holds at.
+        let mut labels = BTreeMap::new();
         let mut used_sources = BTreeSet::new();
         let mut unspecified = Vec::new();
         let mut missing_condition_fields = BTreeMap::new();
+        let mut unspecified_basis = Vec::new();
         let mut isotropic_moduli = None;
         for property in &self.properties {
             let kind = property.data.kind();
-            if !kinds.insert(kind.to_string()) {
-                return Err(invalid(format!("duplicate property kind: {kind}")));
+            let label = property.label();
+            if !kinds.insert(kind.to_string()) && property.data.single() {
+                return Err(invalid(format!("duplicate property kind: {kind} (a card holds one)")));
+            }
+            let conditions = &property.conditions;
+            if let Some(other) = labels.insert(label.clone(), conditions.temperature_k) {
+                return Err(invalid(if other == conditions.temperature_k {
+                    format!("two {label} values: repeats need another direction, basis, hardness scale, test load or edge distance")
+                } else {
+                    format!("two {label} values at other temperatures: temperature tables come later")
+                }));
+            }
+            if conditions.direction.is_some() && !property.data.takes_direction() {
+                return Err(invalid(format!("{label}: {kind} takes no direction")));
             }
             if !sources.contains(&property.source_id) {
-                return Err(invalid(format!("{kind}: unknown source_id")));
+                return Err(invalid(format!("{label}: unknown source_id")));
             }
             used_sources.insert(property.source_id.clone());
-            let conditions = &property.conditions;
+            if let Some(method) = &conditions.method {
+                text(method, 256, "conditions.method")?;
+            }
+            if property.basis.is_none() {
+                unspecified_basis.push(label.clone());
+            }
             if let Some(t) = conditions.temperature_k {
                 positive(t, 20000., "temperature_k")?;
             }
@@ -309,31 +642,43 @@ impl MaterialCard {
             if let Some(state) = &conditions.state {
                 text(state, 1024, "conditions.state")?;
             }
+            for (thickness, field) in [(conditions.thickness_min_m, "thickness_min_m"), (conditions.thickness_max_m, "thickness_max_m")] {
+                if let Some(t) = thickness {
+                    positive(t, 10., field)?;
+                }
+            }
+            if let (Some(min), Some(max)) = (conditions.thickness_min_m, conditions.thickness_max_m)
+                && min > max
+            {
+                return Err(invalid(format!("{label}: thickness_min_m is above thickness_max_m")));
+            }
             let mut missing = Vec::new();
             for (absent, field) in [
                 (conditions.temperature_k.is_none(), "temperature_k"),
                 (conditions.state.is_none(), "state"),
                 (self.family == Family::Wood && conditions.moisture_dry_basis_kg_kg.is_none(), "moisture_dry_basis_kg_kg"),
                 (self.family == Family::Polymer && conditions.strain_rate_per_s.is_none(), "strain_rate_per_s"),
+                (matches!(property.data, PropertyData::HeatDeflection { load_pa: None, .. }), "load_pa"),
             ] {
                 if absent {
                     missing.push(field.to_string());
                 }
             }
             if !missing.is_empty() {
-                unspecified.push(kind.to_string());
-                missing_condition_fields.insert(kind.to_string(), missing);
+                unspecified.push(label.clone());
+                missing_condition_fields.insert(label, missing);
             }
             if let Some(moduli) = property.data.validate()? {
                 isotropic_moduli = Some(moduli);
             }
         }
         Ok(Validation {
-            schema_version: 1,
+            schema_version: self.schema_version,
             property_kinds: kinds.into_iter().collect(),
             isotropic_moduli,
             unspecified_conditions: unspecified,
             missing_condition_fields,
+            unspecified_basis,
             source_review_required: used_sources.into_iter().collect(),
             analysis_solver_available: false,
             rendering_properties_available: false,

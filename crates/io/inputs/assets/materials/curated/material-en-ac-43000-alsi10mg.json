@@ -1,0 +1,146 @@
+{
+  "id": "material-en-ac-43000-alsi10mg",
+  "look": "appearance-aluminum-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "EN AC-43000 (AlSi10Mg)",
+    "family": "metal",
+    "description": "Cast aluminium alloy EN AC-43000 (AlSi10Mg), as cast in a mould. Values for 3D-printed AlSi10Mg are a different material and are not on this card.\nStrength, elongation and hardness are Rauleder's minimums for separately cast test bars, permanent mould cast, as cast (F). Its sand cast and T6 minimums are left off, as the card holds one minimum of each kind. The density is Rauleder's, marked approximate. Modulus, specific heat and expansion are Raffmetal's, whose sheet calls its physical values approximate. Thermal conductivity is printed only as a range and is left off.",
+    "designations": [
+      "EN AC-43000",
+      "EN AC-AlSi10Mg"
+    ],
+    "sources": [
+      {
+        "id": "RAUL-AL",
+        "title": "Rauleder Aluminiumsandguss, \"Aluminium - Legierungen\", alloy table to EN 1706",
+        "kind": "public_reference",
+        "license": "Facts cited from Rauleder Aluminiumsandguss's public page; the page is not copied or redistributed.",
+        "reference": "https://www.rauleder.com/pdf/legierungen.pdf"
+      },
+      {
+        "id": "RAFF-43000",
+        "title": "Raffmetal S.p.A., alloy data sheet \"EN AB and AC - 43000, EN AB and AC - AlSi10Mg\"",
+        "kind": "public_reference",
+        "license": "Facts cited from Raffmetal S.p.A.'s public page; the page is not copied or redistributed.",
+        "reference": "https://www.raffmetal.com/wp-content/uploads/sites/4/EN-43000-AlSi10Mga-1.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2680
+        },
+        "source_id": "RAUL-AL",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; column \"Dichte kg / dm3 ~\" (approximate), printed 2,68; no temperature printed"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 74000000000.0
+        },
+        "source_id": "RAFF-43000",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"PHYSICAL PROPERTIES\", row \"ELASTIC MODULUS\", 74 GPa; values approximate; no temperature printed"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 920
+        },
+        "source_id": "RAFF-43000",
+        "conditions": {
+          "temperature_k": 373.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"PHYSICAL PROPERTIES\", row \"SPECIFIC HEAT (at 100 °C)\", printed 0,92 J/gK; values approximate"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            2.1e-05,
+            2.1e-05,
+            2.1e-05
+          ],
+          "axes": "material123"
+        },
+        "source_id": "RAFF-43000",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"PHYSICAL PROPERTIES\", \"LINEAR THERMAL EXPANSION (20 °C - 100 °C)\"; values approximate"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 180000000.0
+        },
+        "source_id": "RAUL-AL",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Zugfestigkeit Rm N / mm2 min.\"; permanent mould cast, F; separately cast test bars"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "proof_stress",
+          "pa": 90000000.0
+        },
+        "source_id": "RAUL-AL",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"0,2%-Dehngrenze Rp0,2 N / mm2 min.\"; permanent mould cast, F; separately cast test bars"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.025
+        },
+        "source_id": "RAUL-AL",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Bruchdehnung A % min.\"; permanent mould cast, F; separately cast test bars"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 55
+        },
+        "source_id": "RAUL-AL",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Brinellhärte HB min.\"; permanent mould cast, F; separately cast test bars"
+        },
+        "basis": "minimum"
+      }
+    ]
+  }
+}

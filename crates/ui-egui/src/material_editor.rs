@@ -188,11 +188,15 @@ pub(crate) struct CardDraft {
     pub(crate) sources: Vec<Source>,
     pub(crate) properties: Vec<PropertyDraft>,
     add_kind: usize,
+    /// A saved schema 2 card, which this panel can't draft yet: it is saved back as it is, so a
+    /// name or density edit and Duplicate lose none of it. The panel shows it read-only. Boxed, so
+    /// the dialog kinds stay small.
+    pub(crate) kept: Option<Box<MaterialCard>>,
 }
 
 impl CardDraft {
     fn empty(name: &str) -> Self {
-        Self { designation: name.into(), family: Family::Other, sources: Vec::new(), properties: Vec::new(), add_kind: 0 }
+        Self { designation: name.into(), family: Family::Other, sources: Vec::new(), properties: Vec::new(), add_kind: 0, kept: None }
     }
     fn from_card(card: &MaterialCard) -> Self {
         Self {
@@ -201,6 +205,7 @@ impl CardDraft {
             sources: card.sources.clone(),
             properties: card.properties.iter().map(PropertyDraft::from_property).collect(),
             add_kind: 0,
+            kept: (card.schema_version != 1).then(|| Box::new(card.clone())),
         }
     }
     /// Add an empty property of `kind`, unless the card has one. A Density property starts at the
@@ -235,10 +240,16 @@ impl CardDraft {
         self.properties.push(property);
     }
     pub(crate) fn build(&self) -> Result<MaterialCard, String> {
+        if let Some(card) = &self.kept {
+            return Ok(MaterialCard::clone(card));
+        }
         let card = MaterialCard {
             schema_version: 1,
             designation: self.designation.clone(),
             family: self.family,
+            description: None,
+            designations: Vec::new(),
+            similar_to: Vec::new(),
             sources: self.sources.clone(),
             properties: self.properties.iter().map(PropertyDraft::build).collect::<Result<_, _>>()?,
         };
@@ -301,6 +312,18 @@ impl PropertyDraft {
             PropertyData::ThermalConductivity { w_m_k, axes } => (w_m_k.to_vec(), false, *axes),
             PropertyData::ThermalExpansion { per_k, axes } => (per_k.to_vec(), false, *axes),
             PropertyData::SpecificHeat { j_kg_k } => (vec![*j_kg_k], false, MaterialAxes::Material123),
+            // Schema 2 and 3 kinds: a card with one is kept whole (`CardDraft::kept`), never drafted.
+            PropertyData::ProofStress { pa }
+            | PropertyData::FlexuralStrength { pa }
+            | PropertyData::FlexuralModulus { pa }
+            | PropertyData::TensileModulus { pa }
+            | PropertyData::CompressiveYieldStrength { pa }
+            | PropertyData::BearingUltimateStrength { pa, .. }
+            | PropertyData::BearingYieldStrength { pa, .. }
+            | PropertyData::CompressionModulus { pa } => (vec![*pa], false, MaterialAxes::Material123),
+            PropertyData::ElongationBreak { ratio: value } | PropertyData::Hardness { value, .. } | PropertyData::HeatDeflection { k: value, .. } => {
+                (vec![*value], false, MaterialAxes::Material123)
+            }
         };
         let c = &property.conditions;
         Self {
@@ -353,7 +376,13 @@ impl PropertyDraft {
                 moisture_dry_basis_kg_kg: optional(1)?,
                 strain_rate_per_s: optional(2)?,
                 state: self.conditions.get(3).filter(|s| !s.is_empty()).cloned(),
+                direction: None,
+                method: None,
+                product_form: None,
+                thickness_min_m: None,
+                thickness_max_m: None,
             },
+            basis: None,
         })
     }
 }
@@ -656,7 +685,13 @@ pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui, index: &mut usize, edi
             draft.card.designation = draft.name.clone();
         }
         let (note_id, note) = if draft.card_enabled {
-            card_rows(ui, &mut draft.card, &draft.density);
+            if let Some(card) = &draft.card.kept {
+                let kept = [Report::Note("card_kept".into(), tr!("material.editor.card_kept").into())];
+                render(ui, [Field::content("card_kept", Content::Report(&kept))]);
+                crate::material_card_review::show_card_section(ui, card);
+            } else {
+                card_rows(ui, &mut draft.card, &draft.density);
+            }
             ("physical_claims", tr!("ui.material_review.claims"))
         } else {
             ("unknown_card", tr!("material.editor.unknown_card"))

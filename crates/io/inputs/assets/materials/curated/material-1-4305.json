@@ -1,0 +1,127 @@
+{
+  "id": "material-1-4305",
+  "look": "appearance-stainless-steel-brushed",
+  "card": {
+    "schema_version": 2,
+    "designation": "1.4305",
+    "family": "metal",
+    "description": "Euro Inox tables, hosted by Informationsstelle Edelstahl Rostfrei and cited as the association source. \"(I) Physical properties according to EN 10088-1, June 2005\"; \"(I) Mechanical properties according to EN 10088-2, June 2005\". The physical table prints no basis word. Product forms: \"C = cold-rolled strip; H = hot-rolled strip; P = hot-rolled plate\". Heat treatment \"AT = solution annealed\", \"A = annealed\".\nFootnote (14): if strip in rolling widths < 300 mm is tested longitudinally, the minimum values are reduced (proof strength minus 15 MPa; elongation minus 5 % for constant gauge length, minus 2 % for proportional). Footnote (15): for continuously hot-rolled products, 20 MPa higher Rp0,2 minimums may be agreed. Where the tables print one minimum per product form, the card keeps the first printed form, C, and the expansion from 20 to 200 °C.\nThe publication's copyright notice forbids reproduction without permission; single values are cited, no table is copied.\nThe flat tables give plate (P) only; no bar (EN 10088-3) value.",
+    "designations": [
+      "AISI 303"
+    ],
+    "sources": [
+      {
+        "id": "NEW-5",
+        "title": "Euro Inox, \"Stainless Steel: Tables of Technical Properties\", Materials and Applications Series, Volume 5, Second Edition 2007, ISBN 978-2-87997-242-8",
+        "kind": "public_reference",
+        "license": "Facts cited from Euro Inox's public page; the page is not copied or redistributed.",
+        "reference": "https://www.edelstahl-rostfrei.de/fileadmin/user_upload/ISER/downloads/Tables_TechnicalProperties_EN.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7900
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at 20°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 200000000000
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"MODULUS OF ELASTICITY at 20°C\""
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000165,
+            0.0000165,
+            0.0000165
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20°C → 200°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            15,
+            15,
+            15
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at 20°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 500
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at 20°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 190000000
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "min. (transverse); P (4), max 75 mm; AT"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.35
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "A80mm / A, transverse direction only; P; AT"
+        },
+        "basis": "minimum"
+      }
+    ]
+  }
+}

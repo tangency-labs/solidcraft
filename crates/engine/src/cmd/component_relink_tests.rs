@@ -408,7 +408,13 @@ fn properties_part(path: &Path, material: &str, density: Option<f64>, color: [u8
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
     if let Some(density) = density {
-        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: material.into(), density, appearance: None, physical_card: None });
+        s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+            name: material.into(),
+            origin: None,
+            density,
+            appearance: None,
+            physical_card: None,
+        });
     }
     run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": material}));
     s.doc_mut().appearances.bodies.insert("Cube".into(), solidcraft_doc::appearance::Look::custom(color, 0.4));
@@ -482,6 +488,7 @@ fn linked_design_properties_do_not_replace_conflicting_custom_materials() {
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -506,6 +513,7 @@ fn linked_bodies_with_one_conflicting_material_share_its_copy() {
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -537,6 +545,7 @@ fn legacy_duplicate_linked_materials_consolidate_on_insert_and_keep_tracking_upd
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -594,6 +603,7 @@ fn update_links_consolidates_pinned_duplicates_and_remaps_configuration_cells() 
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -633,6 +643,7 @@ fn orphaned_linked_materials_are_pruned_on_update_and_component_delete() {
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -673,18 +684,21 @@ fn user_created_material_with_linked_suffix_is_never_pruned_or_consolidated() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "LocalBox"}));
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Workshop alloy".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
     });
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Workshop alloy (linked 1)".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
     });
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Unused authored (linked 1)".into(),
+        origin: None,
         density: 2.5,
         appearance: None,
         physical_card: None,
@@ -721,8 +735,20 @@ fn truncated_64_char_prefix_does_not_consolidate_unrelated_long_material_names()
     properties_part(&file, &name_pb, Some(4.2), [12, 34, 56]);
 
     let mut s = Session::default();
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: name_pa.clone(), density: 4.2, appearance: None, physical_card: None });
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: name_pb.clone(), density: 9.0, appearance: None, physical_card: None });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: name_pa.clone(),
+        origin: None,
+        density: 4.2,
+        appearance: None,
+        physical_card: None,
+    });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: name_pb.clone(),
+        origin: None,
+        density: 9.0,
+        appearance: None,
+        physical_card: None,
+    });
     let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     let p = run(&mut s, "component.properties", json!({"component": c}));
     let assigned = p["bodies"][0]["material"].as_str().unwrap().to_string();
@@ -750,6 +776,7 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Second"}));
     part.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,
@@ -761,6 +788,7 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
+        origin: None,
         density: 9.0,
         appearance: None,
         physical_card: None,
@@ -792,6 +820,7 @@ fn linked_design_properties_keep_distinct_names_for_equal_material_properties() 
     let mut s = Session::default();
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Different alloy".into(),
+        origin: None,
         density: 4.2,
         appearance: None,
         physical_card: None,

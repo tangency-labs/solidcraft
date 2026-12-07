@@ -1,0 +1,109 @@
+{
+  "id": "material-pet",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PET",
+    "family": "polymer",
+    "description": "Ensinger's grade TECADUR PET natural (colour \"white\"). The page has no Shore hardness, conductivity or specific heat row.\nEnsinger GmbH stock-shape product page, live, no version or date. Tables \"Mechanical properties | Value | Unit | Parameter | Norm\", \"Thermal properties ...\", \"Other properties ...\". No basis word, no temperature line and no dry or conditioned statement on the page, so every value is typical with \"basis not stated on the page\". The density appears only in the \"FACTS\" block, with no method. Where the page prints the expansion over several ranges, the card keeps 23-60 °C.",
+    "designations": [
+      "PET-C",
+      "polyester"
+    ],
+    "sources": [
+      {
+        "id": "S19",
+        "title": "Ensinger GmbH, \"TECADUR PET natural\" stock-shape product page (en-sg)",
+        "kind": "public_reference",
+        "license": "Facts cited from Ensinger GmbH's public page; the page is not copied or redistributed.",
+        "reference": "https://www.ensingerplastics.com/en-sg/shapes/polyester-tecadur-pet-natural"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1390
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; FACTS block"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 3300000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 1mm/min; DIN EN ISO 527-2",
+          "method": "DIN EN ISO 527-2"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 91000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 50mm/min"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 91000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at yield; 50mm/min"
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.14
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 50mm/min"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.00008,
+            0.00008,
+            0.00008
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 23-60°C, long."
+        }
+      }
+    ]
+  }
+}

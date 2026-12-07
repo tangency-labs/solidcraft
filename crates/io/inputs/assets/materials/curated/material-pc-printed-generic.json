@@ -1,0 +1,168 @@
+{
+  "id": "material-pc-printed-generic",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PC (printed, generic)",
+    "family": "polymer",
+    "description": "Polymaker PolyLite™ PC Transparent, TDS V5.5, linked from https://polymaker.com/download-material/ ; chosen over Prusament PC Blend (\"Polycarbonate Blend\") because this is plain polycarbonate filament: the sheet says \"produced using a polycarbonate resin\". Specimens: printing temperature 260°C, bed 100°C, top and bottom layer 3, infill 100%, shell 2, cooling fan OFF, environmental temperature 90°C; \"*Based on testing with Polymaker™ PolyLite™ PC Transparent (SKU: PC01001)\". \"NOTE: Annealing settings: 90°C for 2h\" is a recommendation; the sheet does not say the specimens were annealed.\nPolymaker sheet: tables \"PHYSICAL PROPERTIES\", \"THERMAL PROPERTIES\" and \"MECHANICAL PROPERTIES\", all \"Typical Value\"; The sheet says these typical values are for comparing materials, not for specifying a design or checking quality. No test speed or test temperature printed. Directions are printed \"X-Y\" and \"Z\".",
+    "designations": [
+      "PolyLite™ PC Transparent",
+      "PolyLite™ PC"
+    ],
+    "sources": [
+      {
+        "id": "NEW-8",
+        "title": "Polymaker, \"PolyLite™ PC Transparent\" Technical Data Sheet V5.5 (file name dated 2026-01-05)",
+        "kind": "public_reference",
+        "license": "Facts cited from Polymaker's public page; the page is not copied or redistributed.",
+        "reference": "https://polymaker.com/wp-content/uploads/lana-downloads/TDS_Polymaker_PolyLite-PC-Transparent_V5.5_2026_01_05_EN.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1190
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": 296.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"TYPICAL VALUE\"; ISO1183, GB/T 1033; \"at 23°C\"",
+          "method": "ISO1183, GB/T 1033"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 2497000000
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "ISO 527, GB/T 1040; direction Xy (printed \"X-Y\"); printed \"2497 ± 154\"",
+          "direction": "xy",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 2371000000
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "ISO 527, GB/T 1040; direction Z (printed \"Z\"); printed \"2371 ± 55\"",
+          "direction": "z",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 69100000
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "ISO 527, GB/T 1040; direction Xy (printed \"X-Y\"); printed \"69.1 ± 3.0\"",
+          "direction": "xy",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 52800000
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "ISO 527, GB/T 1040; direction Z (printed \"Z\"); printed \"52.8 ± 1.7\"",
+          "direction": "z",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.048
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "ISO 527, GB/T 1040; direction Xy (printed \"X-Y\"); printed \"4.8 ± 0.9\"",
+          "direction": "xy",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.027
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "ISO 527, GB/T 1040; direction Z (printed \"Z\"); printed \"2.7 ± 0.1\"",
+          "direction": "z",
+          "method": "ISO 527, GB/T 1040"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 380.15,
+          "load_pa": 1800000
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "ISO 75; 1.8MPa",
+          "method": "ISO 75"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 384.15,
+          "load_pa": 450000
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "ISO 75; 0.45MPa",
+          "method": "ISO 75"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

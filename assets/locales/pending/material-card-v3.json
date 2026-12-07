@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.material_review.bearing_ultimate_strength": "Bearing ultimate strength",
+    "ui.material_review.bearing_yield_strength": "Bearing yield strength",
+    "ui.material_review.compression_modulus": "Compression modulus",
+    "ui.material_review.compressive_yield_strength": "Compressive yield strength"
+  },
+  "ar": {
+    "ui.material_review.bearing_ultimate_strength": "مقاومة الارتكاز القصوى",
+    "ui.material_review.bearing_yield_strength": "مقاومة الخضوع في الارتكاز",
+    "ui.material_review.compression_modulus": "معامل المرونة في الضغط",
+    "ui.material_review.compressive_yield_strength": "مقاومة الخضوع في الضغط"
+  },
+  "de": {
+    "ui.material_review.bearing_ultimate_strength": "Lochleibungsfestigkeit",
+    "ui.material_review.bearing_yield_strength": "Lochleibungs-Streckgrenze",
+    "ui.material_review.compression_modulus": "Druck-Elastizitätsmodul",
+    "ui.material_review.compressive_yield_strength": "Druck-Streckgrenze"
+  },
+  "he": {
+    "ui.material_review.bearing_ultimate_strength": "חוזק נשיאה סופי",
+    "ui.material_review.bearing_yield_strength": "חוזק כניעה בנשיאה",
+    "ui.material_review.compression_modulus": "מודול אלסטיות בלחיצה",
+    "ui.material_review.compressive_yield_strength": "חוזק כניעה בלחיצה"
+  },
+  "ja": {
+    "ui.material_review.bearing_ultimate_strength": "支圧終局強さ",
+    "ui.material_review.bearing_yield_strength": "支圧降伏強さ",
+    "ui.material_review.compression_modulus": "圧縮弾性率",
+    "ui.material_review.compressive_yield_strength": "圧縮降伏強さ"
+  },
+  "ko": {
+    "ui.material_review.bearing_ultimate_strength": "지압 극한 강도",
+    "ui.material_review.bearing_yield_strength": "지압 항복 강도",
+    "ui.material_review.compression_modulus": "압축 탄성 계수",
+    "ui.material_review.compressive_yield_strength": "압축 항복 강도"
+  },
+  "vi": {
+    "ui.material_review.bearing_ultimate_strength": "Độ bền ép mặt giới hạn",
+    "ui.material_review.bearing_yield_strength": "Giới hạn chảy ép mặt",
+    "ui.material_review.compression_modulus": "Mô đun đàn hồi khi nén",
+    "ui.material_review.compressive_yield_strength": "Giới hạn chảy khi nén"
+  },
+  "zh": {
+    "ui.material_review.bearing_ultimate_strength": "挤压极限强度",
+    "ui.material_review.bearing_yield_strength": "挤压屈服强度",
+    "ui.material_review.compression_modulus": "压缩弹性模量",
+    "ui.material_review.compressive_yield_strength": "压缩屈服强度"
+  }
+}

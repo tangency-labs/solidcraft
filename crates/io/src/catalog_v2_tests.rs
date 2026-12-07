@@ -44,7 +44,13 @@ fn rich() -> Catalog {
     look.name = "Original opaque study".into();
     look.pbr = Some(PbrParameters::new(1.0, 0.3, 1.5).unwrap());
     doc.appearances.bodies.insert("Body1".into(), look.clone());
-    doc.user_materials.push(UserMaterial { name: "Original candidate".into(), density: 0.8, appearance: Some(look), physical_card: Some(card()) });
+    doc.user_materials.push(UserMaterial {
+        name: "Original candidate".into(),
+        origin: None,
+        density: 0.8,
+        appearance: Some(look),
+        physical_card: Some(card()),
+    });
     Catalog::from_document(&doc, "user.test", "Original v2 fixture", Default::default()).unwrap()
 }
 
@@ -93,6 +99,34 @@ fn v2_roundtrip_keeps_optics_cards_and_revisions_cover_richer_data() {
     assert!(changed.validate().is_err());
 }
 
+/// A schema 2 card goes through a catalog file and back with the revision it was made with.
+#[test]
+fn a_version_2_card_keeps_its_revision_through_a_catalog() {
+    let card = ValidatedCard::from_value(&json!({"schema_version":2,"designation":"Original synthetic printed card","family":"polymer",
+        "designations":["Synthetic PLA"],
+        "sources":[{"id":"fixture","title":"Original invented constants","kind":"illustrative"}],
+        "properties":[
+            {"source_id":"fixture","basis":"typical","conditions":{"direction":"xy"},"data":{"kind":"tensile_modulus","pa":3.5e9}},
+            {"source_id":"fixture","basis":"typical","conditions":{"direction":"z"},"data":{"kind":"tensile_modulus","pa":2.8e9}}]}))
+    .unwrap();
+    let mut doc = Document::default();
+    doc.user_materials.push(UserMaterial {
+        name: "Original printed candidate".into(),
+        origin: None,
+        density: 1.24,
+        appearance: None,
+        physical_card: Some(card.clone()),
+    });
+    let catalog = Catalog::from_document(&doc, "user.test", "Original v2 card fixture", Default::default()).unwrap();
+    let copy = Catalog::decode(&catalog.encode().unwrap()).unwrap();
+    assert_eq!(copy, catalog);
+    let entry = copy.entries.iter().find(|e| matches!(e.definition, Definition::Material(_))).unwrap();
+    assert_eq!(entry.content_revision().unwrap(), entry.revision);
+    let Definition::Material(m) = &entry.definition else { panic!("a material") };
+    assert_eq!(m.physical_card.as_ref(), Some(&card));
+    assert!(copy.in_format(V1_FORMAT).is_err(), "catalog v1 holds no card");
+}
+
 #[test]
 fn wire_versions_unknown_fields_invalid_optics_and_hostile_cards_refuse() {
     let legacy: Value = serde_json::from_str(V1).unwrap();
@@ -129,7 +163,13 @@ fn rich_export_bounds_retained_definitions_before_whole_catalog_encoding() {
     let record = ValidatedCard::from_value(&v).unwrap();
     let mut doc = Document::default();
     for i in 0..64 {
-        doc.user_materials.push(UserMaterial { name: format!("Candidate {i}"), density: 0.8, appearance: None, physical_card: Some(record.clone()) });
+        doc.user_materials.push(UserMaterial {
+            name: format!("Candidate {i}"),
+            origin: None,
+            density: 0.8,
+            appearance: None,
+            physical_card: Some(record.clone()),
+        });
     }
     assert!(Catalog::from_document(&doc, "user.test", "Original large fixture", Default::default()).unwrap_err().to_string().contains("4 MiB"));
 }

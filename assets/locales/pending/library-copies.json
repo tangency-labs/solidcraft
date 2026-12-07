@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.library_entry_status": "Check Library Copies",
+    "cmd.library_entry_update": "Update from Library"
+  },
+  "ar": {
+    "cmd.library_entry_status": "فحص نسخ المكتبة",
+    "cmd.library_entry_update": "تحديث من المكتبة"
+  },
+  "de": {
+    "cmd.library_entry_status": "Bibliothekskopien prüfen",
+    "cmd.library_entry_update": "Aus Bibliothek aktualisieren"
+  },
+  "he": {
+    "cmd.library_entry_status": "בדיקת עותקי ספרייה",
+    "cmd.library_entry_update": "עדכון מהספרייה"
+  },
+  "ja": {
+    "cmd.library_entry_status": "ライブラリのコピーを確認",
+    "cmd.library_entry_update": "ライブラリから更新"
+  },
+  "ko": {
+    "cmd.library_entry_status": "라이브러리 사본 확인",
+    "cmd.library_entry_update": "라이브러리에서 업데이트"
+  },
+  "vi": {
+    "cmd.library_entry_status": "Kiểm tra bản sao thư viện",
+    "cmd.library_entry_update": "Cập nhật từ thư viện"
+  },
+  "zh": {
+    "cmd.library_entry_status": "检查库副本",
+    "cmd.library_entry_update": "从库更新"
+  }
+}
