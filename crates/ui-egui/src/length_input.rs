@@ -11,9 +11,31 @@ pub(crate) fn unit(doc: &Document) -> &str {
     solidcraft_engine::doc::expr::length_unit_or_mm(&doc.units)
 }
 
-/// A new field follows the same numeric-default policy as the primitive and sketch dialogs.
+/// A new field follows the same numeric-default policy as the primitive and sketch dialogs: the
+/// descriptor's number is millimetres, written in the design's unit. A bare `10` used to become
+/// `10 in` in an imperial design, an extrude 25 mm deep instead of 10. Converting it gives
+/// `0.394 in`, which is right but reads like a measured size, so an imperial default snaps to a
+/// round inch number instead: `0.5 in`. A millimetre design keeps the descriptor's number.
 pub(crate) fn default(doc: &Document, number: &str) -> String {
-    format!("{} {}", number.trim(), unit(doc))
+    match number.trim().parse::<f64>() {
+        Ok(mm) if mm.is_finite() => {
+            let name = unit(doc);
+            let scale = unit_info(name).map(|(_, scale)| scale).unwrap_or(1.0);
+            let mm = if name == "mm" { mm } else { round_default(mm / scale) * scale };
+            shown(doc, mm)
+        }
+        _ => format!("{} {}", number.trim(), unit(doc)),
+    }
+}
+
+/// The nearest round number in a design unit: `1`, `2` or `5` times a power of ten, so `0.394`
+/// lands on `0.5` and `0.787` on `1`. Values that are not usable numbers come back unchanged.
+fn round_default(value: f64) -> f64 {
+    if !(value > 0.0) || !value.is_finite() {
+        return value;
+    }
+    let decade = 10f64.powf(value.log10().floor());
+    [1.0, 2.0, 5.0, 10.0].iter().map(|multiple| multiple * decade).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs())).unwrap_or(value)
 }
 
 /// Apply the design unit to numeric defaults from declarative dialog descriptors.
@@ -424,6 +446,19 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_imperial_default_is_a_round_inch_number() {
+        let inches = Document { units: "in".into(), ..Document::default() };
+        for (mm, expected) in [("10", "0.5 in"), ("20", "1 in"), ("2", "0.1 in"), ("1", "0.05 in")] {
+            assert_eq!(default(&inches, mm), expected, "{mm} mm");
+        }
+        // Millimetre designs keep the descriptor's own number.
+        let mm = Document::default();
+        assert_eq!(unit(&mm), "mm");
+        assert_eq!(default(&mm, "10"), "10 mm");
+        assert_eq!(default(&mm, "0"), "0 mm");
+    }
 
     #[test]
     fn a_decimal_comma_survives_the_design_unit() {
