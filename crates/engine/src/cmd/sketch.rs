@@ -583,6 +583,8 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
+    #[cfg(test)]
+    design_copies::record();
     let mut doc = (*s.doc).clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let mut sk = sketch_store::read(&doc, id)?.clone();
@@ -683,6 +685,47 @@ pub(super) fn edit_solved<T>(
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     Ok((out, rep))
+}
+
+/// What [`edit`] (not strict) of a design sketch would reply, without copying the design or
+/// keeping the edit (#27954): the steps [`edit_solved`] runs for it on a scratch session, on a
+/// copy of the sketch alone. `f` reads the design and must not need to change it. A scratch
+/// session has no live links, so the links are always refreshed here.
+/// `Ok(None)` from `f` stops before the solve, for the caller to run the edit for real elsewhere.
+pub(super) fn preview_edit<T>(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+    f: impl FnOnce(&mut Sketch, &solidcraft_doc::Document) -> Result<Option<T>>,
+) -> Result<Option<(T, Value)>> {
+    let doc = &*s.doc;
+    let id = sketch_store::target(s, p, cmd)?;
+    let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
+    let mut sk = sketch_store::read(doc, id)?.clone();
+    if sk.patterns.iter().any(solidcraft_sketch::SketchPattern::has_expressions) {
+        doc.apply_pattern_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
+    }
+    super::sketch_project::refresh(s, doc, id, &mut sk);
+    let stored = sk.driving_values();
+    let pre: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).chain(sk.wire_constraints.iter().map(|c| c.id.clone())).collect();
+    let guard = super::sketch_group::GroupGuard::new(&sk);
+    let Some(out) = f(&mut sk, doc)? else { return Ok(None) };
+    if let Some(guard) = &guard {
+        guard.check(&sk, "")?;
+    }
+    sk.prune_groups_and_axes();
+    sk.detach_offset_points()?;
+    let (vals, _) = doc.param_values_with(live_driven.as_ref());
+    sk.refresh_offsets()?;
+    let unsolved = sk.clone();
+    #[cfg(test)]
+    solve_counts::record(Analysis::Freedom);
+    let rep = doc.solve_sketch_with_analysis(&vals, &mut sk, &stored, None, Analysis::Freedom)?;
+    let mut rep = settle(Strict::default(), rep, &mut sk, unsolved, &pre)?;
+    doc.discount_traces(id, &sk, &mut rep);
+    // What `sketch_store::write` checks too: the edit would be kept.
+    sketch_store::checked(&sk)?;
+    Ok(Some((out, serde_json::to_value(solve_info(&rep)).unwrap_or(Value::Null))))
 }
 
 /// An edit's solve outcome: with `strict`, a solve that fails or turns the sketch over is an
@@ -894,6 +937,25 @@ pub(super) fn solve_current(sk: &mut Sketch, doc: &solidcraft_doc::Document) -> 
     let stored = sk.driving_values();
     let (values, _) = doc.param_values();
     Ok(doc.solve_sketch_with_analysis(&values, sk, &stored, None, Analysis::Freedom)?)
+}
+
+/// Copies of the whole design [`edit_solved`] made on this thread (#27954).
+#[cfg(test)]
+pub(super) mod design_copies {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
 }
 
 /// Solves run on this thread by [`counted_solve`] and the edit's own solve: (all of them, those
