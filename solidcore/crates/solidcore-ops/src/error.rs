@@ -1721,6 +1721,7 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::mass::MassFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
     if let Some(d) = e.datum_failure() {
+        use crate::datum::DatumRefusalExt as _;
         return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
     }
     if let Some(d) = e.develop_failure() {

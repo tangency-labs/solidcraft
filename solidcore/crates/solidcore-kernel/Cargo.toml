@@ -22,6 +22,8 @@ solidcore-failure = { version = "0.1.0", path = "../solidcore-failure" }
 cad-geom = { version = "0.1.0", path = "../cad-geom" }
 # The B-spline basis it shares with the applications (no kernel of its own: plain knots and numbers).
 cad-nurbs = { version = "0.1.0", path = "../cad-nurbs" }
+# The typed refusals applications name without a kernel (a dome's), defined once.
+cad-refusals = { version = "0.1.0", path = "../cad-refusals" }
 serde = { version = "1", features = ["derive"] }
 spade = { version = "2.15", default-features = false, features = ["std"] }
 thiserror.workspace = true
