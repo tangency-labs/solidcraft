@@ -52,6 +52,10 @@ mod projected_shadow_tests;
 mod ground_tests;
 
 #[cfg(test)]
+#[path = "viewport_changed_faces_tests.rs"]
+mod changed_faces_tests;
+
+#[cfg(test)]
 #[path = "viewport_refine_wait_tests.rs"]
 mod refine_wait_tests;
 
@@ -7368,12 +7372,15 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
     let replaced: std::collections::HashSet<&str> = app.preview.effective_replaced().iter().map(String::as_str).collect();
     let mut out = Vec::new();
     let mut emitted: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+    // `now`'s bodies by the body they place, grouped once rather than scanned for each `b`.
+    let placements = group_by_key(&now.bodies, |c| c.definition_name());
     for b in &after.bodies {
         // The body as `now` shows it, once per placement (the body itself outside a component).
-        let copies: Vec<_> = now
-            .bodies
+        let copies: Vec<_> = placements
+            .get(b.name.as_str())
+            .map_or(&[][..], Vec::as_slice)
             .iter()
-            .filter(|c| c.definition_name() == b.name)
+            .copied()
             .filter(|c| !shown_only || (app.body_visible(&c.name) && !replaced.contains(c.name.as_str())))
             .map(|c| (c, solidcraft_engine::doc::naming::face_names(c)))
             .collect();
@@ -7507,6 +7514,15 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
         }
     }
     out
+}
+
+/// `items` grouped by `key`, each group in the order of `items`.
+fn group_by_key<'a, T>(items: &'a [T], key: impl Fn(&'a T) -> &'a str) -> std::collections::HashMap<&'a str, Vec<&'a T>> {
+    let mut groups: std::collections::HashMap<&str, Vec<&T>> = std::collections::HashMap::new();
+    for item in items {
+        groups.entry(key(item)).or_default().push(item);
+    }
+    groups
 }
 
 /// Face `name` of `now`, whose faces are `names`, or the nearest face on its plane when a later
