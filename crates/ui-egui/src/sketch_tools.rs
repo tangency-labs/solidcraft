@@ -3535,8 +3535,7 @@ fn paint_cloud_snap(
     // draws nothing.
     painter.add(egui::Shape::dashed_line(&[sample, at], Stroke::new(1.0, view.sketch_projected), 4.0, 3.0));
     crate::tools::highlight_point(painter, at);
-    let distance = crate::length_input::model(&app.session.doc, cloud.off_plane.abs());
-    let label = tr!(app, "sketch.cloud_snap_off_plane", distance = &distance).to_string();
+    let label = cloud_snap_label(app, cloud.off_plane);
     let font = egui::FontId::proportional(tk.font_micro);
     let anchor = sample + egui::vec2(9.0, -9.0);
     let galley = painter.layout_no_wrap(label, font, tk.text);
@@ -3546,6 +3545,13 @@ fn paint_cloud_snap(
     painter.galley(rect.min, galley, tk.text);
     crate::scenario::publish_rect("viewport:cloud_snap_offset", rect);
     crate::scenario::publish_count("sketch_cloud_snap_off_plane_mm", cloud.off_plane);
+}
+
+/// How far the snapped sample lies off the sketch plane, as the view says it. It is a reading, so
+/// it is rounded to the Length decimals preference as other lengths in the view are.
+pub(crate) fn cloud_snap_label(app: &SolveApp, off_plane_mm: f64) -> String {
+    let distance = crate::prefs::format_length(off_plane_mm.abs(), &app.session.doc.units, app.preferences.length_decimals);
+    tr!(app, "sketch.cloud_snap_off_plane", distance = &distance).to_string()
 }
 
 /// `rect` moved the least that puts it inside `within` (its top left corner when it is larger).

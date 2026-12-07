@@ -102,6 +102,19 @@ fn a_sketch_point_snaps_to_the_projection_of_a_cloud_sample_not_the_cursor_ray()
     assert!((snap.off_plane - OFF_PLANE).abs() < F32_EPS, "{snap:?}");
 }
 
+/// The off-plane label is a reading: float noise from the cloud's f32 samples never shows, and
+/// it follows the Length decimals preference and the design's unit (found in the #14352 demo,
+/// where a sample 20 mm up read "20.0000000011 mm").
+#[test]
+fn the_off_plane_label_is_rounded_to_the_length_decimals() {
+    let mut h = Harness::new();
+    h.app.preferences.length_decimals = 2;
+    let label = crate::sketch_tools::cloud_snap_label(&h.app, -20.000_000_001_1);
+    assert!(label.starts_with("20.00 mm") && !label.contains("0000000011"), "{label}");
+    h.app.preferences.length_decimals = 0;
+    assert!(crate::sketch_tools::cloud_snap_label(&h.app, 20.4).starts_with("20 mm"));
+}
+
 /// With the preference off (the default) a cloud takes no snap, as before #14352.
 #[test]
 fn with_the_preference_off_a_cloud_takes_no_snap() {

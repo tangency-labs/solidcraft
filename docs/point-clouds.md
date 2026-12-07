@@ -169,8 +169,8 @@ What the numbers do and do not say:
 ## Tracing a scan in a sketch
 
 A sketch can be drawn over a scan with the ordinary sketch tools (#14352). Turn on **Snap to
-point-cloud samples while drawing** (Preferences › Sketch & selection › Snapping and guides,
-or `sketch_snap_to_point_clouds`). It is off by default.
+point-cloud samples while drawing** (Preferences › Sketch › Snapping and guides, or `ui.prefs`
+`sketch_snap_to_point_clouds`). It is off by default.
 
 While a sketch tool places a point, a shown sample of a cloud near the cursor takes the snap
 (**Scan**). The point goes where the sample projects straight onto the sketch plane, along the
