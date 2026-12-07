@@ -483,13 +483,143 @@ fn an_offset_is_refitted_across_its_bases_g1_knot_line_and_not_across_a_turn() {
         )
         .unwrap(),
     );
-    match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &turned)], 1e-4, 1e-3).unwrap() {
+    // (where the net turns, the spans across the line are kept as they are and the parts
+    // either side refitted: never a fit across the turn)
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &turned)], 1e-4, 1e-3)
+        .unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    assert!(fit.after < fit.before, "{} -> {}", fit.before, fit.after);
+    let (f2, s2) = (nl(&fit.curves[0]), nl(&c2));
+    assert_kept_across(&f2, &s2, 0.5);
+    for t in (0..=1000).map(|i| f64::from(i) / 1000.0) {
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let pa = turned.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+        let pb = turned.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+        assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
+    }
+    // a smooth source across the turn (no C0 joint to cut it at) stays unproved
+    let smooth_across = Curve::from(BSplineCurve::from_nurb(
+        NlCurve::new(
+            (0..7)
+                .map(|i| CPoint::new(0.2 + 0.1 * f64::from(i), 0.5, NOZ, NOW))
+                .collect(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap(),
+        2,
+        false,
+    ));
+    match refit_trace_or_skip(
+        &k,
+        &[TraceMember::OnSurface(&smooth_across, &turned)],
+        1e-4,
+        1e-3,
+    )
+    .unwrap()
+    {
         Err(TraceSkip::SpeedUnproved {
             part: 0,
             why: SpeedRefusal::KnotJump,
             ..
         }) => {}
         other => panic!("refitted across a turn: {other:?}"),
+    }
+}
+
+/// Every span of the source `s` whose polygon reaches both sides of the line `u = kn` (or onto
+/// it, but for the curve's ends) is in the fit `f` exactly: the same points at its parameters.
+fn assert_kept_across(f: &NlCurve, s: &NlCurve, kn: f64) {
+    let (p, knots, pts) = (s.degree(), s.knots(), s.cpts());
+    let mut kept = 0;
+    for i in p..pts.len() {
+        let (a, b) = (knots[i], knots[i + 1]);
+        if a >= b {
+            continue;
+        }
+        let poly = &pts[i - p..=i];
+        let inner = |q: &&CPoint| q != &&pts[0] && q != &&pts[pts.len() - 1];
+        let below = poly.iter().filter(inner).any(|q| q.x <= kn);
+        let above = poly.iter().filter(inner).any(|q| q.x >= kn);
+        let lo = poly.iter().any(|q| q.x < kn);
+        let hi = poly.iter().any(|q| q.x > kn);
+        if !((lo && hi) || (below && above)) {
+            continue;
+        }
+        kept += 1;
+        for j in 0..16 {
+            let t = a + (b - a) * f64::from(j) / 16.0;
+            assert_eq!(at(f, t), at(s, t), "span [{a}, {b}] at {t}");
+        }
+    }
+    assert!(kept > 0, "no span across the line");
+}
+
+/// The UV path `(0.5 - 2.3e-6 + 0.35 t, 0.5 + 0.2 sin 3t)`: as [`beside_the_line`], but
+/// starting a rounding on the near side of the line (as the T-5017 vase's traces end next to
+/// its flutes' creases).
+fn from_past_the_line(t: f64) -> ([f64; 2], [f64; 2]) {
+    (
+        [0.5 - 2.3e-6 + 0.35 * t, 0.5 + 0.2 * det::sin(3.0 * t)],
+        [0.35, 0.6 * det::cos(3.0 * t)],
+    )
+}
+
+/// A trace that starts a sliver on the wrong side of a crease of an offset's base and crosses
+/// it in its first steps is refitted with the spans across the crease kept as they are (its
+/// end with them, exactly) and the rest refitted on its side; the image stays within the bound.
+#[test]
+fn an_offsets_trace_starting_a_sliver_past_a_crease_keeps_its_crossing_and_is_refitted() {
+    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::vector2d::Point2;
+    use crate::surface::offset_surface::OffsetSurface;
+    let k = Kernel::default();
+    let turned = Surface::from(
+        OffsetSurface::new(
+            &k,
+            0.5,
+            saddle_with_line([[1.0, 0.0, 0.3], [1.0, 3.0, 0.3]]),
+            true,
+            SS_NONE,
+        )
+        .unwrap(),
+    );
+    let (ts, c3, c2) = trace_of(from_past_the_line);
+    let fit = match refit_trace_or_skip(
+        &k,
+        &[
+            TraceMember::Space(&c3),
+            TraceMember::OnSurface(&c2, &turned),
+        ],
+        1e-4,
+        1e-3,
+    )
+    .unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    assert!(fit.after < fit.before, "{} -> {}", fit.before, fit.after);
+    let (f3, s3) = (nl(&fit.curves[0]), nl(&c3));
+    let (f2, s2) = (nl(&fit.curves[1]), nl(&c2));
+    assert_eq!(f2.cpts().first(), s2.cpts().first());
+    assert_eq!(f2.cpts().last(), s2.cpts().last());
+    assert_eq!(f3.knots(), f2.knots());
+    assert_kept_across(&f2, &s2, 0.5);
+    let mut samples: Vec<f64> = (0..=1000).map(|i| f64::from(i) / 1000.0).collect();
+    samples.extend(ts.iter().copied());
+    for t in samples {
+        assert!(
+            (at(&f3, t) - at(&s3, t)).length() <= fit.bounds[0],
+            "3D at {t}"
+        );
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let pa = turned.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+        let pb = turned.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+        assert!((pa - pb).length() <= fit.bounds[1], "at {t}");
     }
 }
 

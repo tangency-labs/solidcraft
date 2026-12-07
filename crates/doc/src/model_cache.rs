@@ -1709,6 +1709,21 @@ impl Model {
     /// ([`Model::validation`]). Refused (an error) unless every feature's fingerprint is the one
     /// `doc` gives it now, and every record is well formed.
     pub fn adopt(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_fingerprinted(doc, saved, true)
+    }
+
+    /// [`Model::adopt`] of the model another build computed for exactly this document (the
+    /// cache's own key holds the document's bytes): its fingerprints are that build's way of
+    /// writing the same features (a field added since, a hash worked out otherwise), so they are
+    /// not asked to match; each feature takes the fingerprint this build gives it, so later
+    /// evaluations reuse its result. Whether this build computes the same results is the
+    /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
+    /// ones, in the same order, and every record is well formed.
+    pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_fingerprinted(doc, saved, false)
+    }
+
+    fn adopt_fingerprinted(doc: &Document, saved: &SavedModel, fingerprints_match: bool) -> Result<Model> {
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -1810,7 +1825,7 @@ impl Model {
             } else {
                 saved
             };
-            if r.get("id").and_then(Json::as_u64) != Some(f.id) || saved != prev {
+            if r.get("id").and_then(Json::as_u64) != Some(f.id) || (fingerprints_match && saved != prev) {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;

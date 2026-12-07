@@ -600,12 +600,16 @@ impl TreeState {
 // ---------------------------------------------------------------------------------------------
 
 /// Is a sketch shown itself (its eye)? A hidden Sketches folder or component still keeps it out
-/// of the viewport (`solidcraft_engine::view::sketch_shown`).
+/// of the viewport (`solidcraft_engine::view::sketch_shown`). A used sketch the open dialog
+/// shows for its feature counts as shown, so one click on its eye hides it, and nothing is kept
+/// shown after the dialog closes.
 pub fn sketch_visible(app: &SolveApp, id: u64) -> bool {
     if app.session.visibility.hidden_sketches.contains(&id) {
         return false;
     }
-    app.session.visibility.shown_sketches.contains(&id) || !solidcraft_engine::view::sketch_consumed(&app.session, id)
+    app.session.feature_edit_sketch == Some(id)
+        || app.session.visibility.shown_sketches.contains(&id)
+        || !solidcraft_engine::view::sketch_consumed(&app.session, id)
 }
 
 pub fn set_sketch_visible(app: &mut SolveApp, id: u64, on: bool) {
@@ -827,7 +831,7 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
     if app.session.doc.group_level(id) < solidcraft_engine::doc::MAX_GROUP_NESTING {
         v.push(
             Item::action("ui.newGroup", "New Group", "folder")
-                .with(json!({ "component": g.component, "folder": g.folder, "parent": id, "scope": scope })),
+                .with(json!({ "component": g.component, "folder": g.folder, "parent": id, "path": scope_path(scope) })),
         );
     }
     v.extend([
@@ -896,15 +900,18 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
             v.push(sketches_to_parts_item(sketches));
         }
     }
-    v.push(Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": component, "folder": folder })));
+    let path = scope_path(scope);
+    v.push(Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": component, "folder": folder, "path": path })));
     if sel.len() > 1 {
-        v.push(Item::action("ui.groupSelected", "Group Selected", "folder").with(json!({ "component": component, "folder": folder, "items": sel })));
+        v.push(
+            Item::action("ui.groupSelected", "Group Selected", "folder")
+                .with(json!({ "component": component, "folder": folder, "items": sel, "path": path })),
+        );
     }
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
     v.push(Item::action("ui.showAll", "Show All", "eye"));
     if matches!(folder, "bodies" | "sketches" | "construction") {
-        let path = scope_path(scope);
         let fold_params =
             if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };
         v.push(Item::sep());
@@ -1075,10 +1082,7 @@ pub fn selection_group(app: &SolveApp, target: &Target) -> Option<Value> {
                 }
             }
         }
-        return (items.len() > 1).then(|| {
-            let scope = if parent_path.is_empty() { format!("c{parent}") } else { occurrence_key(parent_path) };
-            json!({ "component": parent, "folder": "components", "items": items, "scope": scope })
-        });
+        return (items.len() > 1).then(|| json!({ "component": parent, "folder": "components", "items": items, "path": parent_path }));
     }
     let (comp, folder) = match target {
         Target::Body { name } => {
@@ -1111,12 +1115,22 @@ pub fn group_action(app: &mut SolveApp, action: &str, p: &Value) {
             let comp = p.get("component").and_then(Value::as_u64).unwrap_or(0);
             let items = p.get("items").cloned().unwrap_or(json!([]));
             let parent = p.get("parent").and_then(Value::as_u64);
+            // The placement whose menu it was (`path`): its rows fold under its own key, `o:<ids>`.
+            let path: Vec<u64> =
+                p.get("path").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
             if let Ok(r) = app.run("browser.group", json!({ "component": comp, "folder": folder, "items": items, "parent": parent }))
                 && let Some(g) = r.get("group").and_then(Value::as_u64)
             {
-                // The new group shows open, in its open folder and group.
+                // The new group shows open, in its open folder and group, under its placement's
+                // row and the placements above that one, which start closed (#27732).
                 let start_open = rows_start_open(app);
-                let scope = p.get("scope").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("c{comp}"));
+                let placement_start_open = app.preferences.browser_components_open && start_open;
+                for depth in 1..=path.len() {
+                    if let Some(above) = path.get(..depth) {
+                        set_open(app, &occurrence_key(above), placement_start_open, true);
+                    }
+                }
+                let scope = if path.is_empty() { format!("c{comp}") } else { occurrence_key(&path) };
                 if let Some(parent) = parent {
                     set_open(app, &format!("{scope}/g{parent}"), start_open, true);
                 }
@@ -3378,6 +3392,17 @@ pub fn restore_view(app: &mut SolveApp, name: &str) {
     if app.run("view.apply", json!({ "view": name })).is_ok() {
         app.follow_view_request(true);
     }
+}
+
+/// Turn the camera to the saved view called `name`, by its own camera: `view.apply` reads a
+/// name as a standard view first, so a view saved as `Top` would restore the standard one. The
+/// camera is set as `view.apply` sets it (it refuses a camera that carries its own `up`).
+pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
+    let frame = app.session.doc.view_frame;
+    let saved = app.session.doc.named_views.iter().find(|v| v.name == name);
+    let Some(camera) = saved.map(|v| solidcraft_engine::named_view_camera(v).in_frame(frame)) else { return };
+    app.session.camera = Some(camera);
+    app.follow_view_request(true);
 }
 
 /// Save the current camera as a named view.
