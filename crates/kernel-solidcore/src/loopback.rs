@@ -175,6 +175,21 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         solidcraft_kernel_api::BackendId(NAME)
     }
 
+    /// A body from its record alone, as another kernel imports one: what a route that sends
+    /// single operations here (`SOLIDCRAFT_KERNEL_ROUTE=fillet=loopback`) runs them on. Only the
+    /// record crosses (nothing solidcore keeps beside it: its faces' construction sources, its
+    /// rounds), so the run measures what the exchange format carries. Its ids are its record's
+    /// indices.
+    fn import(&self, exported: &Exported) -> Option<Result<solidcraft_kernel_api::Imported, BackendError>> {
+        let body = match Body::from_record_unheld(exported.record.clone()) {
+            Ok(body) => body,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let ids = |n: usize| (0u64..).take(n).collect::<Vec<u64>>();
+        let (faces, edges) = (ids(body.record().faces.len()), ids(body.record().edges.len()));
+        Some(Ok(solidcraft_kernel_api::Imported { body: Arc::new(Loopback { body }), faces, edges }))
+    }
+
     fn primitive(&self, p: &solidcraft_kernel_api::Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
         Self::held(crate::backend::Solidcore.primitive(p))
@@ -928,6 +943,27 @@ mod tests {
 
     fn boxed() -> Body {
         crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap()
+    }
+
+    /// An import is taken only when it maps the record one to one: one id per face and edge, none
+    /// twice, each one its body's topology has. Anything else is refused, never matched by guessing.
+    #[test]
+    fn an_import_that_does_not_map_the_record_one_to_one_is_refused() {
+        use solidcraft_kernel_api::HeldKernel;
+        let solid = boxed();
+        let exported = Exported { record: solid.record().clone(), history: None };
+        let good = LoopbackKernel.import(&exported).unwrap().unwrap();
+        assert!(crate::held::Exchanged::of(good.clone(), solid.record()).is_ok());
+        let mut short = good.clone();
+        short.faces.pop();
+        let mut twice = good.clone();
+        twice.faces[1] = twice.faces[0];
+        let mut unknown = good.clone();
+        unknown.edges[0] = 999;
+        for (what, bad) in [("a face left out", short), ("a face id twice", twice), ("an edge id its topology lacks", unknown)] {
+            let e = crate::held::Exchanged::of(bad, solid.record()).expect_err(what);
+            assert!(matches!(e, crate::KernelError::Invalid(_)), "{what}: {e}");
+        }
     }
 
     #[test]
