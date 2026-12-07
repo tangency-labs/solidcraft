@@ -107,6 +107,7 @@ pub(crate) fn shown(app: &SolveApp) -> bool {
 }
 
 /// Where weld `id`'s symbol was drawn last (screen).
+#[cfg(test)]
 pub(crate) fn drawn_rect(id: u64) -> Option<egui::Rect> {
     DRAWN.with(|d| d.borrow().iter().find(|(drawn, _)| *drawn == id).map(|(_, rect)| *rect))
 }
