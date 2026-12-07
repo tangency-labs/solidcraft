@@ -193,7 +193,8 @@ pub fn same_direction(a: [f64; 3], b: [f64; 3]) -> bool {
     }
 }
 
-#[cfg(test)]
+// The stub build has no kernel to make a direction unit, so none is the same as another.
+#[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
 
