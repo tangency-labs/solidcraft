@@ -20,6 +20,7 @@ macro_rules! planned {
     };
 }
 
+pub(crate) mod annotation;
 pub mod assembly_stability;
 mod board_import;
 mod board_layers;
@@ -112,6 +113,8 @@ pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
+pub use drawing_dimension::Outline as DrawingOutline;
+pub use drawing_dimension::outline as drawing_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
@@ -212,6 +215,7 @@ pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::tangent_arc_preview;
 pub use sketch_create::tangent_arc_starts_at;
+pub use sketch_extend_freeform::extend_spline_preview;
 pub(crate) use sketch_group::close_unedited;
 pub use sketch_import::drawing_import_command;
 pub use sketch_modify::TrimHover;
@@ -376,6 +380,7 @@ pub(crate) use sketch_create::MAX_TEXT_EDITS;
 mod sketch_divide;
 mod sketch_ends;
 mod sketch_equation;
+mod sketch_extend_freeform;
 mod sketch_freeform;
 mod sketch_import;
 mod sketch_inspect;
@@ -839,6 +844,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
+    v.extend(annotation::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());

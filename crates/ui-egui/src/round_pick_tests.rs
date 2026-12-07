@@ -3,11 +3,11 @@
 //! kept as a reference so the feature follows it; a point input takes a circle's centre; and
 //! hovering one draws the axis or centre as construction geometry.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{AxisRef, FeatureKind, PatternKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::dialogs::Kind;
 use crate::scenario::Harness;

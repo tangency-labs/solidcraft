@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_doc::frame::Anchor;
 use solidcraft_geom::prelude::*;
@@ -6131,8 +6131,8 @@ fn capped_post(profile: Value) -> Session {
 fn face_pick(s: &Session, body: &str, point: [f64; 3], normal: [f64; 3]) -> Value {
     let st = s.model.state();
     let b = st.body(body).unwrap();
-    let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
-    let n = solidcore_record::Vec3::new(normal[0], normal[1], normal[2]);
+    let at = cad_values::Vec3::new(point[0], point[1], point[2]);
+    let n = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
     let i = (0..b.body.face_count())
         .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().dot(n) > 0.999 && (pl.origin - at).dot(n).abs() < 1e-6))
         .unwrap();
@@ -9259,7 +9259,7 @@ fn frame_member_refusals_keep_their_geometry_data_and_session_failure_code() {
     use solidcraft_kernel::runtime::{ErrorClass, FailureCode, take_failure_code};
 
     let expected_code = FailureCode { call: "frame_member", kind: FailureCode::OPS, operation: "FrameMember", class: ErrorClass::Unclassed };
-    let origin = solidcore_record::Vec3::ZERO;
+    let origin = cad_values::Vec3::ZERO;
     let error = stock_line(origin, origin).unwrap_err();
     assert!(matches!(&error, PathFailure::Refused { why: PathRefusal::Line, .. }), "{error:?}");
     assert_eq!(error.to_string(), "the line has no length or has invalid coordinates");
@@ -9338,8 +9338,8 @@ fn gusset_joint() -> Session {
 fn gusset_pick(s: &Session, body: &str, point: [f64; 3], normal: [f64; 3]) -> Value {
     let st = s.model.state();
     let b = st.body(body).unwrap();
-    let at = solidcore_record::Vec3::new(point[0], point[1], point[2]);
-    let n = solidcore_record::Vec3::new(normal[0], normal[1], normal[2]);
+    let at = cad_values::Vec3::new(point[0], point[1], point[2]);
+    let n = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
     let i = (0..b.body.face_count())
         .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().dot(n) > 0.999 && (pl.origin - at).dot(n).abs() < 1e-6))
         .unwrap();
@@ -9979,7 +9979,7 @@ fn check_cope(s: &Session, member: &str, out: &Value, stock: (f64, f64, f64), ma
             (0.1, solidcraft_kernel::PointClass::Inside),
         ] {
             let p = combine(&[(1.0, origin), (t + dt, axis), (1.0, at)]);
-            let got = body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap();
+            let got = body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap();
             assert_eq!(got, want, "{member} at {p:?}, {dt:+} mm from the cut");
         }
     }
@@ -10673,6 +10673,57 @@ fn saved_plate_planes_cannot_silently_ignore_a_wrapped_offset() {
     let reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     assert!(reopened.model.result(id).unwrap().error.as_deref().unwrap().contains("direct persistent planar face"));
     assert!(reopened.model.state().body("EndPlate").is_none());
+}
+
+/// #27426: a mounting plate on a flat face of a patterned (or re-patterned) copy of a frame
+/// member succeeds instead of failing with `plate support is no longer the selected frame member`,
+/// follows edits to the pattern, survives save/reopen, and fails cleanly if the copy disappears.
+#[test]
+fn a_mounting_plate_places_on_a_patterned_copy_of_a_frame_member() {
+    let mut s = plate_post();
+    // Pattern the frame member along +X at 200 mm spacing -> creates "Post (2)" centred at x = 400.
+    let pat1 = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 200}))["feature"]
+        .as_u64()
+        .unwrap();
+    // Pattern the copy along +Y at 150 mm spacing -> creates "Post (2) (2)" centred at (400, 150).
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Post (2)"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 150}));
+
+    let member_feature_before = s.doc.find_feature("MemberFeature").unwrap().clone();
+
+    // Mounting plate on the top face of the first patterned copy ("Post (2)").
+    let mut p1 = plate_pick(&s, "Post (2)", true);
+    p1.as_object_mut().unwrap().extend(json!({"width": 100, "height": 80, "thickness": 8, "body_name": "CopyPlate"}).as_object().unwrap().clone());
+    let id1 = run(&mut s, "frame.plate", p1)["feature"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::FramePlate { member, .. } = &s.doc.feature(id1).unwrap().kind else { panic!("plate feature") };
+    assert!(member.is_none(), "patterned copy is not directly owned by the FrameMember feature");
+    assert_eq!(
+        s.doc.find_feature("MemberFeature").unwrap(),
+        &member_feature_before,
+        "placing a plate on a patterned copy leaves the source FrameMember untouched"
+    );
+    let copy_plate = bodies(&mut s).into_iter().find(|b| b.0 == "CopyPlate").unwrap();
+    assert!(near3(copy_plate.2, [350., -40., 300.]) && near3(copy_plate.3, [450., 40., 308.]), "{copy_plate:?}");
+
+    // Mounting plate on the top face of the twice-patterned copy ("Post (2) (2)").
+    let mut p2 = plate_pick(&s, "Post (2) (2)", true);
+    p2.as_object_mut().unwrap().extend(json!({"width": 100, "height": 80, "thickness": 8, "body_name": "CopyPlate2"}).as_object().unwrap().clone());
+    let id2 = run(&mut s, "frame.plate", p2)["feature"].as_u64().unwrap();
+    let copy_plate2 = bodies(&mut s).into_iter().find(|b| b.0 == "CopyPlate2").unwrap();
+    assert!(near3(copy_plate2.2, [350., 110., 300.]) && near3(copy_plate2.3, [450., 190., 308.]), "{copy_plate2:?}");
+
+    // Save/reopen preserves both plates.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened_plate = bodies(&mut reopened).into_iter().find(|b| b.0 == "CopyPlate").unwrap();
+    assert!(near3(reopened_plate.2, copy_plate.2) && near3(reopened_plate.3, copy_plate.3));
+    let reopened_plate2 = bodies(&mut reopened).into_iter().find(|b| b.0 == "CopyPlate2").unwrap();
+    assert!(near3(reopened_plate2.2, copy_plate2.2) && near3(reopened_plate2.3, copy_plate2.3));
+
+    // Deleting the pattern removes the copied support bodies and fails both plates cleanly.
+    run(&mut s, "timeline.delete", json!({"features": [pat1]}));
+    assert!(s.model.result(id1).unwrap().error.is_some());
+    assert!(s.model.result(id2).unwrap().error.is_some());
+    assert!(s.model.state().body("CopyPlate").is_none());
+    assert!(s.model.state().body("CopyPlate2").is_none());
 }
 
 /// The last Frame Member's record of its members' ends ([`solidcraft_doc::ModelState::member_ends`]).
@@ -11442,7 +11493,14 @@ fn inspect_lists_section_and_checks() {
     let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
     assert_eq!(r["mark"], "EP-1");
     assert_eq!(r["variant"], "Rect Tube 40x40x3, square cut");
-    assert_eq!(r["ends"], json!([{"number": 1, "body": "EP-1.1"}, {"number": 2, "body": "EP-1.2"}]));
+    assert_eq!(r["ends"], json!([{"number": 1, "body": "EP-1.1", "face_body": null}, {"number": 2, "body": "EP-1.2", "face_body": null}]));
+    // With a face plate, an end names its body too.
+    let mut fp = capped_post(tube());
+    let face = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10});
+    let top_fp = face_pick(&fp, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let fid = run(&mut fp, "frame.end_plate", json!({"faces": [top_fp], "face_plate": face}))["feature"].clone();
+    let ends = run(&mut fp, "frame.end_plate.inspect", json!({"feature": fid}))["ends"].clone();
+    assert_eq!(ends, json!([{"number": 1, "body": "EP-1.1", "face_body": "EP-1.1 FP"}]));
     // The tube's outline and its hole, 40 across about the centre.
     let section = r["section"].as_array().unwrap();
     assert_eq!(section.len(), 2, "{r}");
