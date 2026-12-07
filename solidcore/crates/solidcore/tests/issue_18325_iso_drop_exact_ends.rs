@@ -325,7 +325,11 @@ fn an_iso_line_whose_speed_varies_ends_at_the_curves_end() {
     let k = Kernel::default();
     let pw: Vec<Vec<CPoint>> = [0.0, 0.49, 1.0]
         .iter()
-        .map(|&x| (0..2).map(|j| CPoint::new(x, f64::from(j), 0.0, NOW)).collect())
+        .map(|&x| {
+            (0..2)
+                .map(|j| CPoint::new(x, f64::from(j), 0.0, NOW))
+                .collect()
+        })
         .collect();
     let s = Surface::from(
         BSplineSurface::from_data(
