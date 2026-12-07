@@ -1865,6 +1865,40 @@ mod tests {
         assert_eq!(faces(&cold, "Swept"), 1);
     }
 
+    /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an
+    /// offset of it) still finds that face when the spline changes shape. The path runs from the
+    /// spline's plane to z = -20 (an XZ sketch's y is world -Z), so the wall holds (10, 5, -10).
+    #[test]
+    fn a_face_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["up"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.sweep", json!({"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": ["up"], "body_name": "Wall"}));
+        assert_eq!(s.world_state().unwrap().body("Wall").unwrap().body.face_count(), 1);
+        run(&mut s, "surface.offset", json!({"faces": [[10, 5, -10]], "body": "Wall", "distance": "1 mm", "body_name": "Off", "name": "Offset1"}));
+        let offset = s.doc.find_feature("Offset1").unwrap().id;
+        let picked = s.doc.find_feature("Offset1").unwrap().face_names.clone();
+        assert!(!picked.is_empty() && picked.iter().all(|n| !n.is_empty()), "the pick is stored by name: {picked:?}");
+        let ok = |s: &Session| s.model.results.iter().find(|r| r.id == offset).is_some_and(|r| r.error.is_none());
+        assert!(ok(&s));
+        // Move the middle fit point: the spline changes shape, its spans with it.
+        let sketch = s.doc.find_feature("S").unwrap().id;
+        let sk = s.model.state().sketch(sketch).unwrap().sketch.clone();
+        let solidcraft_sketch::CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!("a spline") };
+        let middle = sk.points[pts[2]].id.clone();
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        run(&mut s, "sketch.move_point", json!({"point": middle, "to": [20, -8]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(ok(&s), "the offset still finds the wall's face");
+        let st = s.world_state().unwrap();
+        assert_eq!(st.body("Wall").unwrap().body.face_count(), 1);
+        assert!(st.body("Off").is_some_and(|b| b.body.face_count() == 1));
+    }
+
     /// A feature after the joined wall that picked its face (an offset of it) still finds that face
     /// when the spline changes shape: the wall is named after its curve, not after a span, and a
     /// moved fit point leaves it one face of that curve.
