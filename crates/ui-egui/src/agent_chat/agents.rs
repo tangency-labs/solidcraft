@@ -108,8 +108,8 @@ impl Protocol {
 const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
 
 /// The service tier requested for an endpoint turn. Default lets the provider choose.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ServiceTier {
     #[default]
     Default,
@@ -117,7 +117,6 @@ pub enum ServiceTier {
     Ultrafast,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ServiceTier {
     pub(super) fn id(self) -> &'static str {
         match self {
@@ -143,6 +142,16 @@ impl ServiceTier {
 pub(super) fn is_opencode_go(base_url: &str) -> bool {
     let u = base_url.trim().to_ascii_lowercase();
     u.starts_with("https://opencode.ai/") && u.contains("/go")
+}
+
+/// A model discovered for a harness/agent and persisted across restarts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CachedAgentModel {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 /// An agent the user added.

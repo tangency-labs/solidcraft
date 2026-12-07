@@ -925,7 +925,7 @@ fn a_to_vertex_saved_with_the_walls_name_still_ends_at_its_height() {
     let f = s.doc.features.last().unwrap().clone();
     let mut kind = f.kind.clone();
     for p in kind.face_points_mut() {
-        *p = solidcore_record::Vec3::new(100.0, 35.0, 630.0);
+        *p = cad_values::Vec3::new(100.0, 35.0, 630.0);
     }
     let wall = solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, f.component).unwrap();
     assert_eq!(wall, ["F1:+x"]);

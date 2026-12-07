@@ -5,7 +5,7 @@ use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
-use solidcore_record::{Loop2, Seg2};
+use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
 
@@ -291,10 +291,10 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
             let mut pts = Vec::new();
             for (e, forward) in edges {
                 let Some(edge) = b.edge_exact(e as usize) else { continue };
-                let Ok(eval) = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()) else { continue };
+                let Ok(eval) = solidcraft_kernel::services::brep::eval::CurveEval::new(edge.parameters()) else { continue };
                 let [t0, t1] = edge.interval;
                 let n_samples = match &eval {
-                    solidcraft_geom::brep::eval::CurveEval::Line { .. } => 1,
+                    solidcraft_kernel::services::brep::eval::CurveEval::Line { .. } => 1,
                     _ => 8,
                 };
                 for k in 0..n_samples {
@@ -812,8 +812,8 @@ pub(super) fn replace_sheet_body(mb: &mut ModelBody, body: Body) {
     next.component = mb.component;
     next.transferred = mb.transferred;
     next.source_name = mb.source_name.clone();
-    next.source_transform = mb.source_transform;
-    next.support_frame = mb.support_frame;
+    next.source_transform = mb.source_transform.clone();
+    next.support_frame = mb.support_frame.clone();
     next.imported = mb.imported.clone();
     *mb = next;
 }
@@ -896,6 +896,23 @@ fn convert_to_sheet(
             (sheet, solid)
         }
     };
+    // A rule gap wider than the body's flanges stand apart at a corner cuts them back: say where,
+    // and by how much.
+    if keep_body.is_none()
+        && let (Some(own), Some(first)) = (conversion.own_gap, conversion.cut_corners.first())
+    {
+        let n = conversion.cut_corners.len();
+        let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
+        let less = source.body.volume_at(0.0).zip(solid.volume_at(0.0)).map(|(was, now)| was - now).filter(|d| *d > 1e-6);
+        let less = less.map_or(String::new(), |d| format!(": {d:.3} mm³ less"));
+        append_warning(
+            warning,
+            format!(
+                "{n} {corners} where flanges stand {own:.3} mm apart (one at {first}) {are} cut back to the rule's gap of {:.3} mm{less}",
+                conversion.reliefs.gap
+            ),
+        );
+    }
     // Its faces named from the faces of the body its panels were (see `PanelMade::Converted`).
     let none = vec![None; source.body.face_count()];
     let before = match &plain {
@@ -934,7 +951,7 @@ fn convert_to_sheet(
                 tool.component = mb.component;
                 tool.transferred = mb.transferred;
                 tool.source_name = mb.source_name.clone();
-                tool.source_transform = mb.source_transform;
+                tool.source_transform = mb.source_transform.clone();
                 tool.imported = mb.imported.clone();
                 st.bodies.push(tool);
             }
@@ -1302,6 +1319,21 @@ pub(super) fn replay_sheet_fold(
 }
 
 impl Document {
+    /// The gap Recognize reads from body `mb` for a rule `rule` made from it (#24293): the widest
+    /// gap its flanges stand apart at their closed corners that cuts none of them back, where that
+    /// is less than the rule's own (see [`crate::recognized_gap`]).
+    pub fn recognized_gap(
+        &self,
+        vals: &BTreeMap<String, Value>,
+        rule: &sheet::SheetRule,
+        mb: &ModelBody,
+        face: Option<Vec3>,
+        skip: &[Vec3],
+    ) -> Option<f64> {
+        let values = convert_rule(&self.rule_values_at(vals, rule, None).ok()?);
+        crate::recognized_gap(mb, face, skip, values, &crate::IDENTITY).filter(|own| *own < values.gap)
+    }
+
     /// The side a fold keeps put (see [`crate::FoldSide`]), decided as the fold is made, on the
     /// sheet as `st` has it before the fold: by its `fixed` point, else as the sheet joins on
     /// either side ([`crate::SurfaceSheet::fold_side`]). None for a feature that is no fold on a
@@ -1705,7 +1737,7 @@ pub(super) fn sheet_eval(
             // bisector parts them first, deeper than any of their bends' tangent lines lie inside
             // their edges (see `SurfaceSheet::slit_inside_corners`).
             let steepest = picks.iter().flat_map(|(_, runs)| runs.iter().map(|run| run.3)).fold(0.0, f64::max);
-            let depth = (rr + t) * (steepest / 2.0).tan() + offset.abs() + t;
+            let depth = solidcraft_feature_sheet_metal::flat::inside_corner_depth(rr, t, steepest, offset);
             // How much further out than the sheet unfolded about its sharp each flange lies flat:
             // its bend's allowance less the setbacks either side of the sharp, the bend's outside
             // (R + T) tan(θ/2) where it turns toward the material and its inside R tan(θ/2) where

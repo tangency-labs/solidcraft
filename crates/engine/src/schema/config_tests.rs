@@ -35,7 +35,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<ConfigColumnParams>(),
         &["appearance", "component_appearance", "delete", "face_appearance", "feature", "folder", "joint", "material", "param"],
     );
-    assert_keys(input_schema_for::<ConfigRowEditParams>(), &["delete", "from", "index", "name", "rename", "values"]);
+    assert_keys(input_schema_for::<ConfigRowEditParams>(), &["delete", "from", "index", "name", "rename", "reply", "values"]);
     assert_keys(input_schema_for::<ConfigRuleParams>(), &["delete", "id", "index", "rule", "rules"]);
 }
 
@@ -275,6 +275,17 @@ fn table_edits_reply_with_the_table() {
     let r = edit("config.row", json!({"name": "Big", "rename": "Large"}), false);
     let rows: Vec<&str> = r["rows"].as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()).collect();
     assert_eq!(rows, ["Default", "Large", "Bigger"], "{r}");
+    // `reply: short` answers with the row alone, as its own schema says.
+    let short = output_schema_for::<crate::schema::config::ConfigRowReply>();
+    let r = run(&mut s, "config.row", json!({"name": "Large", "values": {"W": "21 mm"}, "reply": "short"}));
+    assert!(conforms(short.as_value(), short.as_value(), &r), "{r} doesn't match {}", short.as_value());
+    assert_eq!((r["name"].as_str(), r["row_count"].as_u64(), r.get("rows")), (Some("Large"), Some(3), None), "{r}");
+    let mut edit = |id: &str, p: Value, warned: bool| {
+        let r = run(&mut s, id, p);
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert_eq!(r.get("param_warnings").is_some(), warned, "{r}");
+        r
+    };
     edit("config.row", json!({"name": "Bigger", "delete": true}), false);
     edit("config.rule", json!({"rules": [always("r1", "H", "6 mm"), always("r2", "H", "7 mm")]}), false);
     let r = edit("config.rule", json!({"id": "r2", "index": 0}), false);
