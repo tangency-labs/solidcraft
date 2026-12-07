@@ -228,6 +228,21 @@ impl HoldContext {
     }
 }
 
+/// A running tool that picks sketch geometry (Dimension, the constraints): holding still lists
+/// what is stacked there for it too (#28159).
+fn tool_picks(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(crate::tools::is_constraint_pick_tool)
+}
+
+/// What such a tool can take from the list: the sketch's own points and curves, and the axes.
+fn for_tool(app: &SolveApp, hit: &Hit) -> bool {
+    match hit {
+        Hit::SketchPoint { sketch, .. } | Hit::SketchCurve { sketch, .. } => Some(*sketch) == app.session.active_sketch,
+        Hit::Axis { .. } => true,
+        _ => false,
+    }
+}
+
 /// The last plain click, for cycling.
 #[derive(Clone, Debug)]
 struct Cycle {
@@ -256,6 +271,8 @@ pub struct State {
     /// doesn't also click, drag or box-select with it.
     held: bool,
     cycle: Option<Cycle>,
+    /// The row being given to a picking tool: the only thing under its click.
+    pub(crate) forced: Option<Hit>,
 }
 
 /// The held box uses the toolbar's modes and category switches, with no separate picker.
@@ -892,7 +909,11 @@ fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
     // Ensure placed-body occurrence paths are cached for small/medium assemblies without blocking
     // large ones.
     crate::browser::prepare_body_paths(app);
-    let (rows, total) = rows_capped(app, proj, at, app.preferences.select_other_hidden);
+    let (mut rows, mut total) = rows_capped(app, proj, at, app.preferences.select_other_hidden);
+    if tool_picks(app) {
+        rows.retain(|row| for_tool(app, &row.hit));
+        total = rows.len();
+    }
     close(app);
     if rows.is_empty() {
         app.set_status("Nothing to select here", false);
@@ -933,6 +954,13 @@ pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<R
     let (add, toggle) = (add || opened_add, toggle || opened_toggle);
     let row = p.rows.get(i).cloned().ok_or_else(|| format!("no row {i} (the list has {})", p.rows.len()))?;
     close(app);
+    if tool_picks(app) {
+        let proj = projection_now(app).ok_or("the view is not ready")?;
+        app.viewport.select_other.forced = Some(row.hit.clone());
+        crate::tools::on_click(app, &proj, at, false);
+        app.viewport.select_other.forced = None;
+        return Ok(row);
+    }
     apply(app, &row, add, toggle);
     remember(app, at, if add { None } else { Some(row.sel.clone()) });
     Ok(row)
@@ -1095,7 +1123,7 @@ pub fn track_hold(
     // Only a pen holds in a tool: there a finger without a pen is the tool's pointer, and with one
     // it moves the view.
     let free = |app: &SolveApp, by: By| {
-        (app.tool.is_none() || by == By::Pen)
+        (app.tool.is_none() || by == By::Pen || tool_picks(app))
             && app.viewport.context_menu.is_none()
             && !is_open(app)
             && app.dialog.as_ref().is_none_or(|d| d.wants_picks())
@@ -1117,12 +1145,20 @@ pub fn track_hold(
             app.viewport.select_other.hold = None;
         } else if now - t0 >= HOLD_SECS {
             app.viewport.select_other.hold = None;
-            if by == By::Mouse {
-                opened = open_with(app, proj, p0, held);
+            if by == By::Mouse && tool_picks(app) {
+                // With nothing to choose between, the press stays the tool's click.
+                if rows(app, proj, p0).iter().filter(|row| for_tool(app, &row.hit)).count() > 1 {
+                    opened = open_with(app, proj, p0, held);
+                    app.viewport.select_other.held = opened;
+                }
             } else {
-                app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
+                if by == By::Mouse {
+                    opened = open_with(app, proj, p0, held);
+                } else {
+                    app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
+                }
+                app.viewport.select_other.held = true;
             }
-            app.viewport.select_other.held = true;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
@@ -1171,7 +1207,7 @@ fn active_popup(app: &SolveApp) -> Option<&Popup> {
         p.revision == app.session.revision
             && p.dialog == app.dialog.is_some()
             && p.include_hidden == app.preferences.select_other_hidden
-            && app.tool.is_none()
+            && (app.tool.is_none() || tool_picks(app))
     })
 }
 

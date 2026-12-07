@@ -2,22 +2,22 @@
 //! ready ([`Query`]) answers where its edges run, where a point lies on its faces and which way
 //! they face, how far a point is from an edge, which faces a ray meets, and its outline.
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::Brep;
+use solidcraft_kernel_api::record::Vec3;
+use solidcraft_kernel_api::record::brep::Brep;
 use solidcraft_kernel_api::{OpKind, Queries};
 
 pub use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused, SurfacePoint};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::{QueryForm, Solidcore};
 
-/// A record ready for exact queries, in the kernel's own form. This build holds solidcore only,
-/// so the form is solidcore's query named directly (`<Solidcore as Queries>::Query<'a>`, the same
-/// type): a projection would make `Query` invariant in `'a`, where a borrowed record's query is
-/// covariant.
+/// A record ready for exact queries, in the form of the kernel answering them. This build holds
+/// solidcore only, so the form is solidcore's, named by the adapter's spelling of it
+/// ([`QueryForm`], the same type as `<Solidcore as Queries>::Query<'a>`): a projection through the
+/// trait would make `Query` invariant in `'a`, where a borrowed record's query is covariant.
 pub struct Query<'a> {
     record: &'a Brep,
-    form: solidcore_ops::query::Query<'a>,
+    form: QueryForm<'a>,
 }
 
 impl std::fmt::Debug for Query<'_> {
@@ -48,7 +48,8 @@ impl<'a> Query<'a> {
     #[must_use]
     #[track_caller]
     pub fn of(body: &'a crate::Body) -> Query<'a> {
-        Query::new(body.kernel_record())
+        let form = kernel().query_of(body);
+        Query { record: kernel().query_record(&form), form }
     }
 
     /// The record it reads.
@@ -80,7 +81,7 @@ impl<'a> Query<'a> {
     /// the record does not have).
     #[must_use]
     pub fn edge_is_line(&self, e: usize) -> bool {
-        self.record.edges.get(e).is_some_and(|x| matches!(x.curve, solidcore_record::brep::Curve::Line { .. }))
+        self.record.edges.get(e).is_some_and(|x| matches!(x.curve, solidcraft_kernel_api::record::brep::Curve::Line { .. }))
     }
 
     /// Points of edge `e` from its start to its end, each with its parameter, as many as keep the
@@ -202,43 +203,51 @@ pub fn face_form_turns(record: &Brep, face: usize) -> Option<bool> {
 mod tests {
     use super::*;
 
+    /// The routed query is the answering kernel's, through the kernel interface.
     #[test]
     fn a_routed_query_is_solidcores() {
         let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 3.0, 4.0)).unwrap();
-        let routed = Query::new(b.record());
-        let direct = solidcore_ops::query::Query::new(b.record());
+        let routed = Query::of(&b);
+        let direct = Solidcore.query(b.record());
+        assert!(std::ptr::eq(routed.record(), b.record()));
         let p = Vec3::new(1.0, 1.0, 4.0);
-        assert_eq!(routed.faces_at(p, 1e-6), direct.faces_at(p, 1e-6));
+        assert_eq!(routed.faces_at(p, 1e-6), Solidcore.query_faces_at(&direct, p, 1e-6));
         for e in 0..b.record().edges.len() {
-            assert_eq!(routed.edge_interval(e), direct.edge_interval(e));
-            assert_eq!(routed.edge_faces(e), direct.edge_faces(e));
+            assert_eq!(routed.edge_interval(e), Solidcore.query_edge_interval(&direct, e));
+            assert_eq!(routed.edge_faces(e), Solidcore.query_edge_faces(&direct, e));
         }
         let o = Vec3::new(1.0, 1.0, 10.0);
         let d = Vec3::new(0.0, 0.0, -1.0);
-        assert_eq!(routed.ray(o, d, 1e-6, f64::INFINITY), direct.ray(o, d, 1e-6, f64::INFINITY));
-        // a refusal carries solidcore's words whole
-        let words = direct.outline_stretches(Vec3::new(0.0, 0.0, 2.0), 10.0).unwrap_err().to_string();
-        assert_eq!(routed.outline_stretches(Vec3::new(0.0, 0.0, 2.0), 10.0), Err(QueryRefused(words)));
+        assert_eq!(routed.ray(o, d, 1e-6, f64::INFINITY), Solidcore.query_ray(&direct, o, d, 1e-6, f64::INFINITY));
+        let view = Vec3::new(0.0, 0.0, 2.0);
+        assert_eq!(routed.outline_stretches(view, 10.0), Solidcore.query_outline_stretches(&direct, view, 10.0));
+    }
+
+    /// A query borrows its record covariantly: queries of two records of different lifetimes sit
+    /// in one list.
+    #[test]
+    fn queries_of_records_of_different_lifetimes_share_a_list() {
+        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        let qa = Query::of(&a);
+        let b = crate::box_solid(Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 1.0, 1.0)).unwrap();
+        let qb = Query::of(&b);
+        let both = [qa, qb];
+        assert_eq!(both.iter().map(|q| q.record().faces.len()).collect::<Vec<_>>(), vec![6, 6]);
     }
 
     #[test]
     fn a_routed_face_surface_is_solidcores() {
-        use solidcore_ops::face_surface::FaceSurface as Direct;
         let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 3.0, 4.0)).unwrap();
         for f in 0..b.record().faces.len() {
-            let (Ok(routed), Ok(direct)) = (FaceSurface::of(b.record(), f), Direct::of(b.record(), f)) else {
-                assert_eq!(FaceSurface::of(b.record(), f).is_ok(), Direct::of(b.record(), f).is_ok());
+            let (Ok(routed), Ok(direct)) = (FaceSurface::of(b.record(), f), Solidcore.face_surface(b.record(), f)) else {
+                assert_eq!(FaceSurface::of(b.record(), f).is_ok(), Solidcore.face_surface(b.record(), f).is_ok());
                 continue;
             };
-            assert_eq!(routed.domain(), direct.domain());
+            assert_eq!(routed.domain(), Solidcore.face_surface_domain(&direct));
             let [[u0, u1], [v0, v1]] = routed.domain();
             let guess = [(u0 + u1) / 2.0, (v0 + v1) / 2.0];
-            let r = routed.closest_point([1.0, 1.0, 1.0], guess).ok().map(|c| (c.uv, c.point, c.distance));
-            let d = direct.closest_point([1.0, 1.0, 1.0], guess).ok().map(|c| (c.uv, c.point, c.distance));
-            assert_eq!(r, d);
+            assert_eq!(routed.closest_point([1.0, 1.0, 1.0], guess), Solidcore.face_surface_closest(&direct, [1.0, 1.0, 1.0], guess));
         }
-        // a refusal carries solidcore's words whole
-        let words = Direct::of(b.record(), 99).unwrap_err().to_string();
-        assert_eq!(FaceSurface::of(b.record(), 99).unwrap_err(), QueryRefused(words));
+        assert_eq!(FaceSurface::of(b.record(), 99).unwrap_err(), Solidcore.face_surface(b.record(), 99).unwrap_err());
     }
 }
