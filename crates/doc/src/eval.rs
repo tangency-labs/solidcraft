@@ -10,6 +10,7 @@ mod placed_mesh;
 mod placement_reuse;
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -19846,7 +19847,7 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
 /// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
 /// curve sampled and the nearest sample's piece narrowed.
 fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
-    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(c).ok()?;
+    let eval = solidcraft_kernel::record_eval().curve(c).ok()?;
     /// Samples along the curve to find the nearest piece.
     const SAMPLES: usize = 64;
     let step = (t1 - t0) / SAMPLES as f64;
