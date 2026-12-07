@@ -5,13 +5,13 @@
 //! profile's inside, and a sketch plane's normal and points
 //! as a sketch solver holds them.
 
-use solidcore_record::{Loop2, Plane, Vec2, Vec3};
+use solidcraft_kernel_api::record::{Loop2, Plane, Vec2, Vec3};
 use solidcraft_kernel_api::{OpKind, Planar};
 
 pub use solidcraft_kernel_api::planar::PlanarRefused;
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The unit direction from `from` to `to`; `None` where they coincide or are not finite.
 #[must_use]
@@ -241,50 +241,5 @@ pub fn plane_normal(plane: &Plane) -> Vec3 {
 pub fn plane_point(plane: &Plane, point: Vec2) -> Vec3 {
     match which(OpKind::Planar) {
         Which::Solidcore => Solidcore.plane_point(plane, point),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use solidcore_ops::{constraint, footprint, joint_turn as turn, sketch_arc};
-
-    #[test]
-    fn routed_planar_helpers_are_solidcores() {
-        let (a, b, c) = ([0.0, 0.0], [4.0, 0.0], [2.0, 2.0]);
-        assert_eq!(circumcentre(a, b, c), sketch_arc::circumcentre(a, b, c));
-        let arc = [[[5.0, 0.0], [4.0, 3.0]], [[4.0, 3.0], [3.0, 4.0]], [[3.0, 4.0], [0.0, 5.0]]];
-        assert_eq!(lines_on_circle(&arc, 1e-9), sketch_arc::lines_on_circle(&arc, 1e-9));
-        assert!(lines_on_circle(&arc, 1e-9).is_some_and(|(centre, r)| distance(centre, a) < 1e-9 && (r - 5.0).abs() < 1e-9));
-        assert_eq!(three_point_circle(a, b, c), sketch_arc::three_point_circle(a, b, c));
-        assert_eq!(arc_third_point(a, b, c, Some(3.0), None), sketch_arc::arc_third_point(a, b, c, Some(3.0), None));
-        assert_eq!(tangent_arc_centre(a, b, [0.0, 1.0]), sketch_arc::tangent_arc_centre(a, b, [0.0, 1.0]));
-        assert_eq!(joint_turn([1.0, 0.0], [0.0, 1.0]).ok(), turn::joint_turn([1.0, 0.0], [0.0, 1.0]).ok());
-        assert_eq!(on_line(c, a, [1.0, 1.0], 1e-9), sketch_arc::on_line(c, a, [1.0, 1.0], 1e-9));
-        assert_eq!(on_line(c, a, b, 1e-9), sketch_arc::on_line(c, a, b, 1e-9));
-        assert_eq!(distance(a, b), sketch_arc::distance(a, b));
-        assert_eq!(left_side_along_line(a, [2.0, 0.0], a, b, 1e-9), sketch_arc::left_side_along_line(a, [2.0, 0.0], a, b, 1e-9));
-        assert_eq!(left_side_along_line(a, [2.0, 0.0], a, b, 1e-9), Some(true));
-        let quarter = std::f64::consts::FRAC_PI_2;
-        assert_eq!(left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9), sketch_arc::left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9));
-        assert_eq!(left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9), Some(true));
-        let square = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]];
-        let region = std::slice::from_ref(&square);
-        for path in [vec![[5.0, 5.0]], vec![[-5.0, 5.0], [15.0, 5.0]], vec![[0.0, -5.0], [0.0, 15.0]]] {
-            assert_eq!(path_runs_inside(&path, region, 0.1), footprint::path_runs_inside(&path, region, 0.1));
-        }
-        let xy = Plane::XY;
-        let tilted = Plane { origin: Vec3::new(1.0, 2.0, 3.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
-        for plane in [&xy, &tilted] {
-            assert_eq!(plane_normal(plane), constraint::plane_normal(plane));
-            assert_eq!(plane_point(plane, Vec2::new(2.0, -1.0)), constraint::plane_point(plane, Vec2::new(2.0, -1.0)));
-            assert_eq!(arc_circle_points([1.0, 1.0], [3.0, 1.0], plane), constraint::arc_circle_points([1.0, 1.0], [3.0, 1.0], plane));
-            assert_eq!(same_plane(plane, &tilted), constraint::same_plane(plane, &tilted));
-        }
-        let (o, x, y) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-        assert_eq!(circle_points(o, x, y, 2.5, 0.3), constraint::circle_points(o, x, y, 2.5, 0.3));
-        // a refusal carries solidcore's words whole
-        let words = turn::joint_turn([0.0, 0.0], [0.0, 1.0]).unwrap_err().to_string();
-        assert_eq!(joint_turn([0.0, 0.0], [0.0, 1.0]), Err(PlanarRefused(words)));
     }
 }

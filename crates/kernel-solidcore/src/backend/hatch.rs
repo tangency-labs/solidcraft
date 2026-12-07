@@ -19,3 +19,20 @@ impl Hatching for Solidcore {
         profile::dot_region(at, width)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::Loop2;
+
+    #[test]
+    fn the_adapters_hatching_is_solidcore_ops() {
+        assert_eq!(<Solidcore as Hatching>::MAX_FAMILIES, profile::MAX_FAMILIES);
+        let p = Vec2::new;
+        let square = Region2 { outer: Loop2::polygon(&[p(0.0, 0.0), p(10.0, 0.0), p(10.0, 10.0), p(0.0, 10.0)]), holes: Vec::new() };
+        let family = LineFamily { angle: 0.5, origin: Vec2::ZERO, delta_x: 0.0, delta_y: 1.5, dashes: Vec::new() };
+        let families = [family];
+        assert_eq!(Solidcore.clip_line_family(&families, &square), profile::clip_line_family(&families, &square));
+        assert_eq!(Solidcore.dot_region(p(1.0, 2.0), 0.5), profile::dot_region(p(1.0, 2.0), 0.5));
+    }
+}
