@@ -102,7 +102,9 @@ pub(super) fn from_file(d: &Drawing, filed: &solidcraft_io::FiledSheet) -> Kept 
     let gone: Arc<ModelState> = Arc::default();
     let kept = |saved: SheetView| -> Option<(u64, Entry)> {
         let view = d.resolve_view(saved.view).ok().filter(|view| view.flat.is_none() && digest(view) == saved.resolved)?;
-        let frame = crate::drawing_view::frame_at(crate::drawing_view::frame_basis(&view), view.scale.value, saved.frame_centre, Vec2::ZERO, super::CMD).ok()?;
+        let frame =
+            crate::drawing_view::frame_at(crate::drawing_view::frame_basis(&view), view.scale.value, saved.frame_centre, Vec2::ZERO, super::CMD)
+                .ok()?;
         let shows = saved.shows.into_iter().map(|b| (b.path, b.body, b.reference, b.geometry, b.threads)).collect();
         let drawn = Drawn {
             group: Some(saved.group),
@@ -116,7 +118,8 @@ pub(super) fn from_file(d: &Drawing, filed: &solidcraft_io::FiledSheet) -> Kept 
             hatches: Vec::new(),
             chord_mm: Some(super::view_chord_mm(&view)),
         };
-        let shows = Some(Arc::new(SourceKey(shows)));
+        // The file keeps a view with no overlays only ([`saved`]): its key is its own set alone.
+        let shows = Some(Arc::new(SourceKey(vec![shows])));
         // With its own choices alone: the file doesn't say what the design hid, so a view that shows
         // only what the design shows is drawn again before its lines are current.
         let view = DrawnView::own(view);
@@ -145,11 +148,14 @@ fn filed_pixels(drawn: &Drawn, picture: SheetPixels) -> Option<(u64, Pixels)> {
 
 /// View `id` as its file keeps it, when its entry is current: drawn as it draws now (`view`,
 /// [`crate::drawing_view::drawn_view`]), from a model that showed `now`. A flat pattern view's lines
-/// are quick to draw again, and aren't kept.
+/// are quick to draw again, and aren't kept. Nor are a view's with overlays (#13048): the file keeps
+/// one set of bodies a view shows, so it is drawn again when the design opens.
 pub(super) fn saved(id: u64, entry: &Entry, view: &DrawnView, now: &SourceKey) -> Option<SheetView> {
     let Entry { drawn, shows, .. } = entry;
     let current = view.flat.is_none() && shows.as_deref() == Some(now) && entry.view == *view;
-    let (true, Status::Drawn, Some(group), Some(_)) = (current, &drawn.status, &drawn.group, drawn.frame) else { return None };
+    let (true, Status::Drawn, Some(group), Some(_), [own]) = (current, &drawn.status, &drawn.group, drawn.frame, now.0.as_slice()) else {
+        return None;
+    };
     let shown = |(path, body, reference, geometry, threads): &(Vec<u64>, String, bool, u64, Vec<ThreadInfo>)| ShownBody {
         path: path.clone(),
         body: body.clone(),
@@ -160,7 +166,7 @@ pub(super) fn saved(id: u64, entry: &Entry, view: &DrawnView, now: &SourceKey) -
     Some(SheetView {
         view: id,
         resolved: digest(view),
-        shows: now.0.iter().map(shown).collect(),
+        shows: own.iter().map(shown).collect(),
         group: group.clone(),
         boundary: drawn.boundary,
         frame_centre: drawn.centre,

@@ -1,4 +1,4 @@
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::measure;
 use solidcraft_sketch::{ConstraintKind, Sketch};
@@ -26,6 +26,7 @@ mod weld_tests {
                 field: true,
                 tail: None,
             }),
+            symbol_place: None,
         }
     }
     #[test]
@@ -38,6 +39,18 @@ mod weld_tests {
         assert!(back.next_item_id().unwrap() > 42);
         let old = crate::format::read(&serde_json::to_string(&Document::new("Old")).unwrap()).unwrap();
         assert!(old.welds.is_empty());
+    }
+    /// A symbol moved in the 3D view (T309) is saved with its weld and read back; one never moved
+    /// saves nothing; a place out of range is refused when read.
+    #[test]
+    fn a_weld_symbol_s_place_round_trips_and_is_checked() {
+        let mut doc = Document::new("Placed");
+        doc.welds.push(record());
+        assert!(!serde_json::to_string(&doc).unwrap().contains("symbol_place"));
+        doc.welds[0].symbol_place = Some(crate::weld_symbol_place::Placement { offset: Some([4.0, 25.0, -3.5]), along: Some(0.3) });
+        let text = serde_json::to_string(&doc).unwrap();
+        assert_eq!(crate::format::read(&text).unwrap().welds, doc.welds);
+        assert!(crate::format::read(&text.replace(r#""along":0.3"#, r#""along":1.3"#)).is_err());
     }
     #[test]
     fn weld_butt_full_penetration_round_trip() {
@@ -87,7 +100,15 @@ mod weld_tests {
             assert!(bad.validate().is_err(), "{field}={value}");
         }
         // T50: every butt root, and a backing strip's face only with a backing root on a butt weld
-        let face = crate::weld::WeldPick { point: None, edge: None, face: Some([0., -8., 60.]), body: Some("strip".into()), index: Some(3) };
+        let face = crate::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([0., -8., 60.]),
+            body: Some("strip".into()),
+            index: Some(3),
+            name: None,
+            from_edges: None,
+        };
         for root in crate::weld::ROOTS {
             let mut butt = settings.clone();
             (butt.weld_type, butt.size, butt.root) = ("butt".into(), [("h".into(), 8.)].into_iter().collect(), (*root).into());
@@ -3088,6 +3109,70 @@ fn a_midplane_parallel_to_a_world_plane_takes_that_world_planes_frame() {
     assert!(built.x.dist(Vec3::X) < 1e-9 && built.y.dist(Vec3::Y) < 1e-9, "the midplane takes the world XY frame: {built:?}");
 }
 
+/// #27437: two parallel planes tilted slightly from a world axis (e.g. 1e-6 to 1e-3 rad) must
+/// keep their tilted midplane rather than snapping onto the axis-aligned world plane through the
+/// world origin.
+#[test]
+fn a_midplane_between_slightly_tilted_parallel_planes_keeps_its_tilt_and_origin() {
+    use solidcraft_geom::PlaneGeom;
+
+    let st = ModelState::default();
+    for tilt in [1e-6, 1e-4, 1e-3, 1.04e-3, 1e-2] {
+        let n = Vec3::new(1.0, tilt, 0.0).normalized().unwrap();
+        let pa = Plane::from_normal(Vec3::new(-32.0, 0.0, 9.0), n).unwrap();
+        let pb = Plane::from_normal(Vec3::new(75.0, 0.1, 9.0), n).unwrap();
+        let mut doc = Document::new("tilted-midplane");
+        let a = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pa } }, Some("A")).unwrap();
+        let b = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pb } }, Some("B")).unwrap();
+        let mid = doc
+            .add_feature(
+                FeatureKind::ConstructionPlane {
+                    plane: PlaneRef::Midplane {
+                        a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
+                        b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
+                        old_frame: false,
+                    },
+                },
+                Some("M"),
+            )
+            .unwrap();
+        let vals = doc.param_values().0;
+        let built = doc.resolve_plane_in(&vals, &PlaneRef::Construction { feature: mid.into(), placement: None }, 0, 0, Some(&st)).unwrap();
+        let expected = solidcraft_kernel::datum::midplane(&pa, &pb).unwrap();
+        assert!(built.normal().dist(n) < 1e-12, "tilt={tilt}: expected normal {n:?}, got {:?} (origin {:?})", built.normal(), built.origin);
+        assert!(built.origin.dist(expected.origin) < 1e-9, "tilt={tilt}: expected origin {:?}, got {:?}", expected.origin, built.origin);
+        // Must sit halfway between A and B along the tilted normal.
+        let da = (pa.origin - built.origin).dot(n);
+        let db = (pb.origin - built.origin).dot(n);
+        assert!((da + db).abs() < 1e-9, "tilt={tilt}: midplane not halfway between A ({da}) and B ({db})");
+    }
+
+    // Parallel planes with only floating-point rounding noise off a world axis still take that
+    // world plane's frame (#18260).
+    let n = Vec3::new(1.0, 1e-15, 0.0).normalized().unwrap();
+    let pa = Plane::from_normal(Vec3::new(-32.0, 0.0, 9.0), n).unwrap();
+    let pb = Plane::from_normal(Vec3::new(75.0, 0.1, 9.0), n).unwrap();
+    let mut doc = Document::new("world-aligned-midplane");
+    let a = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pa } }, Some("A")).unwrap();
+    let b = doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Custom { plane: pb } }, Some("B")).unwrap();
+    let mid = doc
+        .add_feature(
+            FeatureKind::ConstructionPlane {
+                plane: PlaneRef::Midplane {
+                    a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
+                    b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
+                    old_frame: false,
+                },
+            },
+            Some("M"),
+        )
+        .unwrap();
+    let vals = doc.param_values().0;
+    let built = doc.resolve_plane_in(&vals, &PlaneRef::Construction { feature: mid.into(), placement: None }, 0, 0, Some(&st)).unwrap();
+    assert!(built.origin.dist(Vec3::new(21.5, 0.0, 0.0)) < 1e-9, "world-aligned midplane origin on X axis: {built:?}");
+    assert!(built.x.dist(Plane::YZ.x) < 1e-9 && built.y.dist(Plane::YZ.y) < 1e-9, "world-aligned midplane takes YZ frame: {built:?}");
+}
+
 /// #18260: a design saved before the midplane took a world plane's frame keeps it. The pending
 /// format change marks every midplane of an older design, so the sketch drawn on it opens
 /// where it was drawn; a design saved now takes the world plane's frame.
@@ -3429,6 +3514,39 @@ fn empty_boolean_targets_without_overlap_keep_plain_message() {
     }
 }
 
+/// #27041: each step of a timeline keeps its own list of bodies for as long as the timeline is
+/// kept. A step that adds a body to the list it starts from (cloned at its exact length) grows
+/// it, and a growing list doubles, so 800 separate boxes kept room for up to twice their bodies
+/// at every step: about 280 MB. Every kept step's lists are exactly as long as they need to be.
+#[test]
+fn every_step_keeps_its_bodies_in_a_list_of_their_exact_size() {
+    let mut doc = Document::new("Boxes");
+    for i in 0..40 {
+        cube(&mut doc, Vec3::new(f64::from(i) * 30.0, 0.0, 0.0), [20.0; 3], Operation::NewBody);
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert_eq!(m.state().bodies.len(), 40);
+    for (i, r) in m.results.iter().enumerate() {
+        assert!(r.error.is_none(), "step {i}: {:?}", r.error);
+        assert_eq!(r.state.bodies.len(), i + 1);
+        assert_eq!(r.state.bodies.capacity(), r.state.bodies.len(), "step {i}");
+    }
+}
+
+/// #27041: every step keeps its own copy of every body, so a body's frame is kept behind one
+/// pointer, the identity behind none, not inline (two 4x4 matrices were 264 bytes of each body).
+/// It reads back as the matrix it was given, the identity as the identity.
+#[test]
+fn a_body_keeps_its_frame_behind_one_pointer() {
+    let turn = crate::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.5);
+    assert_eq!(*crate::SharedMat::new(turn), turn);
+    assert_eq!(*crate::SharedMat::from(crate::IDENTITY), crate::IDENTITY);
+    assert_eq!(crate::SharedMat::new(crate::IDENTITY), crate::SharedMat::IDENTITY);
+    assert_eq!(*crate::SharedMat::default(), crate::IDENTITY);
+    assert_eq!(std::mem::size_of::<crate::SharedMat>(), std::mem::size_of::<usize>());
+}
+
 /// A box of `size` at `corner`, made with `operation`.
 fn cube(doc: &mut Document, corner: Vec3, size: [f64; 3], operation: Operation) -> u64 {
     let [length, width, height] = size.map(|x| Expr::new(x.to_string()));
@@ -3617,6 +3735,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 line: None,
                 curves: Vec::new(),
                 extend: true,
+                whole_curves: false,
             },
             None,
         )
@@ -4287,6 +4406,7 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         None,
@@ -4348,8 +4468,8 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
         Vec2::new(-4., 3.),
     ];
     let source = solidcraft_kernel::extrude_planar_regions(
-        &solidcore_record::Plane::XY,
-        &[solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&outline), holes: vec![] }],
+        &cad_values::Plane::XY,
+        &[cad_values::Region2 { outer: cad_values::Loop2::polygon(&outline), holes: vec![] }],
         0.,
         5.,
     )
@@ -4365,6 +4485,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         None,
@@ -4398,7 +4519,7 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
         })
         .unwrap();
     let solidcraft_kernel::FaceSurface::Plane { normal, .. } = spot.surface.unwrap() else { panic!("planar wall") };
-    let plane = solidcore_record::Plane::from_normal(spot.point, normal.vec()).unwrap();
+    let plane = cad_values::Plane::from_normal(spot.point, normal.vec()).unwrap();
     let sketch = doc
         .add_feature(
             FeatureKind::Sketch {
@@ -6763,6 +6884,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
         }),
         copy_of: None,
         sheet: false,
+        unchecked_faces: Vec::new(),
     };
     let raw = solidcraft_kernel::ImportRecords::new(vec![body.clone()], Vec::new(), vec!["note".into()], "FreeCAD".into());
     let shared = SharedRecords::new(raw.clone());
@@ -7110,6 +7232,129 @@ fn driven_dimension_parameter_rejects_self_and_forward_references_and_edits() {
     assert!(ext_err.contains("forward reference"), "{ext_err}");
 }
 
+/// #23774 follow-up: two lines whose lengths each take what a driven dimension measures on the
+/// other depend on each other: refused as a circular reference, whatever their stored lengths.
+#[test]
+fn dimensions_that_depend_on_each_other_through_driven_dimensions_are_refused() {
+    let mut doc = Document::new("loop");
+    let mut sk = Sketch::new();
+    let line = |sk: &mut Sketch, y: f64, len: f64| {
+        let a = sk.add_point(Vec2::new(0.0, y), None).unwrap();
+        let b = sk.add_point(Vec2::new(len, y), None).unwrap();
+        let l = sk.add_line_pts(a, b, None).unwrap();
+        let c = sk.add_constraint(ConstraintKind::Distance { p: a, q: b, value: len }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|k| k.id == c) {
+            c.driven = true;
+        }
+        (l, c)
+    };
+    let (la, ca) = line(&mut sk, 0.0, 20.0);
+    let (lb, cb) = line(&mut sk, 10.0, 20.0);
+    let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.set_driven_dimension_param(s, &ca, Some("ma")).unwrap();
+    doc.set_driven_dimension_param(s, &cb, Some("mb")).unwrap();
+    // One way is fine: `a` takes what `b` measures.
+    let pa = doc.new_model_param("mb", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: la, value: 20.0 }, Some(pa.clone())).unwrap();
+    doc.check_driven_timeline().unwrap();
+    // Both ways is a loop: refused, naming both.
+    let pb = doc.new_model_param("ma", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: lb, value: 20.0 }, Some(pb.clone())).unwrap();
+    let e = doc.check_driven_timeline().unwrap_err().to_string();
+    assert!(e.contains("circular reference") && e.contains(&pa) && e.contains(&pb), "{e}");
+    // A saved file that does it fails cleanly, also when the stored lengths differ.
+    if let Some(c) = doc.sketch_mut(s).unwrap().constraints.iter_mut().find(|c| c.param.as_deref() == Some(pb.as_str())) {
+        c.kind.set_value(35.0);
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    let e = m.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("circular reference"), "{e}");
+}
+
+/// #23774 follow-up: an expression that fails with what a driven dimension of its own sketch
+/// measures now is the sketch's error; the sketch never keeps the value from before.
+#[test]
+fn a_dimension_whose_expression_fails_as_its_sketch_settles_reports_it() {
+    let (mut doc, s) = plate_doc();
+    let (cid, slot) = {
+        let sk = doc.sketch_mut(s).unwrap();
+        let (p0, p2) = match (&sk.curves[0].kind, &sk.curves[1].kind) {
+            (solidcraft_sketch::CurveKind::Line { a, .. }, solidcraft_sketch::CurveKind::Line { b, .. }) => (*a, *b),
+            _ => panic!("expected the rectangle's lines"),
+        };
+        let cid = sk.add_constraint(ConstraintKind::Distance { p: p0, q: p2, value: 50.0 }, None).unwrap();
+        if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
+            c.driven = true;
+        }
+        let a = sk.add_point(Vec2::new(60.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(70.0, 0.0), None).unwrap();
+        (cid, sk.add_line_pts(a, b, None).unwrap())
+    };
+    doc.set_driven_dimension_param(s, &cid, Some("diag")).unwrap();
+    // Valid while the diagonal is under 60: 50 gives 33.17.
+    let p = doc.new_model_param("sqrt(3600 - (diag / (1 mm))^2) * 1 mm", "mm").unwrap();
+    doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l: slot, value: 30.0 }, Some(p)).unwrap();
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    // A 60 wide plate: the diagonal is 67.08, the square root of a negative number.
+    doc.set_param("width", "60 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    let e = m.result(s).and_then(|r| r.error.as_deref()).unwrap_or_default();
+    assert!(e.contains("diag") || e.contains("sqrt") || e.contains("negative"), "the sketch reports the failed value: {e:?}");
+}
+
+/// #25097 follow-up: in a chain A → B → C of dimensions using driven dimensions of their own
+/// sketch, C's expression may fail for a moment while B still waits for what A measures now. The
+/// sketch settles first; only an expression that still fails then is the error.
+#[test]
+fn a_chain_of_dimensions_settles_before_an_expression_error_is_reported() {
+    let mut doc = Document::new("chain");
+    let mut sk = Sketch::new();
+    let line = |sk: &mut Sketch, y: f64, len: f64, driven: bool| {
+        let a = sk.add_point(Vec2::new(0.0, y), None).unwrap();
+        let b = sk.add_point(Vec2::new(len, y), None).unwrap();
+        let l = sk.add_line_pts(a, b, None).unwrap();
+        let c = driven.then(|| {
+            let c = sk.add_constraint(ConstraintKind::Distance { p: a, q: b, value: len }, None).unwrap();
+            if let Some(k) = sk.constraints.iter_mut().find(|k| k.id == c) {
+                k.driven = true;
+            }
+            c
+        });
+        (l, c)
+    };
+    let (la, ca) = line(&mut sk, 0.0, 10.0, true);
+    let (lb, cb) = line(&mut sk, 10.0, 20.0, true);
+    let (lc, _) = line(&mut sk, 20.0, 3.0, false);
+    let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    doc.set_driven_dimension_param(s, &ca.unwrap(), Some("ma")).unwrap();
+    doc.set_driven_dimension_param(s, &cb.unwrap(), Some("mb")).unwrap();
+    let pa = doc.new_model_param("10 mm", "mm").unwrap();
+    let pb = doc.new_model_param("2 * ma", "mm").unwrap();
+    let pc = doc.new_model_param("sqrt((mb - ma) / (1 mm)) * 1 mm", "mm").unwrap();
+    for (l, p, v) in [(la, &pa, 10.0), (lb, &pb, 20.0), (lc, &pc, 10f64.sqrt())] {
+        doc.sketch_mut(s).unwrap().add_constraint(ConstraintKind::Length { l, value: v }, Some(p.clone())).unwrap();
+    }
+    doc.check_driven_timeline().unwrap();
+    let length = |m: &Model, p: &str| {
+        let state = m.state();
+        let sk = &state.sketch(s).unwrap().sketch;
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(p)).and_then(|c| c.kind.value()).unwrap()
+    };
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    // A at 30: on the first pass B is still 20, so C would take the square root of -10. Once A
+    // and B settle (30 and 60), C is the square root of 30.
+    doc.set_param(&pa, "30 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    assert!((length(&m, &pb) - 60.0).abs() < 1e-6, "B follows A: {}", length(&m, &pb));
+    assert!((length(&m, &pc) - 30f64.sqrt()).abs() < 1e-6, "C follows A and B: {}", length(&m, &pc));
+}
+
 /// #11138, #9913: a dimension of the sketch that defines a driven dimension may use it, when it
 /// doesn't move what the driven dimension measures: the sketch settles on the value measured in
 /// the same rebuild. One that moves it would depend on itself: refused as a circular reference.
@@ -7433,6 +7678,62 @@ fn a_box_moved_through_a_turn_still_turns_about_its_corner() {
     }
     assert_same_points(&box_vertices(&turned), &expected, "a quarter turn");
     assert!(box_turn(&turned).is_some());
+}
+
+/// A wedge (#23228) moved through a turn, a mirror off the origin, or a turn and then a mirror
+/// keeps its world geometry: its vertices are the original vertices mapped by the move, the
+/// mirrored one stored with a proper rotation, and so after a save and reopen.
+#[test]
+fn a_wedge_moved_through_a_turn_or_a_mirror_keeps_its_vertices_mapped() {
+    let e = |x: f64| Expr::new(x.to_string());
+    let mut doc = Document::new("moved wedge");
+    let kind = FeatureKind::Wedge {
+        corner: point_expr(Vec3::new(5.0, 1.0, 0.0)),
+        length: e(4.0),
+        width: e(3.0),
+        height: e(2.0),
+        top_x_min: e(1.0),
+        top_x_max: e(3.0),
+        top_z_min: e(0.0),
+        top_z_max: e(2.0),
+        operation: Operation::NewBody,
+        turn: None,
+    };
+    doc.add_feature(kind, None).unwrap();
+    let original = box_vertices(&doc);
+    assert_eq!(original.len(), 8);
+    let quarter = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+    let thirty = rigid(Vec3::new(1.0, 2.0, 0.0), Vec3::new(0.5, -1.0, 2.0), Vec3::new(1.0, 1.0, 1.0), 30.0_f64.to_radians());
+    let turn_then_mirror = crate::mat_mul(&mirror_x(3.0), &thirty);
+    for (m, what) in
+        [(quarter, "a quarter turn"), (thirty, "a turn off the origin"), (mirror_x(3.0), "a mirror"), (turn_then_mirror, "a turn then a mirror")]
+    {
+        let moved = mapped_by(&doc, &m);
+        let expected: Vec<[f64; 3]> = original
+            .iter()
+            .map(|p| {
+                let q = apply_point(&m, Vec3::new(p[0], p[1], p[2]));
+                [q.x, q.y, q.z]
+            })
+            .collect();
+        assert_points_match(&box_vertices(&moved), &expected, what);
+        if let FeatureKind::Wedge { turn: Some(t), .. } = &moved.features[0].kind {
+            assert!((crate::assembly::linear_determinant(t) - 1.0).abs() < 1e-9, "{what}: the stored turn is a proper rotation");
+        }
+        let reopened = Document::from_json(&moved.to_json()).unwrap();
+        assert_points_match(&box_vertices(&reopened), &expected, &format!("{what}, reopened"));
+    }
+}
+
+/// Each of `expected` within 1e-9 of a point of `actual`, as many of each: a match that does not
+/// depend on how rounding orders points that are equal to it.
+fn assert_points_match(actual: &[[f64; 3]], expected: &[[f64; 3]], what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}: {actual:?}");
+    let mut left = actual.to_vec();
+    for e in expected {
+        let i = left.iter().position(|a| (0..3).all(|k| (a[k] - e[k]).abs() < 1e-9)).unwrap_or_else(|| panic!("{what}: {e:?} not in {actual:?}"));
+        left.swap_remove(i);
+    }
 }
 
 #[test]

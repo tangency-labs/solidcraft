@@ -462,6 +462,62 @@ fn renaming_the_path_body_keeps_a_sweep_along_its_edges() {
     assert!((measure(&s, "Rib").volume - before).abs() < 1e-6 * before);
 }
 
+/// A 40 x 30 x 10 block with an elliptical hole through it (half-axes 12 along X and 5 along Y,
+/// so the hole's rim bends with radius 5² / 12 ≈ 2.08 at the ends of its long axis) and a circle
+/// of `radius` square to the hole's top rim where it crosses the YZ plane, at (0, 5, 10).
+fn holed_block(radius: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -15, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [12, 0], "minor_radius": 5, "axes": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 10, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 5, 10], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The circle of [`holed_block`] swept round the hole's top rim by `operation`.
+fn rim_sweep(s: &mut Session, operation: &str) -> Result<Value, String> {
+    s.execute("solid.sweep", &json!({"sketch": "Ring", "path_body": "Block", "path_edges": [[0, 5, 10]], "operation": operation}))
+        .map_err(|e| e.to_string())
+}
+
+/// A circle wider than the tightest bend of the rim it is swept round folds through itself
+/// towards the bend, inside the hole. As a cut it now cuts: the cut keeps only the side of the
+/// swept wall away from the hole, which does not fold (it was refused, "Control Net doubles back
+/// on itself"), and the block passes the kernel's check. It removes more than the circle of
+/// radius 2 inside the bend does (each section of that circle lies in the wider one's), and no
+/// more than the material within 2.5 of the rim: the band of the top face within 2.5 outside the
+/// ellipse, 2.5 deep. By Steiner's formula the band's area is P · 2.5 + π · 2.5², with the
+/// ellipse's perimeter P at most π √(2 (a² + b²)).
+#[test]
+fn a_circle_wider_than_a_rims_tightest_bend_cuts_round_it() {
+    let whole = 12000.0 - 600.0 * PI;
+    let removed = |radius: f64| {
+        let mut s = holed_block(radius);
+        assert!((measure(&s, "Block").volume - whole).abs() < 1e-6 * whole);
+        rim_sweep(&mut s, "cut").unwrap_or_else(|e| panic!("radius {radius}: {e}"));
+        assert_eq!(solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Block").unwrap().body).unwrap(), None, "radius {radius}");
+        whole - measure(&s, "Block").volume
+    };
+    let inside = removed(2.0);
+    let wider = removed(2.5);
+    let perimeter = PI * (2.0 * (12.0f64 * 12.0 + 5.0 * 5.0)).sqrt();
+    let reach = 2.5 * (perimeter * 2.5 + PI * 2.5 * 2.5);
+    assert!(inside > 0.0 && wider > inside && wider <= reach, "radius 2 removes {inside}, radius 2.5 removes {wider}, at most {reach}");
+}
+
+/// The same circle swept round the rim as a join keeps the fold, which lies in the hole outside
+/// the block. It is refused, saying that the swept body folds through itself and what to change.
+#[test]
+fn a_join_that_keeps_a_swept_fold_is_refused_naming_the_fold() {
+    let mut s = holed_block(2.5);
+    let e = rim_sweep(&mut s, "join").unwrap_err();
+    assert!(e.contains("folds through itself"), "{e}");
+}
+
 /// #17828: a design saved by 0.43.0, a line swept along a closed 3D spline (eight fit points round
 /// a circle of radius 25, up and down by 4 in turn) and a surface offset of one face of it. 0.43.0
 /// swept the line along the spline's 192 sample lines, a face along each, and saved the offset's
@@ -839,4 +895,70 @@ fn swept_lip_with_arc_keeps_exact_edges_and_fast_pocket_fillet() {
     let after_2 = measure(&s, "Bin");
     assert_eq!(after_2.shells, 1);
     assert!(after_2.volume > before_vol, "internal pocket floor fillet adds material: {} > {before_vol}", after_2.volume);
+}
+
+/// A profile closed by a fit spline through five points and three lines, swept up the path: one
+/// wall over the spline, named after it, where it made one per span (four); `whole_curves: false`
+/// keeps a wall per span; a sweep saved before (no field) keeps its walls through a reopening and
+/// an Edit Feature; the solid is the same either way.
+#[test]
+fn a_sweep_makes_one_wall_over_a_spline_in_its_profile() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SP"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-5, 4], [0, -2], [5, 3], [10, 0]], "ids": ["s1"]}));
+    run(&mut s, "sketch.line", json!({"points": ["s1.end", [10, -8], [-10, -8], "s1.start"], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let faces = |s: &Session, body: &str| s.world_state().unwrap().body(body).unwrap().body.face_count();
+    sweep(&mut s, "SP", "Whole", json!({"name": "WholeSweep"})).unwrap();
+    assert_eq!(faces(&s, "Whole"), 1 + 3 + 2, "one wall over the spline, the lines', the caps");
+    assert_eq!(face_names(&mut s, "Whole").iter().filter(|n| n.contains("side:s1")).count(), 1);
+    sweep(&mut s, "SP", "Spans", json!({"whole_curves": false})).unwrap();
+    assert_eq!(faces(&s, "Spans"), 4 + 3 + 2, "a wall per span when asked");
+    let (w, a) = (measure(&s, "Whole").volume, measure(&s, "Spans").volume);
+    assert!((w - a).abs() < 1e-6 * a, "{w} vs {a}");
+    // A design saved before the field: its sweep has none, and keeps a wall per span.
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if feature["type"] == "sweep" {
+            feature.as_object_mut().unwrap().remove("whole_curves");
+        }
+    }
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened, "Whole"), 4 + 3 + 2, "a sweep saved before keeps its walls");
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": "WholeSweep", "command": "solid.sweep", "params": {"sketch": "SP", "path_sketch": "P", "path": ["up"], "operation": "new", "body_name": "Whole"}}),
+    );
+    assert_eq!(faces(&reopened, "Whole"), 4 + 3 + 2, "Edit Feature keeps the walls the sweep has");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold, "Whole"), 1 + 3 + 2);
+}
+
+/// A feature after the sweep that picked an edge of the spline's wall (a fillet of the edge where
+/// it meets the first line) still finds that edge when the spline changes shape: the wall is named
+/// after its curve, not after a span.
+#[test]
+fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SP"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-5, 4], [0, -2], [5, 3], [10, 0]], "ids": ["s1"]}));
+    run(&mut s, "sketch.line", json!({"points": ["s1.end", [10, -8], [-10, -8], "s1.start"], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    sweep(&mut s, "SP", "Swept", json!({})).unwrap();
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20]], "radius": 1, "body": "Swept", "name": "Round1"}));
+    let round = s.doc.find_feature("Round1").unwrap().id;
+    let ok = |s: &Session| s.model.results.iter().find(|r| r.id == round).is_some_and(|r| r.error.is_none());
+    assert!(ok(&s));
+    let before = s.world_state().unwrap().body("Swept").unwrap().body.face_count();
+    // Move the middle fit point: the spline changes shape, its spans with it.
+    let sketch = s.doc.find_feature("SP").unwrap().id;
+    let sk = s.model.state().sketch(sketch).unwrap().sketch.clone();
+    let solidcraft_sketch::CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!("a spline") };
+    let middle = sk.points[pts[2]].id.clone();
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.move_point", json!({"point": middle, "to": [0, -5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(ok(&s), "the fillet still finds its edge");
+    assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }

@@ -42,6 +42,9 @@ pub struct OpenSteps {
     /// The design as a model cache another build computed has it, to show while it is
     /// evaluated here ([`Self::take_provisional`]).
     provisional: Option<Session>,
+    /// That cache, which the design keeps where its rebuild here differs from it
+    /// (`open_saved_model`).
+    stale: Option<solidcraft_doc::SavedModel>,
 }
 
 impl OpenSteps {
@@ -84,7 +87,7 @@ impl OpenSteps {
                 provisional.disk = disk;
                 provisional
             });
-        drop(file.stale);
+        let stale = file.stale.filter(|_| !file.signed);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
@@ -110,6 +113,7 @@ impl OpenSteps {
             linked_bodies,
             sheets: file.sheets,
             provisional,
+            stale,
         };
         Ok(Some(steps))
     }
@@ -181,7 +185,7 @@ impl OpenSteps {
         let mut opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
         opened.drawing_scenes.filed = self.sheets;
-        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked)
+        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())
     }
 }
 

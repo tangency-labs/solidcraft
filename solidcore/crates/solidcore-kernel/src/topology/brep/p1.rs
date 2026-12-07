@@ -4259,14 +4259,15 @@ mod tests {
 
     #[test]
     fn seam_redistribution_preserves_trims_after_failed_projection() {
-        use crate::surface::surface::p2::DropCurveFail;
+        use crate::error::topology::DropStop;
+        use crate::surface::surface::p2::{DropCurveFail, DropOutcome};
 
         for failed_previous in 0..2 {
             let (mut b, edge, uses, previous) = seam_fixture();
             b.edgeuse_mut(previous[failed_previous])
                 .unwrap()
                 .drop_curve_fail = Some(Box::new(DropCurveFail {
-                fail_status: SM_ERR_INVALID_INPUT,
+                outcome: DropOutcome::Stopped(DropStop::Step(SM_ERR_INVALID_INPUT)),
                 ..DropCurveFail::default()
             }));
             // a neighbour whose trim curve cannot be created swaps nothing (fork 60a8a51)

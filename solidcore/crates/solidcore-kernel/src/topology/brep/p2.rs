@@ -1516,6 +1516,19 @@ fn add_to_tree(
         TreeKind::Surface => cache.surface_tree_mut(),
     }
     .ok_or(null_deref("B-rep cache without spatial tree"))?;
+    // (not upstream, #26758) a face that joins the surface tree with a surface its box may not
+    // hold (`face_box_holds_surface`): the tree no longer vouches for its surface boxes, so
+    // the segment cull keeps them all
+    if let (TreeKind::Surface, Some(CacheObject::Surface(f))) = (kind, object) {
+        let exact = b
+            .face(f)
+            .ok()
+            .and_then(|data| data.surface.as_ref())
+            .is_some_and(crate::intersect::topology_solver::p2::face_box_holds_surface);
+        if !exact {
+            tree.set_surface_boxes_exact(false);
+        }
+    }
     match tree.add_to_spatial_tree(bbox, object, NodeGeomType::Default) {
         Ok(()) => return Ok(()),
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -3988,6 +4001,82 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// A review case on #26759: a face added to a built cache through the notification
+    /// path (`AddToBrep`) with a surface that keeps a procedural definition clears the
+    /// surface tree's `surface_boxes_exact`, which the build set for a box of planes; a
+    /// plain face added the same way leaves it set.
+    #[test]
+    fn a_procedural_face_added_to_a_cache_clears_its_exact_surface_boxes() {
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::primitive::api_primitives::create_box;
+        use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
+        use crate::surface::surface::Surface;
+        use crate::topology::loopuse::notify_ref;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let keys = |o: CacheObject| caller_cache_key(&notify_ref, o);
+        let mut cache =
+            Some(brep_cache::make_brep_cache(&k, CacheSource::Brep(&b), &keys).unwrap());
+        let exact = |c: &Option<BrepCache>| {
+            c.as_ref()
+                .and_then(BrepCache::surface_tree)
+                .unwrap()
+                .surface_boxes_exact()
+        };
+        assert!(exact(&cache), "a box of planes vouches for its boxes");
+
+        let faces = crate::topology::brep::faces(&b, None).unwrap();
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attrs = AttributeStore::default();
+        let add = |b: &Brep, cache: &mut Option<BrepCache>, records: &mut _, attrs: &mut _, f| {
+            let mut env = NotifyEnv {
+                records,
+                attributes: attrs,
+                context: None,
+                key_of: &notify_ref,
+            };
+            let mut slot = BrepCacheSlot { kernel: &k, cache };
+            notify(
+                b,
+                &mut env,
+                Some(&mut slot),
+                NotifyOperation::AddToBrep,
+                [Some(NotifyArg::Entity(EntityRef::Face(f))), None, None],
+            )
+            .unwrap();
+        };
+        // a plain face joins: still exact
+        add(&b, &mut cache, &mut records, &mut attrs, faces[0]);
+        assert!(exact(&cache), "a plane joined");
+
+        // a face whose surface keeps a swept definition joins
+        let mut swept = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::new(0.0, 10.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 1.5, None).unwrap();
+        swept.set_sweep_definition(
+            ProceduralSweep::create(&line, motion, &[0.0, 0.5, 1.0], &[0.25, 0.25]).unwrap(),
+        );
+        b.face_mut(faces[1]).unwrap().surface = Some(swept);
+        add(&b, &mut cache, &mut records, &mut attrs, faces[1]);
+        assert!(!exact(&cache), "a swept face joined");
     }
 
     /// The bytes of the upstream test file `name`.

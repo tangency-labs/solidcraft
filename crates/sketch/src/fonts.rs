@@ -178,11 +178,31 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
     Ok((data, italic && !face_italic))
 }
 
+/// Why a saved text's requested face could not be loaded and what would replace it.
+#[derive(Debug)]
+pub struct SavedFontNote {
+    reason: String,
+    substitution: String,
+}
+
+impl SavedFontNote {
+    /// The original lookup failure, independent of what happens to the outlines.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+impl std::fmt::Display for SavedFontNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reason, self.substitution)
+    }
+}
+
 /// The face a saved text is set in (#19230). A saved design is not a choice of font: when this
 /// computer lacks the text's font, or its bold face, the text is not lost but set in what is here
 /// (the regular face of its font, else the built-in font in the text's slant) and the note says
 /// so. The text keeps the font it names, so it is set in it again where that font is installed.
-pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<String>)> {
+pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<SavedFontNote>)> {
     let first = match font_data_styled(name, bold, italic) {
         Ok(found) => return Ok((found, None)),
         Err(e) => e,
@@ -191,10 +211,12 @@ pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<(
     let builtin = trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY);
     let which = if builtin { "the built-in font".to_string() } else { format!("the font `{trimmed}`") };
     if bold && let Ok(regular) = font_data_styled(name, false, italic) {
-        return Ok((regular, Some(format!("{which} has no bold face here: the text is set in its regular face"))));
+        let note = SavedFontNote { reason: format!("{which} has no bold face here"), substitution: "the text is set in its regular face".into() };
+        return Ok((regular, Some(note)));
     }
     let fallback = font_data_styled(None, false, italic)?;
-    Ok((fallback, Some(format!("{first}; the text is set in the built-in font until {which} is installed"))))
+    let note = SavedFontNote { reason: first.to_string(), substitution: format!("the text is set in the built-in font until {which} is installed") };
+    Ok((fallback, Some(note)))
 }
 
 /// Bold on a variable face's weight axis: 700 (the weight fonts name Bold), within the axis, when

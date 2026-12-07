@@ -448,7 +448,7 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
 /// `form`, the NURBS the edge runs on over `range`: what [`b::Edge::curve_interval`] reads (an
 /// ellipse's radii scale its axes, not the way its angle turns).
 fn along(f: b::Frame, form: &b::Curve, range: [f64; 2]) -> Res<b::Frame> {
-    let eval = solidcraft_geom::brep::eval::CurveEval::new(form).map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
+    let eval = solidcraft_kernel_services::brep::eval::CurveEval::new(form).map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
     let [t0, t1] = range;
     let (p, q) = (eval.point(t0), eval.point(t0 + 1e-3 * (t1 - t0)));
     let (Some(p), Some(q)) = (p, q) else { return Err(invalid("circle NURBS form")) };
@@ -639,9 +639,12 @@ fn trims(flat: View, n_edgeuses: usize) -> Res<Vec<Option<b::Curve2>>> {
         if o < 2 || n < o {
             return Err(invalid("UV trim order"));
         }
-        if n > long_spline::MAX_POINTS {
+        if n > b::MAX_SPLINE_CONTROLS {
             // Longer than the record holds: the trim is left to be computed from its edge on the
             // face's surface (as an analytic face's is), which the export then checks against it.
+            // A trim up to the record's cap is kept as SMLib gives it: SMLib writes a trim as cubic
+            // Bézier pieces (3 · spans + 1 points), and the kernel builds only straight (u, v)
+            // trims on a spline surface, so dropping a long curved one left its face out.
             cv += n;
             kn += n + o;
             out.push(None);
