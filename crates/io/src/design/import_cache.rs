@@ -113,6 +113,15 @@ impl ImportCache {
         )
     }
 
+    /// The key of the model this build evaluated for the design `document` (its JSON as read from
+    /// the file) opened from `file`: what an open that had to rebuild the design keeps, so the next
+    /// open of the same design in this build takes it instead of rebuilding again. The file's path
+    /// is part of it (a design may read files beside it, a font), as is the saved-design cache's
+    /// identity, so another build never takes it.
+    pub fn design_key(document: &[u8], file: &str) -> String {
+        digest(json!(["opened-design", digest(document), file, native_cache::identity()]).to_string().as_bytes())
+    }
+
     fn path(&self, key: &str) -> Option<PathBuf> {
         self.entry(key, "sc")
     }

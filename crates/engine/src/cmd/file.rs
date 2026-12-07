@@ -2495,6 +2495,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let file = read_design(s, path, verify)?;
     let disk = file.disk;
     let mut doc = file.doc;
+    // The model this build kept the last time it had to rebuild this design, when the file keeps
+    // none it can take ([`OpenedEvaluation`]).
+    let kept = OpenedEvaluation::find(path, &doc, file.model.is_some() || file.signed);
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2504,16 +2507,59 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let which = super::component_link::LinkedRead::read(p, "doc.open")?;
     let linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
     // A cache another build computed is shown while this build evaluates the design, when the
-    // caller asked to be given it; it never becomes the model.
-    if let (Some(stale), Some(show)) = (file.stale.as_ref(), s.open_stale.take())
+    // caller asked to be given it; it never becomes the model. Not when this build kept its own.
+    if let (Some(stale), Some(show)) = (file.stale.as_ref().filter(|_| !kept.as_ref().is_some_and(|k| k.model.is_some())), s.open_stale.take())
         && let Some(mut provisional) = Session::provisional_from(doc.clone(), stale)
     {
         provisional = provisional.located_with(Some(path), checked.chain.clone());
         provisional.disk = disk;
         show(provisional);
     }
-    let opened = Session::opened_validating(doc, file.model.as_ref(), s.validation()).located_with(Some(path), checked.chain.clone());
+    let saved = file.model.as_ref().or_else(|| kept.as_ref().and_then(|k| k.model.as_ref()));
+    let opened = Session::opened_validating(doc, saved, s.validation()).located_with(Some(path), checked.chain.clone());
+    if let Some(kept) = kept {
+        kept.keep(&opened);
+    }
     opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref())
+}
+
+/// The model this build evaluated for a design whose file keeps none it can take (another
+/// version saved it, or saved it without one): kept in the local import cache ([`import_cache`],
+/// disposable application data) the first time an open rebuilds the design, so every later open
+/// of the same design in this build takes it instead of rebuilding again. The design file is
+/// never written and the design is not changed: a save writes the model cache into the file as
+/// it always has. `SOLIDCRAFT_NO_MODEL_CACHE` keeps and takes none.
+pub(super) struct OpenedEvaluation {
+    cache: solidcraft_io::ImportCache,
+    key: String,
+    /// The model kept, when there is one.
+    pub(super) model: Option<solidcraft_doc::SavedModel>,
+}
+
+impl OpenedEvaluation {
+    /// The kept evaluation of `doc`, the design read from `path`, before anything changes it.
+    /// `None` when the file keeps a model this build takes (`has_model`, or a signed file, whose
+    /// signature covers no cache), or no local cache is kept.
+    pub(super) fn find(path: &str, doc: &Document, has_model: bool) -> Option<Self> {
+        if has_model {
+            return None;
+        }
+        let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?;
+        let file = super::design_link::absolute(std::path::Path::new(path));
+        let key = solidcraft_io::ImportCache::design_key(doc.to_json().as_bytes(), &file.to_string_lossy());
+        let model = cache.read(&key).map(|(_, model, _)| model);
+        Some(OpenedEvaluation { cache, key, model })
+    }
+
+    /// Keep the model of `opened` when it was evaluated here (it took no kept model), on a thread
+    /// of its own once its imports' checks end: the open does not wait for it.
+    pub(super) fn keep(self, opened: &Session) {
+        if self.model.is_some() {
+            return;
+        }
+        let Some((saved, pending)) = saved_geometry_now(opened, &opened.doc) else { return };
+        self.cache.write_after(self.key, (*opened.doc).clone(), saved, json!({}), move |saved| pending.settle(saved));
+    }
 }
 
 /// `doc.open` with a drawing file (`.scdwg`): the design it draws opens as `doc.open` opens it,
@@ -7243,6 +7289,53 @@ Shape { geometry Box { size 2 2 2 } }",
         }
         assert!(!copy.exists() && !stl.exists());
         assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
+    }
+
+    /// A design whose file keeps no model this build takes (another build saved it) is rebuilt
+    /// on its first open only: that open keeps the model in the local cache, and every later
+    /// open in this build takes it, evaluating nothing, as `doc.open` and the stepped open both
+    /// do. The file is never written, the design opens unchanged, and an edit to the design (its
+    /// document) is another design, rebuilt again.
+    #[test]
+    fn a_design_rebuilt_on_open_opens_from_the_kept_model_the_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 50, "operation": "join"})).unwrap();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let path = with_stale_model(dir.path(), "older-build.sc", &s.doc, &saved);
+        let bytes = std::fs::read(&path).unwrap();
+        let open = |path: &std::path::Path| {
+            let mut opened = Session::default();
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            opened
+        };
+        let first = open(&path);
+        assert!(first.model.last_recomputed > 0, "the first open rebuilds the design");
+        assert!(!first.is_dirty(), "rebuilding it changes nothing in the design");
+        for _ in 0..2 {
+            let again = open(&path);
+            assert_eq!(again.model.last_recomputed, 0, "a reopen takes the kept model and evaluates nothing");
+            assert!(!again.is_dirty());
+            assert_eq!(volumes(&again), volumes(&first));
+        }
+        // The stepped open takes it too.
+        let mut steps = super::open_steps::OpenSteps::start(&json!({"path": path}), solidcraft_kernel::Validation::default()).unwrap().unwrap();
+        assert!(steps.done(), "nothing is left to evaluate");
+        assert!(steps.take_provisional().is_none(), "nor is a stale model shown meanwhile");
+        let mut stepped = Session::default();
+        steps.finish(&mut stepped).unwrap();
+        assert_eq!(stepped.model.last_recomputed, 0);
+        assert_eq!(volumes(&stepped), volumes(&first));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the design file is never written");
+        // The same file name with another design in it is rebuilt.
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"length": 3, "width": 3, "height": 3})).unwrap();
+        let saved = other.model.saved(&other.doc).unwrap();
+        let path = with_stale_model(dir.path(), "older-build.sc", &other.doc, &saved);
+        let changed = open(&path);
+        assert!(changed.model.last_recomputed > 0, "another design is rebuilt");
+        assert_eq!(volumes(&changed).len(), 1);
     }
 
     /// The model a design file keeps, computed by another build, as `doc.open` reads it: the
