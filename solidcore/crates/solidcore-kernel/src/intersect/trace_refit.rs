@@ -47,6 +47,14 @@
 //! plane, so the offset is continuous across the domain's edge (ARGUED from the extension's
 //! construction), and a segment crossing it is bounded by the larger bound times its length,
 //! piece by piece.
+//! An offset whose base's net holds a knot line of multiplicity its degree (only C0 there:
+//! the shell's extended base, whose old end knots at u = 0 and 1 are inside its domain now) is
+//! bounded over a box holding the line piece by piece, cut at it, where the net is proved G1
+//! across it from its control rows (the legs either side of the line in one positive ratio,
+//! to a proved residual, [`MoveBound::speed_over_across_knots`]): then the offset jumps across
+//! the line by at most a proved amount `J` (rounding, for a G1 extension), and a segment of the
+//! box is as long in the offset as the bound times its length plus `J` per line it crosses, so
+//! the 3D budget less the largest `J` is what the UV budget turns into.
 //! Proof that the image bound holds: at each parameter `t` the source's point `c(t)` is in its
 //! span's polygon box `B`, the fit's `f(t)` is within the UV budget `<= g` of it, so both are in
 //! `B` grown by `g`; the source's and the fit's control points are all in the domain (checked;
@@ -393,6 +401,7 @@ fn uv_budget(
     let p = c.degree();
     let knots = c.knots();
     let (mut lu, mut lv) = (0.0_f64, 0.0_f64);
+    let mut jump = 0.0_f64;
     // span i (knots[i] < knots[i + 1], p <= i < number of points) is held by points i - p ..= i
     for i in p..pts.len() {
         let (Some(a), Some(b)) = (knots.get(i), knots.get(i + 1)) else {
@@ -411,8 +420,15 @@ fn uv_budget(
         };
         let ub = lo_hi(|q| q.x, domain.u_min(), domain.u_max());
         let vb = lo_hi(|q| q.y, domain.v_min(), domain.v_max());
-        let over = match speed.speed_over_or_why(ub, vb) {
-            Ok(b) => Ok(b),
+        // (a box holding a knot line where the offset's net is only C0: cut there, the
+        // offset's jump across proved small and taken off the budget, module docs)
+        let over = match speed.speed_over_across_knots(ub, vb) {
+            Ok((su, sv, j)) if j < budget => {
+                jump = jump.max(j);
+                Ok((su, sv))
+            }
+            // (a jump the budget does not cover: the net turns at the line)
+            Ok(_) => Err((0, SpeedRefusal::C0Knot)),
             Err(whole) => match extension.as_ref() {
                 Some((ext, base)) => split_speed(&speed, ext, base, ub, vb),
                 None => Err((0, whole)),
@@ -436,7 +452,8 @@ fn uv_budget(
     }
     let hyp = up(det::hypot(lu, lv));
     // (budget / hyp rounded down, so that hyp times it, rounded up, stays within the budget)
-    let uv = (budget / hyp * (1.0 - 4.0 * f64::EPSILON)).min(g);
+    // (less the offset's largest jump across a C0 knot line a span's box holds)
+    let uv = ((budget - jump) / hyp * (1.0 - 4.0 * f64::EPSILON)).min(g);
     if !(hyp.is_finite() && hyp > 0.0 && uv > 0.0) {
         return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     }

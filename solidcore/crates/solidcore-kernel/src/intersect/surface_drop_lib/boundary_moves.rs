@@ -201,6 +201,22 @@ fn has_c0_knot_inside(knots: &[f64], degree: usize, i: Ivl) -> bool {
     false
 }
 
+/// The distinct knots of multiplicity at least `degree` strictly inside `(lo, hi)`, in order
+/// (the lines [`has_c0_knot_inside`] finds).
+fn c0_lines_inside(knots: &[f64], degree: usize, lo: f64, hi: f64) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    let mut run = 0usize;
+    let mut last = f64::NAN;
+    for &k in knots {
+        run = if k == last { run + 1 } else { 1 };
+        last = k;
+        if run == degree.max(1) && lo < k && k < hi {
+            out.push(k);
+        }
+    }
+    out
+}
+
 fn plus(a: IV3, b: IV3) -> IV3 {
     V3 {
         x: a.x + b.x,
@@ -331,6 +347,190 @@ impl MoveBound {
             return Err(SpeedRefusal::PastNet);
         }
         self.lipschitz_or_why(Ivl::new(u0, u1), Ivl::new(v0, v1))
+    }
+
+    /// [`MoveBound::speed_over_or_why`] over a box that may hold knot lines where an offset's
+    /// net is only C0 (a knot of multiplicity its degree: the shell's extended base, whose old
+    /// end knots are inside its domain now): the box cut at each such line and bounded piece by
+    /// piece, the larger bound of each, valid where the net is proved G1 across every line
+    /// ([`MoveBound::knot_line_jump`]), with the offset's jump across the lines in the box, summed
+    /// (a segment in the box crosses each line once at most): within that, a segment between
+    /// two points of the box is as long in the offset as the bound times its length. A box
+    /// without such a line: [`MoveBound::speed_over_or_why`] and no jump.
+    ///
+    /// # Errors
+    ///
+    /// The [`SpeedRefusal`]: [`SpeedRefusal::C0Knot`] where a line is not proved G1.
+    pub fn speed_over_across_knots(
+        &self,
+        [u0, u1]: [f64; 2],
+        [v0, v1]: [f64; 2],
+    ) -> core::result::Result<(f64, f64, f64), SpeedRefusal> {
+        let Some((d, _)) = self.offset else {
+            return self
+                .speed_over_or_why([u0, u1], [v0, v1])
+                .map(|(a, b)| (a, b, 0.0));
+        };
+        if !(u0 <= u1 && v0 <= v1) {
+            return Err(SpeedRefusal::PastNet);
+        }
+        let ul = c0_lines_inside(&self.net.u, self.net.p, u0, u1);
+        let vl = c0_lines_inside(&self.net.v, self.net.q, v0, v1);
+        if ul.is_empty() && vl.is_empty() {
+            return self
+                .speed_over_or_why([u0, u1], [v0, v1])
+                .map(|(a, b)| (a, b, 0.0));
+        }
+        let mut jump = 0.0_f64;
+        for &kn in &ul {
+            let j = self
+                .knot_line_jump(0, kn, [u0, u1], [v0, v1], d.abs())
+                .ok_or(SpeedRefusal::C0Knot)?;
+            jump = round_up(jump + j);
+        }
+        for &kn in &vl {
+            let j = self
+                .knot_line_jump(1, kn, [u0, u1], [v0, v1], d.abs())
+                .ok_or(SpeedRefusal::C0Knot)?;
+            jump = round_up(jump + j);
+        }
+        let cuts = |lo: f64, hi: f64, lines: &[f64]| -> Vec<[f64; 2]> {
+            let mut out = Vec::new();
+            let mut a = lo;
+            for &l in lines {
+                out.push([a, l]);
+                a = l;
+            }
+            out.push([a, hi]);
+            out
+        };
+        let (mut lu, mut lv) = (0.0_f64, 0.0_f64);
+        for bu in cuts(u0, u1, &ul) {
+            for bv in cuts(v0, v1, &vl) {
+                let (su, sv) =
+                    self.lipschitz_or_why(Ivl::new(bu[0], bu[1]), Ivl::new(bv[0], bv[1]))?;
+                lu = lu.max(su);
+                lv = lv.max(sv);
+            }
+        }
+        if jump.is_finite() {
+            Ok((lu, lv, jump))
+        } else {
+            Err(SpeedRefusal::C0Knot)
+        }
+    }
+
+    /// An upper bound of the jump of the offset by `d_abs` across the net's knot line `kn` of
+    /// direction `c` (0 a line of constant u) within the box, where the net is proved G1
+    /// across it; `None` where it is not.
+    ///
+    /// The knot is of multiplicity the degree `p` (more parts the net), at places `f..f+p` of
+    /// the knot vector, so the net runs through row `i = f - 1` there and its partial across
+    /// the line is, from before and after, `S_c^- = a sum_j N_j(t) (P_ij - P_(i-1)j)` and
+    /// `S_c^+ = b sum_j N_j(t) (P_(i+1)j - P_ij)` along the line (t the other parameter),
+    /// `a = p / (kn - u_i) > 0`, `b > 0`, for a polynomial net; for a rational one whose rows
+    /// `i - 1, i, i + 1` hold one weight `w_j` at each `j` too, with `N_j w_j / w` (a convex
+    /// combination) in place of `N_j`. With `lambda > 0` and each leg off `lambda` times its
+    /// other side's by at most `eps`, `S_c^- = c S_c^+ + e`, `c = a lambda / b > 0`,
+    /// `|e| <= a eps`; the partial along the line `S_t` is one on both sides (row i). The
+    /// unit normals `n(x) = x / |x|` of `x = S_c^- x S_t` and of `c S_c^+ x S_t` (the same
+    /// as of `S_c^+ x S_t`, `c > 0`) differ by at most `2 |x - y| / |x| <= 2 a eps |S_t| /
+    /// |x|`, so the offset `S + d n` jumps by at most `d` times that: `|S_t|` bounded above
+    /// and `|x|` below over the box's strip before the line (its enclosure takes the span
+    /// before the line, whose limit at the line `S_c^-` is). Exactly G1 nets jump by
+    /// rounding only. The legs' rounding (a few units in the last place of the points) is
+    /// added to `eps`.
+    fn knot_line_jump(
+        &self,
+        c: usize,
+        kn: f64,
+        [u0, u1]: [f64; 2],
+        [v0, v1]: [f64; 2],
+        d_abs: f64,
+    ) -> Option<f64> {
+        let n = &self.net;
+        let (kv, p, count, ocount) = if c == 0 {
+            (&n.u, n.p, n.nu, n.nv)
+        } else {
+            (&n.v, n.q, n.nv, n.nu)
+        };
+        if p == 0 || kv.iter().filter(|&&x| x == kn).count() != p {
+            return None;
+        }
+        let f = kv.iter().position(|&x| x == kn)?;
+        let i = f.checked_sub(1)?;
+        if i == 0 || i + 1 >= count {
+            return None;
+        }
+        let before = *kv.get(i)?;
+        let after = *kv.get(f + p)?;
+        #[allow(clippy::cast_precision_loss)]
+        let pf = p as f64;
+        let a = round_up(pf / round_down(kn - before));
+        if !(before < kn && kn < after && a.is_finite() && a > 0.0) {
+            return None;
+        }
+        let at = |row: usize, j: usize| -> Option<[f64; 4]> {
+            let idx = if c == 0 {
+                row * n.nv + j
+            } else {
+                j * n.nv + row
+            };
+            <[f64; 4]>::try_from(n.pw.get(idx * 4..idx * 4 + 4)?).ok()
+        };
+        let mut legs: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(ocount);
+        let mut scale = 0.0_f64;
+        for j in 0..ocount {
+            let (pm, p0, pp) = (at(i - 1, j)?, at(i, j)?, at(i + 1, j)?);
+            let w = p0[3];
+            if !(w > 0.0 && w.is_finite()) || pm[3] != w || pp[3] != w {
+                return None;
+            }
+            let e = |q: [f64; 4]| [q[0] / w, q[1] / w, q[2] / w];
+            let (em, e0, ep) = (e(pm), e(p0), e(pp));
+            for q in [em, e0, ep] {
+                scale = scale.max(q[0].abs()).max(q[1].abs()).max(q[2].abs());
+            }
+            legs.push((
+                [e0[0] - em[0], e0[1] - em[1], e0[2] - em[2]],
+                [ep[0] - e0[0], ep[1] - e0[1], ep[2] - e0[2]],
+            ));
+        }
+        let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+        let (num, den) = legs.iter().fold((0.0, 0.0), |(nu, de), (l, r)| {
+            (nu + dot(*l, *r), de + dot(*r, *r))
+        });
+        let lambda = num / den;
+        if !(lambda > 0.0 && lambda.is_finite()) {
+            return None;
+        }
+        let mut eps = 0.0_f64;
+        for (l, r) in &legs {
+            let x = [
+                l[0] - lambda * r[0],
+                l[1] - lambda * r[1],
+                l[2] - lambda * r[2],
+            ];
+            eps = eps.max(dot(x, x).sqrt());
+        }
+        // (the legs' and this sum's rounding: each coordinate a few units in the last place
+        // of the points, times 1 + lambda)
+        let eps = round_up(eps * (1.0 + 1.0e-12) + 64.0 * f64::EPSILON * scale * (1.0 + lambda));
+        // the strip before the line within the box
+        let (su_box, sv_box) = if c == 0 {
+            (Ivl::new(u0.max(before), kn), Ivl::new(v0, v1))
+        } else {
+            (Ivl::new(u0, u1), Ivl::new(v0.max(before), kn))
+        };
+        let part = partials_over(n, su_box, sv_box, 1).ok().flatten()?;
+        let (su, sv) = (part.at(1, 0), part.at(0, 1));
+        let x_lo = norm_down(cross(su, sv));
+        let along = if c == 0 { norm_up(sv) } else { norm_up(su) };
+        if x_lo.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return None;
+        }
+        let jump = round_up(d_abs * round_up(round_up(2.0 * round_up(a * eps)) * along) / x_lo);
+        jump.is_finite().then_some(jump)
     }
 
     /// Upper bounds of `|S_u|` and `|S_v|` over the box: the net's first partials, and for

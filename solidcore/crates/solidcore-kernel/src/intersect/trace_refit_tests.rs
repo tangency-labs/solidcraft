@@ -379,3 +379,92 @@ fn an_offsets_trace_on_its_bases_edge_stays_on_the_base() {
         assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
     }
 }
+
+/// The saddle's net with a knot line at `u = 1/2` of multiplicity its degree (1), the middle
+/// row `mid`: the saddle itself (refined there, G1 across the line) for its own middle row,
+/// a net that turns at the line for another.
+fn saddle_with_line(mid: [[f64; 3]; 2]) -> Surface {
+    let p = |q: [f64; 3]| CPoint::new(q[0], q[1], q[2], 1.0);
+    let rows = vec![
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, 1.0),
+            CPoint::new(0.0, 3.0, 0.0, 1.0),
+        ],
+        vec![p(mid[0]), p(mid[1])],
+        vec![
+            CPoint::new(2.0, 0.0, 0.0, 1.0),
+            CPoint::new(2.0, 3.0, 0.5, 1.0),
+        ],
+    ];
+    let net = NlSurface::new(
+        rows,
+        1,
+        1,
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
+    Surface::from(BSplineSurface::from_nurb(net, false))
+}
+
+/// An offset whose base holds a knot line of multiplicity its degree (only C0 by its knots:
+/// the shell's extended base, whose old end knots are inside its domain) is refitted across
+/// the line where its net is G1 there (the legs either side in one ratio): the span boxes are
+/// cut at the line and the offset's jump across it, proved to rounding, comes off the budget;
+/// the image stays within the bound. Where the net turns at the line the offset's normal
+/// jumps, and the box is left unproved.
+#[test]
+fn an_offset_is_refitted_across_its_bases_g1_knot_line_and_not_across_a_turn() {
+    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::vector2d::Point2;
+    use crate::intersect::surface_drop_lib::boundary_moves::SpeedRefusal;
+    use crate::surface::offset_surface::OffsetSurface;
+    let k = Kernel::default();
+    // (the path runs u from 0.2 to 0.8, across the line)
+    let (ts, _, c2) = trace_of(path);
+    let smooth = Surface::from(
+        OffsetSurface::new(
+            &k,
+            0.5,
+            saddle_with_line([[1.0, 0.0, 0.0], [1.0, 3.0, 0.25]]),
+            true,
+            SS_NONE,
+        )
+        .unwrap(),
+    );
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &smooth)], 1e-4, 1e-3)
+        .unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    assert!(fit.after < fit.before, "{} -> {}", fit.before, fit.after);
+    let (f2, s2) = (nl(&fit.curves[0]), nl(&c2));
+    let mut samples: Vec<f64> = (0..=1000).map(|i| f64::from(i) / 1000.0).collect();
+    samples.extend(ts.iter().copied());
+    for t in samples {
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let pa = smooth.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+        let pb = smooth.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+        let gap = (pa - pb).length();
+        assert!(gap <= fit.bounds[0], "at {t}: {gap} > {}", fit.bounds[0]);
+    }
+    let turned = Surface::from(
+        OffsetSurface::new(
+            &k,
+            0.5,
+            saddle_with_line([[1.0, 0.0, 0.3], [1.0, 3.0, 0.3]]),
+            true,
+            SS_NONE,
+        )
+        .unwrap(),
+    );
+    match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &turned)], 1e-4, 1e-3).unwrap() {
+        Err(TraceSkip::SpeedUnproved {
+            part: 0,
+            why: SpeedRefusal::C0Knot,
+            ..
+        }) => {}
+        other => panic!("refitted across a turn: {other:?}"),
+    }
+}
