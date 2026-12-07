@@ -7104,8 +7104,14 @@ fn a_ledge_chain_whose_arc_overflows_away_from_the_cliff_keeps_its_refusal() {
 /// The kernel's decision itself, in the Roll-over's second pass: the stair twin's chain
 /// overflows the riser's front only across the cliff's rim at V, so its concave overflow is
 /// the event's (the session builds); the notched twin's arc, though its edge ends at
-/// V, leaves the front across the notch's edges, away from the rim, so its overflow is refused
-/// as a `ConcaveOverflow`, as on main.
+/// V, leaves the front across the notch's edges, away from the rim, so its overflow is not the
+/// event's. On main the rails-fit step refused it as a `ConcaveOverflow`; now (keep-surface
+/// overflow, owner 2026-12-06) the notch's edges are convex rims whose walls are planes, so that
+/// step takes the trim by those walls, and the session's next check refuses the run as an
+/// overflow beside a concave blend (`OverflowWithConcaveBlend`): still refused, a later reason.
+/// The ops blend of the notched twin retries without the trim and is refused as on main
+/// (`a_ledge_chain_whose_arc_overflows_away_from_the_cliff_keeps_its_refusal`: `RailLeavesFace`,
+/// the body unchanged).
 #[test]
 fn only_an_overflow_across_the_cliffs_rim_at_v_is_the_roll_overs() {
     use solidcore::blend::blend_corner::rollover::concave_chain_ends;
@@ -7142,7 +7148,7 @@ fn only_an_overflow_across_the_cliffs_rim_at_v_is_the_roll_overs() {
     assert_eq!(reasons[0], (true, None), "{reasons:?}");
     assert_eq!(
         reasons[1],
-        (false, Some(NoRoomReason::ConcaveOverflow)),
+        (false, Some(NoRoomReason::OverflowWithConcaveBlend)),
         "{reasons:?}"
     );
 }
