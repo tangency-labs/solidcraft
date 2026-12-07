@@ -4729,7 +4729,7 @@ mod arc_conversion_regressions {
                 else {
                     panic!("not an ellipse: {shapes:?}")
                 };
-                assert!(at_center.dist(center) < 1e-12, "{shapes:?}");
+                assert!((at_center - center).length_hypot() < 1e-12, "{shapes:?}");
                 assert!((major.length_hypot() - 3.0).abs() < 1e-12, "{shapes:?}");
                 assert!((ratio - 2.0 / 3.0).abs() < 1e-12, "{shapes:?}");
                 let at =
@@ -4737,8 +4737,10 @@ mod arc_conversion_regressions {
                 // Each end lands in its stored point's cell (C+4, C+1 or 0, 2 exactly).
                 let ends = [at(t0), at(t1)];
                 assert!(
-                    (ends[0].dist(start) < 1e-9 && ends[1].dist(end) < 1e-9)
-                        || (ends[0].dist(end) < 1e-9 && ends[1].dist(start) < 1e-9),
+                    ((ends[0] - start).length_hypot() < 1e-9
+                        && (ends[1] - end).length_hypot() < 1e-9)
+                        || ((ends[0] - end).length_hypot() < 1e-9
+                            && (ends[1] - start).length_hypot() < 1e-9),
                     "{ends:?} != {start:?}, {end:?}"
                 );
             }
