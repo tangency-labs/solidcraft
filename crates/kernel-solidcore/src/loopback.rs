@@ -103,6 +103,16 @@ pub(crate) fn own(body: &Body) -> Option<&Body> {
     body.held_body()?.as_any().downcast_ref::<Loopback>().map(|l| &l.body)
 }
 
+/// `body` as solidcore's own body again, when the loopback kernel holds it ([`hold`]); else
+/// `body` itself. The form [`own`] finds is the body as it was when held: solidcore holds a body
+/// as soon as it makes it ([`Body`]'s `made`), and an operation then sets what it knows of its
+/// result (its history, its faces' construction sources, its rounds) on the held body. So the
+/// body comes back with its own form's record and forms, and everything else the held body's.
+pub(crate) fn unhold(body: Body) -> Body {
+    let Some(form) = own(&body).cloned() else { return body };
+    Body { record: form.record, smlib: form.smlib, ops: form.ops, outline: form.outline, meshes: form.meshes, display_of: form.display_of, ..body }
+}
+
 /// The loopback kernel as the composition root hands it to the router
 /// ([`solidcraft_kernel_api::HeldKernel`]): each operation it takes runs solidcore's on its own
 /// form of the bodies and holds the result, so a registered kernel's whole path (the router
@@ -145,10 +155,13 @@ impl LoopbackKernel {
         })
     }
 
-    /// One body solidcore made on the loopback's own forms, held by the loopback.
+    /// One body solidcore made on the loopback's own forms, held by the loopback. With
+    /// `SOLIDCRAFT_KERNEL=loopback` solidcore's result is held already: it is held as solidcore
+    /// finished it ([`unhold`]), never as the form it was first held in, which lacks what the
+    /// operation set after (its history, so the router renumbers none and the result's faces are
+    /// named from geometry).
     fn hold_made(body: Body) -> Arc<dyn HeldBody> {
-        let body = own(&body).cloned().unwrap_or(body);
-        Arc::new(Loopback { body })
+        Arc::new(Loopback { body: unhold(body) })
     }
 }
 
@@ -1723,6 +1736,50 @@ mod tests {
         assert_eq!(made.record(), want.record());
         for b in [&held_box, &held_rod] {
             assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// With `SOLIDCRAFT_KERNEL=loopback` solidcore holds a body as soon as it makes it, and the
+    /// operation then sets what it knows of the result (its history, its faces' construction
+    /// sources) on the held body. The loopback's operations hand over their result as finished,
+    /// with its form's record: a result handed over as first held has no history, so the router
+    /// renumbers none and the model names its faces from geometry.
+    #[test]
+    fn a_result_held_while_it_is_made_is_handed_over_finished() {
+        use crate::history::BodyHistory as _;
+        let made = boxed();
+        let history = Arc::new(crate::history::History::identity(&made));
+        let sources = Arc::new(vec![
+            Some(crate::body::FaceSource::Box { producer: Some(7), axis: 2, high: true, plane: solidcore_record::Plane::XY });
+            made.face_count()
+        ]);
+        let first = hold(Body { history: None, face_sources: None, ..made.clone() });
+        assert!(own(&first).is_some_and(|f| f.history.is_none()));
+        let finished = Body { history: Some(history.clone()), face_sources: Some(sources.clone()), ..first };
+        let handed = LoopbackKernel::hold_made(finished);
+        let form = &handed.as_any().downcast_ref::<Loopback>().unwrap().body;
+        assert!(form.held_body().is_none(), "solidcore's own body, not held again");
+        assert_eq!(form.record(), made.record());
+        assert_eq!(form.history.as_deref(), Some(&*history));
+        assert_eq!(form.face_sources.as_deref(), Some(&*sources));
+        let given = handed.history().unwrap().unwrap();
+        assert_eq!(given.faces.len(), made.face_count());
+    }
+
+    /// A body a registered kernel made measures its size as solidcore measures its own (its
+    /// vertices and points along its edges), not by its box, which is bigger where a face bulges
+    /// past its edges: the same size, so the same tolerances and display mesh as solidcore's.
+    #[test]
+    fn a_held_result_measures_its_size_as_solidcore_does() {
+        let shapes = [
+            boxed(),
+            crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 10.0).unwrap(),
+            crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap(),
+            crate::torus(Vec3::new(0.0, 0.0, 0.0), 6.0, 1.5).unwrap(),
+        ];
+        for made in shapes {
+            let held = Body::held(LoopbackKernel::hold_made(made.clone()));
+            assert_eq!(held.size().to_bits(), made.size().to_bits(), "{} faces", made.face_count());
         }
     }
 
