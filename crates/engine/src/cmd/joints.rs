@@ -474,7 +474,8 @@ fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
                     moved.insert(n.id);
                 }
             }
-            *s.doc_mut() = next;
+            // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
+            s.set_doc(next);
             s.revision += 1;
             for (id, shown, before, after) in follow {
                 let placed = solidcraft_doc::mat_inverse(&before)
@@ -4242,6 +4243,9 @@ pub(crate) fn overlapping_pairs_where(boxes: &[Aabb3], limit: usize, keep: impl 
     (pairs, skipped)
 }
 
+#[cfg(test)]
+#[path = "joints_apply_tests.rs"]
+mod apply_tests;
 #[cfg(test)]
 #[path = "joints_as_built_tests.rs"]
 mod as_built_tests;
