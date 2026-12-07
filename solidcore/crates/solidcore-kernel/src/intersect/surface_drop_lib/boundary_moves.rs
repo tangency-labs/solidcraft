@@ -111,6 +111,21 @@ fn interior_basis_max() -> f64 {
     round_up(4.0 / 9.0)
 }
 
+/// Why [`MoveBound::speed_over_or_why`] proves no bound over a box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeedRefusal {
+    /// The box runs past the domain of an offset's net (or is empty).
+    PastNet,
+    /// The box holds a knot line of an offset's net where the net is only C0 (its normal may
+    /// jump there).
+    C0Knot,
+    /// The net's partials are not proved over the box (its weights not proved positive, or a
+    /// bound not finite).
+    PartialsUnproved,
+    /// An offset's `|S_u x S_v|` is not proved positive over the box.
+    NormalUnproved,
+}
+
 /// What [`fix_boundary_curves_bounded`] may move a span by: the surface's net, for its
 /// partials, and the 3D distance a span may move in all.
 pub struct MoveBound {
@@ -298,11 +313,24 @@ impl MoveBound {
     /// outside an offset's net, or holding a C0 knot of it, or weights or `|N|` not proved
     /// positive). Read by [`crate::intersect::trace_refit`] to turn a 3D budget into a UV one.
     #[must_use]
-    pub fn speed_over(&self, [u0, u1]: [f64; 2], [v0, v1]: [f64; 2]) -> Option<(f64, f64)> {
+    pub fn speed_over(&self, u: [f64; 2], v: [f64; 2]) -> Option<(f64, f64)> {
+        self.speed_over_or_why(u, v).ok()
+    }
+
+    /// [`MoveBound::speed_over`], saying why a bound is not proved.
+    ///
+    /// # Errors
+    ///
+    /// The [`SpeedRefusal`] (an empty box is [`SpeedRefusal::PastNet`]).
+    pub fn speed_over_or_why(
+        &self,
+        [u0, u1]: [f64; 2],
+        [v0, v1]: [f64; 2],
+    ) -> core::result::Result<(f64, f64), SpeedRefusal> {
         if !(u0 <= u1 && v0 <= v1) {
-            return None;
+            return Err(SpeedRefusal::PastNet);
         }
-        self.lipschitz(Ivl::new(u0, u1), Ivl::new(v0, v1))
+        self.lipschitz_or_why(Ivl::new(u0, u1), Ivl::new(v0, v1))
     }
 
     /// Upper bounds of `|S_u|` and `|S_v|` over the box: the net's first partials, and for
@@ -313,33 +341,45 @@ impl MoveBound {
     /// it: the normal jumps there, which no bound on its derivatives covers; the net itself
     /// is continuous, so its own bound holds across one).
     fn lipschitz(&self, u: Ivl, v: Ivl) -> Option<(f64, f64)> {
+        self.lipschitz_or_why(u, v).ok()
+    }
+
+    /// [`MoveBound::lipschitz`], saying why a bound is not proved ([`SpeedRefusal`]).
+    fn lipschitz_or_why(&self, u: Ivl, v: Ivl) -> core::result::Result<(f64, f64), SpeedRefusal> {
         let order = if self.offset.is_some() { 2 } else { 1 };
         if let Some((_, dom)) = &self.offset {
             if u.lo < dom.u_min() || u.hi > dom.u_max() || v.lo < dom.v_min() || v.hi > dom.v_max()
             {
-                return None;
+                return Err(SpeedRefusal::PastNet);
             }
             if has_c0_knot_inside(&self.net.u, self.net.p, u)
                 || has_c0_knot_inside(&self.net.v, self.net.q, v)
             {
-                return None;
+                return Err(SpeedRefusal::C0Knot);
             }
         }
-        let p = partials_over(&self.net, u, v, order).ok().flatten()?;
+        let p = partials_over(&self.net, u, v, order)
+            .ok()
+            .flatten()
+            .ok_or(SpeedRefusal::PartialsUnproved)?;
         let (su, sv) = (p.at(1, 0), p.at(0, 1));
         let (mut lu, mut lv) = (norm_up(su), norm_up(sv));
         if let Some((d, _)) = self.offset {
             let (suu, suv, svv) = (p.at(2, 0), p.at(1, 1), p.at(0, 2));
             let n_lo = norm_down(cross(su, sv));
             if n_lo <= 0.0 {
-                return None;
+                return Err(SpeedRefusal::NormalUnproved);
             }
             let nu = norm_up(plus(cross(suu, sv), cross(su, suv)));
             let nv = norm_up(plus(cross(suv, sv), cross(su, svv)));
             lu = round_up(lu + round_up(round_up(d.abs() * nu) / n_lo));
             lv = round_up(lv + round_up(round_up(d.abs() * nv) / n_lo));
         }
-        (lu.is_finite() && lv.is_finite()).then_some((lu, lv))
+        if lu.is_finite() && lv.is_finite() {
+            Ok((lu, lv))
+        } else {
+            Err(SpeedRefusal::PartialsUnproved)
+        }
     }
 
     /// The largest bound of a span's total move in the last fix-up (0 before one), for the

@@ -67,7 +67,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
-use crate::intersect::surface_drop_lib::boundary_moves::MoveBound;
+use crate::intersect::surface_drop_lib::boundary_moves::{MoveBound, SpeedRefusal};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -170,6 +170,11 @@ pub enum TraceSkip {
         member: usize,
         /// The box `[u0, u1, v0, v1]`.
         boxed: [f64; 4],
+        /// The part of the box whose bound failed: `0` the whole box on the surface's net, `1`
+        /// its part inside an extended offset's base, `2` a strip of it on the extension.
+        part: u8,
+        /// Why that part's bound failed.
+        why: SpeedRefusal,
     },
     /// The fit would not have fewer control points.
     NotFewer,
@@ -406,17 +411,25 @@ fn uv_budget(
         };
         let ub = lo_hi(|q| q.x, domain.u_min(), domain.u_max());
         let vb = lo_hi(|q| q.y, domain.v_min(), domain.v_max());
-        let over = speed.speed_over(ub, vb).or_else(|| {
-            let (ext, base) = extension.as_ref()?;
-            split_speed(&speed, ext, base, ub, vb)
-        });
-        let Some((su, sv)) = over else {
-            let [u0, u1] = ub;
-            let [v0, v1] = vb;
-            return Ok(Err(TraceSkip::SpeedUnproved {
-                member,
-                boxed: [u0, u1, v0, v1],
-            }));
+        let over = match speed.speed_over_or_why(ub, vb) {
+            Ok(b) => Ok(b),
+            Err(whole) => match extension.as_ref() {
+                Some((ext, base)) => split_speed(&speed, ext, base, ub, vb),
+                None => Err((0, whole)),
+            },
+        };
+        let (su, sv) = match over {
+            Ok(b) => b,
+            Err((part, why)) => {
+                let [u0, u1] = ub;
+                let [v0, v1] = vb;
+                return Ok(Err(TraceSkip::SpeedUnproved {
+                    member,
+                    boxed: [u0, u1, v0, v1],
+                    part,
+                    why,
+                }));
+            }
         };
         lu = lu.max(su);
         lv = lv.max(sv);
@@ -432,44 +445,45 @@ fn uv_budget(
 
 /// The partial bounds of an offset over a box that runs past its base's domain `base`: the
 /// base's over the box's part inside it, the extension's over the strips outside it (the
-/// strips and that part cover the box), the larger of each. `None` where one is not proved.
+/// strips and that part cover the box), the larger of each. The part (`1` inside, `2` a strip)
+/// and the reason where one is not proved.
 fn split_speed(
     inner: &MoveBound,
     ext: &MoveBound,
     base: &Extent2d,
     [u0, u1]: [f64; 2],
     [v0, v1]: [f64; 2],
-) -> Option<(f64, f64)> {
+) -> core::result::Result<(f64, f64), (u8, SpeedRefusal)> {
     let (bu0, bu1, bv0, bv1) = (base.u_min(), base.u_max(), base.v_min(), base.v_max());
-    let mut parts: Vec<(&MoveBound, [f64; 2], [f64; 2])> = Vec::new();
+    let mut parts: Vec<(&MoveBound, u8, [f64; 2], [f64; 2])> = Vec::new();
     // inside the base's domain
     let (iu, iv) = ([u0.max(bu0), u1.min(bu1)], [v0.max(bv0), v1.min(bv1)]);
     if iu[0] <= iu[1] && iv[0] <= iv[1] {
-        parts.push((inner, iu, iv));
+        parts.push((inner, 1, iu, iv));
     }
     // the strips past each side, whole across u past the u sides and within them past the v
     if u0 < bu0 {
-        parts.push((ext, [u0, u1.min(bu0)], [v0, v1]));
+        parts.push((ext, 2, [u0, u1.min(bu0)], [v0, v1]));
     }
     if u1 > bu1 {
-        parts.push((ext, [u0.max(bu1), u1], [v0, v1]));
+        parts.push((ext, 2, [u0.max(bu1), u1], [v0, v1]));
     }
     let mid = [u0.max(bu0), u1.min(bu1)];
     if mid[0] <= mid[1] {
         if v0 < bv0 {
-            parts.push((ext, mid, [v0, v1.min(bv0)]));
+            parts.push((ext, 2, mid, [v0, v1.min(bv0)]));
         }
         if v1 > bv1 {
-            parts.push((ext, mid, [v0.max(bv1), v1]));
+            parts.push((ext, 2, mid, [v0.max(bv1), v1]));
         }
     }
     let (mut lu, mut lv) = (0.0_f64, 0.0_f64);
-    for (bound, u, v) in parts {
-        let (su, sv) = bound.speed_over(u, v)?;
+    for (bound, part, u, v) in parts {
+        let (su, sv) = bound.speed_over_or_why(u, v).map_err(|why| (part, why))?;
         lu = lu.max(su);
         lv = lv.max(sv);
     }
-    Some((lu, lv))
+    Ok((lu, lv))
 }
 
 /// Whether every control point of the 2D curve `c` lies in `domain` (then the curve does: the
