@@ -4,9 +4,9 @@
 //! bounds accept it.
 use solidcore_record::brep::{Brep, Curve};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::bspline::{self, HPoint};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 const MAX_DEGREE: usize = 32;
 /// How far an arc read off a curve may end from the curve's end (mm): half the gap a profile
@@ -65,14 +65,10 @@ fn spline_spans(knots: &[f64], ctrl: &[HPoint], t0: f64, t1: f64, work: &mut usi
     }
     // Charge decomposition before its knot insertion allocations.
     charge(work, ctrl.len().checked_mul(knots.len())?.checked_mul(degree + 1)?)?;
-    let (mut k, mut c) = bspline::segment(degree, knots, ctrl, t0, t1).ok()?;
+    let (k, c) = bspline::segment(degree, knots, ctrl, t0, t1).ok()?;
     let mut interior: Vec<f64> = k.iter().copied().filter(|t| *t > t0 && *t < t1).collect();
     interior.dedup();
-    for u in interior {
-        while k.iter().filter(|t| **t == u).count() < degree {
-            (k, c) = bspline::insert_knot(degree, &k, &c, u).ok()?;
-        }
-    }
+    let (k, c) = bspline::insert_to_multiplicity(degree, &k, &c, &interior, degree).ok()?;
     let n = c.len();
     let mut spans = Vec::new();
     for i in degree..n {

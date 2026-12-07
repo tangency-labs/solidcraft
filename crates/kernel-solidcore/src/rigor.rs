@@ -361,7 +361,8 @@ mod tests {
         let unchecked = fast.unchecked_faces();
         assert!(!unchecked.is_empty(), "the round's faces come back unchecked");
 
-        let (shared, imported) = crate::records_from_bodies("Tee", &[crate::NativeRecordBody { name: "Tee".into(), body: &fast }]).unwrap();
+        let (shared, imported) =
+            crate::records_from_bodies("Tee", &[crate::NativeRecordBody { name: "Tee".into(), body: &fast, issues: Vec::new() }]).unwrap();
         assert_eq!(shared.bodies[0].unchecked_faces, unchecked, "the link record stores the list");
         assert_eq!(imported.bodies[0].body.unchecked_faces(), unchecked, "the packaged body keeps it");
         let json = serde_json::to_string(&shared).unwrap();

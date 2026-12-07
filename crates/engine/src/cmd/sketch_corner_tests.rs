@@ -961,6 +961,116 @@ fn a_fillet_where_a_line_runs_on_smoothly_into_a_conic_is_refused() {
     assert_eq!(sk(&s), before);
 }
 
+/// A chamfer cuts a corner with an arc, a conic or a spline side as a fillet rounds it: each side
+/// is cut back exactly, in place, to its point at the chamfer distance from the corner (straight
+/// distance), and a line joins the two cut ends. A spline side stays one spline, its kept part on
+/// the spline as drawn; a conic stays a conic, an arc an arc on its circle; the corner goes. Two distances go to the sides in
+/// the order the corner names them.
+#[test]
+fn a_chamfer_cuts_a_corner_with_a_curved_side_exactly() {
+    let on = |q: Vec2, segs: &[solidcraft_kernel::api::record::Seg2]| {
+        segs.iter().map(|g| g.point_at(g.closest_param(q)).dist(q)).fold(f64::INFINITY, f64::min)
+    };
+    // (how the curved side is drawn, its kind once cut, chamfer command and distances)
+    let fit = |s: &mut Session| {
+        curves(&run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "connect": false})))[0].clone()
+    };
+    let control = |s: &mut Session| {
+        curves(&run(s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "connect": false})))[0].clone()
+    };
+    let conic = |s: &mut Session| curves(&run(s, "sketch.conic", json!({"start": [0, 0], "apex": [20, 10], "end": [40, 0], "rho": 0.5})))[0].clone();
+    // Drawn counter-clockwise (bulging down), so its end is at (40, 0) as the others' are.
+    let arc = |s: &mut Session| curves(&run(s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [40, 0], "through": [20, -10]})))[0].clone();
+    let cases: [(&str, fn(&mut Session) -> String, (f64, f64)); 6] = [
+        ("fit", fit, (3.0, 3.0)),
+        ("control", control, (2.0, 2.0)),
+        ("conic", conic, (3.0, 2.0)),
+        ("fit two", fit, (4.0, 1.5)),
+        ("arc", arc, (3.0, 3.0)),
+        ("arc two", arc, (2.5, 4.0)),
+    ];
+    for (name, draw, (da, db)) in cases {
+        let mut s = new_sketch();
+        let curve = draw(&mut s);
+        let l = curves(&run(&mut s, "sketch.line", json!({"points": [format!("{curve}.end"), [40, 30]], "connect": false})))[0].clone();
+        let before = sk(&s);
+        let ci = before.curve_index(&curve).unwrap();
+        let drawn = before.exact_segs(ci).unwrap_or_else(|| before.exact_pieces(ci));
+        let corner = before.point(before.curves[ci].kind.ends().unwrap().1).unwrap();
+        let out = if da == db {
+            run(&mut s, "sketch.chamfer.equal_distance", json!({"a": curve, "b": l, "distance": da}))
+        } else {
+            run(&mut s, "sketch.chamfer.two_distance", json!({"a": curve, "b": l, "distance": da, "distance2": db}))
+        };
+        let after = sk(&s);
+        let made = curves(&out);
+        assert_eq!(made.len(), 1, "{name}: {out}");
+        let line = after.curve_index(&made[0]).unwrap();
+        let CurveKind::Line { a, b } = after.curves[line].kind else { panic!("{name}: the chamfer is a line: {out}") };
+        let (ta, tb) = (after.point(a).unwrap(), after.point(b).unwrap());
+        assert!((ta.dist(corner) - da).abs() < 1e-9, "{name}: the curved side is cut {} from the corner, not {da}", ta.dist(corner));
+        assert!((tb.dist(corner) - db).abs() < 1e-9, "{name}: the line is cut {} from the corner, not {db}", tb.dist(corner));
+        let si = after.curve_index(&curve).unwrap();
+        let kept = after.exact_segs(si).unwrap_or_else(|| after.exact_pieces(si));
+        for g in &kept {
+            for k in 0..=40 {
+                let q = g.point_at(k as f64 / 40.0);
+                assert!(on(q, &drawn) < 1e-9, "{name}: the rest of the side moved off it by {} at {q:?}", on(q, &drawn));
+            }
+        }
+        assert!(on(ta, &kept) < 1e-9, "{name}: the chamfer starts where the side now ends");
+        let kind = |c: &CurveKind| std::mem::discriminant(c);
+        let was = &before.curves[ci].kind;
+        let now = &after.curves[si].kind;
+        assert!(kind(was) == kind(now), "{name}: the side keeps its kind: {was:?} -> {now:?}");
+        assert!(after.points.iter().all(|p| p.pos.dist(corner) > 1e-6), "{name}: the corner goes");
+        assert_eq!(after.curves.len(), before.curves.len() + 1, "{name}: one line is added, nothing else");
+        assert!(solved(&s), "{name}");
+    }
+}
+
+/// Two arcs meeting at a corner are chamfered as an arc and a line are: both stay arcs on their
+/// own circles, cut back to the chamfer distance from the corner, and a line joins them. An arc
+/// whose length is dimensioned is refused, with nothing changed: the chamfer would shorten what
+/// the dimension measures.
+#[test]
+fn a_chamfer_cuts_a_corner_of_two_arcs_and_keeps_arc_dimensions_whole() {
+    let mut s = new_sketch();
+    // Away from the origin: a corner on it is held there, and could not go.
+    let a1 = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": [90, 0], "end": [100, 0], "through": [95, -5]})))[0].clone();
+    let a2 = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": format!("{a1}.end"), "end": [110, 0], "through": [105, 2]})))[0].clone();
+    let before = sk(&s);
+    let circle = |k: &solidcraft_sketch::Sketch, id: &str| {
+        let CurveKind::Arc { c, a, .. } = k.curves[k.curve_index(id).unwrap()].kind else { panic!("{id} is an arc") };
+        (k.point(c).unwrap(), k.point(c).unwrap().dist(k.point(a).unwrap()))
+    };
+    let corner = Vec2::new(100.0, 0.0);
+    let out = run(&mut s, "sketch.chamfer.two_distance", json!({"a": a1, "b": a2, "distance": 2, "distance2": 3}));
+    let after = sk(&s);
+    let line = after.curve_index(&curves(&out)[0]).unwrap();
+    let CurveKind::Line { a, b } = after.curves[line].kind else { panic!("the chamfer is a line: {out}") };
+    let (ta, tb) = (after.point(a).unwrap(), after.point(b).unwrap());
+    assert!((ta.dist(corner) - 2.0).abs() < 1e-9 && (tb.dist(corner) - 3.0).abs() < 1e-9, "{ta:?} {tb:?}");
+    for (id, end) in [(&a1, ta), (&a2, tb)] {
+        let ((c0, r0), (c1, r1)) = (circle(&before, id), circle(&after, id));
+        assert!(c0.dist(c1) < 1e-9 && (r0 - r1).abs() < 1e-9, "{id} stays on its circle");
+        assert!((c1.dist(end) - r1).abs() < 1e-9, "{id}: the chamfer starts on its circle");
+    }
+    assert!(after.points.iter().all(|p| p.pos.dist(corner) > 1e-6), "the corner goes");
+    assert!(solved(&s));
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 10]]})))[0].clone();
+    let a = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": format!("{l}.end"), "end": [10, 0], "through": [7.0710678, 7.0710678]})))
+        [0]
+    .clone();
+    let r = run(&mut s, "sketch.dimension", json!({"entities": [a.clone(), format!("{a}.end")], "value": std::f64::consts::FRAC_PI_2 * 10.0}));
+    assert_eq!(r["type"], "ArcLengthDimension", "{r}");
+    let before = sk(&s);
+    let e = s.execute("sketch.chamfer.equal_distance", &json!({"a": l, "b": a, "distance": 2})).unwrap_err().to_string();
+    assert!(e.contains("measures how far"), "{e}");
+    assert_eq!(sk(&s), before);
+}
+
 /// A fit point spline side is rounded like a control point spline: it becomes the control point
 /// spline it is, exactly, and is cut back at the tangent point. What is left of it lies on the
 /// spline as drawn, the arc is tangent to both sides, and the fit points it keeps stay where they
@@ -1003,7 +1113,7 @@ fn a_fit_point_spline_side_is_rounded_exactly() {
 }
 
 /// What a round with a conic or spline side refuses, each with a message naming the cause, and
-/// changing nothing: a radius too large, a chamfer there, a side of a kind fillets do not take
+/// changing nothing: a radius too large, a chamfer by a distance and an angle there, a side of a kind fillets do not take
 /// (an ellipse, a closed spline through the corner), a fit point spline with tangent handles, a corner that would have to stay as a virtual sharp corner (a dimension measures to
 /// it, or a construction line or curve ends there too, which is never taken as a side), a point
 /// held on the cut conic, a conic whose apex point is held, a spline control point that the cut
@@ -1029,11 +1139,10 @@ fn rounds_with_a_conic_or_spline_side_refuse_with_the_cause_named() {
     refused(&mut s, "sketch.fillet", json!({"point": format!("{l}.end"), "radius": 50}), "does not fit");
     refused(
         &mut s,
-        "sketch.chamfer.equal_distance",
-        json!({"point": format!("{l}.end"), "distance": 1}),
-        &format!("chamfers work on lines: `{c}` is a conic"),
+        "sketch.chamfer.distance_angle",
+        json!({"point": format!("{l}.end"), "distance": 1, "angle": 45}),
+        "not supported yet: a chamfer by a distance and an angle",
     );
-    refused(&mut s, "sketch.chamfer.equal_distance", json!({"a": l, "b": c, "distance": 1}), &format!("chamfers work on lines: `{c}` is a conic"));
     let e = curves(&run(&mut s, "sketch.ellipse", json!({"center": [50, 50], "major": [70, 50], "minor_radius": 8})))[0].clone();
     refused(
         &mut s,

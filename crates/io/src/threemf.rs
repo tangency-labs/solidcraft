@@ -20,10 +20,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 
+use cad_values::Vec3;
 use quick_xml::Reader;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::{IoError, Result};
 

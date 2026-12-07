@@ -230,8 +230,9 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
     let label = d.inputs.get(i).map_or("", |inp| inp.label);
     let Kind::Surface(Surf::Boundary { continuity: global, curves: settings, .. }) = &mut d.kind else { return false };
     let orders = crate::dialogs_surface::boundary_orders();
-    let labels: Vec<_> = orders.iter().map(|g| g.label_id()).collect();
-    let tip = crate::dialogs_surface::continuity_tip(&orders);
+    // The shared continuity picker's labels and hover text, as the Continuity row shows them.
+    let levels = crate::dialogs_surface::levels(&orders);
+    let (labels, tip) = (levels.labels(), crate::dialogs_surface::continuity_help(levels, None));
     let (min, max) = (solidcraft_engine::kernel::MIN_TANGENT_STRENGTH, solidcraft_engine::kernel::MAX_TANGENT_STRENGTH);
     let strength_tip = tr!("ui.boundary_strength_tip", min = &min.to_string(), max = &max.to_string());
     let mut drafts: Vec<_> = listed
@@ -266,7 +267,7 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
     let mut fields = Vec::new();
     for (draft, curve) in drafts.iter_mut().zip(&listed) {
         if matches!(curve.chain, Chain::Edges { .. }) {
-            let mut children = vec![Field::choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, &labels).with_help(&tip)];
+            let mut children = vec![Field::choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, labels).with_help(&tip)];
             if draft.before != Continuity::G0 {
                 children.push(
                     Field::accessory(

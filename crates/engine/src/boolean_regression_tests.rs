@@ -2723,12 +2723,10 @@ fn fuzz_seed_73_boolean_join_builds() {
 }
 
 /// Issue #10: fuzzer seed 185. Box, join cylinder, cut cylinder, then rectangular pattern on the
-/// cut cylinder. The pattern's boolean result is refused as "SMLib's result is not a closed
-/// solid". Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a
-/// regression test that fails without the fix.
-/// Root cause not yet found — pattern boolean result tolerance, topologically different from
-/// seed 73's "Bad Gap" boolean tolerance issue.
-#[ignore = "fails until the pattern boolean root cause for seed 185 is found (#10)"]
+/// cut cylinder. The pattern's boolean result was refused as "SMLib's result is not a closed
+/// solid" (a pattern boolean result tolerance, topologically different from seed 73's "Bad Gap"
+/// boolean tolerance issue). Every failing seed of the boolean fuzzer is a reproducible bug,
+/// fixed with a regression test that fails without the fix.
 #[test]
 fn fuzz_seed_185_pattern_builds() {
     let s = replay(include_str!("../../../examples/regressions/fuzz_seed_185_pattern.json"));
@@ -2742,13 +2740,11 @@ fn fuzz_seed_185_pattern_builds() {
 }
 
 /// Issue #10: fuzzer seed 178. Box, fillet, cut cylinder, cut box, shell, rectangular pattern,
-/// then fillet. The final fillet is refused as "SMLib fillet: SMLib's check refuses the result:
-/// Tolerance: Edge tolerance relative to brep tolerance (offset=0.083186985, tolerance=0.01)".
-/// Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a regression test
-/// that fails without the fix.
-/// Root cause not yet found — fillet result tolerance, topologically different from seed 73's
-/// "Bad Gap" boolean tolerance issue.
-#[ignore = "fails until the fillet tolerance root cause for seed 178 is found (#10)"]
+/// then fillet. The final fillet was refused as "SMLib fillet: SMLib's check refuses the result:
+/// Tolerance: Edge tolerance relative to brep tolerance (offset=0.083186985, tolerance=0.01)"
+/// (a fillet result tolerance, topologically different from seed 73's "Bad Gap" boolean
+/// tolerance issue). Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a
+/// regression test that fails without the fix.
 #[test]
 fn fuzz_seed_178_fillet_builds() {
     let s = replay(include_str!("../../../examples/regressions/fuzz_seed_178_fillet.json"));

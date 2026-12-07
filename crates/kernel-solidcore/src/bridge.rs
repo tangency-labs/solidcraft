@@ -18,9 +18,9 @@
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::continuity_order::Construction;
@@ -733,7 +733,7 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
         }
     }
     for g in orders {
-        g.built_by(Construction::Bridge)?;
+        crate::continuity_order::built_by(g, Construction::Bridge)?;
     }
     let stations = a.len();
     let n = orders[0].conditions() + orders[1].conditions() - 1;
@@ -945,14 +945,35 @@ pub fn blend_between(
     samples: usize,
     stitch: bool,
 ) -> Result<(Body, f64)> {
+    let checked = || {
+        if !(5..=401).contains(&samples) {
+            return Err(KernelError::Invalid("a blend needs 5 to 401 stations".into()));
+        }
+        if align.iter().chain(&seam).flatten().any(|p| !p.is_finite()) {
+            return Err(KernelError::Invalid("`align` and `seam` points must be finite".into()));
+        }
+        Ok(())
+    };
+    if let Some(asked) = crate::route::asked_holds(&[a, b], "blend") {
+        asked?;
+        checked()?;
+        let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
+        let made = crate::route::held_of_many_with(&[a, b], "blend", |k, held| match held {
+            [ha, hb] => k.blend_between(*ha, picks_a, *hb, picks_b, orders_held, crown, align, seam, samples),
+            _ => None,
+        });
+        if let Some(made) = made {
+            let (blend, gap) = made?;
+            if !stitch {
+                return Ok((blend, gap));
+            }
+            // Sewn as solidcore's blend is (below): the stitch asks the same kernel.
+            return Ok((crate::surfaces::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?, gap));
+        }
+    }
     a.require_brep("blend")?;
     b.require_brep("blend")?;
-    if !(5..=401).contains(&samples) {
-        return Err(KernelError::Invalid("a blend needs 5 to 401 stations".into()));
-    }
-    if align.iter().chain(&seam).flatten().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid("`align` and `seam` points must be finite".into()));
-    }
+    checked()?;
     let chain_a = chain(a, picks_a)?;
     let chain_b = chain(b, picks_b)?;
     let (line_a, line_b) = (ChainLine::of(a, &chain_a)?, ChainLine::of(b, &chain_b)?);
