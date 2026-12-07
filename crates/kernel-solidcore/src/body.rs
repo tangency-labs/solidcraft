@@ -4082,9 +4082,9 @@ impl Body {
     pub fn classify_points_with_normals(
         &self,
         points: &[Vec3],
-        face: Option<crate::points::PointNormalFace>,
-    ) -> Result<Vec<crate::points::ClassifiedPoint>> {
-        use crate::points::{ClassifiedPoint, PointNormalFace, UnitNormal};
+        face: Option<solidcraft_kernel_api::points::PointNormalFace>,
+    ) -> Result<Vec<solidcraft_kernel_api::points::ClassifiedPoint>> {
+        use solidcraft_kernel_api::points::{ClassifiedPoint, PointNormalFace, UnitNormal};
         let form = self.ops_body_result("point classification", || KernelError::Invalid("point classification needs an exact body".into()))?;
         let (body, order) = &*form;
         let points: Vec<[f64; 3]> = points.iter().copied().map(Into::into).collect();
