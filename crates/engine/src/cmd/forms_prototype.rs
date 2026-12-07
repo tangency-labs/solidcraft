@@ -111,13 +111,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().doc_only().contract(&TOPOLOGY).output(output_schema_for::<params::Reply>)
         .params("tool: extrude_faces|extrude_edges|delete_faces|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Atomic validated topology edit."),
     CommandSpec::new("form.prototype.commit","Finish Form",crate::checked!("form.prototype.commit",commit)).icon("finish").contract(&COMMIT).output(output_schema_for::<Value>)
-        .params("tolerance?: mm; operation?: new|join|cut|intersect; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
+        .params("tolerance?: mm; operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
     CommandSpec::new("form.prototype.validate", "Check Form CAD", crate::checked!("form.prototype.validate", validate)).icon("inspect")
         .noundo().contract(&VALIDATE).output(output_schema_for::<params::ValidationReply>)
         .params("tolerance?: active/saved Finish tolerance, 0.01 mm by default. Read-only checks of the active fitted Form before Finish booleans; staged Forms are counted but not checked. Reports sampled-fit metrics, conversion stage, shape kind, and separate record/SMLib passed, failed, not-supported or not-run coverage. Does not change Finish acceptance policy."),
     CommandSpec::new("form.prototype.finish_options","Form Finish Options",crate::checked!("form.prototype.finish_options",finish_options)).icon("edit")
         .noundo().doc_only().contract(&FINISH_OPTIONS).output(output_schema_for::<params::FinishOptions>)
-        .params("tolerance?: CAD fitting expression in mm; operation?: new|join|cut|intersect. Stages output settings in the active Form without committing it."),
+        .params("tolerance?: CAD fitting expression in mm; operation?: new|join|cut|intersect|new_component. Stages output settings in the active Form without committing it."),
     CommandSpec::new("form.repair","Repair Form Support",crate::checked!("form.repair",repair)).icon("edit").noundo().doc_only().contract(&EDIT).output(output_schema_for::<params::RepairReply>)
         .params("feature: saved associated Form id. Explicitly open structurally valid retained source after support resolution fails; ordinary edit stays strict. Reattach through a qualified tool preview and Apply, or Cancel; unresolved source cannot Finish."),
     CommandSpec::new("form.edit","Edit Form",crate::checked!("form.edit",edit)).icon("edit").noundo().doc_only().contract(&EDIT).output(output_schema_for::<params::Reply>)
@@ -713,12 +713,52 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     let path = f.authoring_path.clone();
     let before = (s.active_component, std::mem::replace(&mut s.active_occurrence_path, path));
     s.active_component = component;
-    let result = commit_in_author(s, p);
+    let result = commit_with_component(s, p);
     s.active_component = before.0;
     s.active_occurrence_path = before.1;
     result
 }
-fn commit_in_author(s: &mut Session, p: &Value) -> Result<Value> {
+/// New Component on Finish Form: a new Form is made in a new component under the one it was
+/// authored in, and an edited Form moves into or out of the component it started.
+fn commit_with_component(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::extrude_component::{Change, construct, plan};
+    use crate::params::bad;
+    const COMMIT_ID: &str = "form.prototype.commit";
+    let Some(form) = s.forms_prototype.as_ref() else { return commit_in_author(s, p, &Change::Stay(None)) };
+    let mut p = p.clone();
+    // A staged New Component applies when the call says nothing about the operation.
+    if p.get("operation").is_none()
+        && p.get("new_component").is_none()
+        && form.finish_options.operation.as_deref() == Some("new_component")
+        && let Some(map) = p.as_object_mut()
+    {
+        map.insert("operation".into(), json!("new_component"));
+    }
+    let asks = p.get("new_component").and_then(Value::as_bool) == Some(true)
+        || p.get("operation").and_then(Value::as_str).is_some_and(crate::doc::Operation::names_new_component);
+    if asks {
+        if form.profile.is_some() {
+            return Err(bad(COMMIT_ID, "Form Surface replaces its source face, so it can't start a new component"));
+        }
+        if !form.parts.is_empty() || !form.consumed.is_empty() {
+            return Err(bad(COMMIT_ID, "New Component takes one Form: finish object-level Unweld or Weld as New Body"));
+        }
+        // New Component makes new bodies, whatever operation was staged.
+        if p.get("operation").is_none()
+            && let Some(map) = p.as_object_mut()
+        {
+            map.insert("operation".into(), json!("new_component"));
+        }
+    }
+    match form.editing_feature {
+        Some(id) => {
+            let change = plan(&s.doc, id, &mut p, COMMIT_ID)?;
+            commit_in_author(s, &p, &change)
+        }
+        None => construct(s, &p, COMMIT_ID, |s, p| commit_in_author(s, p, &Change::Stay(None))),
+    }
+}
+fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_component::Change) -> Result<Value> {
     if s.forms_prototype.as_ref().is_some_and(|f| f.tool_original.is_some()) {
         return Err(EngineError::Other("apply or cancel the active Form tool first".into()));
     }
@@ -823,6 +863,9 @@ fn commit_in_author(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(names) = recaptured {
             feature.face_names = names;
         }
+        // Moves the Form between components first: a Join or Cut leaving its component only
+        // evaluates once it is back with its targets.
+        super::extrude_component::apply(s, id, ownership, None, "form.prototype.commit")?;
         s.refresh();
         if let Some(error) = s.model.result(id).and_then(|r| r.error.as_ref()) {
             return Err(EngineError::Other(error.clone()));
