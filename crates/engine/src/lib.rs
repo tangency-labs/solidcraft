@@ -6786,10 +6786,12 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         plugin_data,
         linked_bodies_left_out,
         container_generator,
+        kernel,
     } = a;
     *plugin_data == b.plugin_data
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
+        && *kernel == b.kernel
         && *render == b.render
         && *format == b.format
         && *format_pending == b.format_pending
