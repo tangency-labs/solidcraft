@@ -34,10 +34,12 @@ const LINE_PX: f32 = 3.0;
 const STANDOFF_PX: f32 = 26.0;
 /// The least a handle stands off where its distance starts, so a short one still has one to grab.
 const STUB_PX: f32 = 30.0;
-/// The values without a dimension line: how far right of their face or edge the list starts,
-/// and the step between rows (screen points).
+/// The values without a dimension line: how far left of their face or edge the list ends (the
+/// menu a selection opens sits to the right of the pointer), and the step between rows.
 const LIST_PX: f32 = 22.0;
 const ROW_PX: f32 = 18.0;
+/// The widest the box to type a value in grows (screen points).
+const EDIT_W: f32 = 220.0;
 
 /// One of the feature's input values (`parameters.list`'s rows of source `feature`).
 #[derive(Clone, Debug, PartialEq)]
@@ -307,7 +309,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         for (row, v) in listed.into_iter().enumerate() {
             let words = format!("{} {}", solidcraft_ui_text::tr_label(v.label), shown_text(app, &v, v.value));
             let galley = painter.layout_no_wrap(words, font.clone(), Color32::PLACEHOLDER);
-            let text = Align2::LEFT_CENTER.anchor_size(at + vec2(LIST_PX, row as f32 * ROW_PX), galley.size()).expand(2.0);
+            let text = Align2::RIGHT_CENTER.anchor_size(at + vec2(-LIST_PX, row as f32 * ROW_PX), galley.size()).expand(2.0);
             out.push(Shown { input: v, line: None, tip: None, text });
         }
     }
@@ -554,6 +556,8 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
         .order(egui::Order::Foreground)
         .show(&ctx, |ui| {
             crate::ui_kit::Container::show_backing(ui, crate::ui_kit::Container::popup_frame(ui.style()), |ui| {
+                // A small box at the value, not one across the view.
+                ui.set_max_width(EDIT_W);
                 ui.horizontal(|ui| {
                     crate::ui_kit::text(ui, solidcraft_ui_text::tr_label(edit.input.label), crate::ui_kit::Text::Inline);
                     let r = crate::ui_kit::cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
