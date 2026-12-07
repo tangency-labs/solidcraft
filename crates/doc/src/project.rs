@@ -13,9 +13,9 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
-use solidcraft_sketch::{CurveKind, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, Sketch, WireCurve};
+use solidcraft_sketch::{CurveKind, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection, WireCurve};
 
 use crate::eval::ModelState;
 use crate::expr::Value;
@@ -232,6 +232,8 @@ pub struct Resolved {
 /// identity of only the 1-2 referenced bodies (without tessellating or scanning unrelated
 /// bodies): re-resolving an unchanged model (every sketch edit does) is O(1).
 const CACHE_SIZE: usize = 1024;
+/// Byte budget for cached resolved projection geometry in [`CACHE`].
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
 static CACHE: std::sync::LazyLock<std::sync::Mutex<ProjectionCache>> = std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
@@ -306,11 +308,12 @@ fn skip_matches(stored: &[usize], live: &std::collections::BTreeSet<usize>) -> b
 }
 
 /// O(1) identity of a referenced [`crate::ModelBody`] without forcing tessellation or retaining
-/// computed display meshes. Holding `body` plus weak handles to the lazy mesh, naming, and rigid
-/// placement cells prevents pointer reuse (ABA) while the entry lives in [`CACHE`].
+/// computed display meshes, B-rep records, or kernel forms. Holding weak handles to the body and
+/// its lazy mesh, naming, and rigid placement cells prevents pointer reuse (ABA) while the entry
+/// lives in [`CACHE`], without keeping dead bodies alive after their owning [`crate::Model`] drops.
 struct BodyIdentity {
     name: String,
-    body: solidcraft_kernel::Body,
+    body: solidcraft_kernel::WeakBodyIdentity,
     sheet: bool,
     mesh_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<Mesh>>>,
     names_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<crate::history_names::Names>>>,
@@ -321,12 +324,16 @@ impl BodyIdentity {
     fn of(b: &crate::ModelBody) -> Self {
         Self {
             name: b.name.clone(),
-            body: b.body.clone(),
+            body: b.body.weak_identity(),
             sheet: b.sheet,
             mesh_cell: b.mesh_cell(),
             names_cell: b.names.names_cell(),
             placement_cell: b.placement_cell(),
         }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.body.is_alive() && self.mesh_cell.strong_count() > 0 && self.names_cell.strong_count() > 0 && self.placement_cell.is_alive()
     }
 
     fn matches(&self, b: &crate::ModelBody) -> bool {
@@ -335,7 +342,7 @@ impl BodyIdentity {
             && std::sync::Weak::ptr_eq(&self.mesh_cell, &b.mesh_cell())
             && std::sync::Weak::ptr_eq(&self.names_cell, &b.names.names_cell())
             && self.placement_cell.matches(b)
-            && self.body.same(&b.body)
+            && self.body.matches(&b.body)
     }
 }
 
@@ -499,6 +506,9 @@ impl CacheQueryRef<'_> {
 struct CacheLookup<'a> {
     plane: [[u64; 3]; 3],
     kind: CacheKind,
+    /// An Include link that keeps its source in 3D space reads geometry the same source gives a
+    /// planar link otherwise, so the two are not one cache entry (#27440).
+    in_space: bool,
     first: &'a crate::ModelBody,
     second: Option<&'a crate::ModelBody>,
     query: CacheQueryRef<'a>,
@@ -510,6 +520,7 @@ impl CacheLookup<'_> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.plane.hash(&mut h);
         self.kind.hash(&mut h);
+        self.in_space.hash(&mut h);
         hash_body(self.first, &mut h);
         self.second.is_some().hash(&mut h);
         if let Some(second) = self.second {
@@ -523,6 +534,7 @@ impl CacheLookup<'_> {
         CacheKey {
             plane: self.plane,
             kind: self.kind,
+            in_space: self.in_space,
             first: BodyIdentity::of(self.first),
             second: self.second.map(BodyIdentity::of),
             query: self.query.to_owned_query(),
@@ -533,15 +545,21 @@ impl CacheLookup<'_> {
 struct CacheKey {
     plane: [[u64; 3]; 3],
     kind: CacheKind,
+    in_space: bool,
     first: BodyIdentity,
     second: Option<BodyIdentity>,
     query: CacheQuery,
 }
 
 impl CacheKey {
+    fn is_alive(&self) -> bool {
+        self.first.is_alive() && self.second.as_ref().is_none_or(BodyIdentity::is_alive)
+    }
+
     fn matches(&self, lookup: &CacheLookup<'_>) -> bool {
         self.plane == lookup.plane
             && self.kind == lookup.kind
+            && self.in_space == lookup.in_space
             && self.query.matches(&lookup.query)
             && self.first.matches(lookup.first)
             && match (&self.second, lookup.second) {
@@ -552,70 +570,193 @@ impl CacheKey {
     }
 }
 
+fn resolved_bytes(value: &Resolved) -> usize {
+    let geom = value.geom.capacity().saturating_mul(std::mem::size_of::<LinkGeom>()).saturating_add(
+        value
+            .geom
+            .iter()
+            .map(|g| match g {
+                LinkGeom::Spline { pts, nurbs, .. } => {
+                    pts.capacity().saturating_mul(std::mem::size_of::<Vec2>()).saturating_add(nurbs.as_ref().map_or(0, |n| {
+                        n.knots
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<f64>())
+                            .saturating_add(n.weights.capacity().saturating_mul(std::mem::size_of::<f64>()))
+                    }))
+                }
+                _ => 0,
+            })
+            .sum::<usize>(),
+    );
+    let wires = value
+        .wires
+        .capacity()
+        .saturating_mul(std::mem::size_of::<Vec<Vec3>>())
+        .saturating_add(value.wires.iter().map(|w| w.capacity().saturating_mul(std::mem::size_of::<Vec3>())).sum::<usize>());
+    let exact = value.exact.capacity().saturating_mul(std::mem::size_of::<Vec<WireCurve>>()).saturating_add(
+        value
+            .exact
+            .iter()
+            .map(|list| {
+                list.capacity()
+                    .saturating_mul(std::mem::size_of::<WireCurve>())
+                    .saturating_add(list.iter().map(|wc| crate::kernel::record_curve_heap_bytes(&wc.curve)).sum::<usize>())
+            })
+            .sum::<usize>(),
+    );
+    let edge_names = value
+        .edge_names
+        .capacity()
+        .saturating_mul(std::mem::size_of::<String>())
+        .saturating_add(value.edge_names.iter().map(String::capacity).sum::<usize>());
+    geom.saturating_add(wires).saturating_add(exact).saturating_add(edge_names)
+}
+
 struct CacheNode {
     hash: u64,
     key: CacheKey,
     value: Resolved,
+    bytes: usize,
     prev: Option<usize>,
     next: Option<usize>,
 }
 
-#[derive(Default)]
 struct ProjectionCache {
     buckets: std::collections::HashMap<u64, Vec<usize>>,
-    nodes: Vec<CacheNode>,
+    nodes: Vec<Option<CacheNode>>,
+    free: Vec<usize>,
+    live: usize,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
     head: Option<usize>,
     tail: Option<usize>,
 }
 
+impl Default for ProjectionCache {
+    fn default() -> Self {
+        Self::with_limits(CACHE_SIZE, CACHE_BYTES)
+    }
+}
+
 impl ProjectionCache {
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            buckets: std::collections::HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            live: 0,
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            head: None,
+            tail: None,
+        }
+    }
+
     fn find(&self, hash: u64, lookup: &CacheLookup<'_>) -> Option<usize> {
-        self.buckets.get(&hash)?.iter().copied().find(|&idx| self.nodes.get(idx).is_some_and(|node| node.key.matches(lookup)))
+        self.buckets
+            .get(&hash)?
+            .iter()
+            .copied()
+            .find(|&idx| self.nodes.get(idx).and_then(Option::as_ref).is_some_and(|node| node.key.matches(lookup)))
     }
 
-    fn get(&mut self, lookup: &CacheLookup<'_>) -> Option<Resolved> {
-        let hash = lookup.hash_value();
-        let idx = self.find(hash, lookup)?;
-        self.move_to_front(idx);
-        self.nodes.get(idx).map(|node| node.value.clone())
-    }
-
-    fn insert(&mut self, lookup: &CacheLookup<'_>, value: Resolved) {
-        let hash = lookup.hash_value();
-        if let Some(idx) = self.find(hash, lookup) {
-            if let Some(node) = self.nodes.get_mut(idx) {
-                node.value = value;
-            }
-            self.move_to_front(idx);
-            return;
-        }
-        let key = lookup.to_owned_key();
-        if self.nodes.len() < CACHE_SIZE {
-            let idx = self.nodes.len();
-            self.nodes.push(CacheNode { hash, key, value, prev: None, next: None });
-            self.push_front(idx);
-            self.buckets.entry(hash).or_default().push(idx);
-            return;
-        }
-        let Some(idx) = self.tail else { return };
+    fn remove_slot(&mut self, idx: usize) {
         self.detach(idx);
-        let old_hash = if let Some(node) = self.nodes.get_mut(idx) {
-            let prev_hash = node.hash;
-            node.hash = hash;
-            node.key = key;
-            node.value = value;
-            Some(prev_hash)
-        } else {
-            None
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::take) else {
+            return;
         };
-        if let Some(old_hash) = old_hash
-            && let std::collections::hash_map::Entry::Occupied(mut entry) = self.buckets.entry(old_hash)
-        {
+        self.live = self.live.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(node.bytes);
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.buckets.entry(node.hash) {
             entry.get_mut().retain(|&slot| slot != idx);
             if entry.get().is_empty() {
                 entry.remove();
             }
         }
+        self.free.push(idx);
+    }
+
+    fn prune_dead_in_bucket(&mut self, hash: u64) {
+        let Some(slots) = self.buckets.get(&hash) else {
+            return;
+        };
+        let dead: Vec<usize> =
+            slots.iter().copied().filter(|&idx| self.nodes.get(idx).and_then(Option::as_ref).is_some_and(|node| !node.key.is_alive())).collect();
+        for idx in dead {
+            self.remove_slot(idx);
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        let dead: Vec<usize> =
+            self.nodes.iter().enumerate().filter_map(|(idx, slot)| slot.as_ref().is_some_and(|node| !node.key.is_alive()).then_some(idx)).collect();
+        for idx in dead {
+            self.remove_slot(idx);
+        }
+    }
+
+    fn get(&mut self, lookup: &CacheLookup<'_>) -> Option<Resolved> {
+        let hash = lookup.hash_value();
+        let Some(idx) = self.find(hash, lookup) else {
+            self.prune_dead_in_bucket(hash);
+            return None;
+        };
+        self.move_to_front(idx);
+        self.nodes.get(idx).and_then(Option::as_ref).map(|node| node.value.clone())
+    }
+
+    fn insert(&mut self, lookup: &CacheLookup<'_>, value: Resolved) {
+        let entry_bytes = resolved_bytes(&value).saturating_add(std::mem::size_of::<CacheNode>());
+        let hash = lookup.hash_value();
+        if let Some(idx) = self.find(hash, lookup) {
+            if entry_bytes > self.max_bytes {
+                self.remove_slot(idx);
+                return;
+            }
+            if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+                self.bytes = self.bytes.saturating_sub(node.bytes).saturating_add(entry_bytes);
+                node.bytes = entry_bytes;
+                node.value = value;
+            }
+            self.move_to_front(idx);
+            if self.bytes > self.max_bytes {
+                self.prune_dead();
+                while self.bytes > self.max_bytes {
+                    let Some(victim) = self.tail else { break };
+                    if victim == idx {
+                        break;
+                    }
+                    self.remove_slot(victim);
+                }
+            }
+            return;
+        }
+        if self.max_entries == 0 || entry_bytes > self.max_bytes {
+            return;
+        }
+        if self.live >= self.max_entries || self.bytes.saturating_add(entry_bytes) > self.max_bytes {
+            self.prune_dead();
+            while self.live >= self.max_entries || self.bytes.saturating_add(entry_bytes) > self.max_bytes {
+                let Some(victim) = self.tail else { break };
+                self.remove_slot(victim);
+            }
+        }
+        let key = lookup.to_owned_key();
+        let node = CacheNode { hash, key, value, bytes: entry_bytes, prev: None, next: None };
+        let idx = if let Some(slot) = self.free.pop() {
+            if let Some(entry) = self.nodes.get_mut(slot) {
+                *entry = Some(node);
+            }
+            slot
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(Some(node));
+            idx
+        };
+        self.live += 1;
+        self.bytes = self.bytes.saturating_add(entry_bytes);
         self.push_front(idx);
         self.buckets.entry(hash).or_default().push(idx);
     }
@@ -629,12 +770,12 @@ impl ProjectionCache {
     }
 
     fn detach(&mut self, idx: usize) {
-        let Some((prev, next)) = self.nodes.get_mut(idx).map(|n| (n.prev.take(), n.next.take())) else {
+        let Some((prev, next)) = self.nodes.get_mut(idx).and_then(Option::as_mut).map(|n| (n.prev.take(), n.next.take())) else {
             return;
         };
         match prev {
             Some(p) => {
-                if let Some(node) = self.nodes.get_mut(p) {
+                if let Some(node) = self.nodes.get_mut(p).and_then(Option::as_mut) {
                     node.next = next;
                 }
             }
@@ -642,7 +783,7 @@ impl ProjectionCache {
         }
         match next {
             Some(n) => {
-                if let Some(node) = self.nodes.get_mut(n) {
+                if let Some(node) = self.nodes.get_mut(n).and_then(Option::as_mut) {
                     node.prev = prev;
                 }
             }
@@ -652,13 +793,13 @@ impl ProjectionCache {
 
     fn push_front(&mut self, idx: usize) {
         let old_head = self.head;
-        if let Some(node) = self.nodes.get_mut(idx) {
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
             node.prev = None;
             node.next = old_head;
         }
         match old_head {
             Some(h) => {
-                if let Some(node) = self.nodes.get_mut(h) {
+                if let Some(node) = self.nodes.get_mut(h).and_then(Option::as_mut) {
                     node.prev = Some(idx);
                 }
             }
@@ -709,6 +850,7 @@ fn cache_lookup<'a>(
     st: &'a ModelState,
     plane: &Plane,
     kind: LinkKind,
+    in_space: bool,
     src: &'a LinkSource,
     skip: &'a std::collections::BTreeSet<usize>,
 ) -> Option<CacheLookup<'a>> {
@@ -742,7 +884,7 @@ fn cache_lookup<'a>(
         }
         _ => return None,
     };
-    Some(CacheLookup { plane: plane_bits(plane), kind: kind.into(), first, second, query })
+    Some(CacheLookup { plane: plane_bits(plane), kind: kind.into(), in_space, first, second, query })
 }
 
 /// Resolve a link source against the model state before the sketch.
@@ -779,19 +921,39 @@ pub fn resolve_omitting(
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
-    let lookup = cache_lookup(st, plane, kind, src, skip);
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false)
+}
+
+/// [`resolve_omitting`] for a link that keeps its source in 3D space (`in_space`): an Include
+/// link that already owns 3D wires stays 3D wherever its source goes, so a point a joint carries
+/// onto the sketch plane keeps its wire and its id (#27440). The source is read again at where it
+/// is now, so the wire moves with it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_omitting_in_space(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    plane: &Plane,
+    kind: LinkKind,
+    src: &LinkSource,
+    frame: Option<&(u64, crate::Mat)>,
+    skip: &std::collections::BTreeSet<usize>,
+    in_space: bool,
+) -> Result<Resolved> {
+    let lookup = cache_lookup(st, plane, kind, in_space, src, skip);
     if let Some(lookup) = &lookup
         && let Some(hit) = cache_get(lookup)
     {
         return Ok(hit);
     }
-    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip)?;
+    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space)?;
     if let Some(lookup) = &lookup {
         cache_insert(lookup, r.clone());
     }
     Ok(r)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_uncached(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -801,6 +963,7 @@ fn resolve_uncached(
     src: &LinkSource,
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
+    in_space: bool,
 ) -> Result<Resolved> {
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
     let mut moved = false;
@@ -834,7 +997,7 @@ fn resolve_uncached(
                 None => Err(lost("the edge")),
             };
             let pts = mesh.edges.get(e).cloned().unwrap_or_default();
-            edge_geom(plane, kind, planar, section, (pts, || edge_curves(st.bodies.get(bi), e)), &mut wires, &mut exact)?
+            edge_geom(plane, kind, in_space, planar, section, (pts, || edge_curves(st.bodies.get(bi), e)), &mut wires, &mut exact)?
         }
         LinkSource::Face { body, at } => {
             let (bi, mesh) = body_mesh(st, body, *at)?;
@@ -858,7 +1021,7 @@ fn resolve_uncached(
                     // traced (#13464).
                     if target.body.is_mesh() {
                         let outlines = crate::project3d::flat_outline(&mesh, q);
-                        if kind == LinkKind::Include && outlines.iter().any(|outline| outline.len() >= 2 && off_plane(plane, outline)) {
+                        if kind == LinkKind::Include && (in_space || outlines.iter().any(|outline| outline.len() >= 2 && off_plane(plane, outline))) {
                             for outline in outlines.into_iter().filter(|outline| outline.len() >= 2) {
                                 wires.push(outline);
                                 exact.push(Vec::new());
@@ -871,7 +1034,7 @@ fn resolve_uncached(
                         // Members deleted from the projection stay out by their source edge.
                         let edges: Vec<usize> = projection_face_edges(target, &mesh, f, plane)?.into_iter().filter(|e| !skip.contains(e)).collect();
                         if kind == LinkKind::Include
-                            && let Some((face_wires, face_exact)) = include_face_edges(target, &mesh, &edges, plane)
+                            && let Some((face_wires, face_exact)) = include_face_edges(target, &mesh, &edges, plane, in_space)
                         {
                             wires.extend(face_wires);
                             exact.extend(face_exact);
@@ -918,34 +1081,67 @@ fn resolve_uncached(
             vertex_index = body_ref.and_then(|b| crate::naming::vertex_index_at(b, v));
             let name = body_ref.map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
             source = LinkSource::Vertex { body: name, at: v };
-            include_point(plane, kind, v, &mut wires, &mut exact)
+            include_point(plane, kind, v, in_space, &mut wires, &mut exact)
         }
         // A drawing view's sketch resolves its view edges itself, on the state its view draws.
         LinkSource::ViewEdge { .. } => return Err(DocError::Invalid("a view edge is projected only in its drawing view's sketch".into())),
         LinkSource::SketchCurve { sketch, curve } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
-            let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
-            match kind {
-                LinkKind::Intersect => {
-                    let curves = sketch_curves(ss, ci);
-                    let pieces: Vec<_> = curves.iter().map(|piece| (&piece.curve, piece.interval)).collect();
-                    let hits = solidcraft_kernel::curves::piece_plane_crossings(&pieces, plane).map_err(|e| DocError::Invalid(e.to_string()))?;
-                    hits.into_iter().map(LinkGeom::Point).collect()
-                }
-                LinkKind::Include => {
-                    let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
-                    if off_plane(plane, &pts) {
-                        wires.push(pts);
-                        exact.push(sketch_curves(ss, ci));
-                        Vec::new()
-                    } else {
-                        project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?
+            if let Some(ci) = ss.sketch.curve_index(curve) {
+                match kind {
+                    LinkKind::Intersect => {
+                        let curves = sketch_curves(ss, ci);
+                        let pieces: Vec<_> = curves.iter().map(|piece| (&piece.curve, piece.interval)).collect();
+                        let hits = solidcraft_kernel::curves::piece_plane_crossings(&pieces, plane).map_err(|e| DocError::Invalid(e.to_string()))?;
+                        hits.into_iter().map(LinkGeom::Point).collect()
                     }
+                    LinkKind::Include => {
+                        let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
+                        if in_space || off_plane(plane, &pts) {
+                            wires.push(pts);
+                            exact.push(sketch_curves(ss, ci));
+                            Vec::new()
+                        } else {
+                            project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?
+                        }
+                    }
+                    _ => project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?,
                 }
-                _ => project_sketch_curve(&ss.sketch, &ss.plane, ci, plane)?,
+            } else if let Some(wire) = ss.sketch.wire_index(curve).and_then(|wi| ss.sketch.wires.get(wi)) {
+                match kind {
+                    LinkKind::Intersect => {
+                        if let [p] = wire.pts.as_slice() {
+                            if off_plane(plane, &wire.pts) { Vec::new() } else { vec![LinkGeom::Point(plane.to_local(*p))] }
+                        } else {
+                            let curves = wire_exact_curves(wire)?;
+                            if !curves.is_empty() {
+                                let pieces: Vec<_> = curves.iter().map(|piece| (&piece.curve, piece.interval)).collect();
+                                let hits =
+                                    solidcraft_kernel::curves::piece_plane_crossings(&pieces, plane).map_err(|e| DocError::Invalid(e.to_string()))?;
+                                hits.into_iter().map(LinkGeom::Point).collect()
+                            } else {
+                                section_of_polyline(plane, &wire.pts)
+                            }
+                        }
+                    }
+                    LinkKind::Include => {
+                        if let [p] = wire.pts.as_slice() {
+                            include_point(plane, kind, *p, in_space, &mut wires, &mut exact)
+                        } else if in_space || off_plane(plane, &wire.pts) {
+                            wires.push(wire.pts.clone());
+                            exact.push(wire_exact_curves(wire)?);
+                            Vec::new()
+                        } else {
+                            project_sketch_wire(wire, plane)?
+                        }
+                    }
+                    _ => project_sketch_wire(wire, plane)?,
+                }
+            } else {
+                return Err(lost(&format!("sketch curve {curve}")));
             }
         }
-        LinkSource::OnSurface { sketch, curve, body, at } => {
+        LinkSource::OnSurface { sketch, curve, body, at, direction } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
             let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
             let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
@@ -956,16 +1152,21 @@ fn resolve_uncached(
                 return Err(lost("the face"));
             }
             let name = st.bodies.get(bi).map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
-            source = LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body: name, at: q };
+            source = LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body: name, at: q, direction: *direction };
+            // Along the normal of the sketch holding the link, or of the curve's own sketch.
+            let along = match direction {
+                SurfaceDirection::Sketch => plane.normal(),
+                SurfaceDirection::Curve => ss.plane.normal(),
+            };
             match st.bodies.get(bi).filter(|b| !b.body.is_mesh()) {
                 // A solid's face: SMLib's projection of the sketch curve itself.
                 Some(target) => {
                     let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-                    (wires, exact) = projected_wires(target, q, ss, &segs, plane.normal(), size)?;
+                    (wires, exact) = projected_wires(target, q, ss, &segs, along, size)?;
                 }
                 // A mesh body has only its triangles: the curve projected onto them.
                 None => {
-                    wires = crate::project3d::onto_face(&mesh, f, &pts, plane.normal());
+                    wires = crate::project3d::onto_face(&mesh, f, &pts, along);
                     exact = vec![Vec::new(); wires.len()];
                 }
             }
@@ -1039,15 +1240,15 @@ fn resolve_uncached(
             } else {
                 return Err(lost(&format!("sketch point {point}")));
             };
-            include_point(plane, kind, world, &mut wires, &mut exact)
+            include_point(plane, kind, world, in_space, &mut wires, &mut exact)
         }
-        LinkSource::Origin => include_point(plane, kind, Vec3::ZERO, &mut wires, &mut exact),
+        LinkSource::Origin => include_point(plane, kind, Vec3::ZERO, in_space, &mut wires, &mut exact),
         // A construction point, by name (#12075), where the timeline so far puts it, in the
         // sketch's frame.
         LinkSource::ConstructionPoint { name } => {
             let (author, frame) = frame.copied().unwrap_or((0, crate::IDENTITY));
             let p = crate::eval::construction_point_in(doc, st, name, author, &frame).map_err(|_| lost(&format!("point {name}")))?;
-            include_point(plane, kind, p, &mut wires, &mut exact)
+            include_point(plane, kind, p, in_space, &mut wires, &mut exact)
         }
         LinkSource::Axis { name } => {
             let (o, d) = match name.to_ascii_uppercase().as_str() {
@@ -1123,10 +1324,18 @@ fn off_plane(plane: &Plane, pts: &[Vec3]) -> bool {
     pts.iter().any(|p| plane.height(*p).abs() > size * 1e-7)
 }
 
-/// What a single 3D point gives a sketch: itself as a 1-point 3D wire when included off-plane,
-/// else its projection onto the sketch plane (#25287).
-fn include_point(plane: &Plane, kind: LinkKind, p: Vec3, wires: &mut Vec<Vec<Vec3>>, exact: &mut Vec<Vec<WireCurve>>) -> Vec<LinkGeom> {
-    if kind == LinkKind::Include && off_plane(plane, &[p]) {
+/// What a single 3D point gives a sketch: itself as a 1-point 3D wire when included off-plane (or
+/// when the link keeps its source in 3D space, `in_space`), else its projection onto the sketch
+/// plane (#25287).
+fn include_point(
+    plane: &Plane,
+    kind: LinkKind,
+    p: Vec3,
+    in_space: bool,
+    wires: &mut Vec<Vec<Vec3>>,
+    exact: &mut Vec<Vec<WireCurve>>,
+) -> Vec<LinkGeom> {
+    if kind == LinkKind::Include && (in_space || off_plane(plane, &[p])) {
         wires.push(vec![p]);
         exact.push(Vec::new());
         Vec::new()
@@ -1135,9 +1344,16 @@ fn include_point(plane: &Plane, kind: LinkKind, p: Vec3, wires: &mut Vec<Vec<Vec
     }
 }
 
-/// Boundary edges of a face included in 3D space when the face leaves the sketch plane (#25287).
-/// Returns `None` when every boundary edge lies in `plane` (coplanar faces stay 2D planar).
-fn include_face_edges(target: &crate::ModelBody, mesh: &Mesh, edges: &[usize], plane: &Plane) -> Option<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+/// Boundary edges of a face included in 3D space when the face leaves the sketch plane, or when
+/// the link keeps its source in 3D space (`in_space`) (#25287, #27440). Returns `None` when every
+/// boundary edge lies in `plane` (coplanar faces stay 2D planar).
+fn include_face_edges(
+    target: &crate::ModelBody,
+    mesh: &Mesh,
+    edges: &[usize],
+    plane: &Plane,
+    in_space: bool,
+) -> Option<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
     let mut pairs: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(edges.len());
     for &e in edges {
         if let Some(pts) = mesh.edges.get(e)
@@ -1146,7 +1362,7 @@ fn include_face_edges(target: &crate::ModelBody, mesh: &Mesh, edges: &[usize], p
             pairs.push((e, pts.clone()));
         }
     }
-    if !pairs.iter().any(|(_, pts)| off_plane(plane, pts)) {
+    if !in_space && !pairs.iter().any(|(_, pts)| off_plane(plane, pts)) {
         return None;
     }
     let mut wires = Vec::with_capacity(pairs.len());
@@ -1163,9 +1379,11 @@ fn include_face_edges(target: &crate::ModelBody, mesh: &Mesh, edges: &[usize], p
 /// when it lies in the plane, a mesh body's polyline crossings), itself as a 3D curve (its
 /// points into `wires`, its exact curve into `exact`) when it is included and leaves the plane,
 /// else its projection (the exact planar curve `planar`, or the polyline fitted).
+#[allow(clippy::too_many_arguments)]
 fn edge_geom(
     plane: &Plane,
     kind: LinkKind,
+    in_space: bool,
     planar: impl FnOnce() -> Result<Option<Vec<LinkGeom>>>,
     section: impl FnOnce() -> Result<EdgeSection>,
     (pts, curves): (Vec<Vec3>, impl FnOnce() -> Vec<WireCurve>),
@@ -1178,7 +1396,7 @@ fn edge_geom(
             EdgeSection::InPlane => planar()?.unwrap_or_else(|| fit_world(plane, &pts)),
             EdgeSection::Mesh => section_of_polyline(plane, &pts),
         },
-        LinkKind::Include if off_plane(plane, &pts) => {
+        LinkKind::Include if in_space || off_plane(plane, &pts) => {
             wires.push(pts);
             exact.push(curves());
             Vec::new()
@@ -1195,7 +1413,7 @@ fn edge_curves(body: Option<&crate::ModelBody>, e: usize) -> Vec<WireCurve> {
     record
         .edges
         .get(e)
-        .filter(|edge| !matches!(edge.curve, solidcore_record::brep::Curve::SurfaceIntersection { .. }))
+        .filter(|edge| !matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::SurfaceIntersection { .. }))
         .map(|edge| vec![WireCurve { curve: edge.parameters().clone(), interval: edge.interval }])
         .unwrap_or_default()
 }
@@ -1244,7 +1462,7 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
     Ok(EdgeSection::Meets(geom))
 }
 
-/// The sketch segments `segs` of `ss` projected along the sketch normal `normal` (turned toward
+/// The sketch segments `segs` of `ss` projected along `normal`, a sketch normal (turned toward
 /// the face) onto the face of `target` at `at`: SMLib's projection, the side of the face the
 /// projection meets first ([`first_hits`]), the pieces that meet end to end joined into one wire
 /// each, every wire its points (for display) and its exact curves.
@@ -1259,6 +1477,11 @@ fn projected_wires(
     let from = segs.first().map(|s| ss.plane.to_world(s.start())).unwrap_or(at);
     let toward = if (at - from).dot(normal) < 0.0 { normal * -1.0 } else { normal };
     let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
+    // Each curve without the joints it runs through smoothly: the same curve on fewer control
+    // points (the projection gives its rational pieces in Bézier form), the moves within rounding
+    // of the body's size, as an intersection curve's pieces are.
+    let tolerance = 1e-9 * size.max(1.0);
+    let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
     joined_wires(first_hits(target, curves, toward)?, size * 1e-6)
 }
 
@@ -1270,16 +1493,16 @@ fn projected_wires(
 /// in front of it.
 fn first_hits(
     target: &crate::ModelBody,
-    curves: Vec<(solidcore_record::brep::Curve, [f64; 2])>,
+    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
     toward: Vec3,
-) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
+) -> Result<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>> {
     let Some(dir) = toward.normalized() else { return Ok(curves) };
     let mesh = target.mesh();
     let reach = 2.0 * mesh.bounds().diagonal().max(1e-9);
     let slack = 4.0 * target.display_tol();
     let mut kept = Vec::with_capacity(curves.len());
     for (curve, interval) in curves {
-        let eval = solidcraft_geom::brep::eval::CurveEval::new(&curve).map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?;
+        let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(&curve).map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?;
         let mid = eval.point(0.5 * (interval[0] + interval[1])).ok_or_else(|| DocError::Invalid("projected curve: no middle point".into()))?;
         let origin = mid - dir * reach;
         let front = mesh.raycast(origin, dir).is_some_and(|(t, _)| t < reach - slack);
@@ -1294,7 +1517,7 @@ fn first_hits(
 /// direction they come (a projection split at a sphere's pole into two pieces that both end there
 /// joins again there, the second run the other way), each wire its points (for display) and its
 /// exact curves.
-fn joined_wires(curves: Vec<(solidcore_record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
     let (mut wires, mut exact): (Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>) = (Vec::new(), Vec::new());
     for (curve, interval) in curves {
         let pts = crate::kernel::PathPiece::Segs(crate::kernel::curve_path(&curve, interval)?).points();
@@ -1341,7 +1564,7 @@ fn joined_wires(curves: Vec<(solidcore_record::brep::Curve, [f64; 2])>, tol: f64
 /// `c` run the other way: negate its spline/angle parameter (with reversed controls
 /// or a turned y axis), or use `1 - t` for a line. Knot negation preserves narrow spans.
 fn reversed(c: &WireCurve) -> Option<WireCurve> {
-    use solidcore_record::brep::{Curve, Frame};
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
     let [t0, t1] = c.interval;
     let flip = |frame: &Frame| Frame { origin: frame.origin, x_axis: frame.x_axis, y_axis: frame.y_axis.map(|v| -v) };
     let (curve, interval) = match &c.curve {
@@ -1408,7 +1631,7 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
             if pieces.is_empty() {
                 return Err(DocError::Invalid(format!("sketch curve {curve} has no exact form to offset")));
             }
-            let curves: Vec<(solidcore_record::brep::Curve, [f64; 2])> = pieces.into_iter().map(|w| (w.curve, w.interval)).collect();
+            let curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])> = pieces.into_iter().map(|w| (w.curve, w.interval)).collect();
             let r = crate::kernel::offset_on_face(&target.body, face, crate::kernel::OffsetFrom::Curves(&curves), *distance, q, tol)?;
             (from.as_ref().clone(), r)
         }
@@ -1424,6 +1647,96 @@ pub(crate) fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<Wi
         .map(|s| crate::kernel::sketch_record_curve(&ss.plane, s).map(|(curve, interval)| WireCurve { curve, interval }))
         .collect::<Option<_>>()
         .unwrap_or_default()
+}
+
+/// The exact record curves of a 3D sketch wire, in order, where the wire has an exact form:
+/// an arc, a control point spline, a fit spline (joined into one C1 cubic B-spline), a line,
+/// or a linked curve's own exact pieces. Empty for a point or a polyline-only wire.
+fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
+    use solidcraft_kernel::api::record::brep::Curve;
+    if let Some(arc) = &wire.arc {
+        let sweep = solidcraft_sketch::arc_sweep(arc);
+        let (curve, interval) = crate::kernel::datum::arc_curve(arc.center, arc.normal, arc.radius, arc.start, sweep)?;
+        return Ok(vec![WireCurve { curve, interval }]);
+    }
+    if let Some(c) = wire.control_curve() {
+        return Ok(vec![c]);
+    }
+    if wire.fit.len() >= 3 {
+        let spans = solidcraft_geom::catmull_rom::beziers(&wire.fit).ok_or_else(|| DocError::Invalid("the 3D sketch spline is not finite".into()))?;
+        if let Some(first) = spans.first() {
+            let mut points = Vec::with_capacity(spans.len() * 3 + 1);
+            let mut knots = Vec::with_capacity(spans.len() * 3 + 5);
+            points.push([first[0].x, first[0].y, first[0].z]);
+            let mut u = 0.0;
+            knots.extend([u; 4]);
+            for (i, span) in spans.iter().enumerate() {
+                for p in &span[1..] {
+                    points.push([p.x, p.y, p.z]);
+                }
+                u += span[0].dist(span[3]).sqrt().max(1e-9);
+                let mult = if i + 1 == spans.len() { 4 } else { 3 };
+                knots.extend(std::iter::repeat_n(u, mult));
+            }
+            return Ok(vec![WireCurve { curve: Curve::Spline { knots, points }, interval: [0.0, u] }]);
+        }
+    }
+    if let [a, b] = wire.fit.as_slice()
+        && a.dist(*b) > 1e-9
+    {
+        return Ok(vec![WireCurve { curve: Curve::Line { start: (*a).into(), end: (*b).into() }, interval: [0.0, 1.0] }]);
+    }
+    Ok(wire.exact.clone())
+}
+
+/// Project a 3D sketch wire onto `plane`, keeping its exact analytic or spline image when the
+/// kernel certifies every exact piece of the wire, and falling back to fitting its polyline
+/// otherwise.
+fn project_sketch_wire(wire: &solidcraft_sketch::Wire, plane: &Plane) -> Result<Vec<LinkGeom>> {
+    if wire.pts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let [p] = wire.pts.as_slice() {
+        return Ok(vec![LinkGeom::Point(plane.to_local(*p))]);
+    }
+    let curves = wire_exact_curves(wire)?;
+    if !curves.is_empty() {
+        let size = wire.pts.iter().fold(1.0_f64, |m, p| m.max(p.len()));
+        let tol = (size * 1e-7).max(1e-9) * 10.0;
+        let mut out = Vec::new();
+        let mut all_exact = true;
+        for piece in &curves {
+            let Some(start) = solidcraft_kernel::curves::curve_point(&piece.curve, piece.interval[0]) else {
+                all_exact = false;
+                break;
+            };
+            let Some(end) = solidcraft_kernel::curves::curve_point(&piece.curve, piece.interval[1]) else {
+                all_exact = false;
+                break;
+            };
+            match solidcraft_kernel::projection::projected_part(
+                &piece.curve,
+                piece.interval,
+                [start, end],
+                plane,
+                tol,
+                solidcraft_sketch::MAX_SPLINE_POINTS,
+                solidcraft_sketch::MAX_COORD,
+            )
+            .map_err(|e| DocError::Invalid(e.to_string()))?
+            {
+                Some(geometry) => out.extend(projection_links(geometry)?),
+                None => {
+                    all_exact = false;
+                    break;
+                }
+            }
+        }
+        if all_exact {
+            return Ok(out);
+        }
+    }
+    Ok(fit_world(plane, &wire.pts))
 }
 
 /// Exact native edge projections. Only mesh bodies may use the polyline fallback;
@@ -1583,7 +1896,7 @@ fn recover_old_extruded_rim(
         if (span - std::f64::consts::TAU).abs() > 1e-8 || !distance.is_finite() || distance > tol {
             return None;
         }
-        let resolved = resolve_named_edge(st, plane, LinkKind::Project, body, edge, at).ok()?;
+        let resolved = resolve_named_edge(st, plane, LinkKind::Project, body, edge, at, false).ok()?;
         let [LinkGeom::Circle(center, radius)] = resolved.geom.as_slice() else { return None };
         let arc = saved_arc_on_circle(sk, link, plane.to_local(at), *center, *radius)?;
         Some((resolved, arc))
@@ -2030,11 +2343,13 @@ fn locate_named_vertex(st: &ModelState, kind: LinkKind, body: &str, name: &str, 
 
 /// An edge found by its persistent name: edge `index` of `body`, with the link's point `near`
 /// moved onto it.
-fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str, index: usize, near: Vec3) -> Result<Resolved> {
+#[allow(clippy::too_many_arguments)]
+fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str, index: usize, near: Vec3, in_space: bool) -> Result<Resolved> {
     let target = st.body(body).ok_or_else(|| lost("named projection body"))?;
     let lookup = CacheLookup {
         plane: plane_bits(plane),
         kind: kind.into(),
+        in_space,
         first: target,
         second: None,
         query: CacheQueryRef::NamedEdge { index, near: vec3_bits(near) },
@@ -2053,7 +2368,7 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
     // reads no net over 4096 controls, exactly as before the cap rose.
     let planar = || Ok(exact_edges_within(target, plane, &[index], &mut 0)?.pop().flatten());
     let section = || edge_section(target, index, plane);
-    let geom = edge_geom(plane, kind, planar, section, (pts, || edge_curves(Some(target), index)), &mut wires, &mut exact)?;
+    let geom = edge_geom(plane, kind, in_space, planar, section, (pts, || edge_curves(Some(target), index)), &mut wires, &mut exact)?;
     if geom.is_empty() && wires.is_empty() {
         return Err(DocError::Invalid("named edge projects to nothing on this sketch plane".into()));
     }
@@ -2074,12 +2389,12 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
 }
 
 /// A vertex found by its persistent name: vertex `index` of `body` at its evaluated point `at`.
-fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize, at: Vec3) -> Result<Resolved> {
+fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize, at: Vec3, in_space: bool) -> Result<Resolved> {
     if !at.is_finite() {
         return Err(lost("named projection vertex"));
     }
     let (mut wires, mut exact) = (Vec::new(), Vec::new());
-    let geom = include_point(plane, kind, at, &mut wires, &mut exact);
+    let geom = include_point(plane, kind, at, in_space, &mut wires, &mut exact);
     Ok(Resolved {
         geom,
         wires,
@@ -2093,6 +2408,7 @@ fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_named_face(
     st: &ModelState,
     plane: &Plane,
@@ -2101,11 +2417,13 @@ fn resolve_named_face(
     index: usize,
     at: Vec3,
     skip: &std::collections::BTreeSet<usize>,
+    in_space: bool,
 ) -> Result<Resolved> {
     let target = st.body(body).ok_or_else(|| lost("named projection body"))?;
     let lookup = CacheLookup {
         plane: plane_bits(plane),
         kind: kind.into(),
+        in_space,
         first: target,
         second: None,
         query: CacheQueryRef::NamedFace { index, at: vec3_bits(at), skip },
@@ -2130,7 +2448,7 @@ fn resolve_named_face(
     } else {
         let edges: Vec<usize> = projection_face_edges(target, &mesh, index, plane)?.into_iter().filter(|e| !skip.contains(e)).collect();
         if kind == LinkKind::Include
-            && let Some((face_wires, face_exact)) = include_face_edges(target, &mesh, &edges, plane)
+            && let Some((face_wires, face_exact)) = include_face_edges(target, &mesh, &edges, plane, in_space)
         {
             wires = face_wires;
             exact = face_exact;
@@ -2188,9 +2506,10 @@ fn certified_planar_construction(body: &crate::ModelBody, index: usize) -> bool 
 }
 
 pub fn resolve_anchored_face(doc: &Document, st: &ModelState, plane: &Plane, kind: LinkKind, anchor: &crate::FaceAnchor) -> Result<Resolved> {
-    resolve_anchored_face_omitting(doc, st, plane, kind, anchor, &std::collections::BTreeSet::new())
+    resolve_anchored_face_omitting(doc, st, plane, kind, anchor, &std::collections::BTreeSet::new(), false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_anchored_face_omitting(
     doc: &Document,
     st: &ModelState,
@@ -2198,11 +2517,12 @@ fn resolve_anchored_face_omitting(
     kind: LinkKind,
     anchor: &crate::FaceAnchor,
     skip: &std::collections::BTreeSet<usize>,
+    in_space: bool,
 ) -> Result<Resolved> {
     let body = doc.anchored_body(st, &anchor.target).ok_or_else(|| lost("anchored projection body"))?;
     // The sketch's plane says when the face was found by fallback; its projection follows it.
     let (indices, _) = doc.anchored_face_indices_in(st, body, &anchor.target, plane)?;
-    let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None)?;
+    let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None, in_space)?;
     // The link keeps the body it was attached on: a face a join split off with a piece of it is
     // found there again, and back on that body once the piece rejoins it.
     if let LinkSource::Face { body, .. } = &mut resolved.source {
@@ -2214,7 +2534,10 @@ fn resolve_anchored_face_omitting(
 /// Project explicitly selected current face indices, without claiming persistent provenance.
 /// Callers retaining a link must supply their own replay identity policy. The edges in `skip`
 /// (a face link's deleted members) are left out. `pieces`, when given, receives each projected
-/// source edge with the geometry it gives the sketch ([`face_link_edges`]).
+/// source edge with the geometry it gives the sketch ([`face_link_edges`]). `in_space` is a link
+/// that keeps its source in 3D space: its edges stay 3D wires even where they lie in the sketch
+/// plane (#27440).
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_face_indices(
     st: &ModelState,
     plane: &Plane,
@@ -2223,11 +2546,13 @@ pub fn resolve_face_indices(
     indices: &[usize],
     skip: &std::collections::BTreeSet<usize>,
     pieces: Option<&mut Vec<EdgePieces>>,
+    in_space: bool,
 ) -> Result<Resolved> {
     let body = st.body(body_name).ok_or_else(|| lost("projection body"))?;
     let lookup = pieces.is_none().then(|| CacheLookup {
         plane: plane_bits(plane),
         kind: kind.into(),
+        in_space,
         first: body,
         second: None,
         query: CacheQueryRef::FaceIndices { indices, skip },
@@ -2272,7 +2597,7 @@ pub fn resolve_face_indices(
         let edges: Vec<usize> = edges.into_iter().filter(|e| !skip.contains(e)).collect();
         if kind == LinkKind::Include
             && pieces.is_none()
-            && let Some((face_wires, face_exact)) = include_face_edges(body, &mesh, &edges, plane)
+            && let Some((face_wires, face_exact)) = include_face_edges(body, &mesh, &edges, plane, in_space)
         {
             wires = face_wires;
             exact = face_exact;
@@ -2804,7 +3129,7 @@ pub fn face_link_edges(
     };
     // The face's edges as the link resolves them, so a member is the same edge both ways.
     let mut out = Vec::new();
-    resolve_face_indices(st, &plane, link.kind, &target.name, &indices, &std::collections::BTreeSet::new(), Some(&mut out))?;
+    resolve_face_indices(st, &plane, link.kind, &target.name, &indices, &std::collections::BTreeSet::new(), Some(&mut out), false)?;
     Ok(out)
 }
 
@@ -2957,6 +3282,12 @@ pub(crate) fn refresh_sketch_links_with(
                 }
             }
         };
+        // An Include link that already owns 3D wires was made in 3D space and stays there, wherever
+        // its source goes: reading the kind again from where the source is now would drop the wire,
+        // and every constraint naming it, the moment a joint carries the source onto the sketch
+        // plane (#27440). A link that owns no wire is read as before, so a planar include that
+        // leaves the plane still becomes 3D.
+        let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
         let resolved = if let LinkSource::Text { style, exprs, .. } = &source {
             let outlines = sk.saved_text_source_geometry(&source);
             // A static text's stored source describes its stored curves. Explicit edits generate
@@ -2997,7 +3328,7 @@ pub(crate) fn refresh_sketch_links_with(
                         && matches!(&l.source,LinkSource::Face {body,..} if *body==anchor.target.body)
                 })
                 .ok_or_else(|| lost("exact auto-projected attachment"))
-                .and_then(|anchor| match resolve_anchored_face_omitting(doc, st, plane, l.kind, anchor, &skip) {
+                .and_then(|anchor| match resolve_anchored_face_omitting(doc, st, plane, l.kind, anchor, &skip, in_space) {
                     // The attached face can lose what told it apart while staying the same face: a
                     // cut that removes nothing, its tool touching the face, leaves the kernel unable
                     // to tell the face from the tool's cap on its plane (#6065). It is found again
@@ -3007,20 +3338,20 @@ pub(crate) fn refresh_sketch_links_with(
                         let LinkSource::Face { body, at } = &source else { return Err(error) };
                         let (index, at) = unchanged_face_at_saved_point(st, plane, l, sk, body, *at).ok_or(error)?;
                         warn.push("the outline of the face this sketch sits on was found again at its saved point, with the same edges".into());
-                        resolve_named_face(st, plane, l.kind, body, index, at, &skip)
+                        resolve_named_face(st, plane, l.kind, body, index, at, &skip, in_space)
                     }
                     found => found,
                 })
         } else if let Some((body, index, at)) = named_face {
-            resolve_named_face(st, plane, l.kind, &body, index, at, &skip)
+            resolve_named_face(st, plane, l.kind, &body, index, at, &skip, in_space)
         } else if let Some(edge) = recovered_edge {
             Ok(edge)
         } else if let Some((body, index, at, _)) = &named_edge {
-            resolve_named_edge(st, plane, l.kind, body, *index, *at)
+            resolve_named_edge(st, plane, l.kind, body, *index, *at, in_space)
         } else if let Some((body, index, at)) = named_vertex {
-            resolve_named_vertex(plane, l.kind, &body, index, at)
+            resolve_named_vertex(plane, l.kind, &body, index, at, in_space)
         } else {
-            resolve_omitting(doc, vals, st, plane, l.kind, &source, frame, &skip)
+            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space)
         };
         match resolved {
             Ok(mut r) => {
@@ -3149,7 +3480,7 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
         return None;
     }
     let unchanged = |index: usize, p: Vec3| {
-        let Ok(r) = resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new()) else { return false };
+        let Ok(r) = resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new(), false) else { return false };
         let mut probe = sk.clone();
         let Ok(update) = probe.update_link_detail(&l.id, &r.geom) else { return false };
         let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
@@ -3469,11 +3800,11 @@ fn planar_faces(body: &solidcraft_kernel::Body) -> Option<Vec<Option<Plane>>> {
 fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<Vec<Vec3>> {
     let record = body.record().faces.get(face)?;
     let frame = match &record.surface {
-        solidcore_record::brep::Surface::Plane { origin, u_axis, v_axis } => {
+        solidcraft_kernel::api::record::brep::Surface::Plane { origin, u_axis, v_axis } => {
             let o = Vec3::from(*origin);
             (o, o + Vec3::from(*u_axis), o + Vec3::from(*v_axis))
         }
-        solidcore_record::brep::Surface::PlaneThrough { origin, u_point, v_point } => {
+        solidcraft_kernel::api::record::brep::Surface::PlaneThrough { origin, u_point, v_point } => {
             (Vec3::from(*origin), Vec3::from(*u_point), Vec3::from(*v_point))
         }
         _ => return None,
@@ -3483,7 +3814,7 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     let mut loops = Vec::new();
     let mut work = 0usize;
     for lp in &record.loops {
-        let solidcore_record::brep::Loop::Edges { edges } = lp else { continue };
+        let solidcraft_kernel::api::record::brep::Loop::Edges { edges } = lp else { continue };
         work = work.checked_add(edges.len())?;
         if work > HOLE_MAX_EDGES || edges.is_empty() || edges.len() > HOLE_MAX_LOOP_EDGES {
             return None;
@@ -3497,7 +3828,7 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     // containing loop must be a positive material boundary. This also allows nested holes
     // and islands without relying on producer loop ordering.
     loops.sort_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
-    let containing: Vec<(f64, &[solidcore_record::brep::OrientedEdge])> =
+    let containing: Vec<(f64, &[solidcraft_kernel::api::record::brep::OrientedEdge])> =
         loops.iter().filter(|(_, edges)| loop_contains(edges, u, v)).map(|(area, edges)| (*area, edges.as_slice())).collect();
     let (&(area, edges), enclosing) = containing.split_first()?;
     if area >= 0.0 || enclosing.first().is_none_or(|(outer_area, _)| *outer_area <= 0.0) {
@@ -3509,7 +3840,7 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
         .map(|used| {
             let edge = body.record().edges.get(usize::try_from(used.edge).ok()?)?;
             let [t0, t1] = edge.interval;
-            solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()).ok()?.point(t0.midpoint(t1)).filter(|p| p.is_finite())
+            solidcraft_kernel::services::brep::eval::CurveEval::new(edge.parameters()).ok()?.point(t0.midpoint(t1)).filter(|p| p.is_finite())
         })
         .collect::<Option<Vec<_>>>()
         .filter(|points| !points.is_empty())
@@ -3532,7 +3863,7 @@ fn plane_point(plane: Plane, at: Vec3) -> Option<(f64, f64)> {
 /// Signed area of an ordered B-rep loop, evaluated on its exact pcurve geometry.
 /// Homogeneous rational weights are retained: this does not flatten a rational circle to its
 /// control polygon or consult the display tessellation.
-fn loop_area(edges: &[solidcore_record::brep::OrientedEdge]) -> Option<f64> {
+fn loop_area(edges: &[solidcraft_kernel::api::record::brep::OrientedEdge]) -> Option<f64> {
     let mut work = HOLE_MAX_AREA_WORK;
     let mut area = 0.0;
     for used in edges {
@@ -3547,27 +3878,23 @@ const HOLE_MAX_AREA_WORK: usize = 2_000_000;
 
 /// Area contributions of an edge's exact pcurve over its active parameter interval. Each
 /// polynomial piece of that curve becomes one Bézier, with every rational weight retained.
-fn pcurve_spans(used: &solidcore_record::brep::OrientedEdge, work: &mut usize) -> Option<Vec<f64>> {
-    use solidcraft_geom::bspline::{HPoint, insert_knot, segment};
+fn pcurve_spans(used: &solidcraft_kernel::api::record::brep::OrientedEdge, work: &mut usize) -> Option<Vec<f64>> {
+    use solidcraft_geom::bspline::{HPoint, insert_to_multiplicity, segment};
     let [t0, t1] = used.pcurve.interval()?;
     let (knots, control) = match &used.pcurve {
-        solidcore_record::brep::Curve2::Spline { knots, points } => {
+        solidcraft_kernel::api::record::brep::Curve2::Spline { knots, points } => {
             (knots.as_slice(), points.iter().map(|p| HPoint::weighted(Vec3::new(p[0], p[1], 0.0), 1.0)).collect::<Vec<_>>())
         }
-        solidcore_record::brep::Curve2::RationalSpline { knots, homogeneous } => {
+        solidcraft_kernel::api::record::brep::Curve2::RationalSpline { knots, homogeneous } => {
             (knots.as_slice(), homogeneous.iter().map(|p| HPoint { x: p[0], y: p[1], z: 0.0, w: p[2] }).collect::<Vec<_>>())
         }
     };
     let degree = knots.len().checked_sub(control.len() + 1)?;
     *work = work.checked_sub(control.len().checked_mul(knots.len())?.checked_mul(degree + 1)?)?;
-    let (mut k, mut c) = segment(degree, knots, &control, t0, t1).ok()?;
+    let (k, c) = segment(degree, knots, &control, t0, t1).ok()?;
     let mut interior: Vec<f64> = k.iter().copied().filter(|t| *t > t0 && *t < t1).collect();
     interior.dedup();
-    for t in interior {
-        while k.iter().filter(|q| **q == t).count() < degree {
-            (k, c) = insert_knot(degree, &k, &c, t).ok()?;
-        }
-    }
+    let (k, c) = insert_to_multiplicity(degree, &k, &c, &interior, degree).ok()?;
     let mut spans = Vec::new();
     for i in degree..c.len() {
         let (a, b) = (*k.get(i)?, *k.get(i + 1)?);
@@ -3649,7 +3976,7 @@ fn rational_area(control: &[solidcraft_geom::bspline::HPoint]) -> Option<f64> {
 
 /// Exact B-rep pcurve crossing containment. This follows the kernel's isoparametric face clipping:
 /// samples only bracket crossings; bisection then solves each one on the pcurve itself.
-fn loop_contains(edges: &[solidcore_record::brep::OrientedEdge], u: f64, v: f64) -> bool {
+fn loop_contains(edges: &[solidcraft_kernel::api::record::brep::OrientedEdge], u: f64, v: f64) -> bool {
     let mut cuts = Vec::new();
     for used in edges {
         let Some([t0, t1]) = used.pcurve.interval() else { return false };
@@ -3692,10 +4019,11 @@ fn loop_contains(edges: &[solidcore_record::brep::OrientedEdge], u: f64, v: f64)
 
 /// At least 64 levels of each exact record interval, with internal spline knots included. Limited
 /// by solidcore-record's bounded knot and control-point counts.
-fn pcurve_levels(curve: &solidcore_record::brep::Curve2, lo: f64, hi: f64) -> Vec<f64> {
+fn pcurve_levels(curve: &solidcraft_kernel::api::record::brep::Curve2, lo: f64, hi: f64) -> Vec<f64> {
     const LEVELS: usize = 64;
     let knots = match curve {
-        solidcore_record::brep::Curve2::Spline { knots, .. } | solidcore_record::brep::Curve2::RationalSpline { knots, .. } => knots.as_slice(),
+        solidcraft_kernel::api::record::brep::Curve2::Spline { knots, .. }
+        | solidcraft_kernel::api::record::brep::Curve2::RationalSpline { knots, .. } => knots.as_slice(),
     };
     let mut out: Vec<_> = (0..=LEVELS).map(|i| lo + (hi - lo) * i as f64 / LEVELS as f64).collect();
     out.extend(knots.iter().copied().filter(|t| *t > lo && *t < hi));
@@ -4126,8 +4454,8 @@ fn exact_silhouette(body: &crate::ModelBody, plane: &Plane) -> Option<Vec<LinkGe
 /// degree 1 one way with two rows of controls, each control of the second row its partner of the
 /// first moved by one vector parallel to `n` (with the same weight). Seen along `n`, such a face
 /// is edge-on everywhere and shows only its edges.
-fn extruded_along(rec: &solidcore_record::brep::Brep, f: usize, n: Vec3) -> bool {
-    use solidcore_record::brep::Surface;
+fn extruded_along(rec: &solidcraft_kernel::api::record::brep::Brep, f: usize, n: Vec3) -> bool {
+    use solidcraft_kernel::api::record::brep::Surface;
     let Some(face) = rec.faces.get(f) else { return false };
     // Each control as a point and its weight, by rows along u.
     let (u_knots, v_knots, rows): (&[f64], &[f64], Vec<Vec<(Vec3, f64)>>) = match &face.surface {
@@ -5560,7 +5888,7 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut V
 #[cfg(test)]
 mod exact_loop_tests {
     use super::*;
-    use solidcore_record::brep::Curve2;
+    use solidcraft_kernel::api::record::brep::Curve2;
 
     /// A line 1.5e-3 mm long whose ends are each 4e-3 mm off their vertices (tolerance 1e-2 mm):
     /// every end is within the tolerance of both vertices, and each vertex still takes its own
@@ -5653,7 +5981,7 @@ mod exact_loop_tests {
         let mut state = crate::ModelState::default();
         state.bodies.push(model);
         let plane = Plane { origin: Vec3::new(0., 0., 10.), ..Plane::XY };
-        let resolved = resolve_face_indices(&state, &plane, LinkKind::Project, "B", &[top as usize], &Default::default(), None).unwrap();
+        let resolved = resolve_face_indices(&state, &plane, LinkKind::Project, "B", &[top as usize], &Default::default(), None, false).unwrap();
         let ends: Vec<Vec2> = resolved
             .geom
             .iter()
@@ -5672,7 +6000,7 @@ mod exact_loop_tests {
     #[test]
     fn a_full_rational_circle_has_an_exact_signed_area() {
         let c = std::f64::consts::FRAC_1_SQRT_2;
-        let edge = solidcore_record::brep::OrientedEdge {
+        let edge = solidcraft_kernel::api::record::brep::OrientedEdge {
             edge: 0,
             forward: true,
             pcurve: Curve2::RationalSpline {
@@ -5936,9 +6264,9 @@ mod projection_cache_tests {
             for (plane, kind, src) in &link_queries {
                 out.push(resolve_omitting(&doc, &vals, st, plane, *kind, src, None, &empty_skip).unwrap());
             }
-            out.push(resolve_named_edge(st, &Plane::XY, LinkKind::Project, "Body1", named_edge_idx, edge_at).unwrap());
-            out.push(resolve_named_face(st, &Plane::XY, LinkKind::Project, "Body1", top_face, face_at, &empty_skip).unwrap());
-            out.push(resolve_named_face(st, &Plane::XY, LinkKind::Project, "Body1", top_face, face_at, &omitted_one).unwrap());
+            out.push(resolve_named_edge(st, &Plane::XY, LinkKind::Project, "Body1", named_edge_idx, edge_at, false).unwrap());
+            out.push(resolve_named_face(st, &Plane::XY, LinkKind::Project, "Body1", top_face, face_at, &empty_skip, false).unwrap());
+            out.push(resolve_named_face(st, &Plane::XY, LinkKind::Project, "Body1", top_face, face_at, &omitted_one, false).unwrap());
             out.push(resolve_anchored_face(&doc, st, &picked, LinkKind::Project, &anchor).unwrap());
             out
         };
@@ -6012,9 +6340,9 @@ mod projection_cache_tests {
             (
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Edge { body: "Body1".into(), at: edge_at }).unwrap(),
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Face { body: "Body1".into(), at: face_at }).unwrap(),
-                resolve_named_edge(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_edge, edge_at).unwrap(),
-                resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip).unwrap(),
-                resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None).unwrap(),
+                resolve_named_edge(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_edge, edge_at, false).unwrap(),
+                resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip, false).unwrap(),
+                resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None, false).unwrap(),
             )
         });
         assert_eq!((inv_hits, inv_misses), (0, 5), "upstream body change must invalidate all 5 cached entries");
@@ -6046,9 +6374,9 @@ mod projection_cache_tests {
             (
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Edge { body: "Body1".into(), at: edge_at }).unwrap(),
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Face { body: "Body1".into(), at: face_at }).unwrap(),
-                resolve_named_edge(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_edge, edge_at).unwrap(),
-                resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip).unwrap(),
-                resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None).unwrap(),
+                resolve_named_edge(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_edge, edge_at, false).unwrap(),
+                resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip, false).unwrap(),
+                resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None, false).unwrap(),
                 resolve_anchored_face(&doc, &updated, &picked, LinkKind::Project, &anchor).unwrap(),
             )
         });
@@ -6110,5 +6438,118 @@ mod projection_cache_tests {
         assert_resolved_bit_identical(&first.0, &second.0);
         assert_resolved_bit_identical(&first.1, &second.1);
         assert!(body.body.outline_prepared().is_some());
+    }
+
+    #[test]
+    fn projection_cache_uses_weak_body_keys_and_enforces_byte_budget() {
+        // 1. Entries in global `CACHE` must hit while the model lives and drop the body cleanly
+        //    once its owning `Model` is dropped (no strong `Body` retained in `CACHE`).
+        let forms = {
+            let mut doc = Document::new("weak projection key");
+            doc.add_feature(box_feature(Vec3::ZERO, "10", "10", "10"), Some("Block")).unwrap();
+            let mut model = crate::Model::new();
+            model.evaluate(&doc);
+            let state = model.state();
+            let body = state.body("Body1").unwrap();
+            let forms = body.body.kernel_forms();
+            let vals = BTreeMap::new();
+            let src = LinkSource::Edge { body: "Body1".into(), at: Vec3::new(5.0, 0.0, 10.0) };
+            let (_, hits1, misses1) = cache_test_hooks::counted(|| resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &src).unwrap());
+            assert_eq!((hits1, misses1), (0, 1));
+            let (_, hits2, misses2) = cache_test_hooks::counted(|| resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &src).unwrap());
+            assert_eq!((hits2, misses2), (1, 0));
+            assert!(!forms.gone(), "body is still owned by live Model");
+            forms
+        };
+        assert!(forms.gone(), "project::CACHE must not hold dead bodies alive after their Model drops");
+
+        // 2. Standalone `ProjectionCache` enforces its byte cap and prunes dead entries before
+        //    evicting live ones.
+        let mut doc = Document::new("projection byte budget");
+        doc.add_feature(box_feature(Vec3::ZERO, "10", "10", "10"), Some("LiveBlock")).unwrap();
+        let mut live_model = crate::Model::new();
+        live_model.evaluate(&doc);
+        let live_state = live_model.state();
+        let live_body = live_state.body("Body1").unwrap();
+
+        let make_resolved = |wire_pts: usize, tag: f64| Resolved {
+            geom: vec![LinkGeom::Line(Vec2::ZERO, Vec2::new(tag, 0.0))],
+            wires: vec![vec![Vec3::new(tag, 0.0, 0.0); wire_pts]],
+            exact: Vec::new(),
+            source: LinkSource::Body { body: "Body1".into() },
+            moved: false,
+            face_index: None,
+            edge_index: None,
+            vertex_index: None,
+            edge_names: Vec::new(),
+        };
+
+        let sample = make_resolved(128, 1.0);
+        let one_entry_bytes = resolved_bytes(&sample) + std::mem::size_of::<CacheNode>();
+        let budget = one_entry_bytes * 2 + one_entry_bytes / 2;
+        let mut cache = ProjectionCache::with_limits(16, budget);
+        let plane = plane_bits(&Plane::XY);
+
+        // Insert a dead-body entry first; dropping its owning model makes it eligible for pruning.
+        {
+            let mut dead_doc = Document::new("dead projection entry");
+            dead_doc.add_feature(box_feature(Vec3::ZERO, "8", "8", "8"), Some("DeadBlock")).unwrap();
+            let mut dead_model = crate::Model::new();
+            dead_model.evaluate(&dead_doc);
+            let dead_state = dead_model.state();
+            let dead_body = dead_state.body("Body1").unwrap();
+            let lookup = CacheLookup { plane, kind: CacheKind::Project, in_space: false, first: dead_body, second: None, query: CacheQueryRef::Body };
+            cache.insert(&lookup, make_resolved(128, 0.0));
+            assert_eq!(cache.live, 1);
+        }
+
+        // Insert two live entries: dead entry is pruned so both live entries fit within budget.
+        let lookup_a = CacheLookup {
+            plane,
+            kind: CacheKind::Project,
+            in_space: false,
+            first: live_body,
+            second: None,
+            query: CacheQueryRef::Edge { at: vec3_bits(Vec3::X) },
+        };
+        let lookup_b = CacheLookup {
+            plane,
+            kind: CacheKind::Project,
+            in_space: false,
+            first: live_body,
+            second: None,
+            query: CacheQueryRef::Edge { at: vec3_bits(Vec3::Y) },
+        };
+        let lookup_c = CacheLookup {
+            plane,
+            kind: CacheKind::Project,
+            in_space: false,
+            first: live_body,
+            second: None,
+            query: CacheQueryRef::Edge { at: vec3_bits(Vec3::Z) },
+        };
+
+        cache.insert(&lookup_a, make_resolved(128, 1.0));
+        cache.insert(&lookup_b, make_resolved(128, 2.0));
+        assert_eq!(cache.live, 2, "dead entry should be pruned so both live entries remain cached");
+        assert!(cache.bytes <= cache.max_bytes);
+        assert!(cache.get(&lookup_a).is_some());
+        assert!(cache.get(&lookup_b).is_some());
+
+        // Inserting a third live entry exceeds the 2.5-entry byte budget and evicts LRU (`lookup_a`).
+        cache.insert(&lookup_c, make_resolved(128, 3.0));
+        assert!(cache.bytes <= cache.max_bytes, "cache bytes {} must not exceed budget {}", cache.bytes, cache.max_bytes);
+        assert!(cache.get(&lookup_a).is_none(), "LRU entry must be evicted when byte budget is exceeded");
+        assert!(cache.get(&lookup_b).is_some());
+        assert!(cache.get(&lookup_c).is_some());
+
+        // Oversized entry larger than the entire budget is skipped without evicting live entries.
+        let lookup_huge =
+            CacheLookup { plane, kind: CacheKind::Project, in_space: false, first: live_body, second: None, query: CacheQueryRef::Body };
+        cache.insert(&lookup_huge, make_resolved(4096, 9.0));
+        assert!(cache.bytes <= cache.max_bytes);
+        assert!(cache.get(&lookup_huge).is_none());
+        assert!(cache.get(&lookup_b).is_some());
+        assert!(cache.get(&lookup_c).is_some());
     }
 }

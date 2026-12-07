@@ -1154,6 +1154,46 @@ fn a_cone_point_whose_apex_vertex_is_a_little_off_its_apex_reads_closed() {
     }
 }
 
+/// A drill point (NIST `nist_ftc_10_asme1_ap242-e2.stp` #1825: radius 0.61475 at its frame's
+/// origin, half angle 1.0297442575, its apex at height −0.61475 / tan of it), its rim closed by a
+/// disk and its seam a line from the rim to the apex vertex. The file writes that vertex to ten
+/// decimals, 6.8e-11 mm past the apex (a radius of −1.1e-10 there); the same point written a
+/// hair short of the apex is checked too. The face's box ended where the vertex projects, so its
+/// form's end row was a circle of that radius, not the apex point: SMLib's check refused the cone
+/// (Bad Cone Radius and Bad Cone Pole past it, Surf Pole Approximation short of it). The form
+/// now ends on the apex, a point, and the drill point reads valid.
+#[test]
+fn a_drill_point_whose_apex_vertex_is_written_a_rounding_off_its_apex_reads_valid() {
+    let (r, angle, origin_y) = (0.61475, 1.0297442575f64, 14.6306209345);
+    let apex = origin_y - r / det::tan(angle);
+    for apex_y in [14.2612418679, 14.2612418682] {
+        let mut w = W::default();
+        let (p, top) = ([58.3294999996, 15.0000000007, -20.0], [57.1, apex_y, -20.0]);
+        let (v, tip) = (w.vertex(p), w.vertex(top));
+        let k = w.circle([57.1, p[1], -20.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], p[0] - 57.1);
+        let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
+        let seam = w.line_edge((v, p), (tip, top), true, len3(sub3(top, p)));
+        // The cone widens up +y from its apex to the rim at y = 15.
+        let a = w.axis([57.1, origin_y, -20.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let cone = w.add(format!("CONICAL_SURFACE('',#{a},{},{})", real(r), real(angle)));
+        let uses = [w.oe(rim, true), w.oe(seam, true), w.oe(seam, false)];
+        let outer = w.bound(&uses, true, true);
+        let side = w.face(&[outer], cone, true);
+        let o = w.oe(rim, false);
+        let disk_bound = w.bound(&[o], true, true);
+        let plane = w.plane([57.1, p[1], -20.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let disk = w.face(&[disk_bound], plane, false);
+        let shell = closed_shell(&mut w, &[side, disk]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('drill point',#{shell})"));
+        let s = one_solid(&w.file_with_uncertainty(&[solid], 0.005));
+        assert_eq!(counts(&s.brep), [2, 1, 2, 2, 2], "apex vertex at y = {apex_y}");
+        faces_away(&s.brep, 0, |q| [57.1, q[1].clamp(14.5, 14.9), -20.0]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "apex vertex at y = {apex_y} (apex {apex}): {report}");
+    }
+}
+
 /// A tube (radius 5 outside, 3 inside, from z = 0 to 4) whose cylinders carry no seam edges:
 /// each side is bounded by two circles whose vertices sit at different angles.
 #[test]
@@ -1264,6 +1304,81 @@ fn a_dome_whose_rim_runs_through_both_poles_of_its_sphere() {
         let mass = body.mass_properties(1e-6).unwrap();
         assert!((mass.volume - volume).abs() < 1e-3, "axis {axis:?}: {mass:?}, {volume} expected");
         assert!((mass.area - area).abs() < 1e-3, "axis {axis:?}: {mass:?}, {area} expected");
+    }
+}
+
+/// A ball octant of radius 5: one spherical triangle (a quarter of the equator and two meridians
+/// meeting at a vertex on the north pole) and three planar quarter disks, the sphere's frame
+/// turned 15° from the first meridian, so the triangle's u range on the sphere's form does not
+/// start on a quarter line. The pole vertex is moved `hair` off the pole, away from the triangle
+/// (at 2 rad from the first meridian), well inside its tolerance, as a file's rounding leaves it.
+/// At a pole every u is the same point: the vertex's foot on the sphere there is at the u of the
+/// direction it is off the pole, outside the triangle's u range, where the face cannot classify
+/// it. Its trims end on the triangle, at the two corners of its range on the pole side. The full
+/// check refused the body as read (Face test 12, "Every Face->Vertex must classify back to the
+/// face") for any hair from 1e-11 up; the vertex's point on the face is now its edge use's own
+/// trim end.
+#[test]
+fn a_vertex_a_hair_off_its_spheres_pole_classifies_on_its_face() {
+    let r = 5.0_f64;
+    let cross = |a: V, b: V| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let (c, z, u0) = ([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let u1 = cross(z, u0);
+    let at = |d: V| [c[0] + r * d[0], c[1] + r * d[1], c[2] + r * d[2]];
+    let (e0, e1, pole) = (at(u0), at(u1), at(z));
+    let skew = 15.0_f64.to_radians();
+    let xs: V = std::array::from_fn(|i| u0[i] * det::cos(skew) - u1[i] * det::sin(skew));
+    let mut w = W::default();
+    let (vc, v0, v1, vp) = (w.vertex(c), w.vertex(e0), w.vertex(e1), w.vertex(pole));
+    let l0 = w.line_edge((vc, c), (v0, e0), true, r);
+    let l1 = w.line_edge((vc, c), (v1, e1), true, r);
+    let lz = w.line_edge((vc, c), (vp, pole), true, r);
+    let eq = w.circle(c, z, u0, r);
+    let a = w.add(format!("EDGE_CURVE('',#{v0},#{v1},#{eq},.T.)"));
+    let m0c = w.circle(c, cross(u0, z), u0, r);
+    let m0 = w.add(format!("EDGE_CURVE('',#{v0},#{vp},#{m0c},.T.)"));
+    let m1c = w.circle(c, cross(u1, z), u1, r);
+    let m1 = w.add(format!("EDGE_CURVE('',#{v1},#{vp},#{m1c},.T.)"));
+    let sa = w.axis(c, z, xs);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{sa},{})", real(r)));
+    let uses = [w.oe(a, true), w.oe(m1, true), w.oe(m0, false)];
+    let bx = w.bound(&uses, true, true);
+    let triangle = w.face(&[bx], sphere, true);
+    let p = w.plane(c, neg(z), u0);
+    let uses = [w.oe(l1, true), w.oe(a, false), w.oe(l0, false)];
+    let bx = w.bound(&uses, true, true);
+    let base = w.face(&[bx], p, true);
+    let p = w.plane(c, neg(u1), u0);
+    let uses = [w.oe(l0, true), w.oe(m0, true), w.oe(lz, false)];
+    let bx = w.bound(&uses, true, true);
+    let side0 = w.face(&[bx], p, true);
+    let p = w.plane(c, neg(u0), u1);
+    let uses = [w.oe(lz, true), w.oe(m1, false), w.oe(l1, false)];
+    let bx = w.bound(&uses, true, true);
+    let side1 = w.face(&[bx], p, true);
+    let shell = closed_shell(&mut w, &[triangle, base, side0, side1]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('octant',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(counts(&s.brep), [2, 1, 4, 6, 4]);
+    let at_pole = s.brep.vertices.iter().position(|v| len3(sub3(v.point, pole)) < 1e-9).unwrap();
+    let away: V = std::array::from_fn(|i| det::cos(2.0) * u0[i] + det::sin(2.0) * u1[i]);
+    for hair in [1e-11, 1e-9, 1e-8] {
+        let mut rec = s.brep.clone();
+        rec.vertices[at_pole].point = std::array::from_fn(|i| pole[i] + hair * away[i]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&rec, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "hair {hair:e}: {}", report.text);
+    }
+    // Moved past its tolerance (from 1.5 times it up), the vertex is off its edges' ends: the
+    // pointer check refuses the body (Brep test 61, the edges' geometry) before the face tests
+    // run, and the trim end is not taken for the vertex, which is not within its tolerance there.
+    for times in [1.5, 1000.0] {
+        let far = times * s.brep.vertices[at_pole].tolerance;
+        let mut rec = s.brep.clone();
+        rec.vertices[at_pole].point = std::array::from_fn(|i| pole[i] + far * away[i]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&rec, true).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(!report.is_valid() && report.text.lines().any(|l| l.contains("SmBrep::Test #61")), "{far:e} off the pole: {}", report.text);
     }
 }
 
@@ -7324,6 +7439,12 @@ fn a_finer_read_holds_only_while_no_edge_gap_reaches_the_shortest_edge() {
 /// the corner at (10, 0, 0) written `gap` above where its three edges' LINEs and the bottom's
 /// PLANE put it.
 fn hair_step_with_a_corner_off(step: f64, gap: f64, uncertainty: f64) -> p21::Exchange {
+    hair_step(step, gap, 0.0, uncertainty)
+}
+
+/// [`hair_step_with_a_corner_off`], its bottom PLANE written `lift` above the four LINEs and
+/// vertices that bound it, as [`cube_with_its_top_plane_lifted`] lifts its top.
+fn hair_step(step: f64, gap: f64, lift: f64, uncertainty: f64) -> p21::Exchange {
     let h = 10.0 + step;
     let corners: [V; 12] = [
         [0.0, 0.0, 0.0],
@@ -7346,7 +7467,7 @@ fn hair_step_with_a_corner_off(step: f64, gap: f64, uncertainty: f64) -> p21::Ex
     let vertices: Vec<u64> = corners.iter().enumerate().map(|(i, &p)| w.vertex(if i == 1 { [p[0], p[1], gap] } else { p })).collect();
     let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
     let mut faces = Vec::new();
-    for cycle in cycles {
+    for (f, cycle) in cycles.into_iter().enumerate() {
         let mut oes = Vec::new();
         for (k, &a) in cycle.iter().enumerate() {
             let z = cycle[(k + 1) % cycle.len()];
@@ -7358,7 +7479,8 @@ fn hair_step_with_a_corner_off(step: f64, gap: f64, uncertainty: f64) -> p21::Ex
         let x = sub3(q, p);
         let normal = crate::geom::cross(x, sub3(r, q));
         let bound = w.bound(&oes, true, true);
-        let plane = w.plane(p, normal, x);
+        let origin = if f == 0 { [p[0], p[1], p[2] + lift] } else { p };
+        let plane = w.plane(origin, normal, x);
         faces.push(w.face(&[bound], plane, true));
     }
     let shell = closed_shell(&mut w, &faces);
@@ -7392,6 +7514,42 @@ fn a_vertex_gap_the_stated_tolerance_covers_stays_covered_when_read_finer() {
     for (gap, uncertainty) in [(2.6e-4, 1e-3), (1.3e-4, 5e-4)] {
         assert!(!check(gap, uncertainty).is_valid(), "{gap} {uncertainty}");
     }
+}
+
+/// Issue #6591: a solid read finer for its short edges goes back to the tolerance its file
+/// states only where that read takes in every edge's gap. The hair step's riser is 3e-4 mm in a
+/// file stating 1e-3 mm, read at 7.5e-5 mm; its bottom PLANE lies `lift` above its four edges,
+/// which hold three times that (`SURFACE_GAP_MARGIN`) in either read, at least the riser. At a
+/// lift of 2e-4 mm (6e-4 mm, under the stated 1e-3 mm) the stated read takes those gaps in, and
+/// is kept (#18848). At 4e-4 mm (1.2e-3 mm) the stated read holds them as wide as the finer one
+/// does and would only lose the riser, so the finer read stays, and the kernel's check passes it.
+#[test]
+fn a_finer_read_is_given_up_only_for_a_stated_read_that_takes_in_every_gap() {
+    let read = |lift: f64| one_solid(&hair_step(3e-4, 0.0, lift, 1e-3));
+    let s = read(2e-4);
+    assert!(s.notes.iter().any(|n| n.ends_with("so it is read as stated")), "{:?}", s.notes);
+    let s = read(4e-4);
+    // Trusted, so the kernel's healer leaves the tolerances as the reader made them.
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(s.notes.iter().any(|n| n.ends_with("read at 7.500e-5 mm")), "{:?}\n{report}", s.notes);
+    assert!(report.is_valid(), "{report}");
+}
+
+/// Issue #27097: where the stated read takes in every edge's gap, a finer read that an edge's own
+/// gap would undo is not tried. The hair step's riser is 3e-4 mm in a file stating 1e-3 mm; its
+/// bottom PLANE lies 3.2e-4 mm above its four edges, which the stated read holds at the stated
+/// 1e-3 mm (three times the lift, 9.6e-4 mm, is under it). Their LINEs lie 3.2e-4 mm off that
+/// PLANE, more than the riser, so no finer read could hold them under it: the stated read stays,
+/// with the finer one at 7.5e-5 mm skipped.
+#[test]
+fn a_finer_read_an_edge_gap_undoes_is_skipped_where_the_stated_read_takes_in_every_gap() {
+    let s = one_solid(&hair_step(3e-4, 0.0, 3.2e-4, 1e-3));
+    assert!(
+        s.notes.iter().any(|n| n.contains("skipping the finer read at 7.500e-5 mm because an edge lies 3.200e-4 mm off its face")),
+        "{:?}",
+        s.notes
+    );
 }
 
 /// A 10 mm cube as a file stating `uncertainty`, its top face's PLANE written `lift` above the
@@ -8217,8 +8375,12 @@ fn spline_lid_block(poles: usize) -> p21::Exchange {
 }
 
 fn spline_lid_block_with_orientation(poles: usize, outward: bool) -> p21::Exchange {
+    spline_lid_block_with_top(poles, outward, &|x| 10.0 + det::sin(x / 40.0))
+}
+
+/// [`spline_lid_block_with_orientation`] with the lid's control points at heights `top(x)`.
+fn spline_lid_block_with_top(poles: usize, outward: bool, top: &dyn Fn(f64) -> f64) -> p21::Exchange {
     let mut w = W::default();
-    let top = |x: f64| 10.0 + det::sin(x / 40.0);
     let length = (poles - 1) as f64;
     let corners: [V; 4] = [[0.0, 0.0, 0.0], [length, 0.0, 0.0], [length, 10.0, 0.0], [0.0, 10.0, 0.0]];
     let lids: [V; 4] = [[0.0, 0.0, top(0.0)], [length, 0.0, top(length)], [length, 10.0, top(length)], [0.0, 10.0, top(0.0)]];
@@ -8310,6 +8472,92 @@ fn a_solid_is_turned_outward_only_within_a_work_budget() {
             solid.notes
         );
     }
+}
+
+/// #24948: a solid without voids that the file writes consistently is kept facing as written on a
+/// quadrature estimate of its volume when that agrees with the file; only an estimate that
+/// disagrees (or is near 0) asks for the certified sign, and only a certified negative sign turns
+/// it. The estimate of the 10 x 20 x 30 cube is its 6000 mm³, negated with its faces turned. The
+/// outward spline-lid block's certified sign runs out of its work budget (on a coil or a twisted
+/// fluted rod that took some 0.5 s per solid and still kept the file's sides); its estimate keeps
+/// it facing out with no enclosure. The inward one is still certified, and turned only within the
+/// budget (`a_solid_is_turned_outward_only_within_a_work_budget`).
+#[test]
+fn a_consistent_solid_facing_out_is_kept_on_its_volume_estimate() {
+    let s = one_solid(&cube(BoxStyle::default()));
+    let (volume, flux) = crate::kernel::shell_volume_estimate(&s.brep, 0).unwrap();
+    assert!((volume - 6000.0).abs() < 1e-6 * 6000.0, "{volume}");
+    assert!(flux >= volume, "{flux} {volume}");
+    assert_eq!(crate::kernel::solid_faces_out(&s.brep, 0), Ok(true));
+
+    let mut turned = s.brep.clone();
+    let Shell::Faces { faces, .. } = &mut turned.shells[0] else { panic!("expected a closed shell of faces") };
+    for side in faces {
+        side.forward = !side.forward;
+    }
+    let (volume, _) = crate::kernel::shell_volume_estimate(&turned, 0).unwrap();
+    assert!((volume + 6000.0).abs() < 1e-6 * 6000.0, "{volume}");
+    assert_eq!(crate::kernel::solid_faces_out(&turned, 0), Ok(false), "a cube facing in is proved to");
+
+    let lid = one_solid(&spline_lid_block_with_orientation(3_500, true));
+    let Shell::Faces { faces, .. } = &lid.brep.shells[0] else { panic!("expected a closed shell of faces") };
+    assert!(faces.iter().all(|face| face.forward));
+    // its starting cells alone pass the budget
+    assert!(crate::kernel::shell_volume_positive_within_budget(&lid.brep, 0).is_err());
+    let (volume, flux) = crate::kernel::shell_volume_estimate(&lid.brep, 0).unwrap();
+    assert!(volume > flux / 16.0, "{volume} {flux}");
+    assert_eq!(crate::kernel::solid_faces_out(&lid.brep, 0), Ok(true));
+}
+
+/// #24948 with #21738: a solid the file writes inside out (a cube given through an
+/// ORIENTED_CLOSED_SHELL `.F.`, and the curved spline-lid block written facing in) is still read
+/// facing out. Its sides as written have a negative volume estimate, so the estimate never keeps
+/// them; the certified check proves them inward and they are turned.
+#[test]
+fn an_inside_out_solid_is_still_turned_with_the_volume_estimate_first() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [10.0, 20.0, 30.0], BoxStyle::default(), &mut |_, _| Vec::new());
+    let shell = closed_shell(&mut w, &faces);
+    let oriented = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"));
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cube',#{oriented})"));
+    let cube = one_solid(&w.file(&[solid]));
+    let lid = one_solid(&spline_lid_block_with_orientation(1_000, false));
+    for (name, s) in [("cube", cube), ("spline lid", lid)] {
+        assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{name}: {:?}", s.notes);
+        let (volume, flux) = crate::kernel::shell_volume_estimate(&s.brep, 0).unwrap();
+        assert!(volume > flux / 16.0, "{name} read: {volume} {flux}");
+        // its sides as the file wrote them
+        let mut written = s.brep.clone();
+        let Shell::Faces { faces, .. } = &mut written.shells[0] else { panic!("expected a closed shell of faces") };
+        for side in faces {
+            side.forward = !side.forward;
+        }
+        let (volume, flux) = crate::kernel::shell_volume_estimate(&written, 0).unwrap();
+        assert!(volume < -flux / 16.0, "{name} as written: {volume} {flux}");
+        assert_eq!(crate::kernel::solid_faces_out(&written, 0), Ok(false), "{name}");
+    }
+}
+
+/// #24948: the volume estimate is resolved to the knot spans a pcurve crosses, so a narrow
+/// feature of a spline face between two of a fixed number of samples is not missed. The lid of
+/// this 999 x 10 x 10 block, written facing in, has two of its 1,000 control points 4,000 mm up
+/// (a spike some 2 mm wide near x = 983): 99,900 mm³ of block and 80,000 of spike (each interior
+/// cubic basis integrates to 1 mm). The estimate of the sides as written is within 1% of
+/// -179,900 mm³, so it never keeps them: the shell goes to the certified check.
+#[test]
+fn the_volume_estimate_sees_a_narrow_spike_on_a_spline_face() {
+    let spike = |x: f64| if (982.5..984.5).contains(&x) { 4_010.0 } else { 10.0 };
+    let s = one_solid(&spline_lid_block_with_top(1_000, false, &spike));
+    let mut written = s.brep.clone();
+    if s.notes.iter().any(|n| n.contains("turned outward")) {
+        let Shell::Faces { faces, .. } = &mut written.shells[0] else { panic!("expected a closed shell of faces") };
+        for side in faces {
+            side.forward = !side.forward;
+        }
+    }
+    let (volume, flux) = crate::kernel::shell_volume_estimate(&written, 0).unwrap();
+    assert!((volume + 179_900.0).abs() < 0.01 * 179_900.0, "{volume} {flux}");
+    assert_ne!(crate::kernel::solid_faces_out(&written, 0), Ok(true));
 }
 
 /// A 40 × 30 × 10 mm block with a pocket `depth` deep over x 10..30, y 10..20, its corners
@@ -8513,4 +8761,79 @@ fn a_round_pocket_whose_wall_the_file_leaves_out_gets_it_back() {
         assert!((volume - expected).abs() <= 1e-6 * expected, "{depth}: {volume} for {expected}");
         assert!(check.is_valid(), "{depth}: {check}");
     }
+}
+
+/// Control lines whose reversal has equal-length steps (`[A, B, A, A]`) or a multi-point zigzag
+/// within `tol` are straightened by the chord-straightening pass within `tol`, while keeping every
+/// point within `tol` of the original control net and clearing non-monotonicity checks.
+#[test]
+fn an_equal_length_foldback_and_zigzag_in_control_net_are_unfolded() {
+    use solidcore::math::Point3;
+    use solidcore::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
+
+    let tol = 1e-3;
+    let check_case = |row: Vec<[f64; 3]>| {
+        let straight = vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [2.0, 2.0, 0.0], [3.0, 2.0, 0.0], [4.0, 2.0, 0.0], [5.0, 2.0, 0.0]];
+        let net = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0],
+            points: vec![straight, row.clone()],
+        };
+        let (unfolded, moved) = unfolded_surface(&net, tol).expect("foldback within tolerance");
+        assert!(moved >= 1);
+        let BSurface::Spline { points, .. } = &unfolded else { panic!("a spline") };
+        for (p, orig) in points[1].iter().zip(&row) {
+            let d = (det::powi(p[0] - orig[0], 2) + det::powi(p[1] - orig[1], 2) + det::powi(p[2] - orig[2], 2)).sqrt();
+            assert!(d <= tol + 1e-12, "point moved {d} > {tol}");
+        }
+        let flat: Vec<Point3> = points.iter().flatten().map(|p| Point3::new(p[0], p[1], p[2])).collect();
+        assert!(!grid_has_non_monotonic_points_to_rounding(&flat, 6, false, false).unwrap());
+        assert!(unfolded_surface(&unfolded, tol).is_none());
+    };
+
+    // Equal-length out-and-back foldback (`x = 2.0 -> 2.0005 -> 2.0 -> 2.0`).
+    check_case(vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0005, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0]]);
+
+    // Multi-point zigzag whose returning step exceeds the prior step, all within `tol`.
+    check_case(vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0004, 0.0, 0.0], [1.9997, 0.0, 0.0], [2.0005, 0.0, 0.0], [5.0, 0.0, 0.0]]);
+
+    // An equal-length out-and-back exceeding `tol` is left untouched.
+    let far_net = BSurface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0],
+        points: vec![
+            vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [2.0, 2.0, 0.0], [3.0, 2.0, 0.0], [4.0, 2.0, 0.0], [5.0, 2.0, 0.0]],
+            vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.002, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        ],
+    };
+    assert!(unfolded_surface(&far_net, tol).is_none());
+
+    // Overflowing homogeneous rehomogenization (`q * w_h -> inf`) must be rejected.
+    let overflow_knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let w_big = 8.988e307;
+    let overflow_curve = BCurve::RationalSpline {
+        knots: overflow_knots.clone(),
+        homogeneous: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0, 1.0],
+            [2.0004, 0.0, 0.0, 1.0],
+            [1.9997 * w_big, 0.0, 0.0, w_big],
+            [2.0005, 0.0, 0.0, 1.0],
+            [5.0, 0.0, 0.0, 1.0],
+        ],
+    };
+    if let Some((BCurve::RationalSpline { homogeneous, .. }, _)) = unfolded_curve(&overflow_curve, tol) {
+        assert!(homogeneous.iter().flatten().all(|v| v.is_finite()), "produced non-finite pole: {homogeneous:?}");
+    }
+
+    // Long unfixable polygon stays bounded and returns cleanly.
+    let n = 2_000usize;
+    let long_pts: Vec<[f64; 3]> = (0..n).map(|i| [i as f64 + if i % 2 == 1 { -0.5 } else { 0.0 }, 0.0, 0.0]).collect();
+    let mut long_knots = vec![0.0, 0.0, 0.0, 0.0];
+    for i in 1..=(n - 4) {
+        long_knots.push(i as f64 / (n - 3) as f64);
+    }
+    long_knots.extend([1.0, 1.0, 1.0, 1.0]);
+    let long_curve = BCurve::Spline { knots: long_knots, points: long_pts };
+    assert!(unfolded_curve(&long_curve, tol).is_none());
 }

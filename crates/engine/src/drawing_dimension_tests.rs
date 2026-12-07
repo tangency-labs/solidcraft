@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::appearance::face_index_at;
@@ -132,9 +132,20 @@ impl Fixture {
     }
 
     /// The box's corner at `p`, by the names of the edges that meet there.
-    fn corner(&self, p: [f64; 3]) -> ModelPoint {
+    fn body_corner(&self, p: [f64; 3]) -> solidcraft_doc::drawing::dimension::BodyPoint {
         let edges = self.edges_at(p).into_iter().map(|(name, ..)| name).collect();
-        ModelPoint { body: "Box".into(), origin_feature: self.feature, edges, centre: false, end_of_first: None, path: Vec::new() }
+        solidcraft_doc::drawing::dimension::BodyPoint {
+            body: "Box".into(),
+            origin_feature: self.feature,
+            edges,
+            centre: false,
+            end_of_first: None,
+            path: Vec::new(),
+        }
+    }
+
+    fn corner(&self, p: [f64; 3]) -> ModelPoint {
+        ModelPoint::Body(self.body_corner(p))
     }
 
     /// Adds a dimension on `view` (2 decimals, its text centred) and gives its id.
@@ -219,7 +230,7 @@ fn a_box_measures_as_its_views_show_it() {
     assert!(refused.contains(&solidcraft_doc::ids::encode(99)), "{refused}");
     // Two names for one edge share both its ends: they name no one corner, and neither is chosen.
     let top = f.edge([0.0, 0.0, 30.0], [80.0, 0.0, 30.0]).name;
-    let twice = ModelPoint { edges: vec![top.clone(), top], ..f.corner([0.0, 0.0, 30.0]) };
+    let twice = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint { edges: vec![top.clone(), top], ..f.body_corner([0.0, 0.0, 30.0]) });
     let kind = DimensionKind::Linear { a: twice, b: f.corner([0.0, 0.0, 0.0]), direction: LinearDirection::Vertical, reading: Reading::Projected };
     let both = f.add(front, kind, None);
     let r = f.resolve(both);
@@ -440,8 +451,14 @@ fn one_piece_of_a_name_is_that_edge() {
     let rim = piece(f.round([40.0, 0.0, 15.0], 6.0));
     let length = f.add(f.front, DimensionKind::Length { edge: top, direction: LinearDirection::Aligned, reading: Reading::True }, None);
     let across = f.add(f.front, radial(&rim, true), None);
-    let centre =
-        ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, end_of_first: None, path: Vec::new() };
+    let centre = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        body: rim.body,
+        origin_feature: rim.origin_feature,
+        edges: vec![rim.name],
+        centre: true,
+        end_of_first: None,
+        path: Vec::new(),
+    });
     let up = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
     let up = f.add(f.front, up, None);
     for (id, value) in [(length, 80.0), (across, 12.0), (up, 15.0)] {
@@ -572,8 +589,14 @@ fn a_holes_centre_is_found_through_its_rim() {
     run(&mut f.s, "solid.cylinder", json!({"radius": 6, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
     let hole = f.s.doc.features.last().unwrap().name.clone();
     let rim = f.round([40.0, 0.0, 15.0], 6.0);
-    let centre =
-        ModelPoint { body: rim.body, origin_feature: rim.origin_feature, edges: vec![rim.name], centre: true, end_of_first: None, path: Vec::new() };
+    let centre = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        body: rim.body,
+        origin_feature: rim.origin_feature,
+        edges: vec![rim.name],
+        centre: true,
+        end_of_first: None,
+        path: Vec::new(),
+    });
     let to_centre = |f: &mut Fixture, direction| {
         let kind = DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre.clone(), direction, reading: Reading::Projected };
         f.add(f.front, kind, None)
@@ -602,14 +625,14 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
     let hole = f.s.doc.features.last().unwrap().name.clone();
     let rim = f.round([40.0, 0.0, 15.0], 6.0);
     let across = f.add(f.front, radial(&rim, true), None);
-    let centre = ModelPoint {
+    let centre = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
         body: rim.body.clone(),
         origin_feature: rim.origin_feature,
         edges: vec![rim.name.clone()],
         centre: true,
         end_of_first: None,
         path: Vec::new(),
-    };
+    });
     let to_centre =
         DimensionKind::Linear { a: f.corner([0.0, 0.0, 0.0]), b: centre, direction: LinearDirection::Vertical, reading: Reading::Projected };
     let up = f.add(f.front, to_centre, None);
@@ -658,7 +681,7 @@ fn flat_faces_are_measured_when_their_corners_are_gone() {
     assert!(spans(&r.points[..2], 0.0) && spans(&r.points[2..], 80.0), "{r:?}");
     let along = f.add(f.front, kind(LinearDirection::Horizontal), None);
     assert_reads(&f.resolve(along), 80.0, false);
-    let diagonal = f.add(f.front, kind(LinearDirection::Along(solidcore_record::Vec2::new(1.0, 1.0))), None);
+    let diagonal = f.add(f.front, kind(LinearDirection::Along(cad_values::Vec2::new(1.0, 1.0))), None);
     assert!((f.resolve(diagonal).measured.unwrap().value - 80.0 * 2f64.sqrt()).abs() < 1e-9);
     let seen = f.add(f.right, kind(LinearDirection::Aligned), None);
     assert!(matches!(&f.resolve(seen).status, Status::Unmeasurable(why) if why.contains("edge-on")), "{:?}", f.resolve(seen));
@@ -1015,7 +1038,7 @@ fn auto_mark_exclusions_follow_the_existing_reference_statuses() {
 
 #[test]
 fn auto_mark_candidates_include_both_hole_rims_without_view_line_visibility() {
-    use solidcore_record::Plane;
+    use cad_values::Plane;
     use solidcraft_doc::drawing::auto_marks::{circular_edges, group_candidates};
     let mut f = boxed();
     run(
@@ -1053,7 +1076,7 @@ fn auto_mark_exclusion_split_is_reported_and_recovers_after_undo() {
 
 #[test]
 fn auto_mark_candidate_scan_rejects_invalid_paths_and_view_basis() {
-    use solidcore_record::Plane;
+    use cad_values::Plane;
     use solidcraft_doc::drawing::auto_marks::circular_edges;
     let f = boxed();
     let body = f.body();
@@ -1112,7 +1135,7 @@ fn auto_mark_rule_commands_preserve_exclusions_and_undo() {
 
 #[test]
 fn auto_mark_candidates_group_a_real_counterbore_by_connected_faces() {
-    use solidcore_record::Plane;
+    use cad_values::Plane;
     use solidcraft_doc::drawing::auto_marks::{circular_edges, group_candidates};
     let mut f = boxed();
     run(&mut f.s, "solid.cylinder", json!({"radius":6,"height":42,"base":[40,-1,15],"axis":"Y","operation":"cut","targets":["Box"],"name":"Hole"}));
@@ -1142,12 +1165,7 @@ fn auto_mark_inspect_reports_excessive_limits_and_clears_when_disabled() {
         doc.add_occurrence(
             comp,
             0,
-            solidcraft_doc::rigid(
-                solidcore_record::Vec3::new(i as f64 * 20.0, 0.0, 0.0),
-                solidcore_record::Vec3::ZERO,
-                solidcore_record::Vec3::Z,
-                0.0,
-            ),
+            solidcraft_doc::rigid(cad_values::Vec3::new(i as f64 * 20.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0),
         )
         .unwrap();
     }

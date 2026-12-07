@@ -10,8 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_doc::Document;
 use solidcraft_geom::Aabb2;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, LinkSource, Sketch};
@@ -80,6 +80,10 @@ pub struct ClipConstraint {
     pub param: Option<(String, String)>,
     pub driven: bool,
     pub text: Option<Vec2>,
+    /// Its tolerance, role and count (RFC 0025), pasted with it.
+    pub tolerance: Option<solidcraft_sketch::DimensionTolerance>,
+    pub role: solidcraft_sketch::DimensionRole,
+    pub count: Option<u32>,
 }
 
 /// An `Equal` constraint between a clipboard curve and an uncopied curve left behind in
@@ -312,8 +316,13 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
     let mut copied: BTreeMap<&str, usize> = BTreeMap::new();
     for c in &sk.constraints {
         // Pattern or offset relations stay with the original, and so do the fixes of a part copy.
-        if matches!(c.kind, ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. } | ConstraintKind::OffsetDistance { .. })
-            || (!whole && matches!(c.kind, ConstraintKind::Fix { .. }))
+        if matches!(
+            c.kind,
+            ConstraintKind::PatternPoint { .. }
+                | ConstraintKind::PatternRadius { .. }
+                | ConstraintKind::PatternSpacing { .. }
+                | ConstraintKind::OffsetDistance { .. }
+        ) || (!whole && matches!(c.kind, ConstraintKind::Fix { .. }))
         {
             continue;
         }
@@ -343,7 +352,15 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             None => (format!("{}", kind.value().unwrap_or_default()), if kind.is_angle() { "rad".into() } else { "mm".into() }),
         });
         copied.insert(c.id.as_str(), clip.constraints.len());
-        clip.constraints.push(ClipConstraint { kind, param, driven: c.driven, text: c.text });
+        clip.constraints.push(ClipConstraint {
+            kind,
+            param,
+            driven: c.driven,
+            text: c.text,
+            tolerance: c.tolerance.clone(),
+            role: c.role,
+            count: c.count,
+        });
     }
     for (b, mut group) in whole_groups {
         group.held = holds.get(b.id.as_str()).into_iter().flatten().filter_map(|h| copied.get(h.as_str()).copied()).collect();
@@ -644,6 +661,9 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         if let Some(nc) = sk.constraints.last_mut() {
             nc.driven = c.driven;
             nc.text = c.text;
+            nc.tolerance.clone_from(&c.tolerance);
+            nc.role = c.role;
+            nc.count = c.count;
         }
         pasted.push(Some(id.clone()));
         cons.push(id);

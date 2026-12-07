@@ -5,10 +5,10 @@ use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use egui::{Modifiers, Pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 pub use solidcraft_engine::doc::display_units::{format_length, format_mass, length_number, length_precision, unit_scale};
 use solidcraft_engine::doc::drawing::template;
 use solidcraft_engine::geom::cell::Projection;
@@ -4653,6 +4653,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     }
     if !accepted::mass_decimals(&p) {
         p.mass_decimals = Prefs::default().mass_decimals;
+    }
+    if !accepted::arcball_sensitivity(&p) {
+        p.arcball_sensitivity = Prefs::default().arcball_sensitivity;
     }
     if p.orbit_cursor {
         p.orbit_around = OrbitAround::Cursor;
@@ -14935,9 +14938,9 @@ mod tests {
 
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.preferences.orbit_around = OrbitAround::Cursor;
-        app.cam.target = solidcore_record::Vec3::new(5.0, -3.0, 2.0);
+        app.cam.target = cad_values::Vec3::new(5.0, -3.0, 2.0);
         orbit(&mut app, rect, 40.0, 25.0, Some(corner));
-        assert_eq!(app.viewport.orbit_pivot, Some(solidcore_record::Vec3::new(5.0, -3.0, 2.0)));
+        assert_eq!(app.viewport.orbit_pivot, Some(cad_values::Vec3::new(5.0, -3.0, 2.0)));
     }
 
     /// The Y up preference turns the view: the camera's up axis follows it, startup included.

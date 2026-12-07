@@ -308,3 +308,22 @@ fn a_control_net_check_refuses_bad_tolerances_and_faces() {
         let _ = s.execute("inspect.control_net_check", &hostile);
     }
 }
+
+/// A shown net follows its body's rename, and a deleted body's net is neither drawn nor counted in
+/// the status pill, which goes away with it.
+#[test]
+fn a_shown_net_follows_a_rename_and_leaves_the_count_with_its_body() {
+    let mut s = Session::default();
+    sheet(&mut s);
+    run(&mut s, "inspect.control_net", json!({"faces": [[0, 0, 10]]}));
+    run(&mut s, "body.rename", json!({"body": "Sheet", "name": "Panel"}));
+    assert_eq!(s.control_net_overlay().len(), 1, "the net follows the rename");
+    let status = s.status_items().into_iter().find(|i| i.id == StatusId::ControlNet);
+    assert_eq!(status.map(|i| i.setting), Some(StatusSetting::ControlNet { face_count: 1 }));
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().body("Sheet").is_none() && s.model.state().body("Panel").is_none());
+    assert!(s.control_net_overlay().is_empty());
+    assert!(s.status_items().iter().all(|i| i.id != StatusId::ControlNet), "no pill for a deleted body's face");
+}

@@ -81,6 +81,24 @@ fn a_new_group_in_a_folder_with_nothing_in_it_yet_shows() {
     assert_eq!(items, 1, "the body went into the group");
 }
 
+/// #27732: New Group on a placed component's menu shows the group it makes. The placement's row
+/// starts closed, and its folder and groups fold under the placement's own key, so the placement,
+/// its Bodies folder and the new group open there.
+#[test]
+fn a_new_group_from_a_placements_menu_shows_under_that_placement() {
+    let (mut h, component, occurrence) = crate::test_support::component_box();
+    h.app.home.open = false;
+    h.settle();
+    let menu = crate::context_menu::items(&h.app, &Target::Occurrence { path: vec![occurrence] });
+    let organize = menu.iter().find(|i| i.label == "Organize").expect("a placement's menu has Organize");
+    let new_group = organize.children.iter().find(|i| i.id == "ui.newGroup").cloned().expect("one placement keeps New Group");
+    crate::context_menu::run_item(&mut h.app, &new_group, Pos2::ZERO);
+    h.settle();
+    let group = h.app.session.doc.browser_groups.first().map(|g| (g.component, g.folder.clone(), g.name.clone())).expect("New Group makes a group");
+    assert_eq!((group.0, group.1.as_str()), (component, "bodies"), "the group is for the component's bodies");
+    assert!(handle_at(&format!("row:{}", group.2)).is_some(), "the new group shows in the Browser: {:?}", crate::scenario::handles("row:"));
+}
+
 /// #10005: F2 on a group picked in the Browser opens its Rename box, as for other rows, and the
 /// typed name renames the group, at the top level and inside a component; a body selected
 /// alongside does not take the rename from the clicked group.
@@ -783,7 +801,7 @@ fn a_long_body_name_stays_inside_the_card_and_ends_in_an_ellipsis() {
 /// #6907: a mesh body's row has its own icon and tooltip, so it can be told from a solid one.
 #[test]
 fn mesh_and_solid_body_rows_have_different_icons_and_tooltips() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
     let solid = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
     let mesh = solid.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
@@ -2570,6 +2588,39 @@ fn link_answer(h: &mut Harness) {
     }
     h.frames(1);
     assert!(!h.app.tree.links.busy(), "the answer never came");
+}
+
+#[test]
+fn browser_link_update_from_changed_row() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let part = h.dir.join("part.solidcraft");
+    let mut source = solidcraft_engine::Session::default();
+    source.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    let component = h.app.run("component.insert_design", json!({"path": part})).unwrap()["component"].as_u64().unwrap();
+    link_answer(&mut h);
+    let target = crate::context_menu::Target::Component { id: component };
+    fn update(items: &[crate::ui_kit::Item]) -> Option<&crate::ui_kit::Item> {
+        items.iter().find_map(|item| if item.id == "component.update_links" { Some(item) } else { update(&item.children) })
+    }
+    assert!(update(&crate::context_menu::items(&h.app, &target)).is_none_or(|item| !item.enabled));
+    source.execute("component.create", &json!({"name": "New part"})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    h.app.synthetic.push(egui::Event::WindowFocused(true));
+    link_answer(&mut h);
+    assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Changed);
+    h.settle();
+    let name = h.app.session.doc.occurrence_of(component).unwrap().name.clone();
+    h.step(&json!({"click":{"handle":format!("row:{name}")},"button":"right"})).unwrap();
+    let items = crate::context_menu::items(&h.app, &h.app.menu.target);
+    let item = update(&items).expect("changed link offers Update link");
+    assert!(item.enabled);
+    let reply = h.call("ui.menuPick", json!({"item":"Update Links"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    link_answer(&mut h);
+    assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Linked);
+    assert!(update(&crate::context_menu::items(&h.app, &target)).is_none_or(|item| !item.enabled));
 }
 
 /// #14024: a linked component's row says which file it comes from and how that file is, asked

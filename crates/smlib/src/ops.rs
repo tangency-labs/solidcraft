@@ -220,11 +220,20 @@ impl Brep {
     }
 
     /// `self` with each face `tool` meets cut along the intersection, the pieces kept as faces of
-    /// one body: `None` when the tool meets no face. Tagged operands give the pieces' history
+    /// one body: `None` when the tool cuts no face. Tagged operands give the pieces' history
     /// (each piece is a split of the face it was cut from).
     pub fn imprint(&self, tool: &Brep) -> Result<Option<Brep>> {
         let r = core::boolean::imprint(self.core(), tool.core()).map(|r| r.map(Brep::made_core));
         trace::maybe("imprint", &[self, tool], &r, || json!({}));
+        r
+    }
+
+    /// [`Brep::imprint`], `None` only when the imprint placed nothing on `self`: an edge placed
+    /// inside a face without cutting it (an intersection curve that ends inside the face) counts,
+    /// where [`Brep::imprint`] gives `None` for it as it cuts no face.
+    pub fn imprint_edges(&self, tool: &Brep) -> Result<Option<Brep>> {
+        let r = core::boolean::imprint_edges(self.core(), tool.core()).map(|r| r.map(Brep::made_core));
+        trace::maybe("imprint_edges", &[self, tool], &r, || json!({}));
         r
     }
 
@@ -608,7 +617,8 @@ impl Brep {
 
     /// Hollowed to a wall of `thickness` (negative: inside the original surface, positive:
     /// outside), open at the faces nearest to `open_faces` (each within `tolerance`); none gives
-    /// a closed hollow body. An inward wall that leaves no room inside is [`Error::NoRoom`]; one
+    /// a closed hollow body. An inward wall that leaves no room inside is
+    /// [`Error::WallLeavesNoRoom`]; one
     /// whose walls would just meet (a hole exactly twice the wall from a side) is
     /// [`Error::WallsTouch`]. A shell that fails on a body with a face whose outline touches
     /// itself (a pad's corner on its face's edge) is [`Error::OutlineTouches`].

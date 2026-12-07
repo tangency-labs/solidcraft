@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::config::RowKey;
 use solidcraft_engine::doc::{Document, Mat, apply_point, mat_inverse, mat_mul};
@@ -98,7 +98,7 @@ pub struct PartContext {
 #[derive(Clone)]
 struct RestoredForSave {
     part: String,
-    revision: u64,
+    doc: Arc<Document>,
     undo_len: usize,
 }
 
@@ -108,9 +108,8 @@ struct Refresh {
     /// changed since is dropped (showing it changes nothing).
     assembly: String,
     base: Arc<solidcraft_engine::doc::Document>,
-    /// The linked files as they were when the run started reading them.
-    stamps: Vec<(u64, crate::linked_source::Stamp)>,
-    done: Receiver<Result<Session, String>>,
+    /// The updated session paired with the linked files' disk stamps captured right before reading.
+    done: Receiver<Result<(Session, Vec<(u64, crate::linked_source::Stamp)>), String>>,
 }
 
 /// The edit in place of the tab shown, and one waiting for its part to open.
@@ -244,6 +243,9 @@ fn busy(app: &SolveApp) -> bool {
     app.file_picker_busy()
         || app.file_load.busy()
         || app.saving.is_some()
+        || crate::save_job::host_pending(app, app.session.uid)
+        || app.session.path.as_deref().is_some_and(|p| crate::save_job::host_path_pending(app, p))
+        || app.edit_in_place.finish_after_save.as_deref().is_some_and(|p| crate::save_job::host_path_pending(app, p))
         || app.edit_in_place.refreshing()
         || app.deferred.is_some()
         || !app.deferred_queue.is_empty()
@@ -396,6 +398,7 @@ fn check_enter(app: &SolveApp) -> Result<(), String> {
 fn enter(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool) -> Result<(), String> {
     let (context, link) = prepare(app, component, path, ask)?;
     let part = context.part.clone();
+    app.edit_in_place.last_attach_error = None;
     app.edit_in_place.pending = Some(context);
     if !ask && app.agent_chat.following_document && app.preferences.agent_shared_session {
         let mut request = crate::file_load::Request::new(&part, crate::file_load::Kind::Open);
@@ -409,6 +412,10 @@ fn enter(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool) 
         crate::network_prompt::open_linked(app, &link);
     }
     Ok(())
+}
+
+fn host_save_busy(app: &SolveApp, session: &Session, path: &str) -> bool {
+    crate::save_job::host_pending(app, session.uid) || crate::save_job::host_path_pending(app, path)
 }
 
 fn on_matching_row(doc: &Document, row_id: u64) -> bool {
@@ -513,19 +520,31 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
         if let Some(cfg) = &configuration {
             validate_target_row(&existing.doc, &part, cfg.row_id, cfg.row_identity, lang)?;
             if !on_matching_row(&existing.doc, cfg.row_id) {
-                if existing.is_dirty() || crate::documents::slot_busy_at(app, &part) {
+                if existing.is_dirty() || crate::documents::slot_busy_at(app, &part) || host_save_busy(app, existing, &part) {
                     return Err(tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&part)));
                 }
                 if existing_restore.is_none() && !existing.doc.configuration_matches() {
                     return Err(tr!(lang, "ui.edit_in_place_configuration_unmatched", name = &file_name(&part)));
                 }
             }
-        } else if let Some(orig) = existing_restore.map(|r| &r.target)
-            && let Some((restore_id, _)) = restore_target(&existing.doc, orig)
-            && !on_matching_row(&existing.doc, restore_id)
-            && (existing.is_dirty() || crate::documents::slot_busy_at(app, &part))
-        {
-            return Err(tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&part)));
+        } else if let Some(orig) = existing_restore.map(|r| &r.target) {
+            let restore_id = match validate_target_row(&existing.doc, &part, orig.id, orig.identity, lang) {
+                Ok(row) => row.id,
+                Err(reason) => {
+                    return Err(tr!(
+                        lang,
+                        "ui.edit_in_place_configuration_restore_failed",
+                        configuration = &orig.name,
+                        name = &file_name(&part),
+                        error = &reason
+                    ));
+                }
+            };
+            if !on_matching_row(&existing.doc, restore_id)
+                && (existing.is_dirty() || crate::documents::slot_busy_at(app, &part) || host_save_busy(app, existing, &part))
+            {
+                return Err(tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&part)));
+            }
         }
     }
     if !ask {
@@ -605,7 +624,7 @@ pub(crate) fn attach(app: &mut SolveApp) {
         if on_matching_row(&app.session.doc, cfg.row_id) {
             context.restore = old_restore;
         } else {
-            if app.session.is_dirty() || working(app) {
+            if app.session.is_dirty() || working(app) || host_save_busy(app, &app.session, &context.part) {
                 let error = tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&context.part));
                 fail_attach(app, &context, old, error);
                 return;
@@ -664,11 +683,23 @@ pub(crate) fn attach(app: &mut SolveApp) {
             }
             app.open_meshing = None;
         }
-    } else if let Some(prev) = old_restore
-        && let Some((restore_id, restore_name)) = restore_target(&app.session.doc, &prev.target)
-    {
+    } else if let Some(prev) = old_restore {
+        let (restore_id, restore_name) = match validate_target_row(&app.session.doc, &context.part, prev.target.id, prev.target.identity, lang) {
+            Ok(row) => (row.id, row.name.clone()),
+            Err(reason) => {
+                let error = tr!(
+                    lang,
+                    "ui.edit_in_place_configuration_restore_failed",
+                    configuration = &prev.target.name,
+                    name = &file_name(&context.part),
+                    error = &reason
+                );
+                fail_attach(app, &context, old, error);
+                return;
+            }
+        };
         if !on_matching_row(&app.session.doc, restore_id) {
-            if app.session.is_dirty() || working(app) {
+            if app.session.is_dirty() || working(app) || host_save_busy(app, &app.session, &context.part) {
                 let error = tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&context.part));
                 fail_attach(app, &context, old, error);
                 return;
@@ -721,7 +752,7 @@ pub(crate) fn refreshing_assembly(app: &SolveApp) -> Option<String> {
 pub(crate) fn fake_refresh(app: &mut SolveApp, assembly: &str) {
     let (tx, done) = std::sync::mpsc::channel();
     std::mem::forget(tx);
-    app.edit_in_place.refresh = Some(Refresh { assembly: assembly.to_string(), base: app.session.doc.clone(), stamps: Vec::new(), done });
+    app.edit_in_place.refresh = Some(Refresh { assembly: assembly.to_string(), base: app.session.doc.clone(), done });
 }
 
 /// Update Links pressed while a part is edited in place: the assembly's tab reads its links again
@@ -741,14 +772,19 @@ pub(crate) fn refresh(app: &mut SolveApp) {
         app.set_localized_status(tr!("ui.edit_in_place_assembly_closed", name = &name), true);
         return;
     };
+    // Unlike inspection-only `browser_links::refresh` (`scratch_for_links`), `component.update_links`
+    // needs the pre-update `Model` feature states for face rebinding and `take_refresh` merges back via
+    // `accept_computed`, so this path keeps `session.scratch()`.
     let mut scratch = session.scratch();
     // Link paths are kept relative to the design's own file.
     scratch.path.clone_from(&session.path);
     let base = session.doc.clone();
-    let stamps = crate::linked_source::stamps_of(&mut scratch, app.preferences.update_changed_links);
+    let track_stamps = app.preferences.update_changed_links;
     let (tx, done) = std::sync::mpsc::channel();
     let run = move || {
-        let r = scratch.execute("component.update_links", &json!({})).map(|_| scratch).map_err(|e| e.to_string());
+        // Capture disk stamps off the UI thread right before `component.update_links` reads files.
+        let stamps = crate::linked_source::stamps_of(&mut scratch, track_stamps);
+        let r = scratch.execute("component.update_links", &json!({})).map(|_| (scratch, stamps)).map_err(|e| e.to_string());
         let _ = tx.send(r);
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -758,7 +794,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
     }
     #[cfg(target_arch = "wasm32")]
     run();
-    app.edit_in_place.refresh = Some(Refresh { assembly, base, stamps, done });
+    app.edit_in_place.refresh = Some(Refresh { assembly, base, done });
     let name = app.edit_in_place.active.as_ref().map(|c| c.assembly_name.clone()).unwrap_or_default();
     app.set_localized_status(tr!("ui.edit_in_place_refreshing", name = &name), false);
 }
@@ -779,7 +815,7 @@ fn take_refresh(app: &mut SolveApp) {
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(tr!("ui.edit_in_place_refresh_stopped").to_string()),
     };
     let Some(r) = app.edit_in_place.refresh.take() else { return };
-    let mut computed = match result {
+    let (mut computed, stamps) = match result {
         Ok(computed) => computed,
         Err(e) => {
             app.set_status(e, true);
@@ -806,7 +842,7 @@ fn take_refresh(app: &mut SolveApp) {
     }
     // Every link was read as its file was when the run started: one saved since is read again
     // when the assembly's tab comes back.
-    crate::documents::record_stamps_at(app, &r.assembly, &r.stamps);
+    crate::documents::record_stamps_at(app, &r.assembly, &stamps);
     // Every edit of a part of this assembly, in the tab shown or another, is drawn around anew.
     let of_assembly = |c: &&mut PartContext| crate::documents::same_path(&c.assembly, &r.assembly);
     let placements: Vec<(u64, Vec<u64>)> =
@@ -865,14 +901,28 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
         app.session.mark_saved();
     }
     let dirty = app.session.is_dirty();
+    let lang = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let restore_state = app.edit_in_place.active.as_ref().and_then(|c| c.restore.as_ref());
-    let restore_needed =
-        restore_state.and_then(|r| restore_target(&app.session.doc, &r.target)).filter(|(id, _)| !on_matching_row(&app.session.doc, *id));
+    let restore_row = match restore_state {
+        Some(r) => match validate_target_row(&app.session.doc, &part, r.target.id, r.target.identity, lang) {
+            Ok(row) => Some((r.target.id, row.name.clone())),
+            Err(reason) => {
+                return Err(tr!(
+                    lang,
+                    "ui.edit_in_place_configuration_restore_failed",
+                    configuration = &r.target.name,
+                    name = &file_name(&part),
+                    error = &reason
+                ));
+            }
+        },
+        None => None,
+    };
+    let restore_needed = restore_row.filter(|(id, _)| !on_matching_row(&app.session.doc, *id));
     let needs_restore_save = !dirty
         && restore_state.is_some_and(|r| {
             if restore_needed.is_some() { saved_during_edit(&app.session, r) } else { r.disk_needs_save && app.session.disk == r.entered_disk }
         });
-    let lang = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     if dirty {
         if !save {
             return Err(tr!("ui.edit_in_place_not_saved").to_string());
@@ -887,7 +937,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
                     error = &e.to_string()
                 )
             })?;
-            Some(RestoredForSave { part: part.clone(), revision: app.session.revision, undo_len: app.session.undo.len() })
+            Some(RestoredForSave { part: part.clone(), doc: app.session.doc.clone(), undo_len: app.session.undo.len() })
         } else {
             None
         };
@@ -909,7 +959,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
                         error = &e.to_string()
                     )
                 })?;
-                Some(RestoredForSave { part: part.clone(), revision: app.session.revision, undo_len: app.session.undo.len() })
+                Some(RestoredForSave { part: part.clone(), doc: app.session.doc.clone(), undo_len: app.session.undo.len() })
             } else {
                 None
             };
@@ -942,14 +992,14 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
                     error = &e.to_string()
                 )
             })?;
-            Some(RestoredForSave { part: part.clone(), revision: app.session.revision, undo_len: app.session.undo.len() })
+            Some(RestoredForSave { part: part.clone(), doc: app.session.doc.clone(), undo_len: app.session.undo.len() })
         } else {
             None
         };
         if app.services.persist_design.is_some() {
             if let Err(e) = crate::save_job::start_host_default(app, "file.save", crate::toolbar::provenance_params(app)) {
                 if let Some(r) = activated
-                    && app.session.revision == r.revision
+                    && Arc::ptr_eq(&app.session.doc, &r.doc)
                     && app.session.undo.len() == r.undo_len
                 {
                     let _ = app.session.execute("edit.undo", &json!({}));
@@ -963,7 +1013,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
         }
         if let Err(e) = app.session.execute("file.save", &json!({})) {
             if let Some(r) = activated
-                && app.session.revision == r.revision
+                && Arc::ptr_eq(&app.session.doc, &r.doc)
                 && app.session.undo.len() == r.undo_len
             {
                 let _ = app.session.execute("edit.undo", &json!({}));
@@ -995,10 +1045,18 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
     }
     if !context.opened
         && let Some(restore) = &context.restore
-        && let Some((restore_id, _)) = restore_target(&app.session.doc, &restore.target)
+        && let Some((restore_id, restore_name)) = restore_target(&app.session.doc, &restore.target)
         && !on_matching_row(&app.session.doc, restore_id)
+        && let Err(error) = activate_row_silently(&mut app.session, restore_id)
     {
-        let _ = activate_row_silently(&mut app.session, restore_id);
+        app.edit_in_place.active = Some(context);
+        return Err(tr!(
+            lang,
+            "ui.edit_in_place_configuration_restore_failed",
+            configuration = &restore_name,
+            name = &file_name(&part),
+            error = &error
+        ));
     }
     let part_tab = app.docs.active;
     if !matches!(crate::documents::reuse_path(app, &context.assembly), Ok(true)) {
@@ -1059,7 +1117,7 @@ pub(crate) fn tick(app: &mut SolveApp) {
         } else if shown {
             if let Some(r) = restored
                 && crate::documents::same_path(&r.part, &part)
-                && app.session.revision == r.revision
+                && Arc::ptr_eq(&app.session.doc, &r.doc)
                 && app.session.undo.len() == r.undo_len
             {
                 let _ = app.session.execute("edit.undo", &json!({}));
@@ -1069,7 +1127,7 @@ pub(crate) fn tick(app: &mut SolveApp) {
             && crate::documents::same_path(&r.part, &part)
             && let Some(session) = crate::documents::session_at_mut(app, &part)
             && session.is_dirty()
-            && session.revision == r.revision
+            && Arc::ptr_eq(&session.doc, &r.doc)
             && session.undo.len() == r.undo_len
         {
             let _ = session.execute("edit.undo", &json!({}));

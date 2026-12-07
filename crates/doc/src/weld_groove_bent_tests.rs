@@ -11,7 +11,7 @@
 
 use std::f64::consts::FRAC_PI_2;
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, Contour, FaceSurface, FillOptions, PathSeg, face_surface, sweep};
 
 use super::{BentPick, BentRefusal, bent_groove_weld};
