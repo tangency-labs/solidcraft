@@ -425,6 +425,38 @@ fn shortest_edge(brep: &Brep) -> f64 {
     shortest
 }
 
+/// Whether `brep` already has an edge whose true 3D curve lies off one of its adjacent faces'
+/// surfaces by at least `shortest` (independent of pcurve fitting tolerance), returning
+/// `(widest_edge_tolerance, intrinsic_gap)` when proven.
+fn unfixable_edge_gap(brep: &Brep, shortest: f64) -> Option<(f64, f64)> {
+    const SAMPLES: usize = 8;
+    let (widest_idx, widest) =
+        brep.edges.iter().enumerate().map(|(i, e)| (i, e.tolerance)).fold((0usize, 0.0f64), |best, cur| if cur.1 > best.1 { cur } else { best });
+    if !(widest >= shortest) {
+        return None;
+    }
+    let edge = brep.edges.get(widest_idx)?;
+    let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+    let ce = CurveEval::new(curve).ok()?;
+    let [t0, t1] = edge.interval;
+    let mut max_gap = 0.0f64;
+    for u in &edge.uses {
+        let Some(face) = brep.faces.get(u.face as usize) else { continue };
+        let Ok(se) = SurfaceEval::new(face.parameters()) else { continue };
+        for k in 0..=SAMPLES {
+            let t = if k == SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / SAMPLES as f64) };
+            let Some(p) = ce.point(t) else { continue };
+            let Some(q) = se.project(p, None, f64::INFINITY) else { continue };
+            let Some(s) = se.point(q) else { continue };
+            max_gap = max_gap.max(s.dist(p));
+            if max_gap >= shortest {
+                return Some((widest, max_gap));
+            }
+        }
+    }
+    None
+}
+
 fn read_with<'a>(
     ex: &'a Exchange,
     reader: &mut Reader<'a>,
@@ -440,10 +472,21 @@ fn read_with<'a>(
     let before = *budget;
     let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners)?;
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
+    let shortest = shortest_edge(&first.brep);
+    // If an edge's true 3D curve already lies off one of its adjacent faces' surfaces by at least
+    // `shortest` (measured directly via 3D surface projection, independent of pcurve fitting
+    // error), no finer pcurve tolerance can reduce its gap below `shortest`, so `fine_read_holds`
+    // is guaranteed to fail.
+    if let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, shortest) {
+        let mut solid = first;
+        solid.notes.push(format!(
+            "the file states a tolerance of {stated} mm, but the part has edges as short as {shortest:.3e} mm; skipping the finer read at {fine:.3e} mm because an edge lies {intrinsic_gap:.3e} mm off its face (stated-read edge tolerance {widest:.3e} mm, at least its shortest edge), so it is read as stated"
+        ));
+        return Ok(solid);
+    }
     // Read again at the tolerance its own features set; the faces count against the budget once.
     let after = *budget;
     *budget = before;
-    let shortest = shortest_edge(&first.brep);
     match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
         Ok(solid) if !fine_read_holds(&solid.brep, shortest) => {
@@ -738,16 +781,17 @@ impl<'b, 'a> Builder<'b, 'a> {
         // the arc between them, however short: a 20.4 um arc between vertices a 20.5 um uncertainty
         // does not tell apart is that arc, not a turn around its face.
         let full = closed || ps == pe;
-        let mut mapped = if matches!(p.get(3), Some(Param::Null)) {
+        let (mut mapped, from_spline) = if matches!(p.get(3), Some(Param::Null)) {
             // Some exporters leave an edge between two faces without its curve (`$`): it is
             // where the two faces' surfaces meet.
             if full {
                 return Err(format!("edge #{id}: an edge with no curve that closes on one vertex"));
             }
-            self.curve_from_faces(id, vs, ve)?
+            (self.curve_from_faces(id, vs, ve)?, false)
         } else {
             let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
-            map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?
+            let mapped = map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?;
+            (mapped, matches!(curve, Curve::BSpline(_)))
         };
         // A control polygon that turns back on itself within the tolerance is a wiggle of the
         // file's, taken out before anything is measured on the curve.
@@ -769,14 +813,23 @@ impl<'b, 'a> Builder<'b, 'a> {
         let (mut curve, mut interval) = (mapped.curve, mapped.interval);
         // Topology first: a straight edge whose vertices lie off its LINE (a direction or a
         // magnitude written wrong) is the segment between its vertices, which the faces it
-        // bounds share; any other curve is the edge's shape, and a vertex far off it is refused.
+        // bounds share. So is a B-spline whose control points all lie on one line within the
+        // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape,
+        // and a vertex far off it is refused.
         let far = gaps.iter().any(|g| !(VERTEX_GAP_MARGIN * g <= MAX_TOLERANCE));
-        if far && matches!(curve, BCurve::Line { .. }) && !closed && ps != pe {
-            let [a, z] = vertices;
-            curve = BCurve::Line { start: self.asm.point(a)?, end: self.asm.point(z)? };
-            interval = [0.0, 1.0];
-            gaps = [0.0; 2];
-            self.asm.lines_between_vertices += 1;
+        if far && !closed && ps != pe {
+            let line = matches!(curve, BCurve::Line { .. });
+            if line || straight_spline(&curve, self.asm.tol) {
+                let [a, z] = vertices;
+                curve = BCurve::Line { start: self.asm.point(a)?, end: self.asm.point(z)? };
+                interval = [0.0, 1.0];
+                gaps = [0.0; 2];
+                if line && !from_spline {
+                    self.asm.lines_between_vertices += 1;
+                } else {
+                    self.asm.straight_splines_between_vertices += 1;
+                }
+            }
         }
         for (v, gap) in vertices.into_iter().zip(gaps) {
             self.asm.raise_vertex(v, gap, id)?;
@@ -796,8 +849,9 @@ impl<'b, 'a> Builder<'b, 'a> {
     }
 
     /// The curve of EDGE_CURVE `id`, which the file gives none (`$`), from vertex `vs` to `ve`:
-    /// the intersection of the surfaces of the two faces whose loops use it, traced by the kernel
-    /// from one vertex to the other ([`crate::kernel::intersection_between`], at the solid's
+    /// the intersection of the surfaces of the two faces whose loops use it. A two-edge loop
+    /// can establish the missing arc of a closed conic. Other intersections are traced by the
+    /// kernel from one vertex to the other ([`crate::kernel::intersection_between`], at the solid's
     /// tolerance; the vertices may lie off the surfaces by their own tolerance and by the
     /// file's). Refused, with the cause, where other than two faces use the edge, where a face
     /// has no surface, and where the two surfaces do not meet along the way within the tolerance.
@@ -822,18 +876,108 @@ impl<'b, 'a> Builder<'b, 'a> {
             let (surface, _) = swept::map_surface(&s, &extent, self.asm.tol).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
             surfaces.push(surface);
         }
-        let [sa, sb] = surfaces.as_slice() else { return Err(format!("edge #{id}: its faces' surfaces")) };
+        let [sa, sb] = surfaces.as_slice() else {
+            return Err(format!("edge #{id}: its faces' surfaces"));
+        };
         let tol = self.asm.tol;
         let reach = self.asm.stated.max(tol).max(self.vertex_tolerance(vs)?).max(self.vertex_tolerance(ve)?);
-        let traced = crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?;
-        let (curve, interval) =
-            traced.map_err(|why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})"))?;
+        let across = |why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})");
+        let (curve, interval) = match self.conic_left_by_loops(id, [*fa, *fb], [sa, sb], [ps, pe], reach) {
+            Ok(Some(arc)) => arc,
+            // Not proved: the kernel trace decides, as before.
+            Ok(None) | Err(_) => {
+                crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?.map_err(across)?
+            }
+        };
         let eval = CurveEval::new(&curve).map_err(|m| format!("edge #{id}: {m}"))?;
         let start = eval.point(interval[0]).ok_or_else(|| format!("edge #{id}: no point at {}", interval[0]))?;
-        // The traced curve runs from the edge's start or from its end.
+        // The recovered curve runs from the edge's start or from its end.
         let with_step = start.dist(v3(ps)) <= start.dist(v3(pe));
         self.asm.curves_rebuilt += 1;
         Ok(Mapped { curve, interval, with_step, sense_mismatch: false })
+    }
+
+    /// A plane section of a cone, cylinder or sphere with a two-edge loop can identify the
+    /// missing arc from the other edge's conic. Once the support is proved on both faces, that
+    /// edge occupies its interval exactly. Its complement on the same turn shares only the
+    /// endpoints. No trace order or sample on the conic chooses between them.
+    fn conic_left_by_loops(
+        &mut self,
+        id: u64,
+        faces: [u64; 2],
+        surfaces: [&BSurface; 2],
+        points: [P3; 2],
+        reach: f64,
+    ) -> R<Option<(BCurve, [f64; 2])>> {
+        let plane = |s: &BSurface| matches!(s, BSurface::Plane { .. } | BSurface::PlaneThrough { .. });
+        let round = |s: &BSurface| matches!(s, BSurface::Cone { .. } | BSurface::Cylinder { .. } | BSurface::Sphere { .. });
+        let [a, b] = surfaces;
+        if !(plane(a) && round(b) || plane(b) && round(a)) {
+            return Ok(None);
+        }
+        let ends = |p: &[Param]| -> Option<[u64; 2]> { Some([p.get(1)?.as_ref_id()?, p.get(2)?.as_ref_id()?]) };
+        let vertices = ends(entity(self.ex, id)?.params()).ok_or("missing edge vertices")?;
+        let mut peers: Vec<_> = faces
+            .into_iter()
+            .filter_map(|face| self.ex.get(face))
+            .flat_map(|face| face_edge_loops(self.ex, face))
+            .filter_map(|lp| match lp.as_slice() {
+                [a, b] if *a == id && *b != id => Some(*b),
+                [a, b] if *b == id && *a != id => Some(*a),
+                _ => None,
+            })
+            .collect();
+        peers.sort_unstable();
+        peers.dedup();
+        let unresolved = |id| format!("coverage of the closed intersection by loop edge #{id} could not be proved");
+        let mut selected: Option<(BCurve, [f64; 2])> = None;
+        for peer in peers {
+            let e = entity(self.ex, peer)?;
+            let Some(order) = ends(e.params()) else {
+                continue;
+            };
+            let order_is_forward = order == vertices;
+            let [first, last] = order;
+            if !order_is_forward && [last, first] != vertices {
+                continue;
+            }
+            let Some(curve_id) = e.params().get(3).and_then(Param::as_ref_id) else {
+                return Err(unresolved(peer));
+            };
+            let why = |cause| format!("{}: {cause}", unresolved(peer));
+            let curve = self.edge_geometry(curve_id, 0).map_err(why)?;
+            if !matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. } | Curve::BSpline(_)) {
+                continue;
+            }
+            let [p, q] = points;
+            let (p, q) = if order_is_forward { (p, q) } else { (q, p) };
+            let same_sense = flag(e.params().get(4), "edge same_sense").map_err(why)?;
+            let mapped = map_edge(&curve, p, q, same_sense, false, false, self.asm.tol).map_err(why)?;
+            if !matches!(mapped.curve, BCurve::Circle { .. } | BCurve::Ellipse { .. }) {
+                continue;
+            }
+            let [lo, hi] = mapped.interval;
+            let end = lo + TAU;
+            if !(lo < hi && hi < end) {
+                return Err(unresolved(peer));
+            }
+            let eval = CurveEval::new(&mapped.curve).map_err(why)?;
+            let ends = if mapped.with_step { [p, q] } else { [q, p] };
+            if !mapped.interval.into_iter().zip(ends).all(|(t, p)| eval.point(t).is_some_and(|q| q.dist(v3(p)) <= reach))
+                || !crate::kernel::closed_conic_on_surfaces(&mapped.curve, [lo, end], surfaces, points.map(v3), reach).map_err(why)?
+            {
+                return Err(unresolved(peer));
+            }
+            let free = [hi, end];
+            if let Some((curve, interval)) = &selected {
+                if !matches!(crate::kernel::curves_within(&mapped.curve, free, curve, *interval, self.asm.tol).map_err(why)?, Some(true)) {
+                    return Err(unresolved(peer));
+                }
+            } else {
+                selected = Some((mapped.curve, free));
+            }
+        }
+        Ok(selected)
     }
 
     /// Vertex `v`'s tolerance as read so far.
@@ -858,28 +1002,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 if !matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
                     continue;
                 }
-                let bounds = e.params().get(1).and_then(Param::as_list).unwrap_or_default();
-                for bound in bounds.iter().filter_map(Param::as_ref_id) {
-                    let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else { continue };
-                    if lp.name() != "EDGE_LOOP" {
-                        continue;
-                    }
-                    let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
-                    for u in uses.iter().filter_map(Param::as_ref_id) {
-                        // Through nested ORIENTED_EDGEs to the EDGE_CURVE.
-                        let mut edge = u;
-                        for _ in 0..=MAX_NESTING {
-                            match ex.get(edge) {
-                                Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
-                                    Some(inner) => edge = inner,
-                                    None => break,
-                                },
-                                _ => break,
-                            }
-                        }
-                        if curveless.contains(&edge) {
-                            index.entry(edge).or_default().push(face);
-                        }
+                for edge in face_edge_loops(ex, e).into_iter().flatten() {
+                    if curveless.contains(&edge) {
+                        index.entry(edge).or_default().push(face);
                     }
                 }
             }
@@ -1118,6 +1243,11 @@ impl<'b, 'a> Builder<'b, 'a> {
     fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
         self.join_vertices()?;
         self.asm.source_bytes = self.ex.source_bytes as u64;
+        if kind == Kind::Voids
+            && let Some(facets) = self.asm.exterior_void_facets(&shells)
+        {
+            return self.asm.finish_exterior_facets(item, name, facets);
+        }
         self.asm.finish(item, name, shells, kind)
     }
 
@@ -1811,6 +1941,36 @@ pub(crate) fn unfolded_surface(s: &BSurface, tol: f64) -> Option<(BSurface, usiz
     ))
 }
 
+/// Whether `c` is a B-spline (plain, or rational with positive weights) whose control points
+/// all lie within `tol` (mm) of the line through its first and last, which lie more than `tol`
+/// apart. Every point of such a curve is a convex combination of its control points, so the
+/// curve lies within `tol` of that line: it is a straight line written as a spline.
+pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
+    let points: Vec<Vec3> = match c {
+        BCurve::Spline { points, .. } => points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect(),
+        BCurve::RationalSpline { homogeneous, .. } => {
+            if !homogeneous.iter().all(|h| h[3] > 0.0) {
+                return false;
+            }
+            homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect()
+        }
+        _ => return false,
+    };
+    let (Some(&a), Some(&z)) = (points.first(), points.last()) else { return false };
+    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+        return false;
+    }
+    let span = Vec3::new(z.x - a.x, z.y - a.y, z.z - a.z);
+    let length = span.len();
+    if !(length > tol) {
+        return false;
+    }
+    points.iter().all(|p| {
+        let off = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z).cross(span).len() / length;
+        off <= tol
+    })
+}
+
 /// A spline curve whose control polygon turns back on itself by no more than `tol`, with those
 /// steps taken out ([`unfold_line`]), and how many control points were moved; `None` when none
 /// was. Its ends stay where they are.
@@ -1992,6 +2152,38 @@ pub(crate) fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve>
     })
 }
 
+/// The entities the EDGE_LOOPs of face entity `face` (an ADVANCED_FACE or FACE_SURFACE) use,
+/// through nested ORIENTED_EDGEs and SEAM_EDGEs to the EDGE_CURVE, in loop order.
+fn face_edge_loops(ex: &Exchange, face: &Entity) -> Vec<Vec<u64>> {
+    let mut out = Vec::new();
+    let bounds = face.params().get(1).and_then(Param::as_list).unwrap_or_default();
+    for bound in bounds.iter().filter_map(Param::as_ref_id) {
+        let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else {
+            continue;
+        };
+        if lp.name() != "EDGE_LOOP" {
+            continue;
+        }
+        let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
+        let mut edges = Vec::new();
+        for u in uses.iter().filter_map(Param::as_ref_id) {
+            let mut edge = u;
+            for _ in 0..=MAX_NESTING {
+                match ex.get(edge) {
+                    Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
+                        Some(inner) => edge = inner,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            edges.push(edge);
+        }
+        out.push(edges);
+    }
+    out
+}
+
 /// An edge on its schema curve.
 #[derive(Debug)]
 struct Mapped {
@@ -2064,27 +2256,30 @@ fn turn(x: f64) -> f64 {
     if r >= TAU { 0.0 } else { r }
 }
 
+/// Place the vertices on the support line and retain the segment between their projections.
+fn map_line(origin: P3, direction: P3, magnitude: f64, ps: P3, pe: P3, same_sense: bool, closed: bool) -> R<Mapped> {
+    if closed {
+        return Err("a closed edge on a line".into());
+    }
+    let m = magnitude;
+    let param = |p: P3| dot(sub(p, origin), direction) / m;
+    let (ts, te) = (param(ps), param(pe));
+    if !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
+        return Err("a degenerate edge on a line".into());
+    }
+    let with_step = ts < te;
+    let (lo, hi) = if with_step { (ts, te) } else { (te, ts) };
+    let start = crate::geom::add(origin, scale(direction, lo * m));
+    let end = crate::geom::add(start, scale(direction, m));
+    Ok(Mapped { curve: BCurve::Line { start, end }, interval: [0.0, hi - lo], with_step, sense_mismatch: with_step != same_sense })
+}
+
 /// The edge from `ps` to `pe` on `curve`: its schema curve and interval (min → max) and which
 /// way it runs. `closed`: the same vertex at both ends; `full`: the ends are one point (a full
 /// turn on a periodic curve).
 fn map_edge(curve: &Curve, ps: P3, pe: P3, same_sense: bool, closed: bool, full: bool, tol: f64) -> R<Mapped> {
     match curve {
-        Curve::Line { origin, direction, magnitude } => {
-            if closed {
-                return Err("a closed edge on a line".into());
-            }
-            let m = *magnitude;
-            let param = |p: P3| dot(sub(p, *origin), *direction) / m;
-            let (ts, te) = (param(ps), param(pe));
-            if !((te - ts).abs() * m > 1e-12 * (1.0 + ts.abs().max(te.abs()) * m)) {
-                return Err("a degenerate edge on a line".into());
-            }
-            let with_step = ts < te;
-            let (lo, hi) = if with_step { (ts, te) } else { (te, ts) };
-            let start = crate::geom::add(*origin, scale(*direction, lo * m));
-            let end = crate::geom::add(start, scale(*direction, m));
-            Ok(Mapped { curve: BCurve::Line { start, end }, interval: [0.0, hi - lo], with_step, sense_mismatch: with_step != same_sense })
-        }
+        Curve::Line { origin, direction, magnitude } => map_line(*origin, *direction, *magnitude, ps, pe, same_sense, closed),
         Curve::Circle { position, radius } => {
             conic(BCurve::Circle { frame: frame(position), radius: *radius }, position, [*radius; 2], ps, pe, same_sense, full)
         }
@@ -2298,6 +2493,14 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
     let eps = 1e-9 * (b - a);
     if !curve_closed {
         if !((te - ts).abs() > eps) {
+            // Projection onto a bounded spline may snap two separated vertices to one end.
+            // A straight spline has the same support line as a LINE, whose projection is unbounded.
+            let chord = pb - pa;
+            let length = chord.len();
+            if length.is_finite() && length > tol && straight_spline(&curve, tol) {
+                let direction = chord * (1.0 / length);
+                return map_line([pa.x, pa.y, pa.z], [direction.x, direction.y, direction.z], length, ps, pe, same_sense, false);
+            }
             return Err("a degenerate edge on a spline".into());
         }
         let with_step = ts < te;

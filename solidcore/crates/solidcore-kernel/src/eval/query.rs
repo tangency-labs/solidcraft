@@ -762,7 +762,12 @@ pub fn bezier_spans(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Optio
 }
 
 /// A Bézier piece split at its middle (de Casteljau): its two halves.
-fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
+pub(crate) fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
+    split_at(c, 0.5)
+}
+
+/// Split homogeneous Bernstein controls at a parameter on the unit interval.
+pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
     let mut q = c.to_vec();
     let (mut left, mut right) = (Vec::new(), Vec::new());
     while let (Some(&first), Some(&last)) = (q.first(), q.last()) {
@@ -773,10 +778,10 @@ fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
             .zip(q.iter().skip(1))
             .map(|(a, b)| {
                 [
-                    a[0] * 0.5 + b[0] * 0.5,
-                    a[1] * 0.5 + b[1] * 0.5,
-                    a[2] * 0.5 + b[2] * 0.5,
-                    a[3] * 0.5 + b[3] * 0.5,
+                    a[0] * (1.0 - fraction) + b[0] * fraction,
+                    a[1] * (1.0 - fraction) + b[1] * fraction,
+                    a[2] * (1.0 - fraction) + b[2] * fraction,
+                    a[3] * (1.0 - fraction) + b[3] * fraction,
                 ]
             })
             .collect();

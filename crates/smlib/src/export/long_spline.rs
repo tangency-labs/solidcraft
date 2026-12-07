@@ -12,7 +12,9 @@ use solidcore_ops::Error;
 use solidcore_ops::curve_knots::reduce_to_points;
 use solidcore_record::brep as b;
 
-/// The most control points a spline of the portable record holds (`brep::knots`).
+/// The most control points an exported edge curve keeps: the cap the portable record had
+/// (`brep::knots`) before it took [`b::MAX_SPLINE_CONTROLS`]. A face's UV trim is kept up to
+/// the record's own cap.
 pub(super) const MAX_POINTS: usize = 4096;
 
 /// An edge's curves within the record's size, and the proved largest distance of either from what

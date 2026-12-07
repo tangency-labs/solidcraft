@@ -1,5 +1,37 @@
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::borrow::Cow;
+
+/// A Form continuity level, as Match's `order` and Surface's `continuity` take it: the word every
+/// other continuity takes, `g0`, `g1` or `g2` (any case), or the number the design keeps, 0, 1 or
+/// 2. The design keeps the number, so a design saved either way opens in any version.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Level(pub usize);
+
+impl<'de> Deserialize<'de> for Level {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let level = match Value::deserialize(d)? {
+            Value::Number(n) => n.as_u64().and_then(|n| usize::try_from(n).ok()),
+            Value::String(word) => solidcraft_kernel::Continuity::parse(&word).map(|g| g.order()),
+            _ => None,
+        };
+        level.map(Level).ok_or_else(|| D::Error::custom("must be a continuity: g0, g1 or g2 (or its number, 0, 1 or 2)"))
+    }
+}
+
+impl JsonSchema for Level {
+    fn schema_name() -> Cow<'static, str> {
+        "FormContinuity".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A continuity: `g0`, `g1` or `g2`, or its number (0, 1 or 2).",
+            "anyOf": [{"type": "string", "pattern": "^\\s*[gG][0-4]\\s*$"}, {"type": "integer", "minimum": 0}]
+        })
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -266,7 +298,7 @@ pub struct Surface {
     #[serde(default = "two")]
     pub segments: [usize; 2],
     #[serde(default)]
-    pub continuity: usize,
+    pub continuity: Level,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -280,7 +312,7 @@ pub struct Match {
     pub edges: Option<Vec<usize>>,
     pub edge: [usize; 2],
     #[serde(default)]
-    pub order: usize,
+    pub order: Level,
     pub position_mm: Option<f64>,
     pub tangent_deg: Option<f64>,
     pub curvature_relative: Option<f64>,

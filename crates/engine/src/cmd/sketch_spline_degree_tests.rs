@@ -1,7 +1,7 @@
 //! `sketch.spline.control_point` at the degree it is given (#12323): open, and closed into a loop.
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 use solidcraft_sketch::{CurveKind, Sketch};

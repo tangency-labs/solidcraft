@@ -401,6 +401,25 @@ fn keeps_material_behind(
         (Curve::from(circle), middle)
     };
     let zone = brep_zone_tol_3d(k, body, SmallTopoType::default());
+    // The middle in the part's material keeps material, and so does a middle on the part's
+    // boundary. The full classification first solves the point against every vertex, edge and
+    // face for the boundary (nearly all of this check's time on curved parts), and only off
+    // the boundary fires a ray for the region; that ray, fired alone, gives the same region.
+    // So a region in the material answers as the full classification would, on or off the
+    // boundary; any other answer (a void, a failed ray) is judged by the full classification.
+    match cache.query.point_3d_classify(k, body, middle, zone, false) {
+        Ok(fast) => {
+            if fast.point_class() == PointClassType::Region {
+                if let Some(EntityRef::Region(region)) = fast.object() {
+                    if body.region(region)?.is_void() == 0 {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => {}
+    }
     let class = cache.query.point_3d_classify(k, body, middle, zone, true)?;
     if class.point_class() != PointClassType::Region {
         return Ok(true);

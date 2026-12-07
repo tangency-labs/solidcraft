@@ -90,6 +90,11 @@ pub fn system(app: &SolveApp, ctx: Option<&egui::Context>) -> (serde_json::Map<S
         s.push_str(&format!("Window: {w}\n"));
         f.insert("window".into(), json!(w));
     }
+    // Which kernel made the bodies, the default route included, so triage knows.
+    let kernel = solidcraft_kernel::kernel_route();
+    s.push_str(&kernel.line());
+    s.push('\n');
+    f.insert("kernel".into(), json!(kernel));
     let locale = solidcraft_ui_text::language();
     f.insert("locale".into(), json!(locale));
     (f, s)
@@ -585,9 +590,9 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
     // ticked only when the person ticked it on their last report: their choice, kept for the next.
     let mut ticks = payload::Ticks { design: app.preferences.report_include_design, ..Default::default() };
     if let Some(ask) = &draft.agent {
-        // What the agent asked for, but the design and crash report stay the person's to tick:
-        // an agent's report may go without the dialog, so never on an earlier report's tick.
-        ticks = payload::Ticks { design: false, crash: false, ..ask.ticks };
+        // What the agent asked for, but the crash report stays the person's to tick, and the model
+        // box starts as the person left it, whatever the agent asked.
+        ticks = payload::Ticks { design: ticks.design, crash: false, ..ask.ticks };
         form.kind = ask.kind;
         form.app.clone_from(&ask.app);
         if !draft.title.is_empty() {

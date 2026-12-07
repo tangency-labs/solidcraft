@@ -74,7 +74,9 @@ use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
 use crate::surface::procedural_sweep::ProceduralSweep;
-use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
+use crate::surface::surface::assert_valid::{
+    fails_net_fold_test, grid_has_non_monotonic_points_to_rounding,
+};
 use crate::surface::surface::{
     p2::{BlendEndType, CurvatureType, DerivSurfDefinition},
     Surface,
@@ -727,6 +729,14 @@ impl PrimitiveCreation {
         } else {
             end_tangents_of(&section_planes, ends, a.brep(brep)?.tolerance())?
         };
+        // Not upstream: a drafted end leans outward from one loop's inside; a hole's inside is
+        // the other way, so not with holes.
+        if layer_count > 1 && end_tangents.iter().flatten().any(|e| e.angle != 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a drafted loft end needs sections without holes",
+            ));
+        }
         // Not upstream: an angle or a strength at an end conditions both ends of the free skin
         // once it is built. An angle turns about one loop's tangent: not with holes.
         let leaves = leaves_of(ends)?;
@@ -1150,6 +1160,16 @@ impl PrimitiveCreation {
                         a.brep(brep)?.tolerance(),
                     )?;
                 }
+                // not upstream (tangency-labs/solidcraft#20501): a fitted wall without a
+                // definition whose net alone doubles back (the profile's control points
+                // reaching past a bend the profile stays inside) takes knots along the
+                // profile: the same surface. A wall with a definition keeps the net its
+                // bound was certified on.
+                let net = if definition.is_none() {
+                    refined_along_profile(a.kernel(brep)?, &net)?.unwrap_or(net)
+                } else {
+                    net
+                };
                 let mut surface = Surface::from(net);
                 if let Some(definition) = definition {
                     surface.set_sweep_definition(definition);
@@ -1858,20 +1878,63 @@ fn refined_across_sections(
         if !net_turns_back(k, current)? {
             break;
         }
-        let (knots, _) = current.knots(SurfParamType::U, None)?;
-        let midpoints: Vec<f64> = knots
-            .windows(2)
-            .filter_map(|pair| {
-                let &[a, b] = pair else { return None };
-                let mid = a + (b - a) * 0.5;
-                (a < mid && mid < b).then_some(mid)
-            })
-            .collect();
-        let mut next = current.clone();
-        next.insert_knots(SurfParamType::U, &midpoints)?;
-        refined = Some(next);
+        refined = Some(with_spans_halved(current, SurfParamType::U)?);
     }
     Ok(refined)
+}
+
+/// `surface` with a knot inserted at the middle of every knot span in `direction`: the same
+/// surface, its control net nearer to it.
+fn with_spans_halved(surface: &BSplineSurface, direction: SurfParamType) -> Result<BSplineSurface> {
+    let (knots, _) = surface.knots(direction, None)?;
+    let midpoints: Vec<f64> = knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .filter_map(|(&a, &b)| {
+            let mid = a + (b - a) * 0.5;
+            (a < mid && mid < b).then_some(mid)
+        })
+        .collect();
+    let mut next = surface.clone();
+    next.insert_knots(direction, &midpoints)?;
+    Ok(next)
+}
+
+/// How many times [`refined_along_profile`] halves every span at most.
+const REFINE_ALONG_PROFILE: usize = 3;
+
+/// `net`, a fitted sweep wall (its sections V curves, the sweep running in U), with a knot at
+/// the middle of every span along the profile, up to [`REFINE_ALONG_PROFILE`] times, while it
+/// fails test #5 of the check ([`fails_net_fold_test`]: its control net doubles back on
+/// itself); `None` for a net that passes as it is, and for one that still fails after the
+/// last halving, which stays as it was made.
+///
+/// The test reads the net, and a profile's control points lie off the profile: a circle of
+/// radius `r`, a rational quadratic of four arcs, has its corner points at `r sqrt(2)` from
+/// its centre. Along a path whose bend is tighter than that but wider than `r` the tube does
+/// not fold, yet the row of a corner point, carried round the inside of the bend, steps back,
+/// and the check refused a valid wall (tangency-labs/solidcraft#20501). Knot insertion keeps
+/// the surface and brings the net to it: after `k` halvings the circle's corner points lie at
+/// `r / cos(pi / 2^(k + 2))`, that is 1.082 `r`, 1.020 `r` and 1.005 `r`. Nothing is refitted
+/// and no tolerance changes. A wall that folds through itself (the profile reaching past the
+/// bend) folds in every net, fails after the last halving too, and is refused as before, with
+/// the net it had.
+fn refined_along_profile(
+    k: &crate::kernel::Kernel,
+    net: &BSplineSurface,
+) -> Result<Option<BSplineSurface>> {
+    let mut refined: Option<BSplineSurface> = None;
+    for _ in 0..REFINE_ALONG_PROFILE {
+        let current = refined.as_ref().unwrap_or(net);
+        if !fails_net_fold_test(k, &Surface::from(current.clone()))? {
+            return Ok(refined);
+        }
+        refined = Some(with_spans_halved(current, SurfParamType::V)?);
+    }
+    match refined {
+        Some(last) if !fails_net_fold_test(k, &Surface::from(last.clone()))? => Ok(Some(last)),
+        _ => Ok(None),
+    }
 }
 
 /// Whether a control line of `surface` across the sections (U, one for each V index), or an

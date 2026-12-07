@@ -679,9 +679,18 @@ fn shown_now(s: &mut Session) -> crate::drawing_scene::SheetScene {
 /// What the note `added` answered for draws on `sheet`: its strokes point by point, its arrowheads'
 /// tips and its text runs' origins.
 fn drawn_parts(sheet: &crate::drawing_scene::SheetScene, added: &Value) -> (Vec<Vec<Vec2>>, Vec<Vec2>, Vec<Vec2>) {
-    use solidcraft_geom::paper::Item;
+    group_parts(drawn_group(sheet, added))
+}
+
+/// The group `sheet` draws for the note `added` answered for.
+fn drawn_group<'a>(sheet: &'a crate::drawing_scene::SheetScene, added: &Value) -> &'a solidcraft_geom::paper::Group {
     let id = ids::decode(added["note"].as_str().unwrap()).unwrap();
-    let group = sheet.scene.groups.iter().find(|g| g.object == id).unwrap_or_else(|| panic!("{} isn't drawn", added["note"]));
+    sheet.scene.groups.iter().find(|g| g.object == id).unwrap_or_else(|| panic!("{} isn't drawn", added["note"]))
+}
+
+/// What `group` draws: its strokes point by point, its arrowheads' tips and its text runs' origins.
+fn group_parts(group: &solidcraft_geom::paper::Group) -> (Vec<Vec<Vec2>>, Vec<Vec2>, Vec<Vec2>) {
+    use solidcraft_geom::paper::Item;
     let (mut strokes, mut tips, mut origins) = (Vec::new(), Vec::new(), Vec::new());
     for item in &group.items {
         match item {
@@ -914,6 +923,168 @@ fn a_sheet_notes_layout_is_where_its_preview_draws_it() {
     let [group] = preview.groups.as_slice() else { panic!("one group: {}", preview.groups.len()) };
     let origins: Vec<Vec2> = group.items.iter().filter_map(|item| if let Item::Text(text) = item { Some(text.origin) } else { None }).collect();
     assert_eq!(origins, vec![corners[0]], "{added}");
+}
+
+/// The note `params` would add, as the Note tool previews it, then added: the preview's one group, and
+/// what the add answered.
+fn previewed_then_added(s: &mut Session, params: Value) -> (solidcraft_geom::paper::Group, Value) {
+    let preview = crate::drawing_scene::note_preview_scene(s, &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+    let [group] = <[_; 1]>::try_from(preview.groups).unwrap_or_else(|groups| panic!("one group: {}", groups.len()));
+    (group, run(s, ADD, params))
+}
+
+/// That `preview` draws what the note `added` answered for: its leaders, arrowheads and text where its
+/// layout says they sit, exactly, and item for item the group `sheet` draws for it once placed.
+fn previews_as_placed(preview: &solidcraft_geom::paper::Group, added: &Value, sheet: &crate::drawing_scene::SheetScene) {
+    let (leaders, arrows, text_box) = laid_out(added);
+    let (strokes, tips, origins) = group_parts(preview);
+    assert_eq!(tips, arrows.iter().map(|(tip, _)| *tip).collect::<Vec<_>>(), "{added}");
+    // A drawn leader starts at its arrowhead's base, the layout's at the arrow's tip.
+    assert!(strokes.len() == leaders.len() && strokes.iter().zip(&leaders).all(|(line, leader)| line[1..] == leader[1..]), "{strokes:?} {added}");
+    assert_eq!(origins, text_box.map(|corners| vec![corners[0]]).unwrap_or_default(), "{added}");
+    assert_eq!(preview.items, drawn_group(sheet, added).items, "the preview is the placed note's group: {added}");
+}
+
+/// A note on a view, an edge (its middle, or where it was picked), a corner, or an edge with two more
+/// leaders previews as the sheet draws it once placed and as its layout says it sits (#4896): one
+/// function lays out the draft and the placed note. The edge's middle (40, 0, 0) is at (150, 135).
+#[test]
+fn a_note_on_a_view_or_its_model_previews_where_it_is_placed() {
+    let (mut s, _, view, [bracket, second]) = placed();
+    let v = ids::encode(view);
+    let on = |point: [i32; 3], occurrence: u64| json!({"point": point, "path": [occurrence]});
+    let cases = [
+        json!({"anchor": {"edge": {"view": v, "edge": on([40, 0, 0], bracket)}}, "at": [60, 40], "content": "Deburr", "align": "centre"}),
+        json!({"anchor": {"edge": {"view": v, "edge": on([20, 0, 0], bracket)}}, "at": [60, 40], "content": "Here", "at_edge": "picked"}),
+        json!({"anchor": {"view": v}, "at": [0, -30], "content": "Chamfer", "align": "centre"}),
+        json!({"anchor": {"corner": {"view": v, "corner": on([0, 0, 0], bracket)}}, "at": [-60, 40], "content": "Corner"}),
+        json!({
+            "anchor": {"edge": {"view": v, "edge": on([40, 0, 0], bracket)}}, "at": [60, 40], "content": "Deburr", "align": "centre",
+            "branches": [{"corner": on([0, 0, 0], bracket)}, {"corner": on([180, 0, 30], second)}],
+        }),
+    ];
+    let shown: Vec<_> = cases.into_iter().map(|params| previewed_then_added(&mut s, params)).collect();
+    let sheet = sheet_now(&s);
+    for (preview, added) in &shown {
+        previews_as_placed(preview, added, &sheet);
+    }
+    let tips = group_parts(&shown[0].0).1;
+    assert!(tips.len() == 1 && tips[0].dist(Vec2::new(150.0, 135.0)) < 1e-9, "{tips:?}");
+    assert_eq!(group_parts(&shown[4].0).1.len(), 3, "three leaders, three arrowheads");
+}
+
+/// ConstantijnCrijnen's countercheck on #4896, previewed: the centred "Deburr" at (60, 40) on the first
+/// copy's bottom front edge's middle (40, 0, 0), its front view at 1:1 on (200, 150) turned 90°. The
+/// placed note's place turns with its view to (-40, 60); its leader's tip is at (215, 100) and its text
+/// box's middle at (160, 210), still level. The same draft previewed now is drawn where the sheet draws
+/// the placed note and where its layout says it sits.
+#[test]
+fn a_note_on_a_turned_views_edge_previews_where_it_is_placed() {
+    let (mut s, _, view, [bracket, _]) = placed();
+    let added = on_edge(&mut s, view, bracket);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"rotation": 90}}));
+    let inspected = run(&mut s, INSPECT, json!({"note": added["note"]}));
+    let at = inspected["record"]["at"].clone();
+    assert!(xy(&at).dist(Vec2::new(-40.0, 60.0)) < 1e-9, "{inspected}");
+    let (leaders, arrows, text_box) = laid_out(&inspected);
+    let corners = text_box.unwrap_or_else(|| panic!("no text box: {inspected}"));
+    assert!(arrows.len() == 1 && arrows[0].0.dist(Vec2::new(215.0, 100.0)) < 1e-9, "{inspected}");
+    assert!(middle(&corners).dist(Vec2::new(160.0, 210.0)) < 1e-9, "{inspected}");
+    assert!((corners[1].y - corners[0].y).abs() < 1e-9, "its text stays level: {corners:?}");
+
+    let draft = json!({"anchor": {"edge": {"view": ids::encode(view), "edge": {"point": [40, 0, 0], "path": [bracket]}}}, "at": at, "content": "Deburr", "align": "centre"});
+    let preview = crate::drawing_scene::note_preview_scene(&s, &draft).unwrap();
+    let [group] = preview.groups.as_slice() else { panic!("one group: {}", preview.groups.len()) };
+    let (strokes, tips, origins) = group_parts(group);
+    assert!(tips.len() == 1 && tips[0].dist(arrows[0].0) < 1e-9, "{tips:?} {inspected}");
+    assert!(origins.len() == 1 && origins[0].dist(corners[0]) < 1e-9, "{origins:?} {inspected}");
+    assert!(strokes.len() == 1 && strokes[0][1..].iter().zip(&leaders[0][1..]).all(|(a, b)| a.dist(*b) < 1e-9), "{strokes:?} {inspected}");
+    let (drawn_strokes, drawn_tips, drawn_origins) = drawn_parts(&sheet_now(&s), &added);
+    let near = |a: &[Vec2], b: &[Vec2]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dist(*b) < 1e-8);
+    assert!(near(&tips, &drawn_tips) && near(&origins, &drawn_origins), "{tips:?} {drawn_tips:?} {origins:?} {drawn_origins:?}");
+    assert!(drawn_strokes.len() == 1 && near(&strokes[0], &drawn_strokes[0]), "{strokes:?} {drawn_strokes:?}");
+}
+
+/// A draft is refused as its add is, in the add's words, and changes nothing: a point on no edge, a
+/// view the drawing hasn't got, an edge filleted away since it was picked (or, if the add still finds
+/// an edge there, drawn as that add places it). A draft on a view the sheet can't draw yet is refused
+/// in the sheet's words, which the placed note's layout gives too.
+#[test]
+fn a_draft_note_is_refused_as_its_add_is() {
+    let (mut s, _, view, [bracket, _]) = placed();
+    let v = ids::encode(view);
+    let same_as_add = |s: &mut Session, params: Value| {
+        let before = saved(s);
+        let previewed = crate::drawing_scene::note_preview_scene(s, &params).err().map(|e| e.to_string());
+        let previewed = previewed.unwrap_or_else(|| panic!("previewed: {params}"));
+        assert_eq!(saved(s), before, "{params}");
+        assert_eq!(previewed, refused(s, ADD, params.clone()), "{params}");
+    };
+    same_as_add(&mut s, json!({"anchor": {"edge": {"view": v, "edge": {"point": [40, 20, 15], "path": [bracket]}}}, "at": [60, 40], "content": "x"}));
+    same_as_add(&mut s, json!({"anchor": {"edge": {"view": v, "edge": [1e9, 0, 0]}}, "at": [0, 0], "content": "x"}));
+    same_as_add(
+        &mut s,
+        json!({"anchor": {"edge": {"view": ids::encode(99), "edge": {"point": [40, 0, 0], "path": [bracket]}}}, "at": [0, 0], "content": "x"}),
+    );
+    same_as_add(&mut s, json!({"anchor": {"view": v}, "at": [0, 0], "content": []}));
+    same_as_add(&mut s, json!({"anchor": {"sheet": "Sheet 1"}, "at": [0, 0], "content": "x", "branches": [{"corner": [0, 0, 0]}]}));
+
+    let draft = json!({"anchor": {"edge": {"view": v, "edge": {"point": [40, 0, 0], "path": [bracket]}}}, "at": [60, 40], "content": "Deburr"});
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "component.activate", json!({"component": "Bracket"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 0]], "radius": 2, "body": "Box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "drawing.open", drawing);
+    match crate::drawing_scene::note_preview_scene(&s, &draft) {
+        Err(e) => assert_eq!(e.to_string(), refused(&mut s, ADD, draft), "the add's words"),
+        Ok(preview) => {
+            let [group] = <[_; 1]>::try_from(preview.groups).unwrap_or_else(|groups| panic!("one group: {}", groups.len()));
+            let added = run(&mut s, ADD, draft);
+            previews_as_placed(&group, &added, &sheet_now(&s));
+        }
+    }
+
+    let not_drawn = "its view isn't drawn";
+    let (mut s, _, view, _) = placed();
+    crate::drawing_scene::tests::not_drawable_yet(&mut s, view);
+    let draft = json!({"anchor": {"view": ids::encode(view)}, "at": [0, -30], "content": "Chamfer"});
+    let e = crate::drawing_scene::note_preview_scene(&s, &draft).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("previewed"));
+    assert!(e.contains(not_drawn), "{e}");
+    let added = run(&mut s, ADD, draft);
+    assert!(added.get("layout").is_none() && added["layout_why"] == not_drawn, "{added}");
+}
+
+/// A note on a sheet previews as it did before notes on a view could: item for item the group the sheet
+/// draws for it once placed, with no leader, set from the sheet's corner.
+#[test]
+fn a_sheet_notes_preview_is_the_sheets_own_group() {
+    let (mut s, ..) = placed();
+    let params = json!({"anchor": {"sheet": "Sheet 1"}, "at": [20, 20], "content": "General note", "align": "centre"});
+    let (preview, added) = previewed_then_added(&mut s, params);
+    previews_as_placed(&preview, &added, &sheet_now(&s));
+    let (strokes, tips, _) = group_parts(&preview);
+    assert!(strokes.is_empty() && tips.is_empty(), "no leader: {strokes:?} {tips:?}");
+}
+
+/// A preview adds nothing and makes no undo step, of a note on an edge as of one on a sheet: the
+/// drawing's bytes, its notes and the undo and redo lists stay as they were, and evaluates no model;
+/// undo then takes back the note added before, not a draft.
+#[test]
+fn a_notes_preview_changes_nothing() {
+    let (mut s, _, view, [bracket, _]) = placed();
+    on_edge(&mut s, view, bracket);
+    let (before, undo, redo, evaluations) = (saved(&s), s.undo.len(), s.redo.len(), s.evaluations);
+    let edge = json!({"anchor": {"edge": {"view": ids::encode(view), "edge": {"point": [40, 0, 0], "path": [bracket]}}}, "at": [-60, 40], "content": "Draft"});
+    let sheet = json!({"anchor": {"sheet": "Sheet 1"}, "at": [20, 20], "content": "Draft"});
+    for params in [edge, sheet] {
+        crate::drawing_scene::note_preview_scene(&s, &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+        assert_eq!(saved(&s), before, "{params}");
+        assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), (undo, redo, evaluations), "{params}");
+    }
+    assert_eq!(s.drawing("test").unwrap().notes.len(), 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().notes.len(), 0, "undo takes back the note added, not a draft");
 }
 
 /// A note on a view of another configuration row lays out as that row draws it, where the sheet draws

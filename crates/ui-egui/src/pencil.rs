@@ -1,12 +1,14 @@
-//! Pencil mode (Preferences › Sketch, web app): pen and finger taps select; fingers move the view.
+//! Pen selection and Pencil mode finger input.
 //!
-//! With the preference on:
+//! Regardless of Pencil mode:
 //! - a pen tap adds an item to the selection or takes it out, and a pen tap on empty space
 //!   clears the selection (`viewport::show`, `pen_select`);
 //! - with the Line tool's chain open, a pen tap where nothing snaps ends the chain and keeps
 //!   what is drawn ([`tap_ends_chain`]); a tap on a point still draws to it;
 //! - a pen double-tap selects the whole body, or the whole sketch, of the item under it
 //!   ([`whole`]);
+//!
+//! With Pencil mode on:
 //! - a short, still finger tap in the open view clicks on lift ([`filter`]). Presses stay out
 //!   of the frame until then; touchscreen orbit, pan and pinch read the touch events, not the
 //!   press. A finger on a panel, a window, a button over the view or the view's axes still clicks
@@ -484,8 +486,7 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
 /// horizontal or vertical alignment don't count, so a tap off the drawing ends it, and a tap on a
 /// point still draws to it, so an outline can close.
 pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
-    app.preferences.pencil_mode
-        && is_pen_release(app.pen_release, p)
+    is_pen_release(app.pen_release, p)
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
         && crate::viewport::sketch_point_at(app, proj, p).is_some_and(|(_, snapped)| snapped.is_none())
         && !crate::viewport::pick_for_tool(app, proj, p).iter().any(|hit| matches!(hit, Hit::Vertex { .. }))
