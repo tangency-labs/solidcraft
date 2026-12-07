@@ -4926,6 +4926,8 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     d.inputs[1].items = vec![Sel::Plane { name: "YZ".into() }];
     // What Join was set to for bodies is not sent with components.
     d.extra.insert("combine".into(), json!(true));
+    d.extra.insert("name".into(), json!("Twin"));
+    d.extra.insert("feature_edit_name".into(), json!("Twin"));
     d.extra.insert("as".into(), json!("opposite_hand"));
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1, json!({"plane": "YZ", "components": [first.to_string()], "as": "opposite_hand"}));

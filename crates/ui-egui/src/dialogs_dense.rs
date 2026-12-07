@@ -1431,6 +1431,10 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     if d.editing.is_some() {
         return false;
     }
+    // Mirrored components are placements, with no feature to name.
+    if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+        return false;
+    }
     matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
 }
 
@@ -1769,13 +1773,24 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
             if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
-                extra_segments(
+                let current = usize::from(d.extra.get("as").and_then(Value::as_str) == Some("opposite_hand"));
+                let mut selected = current;
+                render(
                     host,
-                    tr!("ui.mirror_copy_as"),
-                    &mut d.extra,
-                    "as",
-                    &[(tr!("ui.mirror_same_part"), "instance"), (tr!("ui.mirror_opposite_hand"), "opposite_hand")],
+                    [Field::choice(
+                        "mirror_as",
+                        tr!("ui.mirror_copy_as"),
+                        &mut selected,
+                        &[tr!("ui.mirror_same_part"), tr!("ui.mirror_opposite_hand")],
+                    )],
                 );
+                if selected != current {
+                    if selected == 1 {
+                        d.extra.insert("as".into(), json!("opposite_hand"));
+                    } else {
+                        d.extra.remove("as");
+                    }
+                }
                 let mut follow = d.extra.get("follow").and_then(Value::as_bool).unwrap_or(true);
                 let before = follow;
                 render(host, [Field::toggle("mirror_follow", tr!("ui.mirror_keep_mirrored"), &mut follow)]);

@@ -103,7 +103,7 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
                         cmd,
                         format!(
                             "{part} is not symmetric about its own X, Y or Z mid-plane, so another placement of it cannot show its mirror image: \
-                             use as: opposite_hand for a new opposite-hand part, or give symmetry: X, Y or Z to place it anyway"
+                             choose Opposite Hand (as: opposite_hand) for a new opposite-hand part, or give symmetry: X, Y or Z to place it anyway"
                         ),
                     )
                 })?,
