@@ -49,9 +49,9 @@ pub(crate) struct AnnotateEntry {
     /// The design it was entered in: another design open in the session is never in the mode.
     document_id: String,
     /// The design as it was then, for Cancel.
-    doc: Arc<Document>,
+    pub(crate) doc: Arc<Document>,
     /// The newest undo step then: the mode's steps are the ones after it.
-    undo_top: Option<Arc<Document>>,
+    pub(crate) undo_top: Option<Arc<Document>>,
     /// How many undo steps there were then. Two steps can hold the same design (a visibility
     /// change keeps it), so the entry is the newest step holding it at or before this place.
     undo_len: usize,
