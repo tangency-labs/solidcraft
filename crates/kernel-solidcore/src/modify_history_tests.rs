@@ -327,7 +327,7 @@ fn offset_moves_a_face() {
     // Into the body by its whole height: nothing is left behind the face.
     let e = crate::offset_faces(&b, &[top], -20.0).unwrap_err();
     assert!(e.to_string().contains("no room"), "{e}");
-    assert!(e.to_string().contains("the face moves in too far"), "{e}");
+    assert!(e.to_string().contains("the face may move in too far"), "{e}");
 }
 
 #[test]
@@ -658,6 +658,7 @@ mod smlib {
         for t in [8.8, 9.5, 12.0] {
             let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
             assert!(e.contains("no room"), "{t}: {e}");
+            assert!(e.contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body: "), "{t}: {e}");
             let deepest =
                 e.split("the deepest point the search found is ").nth(1).and_then(|r| r.split(" mm").next()).and_then(|d| d.parse::<f64>().ok());
             assert!(deepest.is_some_and(|d| d > 8.78 && d <= inradius), "{t}: {e}");
@@ -668,6 +669,7 @@ mod smlib {
         assert!(!e.contains("no room") && e.contains("closes to nothing"), "{e}");
         let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], 8.8).unwrap_err();
         assert!(e.to_string().contains("no room"), "{e}");
+        assert!(e.to_string().contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body"), "{e}");
     }
 
     /// A hole's wall is stored as two halves; a pick on the line between them opens the whole
