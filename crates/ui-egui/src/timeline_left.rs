@@ -787,7 +787,14 @@ fn vertical_group_row(
         *drag = Some(Drag::Items(selected_drag_items(app, origin_x, group.parent)));
     }
     if !renaming && response.double_clicked() {
-        start_folder_rename(app, group.id);
+        // A gear set's folder opens the Gears dialog on the set; any other is renamed.
+        if crate::dialogs_gears::is_set(app, group.id) {
+            if let Err(why) = crate::dialogs_gears::open_set(app, group.id) {
+                app.set_status(why, true);
+            }
+        } else {
+            start_folder_rename(app, group.id);
+        }
     }
     if response.secondary_clicked() && !selected {
         select_only(app, TimelineItem::Group(group.id));

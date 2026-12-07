@@ -1,0 +1,437 @@
+{
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      1,
+      0
+     ]
+    },
+    "name": "Pitch circles",
+    "project_edges": false
+   }
+  },
+  {
+   "command": "sketch.circle.center",
+   "params": {
+    "center": [
+     0,
+     0
+    ],
+    "radius": 20,
+    "id": "a"
+   }
+  },
+  {
+   "command": "sketch.circle.center",
+   "params": {
+    "center": [
+     50,
+     0
+    ],
+    "radius": 30,
+    "id": "b"
+   }
+  },
+  {
+   "command": "sketch.constraint.coincident",
+   "params": {
+    "a": "a.center",
+    "b": "origin"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "a"
+    ],
+    "type": "diameter",
+    "value": "40 mm"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "b"
+    ],
+    "type": "diameter",
+    "value": "60 mm"
+   }
+  },
+  {
+   "command": "sketch.constraint.tangent",
+   "params": {
+    "a": "a",
+    "b": "b"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "origin",
+     "b.center"
+    ],
+    "type": "vertical",
+    "value": "0 mm"
+   }
+  },
+  {
+   "command": "sketch.circle.center",
+   "params": {
+    "center": [
+     0,
+     0
+    ],
+    "radius": 4,
+    "id": "abore"
+   }
+  },
+  {
+   "command": "sketch.constraint.concentric",
+   "params": {
+    "a": "abore",
+    "b": "a"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "abore"
+    ],
+    "type": "diameter",
+    "value": "8 mm"
+   }
+  },
+  {
+   "command": "sketch.circle.center",
+   "params": {
+    "center": [
+     0,
+     0
+    ],
+    "radius": 8,
+    "id": "ahub"
+   }
+  },
+  {
+   "command": "sketch.constraint.concentric",
+   "params": {
+    "a": "ahub",
+    "b": "a"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "ahub"
+    ],
+    "type": "diameter",
+    "value": "16 mm"
+   }
+  },
+  {
+   "command": "sketch.circle.center",
+   "params": {
+    "center": [
+     50,
+     0
+    ],
+    "radius": 4,
+    "id": "bbore"
+   }
+  },
+  {
+   "command": "sketch.constraint.concentric",
+   "params": {
+    "a": "bbore",
+    "b": "b"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "bbore"
+    ],
+    "type": "diameter",
+    "value": "8 mm"
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": {
+     "origin": [
+      0,
+      0,
+      0
+     ],
+     "x_dir": [
+      1,
+      0,
+      0
+     ],
+     "y_dir": [
+      0,
+      0,
+      1
+     ]
+    },
+    "name": "Shafts",
+    "project_edges": false
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      -30
+     ],
+     [
+      0,
+      36
+     ]
+    ],
+    "ids": [
+     "s1"
+    ]
+   }
+  },
+  {
+   "command": "sketch.constraint.horizontal_vertical",
+   "params": {
+    "line": "s1",
+    "mode": "vertical"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "origin",
+     "s1.start"
+    ],
+    "type": "horizontal",
+    "value": "0 mm"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "origin",
+     "s1.start"
+    ],
+    "type": "vertical",
+    "value": "30 mm"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "s1"
+    ],
+    "value": "66 mm"
+   }
+  },
+  {
+   "command": "sketch.point",
+   "params": {
+    "point": [
+     0,
+     -20
+    ],
+    "id": "p1"
+   }
+  },
+  {
+   "command": "sketch.constraint.coincident",
+   "params": {
+    "a": "p1",
+    "b": "s1"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "origin",
+     "p1"
+    ],
+    "type": "vertical",
+    "value": "20 mm"
+   }
+  },
+  {
+   "command": "sketch.point",
+   "params": {
+    "point": [
+     0,
+     28
+    ],
+    "id": "p2"
+   }
+  },
+  {
+   "command": "sketch.constraint.coincident",
+   "params": {
+    "a": "p2",
+    "b": "s1"
+   }
+  },
+  {
+   "command": "sketch.dimension",
+   "params": {
+    "entities": [
+     "origin",
+     "p2"
+    ],
+    "type": "vertical",
+    "value": "28 mm"
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "gear.create",
+   "params": {
+    "name": "Spur pair",
+    "items": [
+     {
+      "id": "A",
+      "type": "spur",
+      "components": [
+       {
+        "sketch": "Pitch circles",
+        "curve": "a",
+        "slot": "pitch"
+       },
+       {
+        "sketch": "Pitch circles",
+        "curve": "abore",
+        "slot": "bore"
+       },
+       {
+        "sketch": "Pitch circles",
+        "curve": "ahub",
+        "slot": "hub"
+       },
+       {
+        "sketch": "Shafts",
+        "curve": "s1",
+        "slot": "axis"
+       },
+       {
+        "sketch": "Shafts",
+        "point": "p1",
+        "slot": "bearing"
+       },
+       {
+        "sketch": "Shafts",
+        "point": "p2",
+        "slot": "bearing"
+       }
+      ],
+      "module_block": "M"
+     },
+     {
+      "id": "B",
+      "type": "spur",
+      "components": [
+       {
+        "sketch": "Pitch circles",
+        "curve": "b",
+        "slot": "pitch"
+       },
+       {
+        "sketch": "Pitch circles",
+        "curve": "bbore",
+        "slot": "bore"
+       }
+      ],
+      "module_block": "M"
+     }
+    ],
+    "links": [
+     {
+      "a": {
+       "item": "A",
+       "gear": 0
+      },
+      "b": {
+       "item": "B",
+       "gear": 0
+      },
+      "kind": "mesh"
+     }
+    ],
+    "assembly": true,
+    "module_blocks": [
+     {
+      "id": "M",
+      "module": 2
+     }
+    ],
+    "drive": {
+     "item": "A",
+     "gear": 0,
+     "rpm": 1000,
+     "torque": 2
+    },
+    "clearance_body": {
+     "bearing": "608",
+     "bearing_fit": 0.15
+    }
+   }
+  },
+  {
+   "command": "browser.visibility",
+   "params": {
+    "visible": false,
+    "items": [
+     "Housing cutout"
+    ]
+   }
+  },
+  {
+   "command": "gear.ratio",
+   "params": {
+    "a": {
+     "item": "A",
+     "gear": 0
+    },
+    "b": {
+     "item": "B",
+     "gear": 0
+    }
+   }
+  }
+ ]
+}

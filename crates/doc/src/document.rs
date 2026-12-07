@@ -2881,6 +2881,28 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
     },
+    /// A whole gear set or drivetrain from the Gear Generator as one feature: the set's
+    /// parameters (`gear.create`'s, as the generator keeps them) and the sketches it is read
+    /// from. Each evaluation reads those sketches again, plans the set (`solidcraft_gear`) and
+    /// builds every body in memory, sections and profiles as curves of their own (no sketches):
+    /// one body per rigid member (a gear, or a shaft with the gears on it), then the keep-out
+    /// body when the set asks for one. The bodies are new ones, or join, cut or intersect
+    /// `targets` as any tool feature's; the keep-out can instead cut the bodies in
+    /// `keep_out_cuts` (a housing gets its cavity in the same step).
+    Gears {
+        /// The set's parameters (a JSON object, `gear.create`'s).
+        params: serde_json::Value,
+        /// The sketches the set is drawn in (its `sketch` parameter, in order).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sketches: Vec<SketchId>,
+        #[serde(default)]
+        operation: Operation,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        targets: Vec<BodyName>,
+        /// Bodies the keep-out body is cut from (it is then no body of its own).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keep_out_cuts: Vec<BodyName>,
+    },
     /// Sheet metal base flange: a sheet from a closed profile (thickness from the rule).
     SheetBase {
         sketch: SketchId,
@@ -5449,6 +5471,7 @@ impl FeatureKind {
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
+            FeatureKind::Gears { .. } => "GearsFeature",
         }
     }
 
@@ -5560,6 +5583,7 @@ impl FeatureKind {
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
             FeatureKind::CapturePosition { .. } => "capture_position",
+            FeatureKind::Gears { .. } => "gears",
         }
     }
 
@@ -5670,6 +5694,7 @@ impl FeatureKind {
             "MeshReduceFeature" => "mesh_reduce",
             "RepairFeature" => "repair",
             "CapturePositionFeature" => "capture_position",
+            "GearsFeature" => "gears",
             _ => return None,
         })
     }
@@ -5795,6 +5820,7 @@ impl FeatureKind {
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
+            FeatureKind::Gears { .. } => DefaultFeatureKind::Gears,
         }
     }
 }
@@ -5949,6 +5975,7 @@ define_default_feature_kinds!(
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
+    Gears => ("Gears", "feature_name.Gears", None),
 );
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

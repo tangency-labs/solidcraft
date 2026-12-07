@@ -101,6 +101,7 @@ pub const DOCUMENTED: &[&str] = &[
     "frame.plate",
     "frame.rotate_member",
     "frame.trim",
+    "gear.create",
     "gear.edit",
     "gear.insert",
     "generator.insert",

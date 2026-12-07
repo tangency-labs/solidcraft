@@ -1,0 +1,5 @@
+# Backups and locks the CLI and the app leave beside a document.
+*.sc.bak
+.~*.lock
+# Designs built from the scripts.
+*.sc

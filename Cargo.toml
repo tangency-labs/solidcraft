@@ -35,6 +35,7 @@ solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid", default-feat
 solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-features = false, features = ["parallel"] }
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication", default-features = false }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", default-features = false }
+solidcraft-gear = { path = "crates/gear", default-features = false }
 solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
 solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
 solidcraft-feature-cam = { path = "crates/feature-cam" }

@@ -764,7 +764,9 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     // Cell Grid cuts a sketch's area into a part, as Hole and Emboss do: it follows Hole in the menu.
-    Section { tab: "MODEL", panel: "CREATE", promoted: 3, ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid"] },
+    // The Gear Generator is the one generator on the Model tab: a button of its own beside Hole
+    // instead of a row at the bottom of the Create menu (before Hole, so Cell Grid still follows Hole).
+    Section { tab: "MODEL", panel: "CREATE", promoted: 4, ids: &["solid.extrude", "solid.revolve", "gear.create", "solid.hole", "solid.cell_grid"] },
     Section {
         tab: "MODEL",
         panel: "MODIFY",
@@ -1198,6 +1200,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("document.units", "Units"),
     ("frame.rotate_member", "Rotate"),
     ("frame.trim", "Trim"),
+    ("gear.create", "Gears"),
     ("generator.insert", "Ordering Code"),
     ("inspect.accessibility", "Access"),
     ("inspect.center_of_mass", "Mass Center"),
@@ -1375,7 +1378,7 @@ pub fn legacy_panel(tab: &str, panel: &str) -> Option<(&'static str, &'static st
     })
 }
 
-/// Timeline and browser icon of the sheet metal and plastic features (`None`: not one of them).
+/// Timeline and browser icon of the sheet metal, plastic and Gears features (`None`: not one of them).
 pub fn feature_icon(k: &FeatureKind) -> Option<&'static str> {
     Some(match k {
         FeatureKind::SheetBase { .. } | FeatureKind::SheetContour { .. } | FeatureKind::SheetFlange { .. } => "flange",
@@ -1395,6 +1398,7 @@ pub fn feature_icon(k: &FeatureKind) -> Option<&'static str> {
         FeatureKind::Rest { .. } => "rest",
         FeatureKind::Rib { web: true, .. } => "web",
         FeatureKind::Rib { .. } => "rib",
+        FeatureKind::Gears { .. } => "gear_generator",
         _ => return None,
     })
 }
@@ -2592,7 +2596,7 @@ mod tests {
         let specs = solidcraft_engine::command_specs();
         for (panel, expected) in [
             ("SKETCH", vec!["sketch.create"]),
-            ("CREATE", vec!["solid.extrude", "solid.revolve", "solid.hole"]),
+            ("CREATE", vec!["solid.extrude", "solid.revolve", "gear.create", "solid.hole"]),
             ("MODIFY", vec!["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull"]),
             ("ARRANGE", vec!["solid.move", "solid.mirror", "solid.pattern.rectangular"]),
             ("CONSTRUCT", vec!["construct.plane", "construct.axis", "construct.point"]),

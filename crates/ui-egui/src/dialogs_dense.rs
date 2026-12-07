@@ -105,6 +105,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             _ => k.simple_metadata().map(|(command, _)| command),
         },
         Kind::Frame(_) => Some("frame.member"),
+        Kind::Gears(_) => Some("gear.create"),
         Kind::EndCap(_) => Some("frame.end_cap"),
         Kind::EndPlate(_) => Some("frame.end_plate"),
         Kind::Dogbone(_) => Some("solid.dogbone"),
@@ -752,6 +753,13 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             error_rows(app, ctx, d, ui);
             return false;
+        }
+        // The Gears window draws its own cards and lists: its picks are gear cards, and its
+        // Targets show with its output.
+        Kind::Gears(k) => {
+            let enter = crate::dialogs_gears_view::rows(app, ui, k, &mut d.inputs, &mut d.active, &mut d.list_hover);
+            error_rows(app, ctx, d, ui);
+            return enter;
         }
         _ => {}
     }

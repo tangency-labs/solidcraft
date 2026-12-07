@@ -75,6 +75,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-holes", Class::Layer(1)),
     ("feature-route", Class::Layer(1)),
     ("feature-shaft-spline", Class::Layer(1)),
+    // gear geometry: tooth profiles, meshing, strength and the planning of a gear set, on the shaft-spline crate's teeth
+    ("gear", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
@@ -91,6 +93,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("render", Class::Layer(1)),
     // multibody dynamics (rigid bodies, joints, forces, time integration; geom only)
     ("dynamics", Class::Layer(1)),
+    // gear geometry: involute, cycloidal, bevel, worm and crossed gears as plans of solid steps; depends only on profile
+    ("gear", Class::Layer(1)),
     ("doc", Class::Layer(2)),
     ("io", Class::Layer(3)),
     // the stable snapshot analysis tools read designs through (reads designs with io)
@@ -186,6 +190,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
+    &["feature-shaft-spline", "gear"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
