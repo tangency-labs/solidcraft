@@ -3029,6 +3029,22 @@ mod tests {
 mod cad_geom_pins {
     use super::*;
 
+    /// The bits of `x`, every NaN alike: Rust promises no NaN's sign or payload (LLVM may swap
+    /// the operands of `+` and `*`), so equal results are equal values with NaN as one value.
+    trait Canon {
+        fn canon(self) -> u64;
+    }
+
+    impl Canon for f64 {
+        fn canon(self) -> u64 {
+            if self.is_nan() {
+                u64::MAX
+            } else {
+                self.to_bits()
+            }
+        }
+    }
+
     /// The kernel's code before it called cad-geom, verbatim on its own types.
     mod before {
         use super::{Point3, Transform, Vec3};
@@ -3167,11 +3183,11 @@ mod cad_geom_pins {
     }
 
     fn bits3(v: [f64; 3]) -> [u64; 3] {
-        v.map(f64::to_bits)
+        v.map(Canon::canon)
     }
 
     fn bits16(m: [[f64; 4]; 4]) -> [[u64; 4]; 4] {
-        m.map(|r| r.map(f64::to_bits))
+        m.map(|r| r.map(Canon::canon))
     }
 
     const N: usize = 20_000;
@@ -3183,13 +3199,13 @@ mod cad_geom_pins {
         for _ in 0..N {
             let (a, b, c) = (g.v(), g.v(), g.v());
             assert_eq!(
-                cad_geom::vector::triple_product(a, b, c).to_bits(),
-                before::triple_product(v(a), v(b), v(c)).to_bits(),
+                cad_geom::vector::triple_product(a, b, c).canon(),
+                before::triple_product(v(a), v(b), v(c)).canon(),
                 "{a:?} {b:?} {c:?}"
             );
             assert_eq!(
-                cad_geom::vector::distance_along(a, b, c).to_bits(),
-                before::distance_along(v(a), v(b), v(c)).to_bits(),
+                cad_geom::vector::distance_along(a, b, c).canon(),
+                before::distance_along(v(a), v(b), v(c)).canon(),
                 "{a:?} {b:?} {c:?}"
             );
             assert_eq!(
@@ -3209,8 +3225,8 @@ mod cad_geom_pins {
             let (m, n) = (g.m(), g.m());
             let (tm, tn) = (Transform { m }, Transform { m: n });
             assert_eq!(
-                cad_geom::affine::linear_determinant(&m).to_bits(),
-                before::linear_determinant(&tm).to_bits(),
+                cad_geom::affine::linear_determinant(&m).canon(),
+                before::linear_determinant(&tm).canon(),
                 "{m:?}"
             );
             assert_eq!(
@@ -3230,8 +3246,8 @@ mod cad_geom_pins {
             );
             // The kernel's own entry points, now over cad-geom, answer as before too.
             assert_eq!(
-                tm.linear_determinant().to_bits(),
-                before::linear_determinant(&tm).to_bits()
+                tm.linear_determinant().canon(),
+                before::linear_determinant(&tm).canon()
             );
             assert_eq!(bits16(tm.concat(&tn).m), bits16(before::concat(&tm, &tn).m));
             assert_eq!(
@@ -3239,12 +3255,12 @@ mod cad_geom_pins {
                 bits3(before::transform_point(&tm, v(a)).to_array())
             );
             assert_eq!(
-                v(a).triple_product(v(b), v(c)).to_bits(),
-                before::triple_product(v(a), v(b), v(c)).to_bits()
+                v(a).triple_product(v(b), v(c)).canon(),
+                before::triple_product(v(a), v(b), v(c)).canon()
             );
             assert_eq!(
-                v(a).distance_along(v(b), v(c)).to_bits(),
-                before::distance_along(v(a), v(b), v(c)).to_bits()
+                v(a).distance_along(v(b), v(c)).canon(),
+                before::distance_along(v(a), v(b), v(c)).canon()
             );
             assert_eq!(
                 Transform::translation_between(v(a), v(b))
