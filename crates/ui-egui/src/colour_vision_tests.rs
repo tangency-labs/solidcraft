@@ -411,6 +411,14 @@ fn groups(t: &Tokens) -> Vec<Group> {
             &[],
         ),
         group(
+            "thickness clip",
+            &[
+                ("analysis.thickness_clip[0]", solidcraft_theme::srgb(a.thickness_clip[0])),
+                ("analysis.thickness_clip[1]", solidcraft_theme::srgb(a.thickness_clip[1])),
+            ],
+            &[],
+        ),
+        group(
             "ribbon accents",
             &[("glyph_text", t.glyph_text), ("sketch_accent", t.sketch_accent), ("construction_geom", t.construction_geom)],
             &[("toolbar", t.toolbar)],
@@ -1143,11 +1151,11 @@ fn onyx_keeps_gold_dimensions_distinct_from_grey_construction_lines() {
 fn the_shader_gets_the_modes_colours_and_its_stripes() {
     for dark in [false, true] {
         let off = crate::gpu::analysis_colors(&Tokens::themed(dark, ColorVision::Off).analysis);
-        assert_eq!(off[32], 0.0, "no stripes in Off");
+        assert_eq!(off[40], 0.0, "no stripes in Off");
         for mode in MODES {
             let t = Tokens::themed(dark, mode);
             let v = crate::gpu::analysis_colors(&t.analysis);
-            assert_eq!(v[32], 1.0, "{mode:?}: stripes on the bad faces");
+            assert_eq!(v[40], 1.0, "{mode:?}: stripes on the bad faces");
             assert_eq!(v[..3], t.analysis.draft[0], "{mode:?}");
             assert_eq!(v[16..19], t.analysis.access[1], "{mode:?}");
         }

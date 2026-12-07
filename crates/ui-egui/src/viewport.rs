@@ -1368,11 +1368,15 @@ fn base_scene_key_with_names(app: &SolveApp, previous_names: Option<&std::collec
         seam.points.first().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).hash(&mut h);
     }
     // A Thickness analysis draws bodies from their triangles with a value at each corner
-    // ([`thickness_of`]); its limits only change the colours, not the scene.
-    let thickness = matches!(app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { .. }));
+    // ([`thickness_of`]); its limits and focus only change the colours, while method and
+    // edge_margin choose which map of values is drawn.
+    let thickness = match app.session.analysis {
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness { method, edge_margin, .. }) => Some((method, edge_margin.to_bits())),
+        _ => None,
+    };
     thickness.hash(&mut h);
     // Measured beside the window ([`crate::thickness_job`]): each body measured draws the scene again.
-    if thickness {
+    if thickness.is_some() {
         app.session.thickness_generation().hash(&mut h);
     }
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
@@ -7606,18 +7610,19 @@ pub(crate) fn analysis_legend_data(app: &SolveApp) -> Option<AnalysisLegend> {
     // Thickness is read from the engine's analysis: its view mode carries the thickness negated
     // (`SurfaceAnalysis::mode`), the thinnest at the curvature ramp's tight end, the thickest at
     // its flat end.
-    if let Some(solidcraft_engine::SurfaceAnalysis::Thickness { min, max }) = app.session.analysis {
+    if let Some(solidcraft_engine::SurfaceAnalysis::Thickness { min, max, .. }) = app.session.analysis {
         let far = solidcraft_engine::thickness_far(min, max);
         let mm = |v: f64| crate::prefs::show_mm(app, v, 1);
-        return Some((
-            solidcraft_ui_text::tr_command("inspect.thickness", "Thickness Analysis"),
-            None,
-            vec![
-                (col(a.curvature[2]), format!("≤ {}", mm(min)), false),
-                (col(a.curvature[1]), mm(0.5 * (min + far)), false),
-                (col(a.curvature[0]), format!("≥ {}", mm(far)), false),
-            ],
-        ));
+        let mut rows = vec![
+            (col(a.thickness_clip[0]), format!("< {}", mm(min)), true),
+            (col(a.curvature[2]), mm(min), false),
+            (col(a.curvature[1]), mm(0.5 * (min + far)), false),
+            (col(a.curvature[0]), if max.is_some() { mm(far) } else { format!("≥ {}", mm(far)) }, false),
+        ];
+        if let Some(max) = max {
+            rows.push((col(a.thickness_clip[1]), format!("> {}", mm(max)), true));
+        }
+        return Some((solidcraft_ui_text::tr_command("inspect.thickness", "Thickness Analysis"), None, rows));
     }
     // (title, the direction it measures along, rows of colour, text, hatched).
     let (title, along, rows) = match app.session.analysis.map(solidcraft_engine::SurfaceAnalysis::mode) {
@@ -7653,6 +7658,101 @@ pub(crate) fn analysis_legend_data(app: &SolveApp) -> Option<AnalysisLegend> {
         _ => return None,
     };
     Some((title, along, rows))
+}
+
+/// Draw a faint translucent sphere at `center` with world radius `radius` so a user can see the
+/// inscribed rolling ball directly in the viewport (#27198).
+fn paint_preview_sphere(painter: &egui::Painter, proj: &Proj, center: [f64; 3], radius: f64, color: Color32, fill_alpha: f32, stroke_alpha: f32) {
+    if !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let c = Vec3::new(center[0], center[1], center[2]);
+    let Some(sc) = proj.to_screen(c) else { return };
+    let (right, up, back) = proj.cam.basis();
+    let Some(sr) = proj.to_screen(Vec3::new(c.x + right.x * radius, c.y + right.y * radius, c.z + right.z * radius)) else {
+        return;
+    };
+    let px = (sr.x - sc.x).abs();
+    if !px.is_finite() || px < 2.0 || px > 2000.0 {
+        return;
+    }
+    painter.circle_filled(sc, px, color.gamma_multiply(fill_alpha));
+    painter.circle_stroke(sc, px, Stroke::new(1.25, color.gamma_multiply(stroke_alpha)));
+    // One tilted great-circle ring gives immediate 3D sphere depth without cluttering the colour map.
+    let mut ring = Vec::with_capacity(25);
+    let tilt_c = 0.35_f64;
+    let tilt_s = (1.0 - tilt_c * tilt_c).sqrt();
+    for k in 0..=24 {
+        let ang = std::f64::consts::TAU * (k as f64) / 24.0;
+        let (ca, sa) = (ang.cos(), ang.sin());
+        let p = Vec3::new(
+            c.x + radius * (ca * right.x + sa * (tilt_c * up.x + tilt_s * back.x)),
+            c.y + radius * (ca * right.y + sa * (tilt_c * up.y + tilt_s * back.y)),
+            c.z + radius * (ca * right.z + sa * (tilt_c * up.z + tilt_s * back.z)),
+        );
+        if let Some(sp) = proj.to_screen(p) {
+            ring.push(sp);
+        }
+    }
+    if ring.len() >= 3 {
+        painter.add(Shape::line(ring, Stroke::new(0.85, color.gamma_multiply(stroke_alpha * 0.65))));
+    }
+    painter.circle_filled(sc, 2.5, color.gamma_multiply(stroke_alpha));
+}
+
+/// While Thickness Analysis runs in rolling-ball mode, draw a faint preview sphere at the
+/// thickest measured place and (when hovering a measured face) at the hovered point (#27198).
+fn paint_thickness_balls(app: &SolveApp, painter: &egui::Painter, proj: &Proj, t: &Tokens) {
+    if !matches!(app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { method: solidcraft_engine::ThicknessMethod::Ball, .. })) {
+        return;
+    }
+    let st = crate::open_meshing::shown_world(app);
+    let mut thickest: Option<(f64, [f64; 3])> = None;
+    for b in &st.bodies {
+        if !app.body_visible(&b.name) {
+            continue;
+        }
+        let Some(map) = thickness_of(app, b) else { continue };
+        for (&d, &center) in map.thickness.iter().zip(map.centers.iter()) {
+            if d.is_finite()
+                && d > 0.0
+                && let Some(c) = center
+                && thickest.is_none_or(|(best, _)| d > best)
+            {
+                thickest = Some((d, c));
+            }
+        }
+    }
+    if let Some((d, c)) = thickest {
+        paint_preview_sphere(painter, proj, c, 0.5 * d, t.accent, 0.14, 0.72);
+    }
+    if let Some(Hit::Face { body, index, point }) = &app.viewport.hover
+        && let Some(b) = st.body(body)
+        && app.body_visible(&b.name)
+        && let Some(map) = thickness_of(app, b)
+    {
+        let face_id = *index as u32;
+        let mut nearest: Option<(f64, f64, [f64; 3])> = None;
+        for i in 0..map.thickness.len() {
+            if map.face.get(i).copied() != Some(face_id) {
+                continue;
+            }
+            let Some(&d) = map.thickness.get(i) else { continue };
+            let Some(Some(c)) = map.centers.get(i).copied() else { continue };
+            let Some(p) = map.mesh.positions.get(i) else { continue };
+            if !d.is_finite() || d <= 0.0 {
+                continue;
+            }
+            let (dx, dy, dz) = (p.x - point.x, p.y - point.y, p.z - point.z);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if nearest.is_none_or(|(best, _, _)| d2 < best) {
+                nearest = Some((d2, d, c));
+            }
+        }
+        if let Some((_, d, c)) = nearest {
+            paint_preview_sphere(painter, proj, c, 0.5 * d, t.body_selected, 0.10, 0.55);
+        }
+    }
 }
 
 /// The section's planes on show for the shader, and each one's hatch, kept by its id.
@@ -11032,6 +11132,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let overlay_rect = crate::shell::bottom_readout_rect(app, notice);
     let mut legends = Vec::new();
     if !card {
+        paint_thickness_balls(app, &painter, &proj, &t);
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));
         placement_note(app, &painter, overlay_rect);
         crate::frame_rate::paint(app, ui, &painter, overlay_rect);

@@ -29,11 +29,11 @@
 use crate::math::det;
 use std::cell::OnceCell;
 
-use super::vec::{v3, VecExt};
-use super::{form, Curve, Curve2, CurveEval, Surface, SurfaceEval};
+use super::vec::{VecExt, v3};
+use super::{Curve, Curve2, CurveEval, Surface, SurfaceEval, form};
 use crate::math::{Vec2, Vec3};
 use crate::nurbs::math::{CPoint, NOW, NOZ};
-use crate::prism::profile::{Loop2, Seg2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
+use crate::prism::profile::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Seg2};
 
 /// Most pieces an edge is cut into by [`Query::edge_points`].
 const MAX_EDGE_POINTS: usize = 4096;
@@ -241,17 +241,28 @@ impl Query {
     /// [`Query::edge_points`] and Newton's method on the curve itself.
     #[must_use]
     pub fn edge_distance(&self, e: usize, p: Vec3, sag: f64) -> Option<f64> {
+        self.edge_closest_point(e, p, sag).map(|(d, _)| d)
+    }
+
+    /// Nearest point on edge `e` to `p` and its distance, found from the nearest of its
+    /// [`Query::edge_points`] and Newton's method on the curve itself.
+    #[must_use]
+    pub fn edge_closest_point(&self, e: usize, p: Vec3, sag: f64) -> Option<(f64, Vec3)> {
         let points = self.edge_points(e, sag)?;
         let [t0, t1] = self.edge_interval(e)?;
-        let (mut t, mut best) = points
+        let (mut t, mut best, mut best_q) = points
             .iter()
-            .map(|(t, q)| (*t, q.dist(p)))
+            .map(|(t, q)| (*t, q.dist(p), *q))
             .min_by(|x, y| x.1.total_cmp(&y.1))?;
         for _ in 0..MAX_NEWTON {
             let Some((q, d)) = self.edge_at(e, t) else {
                 break;
             };
-            best = best.min(q.dist(p));
+            let dist = q.dist(p);
+            if dist < best {
+                best = dist;
+                best_q = q;
+            }
             let dd = d.dot(d);
             if !(dd > 1e-300) {
                 break;
@@ -270,7 +281,13 @@ impl Query {
             }
             t = next;
         }
-        Some(best)
+        Some((best, best_q))
+    }
+
+    /// The exact point on face `f`'s parameter surface at `uv`.
+    #[must_use]
+    pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        self.surfaces.get(f)?.as_ref()?.point(uv)
     }
 
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface, brought
@@ -505,6 +522,233 @@ impl Query {
         }
         out.sort_by(|x, y| x.0.total_cmp(&y.0));
         (out, untested)
+    }
+
+    /// The nearest point on the body's faces strictly inside the ball about `center` of radius
+    /// `radius`, answering for every analytic face (planes, cylinders, cones, spheres, ball
+    /// patches) and ruling out non-analytic faces whose enclosing box lies outside the ball.
+    ///
+    /// Returns `(best, untested)`:
+    /// - `best`: `Some((distance, face, point))` for the nearest point found with
+    ///   `distance < radius` across all tested faces;
+    /// - `untested`: face indices whose surfaces are not tested in closed form (splines, tori,
+    ///   revolutions, blends, or faces whose trim membership could not be decided) and whose
+    ///   enclosing box does not prove them outside the ball.
+    #[must_use]
+    pub fn closest_in_ball_known(
+        &self,
+        center: Vec3,
+        radius: f64,
+        accept: f64,
+    ) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        if !(radius.is_finite() && radius > 0.0 && accept.is_finite() && accept >= 0.0) {
+            return (None, Vec::new());
+        }
+        let mut best: Option<(f64, usize, Vec3)> = None;
+        let mut limit = radius;
+        let mut untested = Vec::new();
+        let mut deferred = Vec::new();
+        let sag = (radius * 1e-2).max(accept).max(1e-6);
+        // Pass 1: test all analytic faces first so `limit` tightens as much as possible before
+        // checking enclosing boxes of non-analytic faces.
+        for (f, face) in self.record.faces.iter().enumerate() {
+            let Some(surface) = face.surface.as_ref() else {
+                untested.push(f);
+                continue;
+            };
+            let Some((surf_dist, foot)) = closest_on_surface(surface, center) else {
+                deferred.push((f, surface));
+                continue;
+            };
+            if !(surf_dist < limit) {
+                continue;
+            }
+            let Some(foot_pt) = foot else {
+                // Degenerate axis/center case on cylinder, cone, or sphere: let the general solver decide.
+                untested.push(f);
+                continue;
+            };
+            match self.face_holds(f, foot_pt, accept) {
+                Some(true) => {
+                    limit = surf_dist;
+                    best = Some((surf_dist, f, foot_pt));
+                }
+                Some(false) => {
+                    // Closest point on the trimmed face must lie on one of its boundary loops.
+                    for l in &face.loops {
+                        match l {
+                            Loop::Vertex(Some(vp)) => {
+                                let q = v3(*vp);
+                                let d = q.dist(center);
+                                if d < limit {
+                                    limit = d;
+                                    best = Some((d, f, q));
+                                }
+                            }
+                            Loop::Vertex(None) => {}
+                            Loop::Edges(uses) => {
+                                for oe in uses {
+                                    if !self.near_edge(oe.edge, center, limit) {
+                                        continue;
+                                    }
+                                    if let Some((d, q)) =
+                                        self.edge_closest_point(oe.edge, center, sag)
+                                    {
+                                        if d < limit {
+                                            limit = d;
+                                            best = Some((d, f, q));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                None => untested.push(f),
+            }
+        }
+        // Pass 2: cull non-analytic faces against the tightened `limit` ball.
+        for (f, surface) in deferred {
+            match enclosing_box(surface) {
+                Some((lo, hi)) if box_clears_ball(center, limit, lo, hi, accept) => {}
+                _ => untested.push(f),
+            }
+        }
+        (best, untested)
+    }
+
+    /// The shrunk inscribed-ball radius for a ball tangent to the surface at `p` (with inward unit
+    /// normal `n`) and passing through boundary point `q`: `|q - p|² / (2 n·(q - p))`.
+    /// Returns `None` when `q` is not strictly on the inward side of the tangent plane, coincides
+    /// with `p` within `accept`, or does not shrink `r`.
+    #[must_use]
+    pub fn shrink_ball_radius(p: Vec3, n: Vec3, q: Vec3, r: f64, accept: f64) -> Option<f64> {
+        let delta = q - p;
+        let d2 = delta.len2();
+        let proj = n.dot(delta);
+        if !(d2.is_finite() && proj.is_finite() && d2 > accept * accept && proj > accept) {
+            return None;
+        }
+        let next = d2 / (2.0 * proj);
+        (next.is_finite() && next > 0.0 && next < r).then_some(next)
+    }
+
+    /// Manifold edges of the body whose two adjacent faces meet convexly (outward corner) by more
+    /// than `min_angle_rad` radians. Smooth edges, seams, and concave edges are excluded.
+    #[must_use]
+    pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<usize> {
+        if !(min_angle_rad.is_finite()
+            && min_angle_rad > 0.0
+            && min_angle_rad < std::f64::consts::PI)
+        {
+            return Vec::new();
+        }
+        let cos_max = det::cos(min_angle_rad);
+        let mut out = Vec::new();
+        for (e, edge) in self.record.edges.iter().enumerate() {
+            // Collect up to two distinct adjacent faces.
+            let mut f0: Option<usize> = None;
+            let mut f1: Option<usize> = None;
+            let mut more = false;
+            for &f in &edge.faces {
+                if f0 == Some(f) || f1 == Some(f) {
+                    continue;
+                }
+                if f0.is_none() {
+                    f0 = Some(f);
+                } else if f1.is_none() {
+                    f1 = Some(f);
+                } else {
+                    more = true;
+                    break;
+                }
+            }
+            let (Some(f0), Some(f1)) = (f0, f1) else {
+                continue;
+            };
+            if more {
+                continue;
+            }
+            let Some(u0_fwd) = self.unique_edge_use_forward(f0, e) else {
+                continue;
+            };
+            let Some(u1_fwd) = self.unique_edge_use_forward(f1, e) else {
+                continue;
+            };
+            let Some(f0_fwd) = self.record.faces.get(f0).and_then(|f| f.forward) else {
+                continue;
+            };
+            let Some(f1_fwd) = self.record.faces.get(f1).and_then(|f| f.forward) else {
+                continue;
+            };
+            let [t0, t1] = edge.interval;
+            if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+                continue;
+            }
+            let mut convex = false;
+            for frac in [0.5, 0.25, 0.75] {
+                let t = t0 + (t1 - t0) * frac;
+                let Some((pt, deriv)) = self.edge_at(e, t) else {
+                    continue;
+                };
+                let Some(tang) = deriv.normalized() else {
+                    continue;
+                };
+                let (Some(n0), Some(n1)) = (
+                    self.face_uv(f0, pt, accept)
+                        .and_then(|uv| self.face_normal(f0, uv)),
+                    self.face_uv(f1, pt, accept)
+                        .and_then(|uv| self.face_normal(f1, uv)),
+                ) else {
+                    continue;
+                };
+                if n0.dot(n1) >= cos_max {
+                    continue;
+                }
+                // In-face direction from edge `e` into each face: `natural_normal x loop_tangent`.
+                let nat0 = if f0_fwd { n0 } else { -n0 };
+                let nat1 = if f1_fwd { n1 } else { -n1 };
+                let u0 = if u0_fwd { tang } else { -tang };
+                let u1 = if u1_fwd { tang } else { -tang };
+                let in0 = nat0.cross(u0);
+                let in1 = nat1.cross(u1);
+                if in0.dot(n1) < 0.0 && in1.dot(n0) < 0.0 {
+                    convex = true;
+                    break;
+                }
+            }
+            if convex {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    /// Whether `p` lies within `margin` mm of any edge in `edges`, decided on their exact curves.
+    #[must_use]
+    pub fn point_near_edges(&self, edges: &[usize], p: Vec3, margin: f64) -> bool {
+        if !(margin.is_finite() && margin > 0.0) {
+            return false;
+        }
+        edges.iter().any(|&e| self.near_edge(e, p, margin))
+    }
+
+    /// Orientation of edge `e` in face `f`'s loops, if `e` appears exactly once on `f`.
+    fn unique_edge_use_forward(&self, f: usize, e: usize) -> Option<bool> {
+        let face = self.record.faces.get(f)?;
+        let mut found: Option<bool> = None;
+        for l in &face.loops {
+            let Loop::Edges(uses) = l else { continue };
+            for u in uses {
+                if u.edge == e {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(u.forward);
+                }
+            }
+        }
+        found
     }
 
     /// Whether `uv` lies inside face `f`, decided on its pcurves themselves by the even–odd rule
@@ -1064,6 +1308,118 @@ fn ray_reaches_box(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3, accept: f64, reach: f64
     true
 }
 
+/// Whether the box `[lo, hi]` (grown by `accept` and rounding) lies strictly outside the open ball
+/// about `center` of radius `radius`. A `true` answer proves no point of the box lies within
+/// `radius` of `center`.
+fn box_clears_ball(center: Vec3, radius: f64, lo: Vec3, hi: Vec3, accept: f64) -> bool {
+    let size = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0);
+    let pad = accept.abs() + size * 1e-8;
+    let dx = (lo.x - pad - center.x)
+        .max(0.0)
+        .max(center.x - (hi.x + pad));
+    let dy = (lo.y - pad - center.y)
+        .max(0.0)
+        .max(center.y - (hi.y + pad));
+    let dz = (lo.z - pad - center.z)
+        .max(0.0)
+        .max(center.z - (hi.z + pad));
+    (dx * dx + dy * dy + dz * dz).sqrt() >= radius
+}
+
+/// Closed-form distance and foot from `center` to an infinite analytic `surface`.
+/// Returns `None` for non-analytic surfaces (`Torus`, `Spline`, `RationalSpline`,
+/// `PlacedRevolution`). Returns `Some((dist, None))` when `center` lies on the symmetry axis of a
+/// cylinder, cone, or sphere center so the closest foot is not unique.
+fn closest_on_surface(surface: &Surface, center: Vec3) -> Option<(f64, Option<Vec3>)> {
+    let plane = |origin: Vec3, n: Vec3| -> Option<(f64, Option<Vec3>)> {
+        let n = n.normalized()?;
+        let d = (center - origin).dot(n);
+        Some((d.abs(), Some(center - n * d)))
+    };
+    let sphere = |origin: Vec3, radius: f64| -> Option<(f64, Option<Vec3>)> {
+        let r = radius.abs();
+        let w = center - origin;
+        let rho = w.len();
+        if rho <= 1e-12 * r.max(1.0) {
+            return Some((r, None));
+        }
+        let foot = origin + w * (r / rho);
+        Some(((rho - r).abs(), Some(foot)))
+    };
+    match surface {
+        Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } => plane(v3(*origin), v3(*u_axis).cross(v3(*v_axis))),
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => {
+            let c = v3(*origin);
+            plane(c, (v3(*u_point) - c).cross(v3(*v_point) - c))
+        }
+        Surface::Cylinder { frame, radius } => {
+            let r = radius.abs();
+            let c = v3(frame.origin);
+            let z = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+            let w = center - c;
+            let h = w.dot(z);
+            let radial = w - z * h;
+            let rho = radial.len();
+            if rho <= 1e-12 * r.max(1.0) {
+                return Some((r, None));
+            }
+            let foot = c + z * h + radial * (r / rho);
+            Some(((rho - r).abs(), Some(foot)))
+        }
+        Surface::Cone {
+            frame,
+            radius_at_origin,
+            half_angle,
+        } => {
+            let c = v3(frame.origin);
+            let z = v3(frame.x_axis).cross(v3(frame.y_axis)).normalized()?;
+            let w = center - c;
+            let h = w.dot(z);
+            let radial = w - z * h;
+            let rho = radial.len();
+            let s = det::sin(*half_angle);
+            let ca = det::cos(*half_angle);
+            let u = (rho - *radius_at_origin) * s + h * ca;
+            let r_foot = *radius_at_origin + u * s;
+            if r_foot < 0.0 {
+                // Clamped to the cone apex where radius = 0.
+                if s.abs() <= 1e-15 {
+                    return None;
+                }
+                let h_apex = -(*radius_at_origin) * ca / s;
+                let apex = c + z * h_apex;
+                return Some((center.dist(apex), Some(apex)));
+            }
+            let h_foot = u * ca;
+            if rho <= 1e-12 * r_foot.max(1.0) {
+                let d = (r_foot * r_foot + (h - h_foot) * (h - h_foot)).sqrt();
+                return Some((d, None));
+            }
+            let foot = c + z * h_foot + radial * (r_foot / rho);
+            let dr = rho - r_foot;
+            let dh = h - h_foot;
+            Some(((dr * dr + dh * dh).sqrt(), Some(foot)))
+        }
+        Surface::Sphere { frame, radius } => sphere(v3(frame.origin), *radius),
+        Surface::BallPatch {
+            center: origin,
+            radius,
+        } => sphere(v3(*origin), *radius),
+        Surface::Torus { .. }
+        | Surface::Spline { .. }
+        | Surface::RationalSpline { .. }
+        | Surface::PlacedRevolution { .. } => None,
+    }
+}
+
 fn ray_surface(surface: &Surface, o: Vec3, d: Vec3) -> Option<Vec<f64>> {
     let roots = |a: f64, b: f64, c: f64| -> Vec<f64> {
         if a.abs() <= 1e-300 {
@@ -1148,7 +1504,7 @@ fn ray_surface(surface: &Surface, o: Vec3, d: Vec3) -> Option<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        enclosing_box, ray_crossings, ray_reaches_box, ray_surface, Face, Hom, Query, Record,
+        Face, Hom, Query, Record, enclosing_box, ray_crossings, ray_reaches_box, ray_surface,
     };
     use crate::eval::{Frame, Surface};
     use crate::math::{Vec2, Vec3};
@@ -1546,5 +1902,67 @@ mod tests {
             (Vec::new(), None)
         );
         assert_eq!(q.ray(Vec3::ZERO, -Vec3::Z, 1e-9, 5.0), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn shrink_ball_radius_computes_exact_tangent_sphere() {
+        // Point on plane z = 0 with inward normal +Z; boundary point at (2, 0, 2).
+        // Sphere tangent at (0, 0, 0) passing through (2, 0, 2) has center (0, 0, 2) and radius 2:
+        // |q - p|^2 / (2 * n.(q - p)) = (4 + 4) / (2 * 2) = 2.
+        let p = Vec3::ZERO;
+        let n = Vec3::Z;
+        let q = Vec3::new(2.0, 0.0, 2.0);
+        let r = Query::shrink_ball_radius(p, n, q, 5.0, 1e-9).unwrap();
+        assert!((r - 2.0).abs() < 1e-12, "r = {r}");
+        // Does not grow a smaller radius.
+        assert_eq!(Query::shrink_ball_radius(p, n, q, 1.5, 1e-9), None);
+        // Rejects a point behind the tangent plane or coincident with p.
+        assert_eq!(
+            Query::shrink_ball_radius(p, n, Vec3::new(2.0, 0.0, -1.0), 5.0, 1e-9),
+            None
+        );
+        assert_eq!(Query::shrink_ball_radius(p, n, p, 5.0, 1e-9), None);
+    }
+
+    #[test]
+    fn closest_on_surface_matches_closed_form_analytics() {
+        use super::{box_clears_ball, closest_on_surface};
+        use crate::eval::vec::VecExt;
+        let frame = Frame {
+            origin: [0., 0., 0.],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        };
+        let cyl = Surface::Cylinder {
+            frame: frame.clone(),
+            radius: 3.0,
+        };
+        let (d, foot) = closest_on_surface(&cyl, Vec3::new(5.0, 0.0, 4.0)).unwrap();
+        assert!((d - 2.0).abs() < 1e-12);
+        assert!(foot.unwrap().dist(Vec3::new(3.0, 0.0, 4.0)) < 1e-12);
+
+        // 45-degree cone r(z) = z (r0 = 0, half_angle = pi/4): point (0, 0, 2) has dist sqrt(2).
+        let cone = Surface::Cone {
+            frame,
+            radius_at_origin: 0.0,
+            half_angle: std::f64::consts::FRAC_PI_4,
+        };
+        let (d_axis, foot_axis) = closest_on_surface(&cone, Vec3::new(0.0, 0.0, 2.0)).unwrap();
+        assert!((d_axis - 2.0_f64.sqrt()).abs() < 1e-12 && foot_axis.is_none());
+        // Below the apex: clamped to apex (0, 0, 0).
+        let (d_below, foot_below) = closest_on_surface(&cone, Vec3::new(1.0, 0.0, -2.0)).unwrap();
+        assert!((d_below - 5.0_f64.sqrt()).abs() < 1e-12);
+        assert!(foot_below.unwrap().dist(Vec3::ZERO) < 1e-12);
+
+        // Box clearance against a ball.
+        let (lo, hi) = (Vec3::new(10.0, 0.0, 0.0), Vec3::new(12.0, 2.0, 2.0));
+        assert!(box_clears_ball(Vec3::new(0.0, 1.0, 1.0), 9.5, lo, hi, 1e-6));
+        assert!(!box_clears_ball(
+            Vec3::new(0.0, 1.0, 1.0),
+            10.5,
+            lo,
+            hi,
+            1e-6
+        ));
     }
 }

@@ -80,9 +80,12 @@ fn disc() -> (f64, f64, f64) {
 
 /// `mesh` (with `values` at its positions) shaded by `mode`, seen from the front.
 fn picture(c: &Capturer, mesh: Mesh, values: Option<Vec<f32>>, mode: AnalysisMode) -> Vec<u8> {
+    picture_with_colors(c, mesh, values, mode, AnalysisColors::DEFAULT)
+}
+
+fn picture_with_colors(c: &Capturer, mesh: Mesh, values: Option<Vec<f32>>, mode: AnalysisMode, colors: AnalysisColors) -> Vec<u8> {
     let body = SceneMesh { values: values.map(Arc::new), ..SceneMesh::solid(Arc::new(mesh), Rgb(160, 165, 175)) };
-    let scene =
-        Scene { meshes: vec![body], radius: RADIUS, analysis: Some(SceneAnalysis { mode, colors: AnalysisColors::DEFAULT }), ..Default::default() };
+    let scene = Scene { meshes: vec![body], radius: RADIUS, analysis: Some(SceneAnalysis { mode, colors }), ..Default::default() };
     c.rgba(&scene, &camera(), SIDE, SIDE).unwrap()
 }
 
@@ -189,4 +192,84 @@ fn values_ramp_through_the_curvature_colours() {
     assert!(near(left, flat), "left {left:?}, flat {flat:?}");
     assert!(near(mid, middle), "middle {mid:?}, {middle:?}");
     assert!(near(right, tight), "right {right:?}, tight {tight:?}");
+}
+
+/// Thickness mode (#27198): below `min` clips to black with a light +45° hatch (even when colour
+/// vision hatch is off), above `max` clips to shaded white with a dark −45° hatch (only when
+/// `clip_low` is set), `focus` leaves in-range faces in the body's own colour, and `NaN` values
+/// draw in the body's own colour.
+#[test]
+fn thickness_clips_out_of_range_with_hatch_and_focus_mode() {
+    let Some(c) = capturer() else { return };
+    let quad = || Mesh {
+        positions: vec![Vec3::new(-15.0, 0.0, -15.0), Vec3::new(15.0, 0.0, -15.0), Vec3::new(15.0, 0.0, 15.0), Vec3::new(-15.0, 0.0, 15.0)],
+        normals: vec![Vec3::new(0.0, -1.0, 0.0); 4],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        tri_face: vec![0, 0],
+        ..Default::default()
+    };
+    let sample_patch = |img: &[u8], world_x: f64| -> Vec<[u8; 4]> {
+        let (cx, cy) = screen(Vec3::new(world_x, 0.0, 0.0));
+        let (cx, cy) = (cx.round() as i32, cy.round() as i32);
+        let mut out = Vec::new();
+        for dy in -8..=8 {
+            for dx in -4..=4 {
+                let (x, y) = ((cx + dx).max(0) as u32, (cy + dy).max(0) as u32);
+                out.push(pixel(img, x, y));
+            }
+        }
+        out
+    };
+    let luma = |p: [u8; 4]| (u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) / 3;
+
+    // Values across X: left = -5.0 (5 mm, > max=4), middle = -3.0 (3 mm, in-range), right = -1.0 (1 mm, < min=2).
+    let vals = vec![-5.0, -1.0, -1.0, -5.0];
+    for hatch in [false, true] {
+        let colors = AnalysisColors { hatch, ..AnalysisColors::DEFAULT };
+        let img = picture_with_colors(
+            c,
+            quad(),
+            Some(vals.clone()),
+            AnalysisMode::Thickness { low: -4.0, high: -2.0, clip_low: true, focus: false },
+            colors,
+        );
+        // Right side (< min): black background with always-on light contrast hatch lines.
+        let thin = sample_patch(&img, 12.0);
+        let thin_min = thin.iter().map(|&p| luma(p)).min().unwrap();
+        let thin_max = thin.iter().map(|&p| luma(p)).max().unwrap();
+        assert!(
+            thin_min < 25 && thin_max > thin_min + 60,
+            "hatch={hatch}: thin clip should be black with light hatch, got min={thin_min} max={thin_max}"
+        );
+
+        // Left side (> max): shaded white background with always-on dark contrast hatch lines.
+        let thick = sample_patch(&img, -12.0);
+        let thick_min = thick.iter().map(|&p| luma(p)).min().unwrap();
+        let thick_max = thick.iter().map(|&p| luma(p)).max().unwrap();
+        assert!(
+            thick_max > 190 && thick_max > thick_min + 50,
+            "hatch={hatch}: thick clip should be shaded white with dark hatch, got min={thick_min} max={thick_max}"
+        );
+    }
+
+    // Without `max` (`clip_low: false`): thick side is NOT clipped white; it stays dark blue (blue > red).
+    let no_max = picture(c, quad(), Some(vals.clone()), AnalysisMode::Thickness { low: -4.0, high: -2.0, clip_low: false, focus: false });
+    let thick_no_max = sample_patch(&no_max, -12.0);
+    let avg_r = thick_no_max.iter().map(|p| u32::from(p[0])).sum::<u32>() / thick_no_max.len() as u32;
+    let avg_b = thick_no_max.iter().map(|p| u32::from(p[2])).sum::<u32>() / thick_no_max.len() as u32;
+    assert!(avg_b > avg_r + 30 && avg_r < 120, "without max, thick side should stay dark blue: avg_r={avg_r} avg_b={avg_b}");
+
+    // Plain un-analysed body colour (and NaN values in Thickness mode).
+    let nan_img = picture(c, quad(), Some(vec![f32::NAN; 4]), AnalysisMode::Thickness { low: -4.0, high: -2.0, clip_low: true, focus: false });
+    let body_px = sample_patch(&nan_img, 0.0)[0];
+
+    // Focus mode: in-range middle draws in the body's own colour, while `< min` and `> max` remain clipped & hatched.
+    let focus_img = picture(c, quad(), Some(vals), AnalysisMode::Thickness { low: -4.0, high: -2.0, clip_low: true, focus: true });
+    let focus_mid = sample_patch(&focus_img, 0.0)[0];
+    let diff = (0..3).map(|k| (i32::from(focus_mid[k]) - i32::from(body_px[k])).abs()).max().unwrap();
+    assert!(diff <= 4, "focus in-range should match body colour: focus={focus_mid:?}, body={body_px:?}");
+    let focus_thin = sample_patch(&focus_img, 12.0);
+    assert!(focus_thin.iter().map(|&p| luma(p)).min().unwrap() < 25, "focus mode keeps < min clipped black");
+    let focus_thick = sample_patch(&focus_img, -12.0);
+    assert!(focus_thick.iter().map(|&p| luma(p)).max().unwrap() > 190, "focus mode keeps > max clipped white");
 }

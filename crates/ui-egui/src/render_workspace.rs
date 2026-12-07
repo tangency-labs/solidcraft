@@ -3946,7 +3946,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             images: screens,
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             outline: false,
             // Product rendering has its own lighting; AO is a Design viewport setting.

@@ -1,0 +1,69 @@
+{
+  "en": {
+    "ui.details_thickness_edge_margin": "Edge margin",
+    "ui.details_thickness_focus": "Focus out-of-range",
+    "ui.details_thickness_method": "Method",
+    "ui.details_thickness_method_ball": "Rolling ball",
+    "ui.details_thickness_method_ray": "Ray",
+    "ui.details_thickness_sharp_edge_note": "Faces are colored by wall thickness. Below min is black (hatched); above max is white (hatched). Sharp outer edges show a thin rim because every ball near a sharp corner is small; set Edge margin to exclude that rim."
+  },
+  "en-GB": {
+    "ui.details_thickness_sharp_edge_note": "Faces are coloured by wall thickness. Below min is black (hatched); above max is white (hatched). Sharp outer edges show a thin rim because every ball near a sharp corner is small; set Edge margin to exclude that rim."
+  },
+  "ar": {
+    "ui.details_thickness_edge_margin": "هامش الحافة",
+    "ui.details_thickness_focus": "التركيز على خارج النطاق",
+    "ui.details_thickness_method": "الطريقة",
+    "ui.details_thickness_method_ball": "الكرة المتدحرجة",
+    "ui.details_thickness_method_ray": "شعاع",
+    "ui.details_thickness_sharp_edge_note": "تُلوَّن الأوجه وفق سماكة الجدار. ما دون الحد الأدنى أسود مُهشَّر، وما فوق الحد الأقصى أبيض مُهشَّر. تُظهر الحواف الخارجية الحادة حافة رقيقة؛ اضبط هامش الحافة لاستبعادها."
+  },
+  "de": {
+    "ui.details_thickness_edge_margin": "Kantenabstand",
+    "ui.details_thickness_focus": "Nur außerhalb des Bereichs",
+    "ui.details_thickness_method": "Methode",
+    "ui.details_thickness_method_ball": "Rollkugel",
+    "ui.details_thickness_method_ray": "Strahl",
+    "ui.details_thickness_sharp_edge_note": "Flächen werden nach Wandstärke gefärbt. Unter Min ist schwarz (schraffiert); über Max ist weiß (schraffiert). Scharfe Außenkanten zeigen einen dünnen Rand; Kantenabstand schließt ihn aus."
+  },
+  "he": {
+    "ui.details_thickness_edge_margin": "שולי קצה",
+    "ui.details_thickness_focus": "התמקדות בחריגות",
+    "ui.details_thickness_method": "שיטה",
+    "ui.details_thickness_method_ball": "כדור מתגלגל",
+    "ui.details_thickness_method_ray": "קרן",
+    "ui.details_thickness_sharp_edge_note": "הפאות צבועות לפי עובי הדופן. מתחת למינימום בשחור מקווקו; מעל למקסימום בלבן מקווקו. קצוות חיצוניים חדים מציגים שפה דקה; הגדירו שולי קצה כדי להחריגם."
+  },
+  "ja": {
+    "ui.details_thickness_edge_margin": "エッジ余白",
+    "ui.details_thickness_focus": "範囲外のみ強調",
+    "ui.details_thickness_method": "測定方法",
+    "ui.details_thickness_method_ball": "内接球（ローリングボール）",
+    "ui.details_thickness_method_ray": "レイ",
+    "ui.details_thickness_sharp_edge_note": "面は肉厚で色分けされます。最小未満は黒（斜線）、最大超過は白（斜線）です。鋭い外角エッジ付近は薄い帯として表示されます。エッジ余白を設定すると除外できます。"
+  },
+  "ko": {
+    "ui.details_thickness_edge_margin": "모서리 여백",
+    "ui.details_thickness_focus": "범위 밖만 강조",
+    "ui.details_thickness_method": "측정 방식",
+    "ui.details_thickness_method_ball": "롤링 볼",
+    "ui.details_thickness_method_ray": "레이",
+    "ui.details_thickness_sharp_edge_note": "면은 벽 두께로 색칠됩니다. 최솟값 미만은 검은색(빗금), 최댓값 초과는 흰색(빗금)입니다. 날카로운 바깥 모서리는 얇은 테두리로 표시되며 모서리 여백으로 제외할 수 있습니다."
+  },
+  "vi": {
+    "ui.details_thickness_edge_margin": "Lề cạnh",
+    "ui.details_thickness_focus": "Chỉ hiện ngoài ngưỡng",
+    "ui.details_thickness_method": "Phương pháp",
+    "ui.details_thickness_method_ball": "Hình cầu nội tiếp",
+    "ui.details_thickness_method_ray": "Tia",
+    "ui.details_thickness_sharp_edge_note": "Các mặt được tô màu theo độ dày thành. Dưới mức tối thiểu là màu đen (gạch chéo); trên mức tối đa là màu trắng (gạch chéo). Cạnh ngoài sắc hiển thị viền mỏng; đặt Lề cạnh để loại trừ."
+  },
+  "zh": {
+    "ui.details_thickness_edge_margin": "边缘留白",
+    "ui.details_thickness_focus": "仅突出超限区域",
+    "ui.details_thickness_method": "测量方式",
+    "ui.details_thickness_method_ball": "滚球法（内切球）",
+    "ui.details_thickness_method_ray": "射线法",
+    "ui.details_thickness_sharp_edge_note": "面按壁厚着色：低于最小值为黑色（斜线），高于最大值为白色（斜线）。尖锐外棱附近会显示薄边；可设置边缘留白将其排除。"
+  }
+}

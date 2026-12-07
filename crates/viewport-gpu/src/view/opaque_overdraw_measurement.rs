@@ -286,7 +286,7 @@ fn overdraw_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, finish
         images: Vec::new(),
         clouds: Vec::new(),
         analysis: [0.0; 8],
-        analysis_colors: [0.0; 36],
+        analysis_colors: [0.0; 44],
         access: None,
         outline: false,
         eye: [0.0; 4],

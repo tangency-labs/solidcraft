@@ -381,12 +381,12 @@ fn octahedral6(n: [f32; 3]) -> u32 {
 }
 /// The shader's `U`: the view-projection matrix, 3 `vec4`s, the section's
 /// [`MAX_SECTION_PLANES`] planes, 6 more `vec4`s (the last carries the ambient occlusion
-/// radius), the 8 analysis colours, their flags, the depth direction, the model matrix, the two
+/// radius), the 10 analysis colours, their flags, the depth direction, the model matrix, the two
 /// whole-body highlight colours, the section hatch colours, the product lights (a flag and
 /// count, then 21 lights of 4 `vec4`s), the inverse of the view-projection matrix, each section
 /// plane's hatch and the sky (`uniform_bytes`).
 const UNIFORM_SIZE: u64 =
-    480 + 16 * (2 * MAX_SECTION_PLANES as u64 - 1) + 16 * solidcraft_viewport::hatch::HATCH_COLOURS as u64 + 16 + 21 * 64 + 16 + 64;
+    512 + 16 * (2 * MAX_SECTION_PLANES as u64 - 1) + 16 * solidcraft_viewport::hatch::HATCH_COLOURS as u64 + 16 + 21 * 64 + 16 + 64;
 
 /// The identity, column-major: a scene drawn where it was built.
 const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -1705,7 +1705,7 @@ pub struct Frame {
     /// high end; size) and the pull / access / zebra bar direction.
     pub analysis: [f32; 8],
     /// The analysis colours and the stripe flag ([`analysis_colors`]).
-    pub analysis_colors: [f32; 36],
+    pub analysis_colors: [f32; 44],
     /// Accessibility: the depth map seen from the access direction.
     pub access: Option<AccessMap>,
     /// Draw silhouette outlines around the model (visual styles with edges).
@@ -1870,6 +1870,9 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         Some(A::Curvature { radius }) => [3.0, radius as f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Environment) => [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Values { low, high }) => [6.0, low as f32, high as f32, 0.0, 0.0, 0.0, 1.0, 0.0],
+        Some(A::Thickness { low, high, clip_low, focus }) => {
+            [8.0, low as f32, high as f32, 0.0, if clip_low { 1.0 } else { 0.0 }, if focus { 1.0 } else { 0.0 }, 1.0, 0.0]
+        }
         Some(A::Access { dir }) => {
             let (scale, size, eps) = access.map(|m| (m.scale, m.size as f32, 1.5 / m.scale.max(1e-9))).unwrap_or((0.0, 0.0, 0.0));
             [5.0, eps, scale, size, dir.x as f32, dir.y as f32, dir.z as f32, 0.0]
@@ -6823,15 +6826,15 @@ fn inverse(m: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
 }
 
 /// The shader's analysis colours (`ana_c`: draft positive, between, negative; reachable,
-/// blocked; curvature flat, middle, tight; alpha 1) and flags (`ana_f.x`: 1 to stripe the bad
-/// faces).
-pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 36] {
-    let mut v = [0.0; 36];
-    let colors = c.draft.iter().chain(&c.access).chain(&c.curvature).flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 1.0]);
+/// blocked; curvature flat, middle, tight; thickness clip below-min, above-max; alpha 1) and
+/// flags (`ana_f.x`: 1 to stripe the bad faces).
+pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 44] {
+    let mut v = [0.0; 44];
+    let colors = c.draft.iter().chain(&c.access).chain(&c.curvature).chain(&c.thickness_clip).flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 1.0]);
     for (slot, x) in v.iter_mut().zip(colors) {
         *slot = x;
     }
-    v[32] = if c.hatch { 1.0 } else { 0.0 };
+    v[40] = if c.hatch { 1.0 } else { 0.0 };
     v
 }
 
@@ -7686,7 +7689,7 @@ mod tests {
             images: Vec::new(),
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             hover_tint: [0.0; 3],
             selection_all: false,
@@ -7754,8 +7757,8 @@ mod tests {
             f.motions = motions;
             let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
             let at = |i: usize| bytes.get(i..i + 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
-            // `depth` is the uniform's floats 112 to 115, `screen` its floats 20 to 23.
-            (at(4 * 115), at(4 * 22))
+            // `depth` is the uniform's floats 120 to 123, `screen` its floats 20 to 23.
+            (at(4 * 123), at(4 * 22))
         };
         assert_eq!(range(super::Motions::default()), (Some(0.0), Some(0.0)));
         assert_eq!(range(super::Motions::new([(3, shift(1.0)), (9, shift(1.0))])), (Some(3.0), Some(10.0)));
@@ -8593,7 +8596,7 @@ mod glass_tests {
             images: Vec::new(),
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             outline: false,
             eye: [0.0, 0.0, 100.0, 0.0],
@@ -8800,7 +8803,7 @@ mod glass_tests {
             images: Vec::new(),
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             hover_tint: [0.0; 3],
             selection_all: false,

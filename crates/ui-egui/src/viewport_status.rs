@@ -147,7 +147,7 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
         StatusSetting::Environment => String::new(),
         StatusSetting::Accessibility { direction: from } => tr!("ui.viewport_status_from", direction = &direction(from)),
         StatusSetting::Curvature { radius_mm } => format!("R {}", crate::prefs::show_mm(app, radius_mm, 1)),
-        StatusSetting::Thickness { min_mm, max_mm } => match max_mm {
+        StatusSetting::Thickness { min_mm, max_mm, .. } => match max_mm {
             Some(max) => format!("{} … {}", crate::prefs::show_mm(app, min_mm, 1), crate::prefs::show_mm(app, max, 1)),
             None => format!("≥ {}", crate::prefs::show_mm(app, min_mm, 1)),
         },

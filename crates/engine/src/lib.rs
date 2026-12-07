@@ -1535,10 +1535,10 @@ pub struct Session {
     /// Counts the times `inspect.thickness` was run: a measurement a stopped worker keeps for an
     /// earlier run no longer stands for one ([`ThicknessMap::request`]).
     pub(crate) thickness_request: u64,
-    /// A Thickness analysis's minimum and maximum as given when they were expressions (text), so
-    /// they follow the parameters they name ([`Session::follow_thickness_limits`]); `None` for a
-    /// number or no limit.
-    pub(crate) thickness_limits: [Option<String>; 2],
+    /// A Thickness analysis's minimum, maximum and edge margin as given when they were
+    /// expressions (text), so they follow the parameters they name
+    /// ([`Session::follow_thickness_limits`]); `None` for a number or no limit.
+    pub(crate) thickness_limits: [Option<String>; 3],
     /// Oldest active slot first; replacing an effect retains its row position.
     status_order: Vec<status_items::StatusId>,
     /// Successful source activations, independently of row order and sharing policy.
@@ -1670,6 +1670,17 @@ impl std::fmt::Debug for Checkpoint {
     }
 }
 
+/// How Thickness Analysis measures wall thickness behind each face point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThicknessMethod {
+    /// Ray along the face's inward normal to the opposite face (default).
+    #[default]
+    Ray,
+    /// Diameter of the largest inscribed sphere touching the face at the point (shrinking ball).
+    Ball,
+}
+
 /// A way of shading the model's faces to judge their shape (view state, not part of the design).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1687,11 +1698,20 @@ pub enum SurfaceAnalysis {
     /// Green where a tool coming along `dir` reaches the face (facing it, nothing above), red
     /// elsewhere.
     Access { dir: Vec3 },
-    /// Colour each solid body by the thickness of material behind its faces, measured into the
-    /// body along each face's inward normal to the face across ([`Session::thickness_map`]), on
-    /// the curvature colours' ramp: its tight colour (yellow) at `min` mm and thinner, through its
-    /// middle (tan), to its flat colour (navy) at `max` mm and thicker (twice `min` without a `max`).
-    Thickness { min: f64, max: Option<f64> },
+    /// Colour each solid body by the thickness of material behind its faces
+    /// ([`Session::thickness_map`]), on the curvature colours' ramp from `min` (light yellow) to
+    /// `max` (dark blue; twice `min` without a `max`), with out-of-range regions clipped and
+    /// hatched (`< min` black, `> max` white when `max` is set).
+    Thickness {
+        min: f64,
+        max: Option<f64>,
+        #[serde(default)]
+        method: ThicknessMethod,
+        #[serde(default)]
+        focus: bool,
+        #[serde(default)]
+        edge_margin: f64,
+    },
 }
 
 /// One plane of a Section Analysis: what lies on its normal's side is hidden, whatever the other
@@ -1798,7 +1818,11 @@ pub struct ContinuitySeam {
 pub struct ThicknessMap {
     /// The body measured.
     pub body: String,
-    /// The display mesh measured at, kept so that its address names this map while it lives.
+    /// The body's original display mesh that keys this measurement in the cache.
+    pub source_mesh: Arc<solidcraft_geom::Mesh>,
+    /// The mesh whose positions are measured and drawn (equal to `source_mesh` in ray mode; may
+    /// subdivide coarse planar triangles in rolling-ball mode so interior thick spots are sampled
+    /// and rendered cleanly).
     pub mesh: Arc<solidcraft_geom::Mesh>,
     /// At each of the mesh's positions, in order: the thickness (mm), measured from the position
     /// into the body along its face's inward normal to the face across; NaN where it could not
@@ -1812,6 +1836,17 @@ pub struct ThicknessMap {
     /// of the measured one nearest it on its own face, so a face measured at a few points is
     /// coloured whole (display only); NaN on a face with none measured.
     pub values: Arc<Vec<f32>>,
+    /// The measurement method used to compute this map.
+    pub method: ThicknessMethod,
+    /// Sharp convex edge exclusion margin (mm) used when computing this map.
+    pub edge_margin: f64,
+    /// At each position, the inscribed sphere centre (mm) when `method == ThicknessMethod::Ball`;
+    /// `None` in ray mode or where the position was not measured.
+    pub centers: Vec<Option<[f64; 3]>>,
+    /// Positions excluded because they lie within `edge_margin` of a sharp convex edge.
+    pub near_edge: usize,
+    /// Positions where the shrinking-ball iteration did not settle within its iteration cap.
+    pub unsettled: usize,
     /// Why the body has no thicknesses at all, if it has none: a surface body, a mesh body, too
     /// many positions.
     pub skipped: Option<&'static str>,
@@ -1836,6 +1871,15 @@ impl ThicknessMap {
     pub fn not_measured(&self) -> Option<String> {
         if self.stopped {
             return Some("stopped before it was done; run Thickness Analysis again to measure the rest".to_string());
+        }
+        if self.over_budget > 0 && self.unsettled > 0 {
+            return Some(format!(
+                "{} points were not measured to keep the analysis to about a second, and {} rolling-ball points did not settle within the iteration cap",
+                self.over_budget, self.unsettled
+            ));
+        }
+        if self.unsettled > 0 {
+            return Some(format!("{} rolling-ball points did not settle within the iteration cap", self.unsettled));
         }
         (self.over_budget > 0).then(|| {
             format!(
@@ -1987,7 +2031,9 @@ impl SurfaceAnalysis {
             SurfaceAnalysis::Access { dir } => M::Access { dir },
             // The values are the thickness negated ([`Session::thickness_map`]), so the thinnest
             // reads as the ramp's tight end (yellow) and the thickest as its flat end (navy).
-            SurfaceAnalysis::Thickness { min, max } => M::Values { low: -thickness_far(min, max), high: -min },
+            SurfaceAnalysis::Thickness { min, max, focus, .. } => {
+                M::Thickness { low: -thickness_far(min, max), high: -min, clip_low: max.is_some(), focus }
+            }
         }
     }
 }
@@ -2316,7 +2362,7 @@ impl Session {
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
-            thickness_limits: [None, None],
+            thickness_limits: [None, None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -5487,7 +5533,7 @@ impl Session {
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
-            thickness_limits: [None, None],
+            thickness_limits: [None, None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: self.single_surface_analysis,

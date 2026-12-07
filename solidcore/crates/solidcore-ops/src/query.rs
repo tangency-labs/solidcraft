@@ -6,8 +6,8 @@
 
 use solidcore::eval::query as k;
 use solidcore_convert::{record_vec3, vec3};
-use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcore_record::Vec3;
+use solidcore_record::brep::{Brep, Loop, Shell};
 
 /// One stretch of an edge on a body's outline ([`Query::outline_stretches`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,6 +175,12 @@ impl<'a> Query<'a> {
         self.inner.face_normal(f, uv).map(record_vec3)
     }
 
+    /// Exact point on face `f`'s parameter surface at `uv`.
+    #[must_use]
+    pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        self.inner.face_point(f, uv).map(record_vec3)
+    }
+
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     #[must_use]
@@ -243,6 +249,43 @@ impl<'a> Query<'a> {
                 .collect(),
             untested,
         )
+    }
+
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it
+    /// ([`k::Query::closest_in_ball_known`]).
+    #[must_use]
+    pub fn closest_in_ball_known(
+        &self,
+        center: Vec3,
+        radius: f64,
+        accept: f64,
+    ) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        let (best, untested) = self
+            .inner
+            .closest_in_ball_known(vec3(center), radius, accept);
+        (best.map(|(d, f, q)| (d, f, record_vec3(q))), untested)
+    }
+
+    /// Shrunk inscribed-ball radius `|q - p|^2 / (2 n.(q - p))` when `q` shrinks the ball tangent
+    /// at `p` with inward normal `n` ([`k::Query::shrink_ball_radius`]).
+    #[must_use]
+    pub fn shrink_ball_radius(p: Vec3, n: Vec3, q: Vec3, r: f64, accept: f64) -> Option<f64> {
+        k::Query::shrink_ball_radius(vec3(p), vec3(n), vec3(q), r, accept)
+    }
+
+    /// Manifold edges whose adjacent faces meet convexly by more than `min_angle_rad` radians
+    /// ([`k::Query::sharp_convex_edges`]).
+    #[must_use]
+    pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<usize> {
+        self.inner.sharp_convex_edges(min_angle_rad, accept)
+    }
+
+    /// Whether `p` lies within `margin` mm of any edge in `edges`
+    /// ([`k::Query::point_near_edges`]).
+    #[must_use]
+    pub fn point_near_edges(&self, edges: &[usize], p: Vec3, margin: f64) -> bool {
+        self.inner.point_near_edges(edges, vec3(p), margin)
     }
 }
 

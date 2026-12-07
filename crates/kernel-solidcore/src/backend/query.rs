@@ -67,6 +67,10 @@ impl Queries for Solidcore {
         query.face_normal(f, uv)
     }
 
+    fn query_face_point(&self, query: &Query<'_>, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        query.face_point(f, uv)
+    }
+
     fn query_face_contains(&self, query: &Query<'_>, f: usize, p: Vec3, accept: f64) -> bool {
         query.face_contains(f, p, accept)
     }
@@ -89,5 +93,25 @@ impl Queries for Solidcore {
 
     fn query_ray_known(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         query.ray_known(o, d, accept, reach)
+    }
+
+    fn query_closest_in_ball_known(&self, query: &Query<'_>, center: Vec3, radius: f64, accept: f64) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        query.closest_in_ball_known(center, radius, accept)
+    }
+
+    fn query_shrink_ball_radius(&self, p: Vec3, n: Vec3, q: Vec3, r: f64, accept: f64) -> Option<f64> {
+        Query::shrink_ball_radius(p, n, q, r, accept)
+    }
+
+    fn query_sharp_convex_edges(&self, query: &Query<'_>, min_angle_rad: f64, accept: f64) -> Vec<usize> {
+        query.sharp_convex_edges(min_angle_rad, accept)
+    }
+
+    fn query_point_near_edges(&self, query: &Query<'_>, edges: &[usize], p: Vec3, margin: f64) -> bool {
+        query.point_near_edges(edges, p, margin)
+    }
+
+    fn subdivide_flat_edges(&self, source: &solidcore_tess::Mesh, max_edge: f64, max_verts: usize) -> Option<solidcore_tess::Mesh> {
+        solidcore_tess::subdivide_flat_edges(source, max_edge, max_verts)
     }
 }

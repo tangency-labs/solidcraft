@@ -54,8 +54,9 @@ fn thickness_details_edit_each_limit_in_mm() {
     h.app.run("inspect.thickness", json!({"min":2})).unwrap();
     let effect = h.app.session.status_items().remove(0);
     let details = crate::viewport_details::description(&h.app, &effect);
-    assert_eq!(details.settings.len(), 3);
-    assert_eq!(details.key.len(), 3);
+    assert_eq!(details.settings.len(), 6);
+    assert_eq!(details.key.len(), 4);
+    assert!(details.key[0].pattern, "below-min legend row is hatched");
     // Without a thickest wall the card shows where the colours end: twice the thinnest.
     assert!(matches!(details.settings[1].value, V::Check(false)));
     assert!(matches!(details.settings[2].value, V::Length { value, .. } if value == 4.0));
@@ -65,16 +66,37 @@ fn thickness_details_edit_each_limit_in_mm() {
     let params = crate::viewport_details::edit_params(&h.app, &effect, "max", &inch).unwrap();
     assert_eq!(params, json!({"min": "2 mm", "max": "25.4 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: Some(25.4) }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: Some(25.4),
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
     let effect = h.app.session.status_items().remove(0);
+    let with_max = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(with_max.key.len(), 5, "above-max hatched row appears when max is set");
+    assert!(with_max.key[4].pattern, "above-max legend row is hatched");
     let params = crate::viewport_details::edit_params(&h.app, &effect, "min", &V::Length { value: 1.5, units: "mm".into(), decimals: 2 }).unwrap();
     assert_eq!(params, json!({"min": "1.5 mm", "max": "25.4 mm"}));
     // Unchecking the limit takes the thickest wall away and keeps the thinnest.
-    assert!(matches!(crate::viewport_details::description(&h.app, &effect).settings[1].value, V::Check(true)));
+    assert!(matches!(with_max.settings[1].value, V::Check(true)));
     let params = crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(false)).unwrap();
     assert_eq!(params, json!({"min": "2 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: None,
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
 }
 
 #[test]

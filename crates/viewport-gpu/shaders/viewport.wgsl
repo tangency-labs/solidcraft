@@ -12,8 +12,8 @@ struct U {
     eye: vec4<f32>,    // eye position, w = 1 for perspective (0: orthographic, looking along -back)
     ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel
     // analysis colours (`theme::AnalysisColors`): draft positive, between, negative; reachable,
-    // blocked; curvature flat, middle, tight
-    ana_c: array<vec4<f32>, 8>,
+    // blocked; curvature flat, middle, tight; thickness clip below-min (black), above-max (white)
+    ana_c: array<vec4<f32>, 10>,
     ana_f: vec4<f32>,  // x = 1: stripe the negative draft and blocked faces
     depth: vec4<f32>,  // x = 1: reversed depth (1 near, 0 far); y, z: the faces' push (`FACE_BIAS`); w: the first motion slot that moves
     // Where the drawn geometry is moved in the world: identity, or a dragged component's move
@@ -605,7 +605,11 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
-        if (u.ana.x < 6.5 || overhanging(i)) {
+        if (u.ana.x > 7.5) {
+            if (thickness_shaded(i)) {
+                return analysis(i, k);
+            }
+        } else if (u.ana.x < 6.5 || overhanging(i)) {
             return analysis(i, k);
         }
     }
@@ -824,6 +828,17 @@ fn overhanging(i: TOut) -> bool {
     return excess > 4.7683716e-7 && dot(i.wp, direction) - plate > slack;
 }
 
+/// Whether Thickness Analysis (mode 8) colours this fragment instead of leaving the body's own
+/// shading: triangles without values (unmeasured or excluded by `edge_margin`) keep body shading,
+/// and in `focus` mode (`u.pull.y > 0.5`) only clipped out-of-range regions are coloured.
+fn thickness_shaded(i: TOut) -> bool {
+    if (i.hv == 0u) { return false; }
+    if (u.pull.y <= 0.5) { return true; }
+    let eps = 1e-4 * max(u.ana.z - u.ana.y, 1e-6);
+    if (i.v > u.ana.z + eps) { return true; }
+    return u.pull.x > 0.5 && i.v < u.ana.y - eps;
+}
+
 /// Surface analysis colours, with `k` the surface's curvature worked out by the caller.
 fn analysis(i: TOut, k: f32) -> vec4<f32> {
     let v = normalize(u.back.xyz);
@@ -845,6 +860,23 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
         // frame to frame while the view turned (#2153). Straight ahead is white.
         let c = select(0.08, 0.95, s < u.ana.z || abs(x) < 1e-4);
         return out_color(vec4<f32>(vec3<f32>(c), 1.0));
+    }
+    if (u.ana.x > 7.5) {
+        // Thickness Analysis: negated thickness on the curvature ramp from `ana.y` (-thick_end)
+        // to `ana.z` (-min), with out-of-range regions clipped and contrast-hatched in every mode.
+        let eps = 1e-4 * max(u.ana.z - u.ana.y, 1e-6);
+        if (i.v > u.ana.z + eps) {
+            // Below `min`: black with always-on +45 degree light hatch.
+            let c = clip_hatch(i, u.ana_c[8].rgb, u.ana_c[9].rgb, 1.0);
+            return out_color(vec4<f32>(c, 1.0));
+        }
+        if (u.pull.x > 0.5 && i.v < u.ana.y - eps) {
+            // Above `max` (only when `max` is set): shaded white with always-on -45 degree dark hatch.
+            let c = clip_hatch(i, u.ana_c[9].rgb, u.ana_c[8].rgb, -1.0);
+            return out_color(vec4<f32>(c * lit, 1.0));
+        }
+        let t = clamp((i.v - u.ana.y) / max(u.ana.z - u.ana.y, 1e-12), 0.0, 1.0);
+        return out_color(vec4<f32>(ramp(t) * lit, 1.0));
     }
     if (u.ana.x < 2.5 || u.ana.x > 6.5) {
         var c = u.ana_c[1].rgb;
@@ -914,6 +946,14 @@ fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
     if (u.ana_f.x < 0.5) { return c; }
     let h = fract((i.pos.x + i.pos.y) / 9.0);
     return select(c, c * 0.6, h < 0.22);
+}
+
+/// Always-on 45 degree contrast hatch for Thickness out-of-range regions: `dir = +1` (+45 deg,
+/// light lines on black) for below `min`, and `dir = -1` (-45 deg, dark lines on white) for above
+/// `max`. Mixing toward `contrast` keeps lines visible on pure black and pure white alike.
+fn clip_hatch(i: TOut, base: vec3<f32>, contrast: vec3<f32>, dir: f32) -> vec3<f32> {
+    let h = fract((i.pos.x + dir * i.pos.y) / 9.0);
+    return select(base, mix(base, contrast, 0.55), h < 0.22);
 }
 
 @fragment
