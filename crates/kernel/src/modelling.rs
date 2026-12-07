@@ -8,7 +8,8 @@
 //! [`extrude_tapered_between`]. Revolutions: [`revolve`], [`revolve_whole`],
 //! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`]. Fillets and chamfers:
 //! [`fillet`], [`fillet_removing`], [`fillet_each`], [`fillet_setback`], [`chamfer`],
-//! [`chamfer_sides`], [`chamfer_carrying_face`], [`chamfer_sides_carrying_face`].
+//! [`chamfer_sides`], [`chamfer_carrying_face`], [`chamfer_sides_carrying_face`]. Shells and
+//! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`].
 
 use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
@@ -276,6 +277,22 @@ fn held_one<T>(
     Some(crate::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|(made, extra)| adopt::made_from(made, body).map(|b| (b, extra))))
 }
 
+/// [`held_one`] for an operation that gives back the body alone, adopted by `adopt` (for what
+/// solidcore's own operation keeps beside the shape) instead of `adopt::made_from`.
+#[allow(clippy::type_complexity)]
+fn held_body_as(
+    body: &Body,
+    op: OpKind,
+    ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, solidcraft_kernel_api::BackendError>>,
+    adopt: impl FnOnce(std::sync::Arc<dyn HeldBody>) -> Result<Body>,
+) -> Option<Result<Body>> {
+    let held = match crate::held_kernel::holds(body, op.name())? {
+        Ok(held) => held,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(adopt))
+}
+
 /// [`held_one`] for an operation that gives back the body alone.
 fn held_body(
     body: &Body,
@@ -414,6 +431,89 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     }
     match which(OpKind::Chamfer) {
         Which::Solidcore => Solidcore.chamfer_sides(body, edges, d1, side, flip),
+    }
+}
+
+/// The body hollowed to `thickness`, open at the faces nearest `open`.
+///
+/// # Errors
+/// The kernel's refusal (walls that cannot be offset that far).
+pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    if let Some(made) = held_body_as(b, OpKind::Shell, |k, h| k.shell(h, open, thickness), |made| adopt::shell(b, open, thickness, made)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::shell(b, open, thickness) {
+        return made;
+    }
+    match which(OpKind::Shell) {
+        Which::Solidcore => Solidcore.shell(b, open, thickness),
+    }
+}
+
+/// A sheet thickened to `thickness`, to both sides when `symmetric`.
+///
+/// # Errors
+/// The kernel's refusal (a sheet that cannot be offset that far).
+pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Thicken, |k, h| k.thicken(h, thickness, symmetric)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::thicken(body, thickness, symmetric) {
+        return made;
+    }
+    match which(OpKind::Thicken) {
+        Which::Solidcore => Solidcore.thicken(body, thickness, symmetric),
+    }
+}
+
+/// The faces nearest `at` moved `distance` along their normals.
+///
+/// # Errors
+/// The kernel's refusal (neighbours that cannot follow).
+pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
+    if let Some(made) = held_body(b, OpKind::OffsetFaces, |k, h| k.offset_faces(h, at, distance)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::offset_faces(b, at, distance) {
+        return made;
+    }
+    match which(OpKind::OffsetFaces) {
+        Which::Solidcore => Solidcore.offset_faces(b, at, distance),
+    }
+}
+
+/// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
+/// it. The neighbouring faces extend or trim to meet it.
+///
+/// # Errors
+/// The kernel's refusal (neighbours that cannot follow).
+pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+    if let Some(made) = held_body(b, OpKind::TransformFace, |k, h| k.transform_face(h, at, translate, origin, axis, angle)) {
+        return made;
+    }
+    match which(OpKind::TransformFace) {
+        Which::Solidcore => Solidcore.transform_face(b, at, translate, origin, axis, angle),
+    }
+}
+
+/// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they
+/// lean in (positive angle) going along `pull`.
+///
+/// # Errors
+/// The kernel's refusal (a face it cannot tilt).
+pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    if let Some(made) = held_body(b, OpKind::Draft, |k, h| k.draft(h, faces, neutral, pull, angle)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::draft(b, faces, neutral, pull, angle) {
+        return made;
+    }
+    match which(OpKind::Draft) {
+        Which::Solidcore => Solidcore.draft(b, faces, neutral, pull, angle),
     }
 }
 
@@ -818,6 +918,51 @@ mod tests {
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
         }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With no kernel registered, every routed shell and face move is solidcore's own.
+    #[test]
+    fn routed_shells_and_face_moves_are_solidcores() {
+        let sc = Solidcore;
+        let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
+        let (top, side) = ([Vec3::new(10.0, 5.0, 10.0)], [Vec3::new(20.0, 5.0, 5.0)]);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        assert_eq!(shell(&b, &top, 1.0).unwrap().record(), sc.shell(&b, &top, 1.0).unwrap().record());
+        assert_eq!(offset_faces(&b, &top, 2.0).unwrap().record(), sc.offset_faces(&b, &top, 2.0).unwrap().record());
+        let o = Vec3::new(0.0, 0.0, 0.0);
+        assert_eq!(transform_face(&b, top[0], z, o, z, 0.0).unwrap().record(), sc.transform_face(&b, top[0], z, o, z, 0.0).unwrap().record());
+        assert_eq!(draft(&b, &side, &Plane::XY, z, 0.1).unwrap().record(), sc.draft(&b, &side, &Plane::XY, z, 0.1).unwrap().record());
+    }
+
+    /// With the loopback registered, a shell and face operations on a body it holds (offset, move,
+    /// draft) are made by it, held by it, with solidcore's faces and history renumbered; no record
+    /// of the operand is made.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_shells_moves_and_drafts_the_bodies_it_holds() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let v = Vec3::new;
+        let solid = box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let held = hold(solid.clone());
+        let top = [v(5.0, 10.0, 30.0)];
+        let side = [v(10.0, 10.0, 15.0)];
+        let make = |b: &Body| {
+            [
+                ("shell", shell(b, &top, 1.0).unwrap()),
+                ("offset_faces", offset_faces(b, &top, 2.0).unwrap()),
+                ("transform_face", transform_face(b, top[0], v(0.0, 0.0, 3.0), v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 0.0).unwrap()),
+                ("draft", draft(b, &side, &Plane::XY, v(0.0, 0.0, 1.0), 0.05).unwrap()),
+            ]
+        };
+        let want = make(&solid);
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || make(&held));
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert_eq!(got[0].1.face_sources(), want[0].1.face_sources(), "shell: solidcore's wall roles");
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 }

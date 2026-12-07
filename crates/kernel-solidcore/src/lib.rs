@@ -43,10 +43,15 @@ pub use build::{box_solid, cylinder, sphere, torus, wedge};
 pub use build::{
     extrude, extrude_tapered, extrude_tapered_between, extrude_whole_sides, revolve, revolve_joining_arcs, revolve_whole, revolve_whole_sides,
 };
+/// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
+/// (`crates/kernel`) ask a registered kernel first.
+pub use offset_backend::transform_face;
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
+pub use polyhedron::{draft, offset_faces, shell};
 pub use prism::extrude_planar_regions;
+pub use surfaces::thicken;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -543,7 +548,6 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-pub use route::draft;
 #[cfg(any(test, feature = "backend-loopback"))]
 pub(crate) use route::held_kernel;
 pub use route::loft;
@@ -559,8 +563,6 @@ pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
-pub use route::offset_faces;
-pub use route::shell;
 pub use route::sweep;
 pub use route::sweep_helix;
 pub use route::sweep_helix_radial;
@@ -568,8 +570,6 @@ pub use route::sweep_point_path_with;
 pub use route::sweep_whole_sides;
 pub use route::sweep_with;
 pub use route::swept_volume;
-pub use route::thicken;
-pub use route::transform_face;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;

@@ -36,6 +36,17 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
     }
 }
 
+/// Another kernel's shell of `body` (`open` faces, `thickness`), adopted as [`made_from`], with
+/// what solidcore's shell keeps on its result beside the shape (`polyhedron::shell`), read from
+/// the body and the result's faces: the lines its faces were split along on purpose, and the outer
+/// and inner shell roles of its planar walls.
+///
+/// # Errors
+/// The history the kernel gives does not check, or the walls' roles do not read.
+pub fn shell(body: &Body, open: &[Vec3], thickness: f64, made: Arc<dyn HeldBody>) -> Result<Body> {
+    made_from(made, body)?.inherit_split_lines(&[body]).with_shell_planar_sources(body, thickness, open)
+}
+
 /// Several bodies the registered kernel made from no operands (the bodies of a revolution, one
 /// per region), each adopted as [`made_from_nothing`].
 ///

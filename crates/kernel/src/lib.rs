@@ -12,7 +12,7 @@
 //! [`projection`], [`query`], [`runtime`], [`sections`], [`tessellate`], [`threads`]; the
 //! primitives, [`box_solid`] and its kind; the extrusions and revolutions, [`extrude`], [`revolve`]
 //! and their kinds; the [`boolean`]; the fillets and chamfers, [`fillet`], [`chamfer`] and their
-//! kinds),
+//! kinds; [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
 //! changed no caller); an item defined here shadows the adapter's of the same name. The rest of
@@ -45,9 +45,9 @@ pub mod held_kernel;
 mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
-    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, cylinder, extrude, extrude_planar_regions,
-    extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback, revolve,
-    revolve_joining_arcs, revolve_whole, revolve_whole_sides, sphere, torus, wedge,
+    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, cylinder, draft, extrude, extrude_planar_regions,
+    extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback, offset_faces, revolve,
+    revolve_joining_arcs, revolve_whole, revolve_whole_sides, shell, sphere, thicken, torus, transform_face, wedge,
 };
 
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,

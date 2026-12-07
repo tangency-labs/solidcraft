@@ -1164,12 +1164,12 @@ mod tests {
 
     /// With the loopback registered as the kernel the router asks first, the rounds and chamfers
     /// whose kernel the adapter still chooses mid-way (a varying radius, G2, two distances, a
-    /// radius per edge, a corner cut off) and a shell of a body it holds are made by it
+    /// radius per edge, a corner cut off) of a body it holds are made by it
     /// (solidcore's on its own form), held by it, and carry the history solidcore gives the same
     /// operation, renumbered through its topology; no record of the operand is made. (The
-    /// router's own fillets and chamfers: its `modelling` tests.)
+    /// router's own fillets, chamfers and shells: its `modelling` tests.)
     #[test]
-    fn a_registered_kernel_rounds_chamfers_and_shells_the_bodies_it_holds() {
+    fn a_registered_kernel_makes_the_blends_the_adapter_asks_it_for() {
         let edge = [Vec3::new(5.0, 0.0, 0.0)];
         let solid = boxed();
         let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
@@ -1210,10 +1210,7 @@ mod tests {
                 crate::chamfer_vertices(&held, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap(),
             )
         });
-        let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
-        let shelled = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::shell(&held, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap());
         for (what, got, want) in [
-            ("shell", &shelled, &want_shell),
             ("fillet_variable", &variable, &want_variable),
             ("fillet_variable_chain", &chain, &want_chain),
             ("fillet_tapered", &tapered.0, &want_tapered.0),
@@ -1224,33 +1221,6 @@ mod tests {
             ("fillet_radii", &per_edge, &want_radii),
             ("chamfer_vertices", &vertex, &want_vertex),
         ] {
-            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
-            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
-            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
-        }
-        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
-    }
-
-    /// With the loopback registered, face operations on a body it holds (offset, move, draft)
-    /// are made by it, held by it, with solidcore's faces and history renumbered.
-    #[test]
-    fn a_registered_kernel_moves_and_drafts_faces_of_the_bodies_it_holds() {
-        use solidcore_record::Plane;
-        let solid = boxed();
-        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
-        let top = [Vec3::new(5.0, 10.0, 30.0)];
-        let side = [Vec3::new(10.0, 10.0, 15.0)];
-        let make = |b: &Body| {
-            (
-                crate::offset_faces(b, &top, 2.0).unwrap(),
-                crate::transform_face(b, top[0], Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap(),
-                crate::draft(b, &side, &Plane::XY, Vec3::new(0.0, 0.0, 1.0), 0.05).unwrap(),
-            )
-        };
-        let (want_offset, want_moved, want_draft) = make(&solid);
-        let (offset, moved, drafted) = crate::held_kernel::with(Arc::new(LoopbackKernel), || make(&held));
-        for (what, got, want) in [("offset_faces", &offset, &want_offset), ("transform_face", &moved, &want_moved), ("draft", &drafted, &want_draft)]
-        {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");

@@ -19,17 +19,12 @@ mod tests {
     use super::*;
     use solidcore_record::Vec3;
 
-    /// The draft and split entry points are the adapter's calls: the same records as calling
+    /// The split entry points are the adapter's calls: the same records as calling
     /// solidcore's directly.
     #[test]
-    fn routed_drafts_and_splits_are_the_adapters() {
+    fn routed_splits_are_the_adapters() {
         use solidcore_record::Plane;
         let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
-        let side = [Vec3::new(20.0, 5.0, 5.0)];
-        assert_eq!(
-            draft(&b, &side, &Plane::XY, Vec3::Z, 0.1).unwrap().record(),
-            crate::polyhedron::draft(&b, &side, &Plane::XY, Vec3::Z, 0.1).unwrap().record()
-        );
         let tool = crate::SplitTool::Plane(Plane { origin: Vec3::new(7.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z });
         let routed: Vec<_> = split_body(&b, &tool).unwrap();
         let direct: Vec<_> = crate::splitface::split_body(&b, &tool).unwrap();

@@ -195,6 +195,36 @@ pub fn chamfer(body: &Body, edges: &[solidcore_record::Vec3], distance: f64) -> 
     on_one(OpKind::Chamfer, body, |k, f| k.chamfer(f, edges, distance))
 }
 
+/// `body` hollowed to `thickness`, open at the faces nearest `open`, by Open CASCADE ([`on_one`]).
+pub fn shell(body: &Body, open: &[solidcore_record::Vec3], thickness: f64) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    on_one(OpKind::Shell, body, |k, f| k.shell(f, open, thickness))
+}
+
+/// A sheet thickened by Open CASCADE ([`on_one`]).
+pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    on_one(OpKind::Thicken, body, |k, f| k.thicken(f, thickness, symmetric))
+}
+
+/// The faces nearest `at` moved `distance` along their normals by Open CASCADE ([`on_one`]).
+pub fn offset_faces(body: &Body, at: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    on_one(OpKind::OffsetFaces, body, |k, f| k.offset_faces(f, at, distance))
+}
+
+/// The faces near `faces` drafted by Open CASCADE ([`on_one`]).
+pub fn draft(
+    body: &Body,
+    faces: &[solidcore_record::Vec3],
+    neutral: &solidcore_record::Plane,
+    pull: solidcore_record::Vec3,
+    angle: f64,
+) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    on_one(OpKind::Draft, body, |k, f| k.draft(f, faces, neutral, pull, angle))
+}
+
 /// The boolean of `a` and `b` made by Open CASCADE, the operands taken there as their records
 /// and the result brought back: `None` when it stays on solidcore (another kernel chosen, or an
 /// operand Open CASCADE doesn't take, logged).
