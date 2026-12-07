@@ -6871,7 +6871,13 @@ fn a_loft_end_above_g0_on_a_face_follows_only_square_walls() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Top"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 9}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.loft", neck_params(json!({"sections": [{"sketch": "Top"}, {"sketch": "Small"}], "continuity": ["g2", "g0"], "operation": "new", "body_name": "Neck"})));
+    run(
+        &mut s,
+        "solid.loft",
+        neck_params(
+            json!({"sections": [{"sketch": "Top"}, {"sketch": "Small"}], "continuity": ["g2", "g0"], "operation": "new", "body_name": "Neck"}),
+        ),
+    );
 }
 
 /// What a loft's continuity is refused with: a word past g3 or not two of them, and beside an end
