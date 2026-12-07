@@ -331,6 +331,11 @@ impl ImportCache {
         }
     }
 
+    /// Wait for every write of this cache still pending ([`Self::write_after`]).
+    pub fn wait_for_writes(&self) {
+        self.join_pending(None);
+    }
+
     /// How many wait for the pending writes of the entry at `path`.
     #[cfg(test)]
     pub(super) fn waiting_for(path: &Path) -> usize {

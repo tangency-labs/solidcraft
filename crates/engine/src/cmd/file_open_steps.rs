@@ -92,7 +92,8 @@ impl OpenSteps {
                     provisional
                 },
             );
-        let stale = file.stale.filter(|_| !file.signed);
+        // A kept model was kept only where the rebuild matched the stale model: nothing to compare.
+        let stale = file.stale.filter(|_| !file.signed && !reused);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
@@ -191,10 +192,12 @@ impl OpenSteps {
         }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
-        if let Some(kept) = self.kept.filter(|_| evaluated) {
-            kept.keep(&opened);
+        let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())?;
+        if let Some(keep) = keep {
+            keep.write(s);
         }
-        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())
+        Ok(reply)
     }
 }
 

@@ -2520,11 +2520,16 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         show(provisional);
     }
     let saved = file.model.as_ref().or_else(|| kept.as_ref().and_then(|k| k.model.as_ref()));
+    let reused = kept.as_ref().is_some_and(OpenedEvaluation::reused);
     let opened = Session::opened_validating(doc, saved, s.validation()).located_with(Some(path), checked.chain.clone());
-    if let Some(kept) = kept {
-        kept.keep(&opened);
+    let keep = kept.and_then(|kept| kept.prepare(&opened));
+    // A kept model was kept only where the rebuild matched the file's stale model: nothing to
+    // compare again.
+    let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|_| !reused))?;
+    if let Some(keep) = keep {
+        keep.write(s);
     }
-    opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref())
+    Ok(reply)
 }
 
 /// `doc.open`'s `reuse_import` for a design: false neither takes nor keeps the model this build
@@ -2569,15 +2574,51 @@ impl OpenedEvaluation {
         Some(OpenedEvaluation { cache, key, model })
     }
 
-    /// Keep the model of `opened` when it was evaluated here (it took no kept model), on a thread
-    /// of its own once its imports' checks end: the open does not wait for it. Not one whose
-    /// evaluation was cancelled: it may have been cut short.
-    pub(super) fn keep(self, opened: &Session) {
+    /// Whether the open takes the model kept here.
+    pub(super) fn reused(&self) -> bool {
+        self.model.is_some()
+    }
+
+    /// The model of `opened` to keep, when it was evaluated here (it took no kept model), taken
+    /// before anything changes it. Not one whose evaluation was cancelled: it may have been cut
+    /// short.
+    pub(super) fn prepare(self, opened: &Session) -> Option<KeepOpened> {
         if self.model.is_some() || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
+            return None;
+        }
+        let (saved, pending) = saved_geometry_now(opened, &opened.doc)?;
+        Some(KeepOpened { cache: self.cache, key: self.key, doc: (*opened.doc).clone(), saved, pending })
+    }
+}
+
+/// A model an open evaluated, to keep ([`OpenedEvaluation::prepare`]).
+pub(super) struct KeepOpened {
+    cache: solidcraft_io::ImportCache,
+    key: String,
+    doc: Document,
+    saved: solidcraft_doc::SavedModel,
+    pending: solidcraft_doc::PendingChecks,
+}
+
+impl KeepOpened {
+    /// Keep it once the design is open in `s`, on a thread of its own once its imports' checks
+    /// end: the open does not wait for it. Only when the open left the design as it was read: one
+    /// that changed it (a rebuild that differs from the file's stale model keeps the saved
+    /// bodies in new features, an unsaved change) is opened as before the next time.
+    pub(super) fn write(self, s: &Session) {
+        if s.is_dirty() {
             return;
         }
-        let Some((saved, pending)) = saved_geometry_now(opened, &opened.doc) else { return };
-        self.cache.write_after(self.key, (*opened.doc).clone(), saved, json!({}), move |saved| pending.settle(saved));
+        let pending = self.pending;
+        self.cache.write_after(self.key, self.doc, self.saved, json!({}), move |saved| pending.settle(saved));
+    }
+}
+
+/// Wait for the models kept for designs this process opened to be written ([`OpenedEvaluation`]):
+/// a command-line run that ends at once still leaves them for the next one.
+pub fn wait_for_kept_designs() {
+    if let Some(cache) = import_cache() {
+        cache.within(OPENED_DESIGNS).wait_for_writes();
     }
 }
 
