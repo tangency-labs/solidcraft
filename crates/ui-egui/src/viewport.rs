@@ -217,6 +217,8 @@ pub struct ViewportState {
     /// A tool's click moved on the way (#2448): egui takes a press that moves past its
     /// click distance, or is held past its click time, as a drag, so its release is the click.
     pub(crate) tool_click: bool,
+    /// The press now down closed the right-click menu of a circle or arc being drawn: its click is no point.
+    pub(crate) menu_press: bool,
     /// A Trim drag is drawing its path (`sketch_tools::trim_drag_*`).
     pub(crate) trim_drag: bool,
     /// Per-body boxes of one world state, held (not just its address, which a later state can
@@ -11038,6 +11040,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 
     // ---- interaction ----
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        app.viewport.menu_press = app.viewport.context_menu.is_some() && app.tool.as_ref().and_then(crate::sketch_dims::radial_box).is_some();
+    }
+    let menu_click = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) && std::mem::take(&mut app.viewport.menu_press);
     if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
@@ -11237,6 +11243,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else if app.tool.is_some()
             && !freehand
             && !app.viewport.trim_drag
+            && !app.viewport.menu_press
             && !crate::dim_view::consumed_outside_press()
             && !held
             && !finger_navigates
@@ -11258,6 +11265,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // release picks nothing, accepts no dimension and opens no menu.
         let (left_chord, right_chord) = side_chord_presses(app, ui);
         let reference_pick = (resp.clicked() || resp.double_clicked())
+            && !menu_click
             && !left_chord
             && !midpoint_geometry
             && !held
@@ -11281,6 +11289,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
         if resp.clicked()
+            && !menu_click
             && !left_chord
             && !finish_tap
             && !ink_color_pick
@@ -11541,9 +11550,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
         let finger_hold = crate::select_other::holding(app);
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
-            if crate::dim_view::placing_radial(app).is_some() {
-                // Placing a dimension on a circle or arc: the view's own menu, with Switch to
-                // Radius / Diameter at its top (`context_menu::viewport_items`).
+            if crate::tools::placing_radial_switch(app).is_some() {
+                // Placing a dimension on a circle or arc, or drawing a circle or arc: the view's own
+                // menu, with Switch to Radius / Diameter at its top (`context_menu::viewport_items`);
+                // the tool and the shape stay.
                 crate::context_menu::open(app, p, held_mods);
             } else if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
