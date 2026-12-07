@@ -259,7 +259,7 @@ impl ModelBody {
         if self.body.is_mesh() {
             return Err(DocError::Invalid("a mesh body has no exact faces: its cutting line cannot be closed by its tolerance".into()));
         }
-        Ok(self.body.record().tolerance)
+        Ok(self.body.tolerance())
     }
 
     /// The cutting line this body is cut along: `line` with each step no longer than
@@ -312,7 +312,7 @@ impl ModelBody {
                 match shortest {
                     Some(step) if !kernel::watch::cancelled() => DocError::Invalid(format!(
                         "the cutting line has a step of {step:.3e} mm, longer than the body's tolerance ({:.3e} mm) but too short, next to a part {:.3e} mm across, for the kernel to cut as two separate ends: lengthen the step or remove it",
-                        self.body.record().tolerance,
+                        self.body.tolerance(),
                         self.body.exact_bounds().map_or(f64::NAN, |b| b.diagonal())
                     )),
                     _ => e.into(),
@@ -14990,7 +14990,7 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
     let (mut edge, mut grazed) = (None, false);
     for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
         let Ok(bounds) = b.body.exact_bounds() else { continue };
-        if !line_meets_box(p, dir, &bounds.inflated(b.body.record().tolerance.max(HOLE_EDGE_BAND))) {
+        if !line_meets_box(p, dir, &bounds.inflated(b.body.tolerance().max(HOLE_EDGE_BAND))) {
             continue;
         }
         match b.body.classify_point(p) {
@@ -25371,7 +25371,7 @@ fn height_at(end: ObjectEnd, st: &ModelState, face: Option<(usize, usize)>, plan
         if !b.body.is_mesh()
             && let Ok(hits) = b.body.face_hits_by_ray([centre.x, centre.y, centre.z], [dir.x, dir.y, dir.z])
         {
-            let on_face = b.body.record().tolerance;
+            let on_face = b.body.tolerance();
             let (near, beyond) = hits.split_at(hits.partition_point(|hit| hit.distance <= on_face));
             hits_centre |= near.iter().any(|hit| hit.face == fi);
             return beyond.iter().find(|hit| hit.face == fi).map(|hit| h(centre + dir * hit.distance));

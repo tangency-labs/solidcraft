@@ -1546,7 +1546,7 @@ fn sized_faces(input: Traced, group: &[&ThreadOn]) -> Result<Option<(Traced, Vec
 /// point, which the kernel moves points straight out from. `Err` says what the body has at the
 /// pick instead.
 fn set_to_size(moved: &Body, cyl: &kernel::CylinderFace, size: FaceSize, at: Vec3, pitch: f64, axis: &Plane) -> std::result::Result<(), String> {
-    let tol = moved.record().tolerance.max(AT_SIZE);
+    let tol = moved.tolerance().max(AT_SIZE);
     // How far the pick lies from the axis, the kernel's: the moved pick lies as far off the
     // thread's cylinder as the pick lay off the face's (a pick on the display mesh lies inside it).
     let r_pick = solidcraft_feature_shaft_spline::route::axis_gap(cyl.axis_point, *cyl.axis, size.at, *cyl.axis).off;

@@ -143,7 +143,7 @@ impl<'a> Rim<'a> {
             || body.face_count() != operand.owners.len()
             || body.face_count() > MAX_TOPOLOGY
             || body.edge_count() > MAX_TOPOLOGY
-            || body.record().vertices.len() > MAX_TOPOLOGY
+            || body.vertex_count() > MAX_TOPOLOGY
             || !(3..=256).contains(&side_count)
         {
             return Err(invalid("refined Weld requires bounded, independently fitted single-shell skins"));
@@ -260,7 +260,7 @@ fn check_history(
         || !wires.is_empty()
         || body.face_count() > 2 * MAX_TOPOLOGY
         || body.edge_count() > 2 * MAX_TOPOLOGY
-        || body.record().vertices.len() > 2 * MAX_TOPOLOGY
+        || body.vertex_count() > 2 * MAX_TOPOLOGY
         || shell.len() != body.face_count()
     {
         return Err(invalid("refined Weld did not produce one bounded closed native shell"));
