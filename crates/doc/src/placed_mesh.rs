@@ -202,6 +202,7 @@ impl ModelBody {
             self.mesh = old.mesh.clone();
             self.plan = old.plan.clone();
             self.plan_mesh = old.plan_mesh.clone();
+            self.held_plan = old.held_plan.clone();
             self.opposite_hand = old.opposite_hand.clone();
         }
     }
