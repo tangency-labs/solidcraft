@@ -5490,3 +5490,30 @@ fn fillet_dialog_accepts_a_curved_display_triangle_hit() {
     assert_eq!(params["body"], "Cylinder");
     h.app.run(command, params.clone()).unwrap();
 }
+
+/// Draft's Faces keep what was picked when a click moves the pointer a few pixels (#27315): the
+/// view reads that as a box, which takes no whole face and must not clear the faces picked.
+#[test]
+fn a_box_that_takes_nothing_keeps_drafts_faces() {
+    let faces = |h: &Harness| h.app.dialog.as_ref().map_or(0, |d| d.inputs[0].items.len());
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.session.selection.clear();
+    h.app.fit_view();
+    h.frames(2);
+    h.step(&json!({"start": "solid.draft"})).unwrap();
+    h.frames(2);
+    for face in [[10, 0, 10], [20, 10, 10]] {
+        h.step(&json!({"click": {"world": face}})).unwrap();
+        h.frames(2);
+    }
+    assert_eq!(faces(&h), 2, "two clicks pick two faces");
+    h.step(&json!({"drag": [{"world": [10, 10, 20]}, {"world": [10, 10.6, 20]}], "steps": 2})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some());
+    assert_eq!(faces(&h), 2, "a box over part of a face leaves the picked faces");
+    h.step(&json!({"click": {"world": [10, 10, 20]}, "shift": true})).unwrap();
+    h.frames(2);
+    assert_eq!(faces(&h), 3, "Shift+click adds one more face");
+}

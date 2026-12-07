@@ -3025,6 +3025,11 @@ impl Dialog {
             }
             _ => sels,
         };
+        // A marquee that takes nothing leaves the picks as they are (#27315): a click whose
+        // pointer moved a few pixels is read as a tiny box, and it must not clear what was picked.
+        if sels.is_empty() {
+            return;
+        }
         if let Some(key) = stored_input_reference_key(self, self.active) {
             self.extra.remove(key);
         }
