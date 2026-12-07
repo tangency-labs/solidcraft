@@ -14,8 +14,8 @@
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, Coupling, JointDynamics, JointKind};
 use solidcraft_doc::{Mat, mat_inverse, mat_mul};
 use solidcraft_dynamics as dyn_;
@@ -378,6 +378,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(stops.warnings.iter().cloned());
     let (impacts, impact_warnings) = limits::report(&stops, &model, &map, &traj.impacts, &traj.stop_energy, duration);
     warnings.extend(impact_warnings);
+    // The simulation does not read contacts: a part runs through what `joint.drive` would stop it at.
+    let assembly = &s.doc.assembly;
+    if assembly.contact_enabled && (assembly.contact_all || assembly.contact_sets.iter().any(|c| !c.suppressed)) {
+        warnings.push("contact sets are enabled but motion.simulate does not use them: parts can pass through each other".to_string());
+    }
     let mut out = SimulateResult {
         groups: map.groups.clone(),
         joints: map.joints.iter().map(|(id, _)| *id).collect(),

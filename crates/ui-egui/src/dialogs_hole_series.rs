@@ -4,10 +4,13 @@
 //! an empty diameter next to a thread is the tap drill. The command checks the values.
 use crate::{
     SolveApp,
-    dialogs::Kind,
+    dialogs::{
+        Kind,
+        tool_body::{ToolBody, render},
+    },
     dialogs_thread::Ease,
     selection::{FACES, POINTS, SelInput},
-    ui_kit::{self, BackingTooltipExt as _, action_row, choice_row, expr_row, expr_row_positive, hint_row_positive, text_row},
+    tool_form::{Control, Field},
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
@@ -178,24 +181,28 @@ enum Op {
 }
 
 /// The source, the direction and the stages. Switching the source starts its picks over.
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, h: &mut HoleSeries, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, h: &mut HoleSeries, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut source = usize::from(h.faces);
-    choice_row(ui, "ui.hole_series.source", "hole_series_source", &mut source, &["ui.hole_series.sketch_points", "ui.hole_series.hole_faces"]);
+    render(
+        host,
+        [
+            Field::choice("hole_series_source", "ui.hole_series.source", &mut source, &["ui.hole_series.sketch_points", "ui.hole_series.hole_faces"]),
+            Field::toggle("hole_series_flip", "ui.hole_series.flip", &mut h.flip),
+        ],
+    );
     if (source == 1) != h.faces {
         h.faces = source == 1;
         *inputs = source_inputs(h.faces);
         *active = 0;
     }
-    ui_kit::checkbox_grid(ui, &mut [("ui.hole_series.flip", &mut h.flip)], 1);
     let bodies: Vec<String> = crate::open_meshing::session_world(&app.session).bodies.iter().map(|b| b.name.clone()).collect();
     let count = h.stages.len();
     let mut enter = false;
     let mut op = None;
     for (i, stage) in h.stages.iter_mut().enumerate() {
-        let title = format!("{} {}", solidcraft_ui_text::tr("ui.hole_series.stage"), i + 1);
+        let title = format!("{} {}", solidcraft_ui_text::tr_by_id("ui.hole_series.stage"), i + 1);
         let key = format!("hole_series_stage_{i}");
-        let out = ui.push_id(i, |ui| ui_kit::section(ui, key.as_str(), &title, true, |ui| stage_rows(ui, stage, &bodies, i, count))).inner;
-        let (submitted, asked) = out.unwrap_or_default();
+        let (submitted, asked) = stage_rows(host, &key, &title, stage, &bodies, i, count);
         enter |= submitted;
         if let Some(asked) = asked {
             op = Some((i, asked));
@@ -209,7 +216,11 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, h: &mut HoleSeries, inputs: &mut 
         Some((i, Op::Down)) if i + 1 < count => h.stages.swap(i, i + 1),
         _ => {}
     }
-    if count < MAX_STAGES && action_row(ui, "hole_series_add_stage", "ui.hole_series.add_stage") {
+    let mut add = false;
+    if count < MAX_STAGES {
+        render(host, [Field::action("hole_series_add_stage", "ui.hole_series.add_stage", true, &mut add)]);
+    }
+    if add {
         let stage = new_stage(app, &h.stages);
         h.stages.push(stage);
     }
@@ -217,71 +228,85 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, h: &mut HoleSeries, inputs: &mut 
 }
 
 /// One stage's rows and buttons: whether Enter was accepted in a field, and the button pressed.
-fn stage_rows(ui: &mut egui::Ui, s: &mut Stage, bodies: &[String], i: usize, count: usize) -> (bool, Option<Op>) {
-    let mut enter = false;
-    let chosen = {
-        // The stage's body stays listed when the model no longer has it.
-        let mut labels: Vec<&str> = bodies.iter().map(String::as_str).collect();
-        if !s.body.is_empty() && !labels.contains(&s.body.as_str()) {
-            labels.push(s.body.as_str());
+fn stage_rows(host: &mut impl ToolBody, key: &str, title: &str, s: &mut Stage, bodies: &[String], i: usize, count: usize) -> (bool, Option<Op>) {
+    let mut labels: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    if !s.body.is_empty() && !labels.contains(&s.body.as_str()) {
+        labels.push(s.body.as_str());
+    }
+    let mut selected = labels.iter().position(|b| *b == s.body).unwrap_or(0);
+    let body_id = format!("hole_series_body_{i}");
+    let type_id = format!("hole_series_type_{i}");
+    let up_id = format!("hole_series_move_up_{i}");
+    let down_id = format!("hole_series_move_down_{i}");
+    let remove_id = format!("hole_series_remove_stage_{i}");
+    let (mut up, mut down, mut remove) = (false, false, false);
+    let tap_hint = if s.thread.trim().is_empty() { "" } else { solidcraft_ui_text::tr_by_id("ui.hole_series.tap_drill") };
+    let has_thread = !s.thread.trim().is_empty();
+    let (enter, chosen) = {
+        let mut fields = vec![
+            Field::choice(&body_id, "ui.hole_series.body", &mut selected, &labels),
+            Field::choice(
+                &type_id,
+                "ui.hole_series.hole_type",
+                &mut s.kind,
+                &["ui.hole_series.simple", "ui.hole_series.counterbore", "ui.hole_series.countersink"],
+            ),
+            Field::positive("diameter", "ui.hole_series.diameter", &mut s.diameter, tap_hint),
+            Field::positive("depth", "ui.hole_series.depth", &mut s.depth, solidcraft_ui_text::tr_by_id("ui.hole_series.through"))
+                .with_help(solidcraft_ui_text::tr_by_id("ui.hole_series.depth_tip")),
+        ];
+        match s.kind {
+            1 => fields.extend([
+                Field::positive("cb_diameter", "ui.hole_series.cb_diameter", &mut s.cb_diameter, ""),
+                Field::positive("cb_depth", "ui.hole_series.cb_depth", &mut s.cb_depth, ""),
+            ]),
+            2 => fields.extend([
+                Field::positive("cs_diameter", "ui.hole_series.cs_diameter", &mut s.cs_diameter, ""),
+                Field::expr("cs_angle", "ui.hole_series.cs_angle", &mut s.cs_angle, ""),
+            ]),
+            _ => {}
         }
-        let mut selected = labels.iter().position(|b| *b == s.body).unwrap_or(0);
-        ui_kit::row(ui, "ui.hole_series.body", |ui| crate::dialogs::combo(ui, &format!("hole_series_body_{i}"), &labels, &mut selected));
-        labels.get(selected).map(|b| (*b).to_string())
+        fields.push(
+            Field::text("thread", "ui.hole_series.thread", &mut s.thread, solidcraft_ui_text::tr_by_id("ui.hole_series.no_thread"))
+                .with_help(solidcraft_ui_text::tr_by_id("ui.hole_series.thread_tip")),
+        );
+        if has_thread {
+            fields.extend([
+                Field::positive(
+                    "thread_depth",
+                    "ui.hole_series.thread_depth",
+                    &mut s.thread_depth,
+                    solidcraft_ui_text::tr_by_id("ui.hole_series.full_length"),
+                ),
+                Field::toggle("modeled", "ui.hole_series.modeled", &mut s.modeled),
+            ]);
+        }
+        fields.push(Field::control(
+            "stage_actions",
+            Control::Actions {
+                buttons: vec![
+                    (&up_id, "ui.hole_series.move_up", i > 0, &mut up),
+                    (&down_id, "ui.hole_series.move_down", i + 1 < count, &mut down),
+                    (&remove_id, "ui.hole_series.remove_stage", true, &mut remove),
+                ],
+            },
+        ));
+        let enter = render(host, [Field::section(key, title, true, fields)]);
+        (enter, labels.get(selected).map(|b| (*b).to_string()))
     };
     if let Some(body) = chosen {
         s.body = body;
     }
-    choice_row(
-        ui,
-        "ui.hole_series.hole_type",
-        &format!("hole_series_type_{i}"),
-        &mut s.kind,
-        &["ui.hole_series.simple", "ui.hole_series.counterbore", "ui.hole_series.countersink"],
-    );
-    let tap_hint = if s.thread.trim().is_empty() { "" } else { solidcraft_ui_text::tr("ui.hole_series.tap_drill") };
-    enter |= hint_row_positive(ui, "ui.hole_series.diameter", &mut s.diameter, tap_hint);
-    enter |= tipped(ui, "ui.hole_series.depth_tip", |ui| {
-        hint_row_positive(ui, "ui.hole_series.depth", &mut s.depth, solidcraft_ui_text::tr("ui.hole_series.through"))
-    });
-    match s.kind {
-        1 => {
-            enter |= expr_row_positive(ui, "ui.hole_series.cb_diameter", &mut s.cb_diameter);
-            enter |= expr_row_positive(ui, "ui.hole_series.cb_depth", &mut s.cb_depth);
-        }
-        2 => {
-            enter |= expr_row_positive(ui, "ui.hole_series.cs_diameter", &mut s.cs_diameter);
-            enter |= expr_row(ui, "ui.hole_series.cs_angle", &mut s.cs_angle);
-        }
-        _ => {}
-    }
-    enter |= tipped(ui, "ui.hole_series.thread_tip", |ui| {
-        text_row(ui, "ui.hole_series.thread", &mut s.thread, solidcraft_ui_text::tr("ui.hole_series.no_thread")).0
-    });
-    if !s.thread.trim().is_empty() {
-        enter |= hint_row_positive(ui, "ui.hole_series.thread_depth", &mut s.thread_depth, solidcraft_ui_text::tr("ui.hole_series.full_length"));
-        ui_kit::checkbox_grid(ui, &mut [("ui.hole_series.modeled", &mut s.modeled)], 1);
-    }
-    let mut op = None;
-    ui.horizontal_wrapped(|ui| {
-        if ui_kit::button(ui, solidcraft_ui_text::tr("ui.hole_series.move_up"), ui_kit::Button::Enabled(i > 0)).clicked() {
-            op = Some(Op::Up);
-        }
-        if ui_kit::button(ui, solidcraft_ui_text::tr("ui.hole_series.move_down"), ui_kit::Button::Enabled(i + 1 < count)).clicked() {
-            op = Some(Op::Down);
-        }
-        if ui_kit::button(ui, solidcraft_ui_text::tr("ui.hole_series.remove_stage"), ui_kit::Button::Normal).clicked() {
-            op = Some(Op::Remove);
-        }
-    });
+    let op = if up {
+        Some(Op::Up)
+    } else if down {
+        Some(Op::Down)
+    } else if remove {
+        Some(Op::Remove)
+    } else {
+        None
+    };
     (enter, op)
-}
-
-/// One row with a tooltip over the whole of it (label and field).
-fn tipped(ui: &mut egui::Ui, tip: &str, row: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
-    let row = ui.scope(row);
-    row.response.backing_on_hover_text(solidcraft_ui_text::tr(tip));
-    row.inner
 }
 
 pub fn commands(app: &SolveApp, h: &HoleSeries, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
@@ -524,7 +549,9 @@ mod tests {
         let ctx = crate::fonts::test_context();
         let mut active = 0;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            rows(&app, ui, &mut h, &mut inputs, &mut active);
+            crate::dialogs::tool_body::desktop_fields(ui, |host| {
+                rows(&app, host, &mut h, &mut inputs, &mut active);
+            });
         });
         output.textures_delta.clear();
         assert_eq!(h.stages.iter().map(|s| s.body.as_str()).collect::<Vec<_>>(), ["TopPlate", "MidSpacer"]);

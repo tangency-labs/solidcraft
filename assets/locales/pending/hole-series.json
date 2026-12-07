@@ -1,6 +1,7 @@
 {
   "en": {
     "cmd.solid_hole_series": "Hole Series",
+    "feature_name.HoleSeries": "HoleSeries",
     "ui.hole_series_title": "HOLE SERIES",
     "help.solid.hole_series": "Drills the same axes through several bodies in one step, each body with its own diameter, depth, hole shape and thread. Use it for holes that line up through stacked or spaced parts, such as a bolt through a plate, a spacer and a base.",
     "ui.hole_series.source": "Axes from",

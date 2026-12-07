@@ -293,7 +293,12 @@ impl<'a> SurfaceToSurfaceMap<'a> {
                     self.options.map_mode == MapMode::Translate
                         || unit_normal_jet_ivl(&j, self.options.base_forward, false).is_some()
                 }),
-                Some(_) => self.enclose_box(k, body_box)?.is_some(),
+                // Along a direction only Translate is the identity on one surface: NormalToNormal
+                // turns the height along the direction onto the normal (`P + (n - d) h`).
+                Some(_) => {
+                    self.options.map_mode == MapMode::Translate
+                        && self.enclose_box(k, body_box)?.is_some()
+                }
             };
             if valid_identity {
                 return Ok(Some(identity));
@@ -1476,6 +1481,11 @@ fn unit_normal_jet_ivl(
 }
 
 fn clamp_linear_ivl(raw: Ivl, g: V3<Ivl>, lo: f64, hi: f64) -> (Ivl, V3<Ivl>, Ivl) {
+    // Inside the domain nothing is clamped: no slack (`round_up(0.0)` would make a tiny
+    // non-zero one, and a non-zero slack sends Direction projections to their miss check).
+    if raw.lo >= lo && raw.hi <= hi {
+        return (raw, g, IZ);
+    }
     if raw.hi <= lo {
         return (Ivl::from(lo), VZ, IZ);
     }

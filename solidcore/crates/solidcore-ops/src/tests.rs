@@ -209,6 +209,36 @@ fn a_local_check_passes_where_the_body_does() {
 /// A box's faces are planes whose u and v directions are square everywhere: none has a flat
 /// corner. A face past the record's is an argument error. (A surface with flat corners is
 /// SolidCraft's boundary surface over a loop of tangent arcs, tested where it is built.)
+/// The shared check's gap measure: a box's record from the kernel holds its curves on its
+/// vertices and its pcurves on its curves to rounding, and a vertex moved off its corner by 1e-4
+/// is measured at that distance, past the tolerance the agreement check refuses it at.
+#[test]
+fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let (mut record, _) = b.to_record().unwrap();
+    let gap = crate::record_check::largest_gap(&record).unwrap().unwrap();
+    assert!(gap.gap < 1e-9, "a box's record agrees to rounding: {gap:?}");
+    assert!(gap.gap <= gap.tolerance);
+    crate::record_check::agreement(&record).unwrap();
+    let v = record.vertices.first_mut().unwrap();
+    v.point[0] += 1e-4;
+    let tolerance = v.tolerance;
+    assert!(
+        tolerance < 1e-4,
+        "the vertex's tolerance is under the move: {tolerance}"
+    );
+    assert!(crate::record_check::agreement(&record).is_err());
+    let gap = crate::record_check::largest_gap(&record).unwrap().unwrap();
+    assert!(
+        (gap.gap - 1e-4).abs() < 1e-9,
+        "the moved vertex is the largest gap: {gap:?}"
+    );
+    assert!(
+        matches!(gap.record, crate::record_check::Record::Edge(_)),
+        "{gap:?}"
+    );
+}
+
 #[test]
 fn a_box_has_no_flat_corners() {
     all_fixes();
@@ -1068,6 +1098,7 @@ fn scramble(br: &mut Brep) {
 /// ([`Error::Empty`]), a solid's result that is no solid ([`Error::NotSolidBecause`]), and a kernel
 /// error after the body was edited. Each edit first changes what the body carries.
 #[test]
+#[allow(deprecated)] // the refusal is a bare status
 fn a_refused_edit_leaves_the_body_as_it_was() {
     all_fixes();
     let b = kept_body();
@@ -2037,6 +2068,7 @@ fn pcurves_of_malformed_records_are_refused_as_invalid() {
 /// The public reducer must carry the new Core orientation refusal through Ops,
 /// rather than flattening its typed cause into an unexplained `SM_ERR` status.
 #[test]
+#[allow(deprecated)] // the other mass failures keep their bare status
 fn mesh_reduction_preserves_the_uncertified_orientation_reason() {
     use solidcore::error::mass::MassFailure;
     let positions = [[0., 0., 0.], [2., 0., 0.], [0., 2., 0.], [0.5, 0.5, 0.]];

@@ -260,7 +260,8 @@ fn plan_stages(
                 plan.missed += 1;
                 continue;
             };
-            let built = hole_tools_and_prisms(vals, &solo, &entry, axis.dir, &diameter, &stage.depth, &stage.hole, None, false, &[])?;
+            let reach = hole_reach(vals, &solo, &entry, axis.dir, &diameter, &stage.depth, &stage.hole, None, false, &[], None, false)?;
+            let built = hole_tools_reaching(vals, &solo, &entry, axis.dir, &diameter, &stage.depth, &stage.hole, None, &reach)?;
             let prefix = format!("s{k}:{}", axis.role);
             plan.tools.extend(built.into_iter().map(|(tool, _)| tool.with_part_prefix(Some(prefix.as_str()))));
             plan.entries.push((entry, axis.dir));
@@ -277,6 +278,8 @@ fn stage_feature(f: &Feature, stage: &crate::HoleSeriesStage) -> Feature {
             position: crate::FacePick(Vec3::ZERO),
             at: None,
             direction: crate::dir_expr(Vec3::Z),
+            from_position: false,
+            position_in_component: false,
             diameter: stage.diameter.clone(),
             depth: stage.depth.clone(),
             hole: stage.hole.clone(),
