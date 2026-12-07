@@ -1,11 +1,11 @@
 //! The flux of a field through a face of a B-rep record, by Green's theorem over the face's
 //! pcurves: a quadrature for the sign of a shell's volume or a winding number. Moved here from
-//! SolidCraft's record evaluator (`solidcraft_geom::brep::eval`), as it was: its pieces and
+//! SolidCraft's record evaluator (`solidcraft_kernel_services::brep::eval`), as it was: its pieces and
 //! pcurve points are solidcore's (`solidcore_ops::pcurve`), so it belongs to the kernel adapter.
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve2;
-use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 /// Four-point Gauss–Legendre nodes and weights on `[−1, 1]`.
 const GAUSS4: [(f64, f64); 4] = [

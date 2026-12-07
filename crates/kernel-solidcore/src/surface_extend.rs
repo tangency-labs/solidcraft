@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcore_ops::ruled_strip::{Reach, far_tolerance, ruling_angle};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
-use solidcraft_geom::brep::eval::CurveEval;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 use solidcraft_smlib::trim::Continuation;
 
 use crate::body::Body;

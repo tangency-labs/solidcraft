@@ -349,3 +349,24 @@ pub enum KindParam {
 pub struct ListResult {
     pub items: Vec<ItemResult>,
 }
+
+/// What `annotation.begin` takes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct BeginParams {
+    /// The annotation plane the tools put annotations on (none: the first tool picks one).
+    #[serde(default)]
+    pub plane: Option<u64>,
+}
+
+/// What `annotation.begin`, `annotation.finish` and `annotation.cancel` return.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ModeResult {
+    /// Whether Annotate mode is open now.
+    pub annotating: bool,
+    /// Its active annotation plane.
+    pub plane: Option<u64>,
+    /// The changes made in the mode that Finish kept as one step, or Cancel took back.
+    pub steps: usize,
+}

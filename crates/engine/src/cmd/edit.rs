@@ -3871,6 +3871,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | ("solid.revolve", FeatureKind::Revolve { .. })
             | ("solid.sweep", FeatureKind::Sweep { .. })
             | ("solid.loft", FeatureKind::Loft { .. })
+            | ("solid.box", FeatureKind::Box { .. })
+            | ("solid.cylinder", FeatureKind::Cylinder { .. })
+            | ("solid.sphere", FeatureKind::Sphere { .. })
+            | ("solid.torus", FeatureKind::Torus { .. })
+            | ("solid.cone", FeatureKind::Cone { .. })
+            | ("solid.wedge", FeatureKind::Wedge { .. })
+            | ("solid.pipe", FeatureKind::Pipe { .. })
+            | ("solid.boundary_fill", FeatureKind::BoundaryFill { .. })
+            | ("surface.thicken", FeatureKind::Thicken { .. })
+            | ("solid.coil", FeatureKind::Coil { .. })
     ) {
         super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
     } else {
@@ -3900,6 +3910,24 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("start_offset").or_insert_with(|| json!(start));
     }
+    if let FeatureKind::Sweep { whole_curves, .. } = &old.kind
+        && cid == "solid.sweep"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::SurfaceExtrude { whole_curves, .. } = &old.kind
+        && cid == "surface.extrude"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
+        && cid == "solid.split_body"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
     if let FeatureKind::Revolve { convention, join_profile_arcs, .. } = &old.kind
         && cid == "solid.revolve"
         && let Some(parameters) = params.as_object_mut()
@@ -3907,12 +3935,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("convention").or_insert_with(|| json!(convention));
         parameters.entry("join_profile_arcs").or_insert_with(|| json!(join_profile_arcs));
     }
-    if let FeatureKind::SurfaceRevolve { faced, stays_surface, .. } = &old.kind
+    if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
         && cid == "surface.revolve"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
         parameters.entry("stays_surface").or_insert_with(|| json!(stays_surface));
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    if let FeatureKind::SurfaceSweep { whole_curves, .. } = &old.kind
+        && cid == "surface.sweep"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
     if let FeatureKind::SurfaceLoft { faced, .. } = &old.kind
         && cid == "surface.loft"
@@ -3932,6 +3967,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("continuity").or_insert_with(|| json!(continuity));
+    }
+    // A surface loft saved with sampled ends (before #20545's square ends) keeps them while its
+    // continuity stays as it was, so its result does not move; one that picks other continuity
+    // gets square ends, as a new one does.
+    if let FeatureKind::SurfaceLoft { continuity, sampled_ends: true, .. } = &old.kind
+        && cid == "surface.loft"
+        && super::features::loft_continuity_param(&params, cid).is_ok_and(|asked| asked == *continuity)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("sampled_ends").or_insert(json!(true));
     }
     // A redefine that names no connectors or end leaves keeps the stored ones (#16528), only
     // where the loft's sections stay as they were, in order: a connector's points name the curves

@@ -918,7 +918,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
             records: Some(records),
             body_index: None,
         },
-        warnings: Vec::new(),
+        warnings: imp.warnings.clone(),
         import: imp,
     })
 }

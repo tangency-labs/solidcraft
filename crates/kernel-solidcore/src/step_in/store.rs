@@ -4,7 +4,8 @@
 //!
 //! The application installs a store ([`set_import_store`]): the folder of its cached imports,
 //! and who computes what is kept there (the model cache's key: its format, the kernel and the
-//! source the model is evaluated from). An import is found by the SHA-256 of the STEP text, the
+//! source the model is evaluated from). An import is found by the SHA-256 of the STEP text
+//! (header timestamps pinned by the import entry points, so a re-exported unchanged file hits), the
 //! body it selects, the tolerance heal preference, the rigor it is read under, and that identity:
 //! other bytes, settings, kernel or source are another entry, so the file is read again. An
 //! import is kept once SMLib's check of its parts has ended, unless a token stopped it: the

@@ -18,9 +18,9 @@
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::continuity_order::Construction;
@@ -954,7 +954,8 @@ pub fn blend_between(
         }
         Ok(())
     };
-    if crate::route::held_by_active(a) && crate::route::held_by_active(b) {
+    if let Some(asked) = crate::route::asked_holds(&[a, b], "blend") {
+        asked?;
         checked()?;
         let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
         let made = crate::route::held_of_many_with(&[a, b], "blend", |k, held| match held {
