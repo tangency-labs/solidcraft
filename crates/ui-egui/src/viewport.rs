@@ -18198,6 +18198,7 @@ mod tests {
             no_edges: false,
             running_on: Default::default(),
             values: None,
+            triangle_edge: None,
         };
         let build = |d: &BodyDraw, out: &mut crate::gpu::BlockBuilder| d.build(out, true, false, false, false);
         let all = 0..u32::try_from(3 * mesh.triangles.len()).unwrap();
