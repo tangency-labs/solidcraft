@@ -9,6 +9,7 @@ pub mod annotations;
 pub mod appearance;
 pub mod appearance_pack;
 mod assembly;
+pub mod bend_notes;
 pub mod blob;
 mod body_transfer;
 mod body_transfer_sheet;

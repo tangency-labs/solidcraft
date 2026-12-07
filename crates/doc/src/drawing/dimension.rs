@@ -1066,6 +1066,12 @@ impl Document {
         Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.covers(way), on.covers(-way)] })
     }
 
+    /// The cylinder `face` lies on (the pieces it was cut into, all on one), in the design's frame
+    /// with a unit axis: what a bend note finds its bend by.
+    pub fn face_cylinder(&self, model: &Model, face: &ModelFace) -> std::result::Result<Cylinder, Status> {
+        Ok(Lookup::new(self, model).on_cylinder(face)?.cylinder)
+    }
+
     /// Whether `reference` still finds on `model` (this design's) the one edge, corner or face it
     /// names, neither lost nor cut into pieces: a repair keeps such a reference, whatever else its
     /// dimension lost.
