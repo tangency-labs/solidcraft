@@ -2565,12 +2565,17 @@ mod tests {
         let fallback_vol: f64 = tail_fallback.state().bodies.iter().map(|b| b.body.volume_at(1e-3).unwrap_or(0.0)).sum();
         assert!((fallback_vol - expected_vol).abs() < 1e-6, "stale final state was served: {fallback_vol} vs {expected_vol}");
 
-        // 2. Saved feature fingerprint tampered AFTER an unkept state -> falls back to full evaluation.
+        // 2a. Saved feature fingerprint tampered AFTER an unkept state -> falls back to full evaluation.
         let mut tampered_fp = SavedModel { records: thinned.records.clone(), bodies: thinned.bodies.clone() };
-        tampered_fp.records["features"][6]["fingerprint"] = json!("0000000000000000");
-        let fp_fallback = Model::adopt_final_only(&doc, &tampered_fp).expect("tampered fp falls back cleanly");
+        tampered_fp.records["features"][5]["fingerprint"] = json!("0000000000000000");
+        let fp_fallback = Model::adopt_final_only(&doc, &tampered_fp).expect("tampered intermediate fp falls back cleanly");
         assert!(fp_fallback.last_recomputed > 0);
         assert!(!fp_fallback.has_unkept());
+
+        // 2b. Saved feature fingerprint tampered on kept final feature (with trailing suppressed feature) -> rejected in pass 1.
+        let mut tampered_final_fp = SavedModel { records: thinned.records.clone(), bodies: thinned.bodies.clone() };
+        tampered_final_fp.records["features"][6]["fingerprint"] = json!("0000000000000000");
+        assert!(Model::adopt_final_only(&doc, &tampered_final_fp).is_err());
 
         // 3. Feature modified BEFORE any unkept state -> rejected in pass 1.
         let mut changed_head = doc.clone();
