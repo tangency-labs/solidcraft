@@ -1177,7 +1177,8 @@ mod tests {
     fn ordered_fill_refuses_hostile_dimensions_shapes_and_singular_systems_with_standard_errors() {
         use crate::error::nurbs::LinearSolveFailure as F;
         use crate::geom::ordered_solve::{Band, Normal, MAX_SHARED_UNKNOWNS};
-        let check = |error: SolidError, reason: F| {
+        let check = |error: F, reason: F| {
+            let error: SolidError = crate::geom::ordered_solve::error(error);
             assert_eq!(
                 error.nurbs_failure(),
                 Some(&NurbsFailure::LinearSolve(reason))
