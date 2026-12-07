@@ -65,7 +65,7 @@ fn catalog_label(source: &str, resolved: &str) -> Option<Text> {
 
 /// A computed caption may have no message ID (for example after word-casing a translation).
 /// Preserve the displayed text when no catalog entry produces it.
-fn label(source: &str, resolved: &str) -> Text {
+pub(super) fn label(source: &str, resolved: &str) -> Text {
     catalog_label(source, resolved).unwrap_or_else(|| Text::User(resolved.into()))
 }
 
@@ -77,6 +77,47 @@ fn heading(app: &SolveApp, name: &str) -> Text {
 
 fn group(id: NodeId, purpose: GroupPurpose, label: Option<Text>, children: Vec<Node>) -> Node {
     Node { id, kind: NodeKind::Group { purpose, label, children }, hints: Hints::default() }
+}
+
+/// A command before the ribbon places it in a section. Search also describes commands
+/// that have no ribbon button (including commands found only by exact id).
+pub(super) struct CatalogCommand {
+    pub spec: &'static CommandSpec,
+    pub info: solidcraft_engine::CommandInfo,
+}
+
+impl CatalogCommand {
+    fn new(app: &SolveApp, spec: &'static CommandSpec) -> Self {
+        Self { spec, info: crate::render_workspace::interactive_command_info(app, spec) }
+    }
+
+    pub(super) fn matching<'a>(app: &'a SolveApp, include: impl Fn(&CommandSpec) -> bool + 'a) -> impl Iterator<Item = Self> + 'a {
+        solidcraft_engine::command_specs().into_iter().filter(move |spec| include(spec)).map(|spec| Self::new(app, spec))
+    }
+
+    pub(super) fn action(&self, app: &SolveApp, overlay: &StateOverlay, compact: bool) -> Action {
+        let command = self.spec;
+        let info = &self.info;
+        let source = if compact { toolbar::button_label(command, info.label) } else { info.label };
+        let icon = if compact { toolbar::button_icon(command.id, info.icon) } else { info.icon };
+        let availability = if toolbar::can_start(app, info) {
+            Availability::Enabled
+        } else {
+            let why = toolbar::ribbon_disabled_reason(app, command, info.disabled_reason.as_deref()).unwrap_or_default();
+            Availability::Disabled(catalog_label(why, app.tr_label(why)).unwrap_or_else(|| Text::User(why.into())))
+        };
+        Action {
+            label: label(source, app.tr_command(command.id, source)),
+            icon: Some(IconRef(icon.into())),
+            action: ActionRef::Command { id: command.id.into(), params: None },
+            availability,
+            checked: command_state(&app.session, overlay, command.id).checked,
+            pressed: ribbon_pressed(&app.session, overlay, command.id, app.preferences.viewport_section_status),
+            busy: false,
+            help: None,
+            shortcut: crate::keymap::display_starting(app, command.id),
+        }
+    }
 }
 
 enum Activation {
@@ -128,6 +169,8 @@ struct TabLayout {
     construct_groups: bool,
     shortcut_starts_listed_tool: bool,
     render_jobs: Option<[Option<String>; 2]>,
+    /// A search result the ribbon points out (its attention node), while it is active.
+    reveal: Option<(&'static str, bool)>,
 }
 
 impl TabLayout {
@@ -148,6 +191,12 @@ impl TabLayout {
             construct_groups: p.construct_menu_groups,
             shortcut_starts_listed_tool: p.shortcut_starts_listed_tool,
             render_jobs: render.then(|| toolbar::RENDER_JOBS.map(|id| crate::render_workspace::job_ready(app, id).err())),
+            reveal: app
+                .sbox
+                .reveal
+                .as_ref()
+                .filter(|r| r.preview || app.now - r.since < crate::shortcut_box::REVEAL_PULSE)
+                .map(|r| (r.id, r.preview)),
         }
     }
 }
@@ -321,6 +370,28 @@ impl<'a> Section<'a> {
                 kind: NodeKind::Menu { label: heading(self.app, panel), icon: None, children: expanded.sets },
                 hints: Hints::default(),
             });
+        }
+        if self.app.ui.tab == tab
+            && let Some(reveal) = &self.app.sbox.reveal
+            && (reveal.preview || self.app.now - reveal.since < crate::shortcut_box::REVEAL_PULSE)
+        {
+            let action = self
+                .sets
+                .iter()
+                .filter_map(|set| match &set.kind {
+                    NodeKind::ActionSet { children, .. } => Some(children),
+                    _ => None,
+                })
+                .flatten()
+                .find(|node| matches!(&node.kind, NodeKind::Action(Action { action: ActionRef::Command {id, ..}, .. }) if id == reveal.id));
+            if let Some(action) = action {
+                let target = if !reveal.preview && action.hints.priority == Some(Priority::Overflow) { self.id.clone() } else { action.id.clone() };
+                self.sets.push(Node {
+                    id: self.id.child("attention")?,
+                    kind: NodeKind::Attention { target, kind: if reveal.preview { AttentionKind::Reveal } else { AttentionKind::Pulse } },
+                    hints: Hints::default(),
+                });
+            }
         }
         let name = if exit { msg("ui.ribbon_exit") } else { heading(self.app, panel) };
         Ok((group(self.id, GroupPurpose::Section, Some(name), self.sets), self.activation))
@@ -588,7 +659,11 @@ mod tests {
         let german = next_ribbon(&mut h);
         let NodeKind::Group { label: Some(title), .. } = &find(&german.root, "catalog/model/modify").unwrap().kind else { panic!("Modify caption") };
         let _language = solidcraft_ui_text::scope("de");
-        assert_eq!(crate::ui_kit::present::resolve(title), "Ändern");
+        let shown = match title {
+            Text::Msg { id, .. } => solidcraft_ui_text::locale().text(&id.0).to_owned(),
+            Text::User(text) => text.clone(),
+        };
+        assert_eq!(shown, "Ändern");
         h.app.keymap.custom.insert("sketch.create".into(), vec!["F9".into()]);
         assert_eq!(action(&next_ribbon(&mut h), id).shortcut.as_deref(), Some("F9"));
         h.app.ui.tab = "INSPECT".into();
@@ -599,6 +674,23 @@ mod tests {
         assert!(find(&full.modules[0].root, "catalog/model").is_some());
         workspace::enter(&mut h.app, "render").unwrap();
         assert!(find(&next_ribbon(&mut h).root, "catalog/render/jobs/render.start").is_some());
+    }
+
+    #[test]
+    fn ribbon_snapshot_shows_and_drops_a_search_reveal_on_the_next_frame() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        let attention = "catalog/model/create/attention";
+        assert!(find(&next_ribbon(&mut h).root, attention).is_none());
+        let back = h.app.ui.tab.clone();
+        h.app.sbox.reveal = Some(crate::shortcut_box::Reveal { id: "solid.extrude", since: h.app.now, preview: true, back });
+        let revealed = next_ribbon(&mut h);
+        let NodeKind::Attention { target, kind } = &find(&revealed.root, attention).expect("reveal attention").kind else { panic!("attention") };
+        assert_eq!(target.as_str(), "catalog/model/create/solid.extrude");
+        assert_eq!(*kind, AttentionKind::Reveal);
+        h.app.sbox.reveal = None;
+        assert!(find(&next_ribbon(&mut h).root, attention).is_none());
     }
 
     #[test]
