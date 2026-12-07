@@ -90,7 +90,8 @@ pub struct InterferenceParams {
     #[serde(default, deserialize_with = "some_study", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_ref_schema")]
     pub study: Option<Value>,
-    /// The parts checked against each other (two or more, or one with `against`). Default:
+    /// The parts checked against each other (two or more, or one with `against`). A body whose
+    /// shape follows the joints (a cable's, `route.body`) is rebuilt at every sample. Default:
     /// every occurrence.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PartList")]

@@ -89,6 +89,20 @@ pub(in crate::cmd) fn play(
     n: usize,
     contact: bool,
     cmd: &str,
+    each: impl FnMut(&Session, usize, bool) -> Result<bool>,
+) -> Result<Stopped> {
+    play_rebuilding(s, raw, n, contact, false, cmd, each)
+}
+
+/// [`play`], with the copy's model rebuilt after each drive when `rebuild`: for a check that
+/// reads a body whose shape follows the joints (a cable's), which moving its mesh does not place.
+pub(in crate::cmd) fn play_rebuilding(
+    s: &Session,
+    raw: &MotionStudy,
+    n: usize,
+    contact: bool,
+    rebuild: bool,
+    cmd: &str,
     mut each: impl FnMut(&Session, usize, bool) -> Result<bool>,
 ) -> Result<Stopped> {
     let mut t = s.scratch();
@@ -111,6 +125,9 @@ pub(in crate::cmd) fn play(
         }
         let want = values_at(&t, &m, step, cmd)?;
         let r = if want.is_empty() { Value::Null } else { drive_with_contact(&mut t, &want, &given)?.0 };
+        if rebuild {
+            t.refresh();
+        }
         let go = each(&t, k, rebuilt)?;
         let (by_loop, by_contact) = (r["stopped_by_loop"].as_object(), r["stopped_by_contact"].as_object());
         if by_loop.is_some() || by_contact.is_some() {
@@ -460,12 +477,15 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
     let mut found: BTreeMap<(MemberKey, MemberKey), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
     let mut booleans = MAX_BOOLEANS;
-    let stop = play(s, &m, n, false, cmd, |t, k, rebuilt| {
+    // A body whose shape follows the joints (a cable's) is rebuilt and read again at every pose;
+    // the others move as they are.
+    let follows = geometry.follows_joints();
+    let stop = play_rebuilding(s, &m, n, false, follows, cmd, |t, k, rebuilt| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             truncated = true;
             return Ok(false);
         }
-        if rebuilt || (k == 0 && m.has_model_keys()) {
+        if rebuilt || (k == 0 && m.has_model_keys()) || (k > 0 && follows) {
             geometry = checked_pairs(t, p, cmd)?;
         }
         // Placing the meshes is work too, also where nothing comes near.

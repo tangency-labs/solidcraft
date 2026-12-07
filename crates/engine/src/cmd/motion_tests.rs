@@ -4620,3 +4620,35 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default();
     assert!(error.contains("too short") && error.contains("anchor 1 to anchor 2"), "{error}");
 }
+
+#[test]
+fn motion_interference_checks_a_cable_where_each_pose_lays_it() {
+    let mut s = lid();
+    // A root box inside the lid plate at every step: found by default and when the root is named.
+    run(&mut s, "solid.box", json!({"corner": [-2, 20, 11], "length": 4, "width": 4, "height": 2, "body_name": "Root box"}));
+    run(&mut s, "motion.study", json!({"name": "Open", "steps": 6, "keys": [{"joint": "Hinge", "points": [[0, 0], [6, 90]]}]}));
+    let found = run(&mut s, "motion.interference", json!({"study": "Open"}));
+    let pairs: Vec<(String, String)> = found["collisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["a"].as_str().unwrap().to_string(), c["b"].as_str().unwrap().to_string()))
+        .collect();
+    assert!(pairs.iter().any(|(a, b)| a == "Root box" || b == "Root box"), "{found}");
+    let named = run(&mut s, "motion.interference", json!({"study": "Open", "occurrences": ["root"], "against": ["Lid"]}));
+    assert_eq!(named["collisions"].as_array().map(Vec::len), Some(1), "{named}");
+    let root_box = s.doc.features.last().map(|f| f.id.to_string()).unwrap();
+    run(&mut s, "timeline.delete", json!({"feature": root_box}));
+    // The cable, against a block on the base that it reaches only as the lid opens.
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": lid_cable(false), "cut_length": 62.2, "od": 4}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    run(&mut s, "component.activate", json!({"component": "Base"}));
+    // At 90° the lid's tie is at (0, -6, 30), the cable leaving it downwards: the block is just below.
+    run(&mut s, "solid.box", json!({"corner": [-3, -8, 22], "length": 6, "width": 4, "height": 6, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let checked = run(&mut s, "motion.interference", json!({"study": "Open", "occurrences": ["root"], "against": ["Base"]}));
+    let steps = &checked["collisions"][0]["steps"];
+    assert!(!checked["clear"].as_bool().unwrap_or(true), "{checked}");
+    // Where the lid is shut the cable lies low, clear of the block.
+    assert_ne!(checked["collisions"][0]["first_step"], json!(0), "{steps}");
+}
