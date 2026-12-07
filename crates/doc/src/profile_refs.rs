@@ -748,15 +748,18 @@ fn sided_capture(ss: &SolvedSketch, picked: &[usize]) -> Option<ProfileSel> {
 }
 
 /// The side of each curve every picked profile lies on, one loop per profile, for a pick saved by
-/// its curves ([`ProfileSel::Curves`]'s `sides`, #23291). A loop is left empty when `skip` says
-/// so (its curves are offset roles, which their offset renames), when its profile has a free
-/// curve, or when a piece of its outline lies on two curves; that loop is then saved by its
-/// curves alone. Empty when no loop has sides.
-pub fn picked_sides(ss: &SolvedSketch, picked: &[usize], skip: &[bool]) -> Vec<Vec<SidedCurve>> {
-    if picked.is_empty() || picked.len() > MAX_SELECTIONS || skip.len() != picked.len() {
+/// its curves ([`ProfileSel::Curves`]'s `sides`, #23291), whose loop `k` is `loops[k]`. A loop is
+/// left empty when `skip` says so (its curves are offset roles, which their offset renames), when
+/// its profile has a free curve, when a piece of its outline lies on two curves, or when its
+/// profile's outline is named by other curves than the loop (a drawn side lying on a projected
+/// edge is named after the projected curve, #27962): sides that don't name exactly the loop's
+/// curves are never read ([`saved_sides`]) and a design saving them would not open again. That
+/// loop is then saved by its curves alone. Empty when no loop has sides.
+pub fn picked_sides(ss: &SolvedSketch, picked: &[usize], loops: &[Vec<String>], skip: &[bool]) -> Vec<Vec<SidedCurve>> {
+    if picked.is_empty() || picked.len() > MAX_SELECTIONS || skip.len() != picked.len() || loops.len() != picked.len() {
         return Vec::new();
     }
-    let sides: Vec<Vec<SidedCurve>> = picked
+    let mut sides: Vec<Vec<SidedCurve>> = picked
         .iter()
         .zip(skip)
         .map(|(index, skip)| {
@@ -764,6 +767,12 @@ pub fn picked_sides(ss: &SolvedSketch, picked: &[usize], skip: &[bool]) -> Vec<V
             found.map(|sides| sides.into_iter().map(|(curve, side)| SidedCurve { curve, side }).collect()).unwrap_or_default()
         })
         .collect();
+    let named: Vec<bool> = (0..sides.len()).map(|k| saved_sides(loops, &sides, k).is_some()).collect();
+    for (sided, named) in sides.iter_mut().zip(named) {
+        if !named {
+            sided.clear();
+        }
+    }
     if sides.iter().all(Vec::is_empty) { Vec::new() } else { sides }
 }
 
@@ -1083,7 +1092,7 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
     }
     // Loops of offset associations keep their saved form alone: their roles are renamed by the
     // offset, so sides saved against today's names could name other curves later.
-    let sides = picked_sides(ss, &picked, &offset_loops);
+    let sides = picked_sides(ss, &picked, &loops, &offset_loops);
     Ok(ProfileSel::Curves { loops, sides })
 }
 

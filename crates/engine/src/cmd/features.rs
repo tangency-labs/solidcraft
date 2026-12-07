@@ -916,9 +916,9 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
                 // when a change makes a twin bounded by the same curves (#23291). Offset roles are
                 // renamed by their offset, so loops with them keep their curves alone.
                 if found.len() == count
-                    && let ProfileSel::Curves { sides, .. } = &mut selection
+                    && let ProfileSel::Curves { loops, sides } = &mut selection
                 {
-                    *sides = solidcraft_doc::picked_sides(ss, &found, &dynamic_loops);
+                    *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
                 }
                 *sel = selection;
                 continue;
@@ -8885,3 +8885,7 @@ mod fillet_connected_rounds_tests;
 #[cfg(test)]
 #[path = "offset_chain_tangent_tests.rs"]
 mod offset_chain_tangent_tests;
+
+#[cfg(test)]
+#[path = "stable_profiles_sides_tests.rs"]
+mod stable_profiles_sides_tests;
