@@ -65,8 +65,10 @@ pub(super) fn stitch(source: &mut FittedSource, site: BoundaryCollapse) -> Resul
     }
     let support = source.fit.patches.get(site.root).ok_or_else(|| invalid("missing original Collapse support"))?;
     let triangle = kernel::nurbs_region_sheet_with_planar_support(support, &[site.parameters.to_vec()])?;
-    let [new] = triangle.record().faces.as_slice() else { return Err(invalid("refined Collapse did not create one native triangle")) };
-    if !matches!(new.surface, Surface::Plane { .. }) {
+    if triangle.topology().face_count() != 1 {
+        return Err(invalid("refined Collapse did not create one native triangle"));
+    }
+    if !matches!(triangle.face_exact(0).map(|new| new.surface), Some(Surface::Plane { .. })) {
         return Err(invalid("refined Collapse could not retain exact planar support"));
     }
     let original = kernel::stitch(&source.sheets.iter().collect::<Vec<_>>(), 1e-7)?;

@@ -55,7 +55,7 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
     }
     // Legacy display-only cells may give exact guides on a different body.
     // They cannot confer selectable cell ownership on the unpartitioned skin.
-    if std::ptr::eq(body.record(), native.body.record())
+    if body.same_shape(&native.body)
         && let Some(owners) = owners.filter(|owners| owners.len() == body.face_count())
     {
         let mut cells = BTreeMap::new();

@@ -101,7 +101,8 @@ impl FittedQuadCap {
             }
             CapSupport::PlanarRim(surface) => {
                 let sheet = kernel::nurbs_region_sheet_with_planar_support(&surface, &boundaries)?;
-                if !matches!(sheet.record().faces.as_slice(), [face] if matches!(face.surface, solidcraft_kernel::api::record::brep::Surface::Plane { .. }))
+                if sheet.topology().face_count() != 1
+                    || !matches!(sheet.face_exact(0).map(|face| face.surface), Some(solidcraft_kernel::api::record::brep::Surface::Plane { .. }))
                 {
                     return Err(invalid("quad cap needs a plane bounded by its four source edges"));
                 }
