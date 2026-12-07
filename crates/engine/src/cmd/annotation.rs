@@ -459,7 +459,13 @@ fn attention(
     id: u64,
 ) -> (String, Vec<String>) {
     let mut out = Vec::new();
-    let status = s.doc.resolve_model_controls(&s.model, plane, controls).0;
+    let status = match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
+        // A frame on a size dimension is lost with what the dimension measures.
+        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
+            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
+        }
+        status => status,
+    };
     let lost = !matches!(status, Status::Ok);
     let (word, why, _) = status_words(status);
     if lost {
@@ -663,14 +669,12 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             // Evaluated now, lazily (RFC 0025): the plane's links found again by name on the model
             // as it is. A lost link marks the dimensions on it lost; the others still read.
             let plane_status = status_words(s.doc.annotation_plane_status(&s.model, plane)).0;
-            let mut sketch = plane.sketch.clone();
-            let mut lost = Vec::new();
-            let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
-            let lost: Vec<&str> = lost.iter().map(|l| l.link.as_str()).collect();
+            let now = plane_now(s, plane);
+            let sketch = &now.sketch;
             for c in sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
-                let links = dimension_links(&sketch, c);
-                let gone = links.iter().any(|l| lost.contains(&l.id.as_str()));
-                let measured = solidcraft_sketch::measure_dimension(&sketch, &c.kind);
+                let links = dimension_links(sketch, c);
+                let gone = now.is_lost(&c.id);
+                let measured = solidcraft_sketch::measure_dimension(sketch, &c.kind);
                 let mut attention = Vec::new();
                 if gone {
                     attention.push("what it measures is gone from the model".to_owned());
@@ -707,6 +711,52 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     json(ListResult { items })
+}
+
+/// An annotation plane's sketch as the model is now (RFC 0025: worked out when read): its links found
+/// again on the model by name, and which of its dimensions measure geometry the model no longer
+/// has. A lost link keeps its last geometry, so a lost dimension stays where it was.
+#[derive(Clone, Debug)]
+pub struct PlaneNow {
+    pub sketch: solidcraft_sketch::Sketch,
+    /// The ids of the dimensions whose links' names find nothing now.
+    pub lost: Vec<String>,
+}
+
+impl PlaneNow {
+    /// Dimension `constraint` measures geometry the model no longer has.
+    pub fn is_lost(&self, constraint: &str) -> bool {
+        self.lost.iter().any(|c| c == constraint)
+    }
+}
+
+/// [`PlaneNow`] for `plane`.
+pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
+    let mut sketch = plane.sketch.clone();
+    let mut lost = Vec::new();
+    let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
+    // Every dimension on a plane is driven: each reads what it measures on the geometry as found
+    // now, whether or not the refresh solved the sketch.
+    let measured: Vec<(usize, f64)> = sketch
+        .constraints
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.driven && c.kind.is_dimension())
+        .filter_map(|(i, c)| solidcraft_sketch::measure_dimension(&sketch, &c.kind).map(|v| (i, v)))
+        .collect();
+    for (i, v) in measured {
+        if let Some(c) = sketch.constraints.get_mut(i) {
+            c.kind.set_value(v);
+        }
+    }
+    let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).collect();
+    let lost = sketch
+        .constraints
+        .iter()
+        .filter(|c| c.kind.is_dimension() && dimension_links(&sketch, c).iter().any(|l| lost_links.contains(&l.id.as_str())))
+        .map(|c| c.id.clone())
+        .collect();
+    PlaneNow { sketch, lost }
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.
