@@ -564,7 +564,9 @@ pub(crate) fn picked_whole_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, boo
 }
 
 /// The edges of `body` nearest the points `at`, each once, in pick order; with `whole`, each
-/// with the other pieces of the edge the user sees after it.
+/// with the other pieces of the edge the user sees after it. An edge in so many pieces that the
+/// gathering stopped at its limit ([`crate::topo::MAX_PIECES`]) may not be whole: only its
+/// picked piece is taken.
 fn picked_edges(body: &Body, at: &[Vec3], whole: bool) -> Result<Vec<usize>> {
     let mut edges: Vec<usize> = Vec::new();
     for p in at {
@@ -577,6 +579,7 @@ fn picked_edges(body: &Body, at: &[Vec3], whole: bool) -> Result<Vec<usize>> {
         } else {
             Vec::new()
         };
+        let pieces = if pieces.len() < crate::topo::MAX_PIECES { pieces } else { Vec::new() };
         for e in std::iter::once(e).chain(pieces) {
             if !edges.contains(&e) {
                 edges.push(e);

@@ -321,7 +321,7 @@ pub fn seam_flags(b: &Body, _mesh: &Mesh) -> Vec<bool> {
 }
 
 /// Most record edges [`whole_edge`] gathers into one edge.
-const MAX_PIECES: usize = 4096;
+pub(crate) const MAX_PIECES: usize = 4096;
 
 /// The record edges (in `Body::edges` order, sorted, `edge` among them) that are one edge to the
 /// user with `edge`: the pieces a seam of a curved surface cuts it into. A sphere cut by a slot
