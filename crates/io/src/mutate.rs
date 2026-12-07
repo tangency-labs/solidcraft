@@ -2,8 +2,8 @@
 //! case gives an error or a result, never a panic, within the time budget and the reader's own
 //! caps. The mutations and the check are `solidcraft_testkit`'s.
 
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::Mesh;
-use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_testkit::{mutations, survives};
 
 fn cube() -> Mesh {
@@ -311,9 +311,9 @@ impl solidcraft_geom::paper::Pictures for Grey {
 /// pictures at 25 dpi: an error or a document, never a panic.
 #[test]
 fn paper_scenes_survive_mutation_into_svg() {
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
-    use solidcraft_kernel::api::record::{Loop2, Region2, Seg2, Vec2};
     let p = Vec2::new;
     let border = Loop2::polygon(&[p(20.0, 10.0), p(410.0, 10.0), p(410.0, 287.0), p(20.0, 287.0)]);
     let dashes = || Dashes { lengths_mm: vec![4.2, 1.05, 0.5, 1.05], phase_mm: 0.5 };
@@ -343,9 +343,9 @@ fn paper_scenes_survive_mutation_into_svg() {
 /// prepared and written by both writers: an error or a file, never a panic.
 #[test]
 fn paper_scenes_with_clips_survive_mutation() {
+    use cad_values::{Seg2, Vec2};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Clip, Group, Item, ObjectKind, Picture, Scene};
-    use solidcraft_kernel::api::record::{Seg2, Vec2};
     let p = Vec2::new;
     let clips = [(0x5a5, Clip::Rect { min: p(180.0, 90.0), max: p(220.0, 130.0) }), (0x5a6, Clip::Circle { center: p(200.0, 110.0), radius: 25.0 })];
     for (seed, clip) in clips {
@@ -373,9 +373,9 @@ fn paper_scenes_with_clips_survive_mutation() {
 /// PNG: an error or an image, never a panic.
 #[test]
 fn paper_scenes_survive_mutation_into_png() {
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
-    use solidcraft_kernel::api::record::{Loop2, Region2, Seg2, Vec2};
     let p = Vec2::new;
     let border = Loop2::polygon(&[p(20.0, 10.0), p(410.0, 10.0), p(410.0, 287.0), p(20.0, 287.0)]);
     let dashes = || Dashes { lengths_mm: vec![4.2, 1.05, 0.5, 1.05], phase_mm: 0.5 };
@@ -408,9 +408,9 @@ fn paper_scenes_survive_mutation_into_png() {
 /// picture is passed over.
 #[test]
 fn paper_scenes_survive_mutation_into_pdf() {
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_geom::Aabb2;
     use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
-    use solidcraft_kernel::api::record::{Loop2, Region2, Seg2, Vec2};
     let p = Vec2::new;
     let border = Loop2::polygon(&[p(20.0, 10.0), p(410.0, 10.0), p(410.0, 287.0), p(20.0, 287.0)]);
     let dashes = Dashes { lengths_mm: vec![4.2, 1.05, 0.5, 1.05], phase_mm: 0.5 };

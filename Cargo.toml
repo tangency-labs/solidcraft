@@ -30,7 +30,9 @@ solidcraft-feature-holes = { path = "crates/feature-holes" }
 solidcraft-feature-frames = { path = "crates/feature-frames" }
 solidcraft-feature-route = { path = "crates/feature-route" }
 solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
-solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
+# Without its default `mesh-convert` (Convert Mesh's Standard method, which still needs
+# solidcore): solidcraft-doc's `mesh-convert` turns it on, and the app roots turn that on.
+solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-features = false, features = ["parallel"] }
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
 solidcraft-feature-weld = { path = "crates/feature-weld" }
@@ -49,12 +51,16 @@ solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
 solidcraft-gpu = { path = "crates/gpu" }
-solidcraft-doc = { path = "crates/doc" }
+# Without its default `mesh-convert`: only the app roots (and tests) turn it on, so the kernel stub
+# build (`cargo xtask kernel-stub`) can leave it out.
+solidcraft-doc = { path = "crates/doc", default-features = false }
 # Versioned file formats: the format tag, the version registry and its upgrade, a newer file told
 solidcraft-format = { path = "crates/format" }
 solidcraft-io = { path = "crates/io" }
 # FreeCAD, Rhino, OpenUSD and IGES read through cadmpeg (RFC 0021)
-solidcraft-cadmpeg = { path = "crates/cadmpeg" }
+# Without its default `cadir` (exact shapes through solidcore-cadir): solidcraft-io's `cadir` turns
+# it on, and the app roots turn that on, so the kernel stub build can leave it out.
+solidcraft-cadmpeg = { path = "crates/cadmpeg", default-features = false }
 solidcraft-exchange = { path = "crates/exchange" }
 # A saved design's picture and summary for file browsers, without the kernel (apps/solidcraft-quicklook)
 solidcraft-design-preview = { path = "crates/design-preview" }
@@ -96,6 +102,9 @@ solidcore-kernel = { path = "solidcore/crates/solidcore-kernel" }
 # Plain CAD values no kernel owns (points, planes, profiles): kernel-neutral, kept in the solidcore
 # subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
 cad-values = { path = "solidcore/crates/cad-values" }
+cad-mesh = { path = "solidcore/crates/cad-mesh" }
+# The B-spline basis kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
+cad-nurbs = { path = "solidcore/crates/cad-nurbs" }
 # Geometry as data (solidcore's layers §1, "Record"): the B-rep record, its structural validation
 # and the native body file. Vendored with solidcore, in the same subtree.
 solidcore-record = { path = "solidcore/crates/solidcore-record" }
