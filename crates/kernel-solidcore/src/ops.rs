@@ -104,7 +104,7 @@ pub fn apart(a: &Body, b: &Body) -> Result<bool> {
 /// A boolean's result with what its operands' faces stood for carried over: regularization
 /// protection, the lines they were split along on purpose, exact imported face identities carried
 /// through [`Body::history`], and the planar construction and shell roles on supports it kept.
-fn with_operand_roles(a: &Body, b: &Body, op: BoolOp, r: Result<Option<Body>>) -> Result<Option<Body>> {
+pub(crate) fn with_operand_roles(a: &Body, b: &Body, op: BoolOp, r: Result<Option<Body>>) -> Result<Option<Body>> {
     let r = r
         .map(|result| result.map(|body| body.inherit_regularization_protection(a).inherit_regularization_protection(b).inherit_split_lines(&[a, b])));
     match op {
@@ -254,9 +254,14 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
 /// of full-circle/full-ellipse edges (regardless of seam angle), and sampled interior points on
 /// its other curved edges, so cylinders/revolved solids whose vertices all sit on one seam line
 /// still have a full 3D inner box. Strictly inside the body's exact box, and reads pending lazy
-/// rigid moves directly from their source record without materializing the moved record.
+/// rigid moves directly from their source record without materializing the moved record. `None`
+/// for a body another kernel holds (no record is read for it).
 pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
     use solidcore_record::brep::Curve;
+    // Another kernel's body gives no record to read for it: its box alone says where it is.
+    if x.held_body().is_some() && x.own().is_none() {
+        return None;
+    }
     let target = x.own().unwrap_or(x);
     let (rec, motion) = match target.record.lazy().filter(|_| target.record.pending()) {
         Some(lazy) => (lazy.source(), Some(lazy.motion())),
