@@ -1627,13 +1627,7 @@ pub(crate) fn outside_work(app: &SolveApp, item: WorkItem) -> bool {
         WorkItem::Component(id) => id != s.active_component && outside_component(id),
         // A placement inside the active one, or one holding it, is on the way to what you work in.
         WorkItem::Placement(path) => s.active_occurrence_path.as_ref().is_some_and(|p| !path.starts_with(p) && !p.starts_with(path)),
-        WorkItem::Body(b, active_bodies) => {
-            let outside = match active_bodies {
-                Some(names) => !names.contains(&b.name),
-                None => outside_component(b.component),
-            };
-            outside && !work_sketch_host(app, b)
-        }
+        WorkItem::Body(b, active_bodies) => body_outside_work(app, b, active_bodies) && !work_sketch_host(app, b),
         WorkItem::Sketch(sid) => {
             let active = crate::sketch_view::active_sketch(app);
             active != Some(sid)
@@ -1703,26 +1697,30 @@ fn sketch_host_names(app: &SolveApp) -> std::sync::Arc<std::collections::HashSet
         return cached.names.clone();
     }
     // Copied out first: deciding which sketches count borrows the design again.
-    let attached: Vec<(u64, u64, String, u64, Vec<u64>)> = s
+    let attached: Vec<(usize, u64, u64, String, u64, Vec<u64>)> = s
         .doc
         .features
         .iter()
-        .filter_map(|f| {
+        .enumerate()
+        .filter_map(|(index, f)| {
             if f.suppressed {
                 return None;
             }
             let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &f.kind else { return None };
             let anchor = solidcraft_engine::doc::face_anchor::plane_face_anchor(plane)?;
-            Some((f.id, f.component, anchor.target.body.clone(), anchor.component, anchor.path.clone()))
+            Some((index, f.id, f.component, anchor.target.body.clone(), anchor.component, anchor.path.clone()))
         })
         .collect();
     let named = solidcraft_engine::doc::WorldNames::new(&s.doc, &state);
     let mut names = std::collections::HashSet::new();
-    for (id, component, body, anchor_component, path) in attached {
+    for (index, id, component, body, anchor_component, path) in attached {
         let open = editing == Some(id);
-        if !open
-            && (s.active_component == 0 || !s.doc.component_within(component, s.active_component) || !solidcraft_engine::view::sketch_shown(s, id))
-        {
+        // A finished sketch past the history marker is not drawn. Lighting its body would leave
+        // that body solid with nothing on it. Moving the marker forward builds the sketch again.
+        let before_marker = s.doc.marker.is_none_or(|marker| index < marker);
+        let shown_in_work =
+            s.active_component != 0 && s.doc.component_within(component, s.active_component) && solidcraft_engine::view::sketch_shown(s, id);
+        if !open && (!before_marker || !shown_in_work) {
             continue;
         }
         names.insert(named.name(&body, anchor_component, &path));
@@ -1886,9 +1884,25 @@ pub(crate) fn body_shown(app: &SolveApp, name: &str) -> bool {
     app.body_drawn(name) || (app.preferences.isolate_others_pick && isolate_ghost(app, name).is_some())
 }
 
-/// With a component active, bodies outside it are drawn faded.
+/// Whether `b` lies outside the component or placement you are working in, before the lighting
+/// exception for a sketch drawn on it ([`work_sketch_host`]).
+fn body_outside_work(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
+    match active_bodies {
+        Some(names) => !names.contains(&b.name),
+        None => app.session.active_component != 0 && !app.session.doc.component_within(b.component, app.session.active_component),
+    }
+}
+
+/// With a component active, bodies outside it are drawn faded. A body a shown sketch sits on
+/// stays lit ([`outside_work`]).
 pub(crate) fn body_faded(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
     outside_work(app, WorkItem::Body(b, active_bodies))
+}
+
+/// Whether a click or a drag-box treats `b` as outside the part you are working in. Keeping that
+/// body lit so a sketch on it stays clear does not bring it into the selection.
+pub(crate) fn body_out_of_scope(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
+    body_outside_work(app, b, active_bodies)
 }
 
 /// How many times the viewport's pixels to draw this frame each way (#1288; 1: off): the
@@ -12993,8 +13007,9 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         let dialog_accept = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
         let accept = crate::select_other::area_accept(app)
             .map_or_else(|| dialog_accept.unwrap_or(BODIES | PROFILES), |a| a & dialog_accept.unwrap_or(u32::MAX));
-        // Bulk body selection follows the active component, just like its unfaded bodies.
-        // Keep other dialogs and Move's reference inputs free to pick across components.
+        // Bulk body selection follows the active component. A body kept lit so a sketch on it
+        // stays clear is still outside that selection. Keep other dialogs and Move's reference
+        // inputs free to pick across components.
         let scoped_bodies =
             dialog_accept.unwrap_or(BODIES) == BODIES && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::Move { .. }));
         let active_bodies = if scoped_bodies { active_body_names(app) } else { None };
@@ -13004,7 +13019,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // walked. A box partly behind the eye has no screen box and is walked as before.
         let boxes = body_bounds(app, &st);
         for (i, b) in st.bodies.iter().enumerate() {
-            if !crate::viewport::body_shown(app, &b.name) || (scoped_bodies && body_faded(app, b, &active_bodies)) {
+            if !crate::viewport::body_shown(app, &b.name) || (scoped_bodies && body_out_of_scope(app, b, &active_bodies)) {
                 continue;
             }
             if let Some((name, aabb)) = boxes.get(i)

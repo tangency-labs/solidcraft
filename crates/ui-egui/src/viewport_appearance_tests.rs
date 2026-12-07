@@ -201,6 +201,16 @@ fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
     app.run("sketch.finish", json!({})).unwrap();
     assert!(!base(&app), "finished, the box the sketch sits on stays lit so the profile does not look faded");
     assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "A's own sketch never fades while A is active");
+    let body = app.session.world_state().unwrap().bodies.iter().find(|b| b.name == "Base").cloned().expect("B's box");
+    assert!(
+        super::body_out_of_scope(&app, &body, &super::active_body_names(&app)),
+        "a click or a drag still leaves the other part's box out of the selection"
+    );
+    let index = app.session.doc.feature_index(sketch).expect("the sketch is in the history");
+    app.run("timeline.roll_to", json!({"position": index})).unwrap();
+    assert!(base(&app), "rolled back before the sketch, the box fades because the sketch is not drawn");
+    app.run("timeline.roll_to", json!({})).unwrap();
+    assert!(!base(&app), "moving the history forward shows the sketch and lights the box again");
     app.session.visibility.hidden_sketches.push(sketch);
     assert!(base(&app), "hiding the sketch lets B's box fade again");
 }
