@@ -3208,6 +3208,39 @@ fn a_variable_round_runs_from_the_end_nearest_a_point() {
     );
 }
 
+/// A cubic radius law that falls steeply along a straight edge (T-5031's shape: a 20 mm box's
+/// top edge, the law's control radii 15.5, 4.2, 2.5, 2.5, 4.4 with a knot at the middle)
+/// builds one valid body. The round's skin is held to the tolerance against its balls over
+/// every span (#15256), in rounds that add stations; the round took 14 to 22 s. Its volume
+/// lies between the constant rounds' of the law's least and largest control radii (the law
+/// stays inside its control radii, and a round of a larger radius cuts more away).
+#[test]
+fn a_steep_spline_law_round_on_a_box_edge_builds() {
+    all_fixes();
+    let cube = || make_box([0.0; 3], [20.0; 3]).unwrap();
+    let (at, start) = ([20.0, 10.0, 20.0], [20.0, 0.0, 20.0]);
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let radii = [15.5, 4.2, 2.5, 2.5, 4.4];
+    let b = cube();
+    let e = edge_at(&b, at);
+    let t = std::time::Instant::now();
+    fillet_variable_from(&b, e, start, 3, &knots, &radii).unwrap();
+    eprintln!(
+        "T-5031 shape: round {:.0} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the cut of a constant round of r on the 20 long edge: 20 r^2 (1 - pi / 4)
+    let cut = |r: f64| 20.0 * r * r * (1.0 - PI / 4.0);
+    let v = volume(&b);
+    assert!(
+        8000.0 - cut(15.5) < v && v < 8000.0 - cut(2.5),
+        "{v} not between {} and {}",
+        8000.0 - cut(15.5),
+        8000.0 - cut(2.5)
+    );
+}
+
 /// A variable round of a closed edge, a cylinder's top or bottom rim: a smooth law from 2 at
 /// its seam, rising halfway round and back to 2, and 2 all round, builds a valid body whose
 /// volume lies between the constant rounds' of 2 and 4 (the same as 2's for 2 all round). The
@@ -3493,7 +3526,7 @@ fn a_kernel_sharing_a_recertify_memo_certifies_nothing_the_parent_did() {
     let mut copy = Kernel {
         fixes: solidcore::kernel::UpstreamFixes::all(),
         memoize_curve_caches: true,
-        recertify_memo: std::sync::Arc::clone(&parent.recertify_memo),
+        certificates: std::sync::Arc::clone(&parent.certificates),
         ..Kernel::default()
     };
     let (second, twice) = certified(&mut copy);
@@ -3640,8 +3673,7 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
             "memo {memo}: the first read certifies each blend"
         );
         // what the read kept is let go: only the write below can keep a certificate
-        *k.recertify_memo.lock().unwrap() =
-            solidcore::surface::procedural_blend::convert::RecertifyMemo::default();
+        *k.certificates.lock().unwrap() = solidcore::geom::certificates::Certificates::default();
         let (written, _) = solidcore_convert::brep::to_record(&mut k, &mut made).unwrap();
         let (certified, mut again) = read(&mut k, &written);
         assert_eq!(
@@ -17551,4 +17583,135 @@ fn mixed_valence3_saddle_torus_exact_volume() {
             );
         }
     }
+}
+
+/// T-4956 (<https://tickets.solidcraft.io/t/4956>, the reporter's design, shared as a test
+/// case): a housing 174 x 110 with R20 upright corners and its bottom edges rounded R20, so each
+/// bottom corner is a ball of R20 about (±67, ±35, 20) meeting the rounds of the long and short
+/// sides tangentially, shelled, with a flange at each corner whose top is z = 12. At the corner
+/// about (67, -35) the flange's top is rounded into the housing R5: that concave round touches
+/// the ball along the circle z = 17.6 (its ball's centre is at z = 17, 25 from the corner's
+/// centre, so it touches at 20 + (17 - 20) * 20 / 25), and the flange's side y = -35 is the
+/// plane where the ball meets the short side's round. The record is the body SolidCraft's trace
+/// gives the round (`tests/data/ticket_4956_housing.bodies.json.gz`).
+fn ticket_4956_housing() -> Body {
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/ticket_4956_housing.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b1"].clone()).unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// T-4956: an R5 round on that flange's top outline (the reporter's 9 picks, from its side
+/// x = 42 round to its side y = -35, each run on up its side over the concave round's end).
+/// At y = -35 it ends at the vertex where that plane cuts the circle z = 17.6, where the
+/// concave round, the ball and the short side's round meet: the rail on the concave round
+/// ends on the circle (a tangent end, the concave round touching the ball there), the rail on
+/// the side on the ball's section circle in y = -35. The face across the circle is the ball,
+/// and the short side's round lies between it and that section circle, but the ball's sphere
+/// holds the section circle too (the two meet tangentially along it): the round ends on the
+/// ball, its end edge on the sphere and the piece of the ball it uncovers the ball's own
+/// surface.
+///
+/// It was ended on a plane through the vertex and both rail ends instead, with a free patch
+/// between that plane's cut and the vertex, 0.63 mm inside the ball, whose trims needed a
+/// 7 mm tolerance: SolidCraft refused the result (a vertex tolerance over 1 mm).
+#[test]
+fn a_round_ending_where_a_ball_runs_on_smoothly_past_its_side_edge_ends_on_the_ball() {
+    rig_fixes();
+    let b = ticket_4956_housing();
+    let widest = |b: &Body| {
+        let (r, _) = b.to_record().unwrap();
+        r.vertices
+            .iter()
+            .map(|v| v.tolerance)
+            .chain(r.edges.iter().map(|e| e.tolerance))
+            .fold(0.0, f64::max)
+    };
+    let (before_tolerance, before) = (widest(&b), volume(&b));
+    let picks = [
+        [102.0, -65.0, 12.0],
+        [100.535_533_905_932_74, -36.464_466_094_067_26, 12.0],
+        [
+            100.535_533_905_932_72,
+            -93.535_533_905_932_72,
+            11.999_999_999_999_998,
+        ],
+        [94.409_673_645_990_84, -35.0, 12.0],
+        [72.0, -95.0, 12.0],
+        [
+            88.077_689_905_207_7,
+            -34.999_999_999_999_986,
+            13.683_375_209_644_6,
+        ],
+        [43.464_466_094_067_26, -93.535_533_905_932_74, 12.0],
+        [42.0, -74.909_673_645_990_86, 12.0],
+        [42.0, -56.077_689_905_207_77, 13.683_375_209_644_6],
+    ];
+    let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+    blend_with(
+        &b,
+        Blend::Round,
+        &edges,
+        &[5.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::MitreFirst,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("the flange's top round does not build: {e:?}"));
+    assert!(b.is_manifold_solid().unwrap());
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    // every picked edge is convex: the rounds take material off
+    assert!(volume(&b) < before, "{} {before}", volume(&b));
+    // the ends are exact: nothing needs a tolerance wider than the input's
+    let after_tolerance = widest(&b);
+    assert!(
+        after_tolerance <= before_tolerance,
+        "{after_tolerance} {before_tolerance}"
+    );
+    // the round's end edge: the one edge from the ball's section circle (y = -35) to the
+    // circle z = 17.6, with both ends on the ball and its middle past both; all of it on the
+    // ball's sphere
+    let centre = Vec3::new(67.0, -35.0, 20.0);
+    let (k, brep) = kernel_copy(&b);
+    let mut ends = 0;
+    for &e in brep.edge_list() {
+        let c = edge::curve(&brep, e).unwrap().unwrap();
+        let ivl = edge::interval(&brep, e).unwrap();
+        let points: Vec<Vec3> = (0..=16_u32)
+            .map(|i| {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 16.0;
+                c.evaluate_point(&k, t).unwrap()
+            })
+            .collect();
+        let off_ball = |p: &Vec3| (p.distance(centre) - 20.0).abs();
+        let mid = points[8];
+        if off_ball(&points[0]) > 1e-6
+            || off_ball(&points[16]) > 1e-6
+            || mid.x < 80.0
+            || mid.y > -35.0 - 1e-3
+            || mid.z > 17.6 - 1e-3
+        {
+            continue;
+        }
+        ends += 1;
+        for p in &points {
+            assert!(
+                off_ball(p) < 1e-6,
+                "the round's end edge leaves the ball at {p:?}: {}",
+                off_ball(p)
+            );
+        }
+    }
+    assert_eq!(ends, 1, "the round's end edge on the ball");
 }

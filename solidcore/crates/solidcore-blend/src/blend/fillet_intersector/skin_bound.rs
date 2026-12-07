@@ -93,7 +93,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, EFF_ZERO};
 use crate::nurbs::math::gamma;
 use crate::offset::construction::bernstein::{Bernstein2, Binomials};
-use crate::query::distance_bound::{pieces_about, Piece};
+use crate::query::distance_bound::{pieces_about, BezierPatches, Piece};
 use crate::surface::surface::Surface;
 use crate::{Result, SolidError};
 
@@ -965,18 +965,19 @@ fn combine(phi_lo: f64, phi_hi: f64) -> f64 {
     }
 }
 
-/// The proved bound of `|phi|` (module docs) over the skin `skin` on the rectangle `u` x `v`
-/// of its parameters, against the family `family`: every piece is bounded, and a piece over
-/// `tol` is quartered while fewer than [`MAX_PIECES`] are made; the largest bound over the
-/// pieces left. Infinite where a piece is not proved, or the skin has no Bézier pieces with
-/// positive weights.
+/// The proved bound of `|phi|` (module docs) over the skin, decomposed once into its Bézier
+/// patches `skin` ([`BezierPatches::of`], which the caller takes for an unsupported skin as
+/// one with no proved bound), on the rectangle `u` x `v` of its parameters, against the
+/// family `family`: every piece is bounded, and a piece over `tol` is quartered while fewer
+/// than [`MAX_PIECES`] are made; the largest bound over the pieces left. Infinite where a
+/// piece is not proved, or the skin has no Bézier pieces with positive weights.
 ///
 /// # Errors
 ///
 /// A cancellation; those of the pieces' construction other than their being unsupported.
 pub(super) fn span_bound(
     k: &Kernel,
-    skin: &Surface,
+    skin: &BezierPatches,
     family: &BallFamily,
     u: [f64; 2],
     v: [f64; 2],
@@ -986,7 +987,7 @@ pub(super) fn span_bound(
     let [u0, u1] = u;
     let [v0, v1] = v;
     let rect = Extent2d::from_bounds(u0, v0, u1, v1);
-    let (mut work, slack) = match pieces_about(k, skin, Some(&rect), family.origin) {
+    let (mut work, slack) = match skin.pieces_about(Some(&rect), family.origin) {
         Ok(found) => found,
         Err(SolidError::Unsupported { .. }) => return Ok(f64::INFINITY),
         Err(e) => return Err(e),
@@ -1155,7 +1156,7 @@ pub(super) mod tests {
         let k = &Kernel::default();
         span_bound(
             k,
-            skin,
+            &BezierPatches::of(k, skin).unwrap(),
             family,
             [0.0, 1.0],
             [0.0, 1.0],
