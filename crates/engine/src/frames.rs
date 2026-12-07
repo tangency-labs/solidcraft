@@ -147,8 +147,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sketch.create" | "sketch.redefine" => &[("plane", HerePlane)],
         // Its planes are sketched as `sketch.create`'s, and measured against the body first.
         "mesh.section_stack" => &[("plane", HerePlane)],
-        "canvas.decal" => &[("face", Here)],
-        "canvas.insert" => &[("plane", HerePlane), ("at", Here)],
+        // Exact face capture reads world picks in `sketch_face::capture_with` (#27739).
+        "canvas.decal" => &[("at", Make)],
+        "canvas.insert" => &[("plane", HerePlane), ("at", Make)],
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
         "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
@@ -1662,6 +1663,10 @@ fn map_local_with_input(
     for pass in [true, false] {
         for (k, kind) in keys {
             let Some(v) = obj.get(*k) else { continue };
+            // Exact face capture retains world coordinates and occurrence identity (#27739).
+            if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
+                continue;
+            }
             let is_pick = matches!(kind, Pick | Picks | ToolPicks | Plane | Here | HerePlane);
             if is_pick != pass {
                 continue;

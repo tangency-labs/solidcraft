@@ -35,27 +35,79 @@ pub(crate) fn active_continuity_levels(by: solidcraft_kernel_api::Construction) 
 /// The answer to `ask` of the kernel the route asks first for `what` (the operation's name), asked only where the
 /// operation is the kernel's to make (its own bodies, or none). `None` when no kernel is active;
 /// when it does not take the operation, or fails or panics (logged), solidcore runs it and the
-/// fallback is counted ([`fell_back`]).
+/// fallback is counted ([`fell_back`]), whatever the run's fallback policy: for what is no
+/// modelling operation (a stored body read back).
 pub(crate) fn run<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>) -> Option<T> {
+    asked(what, ask, false).and_then(crate::Result::ok)
+}
+
+/// [`run`] for a modelling operation: `Some(Err(..))` when the kernel did not make it and the
+/// run refuses solidcore's answer instead ([`solidcraft_kernel_api::asked::Fallback::Refuse`],
+/// [`crate::KernelError::Refused`]); `None` when no kernel is asked or solidcore runs it,
+/// counted.
+pub(crate) fn ask<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>) -> Option<crate::Result<T>> {
+    asked(what, ask, true)
+}
+
+fn asked<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>, may_refuse: bool) -> Option<crate::Result<T>> {
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
     use solidcraft_kernel_api::asked::{Outcome, counted};
     let name = kernel.backend().0;
-    match crate::guard(what, || ask(&*kernel).transpose().map_err(crate::KernelError::from)) {
+    // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
+    // loopback) runs them on its own forms of the bodies, which it does not hold as bodies, and
+    // asking it for those would count fallbacks that are its own answer.
+    let answer = || solidcraft_kernel_api::asked::bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from);
+    let why = match crate::guard(what, answer) {
         Ok(Some(made)) => {
             counted(what, name, Outcome::Made);
-            Some(made)
+            return Some(Ok(made));
         }
         Ok(None) => {
             counted(what, name, Outcome::Declined);
             fell_back(&format!("{what}: {name} does not take it"));
-            None
+            "does not take it".to_owned()
         }
         Err(e) => {
             log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
             counted(what, name, Outcome::Failed);
             fell_back(&format!("{what}: {name} failed"));
-            None
+            format!("failed ({e})")
         }
+    };
+    refused(may_refuse, what, name, why).map(Err)
+}
+
+/// The refusal of operation `what` the kernel `kernel` did not make (`why`), when the run takes
+/// no fallback to solidcore ([`solidcraft_kernel_api::asked::Fallback::Refuse`]).
+fn refused(may_refuse: bool, what: &str, kernel: &str, why: String) -> Option<crate::KernelError> {
+    use solidcraft_kernel_api::asked::{Fallback, fallback};
+    (may_refuse && fallback() == Fallback::Refuse).then(|| crate::KernelError::Refused { op: what.to_owned(), kernel: kernel.to_owned(), why })
+}
+
+/// Whether the kernel the route asks for operation `what` holds every body of `bodies`, so it
+/// is asked for the operation on them: `None` when no kernel is asked for it (solidcore runs it,
+/// nothing to count); `Some(Ok(kernel))` when it holds them all; and when one is not its body
+/// (solidcore made it, or another kernel), solidcore runs the operation counted as a fallback
+/// ([`fell_back`], [`solidcraft_kernel_api::asked::Outcome::NotHeld`]): `Some(Err(..))` if the
+/// run refuses solidcore's answer, else `None`.
+pub(crate) fn holds_all(bodies: &[&crate::body::Body], what: &str) -> Option<crate::Result<solidcraft_kernel_api::BackendId>> {
+    let kernel = active_backend_for(what)?;
+    let other = bodies.iter().map(|b| b.held_body().map(|h| h.backend())).find(|held| *held != Some(kernel));
+    let Some(other) = other else { return Some(Ok(kernel)) };
+    let of = match other {
+        Some(j) => format!("{j}'s"),
+        None => "solidcore's".to_owned(),
+    };
+    solidcraft_kernel_api::asked::counted(what, kernel.0, solidcraft_kernel_api::asked::Outcome::NotHeld);
+    fell_back(&format!("{what}: {kernel} does not hold its operand ({of})"));
+    refused(true, what, kernel.0, format!("does not hold its operand (it is {of})")).map(Err)
+}
+
+/// [`holds_all`] of one body, giving the body as the asked kernel holds it.
+pub(crate) fn holds<'a>(body: &'a crate::body::Body, what: &str) -> Option<crate::Result<&'a dyn solidcraft_kernel_api::HeldBody>> {
+    match holds_all(&[body], what)? {
+        Ok(_) => body.held_body().map(Ok),
+        Err(e) => Some(Err(e)),
     }
 }
 
@@ -95,6 +147,8 @@ mod tests {
         with(Arc::new(Named("probe")), || {
             assert_eq!(Construction::Bridge.offered(), [Continuity::G0, Continuity::G1]);
             assert_eq!(Construction::Match.offered(), [Continuity::G1]);
+            assert_eq!(Construction::Fillet.offered(), [Continuity::G1], "a fillet's G2 round is solidcore's");
+            assert_eq!(Construction::Extend.offered(), [Continuity::G1]);
             assert!(Continuity::G1.built_by(Construction::Bridge).is_ok());
             assert!(Continuity::G3.built_by(Construction::Bridge).is_ok(), "solidcore builds it");
             assert!(fallbacks().iter().any(|(what, _)| what.contains("at g3: probe does not build it")), "{:?}", fallbacks());

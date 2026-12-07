@@ -31,8 +31,7 @@
 
 use crate::math::det;
 use core::cell::{Cell, RefCell};
-use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{btree_map::Entry, BTreeMap};
 
 use crate::blend::fillet_section::certificate::{
     below_continuity, curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred,
@@ -49,6 +48,7 @@ use crate::blend::fillet_section::station::{
 };
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
+use crate::geom::certificates::{lock as certificates, Certificate, Rigor};
 use crate::geom::nurbs_enclosure::{
     nurbs_partials_over_piece, partials_over_piece_memo, MiddleMemo, Shift,
 };
@@ -90,15 +90,6 @@ const FIRST_PIECES: usize = 32;
 /// before falling back to [`reparametrisation`]: two full halvings of [`FIRST_PIECES`]
 /// (`32 + 64 + 128 = 224`) fit within `256`.
 const IDENTITY_FAST_PIECES: usize = 256;
-/// The most trim bounds a [`TrimBoundMemo`] keeps; the oldest goes first.
-const TRIM_MEMO_CAPACITY: usize = 4096;
-/// The largest trim pair (stored `f64` values across curve, trim and net) kept in a
-/// [`TrimBoundMemo`].
-const TRIM_MEMO_MAX_FLOATS: usize = 8192;
-/// The most retained key bytes a [`TrimBoundMemo`] holds across all entries (16 MiB);
-/// the oldest entry is evicted first whenever an insert would pass this budget.
-const TRIM_MEMO_MAX_BYTES: usize = 16 * 1024 * 1024;
-
 /// Outcome of a certified trim-image gap bound ([`MovedTrimPair::bound_before`],
 /// [`MovedTrimPair::bound_after`]): distinguishes a budget-stopped bisection whose evaluated
 /// endpoints stayed within `enough` from a gap proved past `over` or structurally unenclosed.
@@ -115,88 +106,36 @@ pub(crate) enum TrimBoundOutcome {
     Unproved,
 }
 
-/// Exact bit-for-bit identity of a [`bound_trim_pair`] invocation over `range`,
-/// preceded by a deterministic FNV-1a pre-hash so ordered-map lookups compare a single
-/// `u64` first while equality stays exact bit for bit. Stored once behind an [`Arc`] in
-/// [`TrimBoundMemo`].
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TrimBoundKey {
-    hash: u64,
-    bits: Vec<u64>,
-}
-
-impl TrimBoundKey {
-    /// Approximate heap and inline bytes retained by this key.
-    fn retained_bytes(&self) -> usize {
-        size_of::<Self>().saturating_add(self.bits.capacity().saturating_mul(size_of::<u64>()))
-    }
-}
-
-/// Not upstream (#22467): exact-input memo of [`bound_trim_pair`] outcomes, keyed by the exact
-/// content of the pair's data and bound parameters ([`TrimBoundKey`]), and by the content
-/// digests of a surface or curve that evaluates from more than that data (#22596,
-/// [`PairEvaluation`]). Each key is stored once
-/// behind an [`Arc`] and retained memory is bounded by both [`TRIM_MEMO_CAPACITY`] and
-/// [`TRIM_MEMO_MAX_BYTES`]. Clearing it changes no result, only speed.
-#[derive(Debug, Default)]
-pub(crate) struct TrimBoundMemo {
-    bounds: BTreeMap<Arc<TrimBoundKey>, TrimBoundOutcome>,
-    order: VecDeque<Arc<TrimBoundKey>>,
-    retained_bytes: usize,
-}
-
-impl TrimBoundMemo {
-    /// The exact outcome previously computed for `key`, if any.
-    pub(crate) fn get(&self, key: &TrimBoundKey) -> Option<TrimBoundOutcome> {
-        self.bounds.get(key).copied()
-    }
-
-    /// Number of cached trim outcomes (tests).
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.bounds.len()
-    }
-
-    /// Total key bytes retained by the memo (tests).
-    #[cfg(test)]
-    pub(crate) const fn retained_bytes(&self) -> usize {
-        self.retained_bytes
-    }
-
-    /// Records `outcome` for `key`, storing the key once and evicting the oldest entries past
-    /// [`TRIM_MEMO_CAPACITY`] or [`TRIM_MEMO_MAX_BYTES`].
-    pub(crate) fn insert(&mut self, key: TrimBoundKey, outcome: TrimBoundOutcome) {
-        if let Some(existing) = self.bounds.get_mut(&key) {
-            *existing = outcome;
-            return;
+impl TrimBoundOutcome {
+    /// The outcome as the kernel's certificates keep it ([`crate::geom::certificates`]): a proved
+    /// bound as itself (never negative), the other outcomes as `-1`, `-2` and `-3`.
+    fn to_certificate(self) -> f64 {
+        match self {
+            Self::Proved(bound) => bound,
+            Self::ExceedsOver => -1.0,
+            Self::BudgetStopped => -2.0,
+            Self::Unproved => -3.0,
         }
-        let entry_bytes = key.retained_bytes();
-        if entry_bytes > TRIM_MEMO_MAX_BYTES {
-            return;
+    }
+
+    /// The outcome [`Self::to_certificate`] kept as `value`.
+    #[allow(clippy::float_cmp)] // the three codes are exact
+    fn from_certificate(value: f64) -> Self {
+        if value == -1.0 {
+            Self::ExceedsOver
+        } else if value == -2.0 {
+            Self::BudgetStopped
+        } else if value == -3.0 {
+            Self::Unproved
+        } else {
+            Self::Proved(value)
         }
-        while self.order.len() >= TRIM_MEMO_CAPACITY
-            || self.retained_bytes.saturating_add(entry_bytes) > TRIM_MEMO_MAX_BYTES
-        {
-            match self.order.pop_front() {
-                Some(old) => {
-                    if self.bounds.remove(&old).is_some() {
-                        self.retained_bytes =
-                            self.retained_bytes.saturating_sub(old.retained_bytes());
-                    }
-                }
-                None => break,
-            }
-        }
-        let key = Arc::new(key);
-        self.retained_bytes = self.retained_bytes.saturating_add(entry_bytes);
-        self.order.push_back(Arc::clone(&key));
-        self.bounds.insert(key, outcome);
     }
 }
 
 /// Returns packed evaluation flags when `(surface, curve, uv)` all evaluate directly from the
 /// exact NURBS data carried in [`TrimPair`], so [`bound_trim_pair`] depends on nothing outside
-/// [`TrimBoundKey`].
+/// [`trim_bound_key`].
 fn pure_nurbs_flags(surface: &Surface, curve: &Curve, uv: &Curve) -> Option<u64> {
     use crate::curve::curve::CurveKind;
     use crate::nurbs::b_spline_surface::BSplineSurfaceForm;
@@ -261,10 +200,15 @@ impl PairEvaluation {
     }
 }
 
-/// Exact content key of a [`bound_trim_pair`] call over `range` with net-to-surface residual
-/// `residual`; `None` for a pair past [`TRIM_MEMO_MAX_FLOATS`], a net carrying a cone apex, or
-/// a failed fallible reservation.
+/// The key a [`bound_trim_pair`] call over `range` with net-to-surface residual `residual` is
+/// kept under in the kernel's certificates ([`crate::geom::certificates::Proof::TrimImageGap`]):
+/// the digest of every bit the bound reads (the pair's data, the bound's parameters, how the
+/// parameters correspond, and the evaluation's flags or digests). `None` for a net carrying a
+/// cone apex, a failed fallible reservation, or a kernel that keeps no memo.
+#[allow(clippy::too_many_arguments)]
 fn trim_bound_key(
+    k: &Kernel,
+    correspondence: Correspondence,
     pair: &TrimPair,
     [r0, r1]: [f64; 2],
     residual: f64,
@@ -274,7 +218,7 @@ fn trim_bound_key(
     collapse_unproved: bool,
     any_within_enough: bool,
     evaluation: PairEvaluation,
-) -> Option<TrimBoundKey> {
+) -> Option<crate::geom::content::ContentId> {
     if pair.net.ends.apex.is_some() {
         return None;
     }
@@ -289,9 +233,6 @@ fn trim_bound_key(
             .checked_add(net.u.len())?
             .checked_add(net.v.len())?
             .checked_add(net.pw.len())?;
-    if floats > TRIM_MEMO_MAX_FLOATS {
-        return None;
-    }
     // (the digests' words, and a flag bit above the NURBS flags' four that tells the two kinds
     // of key apart)
     let (eval_flags, digests) = match evaluation {
@@ -311,7 +252,8 @@ fn trim_bound_key(
         | (u64::from(budget.is_some()) << 3)
         | (u64::from(collapse_unproved) << 4)
         | (u64::from(any_within_enough) << 5)
-        | (eval_flags << 6);
+        | (u64::from(correspondence == Correspondence::SameParameter) << 6)
+        | (eval_flags << 7);
     bits.extend([
         r0.to_bits(),
         r1.to_bits(),
@@ -357,12 +299,17 @@ fn trim_bound_key(
     bits.extend(net.u.iter().copied().map(f64::to_bits));
     bits.extend(net.v.iter().copied().map(f64::to_bits));
     bits.extend(net.pw.iter().copied().map(f64::to_bits));
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &word in &bits {
-        hash ^= word;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Some(TrimBoundKey { hash, bits })
+    crate::geom::certificates::key(
+        k,
+        crate::geom::certificates::Proof::TrimImageGap,
+        false,
+        |d| {
+            for &word in &bits {
+                d.u64(word);
+            }
+            Some(())
+        },
+    )
 }
 
 /// The identity reparametrisation `ψ(s) = s` over `[r0, r1]` (degree 1, two control points,
@@ -7501,9 +7448,11 @@ fn bound_trim_pair(
     // every trim of every earlier hole: a countersink's cone rims were bisected on both moves
     // of each later boolean, and every other trim's structured bound was worked out again.
     // A bound read back runs no bisection and counts none.)
-    let memo_key = if k.memoize_curve_caches && fitted && count_move_pieces {
+    let memo_key = if k.memoize_curve_caches {
         PairEvaluation::of(surface, curve, uv).and_then(|evaluation| {
             trim_bound_key(
+                k,
+                correspondence,
                 pair,
                 range,
                 to_surface,
@@ -7518,25 +7467,23 @@ fn bound_trim_pair(
     } else {
         None
     };
-    if let Some(key) = memo_key.as_ref() {
-        let cached = k
-            .caches
-            .trim_move_bounds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key);
+    // (the bound proves whatever "Certify geometry" says: kept as proved)
+    if let Some(key) = memo_key {
+        let cached = certificates(k).get(key, Rigor::Proved);
         if let Some(cached) = cached {
             k.check_cancelled(OP)?;
-            return Ok(cached);
+            return Ok(TrimBoundOutcome::from_certificate(cached));
         }
     }
-    let finish = |memo_key: Option<TrimBoundKey>, outcome: TrimBoundOutcome| {
+    let finish = |memo_key: Option<crate::geom::content::ContentId>, outcome: TrimBoundOutcome| {
         if let Some(key) = memo_key {
-            k.caches
-                .trim_move_bounds
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, outcome);
+            certificates(k).keep(
+                key,
+                Certificate {
+                    value: outcome.to_certificate(),
+                    rigor: Rigor::Proved,
+                },
+            );
         }
         Ok(outcome)
     };
@@ -13461,52 +13408,6 @@ mod tests {
         assert!(about <= h * h, "{about:e} at h {h:e}");
     }
 
-    /// #22467: `TrimBoundMemo` stores each key once behind an `Arc`, evicts oldest entries
-    /// once the retained byte budget (`TRIM_MEMO_MAX_BYTES`) is reached, and updates existing
-    /// keys in place without growing entry count or retained bytes.
-    #[test]
-    fn trim_bound_memo_enforces_retained_byte_budget() {
-        let mut memo = TrimBoundMemo::default();
-        let make_key = |id: u64, words: usize| {
-            let mut bits = Vec::new();
-            bits.try_reserve_exact(words).unwrap();
-            bits.push(id);
-            bits.resize(words, id.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            TrimBoundKey { hash: id, bits }
-        };
-        // ~64 KiB per key: 300 keys (~19.2 MiB) exceed TRIM_MEMO_MAX_BYTES (16 MiB) well
-        // before TRIM_MEMO_CAPACITY (4096).
-        let words = 8192;
-        for id in 0_u32..300 {
-            memo.insert(
-                make_key(u64::from(id), words),
-                TrimBoundOutcome::Proved(f64::from(id)),
-            );
-            assert!(
-                memo.retained_bytes() <= TRIM_MEMO_MAX_BYTES,
-                "retained {} > {}",
-                memo.retained_bytes(),
-                TRIM_MEMO_MAX_BYTES
-            );
-        }
-        assert!(memo.len() < 300, "byte cap did not evict oldest entries");
-        assert_eq!(memo.get(&make_key(0, words)), None);
-        assert_eq!(
-            memo.get(&make_key(299, words)),
-            Some(TrimBoundOutcome::Proved(299.0))
-        );
-        // Updating an existing key keeps len and retained_bytes unchanged.
-        let len_before = memo.len();
-        let bytes_before = memo.retained_bytes();
-        memo.insert(make_key(299, words), TrimBoundOutcome::BudgetStopped);
-        assert_eq!(memo.len(), len_before);
-        assert_eq!(memo.retained_bytes(), bytes_before);
-        assert_eq!(
-            memo.get(&make_key(299, words)),
-            Some(TrimBoundOutcome::BudgetStopped)
-        );
-    }
-
     /// #22820: `end_row` recognizes interior `C^0` knot rows of exact multiplicity `q`
     /// (such as a canonical sphere's equator at `v = 0.5`) as well as clamped end rows, while
     /// refusing simple interior knots where the surface does not interpolate a single row.
@@ -13550,7 +13451,7 @@ mod tests {
     }
 
     /// #22820: `pure_nurbs_flags` accepts NURBS-evaluated analytic surfaces (`Sphere`) and
-    /// curves (`Ellipse`), so `TrimBoundMemo` caches sphere/ellipse move bounds across moves.
+    /// curves (`Ellipse`), so the kernel's certificates keep sphere/ellipse move bounds across moves.
     #[test]
     fn pure_nurbs_flags_accepts_sphere_and_ellipse() {
         use crate::geom::axis2_placement::Axis2Placement;
