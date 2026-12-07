@@ -551,10 +551,15 @@ pub(crate) fn shell_volume_positive_within_budget(record: &solidcore_record::bre
 /// mostly cancel (a thin wall about the estimate's centre) falls below it and is certified.
 const ESTIMATE_SHARE: f64 = 1.0 / 16.0;
 
-/// Most edge uses a shell may have for [`solid_faces_out`] to estimate its volume first: the
-/// estimate takes 512 surface evaluations per use, some 0.1 ms. A bigger shell goes straight to
-/// the certified check, as it did before the estimate.
-const ESTIMATE_USES: usize = 4_096;
+/// Most surface evaluations [`shell_volume_estimate`] may spend (some 0.1 µs to 1 µs each): a
+/// shell whose resolved quadrature would take more goes straight to the certified check, as it
+/// did before the estimate.
+const ESTIMATE_EVALUATIONS: usize = 1 << 22;
+
+/// Pieces of a pcurve per knot span it crosses (its own, and the surface's in u and in v) in
+/// [`shell_volume_estimate`], and the least it is cut into.
+const ESTIMATE_PIECES_PER_SPAN: usize = 4;
+const ESTIMATE_LEAST_PIECES: usize = 32;
 
 /// Whether the one shell `shell` of a solid without voids, whose faces the file writes
 /// consistently, faces out (`Ok(true)`: the file's sides are kept) or is proved to face in
@@ -579,32 +584,22 @@ pub(crate) fn solid_faces_out(record: &solidcore_record::brep::Brep, shell: usiz
 }
 
 /// An estimate of the volume `shell` of `record` encloses, and the sum of its faces' |flux|: the
-/// flux of `(p - c) / 3` out through its faces ([`k::face_flux`], the divergence theorem), `c` the
-/// middle of the record's vertices' box, so a body far from the world origin is estimated as
-/// well as one at it (#23913). Each face is integrated on the surface its pcurves are in, with its
-/// side in the shell. `None` for a shell with a face bounded by no edge loop (the sweep down to
-/// the base does not cover a whole closed surface), with more than [`ESTIMATE_USES`] edge uses, or
-/// one the quadrature cannot evaluate.
+/// flux of `(p - c) / 3` out through its faces ([`k::face_flux_resolved`], the divergence
+/// theorem), `c` the middle of the record's vertices' box, so a body far from the world origin is
+/// estimated as well as one at it (#23913). Each face is integrated on the surface its pcurves are
+/// in, with its side in the shell, resolved to its pieces: its v range cut at the surface's v
+/// knots, and each pcurve cut into [`ESTIMATE_PIECES_PER_SPAN`] pieces for every knot span it
+/// crosses (its own, and the surface's u and v knots inside its control hull), so no feature of a
+/// spline face lies between two samples. `None` for a shell with a face bounded by no edge loop
+/// (the sweep down to the base does not cover a whole closed surface), one whose quadrature would
+/// take more than [`ESTIMATE_EVALUATIONS`], or one the quadrature cannot evaluate; the token over
+/// this thread's work stops it between faces (`None`).
 ///
 /// No bound comes with it: it may decide to keep a file's sides ([`solid_faces_out`]), never to
 /// turn one.
 pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell: usize) -> Option<(f64, f64)> {
     use solidcore_record::brep::{Loop, Shell};
     let Some(Shell::Faces { faces, .. }) = record.shells.get(shell) else { return None };
-    let mut uses = 0usize;
-    for side in faces {
-        let face = record.faces.get(side.face as usize)?;
-        let mut edge_loops = 0;
-        for lp in &face.loops {
-            if let Loop::Edges { edges } = lp {
-                edge_loops += 1;
-                uses = uses.saturating_add(edges.len());
-            }
-        }
-        if edge_loops == 0 || uses > ESTIMATE_USES {
-            return None;
-        }
-    }
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for v in &record.vertices {
         for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip(v.point) {
@@ -616,26 +611,102 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
     if !(centre.x.is_finite() && centre.y.is_finite() && centre.z.is_finite()) {
         return None;
     }
-    let (mut volume, mut flux_sum) = (0.0, 0.0);
+    // each face's knot lines and each use's pieces, and what the whole quadrature costs, first
+    struct Plan<'r> {
+        face: &'r solidcore_record::brep::Face,
+        forward: bool,
+        v_breaks: Vec<f64>,
+        loops: Vec<Vec<(k::Curve2, bool, usize)>>,
+    }
+    let mut plans = Vec::with_capacity(faces.len());
+    let mut evaluations = 0usize;
     for side in faces {
         let face = record.faces.get(side.face as usize)?;
         let on = face.nurbs.as_ref().unwrap_or(&face.surface);
-        let eval = k::SurfaceEval::new(&c::surface(on).ok()?).ok()?;
-        let curves: Vec<Vec<(k::Curve2, bool)>> = face
-            .loops
-            .iter()
-            .filter_map(|lp| match lp {
-                Loop::Edges { edges } => Some(edges.iter().map(|used| (c::curve2(&used.pcurve), used.forward)).collect()),
-                _ => None,
-            })
-            .collect();
-        let loops: Vec<Vec<(&k::Curve2, bool)>> = curves.iter().map(|lp| lp.iter().map(|(pc, forward)| (pc, *forward)).collect()).collect();
+        let (u_lines, v_lines) = knot_lines(on);
         let v0 = face.domain.get(1)?.first().copied()?;
-        let flux = k::face_flux(&eval, v0, &loops, &|p| (p - centre) * (1.0 / 3.0))?;
-        volume += if side.forward { flux } else { -flux };
+        let mut loops = Vec::new();
+        for lp in &face.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            let mut uses = Vec::with_capacity(edges.len());
+            for used in edges {
+                let (hull, spans) = pcurve_hull(&used.pcurve)?;
+                let crossed = lines_within(&u_lines, hull[0]) + lines_within(&v_lines, hull[1]);
+                let pieces = (ESTIMATE_PIECES_PER_SPAN.saturating_mul(spans.saturating_add(crossed))).max(ESTIMATE_LEAST_PIECES);
+                // Gauss panels of `G` at the piece's middle: four, and one more for each v knot
+                // line between the base and the pcurve's highest v
+                let panels = 4usize.saturating_add(lines_within(&v_lines, [v0.min(hull[1][0]), hull[1][1].max(v0)]));
+                evaluations = evaluations.saturating_add(pieces.saturating_mul(panels).saturating_mul(4));
+                uses.push((c::curve2(&used.pcurve), used.forward, pieces));
+            }
+            loops.push(uses);
+        }
+        if loops.is_empty() || evaluations > ESTIMATE_EVALUATIONS {
+            return None;
+        }
+        plans.push(Plan { face, forward: side.forward, v_breaks: v_lines, loops });
+    }
+    let token = solidcore_ops::cancel::current();
+    let (mut volume, mut flux_sum) = (0.0, 0.0);
+    for plan in plans {
+        if token.as_ref().is_some_and(|t| t.check("STEP shell volume estimate").is_err()) {
+            return None;
+        }
+        let on = plan.face.nurbs.as_ref().unwrap_or(&plan.face.surface);
+        let eval = k::SurfaceEval::new(&c::surface(on).ok()?).ok()?;
+        let loops: Vec<Vec<(&k::Curve2, bool, usize)>> =
+            plan.loops.iter().map(|lp| lp.iter().map(|(pc, forward, pieces)| (pc, *forward, *pieces)).collect()).collect();
+        let v0 = plan.face.domain.get(1)?.first().copied()?;
+        let flux = k::face_flux_resolved(&eval, v0, &loops, &|p| (p - centre) * (1.0 / 3.0), &plan.v_breaks)?;
+        volume += if plan.forward { flux } else { -flux };
         flux_sum += flux.abs();
     }
     (volume.is_finite() && flux_sum.is_finite()).then_some((volume, flux_sum))
+}
+
+/// The distinct interior knots of a spline surface in u and in v, sorted (none for an analytic
+/// surface, whose pieces are its whole).
+fn knot_lines(surface: &Surface) -> (Vec<f64>, Vec<f64>) {
+    let (u, v) = match surface {
+        Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. } => (u_knots, v_knots),
+        _ => return (Vec::new(), Vec::new()),
+    };
+    let interior = |knots: &[f64]| {
+        let (Some(first), Some(last)) = (knots.first(), knots.last()) else { return Vec::new() };
+        let mut out: Vec<f64> = knots.iter().copied().filter(|x| x > first && x < last).collect();
+        out.dedup();
+        out
+    };
+    (interior(u), interior(v))
+}
+
+/// A pcurve's control hull in u and in v, `[[u0, u1], [v0, v1]]`, and its knot spans (polynomial
+/// pieces); `None` for one with no control points.
+fn pcurve_hull(pc: &Curve2) -> Option<([[f64; 2]; 2], usize)> {
+    let mut hull = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+    let mut add = |p: [f64; 2]| {
+        for (h, x) in hull.iter_mut().zip(p) {
+            h[0] = h[0].min(x);
+            h[1] = h[1].max(x);
+        }
+    };
+    let knots = match pc {
+        Curve2::Spline { knots, points } => {
+            points.iter().for_each(|p| add(*p));
+            knots
+        }
+        Curve2::RationalSpline { knots, homogeneous } => {
+            homogeneous.iter().for_each(|h| add([h[0] / h[2], h[1] / h[2]]));
+            knots
+        }
+    };
+    let spans = knots.windows(2).filter(|w| w.first() < w.last()).count();
+    hull.iter().all(|h| h[0] <= h[1]).then_some((hull, spans))
+}
+
+/// How many of the sorted `lines` lie strictly inside `[lo, hi]`.
+fn lines_within(lines: &[f64], [lo, hi]: [f64; 2]) -> usize {
+    lines.partition_point(|x| *x < hi).saturating_sub(lines.partition_point(|x| *x <= lo))
 }
 
 fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_nets: bool) -> Result<bool, Error> {

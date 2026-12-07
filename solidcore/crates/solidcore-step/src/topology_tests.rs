@@ -8332,8 +8332,12 @@ fn spline_lid_block(poles: usize) -> p21::Exchange {
 }
 
 fn spline_lid_block_with_orientation(poles: usize, outward: bool) -> p21::Exchange {
+    spline_lid_block_with_top(poles, outward, &|x| 10.0 + det::sin(x / 40.0))
+}
+
+/// [`spline_lid_block_with_orientation`] with the lid's control points at heights `top(x)`.
+fn spline_lid_block_with_top(poles: usize, outward: bool, top: &dyn Fn(f64) -> f64) -> p21::Exchange {
     let mut w = W::default();
-    let top = |x: f64| 10.0 + det::sin(x / 40.0);
     let length = (poles - 1) as f64;
     let corners: [V; 4] = [[0.0, 0.0, 0.0], [length, 0.0, 0.0], [length, 10.0, 0.0], [0.0, 10.0, 0.0]];
     let lids: [V; 4] = [[0.0, 0.0, top(0.0)], [length, 0.0, top(length)], [length, 10.0, top(length)], [0.0, 10.0, top(0.0)]];
@@ -8489,6 +8493,28 @@ fn an_inside_out_solid_is_still_turned_with_the_volume_estimate_first() {
         assert!(volume < -flux / 16.0, "{name} as written: {volume} {flux}");
         assert_eq!(crate::kernel::solid_faces_out(&written, 0), Ok(false), "{name}");
     }
+}
+
+/// #24948: the volume estimate is resolved to the knot spans a pcurve crosses, so a narrow
+/// feature of a spline face between two of a fixed number of samples is not missed. The lid of
+/// this 999 x 10 x 10 block, written facing in, has two of its 1,000 control points 4,000 mm up
+/// (a spike some 2 mm wide near x = 983): 99,900 mm³ of block and 80,000 of spike (each interior
+/// cubic basis integrates to 1 mm). The estimate of the sides as written is within 1% of
+/// -179,900 mm³, so it never keeps them: the shell goes to the certified check.
+#[test]
+fn the_volume_estimate_sees_a_narrow_spike_on_a_spline_face() {
+    let spike = |x: f64| if (982.5..984.5).contains(&x) { 4_010.0 } else { 10.0 };
+    let s = one_solid(&spline_lid_block_with_top(1_000, false, &spike));
+    let mut written = s.brep.clone();
+    if s.notes.iter().any(|n| n.contains("turned outward")) {
+        let Shell::Faces { faces, .. } = &mut written.shells[0] else { panic!("expected a closed shell of faces") };
+        for side in faces {
+            side.forward = !side.forward;
+        }
+    }
+    let (volume, flux) = crate::kernel::shell_volume_estimate(&written, 0).unwrap();
+    assert!((volume + 179_900.0).abs() < 0.01 * 179_900.0, "{volume} {flux}");
+    assert_ne!(crate::kernel::solid_faces_out(&written, 0), Ok(true));
 }
 
 /// A 40 × 30 × 10 mm block with a pocket `depth` deep over x 10..30, y 10..20, its corners
