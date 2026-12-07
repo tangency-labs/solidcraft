@@ -2340,6 +2340,91 @@ fn a_hole_in_a_card_with_no_backing_gives_the_pointer_to_the_view() {
     assert!(!pointer_in_see_through_hole(&ctx, in_hole), "a card no longer drawn has no holes");
 }
 
+/// A floating card with no backing is its own layer over the view. With stock egui's hit test, a
+/// click in one of its holes reaches the view behind and a click on a row stays the row's; a drag
+/// keeps the side its press started on; a card that stops drawing holes takes the pointer again.
+#[test]
+fn a_hole_in_a_floating_card_lets_the_pointer_through_to_the_view() {
+    let ctx = crate::test_support::context();
+    let card = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 300.0));
+    let row = egui::Rect::from_min_max(egui::pos2(10.0, 40.0), egui::pos2(110.0, 60.0));
+    let hole = egui::Rect::from_min_max(egui::pos2(120.0, 40.0), egui::pos2(200.0, 60.0));
+    let (in_hole, on_row) = (hole.center(), row.center());
+    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("card"));
+    #[derive(Default, Debug)]
+    struct Seen {
+        view_clicked: bool,
+        row_clicked: bool,
+        view_dragged: bool,
+        row_dragged: bool,
+    }
+    let frame = |events: Vec<egui::Event>, holes: bool| {
+        let mut seen = Seen::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        raw_frame(&ctx, input, |ui| {
+            let view = ui.interact(ui.max_rect(), egui::Id::new("view"), egui::Sense::click_and_drag());
+            seen.view_clicked = view.clicked();
+            seen.view_dragged = view.dragged();
+            let mut area = egui::Area::new(layer.id).order(layer.order).fixed_pos(card.min).movable(false);
+            if passes_pointer_through(ui.ctx(), layer) {
+                area = area.interactable(false);
+            }
+            area.show(ui.ctx(), |ui| {
+                ui.set_min_size(card.size());
+                let r = ui.interact(row, egui::Id::new("row"), egui::Sense::click_and_drag());
+                seen.row_clicked = r.clicked();
+                seen.row_dragged = r.dragged();
+                if holes {
+                    pass_through_holes(ui.ctx(), ui.layer_id(), vec![hole]);
+                }
+            });
+        });
+        seen
+    };
+    let click = |at: egui::Pos2, holes: bool| {
+        frame(vec![egui::Event::PointerMoved(at)], holes);
+        let pressed = frame(pointer(at, true), holes);
+        let released = frame(pointer(at, false), holes);
+        (pressed, released)
+    };
+    frame(Vec::new(), true);
+    frame(Vec::new(), true);
+
+    let (_, up) = click(in_hole, true);
+    assert!(up.view_clicked && !up.row_clicked, "a click in the hole is the view's: {up:?}");
+    let (_, up) = click(on_row, true);
+    assert!(up.row_clicked && !up.view_clicked, "a click on the row is the row's: {up:?}");
+
+    // A tap: the pointer arrives with its press, in the hole, with no hover before it.
+    frame(vec![egui::Event::PointerGone], true);
+    frame(pointer(in_hole, true), true);
+    let up = frame(pointer(in_hole, false), true);
+    assert!(up.view_clicked && !up.row_clicked, "a tap in the hole is the view's: {up:?}");
+
+    // A drag that starts on the row and ends in the hole stays the row's.
+    frame(vec![egui::Event::PointerMoved(on_row)], true);
+    frame(pointer(on_row, true), true);
+    let mut dragged = false;
+    for x in [60.0, 90.0, 130.0, 160.0] {
+        let moved = frame(vec![egui::Event::PointerMoved(egui::pos2(x, on_row.y))], true);
+        dragged |= moved.row_dragged;
+        assert!(!moved.view_dragged, "the view takes no part of the row's drag: {moved:?}");
+    }
+    let up = frame(pointer(in_hole, false), true);
+    assert!(dragged && !up.view_clicked, "the drag stays the row's into the hole: {up:?}");
+
+    // A card that no longer draws holes covers the view there again.
+    frame(vec![egui::Event::PointerMoved(on_row)], false);
+    frame(Vec::new(), false);
+    let (_, up) = click(in_hole, false);
+    assert!(!up.view_clicked, "with no holes the card takes the click: {up:?}");
+}
+
 /// A page window grows to show its whole page list when the screen has room: with a page low in
 /// the list open, the first page's row is still inside the list, so a click on it reaches it.
 #[test]

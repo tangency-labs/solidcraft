@@ -3158,12 +3158,11 @@ impl PanelHost for WorkspaceContentHost<'_> {
                     let inside =
                         paint_bounds.shrink(solidcraft_theme::Tokens::get().space_8.min(paint_bounds.width().min(paint_bounds.height()) / 4.0));
                     holes = holes.into_iter().map(|hole| hole.intersect(inside)).filter(|hole| hole.is_positive()).collect();
-                    // Its own layer (a floating card) lets the pointer through there; a card on the
-                    // shared layer takes no press there already (rows take theirs on their backing).
+                    // Its own layer (a floating card) lets the pointer through there, from the next
+                    // pass; a card on the shared layer takes no press there already (rows take
+                    // theirs on their backing).
                     if section.peek || section.zone == Zone::Floating {
-                        let layer = ui.layer_id();
-                        let holes = holes.clone();
-                        ui.ctx().memory_mut(|memory| memory.areas_mut().set_pass_through(layer, holes));
+                        ui_kit::pass_through_holes(ui.ctx(), ui.layer_id(), holes.clone());
                     }
                     ui_kit::publish_see_through(ui.ctx(), paint_bounds, holes);
                 }

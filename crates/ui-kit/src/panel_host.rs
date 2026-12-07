@@ -88,6 +88,10 @@ pub fn panel_host_surface_reaching<R>(
         let layer = egui::LayerId::new(egui::Order::Background, id.with("area"));
         Container::bring_to_front(ui.ctx(), layer);
         let mut area = container.area(id.with("area")).fixed_pos(bounds.min - egui::vec2(reach, reach)).movable(false).fade_in(false);
+        // A pointer in one of the card's holes is the view's this pass ([`pass_through_holes`]).
+        if passes_pointer_through(ui.ctx(), layer) {
+            area = area.interactable(false);
+        }
         if reach > 0.0 {
             area = area.constrain(false);
         }
@@ -150,6 +154,98 @@ pub fn see_through_cards(ctx: &egui::Context) -> Vec<(egui::Rect, Vec<egui::Rect
 /// Whether `at` is in a hole of a card drawn with no backing ([`see_through_cards`]).
 pub fn pointer_in_see_through_hole(ctx: &egui::Context, at: egui::Pos2) -> bool {
     see_through_cards(ctx).iter().any(|(_, holes)| holes.iter().any(|hole| hole.contains(at)))
+}
+
+/// A floating card with no backing is its own layer, and egui gives the pointer to the topmost
+/// interactable layer under it. Where the card has a hole the pointer belongs to the view behind,
+/// so for a pass whose pointer is in a hole the card's layer is not interactable: egui's own hit
+/// test then passes it by. Call each pass the card is drawn, with its holes; the next pass's
+/// decision reads them, as egui's hit test reads the last pass's widgets.
+pub fn pass_through_holes(ctx: &egui::Context, layer: egui::LayerId, holes: Vec<egui::Rect>) {
+    if ctx.plugin_opt::<PassThrough>().is_none() {
+        ctx.add_plugin(PassThrough::default());
+    }
+    let (pass, viewport) = (ctx.cumulative_pass_nr(), ctx.viewport_id());
+    ctx.data_mut(|d| {
+        let drawn = d.get_temp_mut_or_default::<DrawnHoles>(drawn_holes_id());
+        drawn.retain(|(seen, ..)| seen.saturating_add(1) >= pass);
+        drawn.retain(|(seen, v, l, _)| !(*seen == pass && *v == viewport && *l == layer));
+        drawn.push((pass, viewport, layer, holes));
+    });
+}
+
+/// Whether the pointer goes through `layer` this pass ([`pass_through_holes`]): the card's area
+/// is then not interactable for the whole pass.
+pub fn passes_pointer_through(ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    ctx.plugin_opt::<PassThrough>().is_some_and(|p| p.lock().open.contains(&(ctx.viewport_id(), layer)))
+}
+
+/// The holes cards drew: (pass, viewport, layer, holes).
+type DrawnHoles = Vec<(u64, egui::ViewportId, egui::LayerId, Vec<egui::Rect>)>;
+
+fn drawn_holes_id() -> egui::Id {
+    egui::Id::unique("sc_pass_through_holes")
+}
+
+/// Before egui's hit test, decides which cards the pointer goes through this pass and makes their
+/// layers not interactable ([`pass_through_holes`]). A held button keeps the decision it was
+/// pressed with, so a drag stays with the row or the view it started on.
+#[derive(Default)]
+struct PassThrough {
+    open: std::collections::HashSet<(egui::ViewportId, egui::LayerId)>,
+}
+
+impl egui::Plugin for PassThrough {
+    fn debug_name(&self) -> &'static str {
+        "solidcraft_pass_through"
+    }
+
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let viewport = input.viewport_id;
+        let drawn = ctx.data(|d| d.get_temp::<DrawnHoles>(drawn_holes_id())).unwrap_or_default();
+        let pass = ctx.cumulative_pass_nr();
+        let cards: Vec<(egui::LayerId, Vec<egui::Rect>)> = drawn
+            .into_iter()
+            .filter(|(seen, v, ..)| *v == viewport && seen.saturating_add(1) >= pass)
+            .map(|(_, _, layer, holes)| (layer, holes))
+            .collect();
+        // Where egui's hit test will look: the first press of this input, else the pointer's
+        // last position, as egui moves it through the events.
+        let (mut at, held) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
+        let mut press = None;
+        for event in &input.events {
+            match event {
+                egui::Event::PointerMoved(pos) => at = Some(*pos),
+                egui::Event::PointerButton { pos, pressed, .. } => {
+                    at = Some(*pos);
+                    if *pressed && press.is_none() {
+                        press = Some(*pos);
+                    }
+                }
+                egui::Event::PointerGone => at = None,
+                _ => {}
+            }
+        }
+        let decide = press.or(if held { None } else { at });
+        let was: Vec<egui::LayerId> = self.open.iter().filter(|(v, _)| *v == viewport).map(|(_, l)| *l).collect();
+        let open: Vec<egui::LayerId> = match decide {
+            Some(p) => cards.iter().filter(|(_, holes)| holes.iter().any(|h| h.contains(p))).map(|(l, _)| *l).collect(),
+            // A held button keeps the layers its press opened, while they still have holes.
+            None => was.iter().copied().filter(|l| cards.iter().any(|(c, _)| c == l)).collect(),
+        };
+        self.open.retain(|(v, _)| *v != viewport);
+        self.open.extend(open.iter().map(|l| (viewport, *l)));
+        // egui's hit test reads each area's state as the last pass left it: set it for this one.
+        for layer in cards.iter().map(|(l, _)| *l).chain(was) {
+            if let Some(mut state) = egui::AreaState::load(ctx, layer.id) {
+                let interactable = !open.contains(&layer);
+                if state.interactable != interactable {
+                    state.interactable = interactable;
+                    ctx.memory_mut(|m| m.areas_mut().set_state(layer, state));
+                }
+            }
+        }
+    }
 }
 
 /// Whether a rectangle of `covers` holds `at`, leaving out a card with no backing
