@@ -19,10 +19,8 @@ use cad_values::Vec3;
 mod curve;
 mod interval;
 mod parameter_line;
-mod rim_coincidence;
 
 pub use curve::{CurvePiece, NurbsCurve};
-pub use rim_coincidence::{rational_rim_gap, rational_rim_to_native_gap};
 
 /// Highest polynomial degree accepted in either direction: the B-rep record's own bound
 /// (`Brep::validate`), so every spline a record may hold can be evaluated. A G4 blend is of
@@ -182,7 +180,7 @@ pub fn check_knots(knots: &[f64]) -> SplineResult<()> {
 /// c₂·N[last p+2 merged knots]` (Sederberg et al. 2004, §3; the single-function case of the
 /// NURBS Book eq. 5.10). `None` when `k` is outside the support or the knots are too few.
 pub fn split_basis(knots: &[f64], k: f64) -> Option<(f64, f64)> {
-    solidcraft_kernel_services::parameter_line::split_basis(knots, k)
+    cad_nurbs::parameter_line::split_basis(knots, k)
 }
 
 /// The two knot vectors of a split basis function (see [`split_basis`]): `k` merged into
@@ -201,39 +199,20 @@ pub fn split_knots<T: Copy + PartialOrd>(knots: &[T], k: T) -> [Vec<T>; 2] {
 /// every surviving piece is a Bernstein polynomial `N[a…a, b…b]` (Sederberg et al. 2004, §3;
 /// NURBS Book §5.4, decomposition into Bézier segments).
 pub fn basis_bezier(knots: &[f64], a: f64, b: f64) -> SplineResult<Vec<f64>> {
-    solidcraft_kernel_services::parameter_line::basis_bezier(knots, a, b).map_err(parameter_line::error)
+    cad_nurbs::parameter_line::basis_bezier(knots, a, b).map_err(parameter_line::error)
 }
 
 /// Ulps of the domain's magnitude a parameter may lie past a spline's domain end and still be
 /// that end ([`find_span`]): the rounding of an affine step, `a + (b − a)·s`, a few ulps at most.
-pub const DOMAIN_ROUNDING: f64 = 8.0;
+/// The kernel's own (`cad_nurbs`).
+pub use cad_nurbs::DOMAIN_ROUNDING;
 
 /// The span index `k` with `knots[k] ≤ u < knots[k+1]` among the valid spans `p ≤ k < n`
 /// (`n` control points), the last span closed at the domain end (NURBS Book A2.1). A parameter
 /// past an end of the domain by floating-point rounding only ([`DOMAIN_ROUNDING`]) is at that
 /// end: `a + (b − a)·1`, the last of a range's even steps, may round one step past `b`.
 pub fn find_span(knots: &[f64], p: usize, n: usize, u: f64) -> Option<usize> {
-    if n <= p || knots.len() != n + p + 1 || !u.is_finite() {
-        return None;
-    }
-    let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
-    let slack = DOMAIN_ROUNDING * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
-    if u < lo - slack || u > hi + slack {
-        return None;
-    }
-    let u = u.clamp(lo, hi);
-    // The last non-empty span in [p, n−1] that starts at or before u: by bisection (the knots
-    // are sorted), and at the domain end the last non-empty span.
-    let mut k = if u >= hi {
-        n - 1
-    } else {
-        let below = knots.get(p..n)?.partition_point(|&x| x <= u);
-        p + below.checked_sub(1)?
-    };
-    while k > p && !(knots.get(k)? < knots.get(k + 1)?) {
-        k -= 1;
-    }
-    Some(k)
+    cad_nurbs::find_span(knots, p, n, u)
 }
 
 /// Insert the knot `u` once into a B-spline with degree `p`, knots and homogeneous control
@@ -671,7 +650,8 @@ impl NurbsSurface {
 
     /// The point at `(u, v)`, which must lie in the domain.
     pub fn eval(&self, u: f64, v: f64) -> SplineResult<Vec3> {
-        solidcraft_kernel_services::form_fill::rechart::point(self.degree, &self.knots, self.count, &self.ctrl, [u, v], |h| [h.x, h.y, h.z, h.w])
+        cad_nurbs::tensor::point(self.degree, &self.knots, self.count, &self.ctrl, [u, v], |h| [h.x, h.y, h.z, h.w])
+            .map(|[x, y, z]| Vec3::new(x, y, z))
             .ok_or_else(|| SplineError::Invalid(format!("the surface cannot be evaluated at ({u}, {v})")))
     }
 
@@ -845,8 +825,7 @@ impl NurbsSurface {
 
 fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> SplineResult<(Vec<f64>, Vec<HPoint>)> {
     let row: Vec<[f64; 4]> = ctrl.iter().map(|c| [c.x, c.y, c.z, c.w]).collect();
-    let (knots, row) =
-        solidcraft_kernel_services::parameter_line::restrict_row(p, knots, &row, range).map_err(|e| SplineError::Invalid(e.to_string()))?;
+    let (knots, row) = cad_nurbs::parameter_line::restrict_row(p, knots, &row, range).map_err(|e| SplineError::Invalid(e.to_string()))?;
     Ok((knots, row.into_iter().map(|[x, y, z, w]| HPoint { x, y, z, w }).collect()))
 }
 
@@ -856,119 +835,6 @@ pub(crate) mod tests {
     use crate::prelude::*;
     use solidcore_record::brep::Curve;
 
-    fn packed_rim_piece(controls: &[HPoint], range: [f64; 2], cuts: &[f64], reverse: bool, elevate: bool) -> ([f64; 2], CurveN<4>) {
-        let degree = controls.len() - 1 + usize::from(elevate);
-        let mut knots = vec![0.0; degree + 1];
-        let mut ctrl = Vec::new();
-        for pair in cuts.windows(2) {
-            let span = [pair[0], pair[1]].map(|t| range[0] * (1.0 - t) + range[1] * t);
-            let [a, b] = if reverse { [1.0 - span[1], 1.0 - span[0]] } else { span };
-            let mut piece = bezier_segment(controls, a, b).unwrap();
-            if reverse {
-                piece.reverse();
-            }
-            if elevate {
-                piece = (0..=degree)
-                    .map(|i| {
-                        if i == 0 {
-                            piece[0]
-                        } else if i == degree {
-                            piece[degree - 1]
-                        } else {
-                            let t = i as f64 / degree as f64;
-                            piece[i - 1] * t + piece[i] * (1.0 - t)
-                        }
-                    })
-                    .collect();
-            }
-            let skip = usize::from(!ctrl.is_empty());
-            ctrl.extend(piece.into_iter().skip(skip).map(|point| [point.x, point.y, point.z, point.w]));
-            knots.extend(std::iter::repeat_n(pair[1], degree + usize::from(pair[1] == 1.0)));
-        }
-        (range, CurveN { degree, knots, ctrl })
-    }
-
-    #[test]
-    fn rational_native_rim_encloses_non_bezier_knot_insertion() {
-        // One cubic interior knot has multiplicity one. Inserting it twice
-        // yields these seven independently derived dyadic homogeneous controls.
-        let [a, b, c, d, e] = [[0.0, 0.0, 0.0, 1.0], [1.0, 2.0, 0.0, 0.5], [3.0, 4.0, 0.0, 1.0], [5.0, 2.0, 0.0, 0.5], [6.0, 0.0, 0.0, 1.0]];
-        let midpoint = |x: [f64; 4], y: [f64; 4]| std::array::from_fn(|axis| 0.5 * (x[axis] + y[axis]));
-        let l = midpoint(b, c);
-        let r = midpoint(c, d);
-        let fitted = [(
-            [0.0, 1.0],
-            CurveN { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], ctrl: vec![a, b, l, midpoint(l, r), r, d, e] },
-        )];
-        let mut native = CurveN { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], ctrl: vec![a, b, c, d, e] };
-        let mut work = 100_000;
-        let upper = rational_rim_to_native_gap(&fitted, &native, [true, true], 1e-8, &mut work).unwrap().unwrap();
-        assert!(upper < 1e-10, "{upper}");
-        native.ctrl[2][1] += 0.01;
-        assert_eq!(rational_rim_to_native_gap(&fitted, &native, [false, false], 1e-4, &mut work).unwrap(), None);
-        assert!(rational_rim_to_native_gap(&fitted, &native, [false, false], 1e-4, &mut 0).is_err());
-    }
-
-    #[test]
-    fn opposite_rational_rims_qualify_across_mixed_piece_and_knot_partitions() {
-        let radius = 10.0;
-        let controls = [
-            HPoint::weighted(Vec3::new(radius, 0.0, 0.0), 1.0),
-            HPoint::weighted(Vec3::new(radius, radius, 0.0), 0.5_f64.sqrt()),
-            HPoint::weighted(Vec3::new(0.0, radius, 0.0), 1.0),
-        ];
-        let first = [
-            packed_rim_piece(&controls, [0.625, 1.0], &[0.0, 1.0], false, false),
-            packed_rim_piece(&controls, [0.0, 0.625], &[0.0, 0.4, 1.0], false, false),
-        ];
-        let shifted = |offset: [f64; 3]| {
-            let moved = controls.map(|point| HPoint {
-                x: point.x + offset[0] * point.w,
-                y: point.y + offset[1] * point.w,
-                z: point.z + offset[2] * point.w,
-                ..point
-            });
-            [
-                packed_rim_piece(&moved, [0.0, 0.3], &[0.0, 0.45, 1.0], true, true),
-                packed_rim_piece(&moved, [0.3, 0.75], &[0.0, 1.0], true, true),
-                packed_rim_piece(&moved, [0.75, 1.0], &[0.0, 1.0], true, true),
-            ]
-        };
-        let same = shifted([0.0; 3]);
-        let mut work = 2_000_000;
-        let exact = rational_rim_gap(&first, &same, [false, true], 1e-7, &mut work).unwrap().unwrap();
-        assert!(exact < 1e-8);
-        crate::note!("mixed partitions and degrees: upper bound {exact:e} mm, work {}", 2_000_000 - work);
-        assert!(rational_rim_gap(&first, &same, [true, false], 1e-7, &mut 2_000_000).unwrap().unwrap() < 1e-8);
-        assert_eq!(rational_rim_gap(&first, &same, [false, false], 1e-7, &mut 2_000_000).unwrap(), None);
-
-        let offset = [0.0002, 0.0003, 0.0004];
-        let moved = shifted(offset);
-        let expected = offset.into_iter().map(|x| x * x).sum::<f64>().sqrt();
-        let gap = rational_rim_gap(&first, &moved, [false, true], 0.0006, &mut 2_000_000).unwrap().unwrap();
-        assert!(gap >= expected - 1e-12 && gap < expected + 1e-8, "gap={gap}");
-        crate::note!("known translated rim: exact {expected:e} mm, certified upper {gap:e} mm");
-        assert_eq!(rational_rim_gap(&first, &moved, [false, true], 0.0005, &mut 2_000_000).unwrap(), None);
-    }
-
-    #[test]
-    fn rim_coincidence_refuses_interior_deviations_and_incomplete_or_unbounded_input() {
-        let line = (0..4).map(|i| HPoint::weighted(Vec3::new(f64::from(i) / 3.0, 0.0, 0.0), 1.0)).collect::<Vec<_>>();
-        let mut bowed = line.clone();
-        bowed[1].z = 0.01;
-        bowed[2].z = -0.01;
-        let first = [packed_rim_piece(&line, [0.0, 1.0], &[0.0, 1.0], false, false)];
-        let second = [packed_rim_piece(&bowed, [0.0, 1.0], &[0.0, 1.0], true, false)];
-        // The ends and midpoint agree. Their restriction interiors do not.
-        assert_eq!(rational_rim_gap(&first, &second, [false, true], 0.001, &mut 2_000_000).unwrap(), None);
-        assert!(rational_rim_gap(&first, &second, [false, true], 0.01, &mut 2_000_000).unwrap().is_some());
-        assert!(rational_rim_gap(&first, &second, [false, true], 0.01, &mut 0).is_err());
-        let missing = [([0.125, 1.0], second[0].1.clone())];
-        assert!(rational_rim_gap(&first, &missing, [false, true], 0.01, &mut 2_000_000).is_err());
-        let mut invalid = second;
-        invalid[0].1.ctrl[0][3] = 0.0;
-        assert!(rational_rim_gap(&first, &invalid, [false, true], 0.01, &mut 2_000_000).is_err());
-    }
     /// A small deterministic generator for test data.
     pub(crate) struct Lcg(pub(crate) u64);
     impl Lcg {
@@ -1052,6 +918,15 @@ pub(crate) mod tests {
         assert_eq!(find_span(&knots, 2, 3, t0 - f64::EPSILON), find_span(&knots, 2, 3, t0));
         // A parameter outside the domain by more than rounding is still none.
         assert_eq!(find_span(&knots, 2, 3, t1 + 1e-9), None);
+    }
+
+    #[test]
+    fn a_domain_whose_ends_cross_by_rounding_has_a_span_and_does_not_panic() {
+        // knots[p] one ulp above knots[n]: the domain's ends cross by less than the rounding
+        // allowed, which `f64::clamp` (min above max) used to panic on. The kernel's search,
+        // which geom now calls, clamps with max/min and answers.
+        let knots = [0.0, 1.0 + f64::EPSILON, 1.0, 2.0];
+        assert_eq!(find_span(&knots, 1, 2, 1.0), Some(1));
     }
 
     #[test]
@@ -1502,8 +1377,7 @@ impl<const N: usize> CurveN<N> {
     /// (global interpolation, The NURBS Book A9.1: clamped, interior knots by averaging the
     /// parameters).
     pub fn interpolate(params: &[f64], points: &[[f64; N]], degree: usize) -> SplineResult<CurveN<N>> {
-        let fit = solidcraft_kernel_services::form_cage::interpolate_curve(params, points, degree)
-            .map_err(|error| SplineError::Invalid(error.to_string()))?;
+        let fit = cad_nurbs::interpolation::curve(params, points, degree).map_err(|error| SplineError::Invalid(error.to_string()))?;
         Ok(CurveN { degree, knots: fit.knots, ctrl: fit.controls })
     }
 

@@ -166,8 +166,24 @@ impl LoopbackKernel {
 }
 
 impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
+    /// The loopback is solidcore behind the held interface: it builds what solidcore builds.
+    fn continuity_levels(&self, by: solidcraft_kernel_api::Construction) -> solidcraft_kernel_api::ContinuityLevels {
+        crate::continuity_order::solidcore_levels(by)
+    }
+
     fn backend(&self) -> solidcraft_kernel_api::BackendId {
         solidcraft_kernel_api::BackendId(NAME)
+    }
+
+    fn primitive(&self, p: &solidcraft_kernel_api::Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.primitive(p))
+    }
+
+    fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: crate::BoolOp) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        let made = crate::backend::Solidcore.boolean(Self::own(a)?, Self::own(b)?, op);
+        Some(made.map(|left| left.map(Self::hold_made)).map_err(BackendError::from))
     }
 
     fn fillet(
@@ -580,7 +596,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         options: &solidcraft_kernel_api::SweepOptions,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
-        Self::held(crate::backend::Solidcore.sweep(plane, region, path, options))
+        Self::held(crate::backend::Solidcore.sweep(plane, region, path, options, solidcraft_kernel_api::ExtrudeSides::AsDrawn))
     }
 
     fn extrude(
@@ -1126,20 +1142,22 @@ mod tests {
         }
     }
 
-    /// Exact face and edge queries of a held body ([`crate::query::Query::of`]) read the loopback's
-    /// own form, as solidcore's: the same faces at a point and the same edge points, with no
-    /// record made.
+    /// Exact face and edge queries of a held body (solidcore's
+    /// [`solidcraft_kernel_api::Queries::query_of`]) read the loopback's own form, as solidcore's:
+    /// the same faces at a point and the same edge points, with no record made.
     #[test]
     fn a_held_body_answers_exact_queries_on_its_own_form_with_no_record() {
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
         let held = hold(Body::from_record_unheld(drilled.record().clone()).unwrap());
-        let (q, solid) = (crate::query::Query::of(&held), crate::query::Query::of(&drilled));
+        use crate::backend::Solidcore;
+        use solidcraft_kernel_api::Queries;
+        let (q, solid) = (Solidcore.query_of(&held), Solidcore.query_of(&drilled));
         for p in [Vec3::new(8.0, 5.0, 10.0), Vec3::new(0.0, 10.0, 15.0), Vec3::new(10.0, 20.0, 30.0)] {
-            assert_eq!(q.faces_at(p, 1e-6), solid.faces_at(p, 1e-6), "at {p:?}");
+            assert_eq!(Solidcore.query_faces_at(&q, p, 1e-6), Solidcore.query_faces_at(&solid, p, 1e-6), "at {p:?}");
         }
         for e in 0..drilled.edge_count() {
-            assert_eq!(q.edge_points(e, 1e-3), solid.edge_points(e, 1e-3), "edge {e}");
+            assert_eq!(Solidcore.query_edge_points(&q, e, 1e-3), Solidcore.query_edge_points(&solid, e, 1e-3), "edge {e}");
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
@@ -1597,6 +1615,51 @@ mod tests {
             assert!(want.face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "{what}: solidcore names every face");
             assert_eq!(got.face_sources(), want.face_sources(), "{what}: solidcore's construction sources");
         }
+    }
+
+    /// With the loopback registered, its booleans carry what solidcore's carry beside the shape,
+    /// from the operands as the model holds them (the loopback runs them on its own forms, which
+    /// know nothing the model set after): the planar roles of certified boxes through a join and
+    /// a cut, and a body cut by a tool apart from it kept whole, its construction sources and all.
+    /// A cut that takes nothing more though its tool meets the body is the kernel's result, to the
+    /// bit, as solidcore's is.
+    #[test]
+    fn a_registered_kernels_booleans_carry_the_operands_roles() {
+        let v = Vec3::new;
+        // The boxes as the router makes them: solidcore's own, and with the loopback registered
+        // the loopback's, adopted (crates/kernel's modelling.rs).
+        let make = |box_solid: &dyn Fn(Vec3, Vec3) -> Body| {
+            let a = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).with_box_certificate(1).unwrap();
+            let b = box_solid(v(10.0, 5.0, 0.0), v(30.0, 15.0, 15.0)).with_box_certificate(2).unwrap();
+            let far = box_solid(v(50.0, 0.0, 0.0), v(60.0, 10.0, 10.0));
+            let flush = box_solid(v(5.0, 5.0, 10.0), v(5.0 + 2.2, 5.0 + 0.6, 10.0 + 0.4)).with_box_certificate(3).unwrap();
+            let joined = crate::boolean(&a, &b, crate::BoolOp::Union).unwrap().unwrap();
+            let cut = crate::boolean(&a, &b, crate::BoolOp::Cut).unwrap().unwrap();
+            let apart = crate::boolean(&a, &far, crate::BoolOp::Cut).unwrap().unwrap();
+            let ribbed = crate::boolean(&a, &flush, crate::BoolOp::Union).unwrap().unwrap();
+            // Cut again by its own tool: nothing more goes, and the kernel's result is the
+            // kernel's (its edges made again), not the body as it was.
+            let again = crate::boolean(&cut, &b, crate::BoolOp::Cut).unwrap().unwrap();
+            [joined, cut, apart, ribbed, again]
+        };
+        let want = make(&|a, b| crate::box_solid(a, b).unwrap());
+        let adopted = |a, b| {
+            use solidcraft_kernel_api::HeldKernel;
+            let p = solidcraft_kernel_api::Primitive::Box { a, b };
+            crate::adopt::primitive(&p, LoopbackKernel.primitive(&p).unwrap().unwrap()).unwrap()
+        };
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || make(&adopted));
+        for (what, got, want) in ["join", "cut", "cut apart", "join flush", "cut again"].into_iter().zip(&got).zip(&want).map(|((w, g), x)| (w, g, x))
+        {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!(got.record(), want.record(), "{what}: solidcore's shape, to the bit");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history");
+            assert_eq!(got.face_sources(), want.face_sources(), "{what}: solidcore's construction sources");
+            assert_eq!(got.regularization_protected, want.regularization_protected, "{what}");
+            assert_eq!(got.split_keep(), want.split_keep(), "{what}");
+        }
+        assert!(want[0].face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the join keeps the boxes' roles");
+        assert!(want[2].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "the body cut by a tool apart keeps its own");
     }
 
     /// With the loopback registered, a revolution (a part turn and a full turn, as drawn and

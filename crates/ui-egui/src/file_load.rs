@@ -1817,7 +1817,7 @@ fn partial_picture(world: &solidcraft_engine::doc::ModelState, stop: &dyn Fn() -
 
 #[cfg(not(target_arch = "wasm32"))]
 fn saved_picture(preview: solidcraft_engine::io::DesignPreview) -> Option<crate::ui_kit::PreviewImage> {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::Mesh;
     use solidcraft_viewport::{Rgb, SceneMesh};
     let mut meshes = Vec::new();
@@ -3412,7 +3412,7 @@ M30
     /// 10 × 20 × 30 mm box (6000 mm³) written as an IGES manifold solid.
     #[test]
     fn cadmpeg_import_preference_reads_step_and_iges_with_cadmpeg_into_records() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         assert!(!crate::prefs::Prefs::default().cadmpeg_import, "off by default");
         let dir = std::env::temp_dir().join(format!("solidcraft-cadmpeg-iges-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3687,7 +3687,7 @@ M30
             wait(&mut h);
             assert_eq!(h.app.session.doc.features.len(), 2, "{:?}", h.app.status);
             let id = h.app.session.active_sketch.unwrap();
-            assert_eq!(h.app.session.model.state().sketch(id).unwrap().plane, solidcore_record::Plane::XY);
+            assert_eq!(h.app.session.model.state().sketch(id).unwrap().plane, cad_values::Plane::XY);
             assert_eq!(h.app.session.doc.sketch(id).unwrap().curves.len(), 2);
             h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
             h.app.fit_view();
@@ -4390,7 +4390,8 @@ M30
         part.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
         part.execute("file.save", &serde_json::json!({"path": path, "cache": false})).unwrap();
         let mut whole = Session::default();
-        whole.execute("doc.open", &serde_json::json!({"path": path})).unwrap();
+        // Not keeping the model it evaluates (`reuse_import`), so the staged open below evaluates too.
+        whole.execute("doc.open", &serde_json::json!({"path": path, "reuse_import": false})).unwrap();
         let names = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
 
         let ctx = crate::fonts::test_context();

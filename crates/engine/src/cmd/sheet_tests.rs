@@ -3043,6 +3043,10 @@ fn a_tongue_that_does_not_lie_clear_in_its_hole_is_refused() {
     // As long as the hole: its tip on the far edge, where it would stay joined.
     let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 66.0 - PI, "angle": 90}));
     assert!(error.contains("a flange on a hole's edge ends on the hole's edge when laid flat"), "{error}");
+    // Far too long (#9961): 150 high, its tip at 24 + π + 150, past the plate's edge (y 100) too,
+    // and its middle past the hole's far edge: refused alike, 84 + π past.
+    let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 150, "angle": 90, "position": "inside"}));
+    assert!(error.contains(&format!("a flange on a hole's edge runs {:.3} mm past the hole's edge when laid flat", 84.0 + PI)), "{error}");
     // A hem, x 82 … 118: from the edge (y 30) π·1.5 of bend and length − 2.5 of leg, inside the
     // hole at 10 and 12.212 past its far edge at 70.
     for (length, fits) in [(10.0, true), (70.0, false)] {
@@ -3762,6 +3766,23 @@ fn bend_notes(s: &mut Session) -> Vec<String> {
         .filter(|entity| matches!(entity.geometry(), DxfShape::Text { .. }) && file.layer(entity.layer()).unwrap().name() == "BEND_NOTES")
         .map(|entity| entity.source_text().unwrap().raw_group1().unwrap().trim().to_string())
         .collect()
+}
+
+#[test]
+fn a_bend_folds_its_note_onto_the_middle_of_the_bend() {
+    // A 90° flange on the base's 100 mm edge along y = 0: its one bend runs from x = 0 to 100, so
+    // the middle of its line is at x = 50, and it lies on the sheet round the bend, the inside
+    // radius (1 mm) or the outside one (1 + 2 mm thick) from the bend's axis. Its note is the
+    // DXF's text.
+    let s = shop_bend(90.0, None);
+    let bends = s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds");
+    assert_eq!(bends.len(), 1, "{bends:?}");
+    let b = &bends[0];
+    assert_eq!(b.info.note(solidcraft_doc::sheet::AngleDisplay::Bend, 1.0, 3), "B1 UP 90° R1");
+    let (on, way) = b.axis;
+    let from_axis = (b.at - on).cross(way).len();
+    assert!((from_axis - 1.0).abs() < 1e-6 || (from_axis - 3.0).abs() < 1e-6, "{from_axis} from the axis: {b:?}");
+    assert!((b.at.x - 50.0).abs() < 1e-6 && way.x.abs() > 1.0 - 1e-9, "{b:?}");
 }
 
 #[test]

@@ -841,6 +841,9 @@ pub(crate) fn sketches_to_parts_item(sketches: Vec<String>) -> Item {
 
 /// The menu of a folder row (Bodies, Sketches, Construction).
 pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -> Vec<Item> {
+    if folder == "annotations" {
+        return crate::model_annotations::folder_items(app, component);
+    }
     if folder == "origin" {
         return vec![Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({"key":format!("{scope}/origin")}))];
     }
@@ -2356,7 +2359,9 @@ fn component_rows_inner(
     }
     if !render {
         features::rows(app, rows, id, &[], d, acts);
-        crate::model_annotations::browser_rows(app, rows, id, d);
+        if let Some(menu) = crate::model_annotations::browser_rows(app, rows, id, d) {
+            acts.menu = Some(menu);
+        }
     }
     if id == 0 && !render {
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
