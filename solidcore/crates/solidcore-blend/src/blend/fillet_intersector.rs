@@ -162,7 +162,7 @@ use crate::surface::surface::p2::{drop_vectors, TsectCurveType};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, EdgeId};
-use skin_bound::{Ball, BallFamily};
+use skin_bound::{Ball, BallFamily, SpanProofs};
 
 const OP_VALUES: &str = "blend::fillet_intersector::FilletIntersector::compute_point_values";
 const OP_DELTA: &str = "blend::fillet_intersector::FilletIntersector::compute_point_values_delta";
@@ -2190,6 +2190,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         let mut round = 0;
         // (#15482) each span's middle section, kept across the rounds
         let mut mid_sections = MidSections::new();
+        // and each span's proved bound, for a span the next round builds the same
+        let mut proved = SpanProofs::new();
         let built = loop {
             k.check_cancelled(OP_FLUSH)?;
             out.deviations.truncate(deviations);
@@ -2223,7 +2225,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 splits,
                 worst,
                 not_finite_at,
-            } = self.skin_splits(solver, k, &pnts, &skins, &mut mid_sections)?;
+            } = self.skin_splits(solver, k, &pnts, &skins, &mut mid_sections, &mut proved)?;
             if splits.is_empty() {
                 break built;
             }
@@ -2389,6 +2391,12 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
     /// same span lands within rounding of the first (the solver carries state between
     /// solves), so the kept section is the first solve's.
     ///
+    /// `proved` holds the bounds [`skin_bound::span_bound`] proved in earlier rounds of the
+    /// same curve, by everything a bound is a function of (the family through the span's
+    /// balls, the skin's pieces over the span and the tolerance, by their bits): a span the
+    /// next round builds with the same skin and the same balls takes its bound from there, the
+    /// same bound to the bit, and only the spans the new stations changed are proved again.
+    ///
     /// # Errors
     ///
     /// [`BlendFailure::StationDidNotConverge`] where the middle section's one solve, from
@@ -2405,6 +2413,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         pnts: &[TsectPnt],
         skins: &[&Surface],
         mid_sections: &mut MidSections,
+        proved: &mut SpanProofs,
     ) -> Result<SkinCheck> {
         let tol = self.base.base.this_approx_tol_3d;
         let (Some(first), Some(last)) = (pnts.first(), pnts.last()) else {
@@ -2686,6 +2695,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                             [domain.min().y, domain.max().y],
                             tol,
                             &binomials,
+                            proved,
                         )?,
                         None => f64::INFINITY,
                     }
@@ -4822,7 +4832,14 @@ mod tests {
         pnts: &[TsectPnt],
         skins: &[&Surface],
     ) -> Result<SkinCheck> {
-        fi.skin_splits(mock, k, pnts, skins, &mut MidSections::new())
+        fi.skin_splits(
+            mock,
+            k,
+            pnts,
+            skins,
+            &mut MidSections::new(),
+            &mut SpanProofs::new(),
+        )
     }
 
     /// A span whose skin was kept is not solved again in the next round (#15482): its

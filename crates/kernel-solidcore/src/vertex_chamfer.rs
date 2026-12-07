@@ -36,7 +36,8 @@ pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> 
         }
         Ok(())
     };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Chamfer.name()) {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one(body, solidcraft_kernel_api::OpKind::Chamfer, |k, h| k.chamfer_vertices(h, vertices, distances)) {
             return made;
