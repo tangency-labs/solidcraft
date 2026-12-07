@@ -363,7 +363,7 @@ pub(crate) fn command_ran(app: &mut SolveApp, result: &Value) -> Result<bool, St
     // shares one session across design tabs (Part of #23624). Asked by a per-tab agent (a command,
     // which it sends during its turn), the part opens once the turn ends.
     let caller_following = crate::agent_chat::active_tool_caller_following(app);
-    let chat_busy = if caller_following { true } else { app.agent_chat.state() == crate::agent_chat::State::Busy };
+    let chat_busy = app.docs.active_tool_caller.following || app.agent_chat.state() == crate::agent_chat::State::Busy;
     if chat_busy && (ask || !app.preferences.agent_shared_session || !caller_following) {
         if ask {
             return Err(tr!("ui.edit_in_place_agent_busy").to_string());
@@ -1032,7 +1032,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
     // shares one session across design tabs (Part of #23624). Asked by a per-tab agent (a command,
     // which it can only send during its turn), the edit finishes once the turn ends.
     let caller_following = crate::agent_chat::active_tool_caller_following(app);
-    let chat_busy = if caller_following { true } else { app.agent_chat.state() == crate::agent_chat::State::Busy };
+    let chat_busy = app.docs.active_tool_caller.following || app.agent_chat.state() == crate::agent_chat::State::Busy;
     if chat_busy && (save || !app.preferences.agent_shared_session || !caller_following) {
         if save {
             return Err(tr!("ui.edit_in_place_agent_busy").to_string());
