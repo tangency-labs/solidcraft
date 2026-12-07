@@ -22,7 +22,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 /// The application's error, kernel-api's, in every build: the stub build's refusals and caught
-/// panics are it too (solidcore's adapter re-exports the same type above).
+/// panics are it too (solidcore's adapter, re-exported below, names the same type).
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::error::{KernelError, Result};
 #[cfg(feature = "solidcore")]
