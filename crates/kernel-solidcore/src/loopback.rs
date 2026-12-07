@@ -1164,7 +1164,7 @@ mod tests {
 
     /// With the loopback registered, surface bodies made from profiles (a line extruded, turned,
     /// swept and lofted) are made by it, held by it, with solidcore's faces and history
-    /// renumbered. (The surface operations on bodies it holds: the router's `surfaces` tests.)
+    /// renumbered. (The surface operations on bodies it holds: the router's `surface_ops` tests.)
     #[test]
     fn a_registered_kernel_makes_the_sheets() {
         // Sheets made from profiles: a line extruded, and turned a quarter and a whole turn.

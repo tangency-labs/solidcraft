@@ -220,7 +220,7 @@ pub fn blend_between(
     adapter::blend_between(a, picks_a, b, picks_b, orders, crown, align, seam, samples, stitch)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "backend-loopback"))]
 mod tests {
     use super::*;
 
@@ -228,7 +228,6 @@ mod tests {
     /// on bodies it holds (faces copied out, taken apart, deleted, turned over, an edge extended,
     /// a hole patched, pieces sewn back) are made by it, held by it, and carry the faces and
     /// history solidcore gives the same operation, renumbered through its topology.
-    #[cfg(feature = "backend-loopback")]
     #[test]
     fn a_registered_kernel_works_the_surfaces_it_holds() {
         use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
@@ -272,7 +271,6 @@ mod tests {
     /// With the loopback registered, a blend between edge chains of two bodies it holds, a cap
     /// closing a rim on a face of another body it holds and a morph from one sheet it holds onto
     /// another are made by it, held by it, with solidcore's faces, history and boundary gap.
-    #[cfg(feature = "backend-loopback")]
     #[test]
     fn a_registered_kernel_blends_caps_on_a_face_and_morphs() {
         use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
@@ -306,7 +304,7 @@ mod tests {
         let opened = remove_faces(&solid, &[top]).unwrap();
         // A 10 x 10 x 2 block morphed from a square sheet on z = 0 onto the same square at z = 5.
         let sheet_at = |z: f64| {
-            use crate::{Loop2, Plane, Region2, Vec2};
+            use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Vec2};
             let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]);
             crate::patch_region(&Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, &Region2 { outer: square, holes: vec![] }).unwrap()
         };

@@ -92,9 +92,9 @@ pub mod sections;
 #[cfg(not(feature = "solidcore"))]
 pub mod stub;
 #[cfg(feature = "solidcore")]
-mod surfaces;
+mod surface_ops;
 #[cfg(feature = "solidcore")]
-pub use surfaces::{
+pub use surface_ops::{
     blend_between, copy_faces, extend, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
 };
 #[cfg(feature = "solidcore")]
