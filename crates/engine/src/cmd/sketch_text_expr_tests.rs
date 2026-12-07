@@ -1,8 +1,8 @@
 //! A sketch text's height, place, angle and spacing can be expressions of the design's parameters: the
 //! text keeps the expression, follows the parameters, and a number typed instead replaces it.
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::LinkSource;

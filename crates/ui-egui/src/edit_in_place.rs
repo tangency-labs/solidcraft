@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::config::RowKey;
 use solidcraft_engine::doc::{Document, Mat, apply_point, mat_inverse, mat_mul};
@@ -415,6 +415,10 @@ fn enter(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool) 
     Ok(())
 }
 
+fn host_save_busy(app: &SolveApp, session: &Session, path: &str) -> bool {
+    crate::save_job::host_pending(app, session.uid) || crate::save_job::host_path_pending(app, path)
+}
+
 fn on_matching_row(doc: &Document, row_id: u64) -> bool {
     doc.configs.active_row().is_some_and(|r| r.id == row_id) && doc.configuration_matches()
 }
@@ -517,7 +521,7 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
         if let Some(cfg) = &configuration {
             validate_target_row(&existing.doc, &part, cfg.row_id, cfg.row_identity, lang)?;
             if !on_matching_row(&existing.doc, cfg.row_id) {
-                if existing.is_dirty() || crate::documents::slot_busy_at(app, &part) {
+                if existing.is_dirty() || crate::documents::slot_busy_at(app, &part) || host_save_busy(app, existing, &part) {
                     return Err(tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&part)));
                 }
                 if existing_restore.is_none() && !existing.doc.configuration_matches() {
@@ -537,7 +541,9 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
                     ));
                 }
             };
-            if !on_matching_row(&existing.doc, restore_id) && (existing.is_dirty() || crate::documents::slot_busy_at(app, &part)) {
+            if !on_matching_row(&existing.doc, restore_id)
+                && (existing.is_dirty() || crate::documents::slot_busy_at(app, &part) || host_save_busy(app, existing, &part))
+            {
                 return Err(tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&part)));
             }
         }
@@ -619,7 +625,7 @@ pub(crate) fn attach(app: &mut SolveApp) {
         if on_matching_row(&app.session.doc, cfg.row_id) {
             context.restore = old_restore;
         } else {
-            if app.session.is_dirty() || working(app) {
+            if app.session.is_dirty() || working(app) || host_save_busy(app, &app.session, &context.part) {
                 let error = tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&context.part));
                 fail_attach(app, &context, old, error);
                 return;
@@ -694,7 +700,7 @@ pub(crate) fn attach(app: &mut SolveApp) {
             }
         };
         if !on_matching_row(&app.session.doc, restore_id) {
-            if app.session.is_dirty() || working(app) {
+            if app.session.is_dirty() || working(app) || host_save_busy(app, &app.session, &context.part) {
                 let error = tr!(lang, "ui.edit_in_place_configuration_dirty_open", name = &file_name(&context.part));
                 fail_attach(app, &context, old, error);
                 return;

@@ -108,6 +108,14 @@ impl DocSlot {
     pub(crate) fn is_busy_for_edit_in_place(&self) -> bool {
         self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.chat_jobs.is_busy()
     }
+
+    fn is_idle_for_background_release(&self) -> bool {
+        self.session.active_sketch.is_none()
+            && self.pending_feature_edit.is_none()
+            && !self.work.is_working()
+            && self.jobs.is_idle()
+            && !self.agent_chat.has_active_turn()
+    }
 }
 
 /// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
@@ -853,7 +861,10 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     };
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
-    let out = swap_in(app, incoming, false);
+    let mut out = swap_in(app, incoming, false);
+    if out.is_idle_for_background_release() && !app.agent_chat.is_busy_on_tab(out.tab) {
+        out.session.release_background_forms();
+    }
     // Showing the tab is seeing what its Assistant finished meanwhile.
     app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
@@ -1082,22 +1093,22 @@ struct ViewMotion {
     chord_press: bool,
     centred_pivot: Option<solidcraft_kernel::api::Vec3>,
     right_drag: bool,
-    orbit_pivot: Option<solidcore_record::Vec3>,
+    orbit_pivot: Option<cad_values::Vec3>,
     orbit_pivot_at: Option<egui::Pos2>,
-    twist_pivot: Option<solidcore_record::Vec3>,
+    twist_pivot: Option<cad_values::Vec3>,
     twist_last: Option<f64>,
     orbit_from: Option<crate::navigation::OrbitFrom>,
     cursor_wrap: Option<egui::Vec2>,
     orbit_free: Option<Camera>,
     spin: bool,
-    spin_pivot: Option<solidcore_record::Vec3>,
+    spin_pivot: Option<cad_values::Vec3>,
     spin_pivot_at: Option<egui::Pos2>,
     wheel_zoom_raw_until_idle: bool,
     trackpad_until_idle: bool,
     trackpad_gesture: bool,
     trackpad_gesture_bracketed: bool,
     trackpad_coast: crate::navigation::TrackpadCoast,
-    device_pivot: Option<solidcore_record::Vec3>,
+    device_pivot: Option<cad_values::Vec3>,
     key_hold: Option<crate::navigation::KeyHold>,
     mouse: Option<egui::Pos2>,
     hover: Option<crate::viewport::Hit>,
@@ -2513,14 +2524,9 @@ pub(crate) fn same_path(a: &str, b: &str) -> bool {
         {
             return a == b;
         }
-        // A deleted file can still select its live editing session. Path equality also
-        // accepts redundant separators and `.` without guessing how symlinks resolve `..`.
-        if let (Ok(a), Ok(b)) = (std::path::absolute(a), std::path::absolute(b)) {
-            return a == b;
-        }
     }
-    // Browser VFS keys are exact strings, independent of the host's path conventions.
-    false
+    // A deleted file can still select its live editing session.
+    solidcraft_engine::io::vfs::same_path_text(a, b)
 }
 
 /// Open `session` in a new tab after the active one, leaving the shown design as it is (a file
@@ -7408,7 +7414,7 @@ mod tests {
 
     #[test]
     fn inspection_snapshots_drop_stale_sampled_geometry_but_keep_requested_settings() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_engine::{CombPick, CombView, IsoPick, SurfaceAnalysis};
         let mut session = Session::default();
         session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
@@ -7482,7 +7488,7 @@ mod tests {
             let path = h.dir.join("closed.sc").to_string_lossy().into_owned();
             h.app.run("file.save_as", json!({"path": path})).unwrap();
             h.settle();
-            let camera = Camera { yaw: 2.3, pitch: 0.25, distance: 150.0, target: solidcore_record::Vec3::new(5.0, -3.0, 8.0), ..h.app.cam };
+            let camera = Camera { yaw: 2.3, pitch: 0.25, distance: 150.0, target: cad_values::Vec3::new(5.0, -3.0, 8.0), ..h.app.cam };
             h.app.cam = camera;
             h.frames(2);
             close(&mut h.app, 0, false);

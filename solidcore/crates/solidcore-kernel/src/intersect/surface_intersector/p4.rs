@@ -96,11 +96,12 @@
 //!   (`SurfaceIntersector::lone_start_on_found_curve`); the shortened span's step
 //!   gets secant corrections until its end is within the tolerance of the curve end
 //!   along the span (the fork's first-order step can stop short of it by far more);
-//!   and when no step gives a point (#26766: the found curve ends at a junction of
-//!   branches, where a stepped point takes another branch's tangent and is refused),
-//!   the span ends at the curve end's foot on the previous point's tangent, with the
-//!   trace's tangent (`end_on_previous_tangent`), where the fork keeps the last point
-//!   past the curve end.
+//!   and where the trace has run onto a singular point (#26766: its last point is one,
+//!   a junction of branches that the found curve ended on, where a stepped point takes
+//!   the tangent of whichever branch rounding names), the span ends at the curve end's
+//!   foot on the previous point's tangent, with the trace's tangent
+//!   (`end_on_previous_tangent`), where the fork steps as elsewhere and keeps the last
+//!   point past the curve end when the step is refused.
 //! - **Empty trace (WR-80).** The trace-back of `FindInteriorCurves`,
 //!   `DoIntersection` (part 5) and `SmAdvSurfaceIntersector::FindInteriorCurves` is one
 //!   method, [`SurfaceIntersector::trace_back`], which traces a curve back the other way
@@ -1777,10 +1778,11 @@ const END_STEP_CORRECTIONS: usize = 4;
 /// fork's tangency-labs/smlib@0ce09f2): when the curve's last span `prev -> last` of a
 /// near-tangent trace has gone past a free end of a found curve
 /// ([`SurfaceIntersector::reaches_found_curve_end`]), the last span is shortened to end
-/// there (the last point dropped when the previous point is already there, or replaced
-/// by a point a shorter step from the previous one, or, when no step gives a point, by
-/// one on the previous point's tangent, [`end_on_previous_tangent`]) and the trace
-/// stops (`true`).
+/// there and the trace stops (`true`). The last point is dropped when the previous point
+/// is already there. Where it is a singular point, the trace has run onto a junction of
+/// branches, and it is replaced by a point on the previous point's tangent
+/// ([`end_on_previous_tangent`]). Elsewhere it is replaced by a point a shorter step from
+/// the previous one.
 fn stop_at_found_curve_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     v: &mut V,
     k: &Kernel,
@@ -1813,9 +1815,14 @@ fn stop_at_found_curve_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             p.crv_pos(),
         )
     };
+    let onto_junction =
+        v.intersector().point(last)?.point_type == IntersectionPointType::Singularity;
     if end_t <= 0.05 && first != Some(prev) {
         // the previous point is already at that curve end
         v.intersector_mut().curve_points.pop();
+    } else if end_t < 0.95 && onto_junction {
+        // a junction of branches: the trace's branch ends there on its own line
+        end_on_previous_tangent(v, k, prev, curve_end, uv_tol)?;
     } else if end_t < 0.95 && prev_uv_deriv_len > EFF_ZERO {
         let last_uv0 = v.intersector().point(last)?.uv_pos(SrfIndex::First);
         let mut short_step = end_t * last_uv0.distance(prev_uv0) / prev_uv_deriv_len;
@@ -1871,24 +1878,22 @@ fn stop_at_found_curve_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             v.intersector_mut().curve_points.pop();
             *v.intersector_mut().point_mut(end)? = good;
             v.intersector_mut().add_point_to_curve(end)?;
-        } else {
-            // no step gave a point: the span ends on the trace's own line
-            end_on_previous_tangent(v, k, prev, curve_end, uv_tol)?;
         }
     }
     Ok(true)
 }
 
 /// Not upstream, not the fork's (#26766): the end of the last span of
-/// [`stop_at_found_curve_end`] when no step from `prev`, the previous point, gave a point.
+/// [`stop_at_found_curve_end`] from `prev`, the previous point, where the trace has run
+/// onto a singular point: a junction of branches, which the found curve ended on.
 ///
-/// A found curve can end at a junction of branches, where the surfaces are tangent. A
-/// point there takes the values of whichever branch rounding names: stepped onto it, the
+/// The surfaces are tangent at a junction, and a point there takes the values of
+/// whichever branch rounding names. Stepped onto it as onto any other curve end, the
 /// trace of a crossing branch got a point of the tangent branch, its tangent 60 degrees
-/// from the trace's, which the span test refuses. No step being good, the overshooting
-/// last point stayed. It is a singular point, solved to ten times the tolerance, and lay
-/// 1.4e-6 beside the trace's line at the end of a span of 1.5e-5: an S-bend with a radius
-/// of curvature of 2.5e-5, which the validity check refuses as a cusp.
+/// from the trace's, which the span test refuses, and the overshooting last point stayed.
+/// That point is an estimate of the singular point, solved to ten times the tolerance,
+/// and lay 1.4e-6 beside the trace's line at the end of a span of 1.5e-5: an S-bend with
+/// a radius of curvature of 2.5e-5, which the validity check refuses as a cusp.
 ///
 /// The last point is replaced by the point at the foot of `curve_end` on the previous
 /// point's tangent, where the first-order step aims, as a point of the branch the trace is
@@ -2935,13 +2940,16 @@ mod tests {
 
     /// #26766: two planes half a degree apart meet in the line `(x, 0.5, 0)`. A trace along
     /// it from `x = 0.1` has stepped from `x = 0.5` to `x = 0.7`, past the end
-    /// `(0.6, 0.5, 0)` of a found curve, a junction where no shorter step gives a good
-    /// point and a point's values name another branch. The trace ends at the foot of that
+    /// `(0.6, 0.5, 0)` of a found curve, where no shorter step gives a good point and a
+    /// point's values name another branch. While the trace's last point is an ordinary one
+    /// the stop rule steps, as the fork does, and the last point stays. Where it is a
+    /// singular point the trace has run onto a junction: it ends at the foot of the found
     /// end on its own line, `x = 0.6`, with its own tangent, as a singular point; the
-    /// overshooting point used to stay, and the trace ended at `x = 0.7`. With that end
-    /// not ahead of the previous point along the line, the curve points stay as they are.
+    /// overshooting point used to stay there too, and the trace ended at `x = 0.7`. With
+    /// that end not ahead of the previous point along the line, the curve points stay as
+    /// they are.
     #[test]
-    fn a_trace_past_a_found_curve_end_ends_on_its_own_line_when_no_step_does() {
+    fn a_trace_onto_a_junction_past_a_found_curve_end_ends_on_its_own_line() {
         let k = &Kernel::default();
         let (sin, cos) = crate::math::det::sin_cos(0.5_f64.to_radians());
         let a = plane([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
@@ -2989,6 +2997,12 @@ mod tests {
         assert_eq!(v.si.curve_points, ids);
 
         let found = [line([0.6, 0.9, 0.0], [0.6, 0.5, 0.0])];
+        // an ordinary last point: the stop rule steps, and no step gives a point here
+        assert!(stop_at_found_curve_end(&mut v, k, start, last, &found, uv_tol).unwrap());
+        assert_eq!(v.si.curve_points, ids);
+
+        // a singular last point: the trace has run onto a junction
+        v.si.point_mut(last).unwrap().point_type = IntersectionPointType::Singularity;
         assert!(stop_at_found_curve_end(&mut v, k, start, last, &found, uv_tol).unwrap());
         let points = v.si.curve_points.clone();
         assert_eq!(points.len(), 3);

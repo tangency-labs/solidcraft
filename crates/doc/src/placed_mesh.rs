@@ -3,7 +3,7 @@
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::tess::TessPlan;
 use solidcraft_kernel::{self as kernel, Body};
@@ -100,6 +100,16 @@ impl PlacedMesh {
         Arc::as_ptr(&self.mesh) as usize
     }
 
+    /// The definition's display cells, whose address is [`PlacedMesh::definition_id`].
+    pub(super) fn definition_cell(&self) -> Arc<OnceLock<Arc<Mesh>>> {
+        self.mesh.clone()
+    }
+
+    /// The definition's body, in the definition's place.
+    pub(super) fn body(&self) -> &Body {
+        &self.body
+    }
+
     /// Where this placement puts the definition.
     pub(super) fn transform(&self) -> &crate::Mat {
         &self.transform
@@ -145,7 +155,7 @@ impl PlacedMesh {
     }
 
     /// `source` (in the definition's place) moved by this placement.
-    fn moved(&self, source: &Mesh) -> Mesh {
+    pub(super) fn moved(&self, source: &Mesh) -> Mesh {
         Mesh {
             positions: source.positions.iter().map(|p| crate::apply_point(&self.transform, *p)).collect(),
             normals: source.normals.iter().map(|n| crate::apply_vector(&self.transform, *n)).collect(),
@@ -192,6 +202,7 @@ impl ModelBody {
             self.mesh = old.mesh.clone();
             self.plan = old.plan.clone();
             self.plan_mesh = old.plan_mesh.clone();
+            self.held_plan = old.held_plan.clone();
             self.opposite_hand = old.opposite_hand.clone();
         }
     }
@@ -405,7 +416,7 @@ fn proper_rigid(m: &crate::Mat) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use solidcore_record::{Plane, Vec2};
+    use cad_values::{Plane, Vec2};
 
     use super::*;
     use solidcraft_geom::tess::EvaluateMesh as _;
@@ -480,7 +491,7 @@ mod tests {
     /// when it was set up, its record (a solidcore box's) only if asked.
     #[derive(Debug)]
     struct HeldBox {
-        record: solidcore_record::brep::Brep,
+        record: solidcraft_kernel::api::record::brep::Brep,
         mesh: kernel::api::HeldMesh,
         bounds: [[f64; 3]; 2],
         counts: (usize, usize),

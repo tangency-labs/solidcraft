@@ -946,7 +946,7 @@ fn linked_design_properties_update_density_without_geometry_and_keep_edited_card
 
 #[test]
 fn linked_design_properties_keep_opaque_pbr_and_face_color_after_reload() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::appearance::{FaceLook, Look};
     let dir = folder("properties-optics");
     let file = dir.join("source.solidcraft");
@@ -989,7 +989,7 @@ fn linked_design_properties_keep_opaque_pbr_and_face_color_after_reload() {
 
 #[test]
 fn linked_face_overrides_update_independently_and_preserve_local_edits_and_removals() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::appearance::{FaceLook, Look};
     let dir = folder("properties-faces");
     let file = dir.join("source.solidcraft");
@@ -1084,7 +1084,7 @@ fn linked_face_removal_without_a_body_look_does_not_reveal_baked_source_paint() 
     part.doc_mut().appearances.bodies.clear();
     part.doc_mut().appearances.faces.push(FaceLook {
         body: "Cube".into(),
-        point: solidcore_record::Vec3::new(5.0, 5.0, 10.0),
+        point: cad_values::Vec3::new(5.0, 5.0, 10.0),
         look: Look::custom([190, 20, 30], 0.65),
         name: None,
         strict_name: false,
@@ -1222,7 +1222,7 @@ fn unchanged_linked_face_overrides_do_not_reorder_assignments_or_report_updates(
     let mut part = properties_part(&file, "Steel", None, [12, 34, 56]);
     part.doc_mut().appearances.faces.push(FaceLook {
         body: "Cube".into(),
-        point: solidcore_record::Vec3::new(5.0, 5.0, 10.0),
+        point: cad_values::Vec3::new(5.0, 5.0, 10.0),
         look: Look::custom([190, 20, 30], 0.65),
         name: None,
         strict_name: false,
@@ -1544,8 +1544,7 @@ fn relink_keeps_joint_definitions_and_reports_solver_diagnostics() {
     // A deliberately lost named face exercises the ordinary solver diagnostics, without
     // requiring relink to guess which face of a different design was intended.
     let joint = s.doc_mut().assembly.joints.first_mut().unwrap();
-    joint.b.snap =
-        solidcraft_doc::joints::Snap::FaceCenter { pick: solidcore_record::Vec3::ZERO, face: Some("no-such-linked-face".to_string()), x: None };
+    joint.b.snap = solidcraft_doc::joints::Snap::FaceCenter { pick: cad_values::Vec3::ZERO, face: Some("no-such-linked-face".to_string()), x: None };
     s.refresh();
     let result = run(&mut s, "component.relink", json!({"component": component, "path": replacement}));
     assert!(result["joint_errors"].as_array().unwrap().iter().any(|e| e["name"] == "Seat"));
@@ -2124,7 +2123,7 @@ fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
         run(&mut source, "config.row", json!({"name": "Victim", "values": {"L": "35 mm"}}));
         let row = source.doc.configs.rows.iter().find(|r| r.name == "Victim").unwrap().id;
         if legacy {
-            source.doc_mut().configs.row_identities.remove(&row);
+            std::sync::Arc::make_mut(&mut source.doc_mut().configs.row_identities).remove(&row);
         }
         run(&mut source, "file.save", json!({"path": file}));
         let mut s = Session::default();
@@ -3239,7 +3238,7 @@ fn a_save_without_linked_bodies_keeps_a_mesh_inserted_in_a_linked_component() {
 fn step_board(path: &Path, second: f64) {
     use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
     let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
-    let pin = box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(2.0, 2.0, 10.0)).unwrap();
+    let pin = box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 10.0)).unwrap();
     let products = vec![
         ExportProduct { name: "Board".into(), bodies: Vec::new(), children: vec![(1, at(0.0), "U1".into()), (1, at(second), "U2".into())] },
         ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() },
@@ -3648,7 +3647,7 @@ fn between_faces_midplane_origin_survives_component_relink() {
 
     let pin_mid = |s: &Session| {
         let t = solidcraft_doc::joints::occurrence_world(&s.doc, pin_occ);
-        solidcraft_doc::apply_point(&t, solidcore_record::Vec3::new(0.0, 0.0, 8.0))
+        solidcraft_doc::apply_point(&t, cad_values::Vec3::new(0.0, 0.0, 8.0))
     };
     let before = pin_mid(&asm);
     assert!((before.x - 16.0).abs() < 1e-6 && (before.y - 20.0).abs() < 1e-6 && (before.z - 15.0).abs() < 1e-6, "{before:?}");

@@ -2,9 +2,9 @@
 //! The HDR decoder retains source primaries: admission below makes interpretation explicit.
 use super::{HdrDecodeTask, HdrSource, HdrTaskPoll};
 use crate::job::{CancelToken, ErrorCode, JobError, Result};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcraft_kernel_api::record::Vec3;
 use std::{
     collections::VecDeque,
     f64::consts::{PI, TAU},

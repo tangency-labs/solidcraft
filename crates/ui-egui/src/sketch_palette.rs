@@ -379,15 +379,62 @@ fn active_feature(app: &SolveApp) -> Option<(&'static crate::sketch_families::Fa
 /// The tool whose degree the Feature Options' Degree row sets (#12323).
 const SPLINE_WITH_DEGREE: &str = "sketch.spline.control_point";
 
+/// The tool whose palette shows a Continuity row: `sketch.blend_curve`'s `continuity`.
+const BLEND_CURVE: &str = "sketch.blend_curve";
+
+/// The levels a sketch blend curve offers: what the active kernel builds for one
+/// (`Construction::BlendCurve`), Tangent (G1) to Smooth curvature change (G4) in solidcore.
+pub(crate) fn blend_curve_levels() -> crate::ui_kit::continuity::Levels {
+    use solidcraft_engine::kernel::{Builds as _, Construction};
+    crate::dialogs_surface::levels(&Construction::BlendCurve.offered())
+}
+
 /// A Degree row's text as a degree: a whole number from 1 to 9, else none.
 fn degree_of(text: &str) -> Option<u8> {
-    text.trim().parse::<u8>().ok().filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+    text.trim().parse::<u8>().ok().filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
 }
 
 /// The degree Control Point Spline starts at (#12323): the palette's Degree row, or the last
 /// degree it held while it holds text that is no degree from 1 to 9.
 pub fn spline_degree(app: &SolveApp) -> u8 {
     degree_of(&app.ui.spline_degree).unwrap_or(app.ui.spline_degree_last)
+}
+
+/// The Dimension tool's row while it places a linear dimension (#26398): the kit's dropdown row,
+/// as the palette's other mode choices (When opening an existing sketch), so every choice shows
+/// its whole name. Returns the orientation picked, if any, and where the row and its open list
+/// are, so picking from them keeps the dimension's value box open.
+fn dimension_orientation_row(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    current: crate::dim_view::DimensionOrientation,
+) -> (Option<crate::dim_view::DimensionOrientation>, egui::Rect) {
+    use crate::dim_view::DimensionOrientation;
+    let options = DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
+    let mut selected = DimensionOrientation::ALL.iter().position(|choice| *choice == current).unwrap_or(0);
+    let mut chosen = None;
+    let label = app.tr_by_id("sketch.dimension_orientation");
+    let tip = app.tr_by_id("sketch.dimension_orientation_tip");
+    let row = crate::ui_kit::with_row_label_tooltip(ui, tip, |ui| {
+        ui.scope(|ui| {
+            crate::ui_kit::row(ui, label, |ui| {
+                let response = crate::ui_kit::dropdown(ui, "dimension_orientation", &mut selected, &options).backing_on_hover_text(tip);
+                crate::scenario::publish_target("sketch_palette:dim_orientation", response.rect);
+                if response.changed() {
+                    chosen = DimensionOrientation::ALL.get(selected).copied();
+                }
+            });
+        })
+        .response
+    });
+    let mut area = row.rect;
+    for (option, name) in options.iter().zip(["auto", "aligned", "horizontal", "vertical"]) {
+        if let Some(rect) = crate::scenario::rect_of(&format!("dialog:{label}:{option}")) {
+            crate::scenario::publish_target(&format!("sketch_palette:dim_orientation:{name}"), rect);
+            area = area.union(rect);
+        }
+    }
+    (chosen, area)
 }
 
 fn section_alias(name: &str, title: &str) {
@@ -558,6 +605,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // plane gets a construction rectangle in it to follow. A tool's mode, so it is here and not
     // in Preferences; it is kept for the next time either tool runs.
     let image_tool = image_tool(app);
+    // Blend Curve's Continuity row: the shared continuity picker, its level kept for the next
+    // blend curve. The panel only reads `app`, so it edits a copy.
+    let blend_curve = app.tool.as_ref().is_some_and(|t| t.cmd == BLEND_CURVE);
+    let mut blend_level = app.ui.blend_curve_continuity;
     let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
     let mut chosen_dim_orientation = None;
     let framing = app.preferences.frame_images_in_sketch;
@@ -647,7 +698,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if current == SPLINE_WITH_DEGREE {
                     let label = tr!("ui.spline_degree");
                     let eval = |text: &str| degree_of(text).map(f64::from);
-                    let limits = crate::ui_kit::Count { min: 1, max: i64::from(solidcore_record::MAX_BEZIER_DEGREE as u8), eval: &eval };
+                    let limits = crate::ui_kit::Count { min: 1, max: i64::from(cad_values::MAX_BEZIER_DEGREE as u8), eval: &eval };
                     crate::ui_kit::with_row_label_tooltip(ui, tr!("ui.spline_degree_tip"), |ui| {
                         crate::ui_kit::count_row(ui, label, &mut degree_text, &limits)
                     });
@@ -671,41 +722,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             frame_image = frame_mode_row(ui, framing);
             ui.add_space(t.space_6);
         }
-        if let Some(current_orientation) = dim_orientation {
-            let section = crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
-                let options = crate::dim_view::DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
-                let mut selected = crate::dim_view::DimensionOrientation::ALL.iter().position(|choice| *choice == current_orientation).unwrap_or(0);
-                let label = app.tr_by_id("sketch.dimension_orientation");
-                let row = crate::ui_kit::with_row_label_tooltip(ui, app.tr_by_id("sketch.dimension_orientation_tip"), |ui| {
-                    ui.scope(|ui| {
-                        crate::ui_kit::row(ui, label, |ui| {
-                            let segments = crate::ui_kit::Segments {
-                                targets: &[
-                                    "sketch_palette:dim_orientation:auto",
-                                    "sketch_palette:dim_orientation:aligned",
-                                    "sketch_palette:dim_orientation:horizontal",
-                                    "sketch_palette:dim_orientation:vertical",
-                                ],
-                                small: true,
-                                compact: true,
-                                ..Default::default()
-                            };
-                            if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
-                                chosen_dim_orientation = crate::dim_view::DimensionOrientation::ALL.get(selected).copied();
-                            }
-                        });
-                    })
-                    .response
-                });
-                crate::dim_view::set_palette_orientation_rect(Some(row.rect));
+        if blend_curve {
+            crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                crate::ui_kit::continuity::row_ui(ui, "Continuity", "blend_curve_continuity", &mut blend_level, blend_curve_levels());
             });
-            if section.is_none() {
-                crate::dim_view::set_palette_orientation_rect(None);
-            }
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
-        } else {
-            crate::dim_view::set_palette_orientation_rect(None);
         }
         crate::ui_kit::row(ui, "Line Type", |ui| {
             // Normal, Construction, Centerline and the Infinite line, as icons. With a
@@ -739,6 +761,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 );
             }
         }
+        // The Dimension tool's orientation (#26398), after the Line Type and display rows rather
+        // than first: Auto, where the pointer decides, is what most dimensions want.
+        let orientation_row = dim_orientation.map(|current| dimension_orientation_row(&*app, ui, current));
+        if let Some((choice, _)) = orientation_row {
+            chosen_dim_orientation = choice;
+        }
+        crate::dim_view::set_palette_orientation_rect(orientation_row.map(|(_, area)| area));
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
         crate::ui_kit::section(ui, "more", more, false, |ui| {
@@ -880,6 +909,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if listed_clicked {
         app.preferences.shortcut_starts_listed_tool = !listed;
     }
+    app.ui.blend_curve_continuity = blend_level;
     if degree_text != app.ui.spline_degree {
         // Text that is no degree yet (an emptied row, 12) keeps the last degree the tool had.
         if let Some(degree) = degree_of(&degree_text) {
@@ -1541,6 +1571,48 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Blend Curve's Feature Options has the shared continuity picker, Tangent (G1) to Smooth
+    /// curvature change (G4), Tangent by default and not sent; the level chosen there is the
+    /// curve's `continuity` and stays for the next blend curve.
+    #[test]
+    fn blend_curve_draws_at_the_continuity_in_feature_options() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[60,0]],"ids":["base"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,30],[60,30]],"ids":["keep"]})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+        h.app.start("sketch.line");
+        h.settle();
+        assert!(h.widget("Continuity").is_none(), "only Blend Curve has a Continuity row");
+        h.app.start("sketch.blend_curve");
+        h.settle();
+        assert!(h.widget("Continuity").is_some(), "Feature Options has a Continuity row");
+        assert_eq!(h.app.ui.blend_curve_continuity, 1, "Tangent (G1), the command's default");
+        assert_eq!(blend_curve_levels().labels().first(), Some(&"Tangent (G1)"), "solidcore's levels, the default kernel");
+        assert_eq!(blend_curve_levels().labels().last(), Some(&"Smooth curvature change (G4)"));
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature change (G3)"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.ui.blend_curve_continuity, 3);
+        let sid = h.app.session.active_sketch.unwrap();
+        let before = h.app.session.model.state().sketch(sid).unwrap().sketch.curves.len();
+        for at in [[60, 0, 0], [60, 30, 0]] {
+            h.step(&json!({"move":{"world":at}})).unwrap();
+            h.step(&json!({"click":{"world":at}})).unwrap();
+        }
+        let state = h.app.session.model.state();
+        let curves = &state.sketch(sid).unwrap().sketch.curves;
+        assert_eq!(curves.len(), before + 1, "{:?}", h.app.status);
+        // A G3 blend is the degree 7 Bezier (G1 the cubic).
+        let degree = curves.iter().find_map(|c| match &c.kind {
+            solidcraft_engine::sketch::CurveKind::Spline { degree, .. } => Some(*degree),
+            _ => None,
+        });
+        assert_eq!(degree, Some(7), "{curves:?}");
+        assert_eq!(h.app.ui.blend_curve_continuity, 3, "kept for the next blend curve");
     }
 
     /// #12323: while Control Point Spline runs, Feature Options has a Degree row. The tool draws
