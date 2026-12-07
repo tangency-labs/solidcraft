@@ -374,7 +374,7 @@ pub(super) mod tests {
         assert_eq!(params(outlines, sheet), json!({"format": "pdf", "text": "outlines"}), "the old outline text, asked for");
         assert_eq!(params(ExportForm { format: 1, ..outlines }, sheet), json!({"format": "svg", "sheet": id}), "text is for pdf");
         // The provenance stamp: the command's default unless chosen, and never for DXF.
-        let pdf = ExportForm { format: 0, all_sheets: true, text_outlines: false, stamp: None };
+        let pdf = ExportForm { format: 0, all_sheets: true, text_outlines: false, black_lines: false, stamp: None };
         assert!(pdf.stamped() && !ExportForm { format: 1, ..pdf }.stamped() && !ExportForm { format: 3, stamp: Some(true), ..pdf }.stamped());
         assert_eq!(params(ExportForm { stamp: Some(false), ..pdf }, sheet), json!({"format": "pdf", "stamp": false}));
         assert_eq!(params(ExportForm { format: 1, stamp: Some(true), ..pdf }, sheet), json!({"format": "svg", "sheet": id, "stamp": true}));
