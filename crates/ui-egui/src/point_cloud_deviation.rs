@@ -498,7 +498,7 @@ fn nearest(c: &PointCloud, report: &Report, kept: &[bool], proj: &Proj, pointer:
         c.world_point(index).and_then(|p| proj.to_screen(p)).map(|at| ((index, k), at))
     });
     // The same nearest-within-reach rule as the sketch glyphs' hover and click.
-    crate::sketch_tools::nearest_glyph(shown, pointer, PROBE_RADIUS).map(|((index, k), at)| (index, k, at))
+    crate::selection::nearest_glyph(shown, pointer, PROBE_RADIUS).map(|((index, k), at)| (index, k, at))
 }
 
 #[cfg(test)]
