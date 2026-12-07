@@ -2661,19 +2661,74 @@ type Group = (Vec<u64>, BTreeSet<u64>, BTreeSet<(u64, usize)>);
 /// sides; loops that share a value (of a joint, or one feeding them through links) are solved
 /// together.
 fn loop_groups(tree: &Tree, closing: &[u64], asm: &Assembly, linked: &BTreeSet<(u64, usize)>) -> Vec<Group> {
-    let mut groups: Vec<Group> = Vec::new();
-    for id in closing {
-        let Some((mut around, mut touches)) = one_loop(tree, *id, asm, linked) else { continue };
-        let mut members = vec![*id];
-        groups.retain(|(c, a, t)| {
-            if t.is_disjoint(&touches) {
-                return true;
+    group_loops(closing.iter().filter_map(|id| one_loop(tree, *id, asm, linked).map(|(around, touches)| (*id, around, touches))).collect())
+}
+
+/// Group loops (closing joint, joints around, values touched) taken in order: each one joins every
+/// earlier group it shares a value with. A group lists its newest loop's closing joint, then those
+/// of the groups that loop joined, oldest first; the groups come in the order of their newest
+/// loop. The newest loop stands for its group: each value leads to the first loop that touched it
+/// and each loop to a later one of its group, so a loop finds the groups it shares a value with
+/// without testing every group, and each loop's sets join its group's once, at the end (#27953).
+fn group_loops(mut loops: Vec<(u64, BTreeSet<u64>, BTreeSet<(u64, usize)>)>) -> Vec<Group> {
+    /// The newest loop of `k`'s group, pointing each loop on the way two steps further.
+    fn newest(up: &mut [usize], mut k: usize) -> usize {
+        while let Some(&next) = up.get(k).filter(|&&next| next != k) {
+            let skip = up.get(next).copied().unwrap_or(next);
+            if let Some(slot) = up.get_mut(k) {
+                *slot = skip;
             }
-            members.extend(c.iter().copied());
-            around.extend(a.iter().copied());
-            touches.extend(t.iter().copied());
-            false
-        });
+            k = skip;
+        }
+        k
+    }
+    // Each loop's later loop of its group (itself when it is the newest), the newest loops of the
+    // groups each loop joined (oldest first), and the first loop to touch each value.
+    let mut up: Vec<usize> = (0..loops.len()).collect();
+    let mut joined: Vec<Vec<usize>> = vec![Vec::new(); loops.len()];
+    let mut first: HashMap<(u64, usize), usize> = HashMap::new();
+    for (k, (_, _, touches)) in loops.iter().enumerate() {
+        let mut heads = BTreeSet::new();
+        for v in touches {
+            #[cfg(test)]
+            loop_groups_tests::PROBES.with(|n| n.set(n.get() + 1));
+            match first.entry(*v) {
+                std::collections::hash_map::Entry::Occupied(m) => {
+                    heads.insert(newest(&mut up, *m.get()));
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(k);
+                }
+            }
+        }
+        for h in &heads {
+            if let Some(slot) = up.get_mut(*h) {
+                *slot = k;
+            }
+        }
+        if let Some(slot) = joined.get_mut(k) {
+            *slot = heads.into_iter().collect();
+        }
+    }
+    // Each group from its newest loop down through the groups each loop joined.
+    let mut groups = Vec::new();
+    for k in 0..loops.len() {
+        if up.get(k) != Some(&k) {
+            continue;
+        }
+        let (mut members, mut around, mut touches) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+        let mut stack = vec![k];
+        while let Some(m) = stack.pop() {
+            let Some((id, a, t)) = loops.get_mut(m) else { continue };
+            #[cfg(test)]
+            loop_groups_tests::COPIES.with(|n| n.set(n.get() + 1 + a.len() + t.len()));
+            members.push(*id);
+            around.append(a);
+            touches.append(t);
+            if let Some(next) = joined.get(m) {
+                stack.extend(next.iter().rev());
+            }
+        }
         groups.push((members, around, touches));
     }
     groups
@@ -4573,6 +4628,10 @@ mod rigid_pairs;
 #[cfg(test)]
 #[path = "joints_params_tests.rs"]
 mod params_tests;
+
+#[cfg(test)]
+#[path = "joints_loop_groups_tests.rs"]
+mod loop_groups_tests;
 
 /// The rest angle that turns B least as joint `j` is made, as B sits now: `j`'s own angle within
 /// a half turn, or that half turn more, about the joint's z. Origins whose x is chosen for them
