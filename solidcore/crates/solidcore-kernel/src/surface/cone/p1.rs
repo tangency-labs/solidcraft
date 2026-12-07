@@ -1966,7 +1966,8 @@ impl Cone {
     /// Not upstream (#27195): [`Self::step_inversion`]'s parameters and location for a
     /// point the caller built on this surface, without the test that it lies on it
     /// ([`SurfOfRevolution::step_parameters_built_on`], the point mirrored through the
-    /// apex and back as there); `None` unless the generator is a planar line.
+    /// apex and back as there); `None` unless the generator is a planar line, and the
+    /// caller then uses the tested inversion ([`Self::step_inversion`]).
     ///
     /// # Errors
     ///

@@ -575,8 +575,9 @@ impl SurfOfRevolution {
 
     /// Not upstream (#27195): [`Self::step_inversion_with_outputs`]'s parameters, location
     /// and sweep test for a point the caller built on this surface, without the test
-    /// that it lies on the surface; `None` unless the generator is a planar line. The
-    /// point is turned onto both half planes of the start plane
+    /// that it lies on the surface; `None` unless the generator is a planar line (the
+    /// caller then uses the tested inversion). The point is turned onto both half
+    /// planes of the start plane
     /// ([`Self::start_plane_sides`]) and the line's closed-form inversion
     /// ([`Curve::step_inversion`]) gives its parameter on each; the half plane whose foot
     /// is nearer the turned point is taken (the +X one on a tie, as upstream's order).
