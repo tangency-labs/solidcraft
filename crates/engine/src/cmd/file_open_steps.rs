@@ -71,7 +71,7 @@ impl OpenSteps {
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
         let signed = file.signed;
-        let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed);
+        let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed || !super::reuse_kept(p)?);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
         let checked = OpenChecks {

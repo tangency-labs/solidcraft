@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
             "structure?: bool with `split_to_files` (default true: each linked assembly keeps its components, as component.insert_design with structure; false: each linked assembly is one component holding all its bodies); refused without `split_to_files`); ",
-            "reuse_import?: bool (STEP/IGES: reuse an unchanged import from the local saved-model cache, default true; false recomputes without reading or writing the cache; → import_reused: bool, content_sha256: exact source digest); ",
+            "reuse_import?: bool (STEP/IGES: reuse an unchanged import from the local saved-model cache, default true; false recomputes without reading or writing the cache; → import_reused: bool, content_sha256: exact source digest. A design whose file keeps no model this build takes: false rebuilds it without reading or writing the model this build kept for it); ",
             "history?: features|solids for a FreeCAD file (see file.insert_step); ",
             "reader?: solidcraft|cadmpeg for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
             "body_index?: zero-based body occurrence of a .step/.stp file, in the reader's order (SolidCraft reader only; see file.insert_step); ",
@@ -2497,7 +2497,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
-    let kept = OpenedEvaluation::find(path, &doc, file.model.is_some() || file.signed);
+    let kept = OpenedEvaluation::find(path, &doc, file.model.is_some() || file.signed || !reuse_kept(p)?);
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2521,6 +2521,16 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         kept.keep(&opened);
     }
     opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref())
+}
+
+/// `doc.open`'s `reuse_import` for a design: false neither takes nor keeps the model this build
+/// kept for it ([`OpenedEvaluation`]).
+pub(super) fn reuse_kept(p: &Value) -> Result<bool> {
+    match p.get("reuse_import") {
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::Bool(reuse)) => Ok(*reuse),
+        _ => Err(bad("doc.open", "`reuse_import` must be a boolean")),
+    }
 }
 
 /// The model this build evaluated for a design whose file keeps none it can take (another
@@ -2552,9 +2562,10 @@ impl OpenedEvaluation {
     }
 
     /// Keep the model of `opened` when it was evaluated here (it took no kept model), on a thread
-    /// of its own once its imports' checks end: the open does not wait for it.
+    /// of its own once its imports' checks end: the open does not wait for it. Not one whose
+    /// evaluation was cancelled: it may have been cut short.
     pub(super) fn keep(self, opened: &Session) {
-        if self.model.is_some() {
+        if self.model.is_some() || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
             return;
         }
         let Some((saved, pending)) = saved_geometry_now(opened, &opened.doc) else { return };
@@ -7311,11 +7322,11 @@ Shape { geometry Box { size 2 2 2 } }",
             opened
         };
         let first = open(&path);
-        assert!(first.model.last_recomputed > 0, "the first open rebuilds the design");
+        assert!(first.model.recomputed > 0, "the first open rebuilds the design");
         assert!(!first.is_dirty(), "rebuilding it changes nothing in the design");
         for _ in 0..2 {
             let again = open(&path);
-            assert_eq!(again.model.last_recomputed, 0, "a reopen takes the kept model and evaluates nothing");
+            assert_eq!(again.model.recomputed, 0, "a reopen takes the kept model and evaluates nothing");
             assert!(!again.is_dirty());
             assert_eq!(volumes(&again), volumes(&first));
         }
@@ -7325,8 +7336,12 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(steps.take_provisional().is_none(), "nor is a stale model shown meanwhile");
         let mut stepped = Session::default();
         steps.finish(&mut stepped).unwrap();
-        assert_eq!(stepped.model.last_recomputed, 0);
+        assert_eq!(stepped.model.recomputed, 0);
         assert_eq!(volumes(&stepped), volumes(&first));
+        // Asked not to reuse it, the open rebuilds the design.
+        let mut fresh = Session::default();
+        fresh.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        assert!(fresh.model.recomputed > 0);
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "the design file is never written");
         // The same file name with another design in it is rebuilt.
         let mut other = Session::default();
@@ -7334,7 +7349,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let saved = other.model.saved(&other.doc).unwrap();
         let path = with_stale_model(dir.path(), "older-build.sc", &other.doc, &saved);
         let changed = open(&path);
-        assert!(changed.model.last_recomputed > 0, "another design is rebuilt");
+        assert!(changed.model.recomputed > 0, "another design is rebuilt");
         assert_eq!(volumes(&changed).len(), 1);
     }
 
@@ -8687,7 +8702,8 @@ Shape { geometry Box { size 2 2 2 } }",
         let progress = Arc::new(Progress::default());
         progress.cancel();
         let mut stopped = Session::default();
-        watch(progress, || stopped.execute("doc.open", &json!({"path":path}))).unwrap();
+        // Not from the model the first open kept: that one is not rebuilt at all.
+        watch(progress, || stopped.execute("doc.open", &json!({"path":path, "reuse_import": false}))).unwrap();
         assert!(stopped.model.results.iter().all(|r| r.skipped), "no feature was rebuilt after Cancel");
         assert!(stopped.world_state().unwrap().bodies.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
@@ -8714,10 +8730,12 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("file.save", &json!({"path": path, "cache": false})).unwrap();
 
         let mut whole = Session::default();
-        let opened = whole.execute("doc.open", &json!({"path": path, "read_only": true})).unwrap();
+        // Neither takes the model the other kept (`reuse_import`): both evaluate the design.
+        let opened = whole.execute("doc.open", &json!({"path": path, "read_only": true, "reuse_import": false})).unwrap();
 
-        let mut steps =
-            OpenSteps::start(&json!({"path": path, "read_only": true}), Default::default()).unwrap().expect("a design is opened in steps");
+        let mut steps = OpenSteps::start(&json!({"path": path, "read_only": true, "reuse_import": false}), Default::default())
+            .unwrap()
+            .expect("a design is opened in steps");
         assert_eq!(steps.path(), path);
         assert_eq!(steps.progress(), (0, features - 1), "the saved marker is where evaluation stops");
         let mut imports = 0;
