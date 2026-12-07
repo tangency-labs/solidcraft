@@ -618,42 +618,49 @@ mod tests {
     }
 
     /// A wave in step with the samples is zero at a quarter, a half and three quarters of every
-    /// span, and was drawn as a flat line 1 mm off it at 9 points (#10404). Now each is drawn
-    /// following its wave, measured densely within twice its tolerance, or refused. Near-miss
+    /// span, and was drawn as a flat line through its zeros at 9 points, its whole height off it
+    /// (#10404). Now each is drawn following its wave, measured densely within twice its
+    /// tolerance, or refused as too fine for it; the coarser three are drawn. Angles are in
+    /// degrees (#19630): `64 * 180 * x` is the issue's `64 * pi * x` in radians. Near-miss
     /// frequencies keep the moving spot from being tuned to the issue's.
     #[test]
     fn a_wave_in_step_with_the_samples_is_not_drawn_flat() {
         let vals = BTreeMap::new();
+        let mut drawn = 0;
         for (y, tol) in [
-            ("sin(64 * pi * x)", 0.0001),
-            ("sin(64 * pi * x)", 0.01),
-            ("sin(800 * pi * x)", 0.01),
-            ("sin(2048 * pi * x)", 0.0001),
-            ("sin(63 * pi * x)", 0.01),
-            ("sin(96 * pi * x)", 0.01),
-            ("sin(799 * pi * x)", 0.01),
+            ("sin(64 * 180 * x)", 0.0001),
+            ("sin(64 * 180 * x)", 0.01),
+            ("sin(64 * 180 * x)", 0.1),
+            ("sin(32 * 180 * x)", 0.1),
+            ("0.01 * sin(64 * 180 * x)", 0.001),
+            ("sin(800 * 180 * x)", 0.01),
+            ("sin(2048 * 180 * x)", 0.0001),
+            ("sin(63 * 180 * x)", 0.01),
+            ("sin(96 * 180 * x)", 0.01),
+            ("sin(799 * 180 * x)", 0.01),
         ] {
             let mut e = eq(None, y, "0", "1");
             e.tolerance = tol;
             let Ok(f) = fit(&vals, &e) else { continue };
-            // The spline as the kernel's B-spline: its cubic pieces joined at triple knots.
+            drawn += 1;
+            // The distance to the spline is the least over its pieces; the piece under the place
+            // and its two neighbours can only give that or more, so the bound holds for the spline.
             let pieces = fit_beziers_mode(&f.points, f.closed).unwrap();
-            let mut knots = vec![0.0; 4];
-            let mut points = vec![[pieces[0][0].x, pieces[0][0].y, 0.0]];
-            for (i, p) in pieces.iter().enumerate() {
-                points.extend(p[1..].iter().map(|v| [v.x, v.y, 0.0]));
-                knots.extend([(i + 1) as f64; 3]);
-            }
-            knots.push(pieces.len() as f64);
-            let spline = solidcore_record::brep::Curve::Spline { knots, points };
+            let d = defaults(&vals, e.radians_trig);
             let far = (0..=5_000)
                 .map(|k| {
-                    let q = point_at(&vals, &e, k as f64 / 5_000.0, defaults(&vals)).unwrap();
-                    solidcore_ops::curve::closest_point(&spline, [q.x, q.y, 0.0], 1e-9).unwrap().unwrap().distance
+                    let at = k as f64 / 5_000.0;
+                    let q = point_at(&vals, &e, at, d).unwrap();
+                    let under = ((at * pieces.len() as f64) as usize).min(pieces.len() - 1);
+                    pieces[under.saturating_sub(1)..(under + 2).min(pieces.len())]
+                        .iter()
+                        .map(|piece| bezier_distance(piece, q))
+                        .fold(f64::INFINITY, f64::min)
                 })
                 .fold(0.0, f64::max);
             assert!(far <= 2.0 * tol, "{y} at {tol} mm: {} points, {far} mm off at worst", f.points.len());
         }
+        assert_eq!(drawn, 3, "the three coarser waves are drawn, the finer ones refused");
     }
 
     #[test]
