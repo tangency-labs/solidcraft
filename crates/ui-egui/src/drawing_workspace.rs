@@ -1300,7 +1300,7 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
 pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     first_sheet::show_picker(app, ctx);
     show_sheet_menu(app, ctx);
-    show_delete(app, ctx);
+    show_delete_sheet(app, ctx);
     drawing_settings::show(app, ctx);
     if app
         .drawing_workspace
@@ -1324,7 +1324,7 @@ pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// The Confirm before a sheet or the whole drawing is deleted: one pending delete for either row.
-fn show_delete(app: &mut SolveApp, ctx: &egui::Context) {
+fn show_delete_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(pending @ (document, drawing_id, row)) = app.drawing_workspace.delete.take() else { return };
     if !active(app) || app.session.uid != document {
         return;
