@@ -30,6 +30,7 @@ fn schemas_and_the_key_check_agree() {
             "direction",
             "family",
             "flip",
+            "grade",
             "hardness_class",
             "length",
             "material",
