@@ -140,7 +140,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                 // A design may carry an order the fill does not build yet: refused, not built lower.
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
-                    g.built_by(kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
+                    kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
                 let spec = kernel::PatchSpec {
                     continuity: continuity.all,

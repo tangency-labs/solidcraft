@@ -616,10 +616,12 @@ fn face_width(size: Size, angle: f64) -> f64 {
 /// - ISO documents: ISO 5817 Table 1, excess convexity of a fillet weld (reference 503 of ISO
 ///   6520-1): level B `1 + 0.1 b`, at most 3 mm; C `1 + 0.15 b`, at most 4 mm; D `1 + 0.25 b`, at
 ///   most 5 mm;
-/// - AWS documents: AWS D1.1 fillet weld convexity, by face width W (D1.1:2006 5.24.3, as AWS
-///   Inspection Trends, July 2010, tabulates it): W up to and at 5/16 in (8 mm) 1/16 in (1.6 mm);
-///   W past 5/16 in and under 1 in (25 mm) 1/8 in (3.2 mm); W of 1 in and more 3/16 in (4.8 mm).
-///   So a face exactly 25 mm wide is in the widest band.
+/// - ISO documents whose weld names ISO 10042 (aluminium): ISO 10042:2018 Table 1 row 1.12 (503):
+///   B `1.5 + 0.1 b`, at most 3 mm; C `1.5 + 0.15 b`, at most 4 mm; D `1.5 + 0.3 b`, at most 5 mm;
+/// - AWS documents: AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (2000: 5.24.3), by face width W:
+///   W up to and at 5/16 in (8 mm) 1/16 in (1.6 mm); W past 5/16 in and under 1 in (25 mm) 1/8 in
+///   (3.2 mm); W of 1 in and more 3/16 in (4.8 mm). So a face exactly 25 mm wide is in the widest
+///   band.
 fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static str) {
     match family {
         Family::Iso => {
@@ -630,6 +632,14 @@ fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static s
             };
             ((1.0 + k * width).min(max), source)
         }
+        Family::IsoAluminium => {
+            let (k, max, source) = match level {
+                Level::B => (0.1, 3.0, "ISO 10042 level B (excess convexity, 503)"),
+                Level::C => (0.15, 4.0, "ISO 10042 level C (excess convexity, 503)"),
+                Level::D => (0.3, 5.0, "ISO 10042 level D (excess convexity, 503)"),
+            };
+            ((1.5 + k * width).min(max), source)
+        }
         Family::Aws => {
             let limit = if width <= 8.0 {
                 1.6
@@ -638,7 +648,7 @@ fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static s
             } else {
                 4.8
             };
-            (limit, "AWS D1.1 (fillet weld convexity)")
+            (limit, "AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (fillet weld convexity)")
         }
     }
 }
@@ -1128,5 +1138,9 @@ mod tests {
             let got = aws(w);
             assert!((got - want).abs() < 1e-12, "W {w}: {got}, want {want}");
         }
+        // ISO 10042 row 1.12: 1.5 mm + k b (C 0.15, D 0.3), named in the notice
+        let (limit, source) = convexity_limit(Family::IsoAluminium, Level::C, 10.0);
+        assert!((limit - 3.0).abs() < 1e-12 && source.starts_with("ISO 10042"), "{limit} {source}");
+        assert!((convexity_limit(Family::IsoAluminium, Level::D, 10.0).0 - 4.5).abs() < 1e-12);
     }
 }
