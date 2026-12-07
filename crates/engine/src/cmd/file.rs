@@ -2512,38 +2512,51 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     super::component_link::resolve_design_links(&mut doc, Some(path));
     let which = super::component_link::LinkedRead::read(p, "doc.open")?;
     let linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
-    let kept_model = kept.as_ref().and_then(|k| k.model.as_ref());
-    // In a window, the model cache another build computed is the design's model at once, and
-    // this build rebuilds it beside the window when the window is idle ([`stale_model_taken`]).
-    let taken = file
-        .stale
-        .as_ref()
-        .filter(|stale| windowed && file.model.is_none() && kept_model.is_none() && stale_model_taken(&doc) && takes(&doc, stale, s.validation()));
-    // Otherwise it is shown while this build evaluates the design, when the caller asked to be
-    // given it. Not when this build kept its own.
-    if let (Some(stale), Some(show)) = (file.stale.as_ref().filter(|_| kept_model.is_none() && taken.is_none()), s.open_stale.take())
-        && let Some(mut provisional) = Session::provisional_from(doc.clone(), stale)
-    {
-        provisional = provisional.located_with(Some(path), checked.chain.clone());
-        provisional.disk = disk;
-        show(provisional);
+    let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
+    // Leap before you look: in a window, the model another build computed for this design (its
+    // file's cache, else one an earlier build kept here) is the design's model at once, and this
+    // build rebuilds it beside the window when the window is idle ([`stale_model_taken`]).
+    let leap = windowed && file.model.is_none() && !kept_current && stale_model_taken(&doc);
+    let another = file.stale.as_ref().or_else(|| kept.as_ref().and_then(|k| k.model.as_ref())).filter(|_| leap);
+    let from_file = another.is_some() && file.stale.is_some();
+    let (leapt, doc) = match another {
+        Some(model) => match Session::opened_from_another_build(doc, model, s.validation()) {
+            Ok(session) => (Some(session), None),
+            Err(doc) => (None, Some(*doc)),
+        },
+        None => (None, Some(doc)),
+    };
+    let rebuild = leapt.is_some();
+    let opened = match (leapt, doc) {
+        (Some(session), _) => session,
+        (None, Some(doc)) => {
+            // Otherwise another build's model is shown view-only while this build evaluates the
+            // design, when the caller asked to be given it. Not when this build kept its own.
+            if let (Some(stale), Some(show)) = (file.stale.as_ref().filter(|_| !kept_current), s.open_stale.take())
+                && let Some(mut provisional) = Session::provisional_from(doc.clone(), stale)
+            {
+                provisional = provisional.located_with(Some(path), checked.chain.clone());
+                provisional.disk = disk;
+                show(provisional);
+            }
+            let saved = file.model.as_ref().or_else(|| kept.as_ref().filter(|k| k.current).and_then(|k| k.model.as_ref()));
+            Session::opened_validating(doc, saved, s.validation())
+        }
+        (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
     }
-    let saved = file.model.as_ref().or(kept_model).or(taken);
-    let reused = kept.as_ref().is_some_and(OpenedEvaluation::reused);
-    let opened = Session::opened_validating(doc, saved, s.validation()).located_with(Some(path), checked.chain.clone());
-    let evaluated = opened.model.recomputed > 0;
-    // Another build's model, taken as it is: rebuilt beside the window.
-    let rebuild = (taken.is_some() || kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current)) && !evaluated;
+    .located_with(Some(path), checked.chain.clone());
     let keep = kept.and_then(|kept| kept.prepare(&opened));
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
-    // compare again. A model taken as it was saved is compared when its rebuild ends
+    // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).
-    let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|_| !reused && !rebuild))?;
+    let compare = !rebuild && !kept_current;
+    let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|_| compare))?;
     if let Some(keep) = keep {
         keep.write(s);
     }
     if rebuild {
-        s.recheck = super::open_saved_model::Recheck::start(s.doc.clone(), file.stale, s.model.state(), s.validation());
+        let saved = if from_file { file.stale } else { None };
+        s.recheck = super::open_saved_model::Recheck::start(s.doc.clone(), saved, s.model.state(), s.validation());
     }
     Ok(reply)
 }
@@ -2560,13 +2573,6 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn stale_model_taken(doc: &Document) -> bool {
     solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none()
         && !doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }))
-}
-
-/// Whether this build takes `saved` as `doc`'s model as it is ([`Session::saved_model`]): the
-/// same features (fingerprints) under the same check mode. One it cannot take is shown view-only
-/// while the open rebuilds the design.
-pub(super) fn takes(doc: &Document, saved: &solidcraft_doc::SavedModel, validation: solidcraft_kernel::Validation) -> bool {
-    Session::saved_model(&std::sync::Arc::new(doc.clone()), Some(saved)).is_some_and(|model| model.validation() == validation)
 }
 
 /// `doc.open`'s `reuse_import` for a design: false neither takes nor keeps the model this build
@@ -2618,11 +2624,6 @@ impl OpenedEvaluation {
             _ => (None, false),
         };
         Some(OpenedEvaluation { cache, key, model, current })
-    }
-
-    /// Whether the open takes the model kept here.
-    pub(super) fn reused(&self) -> bool {
-        self.model.is_some()
     }
 
     /// The model of `opened` to keep, when it was evaluated here (it took no kept model), taken
@@ -7379,12 +7380,12 @@ Shape { geometry Box { size 2 2 2 } }",
             zip.finish().unwrap();
             std::fs::write(at, out.into_inner()).unwrap();
         };
-        // A version that fingerprints features otherwise: its results are not taken, and its
+        // A model of other features (ids this design does not have): its results are not taken, and its
         // final state is shown, a model that is never evaluated or kept.
         let other = dir.path().join("other-fingerprints.sc");
         restamp(&other, &|manifest| {
             for feature in manifest["model"]["features"].as_array_mut().unwrap() {
-                feature["fingerprint"] = json!("0000000000000001");
+                feature["id"] = json!(999_999);
             }
         });
         let (_, shown) = opening(&other);
@@ -7394,12 +7395,12 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(shown.model.saved(&shown.doc).is_none(), "nothing of it is ever kept as a model");
         shown.refresh();
         assert!(shown.model.is_shown_only(), "nor evaluated");
-        // One this build cannot take as it is (other fingerprints) is shown view-only while the
+        // One this build cannot take as it is (other features) is shown view-only while the
         // open rebuilds the design; one it can take opens as it is
         // (`a_design_another_build_saved_opens_as_saved_at_once_and_rebuilds_beside_the_window`).
         restamp(&path, &|manifest| {
             for feature in manifest["model"]["features"].as_array_mut().unwrap() {
-                feature["fingerprint"] = json!("0000000000000001");
+                feature["id"] = json!(999_999);
             }
         });
         let (opened, provisional) = opening(&path);
@@ -7512,6 +7513,19 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.model.recomputed > 0 && !opened.rechecking() && !opened.is_dirty());
         assert_eq!(opened.doc.features.len(), 2);
         assert_eq!(volumes(&opened), volumes(&s));
+        // That build wrote its fingerprints otherwise (a field added since, a hash worked out
+        // another way): the same document's model is taken all the same.
+        let mut refingerprinted = s.model.saved(&s.doc).unwrap();
+        for feature in refingerprinted.records["features"].as_array_mut().unwrap() {
+            feature["fingerprint"] = json!("0000000000000001");
+        }
+        let other_hash = with_stale_model(dir.path(), "other-fingerprints.sc", &s.doc, &refingerprinted);
+        let mut leapt = windowed();
+        leapt.execute("doc.open", &json!({"path": other_hash})).unwrap();
+        assert_eq!(leapt.model.recomputed, 0, "taken at once whatever that build's fingerprints");
+        assert!(leapt.rechecking());
+        assert!(leapt.settle_recheck(true).is_empty());
+        assert_eq!(volumes(&leapt), volumes(&s));
         // The stepped open does the same.
         let mut steps = super::open_steps::OpenSteps::start(&json!({"path": path}), solidcraft_kernel::Validation::default()).unwrap().unwrap();
         assert!(steps.done() && steps.take_provisional().is_none());

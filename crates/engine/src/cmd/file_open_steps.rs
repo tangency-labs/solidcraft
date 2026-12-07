@@ -82,9 +82,7 @@ impl OpenSteps {
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
         // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
-        let taken = !signed
-            && saved.is_none()
-            && file.stale.as_ref().is_some_and(|stale| super::stale_model_taken(&doc) && super::takes(&doc, stale, validation));
+        let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken(&doc);
         let (saved, file_stale, taken) = if taken { (None, None, file.stale) } else { (saved, file.stale, None) };
         let checked = OpenChecks {
             report: if verify { file.report } else { None },
@@ -116,8 +114,16 @@ impl OpenSteps {
         // A model saved under another check mode holds that mode's results: evaluated again.
         let adopted = if signed {
             None
+        } else if taken.is_some() || kept_stale {
+            // Another build's model, taken as it is (its fingerprints are that build's).
+            saved
+                .as_ref()
+                .or(taken.as_ref())
+                .filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())
+                .and_then(|model| Model::adopt_from_another_build(&doc, model).ok())
+                .filter(|model| model.validation() == validation && model.heals() == solidcraft_kernel::heals_tolerance_defects())
         } else {
-            Session::saved_model(&doc, saved.as_ref().or(taken.as_ref())).filter(|model| model.validation() == validation)
+            Session::saved_model(&doc, saved.as_ref()).filter(|model| model.validation() == validation)
         };
         let steps = OpenSteps {
             path: path.to_string(),

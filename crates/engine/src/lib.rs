@@ -2139,6 +2139,39 @@ impl Session {
         Session { linked_bodies, ..Self::with_model(doc, visibility, model) }
     }
 
+    /// A session on `doc` whose model is the one another build computed for exactly this
+    /// document (`saved`: its file's cache, or one an earlier build kept), taken as it is, ready
+    /// to edit ([`solidcraft_doc::Model::adopt_from_another_build`]): nothing is evaluated. The
+    /// window rebuilds it beside itself later ([`Session::settle_recheck`]). Gives `doc` back
+    /// when the model cannot be taken (other features, another check mode or heal preference,
+    /// or `SOLIDCRAFT_NO_MODEL_CACHE`).
+    pub(crate) fn opened_from_another_build(
+        mut doc: Document,
+        saved: &solidcraft_doc::SavedModel,
+        validation: solidcraft_kernel::Validation,
+    ) -> std::result::Result<Self, Box<Document>> {
+        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
+            return Err(Box::new(doc));
+        }
+        solidcraft_io::vfs::install_checks();
+        let visibility = std::mem::take(&mut doc.visibility);
+        let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
+        let doc = Arc::new(doc);
+        let model = solidcraft_doc::Model::adopt_from_another_build(&doc, saved)
+            .map_err(|e| log::info!("another build's model is not taken: {e}"))
+            .ok()
+            .filter(|model| model.validation() == validation && model.heals() == solidcraft_kernel::heals_tolerance_defects());
+        match model {
+            Some(model) => Ok(Session { linked_bodies, ..Self::with_model(doc, visibility, model) }),
+            None => {
+                let mut doc = Arc::try_unwrap(doc).unwrap_or_else(|doc| (*doc).clone());
+                doc.visibility = visibility;
+                doc.linked_bodies_left_out = !linked_bodies;
+                Err(Box::new(doc))
+            }
+        }
+    }
+
     /// `doc` as the model cache another build computed for it (`stale`) has it, without
     /// evaluating anything: a [`Session::provisional`] design, read only, to show while this
     /// build evaluates `doc`. Every feature's saved result when this build takes them (the same
