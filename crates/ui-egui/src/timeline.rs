@@ -1061,7 +1061,7 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     let (now, active) =
         ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down() || i.pointer.time_since_last_movement() < OPEN_REBUILD_IDLE));
     let busy = active || app.file_load.busy() || app.saving.is_some();
-    let last = egui::Id::new("open-rebuild-last-activity");
+    let last = egui::Id::unique("sc_open_rebuild_last_activity");
     if busy {
         ctx.data_mut(|d| d.insert_temp(last, now));
     }
