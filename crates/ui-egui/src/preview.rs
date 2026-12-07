@@ -245,8 +245,10 @@ const LAYER_KEYS: u64 = 1 << 63;
 /// most this many kernel computations going beside the current one.
 const DETACHED: usize = 2;
 
-/// How long a joint pose for a slider value since moved past may keep computing (#14264). Past
-/// it, the pose is cancelled and the latest value starts, so only the latest keeps solving.
+/// How long a joint pose for a slider value since moved past may keep computing (#14264), and a
+/// loft for a connector or end arrow since dragged on. Past it, the job is cancelled and the
+/// latest value starts, so only the latest keeps computing: a loft the kernel takes seconds to
+/// refuse (walls that may fold) no longer holds the preview back while the drag goes on.
 const STALE_MOTION_MS: f64 = 500.0;
 
 /// How long a plugin dialog's inputs stay unchanged before its preview runs (#22297). A plugin
@@ -303,6 +305,11 @@ pub struct PreviewState {
     /// The running job is a joint pose (see [`motion_key`]): once obsolete, it gets
     /// [`STALE_MOTION_MS`].
     running_motion: bool,
+    /// The running job is a loft whose connectors or end arrows stream (see [`shapes_loft`]):
+    /// once obsolete, it gets [`STALE_MOTION_MS`] as a joint pose does.
+    running_loft: bool,
+    /// The key of the inputs last polled ([`PreviewState::answer`] says whether they built).
+    polled: Option<u64>,
     /// The running job is a plugin dialog's preview: once obsolete, it is cancelled between the
     /// plugin's host calls instead of waited for (#22297).
     running_plugin: bool,
@@ -419,6 +426,14 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
     }
 
+    /// What the preview of the inputs last polled came to: `None` while it computes them (or
+    /// none were polled), else whether they built, and why not. A result shown for inputs a drag
+    /// has since left is not their answer.
+    pub(crate) fn answer(&self) -> Option<Result<(), &str>> {
+        self.polled.filter(|k| self.shown_key == Some(*k))?;
+        Some(self.error.as_deref().map_or(Ok(()), Err))
+    }
+
     pub fn effective_replaced(&self) -> &[String] {
         if self.rolled_back { &[] } else { &self.replaced }
     }
@@ -527,6 +542,7 @@ impl PreviewState {
         self.fit = None;
         self.plugin_inputs = None;
         self.shown_key = None;
+        self.polled = None;
         self.error = None;
         self.plugin_view = None;
         self.warning = None;
@@ -720,6 +736,7 @@ impl PreviewState {
 
     fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
         self.stream_now = stream_key;
+        self.polled = Some(key);
         if self.shown_key != Some(key) {
             self.sketches.clear();
             self.error = None;
@@ -750,6 +767,7 @@ impl PreviewState {
                 self.running_stream_key = None;
                 self.running_tool = false;
                 self.running_motion = false;
+                self.running_loft = false;
                 self.running_plugin = false;
                 // A held slider, a dragged arrow or an animation may advance faster than the
                 // worker. Show completed joint/distance results from the same setup, and tools built for
@@ -779,7 +797,7 @@ impl PreviewState {
         let other_setup = !self.running_tool && stream_key.is_some() && self.running_stream_key.is_some() && self.running_stream_key != stream_key;
         // A joint pose for a value the slider has left, still running after `STALE_MOTION_MS`:
         // stop it and start the latest value (#14264).
-        let stale_motion = self.running_motion && stream_key.is_some() && now - self.started >= STALE_MOTION_MS;
+        let stale_motion = (self.running_motion || self.running_loft) && stream_key.is_some() && now - self.started >= STALE_MOTION_MS;
         // A size typed on within one setup (a radius "1" on the way to "10"): its result would
         // only be replaced, so the latest value starts now instead of after it (T-4536). Dragged
         // (a button held), each finished result still shows while the next computes.
@@ -807,6 +825,7 @@ impl PreviewState {
         self.running_tool = false;
         self.running_stream_key = None;
         self.running_motion = false;
+        self.running_loft = false;
         self.running_plugin = false;
     }
 
@@ -864,6 +883,15 @@ fn motion_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     revision.hash(&mut h);
     format!("{colors:?}").hash(&mut h);
     Some(h.finish())
+}
+
+/// Whether `cmds` make or edit a loft, whose connectors and end arrows stream ([`stream_key`]).
+fn shapes_loft(cmds: &[(String, Value)]) -> bool {
+    cmds.iter().any(|(command, params)| {
+        let command =
+            if command == "timeline.redefine" { params.get("command").and_then(Value::as_str).unwrap_or_default() } else { command.as_str() };
+        matches!(command, "solid.loft" | "surface.loft")
+    })
 }
 
 /// Tool previews already stream in `poll`. New-body extrusions, face offsets, fillets and
@@ -1086,6 +1114,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         pv.started = now;
         pv.running_stream_key = stream_key;
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
+        pv.running_loft = stream_key.is_some() && shapes_loft(&cmds);
         let mut straight = std::mem::take(&mut app.preview.straight);
         let mut job = if joined.is_none() { straight.compute(app, &cmds, colors) } else { None };
         app.preview.straight = straight;
@@ -2898,8 +2927,9 @@ mod tests {
         assert!(pv.placed.is_none(), "other inputs drop the old reply");
     }
 
-    /// A pose for a value the slider has left gets 500 ms (#14264): before that it keeps running
-    /// (and shows when done); past it, it is cancelled and the latest value may start.
+    /// A pose for a value the slider has left gets 500 ms (#14264), and so does a loft for a
+    /// connector or end arrow dragged on (#16528): before that it keeps running (and shows when
+    /// done); past it, it is cancelled and the latest value may start.
     #[test]
     fn a_stale_joint_pose_is_cancelled_after_its_budget() {
         let start = |pv: &mut PreviewState| {
@@ -2927,6 +2957,16 @@ mod tests {
         let (_tx, progress) = start(&mut pv);
         pv.poll_at(1, Some(42), 1000.0 + 10.0 * STALE_MOTION_MS);
         assert!(pv.running.is_some() && !progress.is_cancelled());
+
+        // A loft for an end arrow dragged on: the same budget.
+        let mut pv = PreviewState::default();
+        let (_tx, progress) = start(&mut pv);
+        (pv.running_motion, pv.running_loft) = (false, true);
+        pv.poll_at(2, Some(42), 1000.0 + STALE_MOTION_MS - 1.0);
+        assert!(pv.running.is_some() && !progress.is_cancelled(), "within the budget the loft keeps running");
+        pv.poll_at(2, Some(42), 1000.0 + STALE_MOTION_MS);
+        assert!(pv.running.is_none() && progress.is_cancelled(), "past it the loft is left behind");
+        assert!(!pv.running_loft);
 
         // Other streamed previews (a fillet radius) keep waiting for their running job.
         let mut pv = PreviewState::default();
