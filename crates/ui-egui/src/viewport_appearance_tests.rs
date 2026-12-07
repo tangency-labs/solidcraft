@@ -170,9 +170,11 @@ fn standalone_points_of_other_components_fade_while_a_component_is_active() {
     assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), super::c4(full)));
 }
 
-/// Drawing on another component's body keeps that body lit: while a sketch of the active
-/// component is edited on a face of B's box, the box is not faded, though it lies outside the
-/// active component; once the sketch is finished, it fades again (#12896).
+/// Drawing on another component's body keeps that body lit (#12896, #27654). While a sketch of
+/// the active component is edited on a face of B's box, the box is not faded, though it lies
+/// outside the active component. After the sketch is finished it stays lit while that sketch is
+/// still drawn: the sketch fill is see-through, so a faded face under it would make the sketch
+/// look faded. Hiding the sketch lets the box fade with the rest of B.
 #[test]
 fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -195,10 +197,12 @@ fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
     assert!(!base(&app), "the body being drawn on stays lit");
     assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "and so does the sketch being edited");
 
-    app.run("sketch.line", json!({"points": [[2, 2], [8, 2]]})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
-    assert!(base(&app), "finished, the box fades with the rest of B");
+    assert!(!base(&app), "finished, the box the sketch sits on stays lit so the profile does not look faded");
     assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "A's own sketch never fades while A is active");
+    app.session.visibility.hidden_sketches.push(sketch);
+    assert!(base(&app), "hiding the sketch lets B's box fade again");
 }
 
 /// With two placements of B, drawing on the second one's box keeps that box lit and leaves the
@@ -229,6 +233,9 @@ fn only_the_placement_a_sketch_is_drawn_on_stays_lit() {
 
     app.run("sketch.create", json!({"plane": {"face": [50, 10, 10]}, "name": "On the copy", "project_edges": false})).unwrap();
     assert_eq!(boxes(&app), [true, false], "only the copy being drawn on is lit");
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(boxes(&app), [true, false], "the finished sketch keeps only its own copy lit");
 }
 
 #[test]
