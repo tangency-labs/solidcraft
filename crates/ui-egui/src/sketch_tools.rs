@@ -2319,7 +2319,11 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
         ("sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5", pts) if pts.len() >= 2 => {
             json!({"points": pts.iter().map(arg).collect::<Vec<_>>()})
         }
+        // The palette's Continuity row; Tangent (G1), the command's default, is not sent.
         ("sketch.blend_curve", [a, b]) => match (&a.1, &b.1) {
+            (Some(x), Some(y)) if app.ui.blend_curve_continuity > 1 => {
+                json!({"a": x, "b": y, "continuity": crate::ui_kit::continuity::word(app.ui.blend_curve_continuity)})
+            }
             (Some(x), Some(y)) => json!({"a": x, "b": y}),
             _ => return false,
         },
@@ -2604,6 +2608,10 @@ fn extend_preview_uncached(sk: &solidcraft_engine::sketch::Sketch, ci: usize, ho
     // Arcs extend along their circle either way round, up to the first geometry in the way.
     if let solidcraft_engine::sketch::CurveKind::Arc { .. } = kind {
         return solidcraft_engine::cmd::extend_arc_preview(sk, ci, hover_pos);
+    }
+    // Open splines carry their end span on, up to the first geometry in the way.
+    if let solidcraft_engine::sketch::CurveKind::Spline { periodic: false, .. } = kind {
+        return solidcraft_engine::cmd::extend_spline_preview(sk, ci, hover_pos);
     }
     let solidcraft_engine::sketch::CurveKind::Line { a, b } = kind else { return None };
     let at_b = hover_pos.dist(sk.point(b)?) <= hover_pos.dist(sk.point(a)?);
