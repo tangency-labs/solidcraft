@@ -15,8 +15,12 @@ pub struct SdfExport {
     pub gravity: bool,
 }
 
-/// File › Export SDF Model…: the dialog, with gravity off.
+/// File › Export SDF Model…: the dialog, with gravity off. An editor still open ends first as
+/// Cancel ends it, so the timeline marker it rolled back goes back before the model is exported.
 pub fn open(app: &mut SolveApp) {
+    if app.dialog.is_some() {
+        crate::dialogs::cancel(app);
+    }
     app.dialog = Some(Dialog::new(Kind::SdfExport(SdfExport::default()), Vec::new()));
 }
 

@@ -144,7 +144,10 @@ warning. A joint that would close a loop is left out with a warning, as the mode
 it, and move together. In the model, each copy has its own copies of those joints, with the same
 type and limits, named after the copy (`Switch_2_Turn` for joint `Turn` in `Switch:2`), so the
 simulation moves each copy on its own. A flexible occurrence of a linked subassembly already has
-joints of its own in the design: each of its copies hangs on those, with their names and values.
+joints of its own in the design: each of its copies hangs on those, with their names, values and
+limits. A rigid occurrence of a linked subassembly moves as one in the design, so its parts are
+fixed where they stand; when the first occurrence is rigid and a later one flexible, that one's
+joints are reported as skipped and its parts are fixed too.
 
 **Meshes and decals.** The links of a component share its one STL, and a mesh or an image whose
 content another one has (an STL compared without its header) is written once, so a part placed

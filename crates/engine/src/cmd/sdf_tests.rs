@@ -223,6 +223,60 @@ fn every_copy_of_a_sub_assembly_has_its_own_joints_and_shares_its_meshes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A linked subassembly (#5526) placed twice, each placement rigid or flexible on its own: the
+/// model moves as the design does. A rigid copy stands where the design holds it, even though the
+/// first placement turns; a flexible copy turns on its own joint, under that joint's name; and a
+/// flexible copy whose first placement is rigid is held fixed, its joint reported skipped.
+#[test]
+fn each_placement_of_a_linked_subassembly_moves_as_the_design_moves_it() {
+    let d = temp("linked-copies");
+    let mut unit = super::urdf_tests::two_cubes();
+    super::urdf_tests::joint(&mut unit, "revolute", "Turn", json!([[-30, 45]]));
+    let unit_path = d.join("unit.sc");
+    run(&mut unit, "file.save", json!({"path": unit_path.to_string_lossy()}));
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": unit_path.to_string_lossy(), "structure": true, "flexible": true}));
+    let (top, first) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+    let again = json!({"path": unit_path.to_string_lossy(), "reuse": true, "translate": [0, 100, 0]});
+    let second = run(&mut s, "component.insert_design", again)["occurrence"].as_u64().unwrap();
+    // The names of the revolute joints `model.sdf` has.
+    let export = |s: &mut Session, tag: &str| -> (Value, Vec<String>) {
+        let folder = d.join(tag);
+        let r = run(s, "file.export_sdf", json!({"path": folder.to_string_lossy(), "kinematics": true}));
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        let mut revolute: Vec<String> =
+            sdf.split("<joint ").skip(1).filter(|j| j.contains("type=\"revolute\"")).filter_map(|j| j.split('"').nth(1)).map(str::to_string).collect();
+        revolute.sort();
+        (r, revolute)
+    };
+    // The joint a flexible placement has for the design's Turn, and what its name becomes.
+    let own = |s: &Session, occurrence: u64| -> String {
+        let id = s.doc.links[&top].tree.as_ref().and_then(|t| t.flexible.get(&occurrence)).and_then(|j| j.values().next().copied()).unwrap();
+        s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone()).unwrap()
+    };
+    let clean = |name: &str| -> String { name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect() };
+
+    // The first flexible, the second rigid: one hinge, the first's; the second is held fixed.
+    let (r, revolute) = export(&mut s, "rigid");
+    assert_eq!(revolute, [clean(&own(&s, first))], "{r}");
+    assert!(r["warnings"].to_string().contains("copy of a jointed"), "the rigid copy is held fixed: {r}");
+
+    // Both flexible: each turns on its own joint, the second under its own name.
+    run(&mut s, "component.link_mode", json!({"component": top, "occurrence": second, "flexible": true}));
+    let (r, revolute) = export(&mut s, "flexible");
+    let mut want = [clean(&own(&s, first)), clean(&own(&s, second))];
+    want.sort();
+    assert_eq!(revolute, want, "{r}");
+
+    // The first rigid, the second flexible: the second has no hinge of the first to follow.
+    let second_joint = own(&s, second);
+    run(&mut s, "component.link_mode", json!({"component": top, "occurrence": first, "flexible": false}));
+    let (r, revolute) = export(&mut s, "first-rigid");
+    assert!(revolute.is_empty(), "{r}");
+    assert!(r["warnings"].to_string().contains(&format!("joint `{second_joint}` is skipped")), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Non-kinematic SDF export places a component's decal on every active occurrence of that
 /// component (#25030).
 #[test]
