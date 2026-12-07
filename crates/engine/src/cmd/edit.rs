@@ -3877,6 +3877,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | ("solid.torus", FeatureKind::Torus { .. })
             | ("solid.cone", FeatureKind::Cone { .. })
             | ("solid.wedge", FeatureKind::Wedge { .. })
+            | ("solid.pipe", FeatureKind::Pipe { .. })
+            | ("solid.boundary_fill", FeatureKind::BoundaryFill { .. })
+            | ("surface.thicken", FeatureKind::Thicken { .. })
     ) {
         super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
     } else {

@@ -69,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_thicken")
         .contract(&THICKEN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect; targets?"),
+        .params("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); targets?"),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_extend")
@@ -1055,6 +1055,10 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "surface.thicken", thicken_body)
+}
+
+fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.thicken";
     let bodies = bodies_param(s, p, cmd)?;
     let thickness = expr(p, "thickness").ok_or_else(|| bad(cmd, "`thickness` is required"))?;
