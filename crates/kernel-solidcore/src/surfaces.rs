@@ -1939,7 +1939,7 @@ pub fn loft_sheet_square_ends(
     }
     let mut ends = [LoftEnd::Free; 2];
     for ((end, g), c) in ends.iter_mut().zip(continuity).zip(crown) {
-        let g = g.built_by(Construction::LoftEnds)?;
+        let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
         if !(-0.9..=3.0).contains(&c) {
             return Err(invalid("a surface loft's crown must be within -0.9 and 3"));
         }
