@@ -2930,7 +2930,6 @@ impl Body {
         if self.is_mesh() {
             return Ok(Vec::new());
         }
-        let max_segments = crossed_segment_cap();
         let size = self.size();
         let tol = (size * 1e-6).max(1e-9);
         let chord = (size * 1e-3).max(1e-4);
@@ -2938,6 +2937,8 @@ impl Body {
         for (fi, f) in self.record.faces.iter().enumerate() {
             let Some(plane) = self.planar_face(fi) else { continue };
             let (o, u, v) = (plane.origin, plane.x, plane.y);
+            let edge_count: usize = f.loops.iter().map(|l| if let Loop::Edges { edges } = l { edges.len() } else { 0 }).sum();
+            let max_segments = crossed_segment_budget(edge_count);
             let flat = |p: Vec3| {
                 let d = p - o;
                 (d.dot(u), d.dot(v))
@@ -4636,19 +4637,21 @@ fn edge_mid_length(edge: &brep::Edge, points: &[Vec3]) -> (Vec3, f64) {
 
 #[cfg(test)]
 thread_local! {
-    /// Test-only cap for [`crossed_segment_cap`] on this thread.
-    pub(crate) static CROSSED_SEGMENT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Test-only (least, per edge) for [`crossed_segment_budget`] on this thread.
+    pub(crate) static CROSSED_SEGMENT_BUDGET: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 
-/// The most boundary segments [`Body::crossed_faces`] follows on one face. Its crossing test
-/// sweeps the segments along u, so its cost follows the segments that overlap in u, not every
-/// pair: the cap only bounds hostile input.
-fn crossed_segment_cap() -> usize {
+/// The most boundary segments [`Body::crossed_faces`] follows on a face of `edges` edges: 64 an
+/// edge, and never fewer than 100,000. It grows with the face, so a face of many small loops (a
+/// grille of thousands of holes) is followed whole, while the work stays bounded by the input's
+/// own size: each edge is followed at most [`edge_points`]'s 4096 points. Its crossing test sweeps
+/// the segments along u, so its cost follows the segments that overlap in u, not every pair.
+fn crossed_segment_budget(edges: usize) -> usize {
     #[cfg(test)]
-    if let Some(cap) = CROSSED_SEGMENT_CAP.with(std::cell::Cell::get) {
-        return cap;
+    if let Some((least, per_edge)) = CROSSED_SEGMENT_BUDGET.with(std::cell::Cell::get) {
+        return least.max(per_edge.saturating_mul(edges));
     }
-    100_000
+    100_000usize.max(64usize.saturating_mul(edges))
 }
 
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
