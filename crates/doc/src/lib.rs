@@ -282,6 +282,7 @@ pub use eval::loft_shape::{
 };
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
+pub use eval::mesh_content_digest;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
@@ -321,6 +322,7 @@ pub use eval::world_body_paths;
 pub use eval::world_state;
 pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
+pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
