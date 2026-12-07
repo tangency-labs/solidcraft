@@ -233,7 +233,7 @@
 {"case":"gen0100","input_hash":"1ad3dee9bf976f06","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
 {"case":"gen0101","input_hash":"61efa919be87ad60","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
 {"case":"gen0102","input_hash":"57e31e5862d1605f","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":193}}}
-{"case":"gen0103","input_hash":"79f706eaa86553c2","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":1628}}}
+{"case":"gen0103","input_hash":"79f706eaa86553c2","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":1541}}}
 {"case":"gen0104","input_hash":"3c636b4b5019d6f8","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":108}}}
 {"case":"gen0105","input_hash":"64e46ab6c56af169","values":{"rec":[1006.0]}}
 {"case":"gen0106","input_hash":"002aa8de673a8ba1","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,201.80318,0.0,1e+20],"n":17}}}
@@ -1407,7 +1407,7 @@
 {"case":"gen1274","input_hash":"1fd90e4322e94cc6","values":{"rec":{"m":[45969.058,45969.058,12372.079,190.00131,0.0,12651.08],"n":17}}}
 {"case":"gen1275","input_hash":"4a64ad66a4eb1f99","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,253.55509,0.0,1e+20],"n":17}}}
 {"case":"gen1276","input_hash":"d24329486981d1ee","values":{"rec":{"m":[5.7745034,5.7745034,1.8840673,198.77174,0.0,1.0],"n":17}}}
-{"case":"gen1277","input_hash":"7fad48140fffb2b0","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":226}}}
+{"case":"gen1277","input_hash":"7fad48140fffb2b0","values":{"rec":{"m":[5.1355473,"inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":169}}}
 {"case":"gen1278","input_hash":"ffccf8c4b11a274b","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":123}}}
 {"case":"gen1279","input_hash":"e7958399358fe3c1","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
 {"case":"gen1280","input_hash":"fdc0c718e651e49d","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,1e+20],"n":168}}}
