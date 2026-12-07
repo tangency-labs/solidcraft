@@ -14,11 +14,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::FlangeEdge;
 
 use super::check::whole;

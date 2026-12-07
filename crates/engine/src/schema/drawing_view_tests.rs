@@ -177,7 +177,7 @@ fn strict_keeps_todays_errors() {
 fn exact_sheet_segments_do_not_broaden_projected_view_paths() {
     use crate::schema::drawing_scene::SheetPathSegResult;
     use crate::schema::output_schema_for;
-    use solidcore_record::{MAX_BEZIER_CTRL, Seg2, Vec2};
+    use cad_values::{MAX_BEZIER_CTRL, Seg2, Vec2};
     let projected = output_schema_for::<super::PathSegResult>();
     let sheet = output_schema_for::<SheetPathSegResult>();
     let accepts = |schema: &schemars::Schema, value: &Value| conforms(schema.as_value(), schema.as_value(), value);

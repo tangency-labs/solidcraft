@@ -35,7 +35,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
             "view: id; enabled: bool. Disabling removes the rule and its exclusions; one undo step. Enabling is refused on a view that draws another ",
-            "configuration or position (not supported yet); disabling is always allowed. With the rule on, the view also draws a chain-dashed bolt circle ",
+            "configuration or position (not supported yet); disabling is always allowed. With the rule on, the view also draws a chain-dashed centre line along ",
+            "the axis of each round feature it sees from the side (a body's cylinder and cone faces on one axis, more than half a turn round it: one line ",
+            "over a stepped shaft or a counterbored hole), 2 mm past each end, which a rim's exclusion drops; and a chain-dashed bolt circle ",
             "through each body's holes that lie evenly round one circle (three to 64 of them, of any sizes); it stays while any of its holes keeps its mark. ",
             "The answer is inspect's."
         )),
@@ -61,7 +63,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&EXCLUDE_CONTRACT)
         .output(output_schema_for::<RuleResult>)
-        .params("view: id; edge: model edge pick with optional occurrence path. Refused on a view that draws another configuration or position. One undo step."),
+        .params(concat!(
+            "view: id; edge: model edge pick with optional occurrence path: a rim of a centre mark, or of a round feature whose centre line it drops. ",
+            "Refused on a view that draws another configuration or position. One undo step."
+        )),
     CommandSpec::new(INCLUDE, "Include Automatic Center Mark", crate::checked!("drawing.auto_center_mark.include", include))
         .icon("new")
         .in_drawing()
@@ -105,9 +110,10 @@ fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
     }
     crate::drawing_view::check_centre_view(s.drawing(EXCLUDE)?, id, "an automatic centre mark exclusion", EXCLUDE)?;
     let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|e| bad(EXCLUDE, e.to_string()))?;
-    let candidates = crate::drawing_scene::automatic_mark_candidates(s, id).map_err(|e| bad(EXCLUDE, e.to_string()))?;
-    if !candidates.iter().any(|candidate| candidate.sources.contains(&edge)) {
-        return Err(bad(EXCLUDE, "the edge is not part of an eligible automatic centre mark"));
+    let (marks, lines) = crate::drawing_scene::automatic_mark_candidates(s, id).map_err(|e| bad(EXCLUDE, e.to_string()))?;
+    let sources = marks.iter().map(|mark| &mark.sources).chain(lines.iter().map(|line| &line.sources));
+    if !sources.into_iter().any(|sources| sources.contains(&edge)) {
+        return Err(bad(EXCLUDE, "the edge is not part of an eligible automatic centre mark or line"));
     }
     let changed = s.edit_drawing(EXCLUDE, |d| {
         let i = d.view_index(id).ok_or_else(|| bad(EXCLUDE, "the drawing has no such view"))?;
@@ -170,7 +176,7 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
                     candidates,
                 });
             }
-            let found = crate::drawing_scene::automatic_mark_candidates(s, id).and_then(|candidates| {
+            let found = crate::drawing_scene::automatic_mark_candidates(s, id).and_then(|(candidates, _)| {
                 let basis = d.resolve_view(id).map_err(|e| bad(cmd, e.to_string()))?.basis;
                 bolt_circles(&candidates, &basis).map(|found| (found, basis)).map_err(|e| bad(cmd, e.to_string()))
             });

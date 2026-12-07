@@ -19,6 +19,37 @@ pub type Mat = [[f64; 4]; 4];
 
 pub const IDENTITY: Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
+/// A [`Mat`] kept behind one shared pointer, the exact identity behind none: what a model body
+/// keeps of its frame (#27041). Every step of a timeline keeps its own copy of every body, so a
+/// 128-byte matrix inline in each was copied into every body of every step, and most bodies are
+/// in their definition's frame. It reads as the matrix it holds (`*m`, `&m` as `&Mat`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SharedMat(Option<std::sync::Arc<Mat>>);
+
+impl SharedMat {
+    /// The identity, which holds no matrix.
+    pub const IDENTITY: Self = Self(None);
+
+    /// `m`, holding nothing when it is exactly the identity.
+    #[must_use]
+    pub fn new(m: Mat) -> Self {
+        if m == IDENTITY { Self(None) } else { Self(Some(std::sync::Arc::new(m))) }
+    }
+}
+
+impl From<Mat> for SharedMat {
+    fn from(m: Mat) -> Self {
+        Self::new(m)
+    }
+}
+
+impl std::ops::Deref for SharedMat {
+    type Target = Mat;
+    fn deref(&self) -> &Mat {
+        self.0.as_deref().unwrap_or(&IDENTITY)
+    }
+}
+
 pub fn mat_mul(a: &Mat, b: &Mat) -> Mat {
     let mut r = [[0.0; 4]; 4];
     for (c, col) in r.iter_mut().enumerate() {
