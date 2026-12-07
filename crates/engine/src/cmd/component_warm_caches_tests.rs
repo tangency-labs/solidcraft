@@ -484,13 +484,16 @@ fn skips_network_missing_excluded_and_honors_silent_cancellation() {
     run(&mut top_s, "component.insert_design", json!({"path": &ok_leaf, "name": "OkLeaf"}));
     run(&mut top_s, "component.insert_design", json!({"path": &excluded_leaf, "name": "ExcludedLeaf", "translate": [20, 0, 0]}));
     run(&mut top_s, "component.insert_design", json!({"path": &gone_leaf, "name": "GoneLeaf", "translate": [40, 0, 0]}));
-    // Inject a UNC network link path directly into the saved document link table without touching any network host.
-    let net_comp = top_s.doc.links.keys().copied().max().unwrap_or(0) + 100;
-    let mut net_link = top_s.doc.links.values().next().unwrap().clone();
-    net_link.path = "//fileserver/cad_share/remote_part.sc".to_string();
-    top_s.doc_mut().links.insert(net_comp, net_link);
     run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
     strip_all_caches(&top);
+
+    // Inject a UNC network link path post-open so POSIX path normalization on save/open never strips `//`.
+    let inject_network_link = |s: &mut Session| {
+        let net_comp = s.doc.links.keys().copied().max().unwrap_or(0) + 100;
+        let mut net_link = s.doc.links.values().next().unwrap().clone();
+        net_link.path = r"\\fileserver\cad_share\remote_part.sc".to_string();
+        s.doc_mut().links.insert(net_comp, net_link);
+    };
 
     // Delete `gone_leaf` so discovery encounters a missing linked file alongside valid and network links.
     std::fs::remove_file(&gone_leaf).unwrap();
@@ -498,6 +501,7 @@ fn skips_network_missing_excluded_and_honors_silent_cancellation() {
     // Pre-cancelled silent warm must exit immediately without writing any caches.
     let mut cancelled_s = Session::default();
     run(&mut cancelled_s, "doc.open", json!({"path": &top}));
+    inject_network_link(&mut cancelled_s);
     let progress = Arc::new(solidcraft_doc::progress::Progress::default());
     progress.cancel();
     let include_active = AtomicBool::new(true);
@@ -513,6 +517,7 @@ fn skips_network_missing_excluded_and_honors_silent_cancellation() {
     // while skipping network, missing, excluded, and active files cleanly.
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": &top}));
+    inject_network_link(&mut opened);
     let mut exclude = HashSet::new();
     exclude.insert(std::fs::canonicalize(&excluded_leaf).unwrap());
     let skip_active = AtomicBool::new(false);
@@ -523,10 +528,15 @@ fn skips_network_missing_excluded_and_honors_silent_cancellation() {
     assert_eq!(cache_standing_of(&top), None, "active file must not be touched when include_active is false");
 
     // Explicit command reports the network link as skipped (not an error) and still finishes cleanly.
-    let res = run(&mut opened, "component.warm_caches", json!({"include_active": true}));
+    let res = run(&mut opened, "component.warm_caches", json!({"include_active": false}));
     let skipped = res["skipped"].as_array().unwrap();
     assert!(skipped.iter().any(|s| s["reason"].as_str() == Some("network path")), "{skipped:?}");
     assert_eq!(cache_standing_of(&excluded_leaf), Some(CacheStanding::Current));
+
+    // With a clean open session and `include_active = true`, the active assembly file is cached too.
+    let mut opened_clean = Session::default();
+    run(&mut opened_clean, "doc.open", json!({"path": &top}));
+    run(&mut opened_clean, "component.warm_caches", json!({"include_active": true}));
     assert_eq!(cache_standing_of(&top), Some(CacheStanding::Current));
 }
 
