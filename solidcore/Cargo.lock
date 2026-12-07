@@ -36,6 +36,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-mesh"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
 name = "cad-nurbs"
 version = "0.1.0"
 
@@ -544,6 +552,7 @@ dependencies = [
 name = "solidcore-tess"
 version = "0.1.0"
 dependencies = [
+ "cad-mesh",
  "flate2",
  "rayon",
  "serde",
