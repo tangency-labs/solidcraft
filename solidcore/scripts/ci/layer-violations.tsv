@@ -104,7 +104,6 @@ crates/solidcore-kernel/src/geom/object.rs	topology::vertex	1
 crates/solidcore-kernel/src/geom/parameter_line.rs	eval::pcurve	2
 crates/solidcore-kernel/src/geom/parameter_line.rs	eval::plan	1
 crates/solidcore-kernel/src/geom/parameter_line.rs	eval::vec	1
-crates/solidcore-kernel/src/geom/rim_coincidence.rs	eval::spline	1
 crates/solidcore-kernel/src/geom/spline_interpolation.rs	eval::plan	3
 crates/solidcore-kernel/src/geom/spline_space.rs	eval::pcurve	2
 crates/solidcore-kernel/src/geom/spline_space.rs	eval::plan	1
