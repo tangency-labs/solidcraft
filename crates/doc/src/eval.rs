@@ -885,9 +885,20 @@ impl ModelBody {
         if k == 0 {
             return Some((self.gpu_plan_at(q)?, self.plan_mesh_at(q)?));
         }
-        let plan = match self
-            .body
-            .mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(self.body.size(), k), angle: Some(q.refined_angle(k)) })
+        Some(self.refined_in_place(&self.refined_source(q, k)?))
+    }
+
+    /// [`ModelBody::refined_display`] `k` steps finer than `q`, made each call in the frame of
+    /// what [`ModelBody::refinement_identity`] names: a rigidly placed copy's definition, or the
+    /// body itself. Every placement of a part, and every pose a motion study moves it to, is
+    /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
+    pub fn refined_source(
+        &self,
+        q: crate::display_quality::DisplayQuality,
+        k: u8,
+    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+        let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
+        let plan = match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) })
         {
             Ok(plan) => plan,
             Err(e) => {
@@ -895,8 +906,32 @@ impl ModelBody {
                 return None;
             }
         };
-        let mesh = self.body.mesh_of(&plan).ok()?;
+        let mesh = body.mesh_of(&plan).ok()?;
         Some((Arc::new(plan), Arc::new(mesh)))
+    }
+
+    /// A refinement [`ModelBody::refined_source`] made, in this body's place: moved by its
+    /// placement, or the very same plan and mesh for a body that is its own definition.
+    pub fn refined_in_place(
+        &self,
+        (plan, mesh): &(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>),
+    ) -> (Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>) {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => (Arc::new(plan.transformed(placed.transform())), Arc::new(placed.moved(mesh))),
+            None => (plan.clone(), mesh.clone()),
+        }
+    }
+
+    /// What this body's refined display plans are made of and kept by
+    /// ([`ModelBody::refined_source`]): for a rigidly placed copy its definition's display cells
+    /// (the same for every placement, [`ModelBody::placed_definition`]), else its own
+    /// ([`ModelBody::display_identity`]). A motion study moves a part to a new body at each step;
+    /// kept by this, its refinement is made once rather than at every step.
+    pub fn refinement_identity(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.definition_cell(),
+            None => self.mesh.clone(),
+        }
     }
 
     /// The chord tolerance of [`ModelBody::mesh`] (mm): 1/1000 of the definition's size, at least
@@ -3194,6 +3229,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
         ("tolerance heal", "off").hash(&mut h);
+    }
+    // Without `mesh-convert`, a Convert Mesh result is the "not available in this build" refusal,
+    // not the conversion: keep it apart, so a build with the feature never adopts it. Builds with
+    // the feature (every shipped one) hash as before.
+    if !cfg!(feature = "mesh-convert") && matches!(f.kind, FeatureKind::MeshConvert { .. }) {
+        ("mesh-convert", "off").hash(&mut h);
     }
     // An import whose checks healed its parts is the healed import ([`ImportDigests::heals`]).
     if let Some(digest) = steps.heal_digest(f.id) {
@@ -18405,9 +18446,14 @@ fn feature_tools_with_constructor(
                 })
                 .collect()
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } if sections.iter().any(|s| s.point.is_some()) => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, .. }
+            if sections.iter().any(|s| s.point.is_some()) =>
+        {
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: a centerline on a loft to a point".into()));
+            }
+            if *continuity != [kernel::Continuity::G0; 2] {
+                return Err(DocError::Invalid("not supported yet: a loft to a point whose ends are above g0".into()));
             }
             if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
                 return Err(DocError::Invalid(
@@ -18646,7 +18692,7 @@ fn feature_tools_with_constructor(
             let coil = Traced::unnamed(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?);
             Ok(vec![coil.with_recipe(tool_recipe(doc, f, vals))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
             // Which segments come from the drawn curve of the segment before them, outline then
@@ -18681,6 +18727,9 @@ fn feature_tools_with_constructor(
                         "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
                     ));
                 }
+                if *continuity != [kernel::Continuity::G0; 2] {
+                    return Err(DocError::Invalid("not supported yet: a loft along a centerline whose ends are above g0".into()));
+                }
                 if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
                     return Err(DocError::Invalid("not supported yet: a centerline on a loft whose sections have holes".into()));
                 }
@@ -18692,7 +18741,8 @@ fn feature_tools_with_constructor(
                 // Connectors on the outlines, and how the loft leaves its ends (#16528).
                 let shaped: Vec<loft_shape::ShapeSection> =
                     secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
-                let shape = loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                // How smoothly it meets each end section's extrusion (#20545).
+                let shape = kernel::LoftShape { continuity: *continuity, ..loft_shape::kernel_shape(connectors, leave, &shaped)? };
                 if rails.is_empty() {
                     kernel::loft_regions_shaped(&secs, &joins, &shape)?
                 } else {
@@ -26378,6 +26428,7 @@ fn eval_finger_joint(
 /// construction both live below the record boundary; document replay only restores state.
 /// A mesh repaired for Convert Mesh's Repair option, refused with what is still wrong when the
 /// repair cannot close it.
+#[cfg(feature = "mesh-convert")]
 fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_feature_mesh_fit::ops::mesh::MeshRepair> {
     // A cancelled repair stays a cancelled kernel step (the words of the kernel's own), not a
     // refusal of the mesh.
@@ -26405,7 +26456,7 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_
     Ok(repaired)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mesh-convert"))]
 mod repair_mesh_tests {
     use super::*;
 
@@ -26440,6 +26491,27 @@ mod repair_mesh_tests {
     }
 }
 
+/// The mesh Convert Mesh converts with the Repair option: the repaired one.
+#[cfg(feature = "mesh-convert")]
+fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
+    let solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. } = repair_mesh(positions, triangles)?;
+    Ok((positions, triangles))
+}
+
+/// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
+#[cfg(not(feature = "mesh-convert"))]
+fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
+    Err(DocError::Invalid("Convert Mesh's Repair option is not available in this build".into()))
+}
+
+/// A build without `mesh-convert` (the kernel stub build) has no Standard method; Reconstruct
+/// stays.
+#[cfg(not(feature = "mesh-convert"))]
+fn reconstruct_mesh(_: &[Vec3], _: &[[u32; 3]], _: f64) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind)> {
+    Err(DocError::Invalid("Convert Mesh's Standard method is not available in this build; the Reconstruct method is".into()))
+}
+
+#[cfg(feature = "mesh-convert")]
 fn reconstruct_mesh(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
@@ -28661,9 +28733,9 @@ fn eval_feature_kind(
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
             // Repair first, when asked, then convert the repaired mesh by either method.
-            let repaired = if *repair { Some(repair_mesh(positions, triangles)?) } else { None };
+            let repaired = if *repair { Some(repaired_mesh(positions, triangles)?) } else { None };
             let (positions, triangles) = match &repaired {
-                Some(solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. }) => (positions.as_slice(), triangles.as_slice()),
+                Some((positions, triangles)) => (positions.as_slice(), triangles.as_slice()),
                 None => (positions, triangles),
             };
             let converted = match method {
