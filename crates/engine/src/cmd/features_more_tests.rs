@@ -696,7 +696,11 @@ fn a_rib_along_a_spline_follows_it_exactly() {
     }
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
     assert_eq!(faces(&reopened), faces(&sampled), "a rib saved before keeps its outline");
-    run(&mut reopened, "timeline.redefine", json!({"feature": "Rib", "command": "solid.rib", "params": {"sketch": "Mid", "curves": ["s1"], "thickness": 2}}));
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": "Rib", "command": "solid.rib", "params": {"sketch": "Mid", "curves": ["s1"], "thickness": 2}}),
+    );
     assert_eq!(faces(&reopened), faces(&sampled), "Edit Feature keeps the outline the rib has");
     let cold = Session::new(solidcraft_doc::Document::from_json(&exact.doc.to_json()).unwrap());
     assert_eq!(faces(&cold), faces(&exact));

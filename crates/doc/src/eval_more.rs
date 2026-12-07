@@ -261,7 +261,11 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     }
     let mut tools = Vec::new();
     for g in &groups {
-        tools.push(if *normal { rib_tool_normal(st, &ss, g, t, depth, *flip)? } else { rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves)? });
+        tools.push(if *normal {
+            rib_tool_normal(st, &ss, g, t, depth, *flip)?
+        } else {
+            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves)?
+        });
     }
     Ok(tools)
 }
@@ -418,7 +422,16 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
 /// A rib wall: the band swept from the curves across the plane by `depth` (or to the body),
 /// `t` thick about the sketch plane.
 #[allow(clippy::too_many_arguments)]
-fn rib_tool(st: &ModelState, ss: &SolvedSketch, ids: &[String], t: f64, depth: Option<f64>, flip: bool, extend: bool, whole_curves: bool) -> Result<Traced> {
+fn rib_tool(
+    st: &ModelState,
+    ss: &SolvedSketch,
+    ids: &[String],
+    t: f64,
+    depth: Option<f64>,
+    flip: bool,
+    extend: bool,
+    whole_curves: bool,
+) -> Result<Traced> {
     let mut pts = chain_points(ss, ids)?;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
