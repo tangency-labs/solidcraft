@@ -1600,6 +1600,41 @@ fn a_shaded_views_picture_follows_the_parts_colour() {
     assert_eq!(red, coloured(&mut s, "#ff0000"));
 }
 
+/// A front view and its projected top view use the same assigned colour without lighting. The
+/// SVG keeps each view's visible edges over its picture, and a saved drawing keeps the style.
+#[test]
+fn unlit_views_export_assigned_colours_with_visible_edges() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    in_the_model(
+        &mut s,
+        "appearance.assign",
+        json!({"bodies": ["Block"], "color": "#d9813c", "pbr": {"metallic": 0.0, "roughness": 0.85, "dielectric_ior": 1.5}}),
+    );
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "unlit_visible"}}));
+
+    let assigned = [0xd9, 0x81, 0x3c, 0xff];
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+    let svg = reply["svg"].as_str().unwrap();
+    for view in [front, top] {
+        let marker = format!("<g data-object=\"{view}\" data-kind=\"view\">");
+        let group = svg.split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
+        let (image, edges) = group.split_once("data:image/png;base64,").unwrap().1.split_once('"').unwrap();
+        assert!(edges.contains("<path "), "view {view} has visible edges over the image");
+        let bytes = solidcraft_doc::canvas::base64_decode(image).unwrap();
+        let picture = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(picture.get_pixel(picture.width() / 2, picture.height() / 2).0, assigned, "view {view}");
+    }
+
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = reopened(&mut s, drawing, "unlit-views.sc");
+    let bytes = exported(&mut opened, json!({"sheet": ids::encode(sheet), "format": "png", "colour": "rgb", "dpi": 50.8}));
+    let png = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    // Two pixels per millimetre on A3 landscape, measured down from the sheet's top.
+    for y in [150, 220] {
+        assert_eq!(png.get_pixel(300, 2 * (297 - y)).0, assigned, "view centred at (150, {y})");
+    }
+}
+
 #[test]
 fn sheet_sketch_statuses_and_supported_strokes_reach_the_export() {
     let (mut s, sheet, _) = front_and_top();
