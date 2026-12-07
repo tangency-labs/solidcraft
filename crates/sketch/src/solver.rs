@@ -16,6 +16,7 @@
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::decompose::Budget;
 use crate::linalg::{Mat, Reduced, solve as lin_solve, solve_unless};
@@ -402,8 +403,8 @@ impl State<'_> {
                     let Some(hit) = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten() else {
                         return f64::INFINITY;
                     };
-                    let Some((_, tangent)) =
-                        solidcraft_kernel::services::brep::eval::CurveEval::new(&record).ok().and_then(|c| c.derivs(hit.parameter))
+                    let Some(CurveAt::Velocity { first: tangent, .. }) =
+                        solidcraft_kernel::curves::curve_at(&record, hit.parameter, CurveOrder::Velocity).ok().flatten()
                     else {
                         return f64::INFINITY;
                     };

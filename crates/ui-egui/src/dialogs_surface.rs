@@ -245,6 +245,17 @@ pub(crate) fn levels(allowed: &[Continuity]) -> Levels {
     Levels::new(order(allowed.first()), order(allowed.last()))
 }
 
+/// The levels the active kernel builds for `by` (`Construction::offered`), for the shared
+/// continuity picker, keeping `saved`: a saved level it does not build stays shown and kept, never
+/// lowered, as in [`continuity_row`].
+pub(crate) fn offered_keeping(by: Construction, saved: Option<usize>) -> Levels {
+    let offered = levels(&by.offered());
+    match saved {
+        Some(saved) if !offered.contains(saved) => Levels::new(offered.lowest().min(saved), offered.highest().max(saved)),
+        _ => offered,
+    }
+}
+
 /// The continuity picker's hover text in the user's language: a line per level, then `note`.
 pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
     levels.help(|id| solidcraft_ui_text::tr_by_id(id).to_string(), note)
@@ -437,8 +448,11 @@ const EXTENTS: [&str; 2] = ["Distance", "To Object"];
 const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
 const EXTEND_LAW: usize = 3;
 
-/// The levels an extension builds beside Natural: Tangent (G1) and Curvature (G2).
-const EXTEND_LEVELS: Levels = Levels::new(1, 2);
+/// The levels an extension offers beside Natural, as the active kernel builds them
+/// (`Construction::Extend`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays shown.
+fn extend_levels(saved: Option<usize>) -> Levels {
+    offered_keeping(Construction::Extend, saved)
+}
 
 /// A stored extension's mode as an index into [`EXTEND_MODES`].
 fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode) -> usize {
@@ -652,10 +666,9 @@ pub(crate) fn rows(
             if *mode != EXTEND_LAW {
                 let mut level = (*mode > 0).then_some(*mode);
                 // Natural's own hover line first, then a line per level.
-                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(EXTEND_LEVELS, None));
-                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, EXTEND_LEVELS, &help, |field| {
-                    render(host, [field])
-                });
+                let levels = extend_levels(level);
+                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(levels, None));
+                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, levels, &help, |field| render(host, [field]));
                 *mode = level.unwrap_or(0);
             }
         }
@@ -2089,6 +2102,17 @@ mod tests {
         h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
         h.frames(2);
         assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G2 })), "an offered level is chosen");
+    }
+
+    /// A row that asks the kernel for its levels keeps a saved level outside them shown: Match
+    /// builds G1 to G3, and a saved G4 widens the run to it; nothing saved, or a level inside,
+    /// leaves the kernel's run.
+    #[test]
+    fn offered_levels_keep_a_saved_level_shown() {
+        assert_eq!(offered_keeping(Construction::Match, None), Levels::new(1, 3));
+        assert_eq!(offered_keeping(Construction::Match, Some(2)), Levels::new(1, 3));
+        assert_eq!(offered_keeping(Construction::Match, Some(4)), Levels::new(1, 4));
+        assert_eq!(offered_keeping(Construction::Extend, None), Levels::new(1, 2), "Tangent and Curvature beside Natural");
     }
 
     #[test]
