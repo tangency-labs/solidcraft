@@ -203,6 +203,7 @@ fn a_pass_maps_the_timeline_once_not_for_each_key() {
     let (own, pass) = counts(64);
     assert!(own >= 1, "no key of the cuts found a body's part through its feature");
     assert!(pass < own, "the pass mapped the timeline {pass} times, its keys alone {own} times on their own sets");
+    assert!(pass <= 1, "the pass mapped the timeline {pass} times, more than once");
 }
 
 /// `cargo test -p solidcraft-doc --lib eval_key_components_bench -- --ignored --nocapture`
