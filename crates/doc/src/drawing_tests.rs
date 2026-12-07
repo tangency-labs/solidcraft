@@ -156,13 +156,20 @@ fn a_drawing_keeps_its_saved_drafting_profile() {
 }
 
 #[test]
-fn asme_sheet_zones_use_the_saved_drafting_profile_on_iso_paper() {
-    let mut d = plate();
-    assert!(!d.sheet_uses_asme_border(&d.sheets[0]));
+fn an_explicit_iso_profile_overrides_ansi_paper_for_border_zones() {
+    use crate::drafting_profile::DraftingProfile;
 
-    d.drafting_profile = DraftingProfile::library().into_iter().find(|profile| profile.id == "asme_y14_5");
-    let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();
-    assert!(read.sheet_uses_asme_border(&read.sheets[0]));
+    let mut drawing = bare();
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet::standard(PaperSize::AnsiB, Orientation::Landscape);
+    sheet.border = Some(DrawingBorderProfile::iso());
+
+    assert_eq!(drawing.sheet_border_zones(&drawing.sheets[0]).unwrap().cap_mm, 6.0);
+    drawing.drafting_profile = Some(DraftingProfile::default());
+    assert!(drawing.sheet_border_zones(&drawing.sheets[0]).is_none());
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    assert_eq!(saved.sheet_border_layout(sheet).unwrap(), Some(DrawingBorderProfile::iso().layout(&sheet.sheet).unwrap()));
 }
 
 #[test]
@@ -1043,6 +1050,81 @@ fn a_newer_builds_drawing_opens_and_keeps_what_it_cant_read() {
     assert!(said.iter().any(|what| what.contains("parts/bolt.sc")), "{said:?}");
     let again: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
     assert_eq!(again["sources"].as_array().unwrap().last(), Some(&bolt));
+}
+
+#[test]
+fn a_custom_drafting_profile_keeps_trailing_zeros_outside_mm() {
+    let mut profile = crate::drafting_profile::DraftingProfile::default();
+    profile.id = "shop_rules".into();
+    profile.number.trailing_zeros = false;
+    profile.trailing_zeros_outside_mm = true;
+    let mut saved = file(&bare());
+    saved["drafting_profile"] = serde_json::to_value(profile).unwrap();
+    let drawing = read(&saved).unwrap();
+
+    assert!(!drawing.dimension_number_format("mm").trailing_zeros);
+    assert!(drawing.dimension_number_format("in").trailing_zeros);
+
+    saved["drafting_profile"]["trailing_zeros_outside_mm"] = json!(false);
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    // An older saved profile without the opt-in still follows its own number format.
+    saved["drafting_profile"].as_object_mut().unwrap().remove("trailing_zeros_outside_mm");
+    assert!(!read(&saved).unwrap().dimension_number_format("in").trailing_zeros);
+
+    let mut built_in = bare();
+    built_in.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    assert!(!built_in.dimension_number_format("mm").trailing_zeros);
+    assert!(built_in.dimension_number_format("in").trailing_zeros);
+}
+
+#[test]
+fn a_sheet_border_uses_saved_zone_dimensions_not_the_profile_name() {
+    use crate::drafting_profile::{BorderZones, DraftingProfile};
+    use solidcraft_geom::drawing_sheet::LabelAlign;
+
+    let mut drawing = bare();
+    let record = Arc::make_mut(&mut drawing.sheets[0]);
+    record.sheet = drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape);
+    record.border = Some(DrawingBorderProfile::iso());
+    let base = record.border.unwrap();
+    let iso = base.layout(&record.sheet).unwrap();
+    let profile = DraftingProfile {
+        id: "house_border".into(),
+        border_zones: Some(BorderZones { cap_mm: 6.0, min_cap_mm: 6.0, strip_mm: 10.0, tight_strip_mm: 8.5 }),
+        ..DraftingProfile::default()
+    };
+    drawing.drafting_profile = Some(profile);
+    let opened = read(&file(&drawing)).unwrap();
+    let sheet = &opened.sheets[0];
+    let resolved = opened.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(sheet.border, Some(base));
+    assert_eq!(resolved.grid_border, iso.grid_border);
+    assert!(resolved.drawing_border.min.x > iso.drawing_border.min.x);
+    let labels = resolved.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+}
+
+#[test]
+fn a_title_block_keeps_its_space_with_the_tighter_zone_strip() {
+    use solidcraft_geom::drawing_sheet::{LabelAlign, SheetSize};
+    use solidcraft_geom::gdt::Standard;
+
+    let mut drawing = bare();
+    drawing.gdt_standard = Some(Standard::AsmeY14_5_2018);
+    let sheet = Arc::make_mut(&mut drawing.sheets[0]);
+    sheet.sheet = drawing_sheet::Sheet { size: SheetSize::Custom { sides_mm: [205.0, 90.0] }, orientation: Orientation::Landscape };
+    sheet.border = Some(DrawingBorderProfile::iso());
+    sheet.title_block = Some(solidcraft_geom::title_block::default_block());
+    let original = sheet.border.unwrap().layout(&sheet.sheet).unwrap();
+    let sheet = &drawing.sheets[0];
+    let tight = drawing.sheet_border_layout(sheet).unwrap().unwrap();
+    assert_eq!(tight.drawing_border, original.drawing_border);
+    assert!(drawing.sheet_title_block_layout(sheet).unwrap().is_some());
+    let labels = tight.frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
 }
 
 #[test]

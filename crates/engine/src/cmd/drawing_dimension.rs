@@ -376,12 +376,12 @@ pub(crate) fn placed(
 /// side first, then try a chain or baseline closer on each side, as for an ordinate set.
 /// A placement we cannot lay out leaves the default alone.
 fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, cmd: &str) -> Option<f64> {
-    let sheet = crate::drawing_view::sheet(d, d.view(dimension.view)?.sheet, cmd).ok()?;
+    let sheet = crate::drawing_view::paper(d, d.view(dimension.view)?.sheet, cmd).ok()?;
     // Single linear dimensions also need to clear the title block.
     let room = if matches!(dimension.kind, DimensionKind::Linear { .. }) {
-        Room::on(d, sheet, cmd).ok()?
+        Room::on(&sheet, cmd).ok()?
     } else {
-        Room { space: d.sheet_drawing_space(sheet).ok()?, block: None }
+        Room { space: sheet.drawing_space().ok()?, block: None }
     };
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).ok()?;
     let fonts = PaperFonts::new(&d.font, &d.language, false);

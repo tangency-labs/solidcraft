@@ -66,7 +66,7 @@ pub(crate) struct SheetTables {
 
 /// Each table on `sheet` of `d`, read from `s`'s design and measured in `lettering`.
 pub(crate) fn sheet_tables(s: &Session, d: &Drawing, sheet: &Sheet, lettering: &PaperFonts) -> SheetTables {
-    let space = drawing_space(d, sheet);
+    let space = drawing_space(sheet);
     let mut out = SheetTables::default();
     for record in d.tables.iter().filter(|t| t.sheet == sheet.id) {
         match place(s, d, record, space, lettering).map(|placed| placed.paper(record.id, kind_of(record), record.table.cap_mm, lettering)) {
@@ -87,8 +87,9 @@ pub(crate) fn kind_of(record: &SheetTable) -> ObjectKind {
 }
 
 /// Where a sheet's tables are anchored: inside its drawing border, or its paper without one.
-pub(crate) fn drawing_space(d: &Drawing, sheet: &Sheet) -> Aabb2 {
-    d.sheet_drawing_space(sheet).unwrap_or_else(|_| Aabb2 { min: Vec2::ZERO, max: sheet.sheet.size_mm().unwrap_or(Vec2::ZERO) })
+pub(crate) fn drawing_space(sheet: &Sheet) -> Aabb2 {
+    let border = sheet.border.as_ref().and_then(|border| border.layout(&sheet.sheet).ok()).map(|layout| layout.drawing_border);
+    border.unwrap_or_else(|| Aabb2 { min: Vec2::ZERO, max: sheet.sheet.size_mm().unwrap_or(Vec2::ZERO) })
 }
 
 /// `record` of `d` placed in drawing space `space`, its words measured in `lettering`.

@@ -88,7 +88,8 @@ pub(crate) fn sheet_revision(d: &Drawing, sheet: u64) -> Option<String> {
 /// drawing border's bottom left corner, or above the title block where the line would run into it.
 pub(crate) fn sheet_line(d: &Drawing, sheet: u64, line: &str) -> std::result::Result<(Group, Vec<Font>), String> {
     let record = d.sheets.iter().find(|s| s.id == sheet).ok_or("the sheet is gone")?;
-    let space = d.sheet_drawing_space(record).map_err(|e| e.to_string())?;
+    let resolved = d.resolved_sheet(record).map_err(|e| e.to_string())?;
+    let space = resolved.drawing_space().map_err(|e| e.to_string())?;
     // The built-in font, in the drawing's language: the stamp reads the same on every sheet.
     let fonts = solidcraft_sketch::PaperFonts::new("", &d.language, true);
     let style = solidcraft_sketch::TextStyle::default();
@@ -96,7 +97,7 @@ pub(crate) fn sheet_line(d: &Drawing, sheet: u64, line: &str) -> std::result::Re
     let set = |at: Vec2| fonts.text(line, at, LINE_HEIGHT_MM, 0.0, &style).map_err(|e| e.to_string());
     let (mut runs, mut used) = set(at)?.ok_or("the stamp sets no text")?;
     let reach = runs.iter().map(|run| run.reach()).fold(0.0_f64, f64::max);
-    if let Some(block) = d.sheet_title_block_layout(record).map_err(|e| e.to_string())?.map(|layout| layout.outline)
+    if let Some(block) = resolved.title_block_outline().map_err(|e| e.to_string())?
         && block.min.x < at.x + reach
         && block.max.x > at.x
         && block.min.y < at.y + LINE_HEIGHT_MM * 2.0

@@ -250,10 +250,8 @@ fn bytes(scene: &Scene) -> String {
 
 /// `record`'s title block text with no cells, in the built-in font: its labels only.
 fn labels(record: &Sheet) -> Set {
-    let layout = record.border.map(|border| border.layout(&record.sheet).unwrap());
     block_text(
         record,
-        layout.as_ref(),
         &Lettering {
             units: String::new(),
             length_format: Default::default(),
@@ -733,7 +731,7 @@ fn a_sheets_frame_prints_its_zone_labels_and_size() {
 
 #[test]
 fn asme_sheet_zones_have_six_millimetre_labels() {
-    for (paper, standard, expected_mm) in [("a3", None, 3.5), ("ansi_b", None, 6.0), ("a3", Some("asme"), 6.0)] {
+    for (paper, standard, expected_mm) in [("a3", None, 3.5), ("ansi_b", None, 6.0), ("a3", Some("asme"), 6.0), ("ansi_b", Some("iso"), 3.5)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 20}));
         run(&mut s, "drawing.create", json!({"first_sheet_paper": {"size": {"standard": paper}}, "omit_first_sheet_title_block": true}));
@@ -743,6 +741,7 @@ fn asme_sheet_zones_have_six_millimetre_labels() {
         let sheet = s.drawing("test").unwrap().sheets[0].id;
         let scene = built(&s, sheet).scene;
         scene.validate().unwrap();
+        assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&scene));
 
         let labels: Vec<_> = scene
             .groups
@@ -3538,8 +3537,7 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (record, on) = (sheet_of(&d, sheet).unwrap(), views_on(&s, &d, sheet).unwrap());
     let shown = crate::drawing_view::shown(&s);
     let lettering = Lettering::of(&s, &d);
-    let layout = d.sheet_border_layout(record).unwrap();
-    let (text, _) = block_text(record, layout.as_ref(), &lettering, &[], true).unwrap();
+    let (text, _) = block_text(record, &lettering, &[], true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let mut prepared = PreparedBodies::default();
     let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &[], &mut prepared, None, *id, view)));

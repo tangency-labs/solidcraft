@@ -58,8 +58,7 @@ fn on_sheet(s: &Session, id: u64) -> (crate::drawing_scene::TableState, Option<A
 
 /// Where the open drawing's first sheet anchors its tables.
 fn space(s: &Session) -> Aabb2 {
-    let d = s.drawing("test").unwrap();
-    crate::drawing_table_paper::drawing_space(d, &d.sheets[0])
+    crate::drawing_table_paper::drawing_space(&s.drawing("test").unwrap().sheets[0])
 }
 
 fn near(a: Vec2, b: Vec2) -> bool {
@@ -186,7 +185,7 @@ fn a_parts_list_starts_without_a_finish_column_and_prints_the_finish_once_added(
         let d = s.drawing("test").unwrap().clone();
         let table = d.tables.by_id(list).unwrap();
         let lettering = PaperFonts::new(&d.font, &d.language, true);
-        let placed = place(s, &d, table, drawing_space(&d, &d.sheets[0]), &lettering).ok().unwrap();
+        let placed = place(s, &d, table, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
         std::iter::once(&placed.layout.heading)
             .chain(&placed.layout.rows)
             .flat_map(|row| &row.cells)
@@ -246,15 +245,14 @@ fn a_tables_place_follows_its_record_and_the_paper() {
 #[test]
 fn a_tables_space_is_inside_the_drawing_border() {
     let s = assembly();
-    let d = s.drawing("test").unwrap();
-    let mut sheet = (*d.sheets[0]).clone();
+    let mut sheet = (*s.drawing("test").unwrap().sheets[0]).clone();
     let paper = sheet.sheet.size_mm().unwrap();
     let border = sheet.border.as_ref().unwrap().layout(&sheet.sheet).unwrap().drawing_border;
-    let space = crate::drawing_table_paper::drawing_space(d, &sheet);
+    let space = crate::drawing_table_paper::drawing_space(&sheet);
     assert_eq!((space.min, space.max), (border.min, border.max));
     assert!(space.min.x > 0.0 && space.max.x < paper.x, "{space:?}");
     sheet.border = None;
-    let bare = crate::drawing_table_paper::drawing_space(d, &sheet);
+    let bare = crate::drawing_table_paper::drawing_space(&sheet);
     assert_eq!((bare.min, bare.max), (Vec2::ZERO, paper));
 }
 
@@ -381,7 +379,7 @@ fn the_window_keeps_a_table_until_what_it_reads_changes() {
     settled(&mut s);
     let d = s.drawing("test").unwrap().clone();
     let lettering = PaperFonts::new(&d.font, &d.language, true);
-    let placed = place(&s, &d, d.tables.by_id(table).unwrap(), drawing_space(&d, &d.sheets[0]), &lettering).ok().unwrap();
+    let placed = place(&s, &d, d.tables.by_id(table).unwrap(), drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
     let names: Vec<_> = placed.layout.rows.iter().flat_map(|row| &row.cells).flat_map(|cell| &cell.lines).map(|line| line.text.as_str()).collect();
     assert!(names.contains(&"Long bolt"), "the list shows the part's new name: {names:?}");
 }
@@ -404,7 +402,7 @@ fn a_tables_words_stand_where_their_cells_say() {
         let scene = crate::drawing_scene::build(&s, &d, sheet).unwrap().scene;
         let lettering = PaperFonts::new(&d.font, &d.language, true);
         let record = d.tables.by_id(table).unwrap();
-        let placed = place(&s, &d, record, drawing_space(&d, &d.sheets[0]), &lettering).ok().unwrap();
+        let placed = place(&s, &d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
         let group = scene.groups.iter().find(|g| g.object == table).unwrap();
         let mut runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
         let lines: Vec<_> =
@@ -789,7 +787,7 @@ fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str], expected
     assert!(state.drawn && !state.failed && state.why.is_none(), "{state:?}");
     let record = d.tables.by_id(table).unwrap();
     let lettering = PaperFonts::new(&d.font, &d.language, true);
-    let placed = place(s, &d, record, drawing_space(&d, &d.sheets[0]), &lettering).ok().unwrap();
+    let placed = place(s, &d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
     let printed: Vec<_> = record.table.columns.iter().filter(|c| c.printed).collect();
     let default_columns: &[&str] = if columns.contains(&"part_number") {
         &["item", "quantity", "part_number", "name", "description", "material", "mass"]

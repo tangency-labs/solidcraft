@@ -1247,10 +1247,9 @@ fn drawn_box(sheet: &crate::drawing_scene::SheetScene, added: &Value) -> Aabb2 {
 #[test]
 fn a_default_linear_dimension_uses_the_side_inside_the_drawing_space() {
     let (mut s, view) = front_view();
-    let drawing = s.drawing("test").unwrap();
-    let record = &drawing.sheets[0];
+    let record = &s.drawing("test").unwrap().sheets[0];
     let paper = record.sheet.size_mm().unwrap();
-    let space = drawing.sheet_drawing_space(record).unwrap();
+    let space = record.drawing_space().unwrap();
     let view = ids::encode(view);
     run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [200.0, paper.y - 15.0 - 11.0]}}}));
     let kind = json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}});
@@ -1272,10 +1271,9 @@ fn a_default_linear_dimension_keeps_clear_of_the_title_block() {
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "compact"}));
     let view = ids::encode(view);
     run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [350.0, 78.0]}}}));
-    let drawing = s.drawing("test").unwrap();
-    let room = crate::drawing_view::Room::on(drawing, &drawing.sheets[0], "test").unwrap();
-    let space = room.space;
-    let block = room.block.unwrap();
+    let record = &s.drawing("test").unwrap().sheets[0];
+    let space = record.drawing_space().unwrap();
+    let block = record.title_block_outline().unwrap().unwrap();
     let kind = json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 0], "direction": "horizontal"}});
     let automatic = run(&mut s, ADD, json!({"view": view, "kind": kind}));
     let manual = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": -10.0}));
@@ -1315,8 +1313,7 @@ fn default_chain_and_baseline_sets_fit_inside_the_drawing_space() {
         let manual = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": -10.0}));
         let opposite = run(&mut s, ADD, json!({"view": view, "kind": kind, "offset_mm": 10.0}));
         let sheet = sheet_now(&s);
-        let drawing = s.drawing("test").unwrap();
-        let space = drawing.sheet_drawing_space(&drawing.sheets[0]).unwrap();
+        let space = s.drawing("test").unwrap().sheets[0].drawing_space().unwrap();
         let fits = |bounds: Aabb2| space.contains(bounds.min) && space.contains(bounds.max);
         let bounds = drawn_box(&sheet, &automatic);
         assert!(fits(bounds), "default set {kind} draws at {bounds:?}, outside {space:?}");
@@ -1459,7 +1456,7 @@ fn an_ordinate_set_keeps_inside_the_border_not_only_on_the_paper() {
     let block = view_boundary(&sheet, front);
     assert!((block.min.y - 28.0).abs() < 1e-6, "{block:?}");
     let d = s.drawing("test").unwrap().clone();
-    let room = crate::drawing_view::Room::on(&d, &d.sheets[0], "test").unwrap();
+    let room = crate::drawing_view::Room::on(&d.sheets[0], "test").unwrap();
     assert!(room.space.min.y > 0.0 && room.space.min.y < block.min.y, "the border lies between the paper's edge and the block: {room:?}");
     let drawn = drawn_box(&sheet, &set);
     assert!(room.holds(&drawn), "the set {drawn:?} leaves the drawing space {room:?}");

@@ -839,37 +839,20 @@ fn the_frame_writes_the_sheets_size_below_its_grid_reference_border() {
 }
 
 #[test]
-fn the_asme_border_fits_six_millimetre_zone_labels() {
-    let profile = DrawingBorderProfile::iso();
-    for size in PaperSize::ALL.into_iter().filter(|size| size.is_asme()) {
-        for orientation in [Orientation::Landscape, Orientation::Portrait] {
-            let sheet = Sheet::standard(size, orientation);
-            let iso = profile.layout(&sheet).unwrap();
-            let asme = profile.layout_asme(&sheet, Vec2::ZERO).unwrap();
-            assert_eq!(asme.grid_border, iso.grid_border);
-            assert!(asme.drawing_border.min.x > iso.drawing_border.min.x);
-            assert!(asme.drawing_border.min.y > iso.drawing_border.min.y);
-            let labels = asme.frame_labels();
-            let zones: Vec<_> = labels.iter().filter(|label| label.align == LabelAlign::Centre).collect();
-            assert_eq!(zones.len(), 2 * (asme.rows.len() + asme.columns.len()));
-            assert!(zones.iter().all(|label| (label.cap_mm - 6.0).abs() < EPS));
-            assert!(labels.iter().any(|label| label.text == size.label() && label.align == LabelAlign::Left));
-        }
-    }
-}
+fn a_border_profile_lays_out_its_own_zone_heights() {
+    let sheet = Sheet::standard(PaperSize::AnsiB, Orientation::Landscape);
+    let base = DrawingBorderProfile::iso();
+    let large = DrawingBorderProfile { grid_border_mm: 8.5, zone_label_cap_mm: 6.0, zone_label_min_cap_mm: 6.0, ..base };
+    let too_narrow = DrawingBorderProfile { grid_border_mm: 5.0, ..large };
 
-#[test]
-fn the_asme_border_keeps_room_for_an_existing_title_block() {
-    let sheet = Sheet { size: SheetSize::Custom { sides_mm: [205.0, 90.0] }, orientation: Orientation::Landscape };
-    let profile = DrawingBorderProfile::iso();
-    let iso = profile.layout(&sheet).unwrap();
-    let block = crate::title_block::default_block();
-    let asme = profile.layout_asme(&sheet, block.size_mm).unwrap();
-    assert_eq!(asme.drawing_border, iso.drawing_border);
-    block.layout(&asme).unwrap();
-    let zones: Vec<_> = asme.frame_labels().into_iter().filter(|label| label.align == LabelAlign::Centre).collect();
-    assert!(!zones.is_empty());
-    assert!(zones.iter().all(|label| (label.cap_mm - 6.0).abs() < EPS));
+    let labels = large.layout(&sheet).unwrap().frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+    assert!(too_narrow.layout(&sheet).unwrap().frame_labels().iter().all(|label| label.align != LabelAlign::Centre));
+
+    let old = serde_json::to_value(base).unwrap();
+    assert!(old.get("zone_label_cap_mm").is_none() && old.get("zone_label_min_cap_mm").is_none());
+    assert_eq!(serde_json::from_value::<DrawingBorderProfile>(old).unwrap(), base);
 }
 
 /// A profile saved before had no labels and keeps printing none; the built-in one asks for them.

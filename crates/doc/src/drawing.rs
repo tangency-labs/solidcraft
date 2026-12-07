@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
-use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, SheetLayout, SheetSize};
+use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout, SheetSize};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
@@ -420,8 +420,12 @@ impl Sheet {
 
     /// Its title block laid out on its drawing border (none without a block): each cell's place.
     pub fn title_block_layout(&self) -> Result<Option<TitleBlockLayout>> {
-        let border = self.border.as_ref().map(|border| border.layout(&self.sheet)).transpose().map_err(from_sheet)?;
-        self.title_block_on(border.as_ref())
+        self.title_block_on(self.border_layout()?.as_ref())
+    }
+
+    /// The border layout used for this sheet's drawing space, title block and printed marks.
+    pub fn border_layout(&self) -> Result<Option<SheetLayout>> {
+        self.border.as_ref().map(|border| border.layout(&self.sheet)).transpose().map_err(from_sheet)
     }
 
     /// Its title block on the resolved border layout.
@@ -584,8 +588,7 @@ impl Drawing {
     pub fn dimension_number_format(&self, units: &str) -> NumberFormat {
         let profile = self.drafting_profile();
         let mut number = profile.number;
-        if profile.id == "asme_y14_5" && unit_scale(units).1 != "mm" {
-            // Y14.5-2018 1.6.1 applies to millimetre dimensions.
+        if profile.trailing_zeros_outside_mm && unit_scale(units).1 != "mm" {
             number.trailing_zeros = true;
         }
         number
@@ -1057,42 +1060,77 @@ impl Drawing {
         self.sources.iter().find(|s| s.path.is_none()).map(|s| s.id)
     }
 
-    /// Whether the sheet's paper size or the drawing's selected standard calls for an ASME border.
-    pub fn sheet_uses_asme_border(&self, sheet: &Sheet) -> bool {
-        let asme_size = matches!(sheet.sheet.size, SheetSize::Standard(size) if size.is_asme());
-        // A profile inferred from the first sheet's size does not set the border on a different sheet.
-        let selected = self.drafting_profile.is_some() || self.gdt_standard.is_some();
-        asme_size || (selected && self.drafting_profile().id == "asme_y14_5")
+    /// The zone dimensions supplied by the profile selected for this sheet, if any.
+    pub fn sheet_border_zones(&self, sheet: &Sheet) -> Option<crate::drafting_profile::BorderZones> {
+        use solidcraft_geom::gdt::Standard;
+
+        // A saved profile (even one with no zone override) takes precedence. Without it,
+        // honour an explicit standard or infer the built-in per sheet, not from another sheet.
+        let [default, _, asme] = DraftingProfile::built_ins();
+        let profile = self.drafting_profile.as_ref().unwrap_or_else(|| match self.gdt_standard {
+            Some(Standard::AsmeY14_5_2018) => asme,
+            Some(Standard::Iso1101_2017Iso5459_2024) => default,
+            None if matches!(sheet.sheet.size, SheetSize::Standard(size) if size.is_asme()) => asme,
+            None => default,
+        });
+        profile.border_zones
     }
 
-    /// Lays out the sheet's border using its paper size and the drawing's selected standard.
+    /// The sheet used for layout, with its drafting profile applied without changing its stored border.
+    /// Consumers should resolve once then use the sheet's ordinary layout methods.
+    pub fn resolved_sheet<'a>(&self, sheet: &'a Sheet) -> Result<Cow<'a, Sheet>> {
+        let replace = |border| {
+            if sheet.border == Some(border) { Cow::Borrowed(sheet) } else { Cow::Owned(Sheet { border: Some(border), ..(*sheet).clone() }) }
+        };
+        let Some(base) = sheet.border else { return Ok(Cow::Borrowed(sheet)) };
+        let layout = |border: &DrawingBorderProfile| border.layout(&sheet.sheet).map_err(from_sheet);
+        layout(&base)?;
+        if !base.zone_labels {
+            return Ok(Cow::Borrowed(sheet));
+        }
+
+        let Some(zones) = self.sheet_border_zones(sheet) else { return Ok(Cow::Borrowed(sheet)) };
+        zones.validate()?;
+        let border = DrawingBorderProfile { zone_label_cap_mm: zones.cap_mm, zone_label_min_cap_mm: zones.min_cap_mm, ..base };
+
+        // Keep the outside edge of the strip fixed when adding width. Only the resolved copy
+        // is inset; separately saved border settings never change.
+        let m = base.laid_out_margins();
+        let extra = (zones.strip_mm - base.grid_border_mm).max(0.0);
+        let preferred = DrawingBorderProfile {
+            margins: Margins { left_mm: m.left_mm + extra, right_mm: m.right_mm + extra, top_mm: m.top_mm + extra, bottom_mm: m.bottom_mm + extra },
+            filing_margin: false,
+            grid_border_mm: zones.strip_mm,
+            ..border
+        };
+        // If the title block needs the original drawing space, widen into the margin instead.
+        let tight = DrawingBorderProfile { grid_border_mm: zones.tight_strip_mm, ..border };
+        for candidate in [preferred, tight] {
+            if let Ok(placed) = layout(&candidate)
+                && sheet.title_block_on(Some(&placed)).is_ok()
+            {
+                return Ok(replace(candidate));
+            }
+        }
+        // A custom border can leave no room for either strip; never shrink its title block or
+        // print labels below the resolved minimum to try to make them fit.
+        layout(&border)?;
+        Ok(replace(border))
+    }
+
+    /// The sheet's border in drawing coordinates after applying its profile.
     pub fn sheet_border_layout(&self, sheet: &Sheet) -> Result<Option<SheetLayout>> {
-        sheet
-            .border
-            .as_ref()
-            .map(|border| {
-                if self.sheet_uses_asme_border(sheet) {
-                    let required_space = sheet.title_block.as_ref().map_or(Vec2::ZERO, |block| block.size_mm);
-                    border.layout_asme(&sheet.sheet, required_space)
-                } else {
-                    border.layout(&sheet.sheet)
-                }
-            })
-            .transpose()
-            .map_err(from_sheet)
+        self.resolved_sheet(sheet)?.border_layout()
     }
 
     /// The sheet's drawing space, or the whole paper for a sheet without a border.
     pub fn sheet_drawing_space(&self, sheet: &Sheet) -> Result<Aabb2> {
-        match self.sheet_border_layout(sheet)? {
-            Some(layout) => Ok(layout.drawing_border),
-            None => Ok(Aabb2 { min: Vec2::ZERO, max: sheet.sheet.size_mm().map_err(from_sheet)? }),
-        }
+        self.resolved_sheet(sheet)?.drawing_space()
     }
 
     /// The sheet's title block on its resolved drawing border.
     pub fn sheet_title_block_layout(&self, sheet: &Sheet) -> Result<Option<TitleBlockLayout>> {
-        sheet.title_block_on(self.sheet_border_layout(sheet)?.as_ref())
+        self.resolved_sheet(sheet)?.title_block_layout()
     }
 
     /// A sheet's own rules, and that the source it documents is one of the drawing's.
