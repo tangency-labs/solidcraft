@@ -2198,6 +2198,7 @@ pub struct DragKeys {
     /// drag): by `angle` radians about the world line through `origin` along `axis`. Not with
     /// `at` and `point`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DragRotate")]
     pub rotate: Option<DragRotate>,
     /// Reply `continuous`, for a drag that goes on over several calls (the viewport's). It
     /// changes nothing else. Default: `false`.
@@ -2222,7 +2223,7 @@ pub struct DragTurned {
 pub struct DragRotate {
     /// A point on the line turned about, in world coordinates (mm).
     pub origin: Point3,
-    /// The line's direction, in world coordinates (any nonzero length).
+    /// The line's direction, in world coordinates (any length above 1e-9).
     pub axis: Direction3,
     /// How far to turn, in radians (right-handed about `axis`).
     pub angle: f64,

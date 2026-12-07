@@ -10769,6 +10769,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // In Assemble mode a right-button press on a free part spins it, before the camera can
         // take the drag.
         crate::occurrence_rotate::track(app, ui, rect);
+    } else {
+        // The flat view turns nothing: a turn begun before it came up stops where it is.
+        crate::occurrence_rotate::end(app);
     }
     let input =
         if flat { crate::dialogs_sheet::navigate(app, ui, rect, &resp) } else { crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL) };
