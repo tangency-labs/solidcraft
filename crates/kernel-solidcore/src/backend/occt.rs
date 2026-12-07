@@ -564,8 +564,8 @@ mod tests {
     fn a_routed_cut_is_made_there() {
         let _chosen = crate::route::foreign::choosing();
         crate::route::foreign::set_kernel(crate::route::foreign::Kernel::Occt);
-        let a = crate::route::box_solid(v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0)).unwrap();
-        let b = crate::route::box_solid(v(1.0, 1.0, 1.0), v(3.0, 3.0, 3.0)).unwrap();
+        let a = crate::box_solid(v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0)).unwrap();
+        let b = crate::box_solid(v(1.0, 1.0, 1.0), v(3.0, 3.0, 3.0)).unwrap();
         let cut = crate::route::boolean(&a, &b, BoolOp::Cut).unwrap().unwrap();
         assert!((volume(&cut) - 7.0).abs() < 1e-9);
         assert!(cut.history().is_none(), "the STEP exchange carries no history yet");
@@ -592,7 +592,7 @@ mod tests {
     fn input_solidcore_refuses_goes_to_solidcore() {
         let e = Occt.primitive(&Primitive::Sphere { center: v(0.0, 0.0, 0.0), radius: -1.0 }).unwrap_err();
         assert!(matches!(e, BackendError::Unsupported(_)), "{e:?}");
-        let routed = crate::route::sphere(v(0.0, 0.0, 0.0), -1.0).unwrap_err();
+        let routed = crate::sphere(v(0.0, 0.0, 0.0), -1.0).unwrap_err();
         assert_eq!(routed, crate::build::sphere(v(0.0, 0.0, 0.0), -1.0).unwrap_err());
     }
 
@@ -759,7 +759,7 @@ mod tests {
 
     #[test]
     fn chamfers_shells_and_thickened_sheets_match_solidcore() {
-        let cube = || crate::route::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
+        let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         // One edge, 1 back: a prism of section 1/2 along it.
         same_solid("a chamfered edge", 1000.0 - 5.0, || crate::route::chamfer(&cube()?, &[v(5.0, 0.0, 10.0)], 1.0));
         // Open at the top, walls 1 thick: the 8 x 8 x 9 hollow taken out.
@@ -782,16 +782,20 @@ mod tests {
     fn cylinders_spheres_and_tori_carry_solidcore_s_names() {
         use std::f64::consts::PI;
         let one = |b: crate::Result<Body>| b.map(|b| vec![b]);
-        parity("a cylinder along z", Some(12.0 * PI), || one(crate::route::cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 3.0)));
-        parity("a cylinder along (1, 1, 1)", Some(9.0 * PI), || one(crate::route::cylinder(v(1.0, -2.0, 0.5), v(1.0, 1.0, 1.0), 1.5, 4.0)));
-        parity("a cylinder downward", Some(4.0 * PI), || one(crate::route::cylinder(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 1.0, -4.0)));
+        // The router's order for a primitive (crates/kernel's modelling.rs): Open CASCADE when
+        // chosen, else solidcore.
+        let routed = |p: Primitive| crate::route::foreign::primitive(&p).unwrap_or_else(|| crate::backend::Solidcore.primitive(&p));
+        let cylinder = |base, axis, radius, height| routed(Primitive::Cylinder { base, axis, radius, height });
+        parity("a cylinder along z", Some(12.0 * PI), || one(cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 3.0)));
+        parity("a cylinder along (1, 1, 1)", Some(9.0 * PI), || one(cylinder(v(1.0, -2.0, 0.5), v(1.0, 1.0, 1.0), 1.5, 4.0)));
+        parity("a cylinder downward", Some(4.0 * PI), || one(cylinder(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 1.0, -4.0)));
         let named = |b: Body| {
             assert!(b.history().is_some());
             b
         };
-        let sphere = named(crate::route::sphere(v(1.0, 2.0, 3.0), 1.5).unwrap());
+        let sphere = named(routed(Primitive::Sphere { center: v(1.0, 2.0, 3.0), radius: 1.5 }).unwrap());
         assert!((crate::measure(&sphere).unwrap().volume - 4.5 * PI).abs() < 1e-9);
-        named(crate::route::torus(v(0.0, 0.0, 0.0), 3.0, 1.0).unwrap());
+        named(routed(Primitive::Torus { center: v(0.0, 0.0, 0.0), major: 3.0, minor: 1.0 }).unwrap());
     }
 
     #[test]
@@ -852,7 +856,7 @@ mod tests {
     fn splits_by_a_plane_match_solidcore_piece_by_piece() {
         use crate::route::foreign::{Kernel, fell_back, set_kernel};
         use solidcraft_geom::PlaneGeom as _;
-        let cube = || crate::route::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
+        let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         let at = |o: Vec3, n: Vec3| Plane::from_normal(o, n).unwrap();
         let split = |plane: Plane| move || crate::route::split_body(&cube()?, &crate::SplitTool::Plane(plane));
         // The back (below the plane) first: 3 of the 10 high, then 7.
@@ -865,7 +869,7 @@ mod tests {
         let half = std::f64::consts::PI * 4.0 * 5.0 / 2.0;
         same_pieces("a cylinder halved along its axis", &[half, half], || {
             crate::route::split_body(
-                &crate::route::cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 5.0)?,
+                &crate::cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 5.0)?,
                 &crate::SplitTool::Plane(at(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0))),
             )
         });
@@ -883,7 +887,7 @@ mod tests {
     #[test]
     fn the_split_feature_s_halves_match_solidcore() {
         use solidcraft_geom::PlaneGeom as _;
-        let cube = || crate::route::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
+        let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         let plane = Plane::from_normal(v(0.0, 0.0, 3.0), v(0.0, 0.0, 1.0)).unwrap();
         let half =
             |positive: bool| move || crate::half_space(&cube()?, &plane, positive)?.0.ok_or_else(|| crate::KernelError::Failed("empty".into()));
@@ -935,7 +939,7 @@ mod tests {
     #[test]
     fn the_fillet_feature_s_rounds_match_solidcore() {
         use std::f64::consts::PI;
-        let cube = || crate::route::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
+        let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         let removing = |edges: Vec<Vec3>, r: f64| {
             move || {
                 let (b, gone) = crate::route::fillet_removing(&cube()?, &edges, r, FilletTurn::Mitre)?;
@@ -970,7 +974,7 @@ mod tests {
     #[test]
     fn rounds_of_several_radii_match_solidcore() {
         use std::f64::consts::PI;
-        let cube = || crate::route::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
+        let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         let off = |r: f64| 10.0 * r * r * (1.0 - PI / 4.0);
         // Two edges apart (top front, bottom back), r 1 and r 2: each its own section along 10.
         same_solid("two edges apart, r 1 and r 2", 1000.0 - off(1.0) - off(2.0), || {
@@ -981,7 +985,7 @@ mod tests {
     #[test]
     fn automatic_turns_of_edges_apart_match_solidcore() {
         use std::f64::consts::PI;
-        let cube = || crate::route::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
+        let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         let off = |r: f64| 10.0 * r * r * (1.0 - PI / 4.0);
         same_solid("one edge, turns automatic", 1000.0 - off(1.0), || {
             crate::route::fillet_removing(&cube()?, &[v(5.0, 0.0, 10.0)], 1.0, FilletTurn::Auto).map(|(b, _)| b)
@@ -1001,7 +1005,7 @@ mod tests {
 
     #[test]
     fn the_chamfer_feature_s_chamfers_match_solidcore() {
-        let cube = || crate::route::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
+        let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         // One edge, 1 back: a prism of section 1/2 along it; two edges apart, twice that.
         same_solid("one edge", 995.0, || crate::route::chamfer_carrying_face(&cube()?, &[v(5.0, 0.0, 10.0)], 1.0));
         same_solid("two edges apart", 990.0, || crate::route::chamfer_carrying_face(&cube()?, &[v(5.0, 0.0, 10.0), v(5.0, 10.0, 0.0)], 1.0));
@@ -1010,7 +1014,7 @@ mod tests {
     #[test]
     fn a_round_too_large_reads_as_solidcore_s() {
         use crate::route::foreign::{Kernel, set_kernel};
-        let cube = || crate::route::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap();
+        let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap();
         let _chosen = crate::route::foreign::choosing();
         let edges = [v(5.0, 0.0, 10.0)];
         set_kernel(Kernel::Solidcore);
