@@ -1562,6 +1562,15 @@ fn make_compatible_mapped(
     Ok(trace)
 }
 
+/// Elevate degrees and insert the exact union of knots, without clustering nearby knots.
+/// Polynomial curves receive unit homogeneous weights when a rational curve is present.
+/// Parameter domains are mapped affinely to a common interval when necessary.
+///
+/// Errors are the same as [`make_compatible_knot_tol`].
+pub fn make_compatible_exact(curves: &mut [Curve]) -> Result<()> {
+    make_compatible_mapped(curves, None, None).map(|_| ())
+}
+
 /// [`make_compatible_knot_tol`] with the default knot tolerance `0`
 /// (`N_CrvsMakeCompatible`).
 pub fn make_compatible(curves: &mut [Curve]) -> Result<()> {

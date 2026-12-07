@@ -441,6 +441,46 @@ fn paired_sections(
         sections.push(curves);
     }
     take_partner_weights(&mut sections)?;
+    // Convert each corresponding piece to a common exact spline basis before pairing.
+    // Keep already paired columns unchanged, including their parameter domains.
+    let columns = sections.first().map_or(0, Vec::len);
+    if sections.iter().all(|s| s.len() == columns) {
+        for column in 0..columns {
+            let plains: Vec<_> = sections.iter().filter_map(|s| s.get(column)).collect();
+            if plains
+                .first()
+                .is_some_and(|first| plains.iter().all(|p| first.0.pairs(&p.0)))
+            {
+                continue;
+            }
+            let mut curves: Vec<_> = plains.iter().map(|(_, n)| n.clone()).collect();
+            crate::nurbs::crv_tool::p2::make_compatible_exact(&mut curves)?;
+            for (section, curve) in sections.iter_mut().zip(curves) {
+                let rational = curve.is_rational();
+                let mut points = Vec::new();
+                let mut weights = Vec::new();
+                for cp in curve.cpts() {
+                    let w = if rational { cp.w } else { 1.0 };
+                    if !w.is_finite() || w <= 0.0 {
+                        return Err(invalid("a section's rational weight must be positive"));
+                    }
+                    points.push(Point3::new(cp.x / w, cp.y / w, cp.z / w));
+                    weights.push(w);
+                }
+                let plain = Plain {
+                    degree: curve.degree(),
+                    knots: curve.knots().to_vec(),
+                    points,
+                    weights: rational.then_some(weights),
+                };
+                let entry = section
+                    .get_mut(column)
+                    .ok_or_else(|| invalid("a section's curves"))?;
+                *entry = (plain, curve);
+            }
+        }
+    }
+    take_partner_weights(&mut sections)?;
     let lead = sections.first().ok_or_else(|| invalid("sections"))?;
     let n = lead.len();
     if sections
@@ -1101,13 +1141,23 @@ fn closest_on_section(
     for (i, c) in s_curves.iter().enumerate() {
         let near = crate::query::api_queries::curve_closest_point(k, c, pt)?;
         let (plain, _) = curves.get(i).ok_or_else(|| invalid("a section's curves"))?;
+        // Degree/knot compatibility can normalize the domain, and a straight piece
+        // taking its partner's weights changes its parametrization. Project onto that
+        // exact representation for the wire parameter; retain source distance below.
+        let original = Plain::of(c)?;
+        let parameter = if original.pairs(plain) {
+            near.parameter
+        } else {
+            crate::query::api_queries::curve_closest_point(k, &plain.curve()?, near.closest.point)?
+                .parameter
+        };
         let (Some(&t0), Some(&t1)) = (
             plain.knots.get(plain.degree),
             plain.knots.get(plain.points.len()),
         ) else {
             return Err(invalid("a curve's knots"));
         };
-        let f = ((near.parameter - t0) / (t1 - t0)).clamp(0.0, 1.0);
+        let f = ((parameter - t0) / (t1 - t0)).clamp(0.0, 1.0);
         let d = near.closest.distance;
         if best.is_none_or(|b| d < b.2) {
             #[allow(clippy::cast_precision_loss)] // at most MAX_CURVES
