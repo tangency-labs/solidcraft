@@ -43,6 +43,7 @@ pub mod knot_cut;
 pub mod ordered_solve;
 pub mod parameter_line;
 pub mod rim_coincidence;
+pub mod spline_space;
 pub mod tensor;
 
 /// The highest spline degree the evaluator takes.
