@@ -107,6 +107,7 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{
     ignore_status, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
+use crate::geom::assert_array::ObjectKey as AssertKey;
 use crate::geom::attribute::{ids, Attribute, Behavior};
 use crate::geom::context::{Context, MarkType};
 use crate::geom::extent1d::Extent1d;
@@ -1471,6 +1472,12 @@ impl OffsetExecutive {
                     crate::topology::brep::p2::OldSurface::AddToDeletedList,
                     false,
                 )?;
+                let kept = {
+                    let net = brep.face(f)?.surface.as_ref();
+                    kept.into_iter()
+                        .filter(|(_, trim)| keeps_trim_on_net(kernel, trim, net))
+                        .collect::<Vec<_>>()
+                };
                 for (eu, trim) in kept {
                     brep.edgeuse_mut(eu)?.uv_trim_curve = Some(trim);
                     if let Some(e) = eu::edge(brep, eu)? {
@@ -5061,6 +5068,45 @@ fn raise_kept_trims_by_net_bounds(
         }
     }
     Ok(())
+}
+
+/// Whether the UV trim `trim` a use held on the implicit offset is kept on the face's net `net`
+/// across the swap (#27699), else dropped onto the net again as upstream does. Kept: a trim that
+/// is an exact iso line (every control point on one `u`, or one `v`, bit for bit: the image of a
+/// base edge on an iso line, which the re-drop turned into a dense fit with spans of 1e-7 the
+/// check refuses), a line, and a curved trim that passes the check's own curve tests on `net`
+/// (`SmBSplineCurve::AssertValid` on the face's surface, run once here: cusps 13, repeated
+/// control points 15, kinks 7, ...). A curved trim fitted on the implicit offset can itself carry
+/// spans those tests refuse (`shell_loft_slot_to_circle_builds_across_thicknesses`); it is
+/// dropped again. The tests run without the edge's ends, which only ever pass more (WR-668), so a
+/// kept trim passes them in the check too; any error re-drops.
+fn keeps_trim_on_net(kernel: &Kernel, trim: &Curve, net: Option<&Surface>) -> bool {
+    match trim.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(b) => {
+            is_exact_iso_trim(b)
+                || b.assert_valid_on(kernel, None, false, AssertKey(0), net)
+                    .is_ok_and(|passes| passes)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the B-spline UV trim `b` is an exact iso line: every control point has the same `u`,
+/// or the same `v`, bit for bit (a rational one also the same weight), so the trim is that iso
+/// line exactly.
+fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
+    let Ok(n) = b.nurb_ref() else {
+        return false;
+    };
+    let cpts = n.cpts();
+    let Some(first) = cpts.first() else {
+        return false;
+    };
+    let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
+    let one_weight = !n.is_rational() || cpts.iter().all(|p| same(p.w, first.w));
+    one_weight
+        && (cpts.iter().all(|p| same(p.x, first.x)) || cpts.iter().all(|p| same(p.y, first.y)))
 }
 
 /// The UV trims the uses of face `f`'s loops hold, each with its use.
