@@ -144,7 +144,9 @@ such spline: the curve is cut back exactly to the
 tangent point and keeps its id. A spline keeps its degree and its knots past the cut. Such a
 corner cannot stay as a virtual sharp corner, so a corner that a dimension measures to is refused
 there, and so is a constraint that holds something on the cut curve. Fit-point splines are not
-supported yet. Chamfer stays on lines. Fillet and chamfer take
+supported yet. Chamfer cuts a corner with an arc, a conic or a spline side the same way: each
+side is cut back exactly, on its own curve, to its point at the chamfer distance from the corner,
+and a line joins the two cut ends. Fillet and chamfer take
 several corners at once: pick the corners, set the size once, and every corner is rounded or
 cut alike in one undo step.
 
