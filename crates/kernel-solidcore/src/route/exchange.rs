@@ -3,23 +3,18 @@
 //! (RFC 0021).
 
 use solidcore_record::brep::{Brep, Surface};
-use solidcraft_kernel_api::{Exchange, OpKind, StepRefused};
+use solidcraft_kernel_api::{Exchange, StepRefused};
 
-use super::{Which, which};
 use crate::backend::Solidcore;
 
 /// `text` as a STEP string literal, quoted and escaped.
 pub fn step_string(text: &str) -> String {
-    match which(OpKind::Exchange) {
-        Which::Solidcore => Solidcore.step_string(text),
-    }
+    Solidcore.step_string(text)
 }
 
 /// A record as native STEP geometry, substituting parameter forms for selected analytic surfaces.
 pub fn step_brep_with_forms(record: &Brep, name: &str, use_form: fn(&Surface) -> bool) -> Result<String, StepRefused> {
-    match which(OpKind::Exchange) {
-        Which::Solidcore => Solidcore.step_brep_with_forms(record, name, use_form),
-    }
+    Solidcore.step_brep_with_forms(record, name, use_form)
 }
 
 #[cfg(test)]
