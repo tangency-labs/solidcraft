@@ -169,7 +169,7 @@ pub fn section_ends_meet(first: &Seg2, last: &Seg2, tol: f64) -> bool {
 /// section's plane from the section itself, so a straight section has none to be square to.
 #[must_use]
 pub fn section_spans_plane(segs: &[Seg2]) -> bool {
-    let mut points = Vec::with_capacity(segs.len() * 2);
+    let mut points = Vec::new();
     for seg in segs {
         match seg {
             Seg2::Line { a, b } => points.extend([*a, *b]),
