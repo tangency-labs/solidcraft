@@ -725,7 +725,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let hits = crate::viewport::pick_with_tool(app, Some(&tool), proj, pos);
             // The snap identifies the intended line even when another (projected) edge
             // overlaps it and wins the ordinary curve hit. Both picks can be midpoints.
-            let snapped = sketch_point_at(app, proj, pos);
+            let snapped = sketch_point_at(app, proj, pos).filter(|_| app.viewport.select_other.forced.is_none());
             crate::sketch_tools::clear_snap();
             let midpoint = snapped.and_then(|(_, snap)| snap).and_then(|id| {
                 if id.starts_with("mid:") { return Some(id); }
