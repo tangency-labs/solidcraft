@@ -83,11 +83,11 @@ impl Outline {
         }
         for &(loop_index, index, points) in &self.replacements {
             let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != loop_index).map(|(_, l)| l.clone()).collect();
-            if !solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others) {
-                if let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index)) {
-                    let [p0, p1, p2, p3] = points;
-                    *seg = Seg2::Cubic { p0, p1, p2, p3 };
-                }
+            if !solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others)
+                && let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index))
+            {
+                let [p0, p1, p2, p3] = points;
+                *seg = Seg2::Cubic { p0, p1, p2, p3 };
             }
         }
         self.replacements.clear();
