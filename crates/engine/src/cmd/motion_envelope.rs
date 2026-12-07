@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use solidcraft_doc::joints::{Joint, JointKind, Params, expressed_limits};
 use solidcraft_doc::motion_envelope::{MAX_SAVED_MOTION_ENVELOPE_NAME_CHARS, MAX_SAVED_MOTION_ENVELOPES};
 use solidcraft_doc::{Mat, ModelBody, ModelState, MotionEnvelopeBodyRef, SavedMotionEnvelope};
-use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::api::sweep::SolidMotion;
 use solidcraft_kernel::{self as kernel, Body};
 
@@ -48,6 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MotionEnvelopeResult>)
         .params(REQUEST),
     CommandSpec::new(SAVE_CMD, "Save Motion Envelope", crate::checked!("inspect.motion_envelope.save", save))
+        .icon("save")
         .contract(&SAVE)
         .output(output_schema_for::<MotionEnvelopeResult>)
         .params(concat!(
@@ -56,18 +56,21 @@ pub static COMMANDS: &[CommandSpec] = &[
             "Saves the inputs in the design and returns the named analysis with its display mesh"
         )),
     CommandSpec::new(SHOW_CMD, "Show Motion Envelope", crate::checked!("inspect.motion_envelope.show", show))
+        .icon("eye")
         .noundo()
         .read_only()
         .contract(&NAMED)
         .output(output_schema_for::<MotionEnvelopeResult>)
         .params("name: the name of a saved motion envelope. Recomputes it against its current inputs and returns its display mesh"),
     CommandSpec::new(LIST_CMD, "List Motion Envelopes", crate::checked!("inspect.motion_envelope.list", list))
+        .icon("list")
         .noundo()
         .read_only()
         .contract(&LIST)
         .output(output_schema_for::<MotionEnvelopeList>)
         .params("Lists the saved motion envelope inputs"),
     CommandSpec::new(DELETE_CMD, "Delete Motion Envelope", crate::checked!("inspect.motion_envelope.delete", delete))
+        .icon("delete")
         .contract(&NAMED)
         .output(output_schema_for::<NamedMotionEnvelopeInput>)
         .params("name: the name of the saved motion envelope to delete"),
@@ -98,17 +101,16 @@ impl PlacedBodies {
             .zip(&self.paths)
             .find(|(body, _)| body.name == name)
             .ok_or_else(|| bad(cmd, format!("no placed body named `{name}`")))?;
-        Ok(MotionEnvelopeBodyRef { name: body.definition_name().to_string(), feature: body.feature, path: path.clone() })
+        Ok(MotionEnvelopeBodyRef { name: body.definition_name().to_string(), feature: body.feature, path: path.clone(), missing: false })
     }
 
     fn body(&self, reference: &MotionEnvelopeBodyRef) -> Option<&ModelBody> {
+        if reference.missing {
+            return None;
+        }
         self.world.bodies.iter().zip(&self.paths).find_map(|(body, path)| {
             (body.feature == reference.feature && body.definition_name() == reference.name && *path == reference.path).then_some(body)
         })
-    }
-
-    fn label(&self, reference: &MotionEnvelopeBodyRef) -> String {
-        self.body(reference).map_or_else(|| reference.name.clone(), |body| body.name.clone())
     }
 }
 
@@ -158,18 +160,34 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         return to_value(LIST_CMD, MotionEnvelopeList { envelopes: Vec::new() });
     }
     let placed = PlacedBodies::new(s).ok();
-    let label = |r: &MotionEnvelopeBodyRef| placed.as_ref().map_or_else(|| r.name.clone(), |bodies| bodies.label(r));
+    let resolve = |r: &MotionEnvelopeBodyRef| placed.as_ref().and_then(|bodies| bodies.body(r));
     let envelopes = s
         .doc
         .saved_motion_envelopes
         .iter()
-        .map(|spec| MotionEnvelopeSummary {
-            name: spec.name.clone(),
-            body: label(&spec.body),
-            joint: solidcraft_doc::ids::encode(spec.joint),
-            from: spec.from,
-            to: spec.to,
-            against: spec.against.iter().map(label).collect(),
+        .map(|spec| {
+            let moving = resolve(&spec.body);
+            let mut has_missing_bodies = moving.is_none();
+            let against = spec
+                .against
+                .iter()
+                .map(|r| match resolve(r) {
+                    Some(body) => body.name.clone(),
+                    None => {
+                        has_missing_bodies = true;
+                        r.name.clone()
+                    }
+                })
+                .collect();
+            MotionEnvelopeSummary {
+                name: spec.name.clone(),
+                body: moving.map_or_else(|| spec.body.name.clone(), |body| body.name.clone()),
+                joint: solidcraft_doc::ids::encode(spec.joint),
+                from: spec.from,
+                to: spec.to,
+                against,
+                has_missing_bodies,
+            }
         })
         .collect();
     to_value(LIST_CMD, MotionEnvelopeList { envelopes })
@@ -184,12 +202,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn saved_index(s: &Session, p: &Value, cmd: &str) -> Result<(usize, String)> {
     let NamedMotionEnvelopeInput { name } = NamedMotionEnvelopeInput::deserialize(p).map_err(|e| bad(cmd, e.to_string()))?;
-    let name = name.trim().to_string();
-    s.doc
-        .saved_motion_envelopes
-        .iter()
-        .position(|saved| saved.name == name)
-        .map(|i| (i, name.clone()))
+    let find = |name: &str| s.doc.saved_motion_envelopes.iter().enumerate().find(|(_, saved)| saved.name == name);
+    find(&name)
+        .or_else(|| find(name.trim()))
+        .map(|(i, saved)| (i, saved.name.clone()))
         .ok_or_else(|| bad(cmd, format!("no saved motion envelope `{name}`")))
 }
 
@@ -283,8 +299,8 @@ fn drive(s: &mut Session, joint: u64, moving: u64, value: f64, cmd: &str) -> Res
     s.doc.occurrences.iter().find(|o| o.id == moving).map(|o| o.transform).ok_or_else(|| bad(cmd, "the moving component is missing"))
 }
 
-fn xyz(row: [f64; 4]) -> Vec3 {
-    Vec3::new(row[0], row[1], row[2])
+fn xyz([x, y, z, _]: [f64; 4]) -> [f64; 3] {
+    [x, y, z]
 }
 
 fn compute(s: &Session, spec: &SavedMotionEnvelope, cmd: &str) -> Result<MotionEnvelopeResult> {
@@ -312,13 +328,19 @@ fn compute(s: &Session, spec: &SavedMotionEnvelope, cmd: &str) -> Result<MotionE
         return Err(bad(cmd, "the moving body must be a closed solid"));
     }
     let end = drive(&mut scratch, spec.joint, moving, to, cmd)?;
-    let by = xyz(end[3]) - xyz(start[3]);
+    let (start_point, end_point) = (xyz(start[3]), xyz(end[3]));
+    let displacement =
+        kernel::points::point_distance(start_point, end_point).map_err(|e| bad(cmd, format!("could not measure the slider's displacement: {e}")))?;
     let distance = (to - from).abs();
     if !start[..3].iter().flatten().zip(end[..3].iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9)
-        || (by.len() - distance).abs() > 1e-8 * distance.max(1.0)
+        || (displacement.value - distance).abs() > 1e-8 * distance.max(1.0)
     {
         return Err(bad(cmd, "the joint did not produce a straight slide through the requested distance"));
     }
+    let translation =
+        kernel::affine::translation_between(start_point, end_point).map_err(|e| bad(cmd, format!("could not place the motion envelope: {e}")))?;
+    let [x, y, z] = xyz(translation[3]);
+    let by = Vec3::new(x, y, z);
     let swept =
         kernel::swept_volume(&body.body, &SolidMotion::Slide { by }).map_err(|e| bad(cmd, format!("could not build the motion envelope: {e}")))?;
     let measured = kernel::measure_mass(&swept).map_err(|e| bad(cmd, format!("could not measure the motion envelope: {e}")))?;
@@ -367,14 +389,8 @@ fn check_obstacle(placed: &PlacedBodies, obstacle: &MotionEnvelopeBodyRef, swept
         Some(b) if b.sheet || b.body.is_mesh() || b.body.is_surface() => {
             (b.name.clone(), Unchecked, Some("the obstacle must be a closed solid".into()))
         }
+        Some(b) if kernel::interiors_disjoint(swept, &b.body) == Some(true) => (b.name.clone(), Clear, None),
         Some(b) => {
-            // An exact box intersection with no interior cannot hold positive volume.
-            if let Some((a, obstacle)) = swept.exact_bounds().ok().zip(b.body.exact_bounds().ok()) {
-                let overlap = a.intersection(&obstacle);
-                if overlap.max.x <= overlap.min.x || overlap.max.y <= overlap.min.y || overlap.max.z <= overlap.min.z {
-                    return MotionEnvelopeInterference { body: b.name.clone(), status: Clear, reason: None };
-                }
-            }
             let (status, reason) = match measure_overlap(
                 swept,
                 &b.body,

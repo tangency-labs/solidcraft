@@ -3865,8 +3865,7 @@ fn drive_reports_all_constrained_and_suppressed_joints() {
     assert!(crate::scenario::handle_at("drive:edit_joint").is_none());
 }
 
-#[test]
-fn motion_envelope_dialog_checks_saves_and_reopens_a_slider_travel() {
+fn motion_envelope_ui_fixture() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.language = "en".into();
     h.call("ui.resize", json!({"width":1280,"height":720}));
@@ -3881,6 +3880,12 @@ fn motion_envelope_dialog_checks_saves_and_reopens_a_slider_travel() {
     h.app.run("joint.create", json!({"type":"slider", "a":{"face":[10,5,5]}, "b":{"face":[20,5,5]}, "name":"Travel axis"})).unwrap();
     h.app.run("joint.limits", json!({"joint":"Travel axis", "min":0, "max":30})).unwrap();
     h.app.run("solid.box", json!({"length":1, "width":1, "height":1, "corner":[28,2,2], "body_name":"Mid-stroke stop"})).unwrap();
+    h
+}
+
+#[test]
+fn motion_envelope_dialog_checks_saves_and_reopens_a_slider_travel() {
+    let mut h = motion_envelope_ui_fixture();
     let bodies_before = h.app.session.world_state().unwrap().bodies.len();
 
     h.step(&json!({"start":"inspect.motion_envelope"})).unwrap();
@@ -3920,6 +3925,107 @@ fn motion_envelope_dialog_checks_saves_and_reopens_a_slider_travel() {
     h.call("ui.resize", json!({"width":1280,"height":1000}));
     h.step(&json!({"click":{"handle":"motion_envelope:delete"}})).unwrap();
     assert!(h.app.session.doc.saved_motion_envelopes.is_empty());
+}
+
+#[test]
+fn motion_envelope_reopens_exact_endpoints_and_previews_the_current_fields() {
+    let mut h = motion_envelope_ui_fixture();
+    let (from, to) = (1.0 / 3.0, 2.0 / 3.0);
+    let joint = h.app.session.doc.assembly.joints[0].id;
+    let id = solidcraft_engine::doc::ids::encode(joint);
+    h.app.run("joint.limits", json!({"joint":"Travel axis", "min":from, "max":to})).unwrap();
+    let save = |from, to| json!({"name":"Travel envelope", "body":"Carriage solid", "joint":id, "from":from, "to":to});
+    h.app.run("inspect.motion_envelope.save", save(from, to)).unwrap();
+
+    // A suppressed joint's name may equal the stable ID of the real joint. The ID wins even
+    // when the same-named joint comes first in the design.
+    let mut decoy = h.app.session.doc.assembly.joints[0].clone();
+    decoy.id = joint.wrapping_add(1).max(1);
+    decoy.name = id.clone();
+    decoy.suppressed = true;
+    h.app.session.doc_mut().assembly.joints.insert(0, decoy);
+    open_motion_envelope(&mut h.app, "Travel envelope");
+    h.frames(2);
+
+    let assert_exact = |h: &crate::scenario::Harness| {
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let p = &commands[0].1;
+        assert_eq!(p["joint"].as_str(), Some(id.as_str()));
+        assert_eq!(p["from"].as_f64().unwrap().to_bits(), from.to_bits());
+        assert_eq!(p["to"].as_f64().unwrap().to_bits(), to.to_bits());
+    };
+    assert_exact(&h);
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    assert_exact(&h);
+
+    // Another command replaced the saved range while the open form still shows its draft.
+    h.app.run("inspect.motion_envelope.save", save(0.4, 0.5)).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"motion_envelope:compute"}})).unwrap();
+    let range = format!("Travel: {} to {}", crate::length_input::shown(&h.app.session.doc, from), crate::length_input::shown(&h.app.session.doc, to));
+    let labels = harness_text(&h);
+    assert!(labels.iter().any(|label| label == &range), "the preview uses the draft range: {labels:?}");
+    assert_exact(&h);
+
+    let mut padded = h.app.session.doc.saved_motion_envelopes[0].clone();
+    padded.name = " Travel envelope ".into();
+    h.app.session.doc_mut().saved_motion_envelopes.push(padded);
+    open_motion_envelope(&mut h.app, " Travel envelope ");
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert_eq!(err, "Enter a name to save the analysis.", "a padded saved name must not overwrite its trimmed sibling");
+}
+
+#[test]
+fn motion_envelope_reopen_never_rebinds_missing_bodies() {
+    let mut h = motion_envelope_ui_fixture();
+    h.app
+        .run(
+            "inspect.motion_envelope.save",
+            json!({"name":"Travel envelope", "body":"Carriage solid", "joint":"Travel axis", "against":["Mid-stroke stop"]}),
+        )
+        .unwrap();
+    open_motion_envelope(&mut h.app, "Travel envelope");
+    h.frames(2);
+
+    // A persisted missing marker wins even if the body name, feature and path still resolve.
+    h.app.session.doc_mut().saved_motion_envelopes[0].against[0].missing = true;
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("Some saved bodies are unavailable"), "{err}");
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"motion_envelope:compute"}})).unwrap();
+    let labels = harness_text(&h);
+    assert!(labels.iter().any(|line| line.contains("Unchecked: Mid-stroke stop")), "Show still checks the saved identities: {labels:?}");
+
+    open_motion_envelope(&mut h.app, "Travel envelope");
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.inputs.iter().all(|input| input.items.is_empty()), "unresolved labels must not become editable picks");
+    assert!(apply_commands(&h.app, d).is_err());
+}
+
+#[test]
+fn motion_envelope_dialog_blocks_all_save_paths_while_computing() {
+    let mut h = motion_envelope_ui_fixture();
+    h.app.run("inspect.motion_envelope.save", json!({"name":"Travel envelope", "body":"Carriage solid", "joint":"Travel axis"})).unwrap();
+    let before = h.app.session.doc.saved_motion_envelopes.clone();
+    let (release, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    open_motion_envelope(&mut h.app, "Travel envelope");
+    h.frames(2);
+
+    let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(err.contains("Computing…"), "{err}");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    crate::dialogs::confirm(&mut h.app);
+    assert!(!h.app.dialog.as_ref().unwrap().confirm, "programmatic confirmation is not queued while the Save button is disabled");
+    h.frames(2);
+    assert!(h.app.applying.is_none(), "Enter did not start a Save worker");
+    assert_eq!(h.app.session.doc.saved_motion_envelopes, before);
+    crate::dialogs::cancel(&mut h.app);
+    drop(release);
+    h.app.apply_gate = None;
+    h.app.apply_off_thread = None;
 }
 
 /// Motion Trace on the four-bar: a pick on the coupler and the first joint (the crank) driven a

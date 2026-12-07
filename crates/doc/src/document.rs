@@ -7181,9 +7181,12 @@ impl Document {
             }
         }
         for envelope in &mut self.saved_motion_envelopes {
-            for body in std::iter::once(&mut envelope.body).chain(&mut envelope.against) {
+            for body in std::iter::once(&mut envelope.body).chain(&mut envelope.against).filter(|body| !body.missing) {
                 if body.name == old {
                     body.name = new.to_string();
+                } else if body.name == new {
+                    // A surviving pattern sibling can have both the absent body's feature and its name.
+                    body.missing = true;
                 }
             }
         }

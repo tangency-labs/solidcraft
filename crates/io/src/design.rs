@@ -6372,22 +6372,31 @@ mod tests {
         older.as_object_mut().unwrap().remove("format_pending");
         assert!(crate::read_design(&serde_json::to_vec(&older).unwrap()).unwrap().saved_motion_envelopes.is_empty());
 
-        let wall = MotionEnvelopeBodyRef { name: "Wall".into(), feature: 7, path: Vec::new() };
+        let mut wall = MotionEnvelopeBodyRef { name: "Wall".into(), feature: 7, path: Vec::new(), missing: false };
         doc.saved_motion_envelopes.push(SavedMotionEnvelope {
             name: "Door travel".into(),
-            body: MotionEnvelopeBodyRef { name: "Door".into(), feature: 2, path: vec![15] },
+            body: MotionEnvelopeBodyRef { name: "Door".into(), feature: 2, path: vec![15], missing: false },
             joint: 32,
             from: -10.0,
             to: 95.5,
             against: vec![wall.clone()],
         });
         doc.rename_body_keys("Door", "Side door");
-        assert_eq!(doc.saved_motion_envelopes[0].body, MotionEnvelopeBodyRef { name: "Side door".into(), feature: 2, path: vec![15] });
-        assert_eq!(doc.saved_motion_envelopes[0].against, [wall]);
+        assert_eq!(
+            doc.saved_motion_envelopes[0].body,
+            MotionEnvelopeBodyRef { name: "Side door".into(), feature: 2, path: vec![15], missing: false },
+        );
+        assert_eq!(doc.saved_motion_envelopes[0].against, [wall.clone()]);
+        doc.rename_body_keys("Replacement", "Wall");
+        doc.rename_body_keys("Wall", "Replacement wall");
+        wall.missing = true;
+        assert_eq!(doc.saved_motion_envelopes[0].against, [wall], "an absent reference stays absent through both renames");
 
         let plain = crate::write_design(&doc).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert!(raw["saved_motion_envelopes"][0]["against"][0].get("path").is_none());
+        assert!(raw["saved_motion_envelopes"][0]["body"].get("missing").is_none());
+        assert_eq!(raw["saved_motion_envelopes"][0]["against"][0]["missing"], true);
         for bytes in [plain, write_design_container(&doc).unwrap()] {
             assert_eq!(crate::read_design(&bytes).unwrap().saved_motion_envelopes, doc.saved_motion_envelopes);
         }

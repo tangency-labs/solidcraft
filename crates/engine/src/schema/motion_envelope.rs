@@ -105,4 +105,7 @@ pub struct MotionEnvelopeSummary {
     pub from: f64,
     pub to: f64,
     pub against: Vec<String>,
+    /// At least one saved body reference could not be resolved in the current model.
+    #[serde(default)]
+    pub has_missing_bodies: bool,
 }

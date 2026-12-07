@@ -6968,7 +6968,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // A window still choosing its operation applies once its check is in (#6901).
     let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel);
-    if ok && !cancel && app.applying.is_none() {
+    if ok && !cancel && app.applying.is_none() && envelope_ready(app, &d) {
         d.repeat_after_apply = apply_again;
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
         let nothing_to_run = crate::dialogs_move::nothing_to_run(app, &d);
@@ -7421,10 +7421,17 @@ fn enter_applies(d: &Dialog) -> bool {
         && !matches!(&d.kind, Kind::Material { editor, .. } if editor.editing())
 }
 
+fn envelope_ready(app: &SolveApp, d: &Dialog) -> bool {
+    !matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::MotionEnvelope(_))) || crate::dialogs_assembly::motion_envelope_can_save(app, d)
+}
+
 /// Dialog OK (`ui.dialog_ok`, a key of the user's choosing, #17416): runs OK in the open dialog on
 /// the next frame, as Enter does, in the dialogs where Enter runs OK. Otherwise the status line
 /// says there is no OK to run.
 pub(crate) fn confirm(app: &mut SolveApp) {
+    if app.dialog.as_ref().is_some_and(|d| !envelope_ready(app, d)) {
+        return;
+    }
     match app.dialog.as_mut() {
         Some(d) if enter_applies(d) => d.confirm = true,
         _ => {
@@ -7486,7 +7493,8 @@ pub(crate) fn right_click(app: &mut SolveApp) {
                         d.active = i;
                         d.error = None;
                     }
-                    None => d.confirm = true,
+                    None if envelope_ready(app, &d) => d.confirm = true,
+                    None => {}
                 }
             }
         }

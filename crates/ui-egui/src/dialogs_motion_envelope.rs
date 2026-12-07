@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::doc::{Document, expr::Kind as ValueKind, joints::JointKind, progress::Progress};
+use solidcraft_engine::doc::{
+    Document, MotionEnvelopeBodyRef, SavedMotionEnvelope, expr::Kind as ValueKind, ids, joints::JointKind, progress::Progress,
+};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::schema::motion_envelope::{
     MotionEnvelopeInterference, MotionEnvelopeInterferenceStatus, MotionEnvelopeList, MotionEnvelopeMesh, MotionEnvelopeResult,
@@ -27,11 +29,10 @@ const DELETE: &str = "inspect.motion_envelope.delete";
 #[derive(Debug, Clone, Default)]
 pub struct Form {
     joint: Option<u64>,
-    from: String,
-    to: String,
+    from: Endpoint,
+    to: Endpoint,
     name: String,
-    /// A named analysis just opened, and the inputs it loaded into the editable fields.
-    loaded: Option<(String, Result<Value, String>)>,
+    loaded: Option<Loaded>,
     result: Option<(Read, Arc<Reply>)>,
     worker: Option<(Read, Arc<Worker>)>,
     saved_choice: Option<String>,
@@ -40,7 +41,98 @@ pub struct Form {
 
 impl Form {
     pub(crate) fn length_fields(&mut self) -> Vec<&mut String> {
-        [&mut self.from, &mut self.to].into_iter().filter(|value| !value.trim().is_empty()).collect()
+        [&mut self.from, &mut self.to]
+            .into_iter()
+            .filter(|end| !end.text.trim().is_empty() && end.unchanged().is_none())
+            .map(|end| &mut end.text)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Endpoint {
+    text: String,
+    /// The rounded text displayed on open and the exact value it represents in millimetres.
+    saved: Option<(String, f64)>,
+}
+
+impl Endpoint {
+    fn saved(doc: &Document, mm: f64) -> Self {
+        let text = length_input::model(doc, mm);
+        Self { saved: Some((text.clone(), mm)), text }
+    }
+
+    fn unchanged(&self) -> Option<f64> {
+        self.saved.as_ref().filter(|(text, _)| *text == self.text).map(|(_, mm)| *mm)
+    }
+
+    fn value(&self, doc: &Document) -> Result<Option<f64>, String> {
+        if let Some(mm) = self.unchanged() {
+            return Ok(Some(mm));
+        }
+        if self.text.trim().is_empty() {
+            return Ok(None);
+        }
+        length_input::no_definition(&self.text, tr!("motion_envelope.position"))?;
+        length_input::eval(doc, &self.text, ValueKind::Length).map(Some).map_err(|e| e.to_string())
+    }
+}
+
+/// The saved identities, and the draft inputs that were read from them.
+#[derive(Debug, Clone)]
+struct Loaded {
+    spec: SavedMotionEnvelope,
+    draft: Result<Value, String>,
+    body_names: Vec<String>,
+    checked: Weak<Document>,
+    missing_bodies: bool,
+}
+
+impl Loaded {
+    fn current<'a>(&self, doc: &'a Document) -> Option<&'a SavedMotionEnvelope> {
+        doc.saved_motion_envelopes.iter().find(|saved| saved.name == self.spec.name)
+    }
+
+    fn still_saved(&self, doc: &Document, missing: bool) -> bool {
+        let Some(current) = self.current(doc) else { return false };
+        if *current == self.spec {
+            return true;
+        }
+        // A missing marker keeps the same saved input, but tells Show never to use its old name.
+        let same_ref = |a: &MotionEnvelopeBodyRef, b: &MotionEnvelopeBodyRef| a.feature == b.feature && a.path == b.path && a.name == b.name;
+        missing
+            && current.joint == self.spec.joint
+            && current.from == self.spec.from
+            && current.to == self.spec.to
+            && same_ref(&current.body, &self.spec.body)
+            && current.against.len() == self.spec.against.len()
+            && current.against.iter().zip(&self.spec.against).all(|(a, b)| same_ref(a, b))
+    }
+
+    /// If the design changed while the form was open, the names in its picks can now refer to
+    /// different bodies. Match each original name to the exact identity it was loaded with.
+    fn has_missing_bodies(&self, session: &Session) -> bool {
+        if self.missing_bodies || self.checked.ptr_eq(&Arc::downgrade(&session.doc)) {
+            return self.missing_bodies;
+        }
+        let marked_missing = |spec: &SavedMotionEnvelope| spec.body.missing || spec.against.iter().any(|body| body.missing);
+        if marked_missing(&self.spec) || self.current(&session.doc).is_some_and(marked_missing) {
+            return true;
+        }
+        let Ok(world) = session.world_state() else { return true };
+        let paths = solidcraft_engine::doc::world_body_paths(&session.placed_document(), &session.model.state());
+        let refs = std::iter::once(&self.spec.body).chain(&self.spec.against);
+        paths.len() != world.bodies.len()
+            || refs.zip(&self.body_names).any(|(reference, name)| {
+                !world.bodies.iter().zip(&paths).any(|(body, path)| {
+                    body.name == *name && body.feature == reference.feature && body.definition_name() == reference.name && *path == reference.path
+                })
+            })
+    }
+
+    fn refresh(&mut self, session: &Session) {
+        self.missing_bodies = self.has_missing_bodies(session);
+        self.checked = Arc::downgrade(&session.doc);
     }
 }
 
@@ -104,25 +196,23 @@ pub(super) fn form(app: &SolveApp) -> Form {
     Form { joint, ..Form::default() }
 }
 
-fn position(doc: &Document, value: &str) -> Result<Option<f64>, String> {
-    if value.trim().is_empty() {
-        return Ok(None);
-    }
-    length_input::no_definition(value, tr!("motion_envelope.position"))?;
-    length_input::eval(doc, value, ValueKind::Length).map(Some).map_err(|e| e.to_string())
-}
-
 fn params(session: &Session, f: &Form, inputs: &[SelInput]) -> Result<Value, String> {
     let body = super::body_of(crate::selection::items(inputs, 0).first().ok_or(tr!("motion_envelope.pick_body"))?)
         .ok_or(tr!("motion_envelope.pick_body"))?;
     let joint = f.joint.and_then(|id| slider(session, id)).ok_or(tr!("motion_envelope.pick_joint"))?;
     let against: Vec<&str> = crate::selection::items(inputs, 1).iter().filter_map(super::body_of).collect();
-    let from = position(&session.doc, &f.from)?;
-    let to = position(&session.doc, &f.to)?;
-    Ok(json!({"body":body, "joint":solidcraft_engine::doc::ids::encode(joint.id), "from":from, "to":to, "against":against}))
+    let from = f.from.value(&session.doc)?;
+    let to = f.to.value(&session.doc)?;
+    Ok(json!({"body":body, "joint":ids::encode(joint.id), "from":from, "to":to, "against":against}))
 }
 
 pub(super) fn commands(session: &Session, f: &Form, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    if let Some((_, worker)) = &f.worker {
+        return Err(computing(worker));
+    }
+    if f.loaded.as_ref().is_some_and(|loaded| loaded.has_missing_bodies(session)) {
+        return Err(tr!("motion_envelope.missing_bodies").into());
+    }
     if f.name.trim().is_empty() {
         return Err(tr!("motion_envelope.enter_name").into());
     }
@@ -132,17 +222,26 @@ pub(super) fn commands(session: &Session, f: &Form, inputs: &[SelInput]) -> Resu
 }
 
 pub(super) fn can_save(session: &Session, f: &Form, inputs: &[SelInput]) -> bool {
-    f.worker.is_none() && commands(session, f, inputs).is_ok()
+    commands(session, f, inputs).is_ok()
 }
 
 fn request(session: &Session, f: &Form, inputs: &[SelInput]) -> Result<Read, String> {
     let p = params(session, f, inputs);
-    if let Some((name, initial)) = &f.loaded
-        && *initial == p
-    {
-        return Ok(Read::new(session, SHOW, json!({"name":name})));
+    if let Some(loaded) = &f.loaded {
+        let missing = loaded.has_missing_bodies(session);
+        if (missing || loaded.draft == p) && loaded.still_saved(&session.doc, missing) {
+            return Ok(Read::new(session, SHOW, json!({"name":loaded.spec.name})));
+        }
+        if missing {
+            return Err(tr!("motion_envelope.missing_bodies").into());
+        }
     }
     p.map(|p| Read::new(session, COMMAND, p))
+}
+
+fn computing(worker: &Worker) -> String {
+    let seconds = ((crate::now_ms() - worker.started) / 1000.0).floor().max(0.0);
+    tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
 }
 
 fn compute(mut scratch: Session, read: &Read) -> Reply {
@@ -162,9 +261,17 @@ fn begin(app: &SolveApp, f: &mut Form, read: Read) {
         let scratch = app.session.scratch();
         let command = read.clone();
         let (send, reply) = mpsc::channel();
+        #[cfg(test)]
+        let gate = app.apply_gate.clone();
         if solidcraft_engine::kernel::kernel_thread("motion envelope")
             .spawn(move || {
                 let result = solidcraft_engine::doc::progress::watch(watcher, || compute(scratch, &command));
+                #[cfg(test)]
+                if let Some(gate) = gate
+                    && let Ok(release) = gate.lock()
+                {
+                    let _ = release.recv();
+                }
                 let _ = send.send(result);
             })
             .is_ok()
@@ -181,24 +288,26 @@ fn begin(app: &SolveApp, f: &mut Form, read: Read) {
 fn accept_saved(app: &mut SolveApp, f: &mut Form, inputs: &mut [SelInput], name: &str) -> Result<(), String> {
     let list: MotionEnvelopeList = serde_json::from_value(app.run(LIST, json!({}))?).map_err(|e| e.to_string())?;
     let item = list.envelopes.into_iter().find(|it| it.name == name).ok_or(tr!("motion_envelope.missing"))?;
+    let spec = app.session.doc.saved_motion_envelopes.iter().find(|saved| saved.name == name).cloned().ok_or(tr!("motion_envelope.missing"))?;
+    let body_names = std::iter::once(item.body.clone()).chain(item.against.iter().cloned()).collect();
     if let [moving, obstacles, ..] = inputs {
-        moving.items = vec![Sel::Body { name: item.body }];
-        obstacles.items = item.against.into_iter().map(|name| Sel::Body { name }).collect();
+        moving.items.clear();
+        obstacles.items.clear();
+        if !item.has_missing_bodies {
+            moving.items = vec![Sel::Body { name: item.body }];
+            obstacles.items = item.against.into_iter().map(|name| Sel::Body { name }).collect();
+        }
     }
     f.worker = None;
-    f.joint = app
-        .session
-        .doc
-        .assembly
-        .joints
-        .iter()
-        .find(|j| j.name == item.joint || solidcraft_engine::doc::ids::encode(j.id) == item.joint)
-        .map(|j| j.id);
-    f.from = length_input::model(&app.session.doc, item.from);
-    f.to = length_input::model(&app.session.doc, item.to);
-    f.name = item.name.clone();
+    f.joint = ids::decode(&item.joint).or_else(|| app.session.doc.assembly.joints.iter().find(|j| j.name == item.joint).map(|j| j.id));
+    f.from = Endpoint::saved(&app.session.doc, spec.from);
+    f.to = Endpoint::saved(&app.session.doc, spec.to);
+    // Save trims names. A legacy padded name must not silently replace a differently saved
+    // analysis with its trimmed name.
+    f.name = if item.name.trim() == item.name { item.name.clone() } else { String::new() };
     f.saved_choice = Some(item.name.clone());
-    f.loaded = Some((item.name.clone(), params(&app.session, f, inputs)));
+    let draft = params(&app.session, f, inputs);
+    f.loaded = Some(Loaded { spec, draft, body_names, checked: Arc::downgrade(&app.session.doc), missing_bodies: item.has_missing_bodies });
     begin(app, f, Read::new(&app.session, SHOW, json!({"name":item.name})));
     Ok(())
 }
@@ -235,26 +344,38 @@ fn poll(f: &mut Form, read: Option<&Read>, host: &mut impl ToolBody) {
 }
 
 pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut Form, inputs: &mut [SelInput]) -> bool {
+    let missing = f.loaded.as_mut().is_some_and(|loaded| {
+        loaded.refresh(&app.session);
+        loaded.missing_bodies
+    });
+    if missing {
+        for input in inputs.iter_mut() {
+            input.items.clear();
+        }
+        host.show([Field::warning("envelope_missing_bodies", tr!("motion_envelope.missing_bodies"))]);
+    }
     let sliders: Vec<_> = app.session.doc.assembly.joints.iter().filter(|j| j.kind == JointKind::Slider && !j.suppressed).collect();
     if sliders.is_empty() {
         host.show([Field::hint("envelope_no_slider", tr!("motion_envelope.pick_joint"))]);
     } else {
         let options: Vec<_> = std::iter::once(tr!("motion_envelope.choose_slider")).chain(sliders.iter().map(|j| j.name.as_str())).collect();
         let mut index = sliders.iter().position(|j| Some(j.id) == f.joint).map_or(0, |i| i + 1);
-        host.show([Field::choice("envelope_joint", tr!("motion_envelope.slider"), &mut index, &options)]);
+        host.show([Field::choice("envelope_joint", tr!("motion_envelope.slider"), &mut index, &options).enabled(!missing)]);
         f.joint = index.checked_sub(1).and_then(|i| sliders.get(i)).map(|j| j.id);
     }
     let limits = f.joint.and_then(|id| slider(&app.session, id)).and_then(|j| j.limits.first().copied().flatten());
     let hint = tr!("motion_envelope.position");
     let from_hint = limits.map_or_else(|| hint.to_string(), |(min, _)| length_input::shown(&app.session.doc, min));
     let to_hint = limits.map_or_else(|| hint.to_string(), |(_, max)| length_input::shown(&app.session.doc, max));
-    host.show([Field::expr("envelope_from", "From", &mut f.from, &from_hint), Field::expr("envelope_to", "To", &mut f.to, &to_hint)]);
+    host.show([
+        Field::expr("envelope_from", "From", &mut f.from.text, &from_hint).enabled(!missing),
+        Field::expr("envelope_to", "To", &mut f.to.text, &to_hint).enabled(!missing),
+    ]);
     let read = request(&app.session, f, inputs);
     poll(f, read.as_ref().ok(), host);
     let mut compute_or_cancel = false;
     let label = if let Some((_, worker)) = &f.worker {
-        let seconds = ((crate::now_ms() - worker.started) / 1000.0).floor().max(0.0);
-        host.show([Field::hint("envelope_working", &tr!("dialog.computing", seconds = &format!("{seconds:.0}")))]);
+        host.show([Field::hint("envelope_working", &computing(worker))]);
         tr!("ui.cancel")
     } else if f.result.is_some() {
         tr!("dialog.compute_again")
@@ -282,7 +403,7 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut Form, i
             }
         }
     }
-    let enter = host.show([Field::text("envelope_name", "Name", &mut f.name, "").target("motion_envelope:name")]);
+    let enter = host.show([Field::text("envelope_name", "Name", &mut f.name, "").enabled(!missing).target("motion_envelope:name")]);
     saved_rows(app, host, f, inputs);
     enter
 }
@@ -305,7 +426,7 @@ fn saved_rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut Form, inputs
             host.request_frame_after(Duration::ZERO);
         } else if delete {
             f.saved_error = app.run(DELETE, json!({"name":name})).err();
-            if f.saved_error.is_none() && f.loaded.as_ref().is_some_and(|(loaded, _)| loaded == name) {
+            if f.saved_error.is_none() && f.loaded.as_ref().is_some_and(|loaded| loaded.spec.name == *name) {
                 f.loaded = None;
                 f.result = None;
                 f.name.clear();

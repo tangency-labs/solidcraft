@@ -17,6 +17,9 @@ pub struct MotionEnvelopeBodyRef {
     /// Placement IDs from the root to the body. Root bodies have no placement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<u64>,
+    /// The name of an absent body was given to another body. It must not resolve to the replacement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 /// A named motion envelope analysis that can be run again on the current design.

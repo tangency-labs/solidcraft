@@ -190,6 +190,80 @@ fn motion_envelope_is_saved_without_adding_a_model_body() {
 }
 
 #[test]
+fn motion_envelope_show_and_delete_prefer_an_exact_loaded_name() {
+    let mut s = rail();
+    let moving = rail_body_name(&s, "B");
+    run(&mut s, "inspect.motion_envelope.save", json!({"name": "Travel", "body": moving, "joint": "Rail", "from": 0, "to": 30}));
+    let mut original = s.doc.saved_motion_envelopes[0].clone();
+    original.name = " Travel ".into();
+    original.to = 10.0;
+    s.doc_mut().saved_motion_envelopes.push(original);
+
+    let mut loaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let original = run(&mut loaded, "inspect.motion_envelope.show", json!({"name": " Travel "}));
+    assert_eq!(original["name"], " Travel ");
+    assert_eq!(original["to"].as_f64(), Some(10.0));
+    let deleted = run(&mut loaded, "inspect.motion_envelope.delete", json!({"name": " Travel "}));
+    assert_eq!(deleted["name"], " Travel ");
+    let canonical = run(&mut loaded, "inspect.motion_envelope.show", json!({"name": "  Travel  "}));
+    assert_eq!(canonical["name"], "Travel");
+    assert_eq!(canonical["to"].as_f64(), Some(30.0));
+}
+
+#[test]
+fn motion_envelope_does_not_rebind_a_removed_pattern_copy_to_a_renamed_sibling() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Rail cart", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cart"}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Cart"], "dir1": [0, 1, 0], "count1": "n", "spacing1": 30}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Rail cart", "name": "Travel"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Rail Stop"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Rail Stop"], "dir1": [0, 1, 0], "count1": "n", "spacing1": 30}));
+
+    let cases = [
+        ("Removed moving body", "Cart (3)", "Rail Stop"),
+        ("Removed obstacle", "Cart", "Rail Stop (3)"),
+        ("Renamed bodies", "Cart (2)", "Rail Stop (2)"),
+    ];
+    for (name, body, obstacle) in cases {
+        run(
+            &mut s,
+            "inspect.motion_envelope.save",
+            json!({"name": name, "body": body, "joint": "Travel", "from": 0, "to": 10, "against": [obstacle]}),
+        );
+    }
+    let list = |s: &mut Session| run(s, "inspect.motion_envelope.list", json!({}))["envelopes"].as_array().unwrap().clone();
+    let missing = |entries: &[Value]| entries.iter().map(|e| e["has_missing_bodies"].as_bool().unwrap()).collect::<Vec<_>>();
+    assert_eq!(missing(&list(&mut s)), [false, false, false]);
+
+    run(&mut s, "parameters.change", json!({"name": "n", "expression": "2"}));
+    assert_eq!(missing(&list(&mut s)), [true, true, false]);
+    run(&mut s, "body.rename", json!({"body": "Cart (2)", "name": "Cart (3)"}));
+    run(&mut s, "body.rename", json!({"body": "Rail Stop (2)", "name": "Rail Stop (3)"}));
+    let placed = s.world_state().unwrap();
+    assert_eq!(placed.body("Cart (3)").unwrap().feature, s.doc.saved_motion_envelopes[0].body.feature);
+    assert_eq!(placed.body("Rail Stop (3)").unwrap().feature, s.doc.saved_motion_envelopes[1].against[0].feature);
+
+    let mut loaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let entries = list(&mut loaded);
+    assert_eq!(missing(&entries), [true, true, false]);
+    assert_eq!(entries[0]["body"], "Cart (3)");
+    assert_eq!(entries[1]["against"], json!(["Rail Stop (3)"]));
+    assert_eq!(entries[2]["body"], "Cart (3)");
+    assert_eq!(entries[2]["against"], json!(["Rail Stop (3)"]));
+
+    let err = loaded.execute("inspect.motion_envelope.show", &json!({"name": "Removed moving body"})).unwrap_err().to_string();
+    assert!(err.contains("is missing or has changed identity"), "{err}");
+    let stale_obstacle = run(&mut loaded, "inspect.motion_envelope.show", json!({"name": "Removed obstacle"}));
+    assert_eq!(stale_obstacle["interferences"][0]["status"], "unchecked");
+    let renamed = run(&mut loaded, "inspect.motion_envelope.show", json!({"name": "Renamed bodies"}));
+    assert_eq!(renamed["body"], "Cart (3)");
+    assert_eq!(renamed["interferences"][0]["status"], "clear");
+}
+
+#[test]
 fn motion_envelope_follows_an_oblique_slider_in_world_coordinates() {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "Cart", "grounded": false}));
