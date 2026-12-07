@@ -898,3 +898,26 @@ fn validate_reports_exact_face_and_edge_failure_reasons() {
     let msg = from_arrays(&bx).unwrap_err().to_string();
     assert!(msg.contains("flat arrays: edge 0: line range exceeds infinite parameter"), "{msg}");
 }
+
+/// #27284: `good_nurbs_curves` reports the original edge index (not the packed NURBS array index)
+/// when non-NURBS edges precede a failing NURBS edge.
+#[test]
+fn validate_reports_original_edge_index_for_packed_nurbs_curves() {
+    use crate::flat::{CURVE_NURBS, EDGE_CURVE_TYPE, EDGE_NURBS_CVS, EDGE_NURBS_KNOTS, EDGE_NURBS_ORDER, EDGE_NURBS_VERTEX_COUNT};
+
+    let mut bx = to_arrays(&case("box").body).unwrap();
+    // Edge 0 remains CURVE_LINE; turn edge 1 into the first packed NURBS curve (packed index 0).
+    bx.ints.get_mut(&EDGE_CURVE_TYPE).unwrap()[1] = i64::from(CURVE_NURBS);
+    bx.ints.insert(EDGE_NURBS_VERTEX_COUNT, vec![2]);
+    bx.ints.insert(EDGE_NURBS_ORDER, vec![2]);
+    bx.reals.insert(EDGE_NURBS_CVS, vec![0.0; 6]);
+    // Non-monotonic knot vector triggers the per-curve knot diagnostic.
+    bx.reals.insert(EDGE_NURBS_KNOTS, vec![0.0, 1.0, 0.5, 1.0]);
+    let msg = from_arrays(&bx).unwrap_err().to_string();
+    assert!(msg.contains("flat arrays: edge 1: invalid NURBS knot vector"), "{msg}");
+
+    // Invalid order triggers the per-curve count/order diagnostic with the same original edge index.
+    bx.ints.insert(EDGE_NURBS_ORDER, vec![1]);
+    let msg = from_arrays(&bx).unwrap_err().to_string();
+    assert!(msg.contains("flat arrays: edge 1: invalid NURBS count 2 or order 1"), "{msg}");
+}

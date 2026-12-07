@@ -1273,6 +1273,7 @@ fn surface_kind_name(t: i64) -> &'static str {
 /// is none.
 fn good_nurbs_curves(
     what: &str,
+    indices: Option<&[usize]>,
     count: &[i64],
     order: &[i64],
     cvs: &[f64],
@@ -1290,7 +1291,8 @@ fn good_nurbs_curves(
             continue;
         }
         if !(2..=MAX_ORDER).contains(&o) || c < o || c > MAX_FLAT_LEN {
-            return Err(format!("{what} {idx}: invalid NURBS count {c} or order {o}"));
+            let report_idx = indices.and_then(|m| m.get(idx).copied()).unwrap_or(idx);
+            return Err(format!("{what} {report_idx}: invalid NURBS count {c} or order {o}"));
         }
         points += c;
         knot_total += c + o;
@@ -1313,7 +1315,8 @@ fn good_nurbs_curves(
             continue;
         }
         if !knots.get(k..).is_some_and(|s| good_knots(s, c, o)) {
-            return Err(format!("{what} {idx}: invalid NURBS knot vector"));
+            let report_idx = indices.and_then(|m| m.get(idx).copied()).unwrap_or(idx);
+            return Err(format!("{what} {report_idx}: invalid NURBS knot vector"));
         }
         k += (c + o) as usize;
     }
@@ -1400,17 +1403,19 @@ fn good_edges(kind: &str, e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> Valida
     if !in_range(e.vertices, 0, last_vertex) {
         return Err(format!("{kind}s: vertex index out of range"));
     }
-    let (mut n_n, mut n_c, mut n_l, mut n_e) = (0usize, 0usize, 0usize, 0usize);
+    let (mut nurbs_edges, mut n_c, mut n_l, mut n_e) = (Vec::new(), 0usize, 0usize, 0usize);
     for (i, &t) in e.ty.iter().enumerate() {
-        n_n += usize::from(t == CURVE_NURBS_I || has_form(e.form, i));
+        if t == CURVE_NURBS_I || has_form(e.form, i) {
+            nurbs_edges.push(i);
+        }
         n_c += usize::from(t == CURVE_CIRCLE_I);
         n_l += usize::from(t == CURVE_LINE_I);
         n_e += usize::from(t == CURVE_ELLIPSE_I);
     }
-    if e.count.len() != n_n {
+    if e.count.len() != nurbs_edges.len() {
         return Err(format!("{kind}s: NURBS curve count mismatch"));
     }
-    good_nurbs_curves(kind, e.count, e.order, e.cvs, e.knots, e.weights, 3, false)?;
+    good_nurbs_curves(kind, Some(&nurbs_edges), e.count, e.order, e.cvs, e.knots, e.weights, 3, false)?;
     if e.circle_center.len() != 3 * n_c
         || e.circle_axis.len() != 3 * n_c
         || e.circle_ref.len() != 3 * n_c
@@ -1786,7 +1791,7 @@ fn validate(f: &In<'_>) -> ValidateResult<Shape> {
     if uv_count.iter().zip(uv_order).any(|(&c, &o)| (c == 0) != (o == 0)) {
         return Err("UV trim has zero count with non-zero order or vice versa".to_string());
     }
-    good_nurbs_curves("UV trim", uv_count, uv_order, f.r(EDGEUSE_NURBS_CVS), f.r(EDGEUSE_NURBS_KNOTS), f.r(EDGEUSE_NURBS_WEIGHTS), 2, true)?;
+    good_nurbs_curves("UV trim", None, uv_count, uv_order, f.r(EDGEUSE_NURBS_CVS), f.r(EDGEUSE_NURBS_KNOTS), f.r(EDGEUSE_NURBS_WEIGHTS), 2, true)?;
 
     // Surfaces
     let mut n_t = [0usize; 7];
