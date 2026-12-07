@@ -9,12 +9,11 @@ use std::collections::BTreeMap;
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_doc::motion::MotionStudy;
-use solidcraft_doc::{Document, Mat, apply_point, mat_mul};
-use solidcraft_geom::Aabb3;
+use solidcraft_doc::{Document, apply_point};
 
 use super::contact_sweep::{ContactGeometry, Member, MemberKey};
 use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, values_at};
-use crate::cmd::joints::active_joint_values;
+use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
 use crate::schema::motion::PartPlace;
 use crate::schema::motion_analysis::{CollidingPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop};
@@ -329,81 +328,6 @@ impl Collision {
     }
 }
 
-/// The volume the parts under members `a` and `b` share, placed as in `doc`, or why it was not
-/// worked out. Only bodies whose boxes overlap are intersected, at most `booleans` of them.
-fn shared_volume(s: &Session, doc: &Document, a: &MemberKey, b: &MemberKey, booleans: &mut usize) -> std::result::Result<f64, String> {
-    let st = s.model.state();
-    // The bodies under each (and not under the other), with their world frames and boxes.
-    let mut sides: [Vec<(Mat, Aabb3, &solidcraft_doc::ModelBody)>; 2] = Default::default();
-    let occ_of = |key: &MemberKey| match key {
-        MemberKey::Occurrence(id) => Some(*id),
-        MemberKey::RootBody(_) => None,
-    };
-    let (oa, ob) = (occ_of(a), occ_of(b));
-    let mut push = |side: usize, m: Mat, body| {
-        let frame = doc.model_body_offset(body).map(|o| mat_mul(&m, o)).unwrap_or(m);
-        let local = body.body.exact_bounds().unwrap_or_else(|_| body.outline_bounds());
-        let mut world = Aabb3::EMPTY;
-        for c in 0..8 {
-            let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
-            let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
-            world.add(apply_point(&frame, corner));
-        }
-        if let Some(list) = sides.get_mut(side) {
-            list.push((frame, world, body));
-        }
-    };
-    for (comp, path, m) in doc.placements() {
-        if path.is_empty() {
-            for body in st.bodies.iter().filter(|x| doc.model_body_component(x) == 0 && !x.body.is_mesh()) {
-                let side = if matches!(a, MemberKey::RootBody(n) if n == &body.name) {
-                    0
-                } else if matches!(b, MemberKey::RootBody(n) if n == &body.name) {
-                    1
-                } else {
-                    continue;
-                };
-                push(side, m, body);
-            }
-            continue;
-        }
-        // A body belongs to the innermost of the two on its path, as contact sets pair them.
-        let side = match path.iter().rev().find(|o| Some(**o) == oa || Some(**o) == ob) {
-            Some(o) if Some(*o) == oa => 0,
-            Some(_) => 1,
-            None => continue,
-        };
-        for body in st.bodies.iter().filter(|x| doc.model_body_component(x) == comp && !x.body.is_mesh()) {
-            push(side, m, body);
-        }
-    }
-    let [first, second] = &sides;
-    let mut total = 0.0;
-    for (fa, xa, ba) in first {
-        for (fb, xb, bb) in second {
-            if xa.max.x < xb.min.x || xb.max.x < xa.min.x || xa.max.y < xb.min.y || xb.max.y < xa.min.y || xa.max.z < xb.min.z || xb.max.z < xa.min.z
-            {
-                continue;
-            }
-            *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {MAX_BOOLEANS} body intersections ran out"))?;
-            let failed = |e: &dyn std::fmt::Display| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name);
-            let (pa, pb) = (
-                solidcraft_kernel::transform_matrix(&ba.body, *fa).map_err(|e| failed(&e))?,
-                solidcraft_kernel::transform_matrix(&bb.body, *fb).map_err(|e| failed(&e))?,
-            );
-            // SMLib's check of the shared part runs here: a part it refuses is not measured.
-            let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
-                solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
-            })
-            .0;
-            if let Some(shared) = shared.map_err(|e| failed(&e))? {
-                total += solidcraft_kernel::measure(&shared).map_err(|e| failed(&e))?.volume;
-            }
-        }
-    }
-    Ok(total)
-}
-
 /// Contiguous runs of samples, as study step ranges.
 fn ranges(m: &MotionStudy, samples: &[usize], n: usize) -> Vec<[f64; 2]> {
     let mut out: Vec<(usize, usize)> = Vec::new();
@@ -435,7 +359,9 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
         (Some(_), true) => return Err(bad(cmd, "give `occurrences` or `contact_sets`, not both")),
         (Some(_), false) => {
             let mut list = occurrences_with_root(s, p, cmd)?;
-            if list.len() + against.as_ref().map_or(0, Vec::len) < 2 {
+            let root_bodies = s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == 0).count();
+            let member_count = |ids: &[u64]| ids.iter().map(|&id| if id == 0 { root_bodies.max(1) } else { 1 }).sum::<usize>();
+            if member_count(&list) + against.as_deref().map_or(0, member_count) < 2 {
                 return Err(bad(cmd, "list two or more occurrences to check against each other"));
             }
             for o in against.iter().flatten() {
@@ -485,11 +411,11 @@ pub(super) fn excluded_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(u
     list.iter()
         .map(|pair| match pair.as_array().map(Vec::as_slice) {
             Some([a, b]) => {
-                let ids = occurrences_with_root(s, &json!({"occurrences": [a, b]}), cmd)?;
-                match ids.as_slice() {
-                    [a, b] => Ok((*a, *b)),
-                    _ => Err(bad(cmd, "each of `exclude_pairs` names two different occurrences")),
+                let (x, y) = (occurrence_id(s, Some(a), cmd)?, occurrence_id(s, Some(b), cmd)?);
+                if x == y && x != 0 {
+                    return Err(bad(cmd, "each of `exclude_pairs` names two different occurrences"));
                 }
+                Ok((x, y))
             }
             _ => Err(bad(cmd, "each of `exclude_pairs` is a pair: [a, b]")),
         })
@@ -579,7 +505,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
             c.samples.push(k);
             c.depth = c.depth.max(depth);
             if c.most_volume.is_ok() {
-                c.take_volume(k, shared_volume(t, &t.doc, &a, &b, &mut booleans));
+                c.take_volume(k, geometry.shared_volume(&t.doc, &a, &b, &mut booleans, MAX_BOOLEANS));
             }
         }
         Ok(true)
@@ -781,10 +707,50 @@ mod tests {
         assert_eq!(excluded["clear"], true, "{excluded}");
         assert_eq!(excluded["pairs"], 2, "{excluded}");
 
-        // A second root body is its own member: `against` pairs each root body against Arm:1 only.
-        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [50, 50, 50], "operation": "new", "body_name": "RootClear"}));
+        // A single root body alone is rejected as fewer than two members.
+        let one_root = s.execute("motion.interference", &json!({"study": "Swing", "occurrences": [0]})).unwrap_err().to_string();
+        assert!(one_root.contains("list two or more occurrences"), "{one_root}");
+
+        // A second root body is its own member: `against` pairs each root body against Arm:1 only,
+        // `occurrences: [0]` expands to the two root bodies, and `exclude_pairs: [["root", "root"]]`
+        // excludes root-root pairs.
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 4, "width": 4, "height": 4, "corner": [-1, -22, -2], "operation": "new", "body_name": "RootOverlap"}),
+        );
         let two_roots = run(&mut s, "motion.interference", json!({"study": "Swing", "occurrences": [0], "against": ["Arm:1"]}));
-        assert_hits_root(&two_roots, 2);
+        assert_eq!(two_roots["pairs"], 2, "{two_roots}");
+        let root_only = run(&mut s, "motion.interference", json!({"study": "Swing", "occurrences": ["root"]}));
+        assert_eq!(root_only["clear"], false, "{root_only}");
+        assert_eq!(root_only["pairs"], 1, "{root_only}");
+        let root_pair = [root_only["collisions"][0]["a"].as_str().unwrap(), root_only["collisions"][0]["b"].as_str().unwrap()];
+        assert!(root_pair.contains(&"RootBox") && root_pair.contains(&"RootOverlap"), "{root_only}");
+        let root_excluded = run(&mut s, "motion.interference", json!({"study": "Swing", "occurrences": [0], "exclude_pairs": [["root", "root"]]}));
+        assert_eq!(root_excluded["clear"], true, "{root_excluded}");
+        assert_eq!(root_excluded["pairs"], 0, "{root_excluded}");
+
+        // Nested child occurrence C under parent P is a separate member in default selection, so
+        // P's collision volume against a root body counts only P's own body, not C's.
+        let mut nested = Session::default();
+        run(&mut nested, "component.create", json!({"name": "Parent", "grounded": true}));
+        run(&mut nested, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [0, 0, 0], "body_name": "ParentCube"}));
+        run(&mut nested, "component.create", json!({"name": "Child"}));
+        run(&mut nested, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [10, 0, 0], "body_name": "ChildCube"}));
+        run(&mut nested, "component.activate", json!({"component": "root"}));
+        run(
+            &mut nested,
+            "solid.box",
+            json!({"length": 20, "width": 10, "height": 10, "corner": [-2, -2, -2], "operation": "new", "body_name": "RootSlab"}),
+        );
+        run(&mut nested, "motion.study", json!({"name": "Still", "steps": 2, "keys": []}));
+        let nested_res = run(&mut nested, "motion.interference", json!({"study": "Still"}));
+        let cols = nested_res["collisions"].as_array().unwrap();
+        assert_eq!(cols.len(), 2, "Parent:1 and Child:1 each collide separately with RootSlab: {nested_res}");
+        for col in cols {
+            let vol = col["volume_mm3"].as_f64().unwrap();
+            assert!((vol - 8.0).abs() < 1e-3, "expected 8 mm³ per member, not combined 16 mm³: {nested_res}");
+        }
 
         // Contact sets still refuse the root as an occurrence.
         let err = s.execute("contact.create", &json!({"occurrences": [0, "Arm:1"]})).unwrap_err().to_string();
