@@ -43,6 +43,7 @@ pub mod curves;
 pub mod developables;
 #[cfg(feature = "solidcore")]
 pub mod dxf;
+pub mod evaluate;
 #[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;
