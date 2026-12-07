@@ -370,6 +370,25 @@ fn a_fillet_all_around_a_web_takes_its_other_side_once() {
 }
 
 #[test]
+fn a_fillet_all_around_a_web_shorter_than_its_base_runs_round_its_ends() {
+    // a web 8 x 20 standing on a larger plate: one bead round all four sides of its foot
+    let (web, base) = (block([-4.0, -10.0, 8.0], [4.0, 10.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]));
+    let parts = [("web", &web), ("base", &base)];
+    let (w, b) = ([4.0, 0.0, 20.0], [15.0, 0.0, 8.0]);
+    let line = vec![face("web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let s = saved("fillet", &[("z", 4.0)], vec![("line", line)], |s| (s.face, s.all_around) = ("flat".into(), true));
+    let bodies = built(&s, &parts);
+    assert_eq!(bodies.len(), 1, "one bead all around");
+    let bb = bodies[0].exact_bounds().unwrap();
+    let reach = [bb.min.x, bb.max.x, bb.min.y, bb.max.y, bb.min.z, bb.max.z];
+    let expected = [-8.0, 8.0, -14.0, 14.0, 8.0, 12.0];
+    assert!(reach.iter().zip(expected).all(|(a, e)| (a - e).abs() < 1e-3), "{reach:?} against {expected:?}");
+    // at least the four straight runs: a triangle of area 8 along the foot's 56 mm outline
+    let v = bodies[0].volume_at(1e-9).unwrap();
+    assert!(v >= 8.0 * 56.0 * 0.99, "{v}");
+}
+
+#[test]
 fn a_fillet_at_a_sheet_s_end_on_a_curved_sheet_is_made_with_the_sheet_s_thickness() {
     // two sheets of 2 bent round the x axis, the upper on the lower; the upper stops at the
     // plane y = 10, where its end face stands on the lower sheet along a straight line
@@ -747,7 +766,10 @@ fn a_plug_weld_builds_from_its_hole_s_rim_or_the_plate_s_face_alone() {
         .find(|(_, (faces, _))| [wall.face, up].iter().all(|&g| faces.iter().any(|&f| f as usize == g)))
         .expect("the hole's rim");
     let on_rim = [points[0].x, points[0].y, points[0].z];
-    for (what, pick) in [("the rim", edge_pick("top", rim, on_rim)), ("the plate's face", face("top", up, over))] {
+    // the part below alone, clicked through the hole (it named face 0 "not a face of a closed hole")
+    let through = [1.0, 2.0, 0.0];
+    let below = ("the part below seen through the hole", face("below", face_at(&parts[1], UP, through), through));
+    for (what, pick) in [("the rim", edge_pick("top", rim, on_rim)), ("the plate's face", face("top", up, over)), below] {
         let (v, x) = volume_and_x(&plugged(&parts, vec![pick]).unwrap_or_else(|e| panic!("{what}: {e}")));
         assert!((v - volume).abs() <= 1e-9 * volume && x.abs() < 1e-6, "{what}: volume {v} against {volume}, at x {x}");
     }

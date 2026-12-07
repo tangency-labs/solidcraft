@@ -337,7 +337,7 @@ impl WeldSettings {
         };
         // a groove welded from one side: its backing run or strip is drawn on the side away
         let backing = (butt && !double && !self.both_sides)
-            .then(|| match self.root.as_str() {
+            .then_some(match self.root.as_str() {
                 "backing_run" => Some(Kind::BackingRun),
                 "backing_permanent" | "backing_removable" => Some(Kind::BackingStrip),
                 _ => None,

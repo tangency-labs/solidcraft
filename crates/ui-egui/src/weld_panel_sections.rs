@@ -285,7 +285,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             let hint = if state.closed_run {
                 Some("This joint runs closed (a ring): the bead goes all the way round, with no ends and no other side.")
             } else if state.all_around {
-                Some("All around: a bead on each side of the standing part. The beads do not run round the part's ends yet.")
+                Some("All around: one bead round the standing part's foot and ends. A rod lying on a plate gets a bead each side only, for now.")
             } else {
                 None
             };
