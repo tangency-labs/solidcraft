@@ -112,7 +112,7 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
         let place = placed(&b.name);
         let budget = if place.as_deref() == Some(path) {
             &mut own_left
-        } else if place.is_some_and(|p| group.iter().any(|g| p.starts_with(g))) || !crate::viewport::body_shown(app, &b.name) {
+        } else if place.as_ref().is_some_and(|p| group.iter().any(|g| p.starts_with(g))) || !crate::viewport::body_shown(app, &b.name) {
             continue;
         } else {
             &mut left
