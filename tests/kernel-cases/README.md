@@ -228,12 +228,14 @@ compared: one that now fails is the rig's own gate's, and one that now passes do
 Every failure says where the time or the calls went, what it means and what to do; the verdict goes
 to the shard's job summary and, on GitHub, an annotation per case; every case's numbers go to
 `perf.json` beside `results.json`. The repository variable `KERNEL_PERF_GATE=warn` reports without
-failing, for a rollout. When main has no recorded results for the pull request's base (its newer
-runs were cancelled), CI compares with main's last recorded run before it and only shows what it
-finds (`KERNEL_PERF_GATE=older`), as a difference may then come from main. In both modes the
-report opens with why it does not block, a case is marked "shown (not blocking)" instead of FAIL,
-and its annotation is a yellow warning titled "(not blocking)": a red error annotation always
-means the check failed.
+failing, for a rollout. CI compares with main's recorded run of the pull request's base, or with an
+earlier run of main whose kernel paths are the same (an equivalent run, which blocks as usual).
+Only when it finds neither (main's newer runs were cancelled or are still running) does it compare
+with main's last recorded run before the base and only show what it finds
+(`KERNEL_PERF_GATE=older`), as a difference may then come from main. In both modes, a report
+with something the check does not fail opens with why it does not block, such a case is marked
+"shown (not blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not
+blocking)" that starts with the reason: a red error annotation always means the check failed.
 
 The thresholds are far outside the noise. The gate on one build against itself, on a quiet
 machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and

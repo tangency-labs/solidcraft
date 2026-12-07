@@ -459,7 +459,8 @@ pub(crate) fn verdict_with(
     let stale: Vec<&String> = accepted.keys().filter(|c| !failing.contains(c.as_str())).collect();
     for c in &stale {
         pass = false;
-        let _ = writeln!(table, "| {c} | {fail} | listed in {ACCEPTED} but not slower or worse: remove its line |");
+        let fix = if blocking { "remove its line" } else { "if your change added its line, remove it" };
+        let _ = writeln!(table, "| {c} | {fail} | listed in {ACCEPTED} but not slower or worse: {fix} |");
     }
     let _ = writeln!(
         md,
@@ -472,12 +473,20 @@ pub(crate) fn verdict_with(
     if !unaccepted.is_empty() {
         md += &explain_as(&unaccepted, recorded, blocking);
     }
-    if !stale.is_empty() {
+    if !stale.is_empty() && blocking {
         let _ = write!(
             md,
-            "\n**{}** {ACCEPTED} accepts a slowdown for a case this change does not make slower or worse. \
-             **What to do:** remove that line. The list holds only the slowdowns a change needs, so each line keeps saying why its case got slower.\n",
-            if blocking { "Why this fails." } else { "Why the gate flags this." }
+            "\n**Why this fails.** {ACCEPTED} accepts a slowdown for a case this change does not make slower or worse. \
+             **What to do:** remove that line. The list holds only the slowdowns a change needs, so each line keeps saying why its case got slower.\n"
+        );
+    } else if !stale.is_empty() {
+        // Compared with an older main run, the list holds main's own later lines too: one may
+        // look unneeded here only because main's results do not have its slowdown yet.
+        let _ = write!(
+            md,
+            "\n**Why the gate flags this, without blocking.** {ACCEPTED} accepts a slowdown for a case that was not slower or worse in this run. \
+             Nothing is required while this check does not block. If your change added that line, remove it: the list holds only the slowdowns a change needs. \
+             A line that main added is not yours to remove.\n"
         );
     }
     (md, pass)
@@ -971,7 +980,10 @@ pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, S
         .map(|f| {
             // A property (the title) also escapes the colon and the comma that end it.
             let title = escape(&format!("{gate}: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
-            format!("::{level} title={title}::{}", escape(&format!("{}. {help}", f.fails.join("; "))))
+            // A finding that does not block says why first, so nobody reads it as their failure.
+            let message =
+                if level == "error" { format!("{}. {help}", f.fails.join("; ")) } else { format!("{help} Finding: {}.", f.fails.join("; ")) };
+            format!("::{level} title={title}::{}", escape(&message))
         })
         .collect()
 }
@@ -1594,12 +1606,18 @@ echo 'RESULT'
         let slow = || Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
         let older = annotations_as(&[slow()], &BTreeMap::new(), Some("older"));
         assert_eq!(older.len(), 1);
-        assert!(older[0].starts_with("::warning title=Speed and quality gate (not blocking)%3A fillets/2852::slower"), "{}", older[0]);
-        assert!(older[0].contains("Not blocking: CI compared with an older main run"), "{}", older[0]);
+        assert!(
+            older[0].starts_with(
+                "::warning title=Speed and quality gate (not blocking)%3A fillets/2852::Not blocking: CI compared with an older main run"
+            ),
+            "the reason comes first: {}",
+            older[0]
+        );
+        assert!(older[0].ends_with("Finding: slower: 0.38 s vs 0.05 s (7.6×)."), "{}", older[0]);
         assert!(!older[0].contains("This change makes"), "{}", older[0]);
         let warn = annotations_as(&[slow()], &BTreeMap::new(), Some("warn"));
         assert!(warn[0].starts_with("::warning title=Speed and quality gate (not blocking)%3A"), "{}", warn[0]);
-        assert!(warn[0].contains("Not blocking yet"), "{}", warn[0]);
+        assert!(warn[0].contains("::Not blocking yet"), "the reason comes first: {}", warn[0]);
         for mode in [None, Some("fail"), Some("WARN ")] {
             let blocked = annotations_as(&[slow()], &BTreeMap::new(), mode);
             assert!(blocked[0].starts_with("::error title=Speed and quality gate%3A fillets/2852::"), "{mode:?}: {}", blocked[0]);
@@ -1634,6 +1652,26 @@ echo 'RESULT'
         for blocking_word in ["| fillets/2852 | **FAIL** |", "Why this fails", "stops blocking"] {
             assert!(failed.contains(blocking_word), "{blocking_word} missing: {failed}");
         }
+    }
+
+    /// An acceptance of a case that was not slower is required to go only when the check blocks:
+    /// compared with an older main run, the list holds main's own later lines too, and those are
+    /// not the author's to remove (CodeRabbit on #28191).
+    #[test]
+    fn an_unneeded_acceptance_is_required_to_go_only_when_the_check_blocks() {
+        let fine = Finding { case: "fillets/2852".into(), ..Finding::default() };
+        let listed = BTreeMap::from([("fillets/2852".to_string(), "15x why".to_string())]);
+        let (shown, pass) = verdict_with("fillets", std::slice::from_ref(&fine), &listed, 1, true, false);
+        assert!(!pass);
+        assert!(shown.contains("| fillets/2852 | shown (not blocking) | listed in"), "{shown}");
+        assert!(shown.contains("if your change added its line, remove it"), "{shown}");
+        assert!(shown.contains("A line that main added is not yours to remove"), "{shown}");
+        for blocking_word in ["**FAIL**", "Why this fails", "**What to do:** remove that line"] {
+            assert!(!shown.contains(blocking_word), "{blocking_word} in {shown}");
+        }
+        let (blocked, _) = verdict_with("fillets", std::slice::from_ref(&fine), &listed, 1, true, true);
+        assert!(blocked.contains("| fillets/2852 | **FAIL** | listed in"), "{blocked}");
+        assert!(blocked.contains("**What to do:** remove that line"), "{blocked}");
     }
 
     #[test]
