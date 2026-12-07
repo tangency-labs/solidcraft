@@ -13,9 +13,9 @@
 //! with [`GpuMesh::indices`]; nothing comes back to the CPU.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
-use cad_values::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use cad_mesh::Mesh;
+use cad_values::Vec3;
 use solidcore_tess::TessPlan;
 use solidcore_tess::{EvalCurve, EvalSurface};
 
