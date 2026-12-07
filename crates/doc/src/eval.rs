@@ -57,6 +57,10 @@ impl PlacementCell {
             _ => false,
         }
     }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.as_ref().is_none_or(|stored| stored.strong_count() > 0)
+    }
 }
 
 /// A body in the evaluated model.
@@ -885,9 +889,20 @@ impl ModelBody {
         if k == 0 {
             return Some((self.gpu_plan_at(q)?, self.plan_mesh_at(q)?));
         }
-        let plan = match self
-            .body
-            .mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(self.body.size(), k), angle: Some(q.refined_angle(k)) })
+        Some(self.refined_in_place(&self.refined_source(q, k)?))
+    }
+
+    /// [`ModelBody::refined_display`] `k` steps finer than `q`, made each call in the frame of
+    /// what [`ModelBody::refinement_identity`] names: a rigidly placed copy's definition, or the
+    /// body itself. Every placement of a part, and every pose a motion study moves it to, is
+    /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
+    pub fn refined_source(
+        &self,
+        q: crate::display_quality::DisplayQuality,
+        k: u8,
+    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+        let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
+        let plan = match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) })
         {
             Ok(plan) => plan,
             Err(e) => {
@@ -895,8 +910,32 @@ impl ModelBody {
                 return None;
             }
         };
-        let mesh = self.body.mesh_of(&plan).ok()?;
+        let mesh = body.mesh_of(&plan).ok()?;
         Some((Arc::new(plan), Arc::new(mesh)))
+    }
+
+    /// A refinement [`ModelBody::refined_source`] made, in this body's place: moved by its
+    /// placement, or the very same plan and mesh for a body that is its own definition.
+    pub fn refined_in_place(
+        &self,
+        (plan, mesh): &(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>),
+    ) -> (Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>) {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => (Arc::new(plan.transformed(placed.transform())), Arc::new(placed.moved(mesh))),
+            None => (plan.clone(), mesh.clone()),
+        }
+    }
+
+    /// What this body's refined display plans are made of and kept by
+    /// ([`ModelBody::refined_source`]): for a rigidly placed copy its definition's display cells
+    /// (the same for every placement, [`ModelBody::placed_definition`]), else its own
+    /// ([`ModelBody::display_identity`]). A motion study moves a part to a new body at each step;
+    /// kept by this, its refinement is made once rather than at every step.
+    pub fn refinement_identity(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.definition_cell(),
+            None => self.mesh.clone(),
+        }
     }
 
     /// The chord tolerance of [`ModelBody::mesh`] (mm): 1/1000 of the definition's size, at least
@@ -3581,17 +3620,19 @@ impl ImportDigests {
     }
 }
 
-fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
+pub fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
     #[cfg(test)]
     cost_tests::count(|c| c.mesh_digested += 1);
+    let canon = |v: f64| if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     mesh.positions.len().hash(&mut h);
-    for coordinate in mesh.positions.iter() {
-        coordinate.to_bits().hash(&mut h);
+    for &coordinate in mesh.positions.iter() {
+        canon(coordinate).hash(&mut h);
     }
     mesh.triangles.hash(&mut h);
-    for n in mesh.corner_normals.iter() {
-        n.to_bits().hash(&mut h);
+    mesh.corner_normals.len().hash(&mut h);
+    for &n in mesh.corner_normals.iter() {
+        canon(n).hash(&mut h);
     }
     for d in mesh.fan_diagonals.iter() {
         d.hash(&mut h);
@@ -7805,6 +7846,10 @@ fn now() -> web_time::Instant {
 /// - the kernel's refusal of the input ([`kernel::KernelError::Invalid`]: a smooth edge, a
 ///   setback shorter than its corner needs, a corner of a kind no blend builds) and a size too
 ///   large for the faces around it ([`kernel::KernelError::TooLarge`]);
+/// - a wall thicker than a face of the input curves ([`kernel::KernelError::WallFolds`]): the
+///   fold is proved on the input face's own net (`certify_regular` over its parameter box),
+///   before any wall is built and whatever the rigor, so a certified run proves the same fold
+///   (T-5017: 4.2 s fast and 4.2 s again certified, the same fold at the same point);
 /// - a blend whose corner's edges the kernel could not compute
 ///   ([`kernel::ErrorCode::corner_edges_not_computed`], told by the failed call's code): no
 ///   certified run built one, and where its words differed it had spent its time proving a
@@ -7820,7 +7865,10 @@ fn proofs_cannot_change(error: &DocError) -> bool {
     use kernel::KernelError as K;
     matches!(
         error,
-        DocError::Kernel(K::Invalid(_) | K::TooLarge(_)) | DocError::Unknown(_) | DocError::Reselect { .. } | DocError::LostProjections { .. }
+        DocError::Kernel(K::Invalid(_) | K::TooLarge(_) | K::WallFolds { .. })
+            | DocError::Unknown(_)
+            | DocError::Reselect { .. }
+            | DocError::LostProjections { .. }
     )
 }
 
@@ -26957,7 +27005,7 @@ fn eval_feature_kind(
             if let Some(p) = tab_plates.iter().chain(slot_plates).find(|p| doc.body_offsets.contains_key(p.body.as_ref())) {
                 return Err(DocError::Invalid(tab_slot::offset_plate_text(p.body.as_ref())));
             }
-            let report = tab_slot::apply(vals, &f.kind, st, warning)?;
+            let report = tab_slot::apply(vals, &f.kind, f.plate_face_history, st, warning)?;
             st.tab_slots.insert(f.id, report);
             Ok(())
         }
@@ -29911,6 +29959,35 @@ impl PlacedBodies {
             fresh
         })
     }
+
+    /// Release kernel forms (`smlib`, `ops`) of every placed copy in this cache whose solid is not
+    /// in `keep_ids` (e.g. superseded placements left behind after a rebuild or move).
+    pub fn release_superseded(&self, keep_ids: &std::collections::HashSet<usize>) {
+        for (_, placed) in self.by_source.values() {
+            if !keep_ids.contains(&placed.body.solid_id()) {
+                placed.body.release_kernel_form();
+            }
+        }
+    }
+
+    /// Add the solid IDs of any placed copies whose source body is still in `held_sources`, so
+    /// stale-cache sweeps do not strip kernel forms from placed copies the next `world_state()`
+    /// call is about to reuse.
+    pub fn retain_reusable_ids(&self, held_sources: &std::collections::HashSet<usize>, keep_ids: &mut std::collections::HashSet<usize>) {
+        for (source, placed) in self.by_source.values() {
+            if held_sources.contains(&source.body.solid_id()) {
+                keep_ids.insert(placed.body.solid_id());
+            }
+        }
+    }
+
+    /// Release kernel forms (`smlib`, `ops`) of every placed copy held by this cache (e.g. when a
+    /// tab moves to the background while keeping its display meshes intact).
+    pub fn release_kernel_forms(&self) {
+        for (_, placed) in self.by_source.values() {
+            placed.body.release_kernel_form();
+        }
+    }
 }
 
 /// Bodies [`state_in_frame_at`] moved into a feature's frame, by source body and matrix: a
@@ -29928,6 +30005,8 @@ pub(crate) struct FrameBodies {
     before: PlacedBodies,
     /// An evaluation began and has not used the cache yet: its first use starts the generation.
     pending: bool,
+    /// Entries changed since the last superseded-form release sweep.
+    dirty: bool,
 }
 
 impl FrameBodies {
@@ -29939,9 +30018,37 @@ impl FrameBodies {
         self.pending = true;
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.now.by_source.is_empty() && self.before.by_source.is_empty()
+    }
+
+    pub(crate) fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Release kernel forms of superseded moved bodies while preserving any body referenced by
+    /// `keep_ids` (the model's active and rolled-back states).
+    pub(crate) fn release_superseded(&self, keep_ids: &std::collections::HashSet<usize>) {
+        self.before.release_superseded(keep_ids);
+        for (source, moved) in self.now.by_source.values() {
+            if !keep_ids.contains(&source.body.solid_id()) && !keep_ids.contains(&moved.body.solid_id()) {
+                moved.body.release_kernel_form();
+            }
+        }
+    }
+
+    /// Release kernel forms of all moved copies held in this frame cache.
+    pub(crate) fn release_kernel_forms(&self) {
+        self.now.release_kernel_forms();
+        self.before.release_kernel_forms();
+    }
+
     fn begin(&mut self) {
         if std::mem::take(&mut self.pending) {
             self.before = std::mem::take(&mut self.now);
+            if !self.before.by_source.is_empty() {
+                self.dirty = true;
+            }
         }
     }
 
@@ -29966,6 +30073,7 @@ impl FrameBodies {
         self.begin();
         if self.now.by_source.len() < Self::CAP {
             self.now.by_source.insert(placed_key(b, m), (b.clone(), moved.clone()));
+            self.dirty = true;
         }
     }
 }
@@ -30019,14 +30127,25 @@ pub fn world_state_moved_reusing(
     moves: &std::collections::BTreeMap<u64, crate::Mat>,
     placed_before: &mut PlacedBodies,
 ) -> Result<ModelState> {
-    world_state_placed(doc, st, placed_before, doc.placements_moved(moves))
+    world_state_placed(doc, st, placed_before, doc.placements_moved(moves), true)
+}
+
+/// Like [`world_state_moved_reusing`], but leaves superseded kernel forms untouched: used by
+/// scratch/copy sessions that share [`PlacedBodies`] with a live session.
+pub fn world_state_moved_reusing_keeping_forms(
+    doc: &Document,
+    st: &ModelState,
+    moves: &std::collections::BTreeMap<u64, crate::Mat>,
+    placed_before: &mut PlacedBodies,
+) -> Result<ModelState> {
+    world_state_placed(doc, st, placed_before, doc.placements_moved(moves), false)
 }
 
 /// The world with every occurrence where the design has it, without the poses flexible
 /// occurrences of linked subassemblies have: what evaluation builds on
 /// ([`Document::placements_as_designed`]). The world a design shows is [`world_state`].
 pub fn world_state_as_designed(doc: &Document, st: &ModelState) -> Result<ModelState> {
-    world_state_placed(doc, st, &mut PlacedBodies::default(), doc.placements_as_designed())
+    world_state_placed(doc, st, &mut PlacedBodies::default(), doc.placements_as_designed(), false)
 }
 
 /// [`world_state_moved_reusing`] with the design's placements given.
@@ -30035,6 +30154,7 @@ fn world_state_placed(
     st: &ModelState,
     placed_before: &mut PlacedBodies,
     placements: Vec<(u64, Vec<u64>, crate::Mat)>,
+    release_superseded: bool,
 ) -> Result<ModelState> {
     if doc.occurrences.is_empty() {
         return Ok(st.clone());
@@ -30204,6 +30324,16 @@ fn world_state_placed(
             t2.axis = crate::apply_vector(&frame, *t.axis).unit().ok_or_else(|| DocError::Invalid("a thread's axis cannot be placed".into()))?;
             out.modelled_threads.entry(t.feature).or_default().push(t2);
         }
+    }
+    if release_superseded && !placed_before.by_source.is_empty() {
+        let mut keep_ids: std::collections::HashSet<usize> = std::collections::HashSet::with_capacity(out.bodies.len() + st.bodies.len());
+        for b in &out.bodies {
+            keep_ids.insert(b.body.solid_id());
+        }
+        for b in &st.bodies {
+            keep_ids.insert(b.body.solid_id());
+        }
+        placed_before.release_superseded(&keep_ids);
     }
     *placed_before = placed_now;
     Ok(out)
