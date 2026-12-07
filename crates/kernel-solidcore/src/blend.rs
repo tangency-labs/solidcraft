@@ -4071,6 +4071,26 @@ mod tests {
         }
     }
 
+    /// A sheared L-block's caps are planes parametrised skew: solidcore-ops' record import reads
+    /// them as their bilinear splines, so the body has its solidcore-ops form.
+    #[test]
+    fn a_sheared_body_has_its_solidcore_ops_form() {
+        let region = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::ZERO,
+                Vec2::new(20.0, 0.0),
+                Vec2::new(20.0, 10.0),
+                Vec2::new(10.0, 10.0),
+                Vec2::new(10.0, 20.0),
+                Vec2::new(0.0, 20.0),
+            ]),
+            holes: vec![],
+        };
+        let body = crate::extrude(&Plane::XY, &[region], 0.0, 20.0).unwrap().pop().unwrap();
+        let body = crate::transform_matrix(&body, [[1.0, 0.0, 0.3, 0.0], [0.0, 1.0, 0.4, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+        body.ops_body_result("test", || KernelError::Invalid("mesh".into())).unwrap();
+    }
+
     #[test]
     fn g2_fillet_on_concave_edge_meets_caps_sloped_in_both_directions() {
         let region = Region2 {
