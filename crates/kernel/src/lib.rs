@@ -80,6 +80,7 @@ pub mod evaluate;
 #[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;
+pub mod history;
 pub mod measure;
 #[cfg(feature = "solidcore")]
 mod modelling;

@@ -19,7 +19,7 @@ pub use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrig
 
 use crate::body::{Body, FaceSource};
 use crate::{KernelError, Result};
-use solidcore_record::brep::{Brep, Edge, part::Part};
+use solidcore_record::brep::part::Part;
 
 /// A history check's failure as the kernel's: the operation's failure, in its words.
 pub(crate) fn history_failed(e: solidcore_record::brep::history::Failed) -> KernelError {
@@ -45,13 +45,8 @@ impl BodyHistory for History {
     /// The history of an operation that keeps every face and edge of its one operand in place
     /// (a rigid move, a rebuild that keeps the topology's order).
     fn identity(body: &Body) -> History {
-        let faces =
-            (0..body.face_count()).map(|face| FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Kept }).collect();
         let topology = body.topology();
-        let edges = (0..topology.edge_count())
-            .map(|edge| EdgeProv { faces: topology.edge_faces(edge), origins: vec![EdgeOrigin::Edge { operand: 0, edge }] })
-            .collect();
-        History { operands: 1, faces, edges }
+        solidcraft_kernel_api::history::identity(body.face_count(), (0..topology.edge_count()).map(|edge| topology.edge_faces(edge)))
     }
 
     /// Check that this history describes `result` made from `operands`: one entry per face and
@@ -65,40 +60,14 @@ impl BodyHistory for History {
     /// kept, modified or split from one face keeps that face's source; a merged face keeps the
     /// source its origins share, if they share one; a generated face has none.
     fn face_sources(&self, operands: &[&Body]) -> Vec<Option<FaceSource>> {
-        let source = |o: &FaceOrigin| match *o {
-            FaceOrigin::Face { operand, face } => operands.get(operand).and_then(|b| b.face_sources()).and_then(|s| s.get(face)).cloned().flatten(),
-            _ => None,
-        };
-        self.faces
-            .iter()
-            .map(|f| {
-                if f.change == Change::Generated {
-                    return None;
-                }
-                let mut sources = f.origins.iter().map(source);
-                let first = sources.next().flatten()?;
-                sources.all(|s| s.as_ref() == Some(&first)).then_some(first)
-            })
-            .collect()
+        solidcraft_kernel_api::history::carried_sources(self, |operand, face| {
+            operands.get(operand).and_then(|b| b.face_sources()).and_then(|s| s.get(face)).cloned().flatten()
+        })
     }
 }
 
-/// The faces each edge separates, in the record's edge order: each face it bounds, once, in the
-/// order of the edge's uses.
-pub fn edge_faces(record: &Brep) -> Vec<Vec<usize>> {
-    record.edges.iter().map(faces_of).collect()
-}
-
-/// The faces one edge separates: each face it bounds, once, in the order of its uses.
-pub(crate) fn faces_of(e: &Edge) -> Vec<usize> {
-    let mut faces: Vec<usize> = Vec::with_capacity(e.uses.len());
-    for u in &e.uses {
-        if !faces.contains(&(u.face as usize)) {
-            faces.push(u.face as usize);
-        }
-    }
-    faces
-}
+pub use solidcraft_kernel_api::history::edge_faces;
+pub(crate) use solidcraft_kernel_api::history::faces_of;
 
 /// The history of a part cut from, or a compound joined of, records numbered one after another
 /// (`counts`: each operand's faces and edges, in order): every face and edge of the part is its
