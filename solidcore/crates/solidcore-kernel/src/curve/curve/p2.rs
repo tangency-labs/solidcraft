@@ -1012,7 +1012,7 @@ impl Curve {
 
     /// The slot of this curve object's notification identity, for the context that
     /// issues it.
-    pub(crate) fn notify_identity_slot(&mut self) -> &mut IdentitySlot {
+    pub fn notify_identity_slot(&mut self) -> &mut IdentitySlot {
         &mut self.notify_identity
     }
 
@@ -1074,7 +1074,7 @@ impl Curve {
     /// evaluates ([`BSplineCurve::piece_hull_points`]). `None` for the other kinds and when
     /// no such piece is certain.
     #[must_use]
-    pub(crate) fn piece_hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
+    pub fn piece_hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
         match &self.kind {
             CurveKind::Line(l) => l.segment_over(interval).map(Vec::from),
             CurveKind::BSpline(b) => b.piece_hull_points(interval),
@@ -1113,7 +1113,7 @@ impl Curve {
     /// it: the owner and the notification identity stay this object's (a plain
     /// `*self = edited` makes it another object, without owner when `edited` is a
     /// clone). The memo is the one of the written geometry.
-    pub(crate) fn assign_edited(&mut self, edited: Self) {
+    pub fn assign_edited(&mut self, edited: Self) {
         self.kind = edited.kind;
         self.memo = edited.memo;
     }
@@ -2156,7 +2156,7 @@ impl Curve {
     /// # Errors
     ///
     /// Those of [`Self::edit_parameterization`] and of [`BSplineCurve::reparam_to`].
-    pub(crate) fn edit_parameterization_exactly(
+    pub fn edit_parameterization_exactly(
         &mut self,
         k: &Kernel,
         new_param: &Extent1d,
@@ -2229,6 +2229,41 @@ impl Curve {
         self.transform_at_depth(k, rotate_n_move, scale, 0)
     }
 
+    /// Not upstream (#22596): this curve's geometry set back to `kind`, a copy of its kind from
+    /// before a temporary move away, in place of the move back
+    /// ([`crate::topology::brep::p5::transform_temporarily`]): the owner and identity stay, the
+    /// memo empties as a transform empties it.
+    pub(crate) fn restore_kind(&mut self, kind: CurveKind) {
+        self.memo = CurveMemo::new();
+        self.kind = kind;
+    }
+
+    /// Whether [`Curve::transform`] is this kind's own edit of its own data: a line, a conic
+    /// section or a B-spline. `false` for a kind with no transform (the base `SM_ERR`: Hermite,
+    /// conic, iso, offset) and for a kind that moves through other geometry it holds (a
+    /// composite's pieces, a projection's or a curve on a surface's surface, a volume's), whose
+    /// move is that geometry's to refuse. Read by a caller that must know before it moves a
+    /// copy whether the move is the curve's alone (#27205).
+    #[must_use]
+    pub fn transforms_by_itself(&self) -> bool {
+        match &self.kind {
+            CurveKind::BSpline(_)
+            | CurveKind::Hyperbola(_)
+            | CurveKind::Ellipse(_)
+            | CurveKind::Parabola(_)
+            | CurveKind::Line(_) => true,
+            CurveKind::Hermite(_)
+            | CurveKind::Conic(_)
+            | CurveKind::Iso(_)
+            | CurveKind::Offset(_)
+            | CurveKind::Composite(_)
+            | CurveKind::Projected(_)
+            | CurveKind::CrvInVolume(_)
+            | CurveKind::CrvOnSurf(_)
+            | CurveKind::TangentField(_) => false,
+        }
+    }
+
     pub(crate) fn transform_at_depth(
         &mut self,
         k: &Kernel,
@@ -2273,7 +2308,7 @@ impl Curve {
     }
 
     /// `Trim` with the caller-resolved owning object's 3D zone tolerance.
-    pub(crate) fn trim_with_zone_tol(
+    pub fn trim_with_zone_tol(
         &mut self,
         k: &Kernel,
         trim_interval: &mut Extent1d,

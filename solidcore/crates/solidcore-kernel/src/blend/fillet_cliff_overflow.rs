@@ -20,8 +20,10 @@
 //! Exactness: a planar surface continues exactly (its plane over a larger domain: a plane,
 //! or a B-spline SMLib finds planar, a loft's wall; WR-635, `eddf0ed`); a cylinder, cone,
 //! sphere or torus continues as itself (`db4a655`, [`continued_surface`]); any other
-//! surface is used within its own domain. An end the fillet runs past is cut only by a
-//! planar end face. Configurations the construction does not cover stay too large for the
+//! surface is used within its own domain. An end the fillet runs past is cut by a planar
+//! end face's plane, or (not the fork's) by a cylinder, cone, sphere or torus end face
+//! continued as itself past the fillet: a split edge's blend running past a rim chamfer's
+//! cone at its end. Configurations the construction does not cover stay too large for the
 //! faces (`FilletErrorType::NoRoom`, the reason in the error's comment).
 //!
 //! | Rust                         | Fork                                   |
@@ -53,11 +55,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::blend::fillet_executive::p3::NoRoomReason;
-use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_overflow::{PLANAR_NORMAL, PLANE_AXIS};
+use crate::blend::ids::FilletErrorType;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
+use crate::error::blend::NoRoomReason;
 use crate::error::blend::{BlendFailure, OverflowDrop, OverflowInput};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
@@ -67,17 +69,20 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::query::brep::BrepFaceServices;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
 use crate::surface::surf_of_revolution::SurfOfRevolution;
-use crate::surface::surface::p2::SurfaceKind;
+use crate::surface::surface::p1::SurfaceSolveContext;
+use crate::surface::surface::p2::{SurfaceKind, TsectCurveType};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p3::{delete_face, with_kernel_callbacks, DeleteFaceOptions};
 use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::brep::planar_section::face_planar_section_curves;
+use crate::topology::brep_cache::CacheObject;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -185,7 +190,7 @@ fn add_curve(
 }
 
 /// `sm_EdgeCurve`: a copy of the edge's curve over the edge's interval.
-pub(crate) fn edge_curve(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Curve> {
+pub fn edge_curve(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Curve> {
     let curve = edge::curve(b, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
     let mut copy = curve.copy(k)?;
     let mut ivl = edge::interval(b, e)?;
@@ -217,6 +222,16 @@ pub struct PlaneFrame {
 /// # Errors
 /// A [`BlendFailure::Defect`] (`SM_ERR`) for a zero normal or axis; those of `IsPlanar`.
 pub fn plane_of(k: &Kernel, surface: &Surface) -> Result<Option<PlaneFrame>> {
+    plane_within(k, surface, EFF_ZERO)
+}
+
+/// [`plane_of`] with the flatness `tol_3d` given: a surface whose control net lies within `tol_3d`
+/// of a plane (`IsPlanar(tol_3d)`, its pseudo box's thinnest half interval) is taken as that
+/// plane, through the box's middle. `EFF_ZERO` is [`plane_of`]'s scaled zero of the box.
+///
+/// # Errors
+/// As [`plane_of`].
+pub fn plane_within(k: &Kernel, surface: &Surface, tol_3d: f64) -> Result<Option<PlaneFrame>> {
     if let SurfaceKind::Plane(plane) = surface.kind() {
         let frame = plane.position();
         return Ok(Some(PlaneFrame {
@@ -226,7 +241,7 @@ pub fn plane_of(k: &Kernel, surface: &Surface) -> Result<Option<PlaneFrame>> {
             z: frame.z_axis(),
         }));
     }
-    let planar = surface.is_planar(k, EFF_ZERO)?;
+    let planar = surface.is_planar(k, tol_3d)?;
     if !planar.is_planar {
         return Ok(None);
     }
@@ -443,13 +458,16 @@ fn same(a: Point3, b: Point3, tol: f64) -> bool {
 ///
 /// The fillet faces of the end's solver (`faces`, one per fillet geometry, the face its
 /// fillet surface is on; `None` for none) run on past the end, their rails past their side
-/// edges. The end face (`end_surface`, planar) continues as its plane: the plane sections
-/// each fillet face, its section nearest the end's vertex (`vertex_point`, the end rib)
-/// splits it (`MergeCurvesOnSurface` with the plane as the intersection surface), and of the
-/// two pieces the one beyond the end is deleted: the piece kept holds the fillet's point
-/// nearest `edge_mid`, the middle of the filleted edge. A kept new piece becomes the
-/// geometry's face in `faces`. Refused (`NoRoom`, in `note`) for an end face that is not
-/// planar and for a rib that does not split a face in two or part it from its middle.
+/// edges. A planar end face (`end_surface`) continues as its plane; one that is not
+/// planar is cut by `end_surface` as given where the caller has `continued` it exactly as
+/// itself past the fillet (not the fork's: a cylinder, cone, sphere or torus end face,
+/// [`continued_surface`]). That plane or surface sections each fillet face, its section
+/// nearest the end's vertex (`vertex_point`, the end rib) splits it
+/// (`MergeCurvesOnSurface` with it as the intersection surface), and of the two pieces the
+/// one beyond the end is deleted: the piece kept holds the fillet's point nearest
+/// `edge_mid`, the middle of the filleted edge. A kept new piece becomes the geometry's face
+/// in `faces`. Refused (`NoRoom`, in `note`) for an end face that is not planar and not
+/// `continued`, and for a rib that does not split a face in two or part it from its middle.
 /// The section is fitted to `fit_tol` and merged at `tol` (the fork uses `tol` for both;
 /// the crease trim fits it tighter, #17673).
 ///
@@ -463,6 +481,7 @@ pub fn cut_fillet_at_open_end(
     region: &mut Brep,
     faces: &mut [Option<FaceId>],
     end_surface: &Surface,
+    continued: bool,
     vertex_point: Point3,
     edge_mid: Point3,
     tol: f64,
@@ -470,15 +489,28 @@ pub fn cut_fillet_at_open_end(
     note: &mut Option<Refusal>,
 ) -> Result<()> {
     let planar = end_surface.is_planar(k, EFF_ZERO)?;
-    if !planar.is_planar {
+    // a planar end face cuts by its plane; one the caller has continued as itself past the
+    // fillet by that surface
+    let cut = if planar.is_planar {
+        Some((
+            planar.point,
+            planar.normal,
+            Surface::from(Plane::from_normal(planar.point, planar.normal)),
+        ))
+    } else if continued {
+        None
+    } else {
         return refuse(
             note,
             NoRoomReason::CliffEndFaceNotPlanar,
             "Fillet Error: a cliff overflow runs past a fillet end whose end face is not planar",
         );
-    }
-    let (at, normal) = (planar.point, planar.normal);
-    let cut = Plane::from_normal(at, normal);
+    };
+    let cut_surface = match &cut {
+        Some((_, _, plane)) => plane.clone(),
+        None => end_surface.clone_for_evaluation()?,
+    };
+    let cut_domain = cut_surface.natural_uv_domain_with_nurb(k)?;
 
     for slot in faces.iter_mut() {
         let Some(f) = *slot else {
@@ -502,18 +534,54 @@ pub fn cut_fillet_at_open_end(
         }
         let keep = surface.evaluate_point(k, dropped.result_uv)?;
 
-        // section the face by the end's plane, and split it there
-        let section = face_planar_section_curves(
-            k,
-            region,
-            f,
-            &surface,
-            &uv_domain,
-            at,
-            normal,
-            Some(fit_tol),
-            None,
-        )?;
+        // section the face by the end's plane or surface, and split it there
+        let section = if let Some((at, normal, _)) = &cut {
+            let section = face_planar_section_curves(
+                k,
+                region,
+                f,
+                &surface,
+                &uv_domain,
+                *at,
+                *normal,
+                Some(fit_tol),
+                None,
+            )?;
+            EndSection {
+                curves_3d: section.curves_3d,
+                uv_curves: section.uv_curves,
+            }
+        } else {
+            // as the planar section, through the fillet face's trimmed surface services
+            // (the face's own boundary edges used, the end surface's not)
+            let handle = Some(CacheObject::Surface(f));
+            let mut services = BrepFaceServices::new(&mut *region);
+            services.surface_cache_without_get_tree(k, &surface, handle)?;
+            let all = surface.global_surface_intersect_with_context(
+                k,
+                [handle, None],
+                &mut services,
+                &uv_domain,
+                &cut_surface,
+                &cut_domain,
+                [true, false],
+                Some(fit_tol),
+                None,
+            )?;
+            let mut curves_3d = Vec::new();
+            let mut uv_curves = Vec::new();
+            for (i, curve) in all.curves_3d.iter().enumerate() {
+                if all.curve_types.get(i) == Some(&TsectCurveType::Touching) {
+                    continue;
+                }
+                curves_3d.push(curve.copy(k)?);
+                uv_curves.push(all.surface1_uv_curves.get(i).cloned().flatten());
+            }
+            EndSection {
+                curves_3d,
+                uv_curves,
+            }
+        };
         if section.curves_3d.is_empty() {
             continue; // this face does not reach the end
         }
@@ -558,7 +626,7 @@ pub fn cut_fillet_at_open_end(
                 tol,
                 &mut rib_3d,
                 rib_uv.as_deref(),
-                Some(Surface::from(cut.clone())),
+                Some(cut_surface.clone()),
             )
         })?;
         let [new_face] = new_faces[..] else {
@@ -618,6 +686,14 @@ pub fn cut_fillet_at_open_end(
         })?;
     }
     Ok(())
+}
+
+/// The curves where the end's plane or surface sections a fillet face, for
+/// [`cut_fillet_at_open_end`]: in 3D, and on the face's parameters where the section gives
+/// them (one per 3D curve, or none).
+struct EndSection {
+    curves_3d: Vec<Curve>,
+    uv_curves: Vec<Option<Curve>>,
 }
 
 // ---- WR-674: a round ended at its sections ------------------------------------------------

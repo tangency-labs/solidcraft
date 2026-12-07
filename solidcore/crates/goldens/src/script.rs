@@ -47,7 +47,7 @@
 use crate::flat::{decode_curve, decode_surface, encode_curve, encode_surface};
 use solidcore::math::det;
 use solidcore_record::step::model::{Body, BodyKind, Bound, Curve, Surface, P3};
-use step_export::geom::{bspline_point, dot, scale, sub};
+use solidcore_step_export::geom::{bspline_point, dot, scale, sub};
 
 /// First word of an encoded script.
 pub const MAGIC: f64 = 31.0;

@@ -1,6 +1,8 @@
 newer_file_feature
 frame_end_cap
   moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
+frame_end_plate
+  moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
 frame_member_turn
 form
   moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
@@ -56,6 +58,12 @@ torus
 cone
   moves: axis[0], axis[2], base[0], base[1], base[2]
   placement: cone.x, cone.y, cone.z
+cone_references
+  moves: axis[0], axis[2], base[0], base[1], base[2], references[0].edge[0], references[0].edge[1], references[0].edge[2], references[1].edge[0], references[1].edge[1], references[1].edge[2]
+  placement: 0, 0, 0
+wedge
+  moves: corner[0], corner[1], corner[2]
+  placement: wdg.x, wdg.y, wdg.z
 combine
 finger_joint
 pattern_rectangular
@@ -185,6 +193,8 @@ sheet_fold
   moves: a[0], a[1], a[2], b[1], b[2], fixed[0], fixed[1], fixed[2]
 sheet_path
   moves: edge[0], edge[1], edge[2]
+sheet_jog
+  moves: a[0], a[1], a[2], b[1], b[2], fixed[0], fixed[1], fixed[2]
 sheet_tab
   profiles: 1 all
 sheet_bead

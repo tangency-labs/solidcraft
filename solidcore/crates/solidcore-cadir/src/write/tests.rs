@@ -917,7 +917,7 @@ fn records_the_reader_made_read_back_as_written() {
             1,
         ),
         ("../solidcore-ops/tests/data/assembly_extract.stp", 2, 0),
-        ("../step-export/src/tetra_disk.stp", 2, 0),
+        ("../solidcore-step-export/src/tetra_disk.stp", 2, 0),
         (
             "../goldens/src/units/topology_brep_constructor_tetra.stp",
             2,

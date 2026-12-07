@@ -1,7 +1,7 @@
 //! Rib, Web, Emboss, Dome, Replace Face, Align and Remove.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{AlignFrame, FeatureKind};
 use solidcraft_doc::{BodyName, Expr, SketchId};
@@ -355,7 +355,7 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Viewport picks lie on tessellated chords: certify their distance and store the point
         // on the exact surface for later replay.
-        let at = solidcraft_features_plastic::emboss::emboss_anchor(body, index, at).map_err(|e| bad(cmd, e.to_string()))?;
+        let at = solidcraft_feature_plastic::emboss::emboss_anchor(body, index, at).map_err(|e| bad(cmd, e.to_string()))?;
         let at = ring_face_under_text(s, sketch, &profiles, &placement, &depth, deboss, selected, index)?.unwrap_or(at);
         let face = emboss_selection(s, selected, at)?;
         check_emboss_positions(s, sketch, selected, &face)?;
@@ -409,13 +409,13 @@ impl EmbossPlacement {
     /// `regions` as the feature will lay them on its face (`solidcraft_doc::emboss_placement`),
     /// with the values the inputs give now. A bare length reads in the design's unit, as it is
     /// saved.
-    fn place(&self, s: &Session, regions: Vec<solidcore_record::Region2>) -> Result<Vec<solidcore_record::Region2>> {
+    fn place(&self, s: &Session, regions: Vec<cad_values::Region2>) -> Result<Vec<cad_values::Region2>> {
         let cmd = "solid.emboss";
         let now = |e: &Option<Expr>, kind: Kind| match e {
             Some(e) => s.doc.eval(&s.doc.with_design_unit(e, kind), kind).map_err(|err| bad(cmd, err.to_string())),
             None => Ok(0.0),
         };
-        let shift = solidcore_record::Vec2::new(now(&self.offset_x, Kind::Length)?, now(&self.offset_y, Kind::Length)?);
+        let shift = cad_values::Vec2::new(now(&self.offset_x, Kind::Length)?, now(&self.offset_y, Kind::Length)?);
         solidcraft_doc::emboss_placement(regions, shift, now(&self.angle, Kind::Angle)?).map_err(|e| bad(cmd, e.to_string()))
     }
 }
@@ -466,7 +466,7 @@ fn check_emboss_positions(s: &Session, sketch: u64, body: &solidcraft_doc::Model
 /// is often one ring of faces tangent to each other (flats joined by rounds), and a pick anywhere
 /// on it stands for the ring. The face the text lies on is the one an Emboss with no face finds: a
 /// flat face holding every profile ([`flat_face_holding_profiles`]), else the cylinder wall the
-/// sketch is tangent to ([`solidcraft_features_plastic::emboss::infer_cylinder_emboss`]); the ring is the kernel's
+/// sketch is tangent to ([`solidcraft_feature_plastic::emboss::infer_cylinder_emboss`]); the ring is the kernel's
 /// ([`solidcraft_kernel::tangent_face_chain_of_faces`]), across edges smooth within
 /// [`solidcraft_geom::TANGENT_CHAIN`], as a tangent chain of faces is shown.
 ///
@@ -501,7 +501,7 @@ fn ring_face_under_text(
     let d = s.doc.eval(&s.doc.with_design_unit(depth, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
     let under = match flat_face_holding_profiles(body, &plane, &regions) {
         Some(found) => Some(found),
-        None => solidcraft_features_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }).ok().flatten(),
+        None => solidcraft_feature_plastic::emboss::infer_cylinder_emboss(body, &plane, &regions, if deboss { -d } else { d }).ok().flatten(),
     };
     let Some((face, at)) = under.filter(|(face, _)| *face != picked) else { return Ok(None) };
     let ring = solidcraft_kernel::tangent_face_chain_of_faces(body, &[picked], solidcraft_geom::TANGENT_CHAIN).unwrap_or_default();
@@ -538,14 +538,14 @@ fn infer_emboss_selection(
         if faces > 50_000 {
             return Err(bad(cmd, "cylinder target search exceeds face work limit"));
         }
-        if !solidcraft_features_plastic::emboss::has_cylinder_emboss_wall(&raw.body).map_err(|e| bad(cmd, e.to_string()))? {
+        if !solidcraft_feature_plastic::emboss::has_cylinder_emboss_wall(&raw.body).map_err(|e| bad(cmd, e.to_string()))? {
             continue;
         }
         let mut face = emboss_selection(s, selected, Vec3::ZERO)?;
         let body_frame = face.body_frame(&placed, raw).map_err(|e| bad(cmd, e.to_string()))?;
         let inverse = solidcraft_doc::mat_inverse(&body_frame).ok_or_else(|| bad(cmd, "invalid cylinder body frame"))?;
         let displayed = world.sketch(sketch).ok_or_else(|| bad(cmd, "the profile sketch is not displayed"))?;
-        let plane = solidcore_record::Plane::new(
+        let plane = cad_values::Plane::new(
             solidcraft_doc::apply_point(&inverse, displayed.plane.origin),
             solidcraft_doc::apply_vector(&inverse, displayed.plane.x),
             solidcraft_doc::apply_vector(&inverse, displayed.plane.y),
@@ -556,7 +556,7 @@ fn infer_emboss_selection(
         if flat_face_holding_profiles(&raw.body, &plane, &regions).is_some() {
             continue;
         }
-        if let Some((_, at)) = solidcraft_features_plastic::emboss::infer_cylinder_emboss(&raw.body, &plane, &regions, if deboss { -d } else { d })
+        if let Some((_, at)) = solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&raw.body, &plane, &regions, if deboss { -d } else { d })
             .map_err(|e| bad(cmd, e.to_string()))?
         {
             face.sketch_frame(&placed, s.active_component, sketch_owner, raw).map_err(|e| bad(cmd, e.to_string()))?;
@@ -584,11 +584,7 @@ const FLAT_FACE_POINTS_MAX: usize = 20_000;
 ///
 /// Only the outlines and holes are sampled, not the area inside them: a profile whose outline
 /// lies on the face while its inside crosses a hole in the face is still taken.
-fn flat_face_holding_profiles(
-    body: &solidcraft_kernel::Body,
-    plane: &solidcore_record::Plane,
-    regions: &[solidcore_record::Region2],
-) -> Option<(usize, Vec3)> {
+fn flat_face_holding_profiles(body: &solidcraft_kernel::Body, plane: &cad_values::Plane, regions: &[cad_values::Region2]) -> Option<(usize, Vec3)> {
     use solidcraft_kernel::points::{ClassifiedPoint, PointNormalFace};
     if body.is_mesh() {
         return None;
@@ -642,7 +638,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     let target = match p.get("target_face").and_then(vec3) {
         Some(tp) => {
             let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
-            let plane = solidcore_record::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;
+            let plane = cad_values::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;
             solidcraft_doc::PlaneRef::Custom { plane }
         }
         None => plane_param(s, p.get("target"), cmd)?,

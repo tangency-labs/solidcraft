@@ -988,6 +988,7 @@ fn a_blend(depth: u32) -> blend::BlendDefinitionRecord {
             kind: SupportKindRecord::Plane,
             form: form.clone(),
             revolution: None,
+            plane: None,
         }
     };
     BlendDefinitionRecord {
@@ -997,6 +998,7 @@ fn a_blend(depth: u32) -> blend::BlendDefinitionRecord {
                 kind: SupportKindRecord::Plane,
                 form,
                 revolution: None,
+                plane: None,
             },
         ],
         sides: [1., 1.],

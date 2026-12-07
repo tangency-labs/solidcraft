@@ -28,7 +28,7 @@
 //!
 //! Deviations: none (not upstream). No recursion.
 
-use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent, BlendTurn};
+use crate::blend::blend_corner::event::{BlendCorner, BlendCornerEvent, BlendTurn};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior, TagData};
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -134,7 +134,7 @@ impl BlendFaceKind {
     }
 
     /// The code a fillet session's face mark carries (its tag's primary id).
-    pub(crate) const fn code(self) -> i64 {
+    pub const fn code(self) -> i64 {
         match self {
             Self::Round => 1,
             Self::ExactRound => 2,
@@ -155,7 +155,7 @@ impl BlendFaceKind {
     }
 
     /// The kind whose [`Self::code`] is `code`.
-    pub(crate) const fn from_code(code: i64) -> Option<Self> {
+    pub const fn from_code(code: i64) -> Option<Self> {
         Some(match code {
             1 => Self::Round,
             2 => Self::ExactRound,
@@ -203,7 +203,7 @@ impl BlendFaceLog {
 }
 
 /// Keep a blend operation's face records only if its surrounding edit commits.
-pub(crate) fn keeping_blend_face_log<T>(
+pub fn keeping_blend_face_log<T>(
     k: &mut crate::kernel::Kernel,
     edit: impl FnOnce(&mut crate::kernel::Kernel) -> Result<T>,
 ) -> Result<T> {
