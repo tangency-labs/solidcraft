@@ -435,11 +435,13 @@ impl Document {
     }
 
     /// A sketch attached by 0.30.1 to the cap of an extrude (an `extrude_cap` certificate), whose
-    /// cap the SMLib kernel no longer marks as that extrude's after a join (#13323): the attachment
-    /// also stores the cap's history name, a point on it and the plane the sketch was in. The sketch
-    /// keeps that plane when exactly that face is still there: the name finds the face, made by
-    /// the extrude the certificate names, on a body whose certified cap is nowhere else, a saved
-    /// point lies on it, and it still lies in the saved plane. A moved or edited face stays lost.
+    /// cap the SMLib kernel no longer marks as that extrude's after a join (#13323), or attached to
+    /// an extrude's flat side (an `extrude_side` certificate) that a join merged with a coplanar
+    /// face of another feature, which no source marks then (T-5161): the attachment also stores the
+    /// face's history name, a point on it and the plane the sketch was in. The sketch keeps that
+    /// plane when exactly that face is still there: the name finds the face, made by the extrude
+    /// the certificate names, on a body whose certified face is nowhere else, a saved point lies on
+    /// it, and it still lies in the saved plane. A moved or edited face stays lost.
     fn old_cap_plane(
         &self,
         anchor: &FaceAnchor,
@@ -449,7 +451,10 @@ impl Document {
         state: &ModelState,
     ) -> Option<(Plane, Option<String>)> {
         let target = &anchor.target;
-        let Some(crate::config::FaceCertificate::ExtrudeCap { sketch, high, outer, holes }) = &target.certificate else { return None };
+        let certificate = target.certificate.as_ref()?;
+        if !matches!(certificate, crate::config::FaceCertificate::ExtrudeCap { .. } | crate::config::FaceCertificate::ExtrudeSide { .. }) {
+            return None;
+        }
         if !anchor.path.is_empty() || !anchor.author_path.is_empty() || anchor.placement.is_some() {
             return None;
         }
@@ -463,10 +468,17 @@ impl Document {
         if self.model_body_offset(body).is_some_and(|offset| *offset != crate::IDENTITY) {
             return None;
         }
-        // The certified cap must be gone: while some body still has it, the attachment is exact.
-        let certified = |source: &Option<solidcraft_kernel::FaceSource>| {
-            matches!(source, Some(solidcraft_kernel::FaceSource::CertifiedExtrudeCap { producer, sketch: from, high: end, outer: around, holes: inside, .. })
-                if *producer == target.origin_feature && from == sketch && end == high && around == outer && inside == holes)
+        // The certified face must be gone: while some body still has it, the attachment is exact.
+        let certified = |source: &Option<solidcraft_kernel::FaceSource>| match (certificate, source) {
+            (
+                crate::config::FaceCertificate::ExtrudeCap { sketch, high, outer, holes },
+                Some(solidcraft_kernel::FaceSource::CertifiedExtrudeCap { producer, sketch: from, high: end, outer: around, holes: inside, .. }),
+            ) => *producer == target.origin_feature && from == sketch && end == high && around == outer && inside == holes,
+            (
+                crate::config::FaceCertificate::ExtrudeSide { sketch, curve },
+                Some(solidcraft_kernel::FaceSource::CertifiedExtrudeSide { producer, sketch: from, curve: along, .. }),
+            ) => *producer == target.origin_feature && from == sketch && along == curve,
+            _ => false,
         };
         if state.bodies.iter().any(|other| other.body.face_sources().is_some_and(|sources| sources.iter().any(certified))) {
             return None;
@@ -481,7 +493,10 @@ impl Document {
         if indices.is_empty() || !indices.iter().all(|index| same_plane(*index)) || !crate::name_lookup::locate_on(body, name, at)?.on_point {
             return None;
         }
-        let note = format!("the face this sketch sits on was found again by its name `{name}`: its extrude-cap certificate no longer marks it");
+        let note = match certificate {
+            crate::config::FaceCertificate::ExtrudeSide { .. } => format!("the face this sketch sits on was found again by its name `{name}`"),
+            _ => format!("the face this sketch sits on was found again by its name `{name}`: its extrude-cap certificate no longer marks it"),
+        };
         Some((*saved, Some(note)))
     }
 

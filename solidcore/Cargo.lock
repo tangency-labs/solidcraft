@@ -57,6 +57,13 @@ name = "cad-nurbs"
 version = "0.1.0"
 
 [[package]]
+name = "cad-refusals"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "cad-values"
 version = "0.1.0"
 dependencies = [
@@ -486,6 +493,7 @@ version = "1.0.1"
 dependencies = [
  "cad-geom",
  "cad-nurbs",
+ "cad-refusals",
  "serde",
  "serde_json",
  "solidcore-failure",
@@ -509,6 +517,7 @@ version = "0.1.0"
 dependencies = [
  "cad-geom",
  "cad-nurbs",
+ "cad-refusals",
  "flate2",
  "serde",
  "serde_json",

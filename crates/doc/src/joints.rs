@@ -1080,6 +1080,13 @@ impl JointExprs {
 /// Largest offset or value an expression may give a joint (mm, or radians for an angle).
 pub(crate) const MAX_EXPR_VALUE: f64 = 1e9;
 
+#[cfg(test)]
+thread_local! {
+    /// Test counters: asks of [`Params::values`] (each was a `param_values()` before) and evaluations.
+    pub(crate) static PARAM_USES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PARAM_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A design's parameter values, worked out the first time an expression names one and kept for
 /// the next: a pass over the joints works out every joint's expressions again, and each would
 /// otherwise evaluate every parameter of the design anew.
@@ -1093,20 +1100,31 @@ impl<'a> Params<'a> {
         Params { doc, vals: std::cell::OnceCell::new() }
     }
 
+    /// Every parameter's value, as `doc.param_values()` gives them, worked out once (`doc` is
+    /// borrowed for as long as `self` lives, so it cannot change in between).
+    pub(crate) fn values(&self) -> &BTreeMap<String, crate::expr::Value> {
+        #[cfg(test)]
+        PARAM_USES.with(|n| n.set(n.get() + 1));
+        self.once()
+    }
+
+    fn once(&self) -> &BTreeMap<String, crate::expr::Value> {
+        self.vals.get_or_init(|| {
+            #[cfg(test)]
+            PARAM_EVALS.with(|n| n.set(n.get() + 1));
+            self.doc.param_values().0
+        })
+    }
+
     /// What [`Document::eval`] gives for `e`.
     pub fn eval(&self, e: &str, kind: crate::expr::Kind) -> Result<f64> {
-        crate::expr::eval_with(e, &|n| {
-            self.vals.get_or_init(|| self.doc.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
-        })?
-        .to_kind(kind)
+        crate::expr::eval_with(e, &|n| self.once().get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
     }
 
     /// Evaluate `e` to `kind` with extra local bindings (e.g. `step`, `t`) shadowing parameters.
     pub fn eval_with_vars(&self, e: &str, kind: crate::expr::Kind, vars: &[(&str, crate::expr::Value)]) -> Result<f64> {
-        crate::expr::eval_with_vars(e, vars, &|n| {
-            self.vals.get_or_init(|| self.doc.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
-        })?
-        .to_kind(kind)
+        crate::expr::eval_with_vars(e, vars, &|n| self.once().get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?
+            .to_kind(kind)
     }
 }
 
@@ -1679,13 +1697,13 @@ fn in_side(doc: &Document, occurrence: u64, inside: &[u64]) -> Result<Mat> {
 /// in the component that owns it (no cross-component fallback), and a placement's datum resolves
 /// in the world ([`crate::construct::resolve_datum`]) and is mapped into the side's frame.
 pub fn resolve_axis_ref(doc: &Document, st: &ModelState, occurrence: u64, axis: &AxisRef) -> Result<(Vec3, Vec3)> {
-    axis_ref(doc, st, occurrence, (occurrence, &[]), axis)
+    axis_ref(doc, st, occurrence, (occurrence, &[]), axis, &Params::new(doc))
 }
 
 /// [`resolve_axis_ref`] for `occurrence`, the part of a joint side that is on `side`: its
 /// occurrence and the occurrences inside it down to the part, which is where a placement's
 /// datum is mapped into the part's frame from ([`in_side`]).
-fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]), axis: &AxisRef) -> Result<(Vec3, Vec3)> {
+fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]), axis: &AxisRef, params: &Params) -> Result<(Vec3, Vec3)> {
     let comp = component_of(doc, occurrence)?;
     match axis {
         AxisRef::Target(AxisTarget::Origin { axis }) => {
@@ -1729,8 +1747,7 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
             }
         }
         AxisRef::Target(AxisTarget::Geo { geo }) => {
-            let (vals, _) = doc.param_values();
-            let ctx = crate::construct::Ctx { doc, vals: &vals, st, depth: 0, component: comp };
+            let ctx = crate::construct::Ctx { doc, vals: params.values(), st, depth: 0, component: comp };
             crate::construct::line(&ctx, geo)
         }
     }
@@ -1739,14 +1756,14 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
 /// Resolve a joint origin to a frame in its component's coordinates (its `occurrence`'s: an
 /// origin with occurrences `inside` is resolved on its part and carried up through them).
 pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat> {
-    origin_frame(doc, st, o, false, &|comp| component_bodies(doc, st, comp))
+    origin_frame(doc, st, o, false, &|comp| component_bodies(doc, st, comp), &Params::new(doc))
 }
 
 /// [`resolve_origin`] with the occurrences `inside` where the design itself has them, whatever
 /// pose a flexible occurrence of a linked subassembly shows its copies of them in: what a
 /// feature reads, so that what it builds does not depend on where a joint stands.
 pub fn resolve_origin_as_designed(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat> {
-    origin_frame(doc, st, o, true, &|comp| component_bodies(doc, st, comp))
+    origin_frame(doc, st, o, true, &|comp| component_bodies(doc, st, comp), &Params::new(doc))
 }
 
 /// [`resolve_origin`] with `bodies_for` giving a component's bodies: the solver groups them once
@@ -1757,7 +1774,7 @@ fn resolve_origin_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     o: &JointOrigin,
     bodies_for: &impl Fn(u64) -> B,
 ) -> Result<Mat> {
-    origin_frame(doc, st, o, false, bodies_for)
+    origin_frame(doc, st, o, false, bodies_for, &Params::new(doc))
 }
 
 /// What `resolve_origin`, `resolve_origin_as_designed` and `resolve_origin_with` share: the
@@ -1769,8 +1786,9 @@ fn origin_frame<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     o: &JointOrigin,
     designed: bool,
     bodies_for: &impl Fn(u64) -> B,
+    params: &Params,
 ) -> Result<Mat> {
-    let on_part = resolve_on_part(doc, st, o, bodies_for)?;
+    let on_part = resolve_on_part_with(doc, st, o, bodies_for, params)?;
     if o.inside.is_empty() {
         return Ok(on_part);
     }
@@ -1784,6 +1802,17 @@ pub(crate) fn resolve_on_part<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     st: &ModelState,
     side: &JointOrigin,
     bodies_for: &impl Fn(u64) -> B,
+) -> Result<Mat> {
+    resolve_on_part_with(doc, st, side, bodies_for, &Params::new(doc))
+}
+
+/// [`resolve_on_part`] with the design's parameter values shared with the caller's other origins.
+fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    side: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+    params: &Params,
 ) -> Result<Mat> {
     let part;
     let o = if side.inside.is_empty() {
@@ -1801,14 +1830,14 @@ pub(crate) fn resolve_on_part<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Ok(found);
         }
-        let made = resolve_snap(doc, st, o, side)?;
+        let made = resolve_snap(doc, st, o, side, params)?;
         st.origin_frames.note_resolved();
         if let Some((key, bodies)) = kept {
             st.origin_frames.put(key, made, bodies);
         }
         return Ok(made);
     }
-    resolve_snap(doc, st, o, side)
+    resolve_snap(doc, st, o, side, params)
 }
 
 /// What [`ModelState::origin_frames`] keys an origin by: its definition, its component, and each
@@ -1837,7 +1866,7 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
 }
 
 /// [`resolve_origin`] of an origin on one part, from the bodies.
-fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOrigin) -> Result<Mat> {
+fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOrigin, params: &Params) -> Result<Mat> {
     let bad = || {
         DocError::Invalid(
             if o.snap.strict_alignment() {
@@ -1884,7 +1913,6 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
         }
         Snap::Plane { plane, pick, x } => {
             let comp = component_of(doc, o.occurrence)?;
-            let (vals, _) = doc.param_values();
             // A construction plane is kept evaluated in its owning component's frame and stays
             // bound to it: a plane of another component is refused, and the side reads its own
             // component's as it is. Every other kind resolves in the world (the root's origin
@@ -1895,11 +1923,11 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                     if doc.feature(feature.0).map(|f| f.component) != Some(comp) {
                         return Err(DocError::Unknown(format!("construction plane is not on this component (occurrence {})", o.occurrence)));
                     }
-                    doc.resolve_plane_in(&vals, plane, 0, comp, Some(st))?
+                    doc.resolve_plane_in(params.values(), plane, 0, comp, Some(st))?
                 }
                 _ => {
                     let inv = in_side(doc, side.occurrence, &side.inside)?;
-                    let world = doc.resolve_plane_in(&vals, plane, 0, 0, Some(st))?;
+                    let world = doc.resolve_plane_in(params.values(), plane, 0, 0, Some(st))?;
                     Plane::new(apply_point(&inv, world.origin), apply_vector(&inv, world.x), apply_vector(&inv, world.y)).ok_or_else(bad)?
                 }
             };
@@ -1938,7 +1966,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                         return Err(DocError::Invalid("between-faces snap cannot nest another between-faces reference".into()));
                     }
                     let inner_origin = JointOrigin::new(o.occurrence, inner.as_ref().clone());
-                    let inner_frame = resolve_snap(doc, st, &inner_origin, side)?;
+                    let inner_frame = resolve_snap(doc, st, &inner_origin, side, params)?;
                     let at = Vec3::new(inner_frame[3][0], inner_frame[3][1], inner_frame[3][2]);
                     let inner_x = Vec3::new(inner_frame[0][0], inner_frame[0][1], inner_frame[0][2]);
                     (at, Some(inner_x), inner.strict_alignment())
@@ -1954,7 +1982,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
         }
         Snap::Axis { axis, pick, x } => {
             let comp = component_of(doc, o.occurrence)?;
-            let (line_origin, line_dir) = axis_ref(doc, st, o.occurrence, (side.occurrence, &side.inside), axis)?;
+            let (line_origin, line_dir) = axis_ref(doc, st, o.occurrence, (side.occurrence, &side.inside), axis, params)?;
             let z = line_dir.normalized().ok_or_else(bad)?;
             let origin = match pick {
                 Some(p) => line_origin + z * (*p - line_origin).dot(z),
@@ -4057,12 +4085,13 @@ fn build<'a>(
         groups
     });
     let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
+    let params = Params::new(doc);
     let mut resolve = |o: &JointOrigin| -> Result<Mat> {
         // A frame given as it is needs nothing found: it is not looked up, nor kept.
         if let (Snap::Frame { origin, z, x }, true) = (&o.snap, o.inside.is_empty()) {
             return frame(*origin, *z, *x).ok_or_else(|| DocError::Invalid("joint origin: degenerate frame".into()));
         }
-        let Ok(comp) = component_of(doc, o.occurrence) else { return resolve_origin_with(doc, st, o, &bodies_for) };
+        let Ok(comp) = component_of(doc, o.occurrence) else { return origin_frame(doc, st, o, false, &bodies_for, &params) };
         // A plane or axis side resolves in the world and is mapped into the side's exact
         // occurrence's frame (`in_occurrence`), so its frame depends on the occurrence, not just
         // on the component: two placements of one component whose sides name the same datum must
@@ -4077,11 +4106,10 @@ fn build<'a>(
         };
         found
             .entry((keyed, format!("{:?}", (&o.inside, &o.snap))))
-            .or_insert_with(|| resolve_origin_with(doc, st, o, &bodies_for).map_err(|e| e.to_string()))
+            .or_insert_with(|| origin_frame(doc, st, o, false, &bodies_for, &params).map_err(|e| e.to_string()))
             .clone()
             .map_err(DocError::Invalid)
     };
-    let params = Params::new(doc);
     for j in &joints {
         if !j.offset_xy.iter().all(|v| v.is_finite() && v.abs() < MAX_EXPR_VALUE) {
             sol.errors.push((j.id, j.name.clone(), "joint lateral offsets must be finite and smaller than 1e9 mm".into()));
@@ -4541,6 +4569,10 @@ mod rigid_groups;
 pub use rigid_groups::RigidGroup;
 #[path = "joints_rigid_pairs.rs"]
 mod rigid_pairs;
+
+#[cfg(test)]
+#[path = "joints_params_tests.rs"]
+mod params_tests;
 
 /// The rest angle that turns B least as joint `j` is made, as B sits now: `j`'s own angle within
 /// a half turn, or that half turn more, about the joint's z. Origins whose x is chosen for them
