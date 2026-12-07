@@ -2470,6 +2470,30 @@ fn run_entities(app: &mut SolveApp, t: &Tool) -> bool {
     app.run(t.cmd, params).is_ok()
 }
 
+/// Finish Sketch with a spline still being placed: add the spline to the sketch before the
+/// drawing tool goes away, as a right-click does (#7958). False when the command refused the
+/// points: the tool and its points stay, so the sketch stays open and the error can be
+/// corrected. A spline with fewer than two points makes no curve and is left as it was.
+/// Cancel Sketch never comes here.
+pub(crate) fn commit_pending_spline(app: &mut SolveApp) -> bool {
+    let Some(mut tool) = app.tool.take_if(|tool| {
+        matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+    }) else {
+        return true;
+    };
+    if tool.pts.len() < 2 {
+        app.tool = Some(tool);
+        return true;
+    }
+    let added = run_points(app, &tool);
+    if added {
+        tool.pts.clear();
+        crate::sketch_dims::reset(&mut tool);
+    }
+    app.tool = Some(tool);
+    added
+}
+
 /// Right-click with an extra tool: finish a chain or move to the next stage. Returns false
 /// when the tool should be dropped.
 pub fn finish(app: &mut SolveApp, tool: &mut Tool) -> bool {
