@@ -6797,6 +6797,7 @@ version = "0.57.0"
 dependencies = [
  "log",
  "solidcraft-kernel-api",
+ "solidcraft-kernel-probe",
  "solidcraft-kernel-solidcore",
 ]
 

@@ -497,7 +497,7 @@ impl MeshGeom for Mesh {
     }
 
     fn mass_properties(&self) -> Option<MassProperties> {
-        let m = solidcraft_kernel_services::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
+        let m = cad_geom::mass::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
         Some(MassProperties { volume: m.volume, centroid: Vec3::from(m.centroid), inertia: m.inertia })
     }
 
@@ -1039,7 +1039,7 @@ fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, face_tris: Option<&mut Option<Fa
     sample.iter().all(|&q| matches!((normal_near(*a, q), normal_near(*b, q)), (Some(na), Some(nb)) if na.dot(nb) > cos))
 }
 
-pub(crate) use solidcraft_kernel_services::forms_view_queries::RayFrame;
+pub(crate) use cad_geom::ray_frame::RayFrame;
 
 /// Point-in-mesh queries in bulk: for each of `Mesh::contains`'s three ray directions, the
 /// triangles binned on a grid in the plane square to it, so a ray tests only the triangles

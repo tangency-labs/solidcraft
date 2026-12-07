@@ -2709,6 +2709,106 @@ fn a_thin_rim_moves_in() {
     );
 }
 
+/// #27064's plate, 60 x 40 x 5, with its four holes of diameter 5, on one kernel: each hole cut
+/// and then its wall moved 0.0175 into the material, as a modelled thread sizes its hole before
+/// it cuts the groove. A face move copies every face of the body back from its working copy
+/// (`move_faces` of the local operation), and the merge proves each trim it carries onto a copied
+/// edge at equal parameters (`copy_uv_trim_curves_of_other_face`). The kernel keeps those bounds
+/// by the pair's exact data, so a move bisects only the trims it meets for the first time: the
+/// walls and rims of its own hole, and none of the holes before it, whose trims come back bit for
+/// bit as the move before carried them. Each bound adds the residual of the trim's surface net
+/// against its surface, and for a hole's cylinder that residual is a sweep of its own
+/// (`cone_net_residual_within`) that ran for every trim the move carried, kept or not (#21609).
+/// So the last hole's move bisects as many trims at equal parameters, and encloses as many
+/// cylinder nets, as the second's. The bounds kept change no result: with the kernel's memos
+/// off, the plate's record is the same.
+#[test]
+fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
+    use solidcore::offset::offset_faces::OffsetFacesExecutive;
+    let centres = [[15.0, 10.0], [45.0, 10.0], [15.0, 30.0], [45.0, 30.0]];
+    // (the plate's record after every hole is cut and moved, and the bisections at equal
+    // parameters and cylinder nets enclosed of each hole's move)
+    let holes = |memoize: bool| {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            memoize_curve_caches: memoize,
+            ..Kernel::default()
+        };
+        let mut held = |b: Body| {
+            let record = b.to_record().unwrap().0;
+            solidcore_convert::brep::to_kernel(&mut k, &record, true)
+                .unwrap()
+                .0
+        };
+        let tools: Vec<_> = centres
+            .iter()
+            .map(|&[x, y]| held(make_cylinder([x, y, -1.0], 2.5, 7.0).unwrap()))
+            .collect();
+        let mut plate = held(make_box([0.0; 3], [60.0, 40.0, 5.0]).unwrap());
+        let mut bisections = Vec::new();
+        let mut residuals = Vec::new();
+        for (tool, [x, y]) in tools.into_iter().zip(centres) {
+            plate = solidcore::boolean::api_brep::boolean_difference(&mut k, plate, tool).unwrap();
+            // (the hole's wall: the one face within the hole's square across)
+            let walls: Vec<_> = plate
+                .face_list()
+                .iter()
+                .copied()
+                .filter(|&f| {
+                    let e = face_bounding_box(&k, &plate, f, true).unwrap();
+                    (e.min.x - (x - 2.5)).abs() < 1e-6
+                        && (e.max.x - (x + 2.5)).abs() < 1e-6
+                        && (e.min.y - (y - 2.5)).abs() < 1e-6
+                        && (e.max.y - (y + 2.5)).abs() < 1e-6
+                })
+                .collect();
+            assert_eq!(walls.len(), 1, "the wall of the hole at ({x}, {y})");
+            k.work_counters.reset();
+            let mut exec = OffsetFacesExecutive::new();
+            exec.offset_faces(&mut k, &mut plate, &walls, -0.0175)
+                .unwrap_or_else(|e| panic!("{e:?}: {}", exec.reason()));
+            bisections.push(k.work_counters.same_parameter_bisections());
+            residuals.push(k.work_counters.cone_net_residuals());
+        }
+        let (record, _) = solidcore_convert::brep::to_record(&mut k, &mut plate).unwrap();
+        (record, bisections, residuals)
+    };
+    let (record, bisections, residuals) = holes(true);
+    assert!(
+        bisections.first().is_some_and(|&n| n > 0),
+        "the first move bisects the trims it carries: {bisections:?}"
+    );
+    assert_eq!(
+        bisections.last(),
+        bisections.get(1),
+        "bisections at equal parameters per move, hole by hole: {bisections:?}"
+    );
+    assert!(
+        residuals.first().is_some_and(|&n| n > 0),
+        "the first move encloses the cylinder nets of the trims it carries: {residuals:?}"
+    );
+    assert_eq!(
+        residuals.last(),
+        residuals.get(1),
+        "cylinder nets enclosed per move, hole by hole: {residuals:?}"
+    );
+    let (unkept, _, _) = holes(false);
+    assert!(record == unkept, "the plate with and without kept bounds");
+
+    // one solid of the plate's volume less the four holes, each 2.5175 in radius through 5
+    let (plate, _) = Body::from_record(&record, false).unwrap();
+    let expected = 60.0 * 40.0 * 5.0 - 4.0 * PI * 2.5175 * 2.5175 * 5.0;
+    let slack = plate.tolerance().unwrap() * 4.0 * 2.0 * PI * 2.5175 * 5.0;
+    let measured = volume(&plate);
+    assert!(
+        (measured - expected).abs() <= slack + 1e-9 * expected,
+        "{measured} vs {expected} within {slack}"
+    );
+    assert!(plate.is_manifold_solid().unwrap());
+    let report = plate.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+}
+
 #[test]
 fn the_top_moves_out() {
     all_fixes();
