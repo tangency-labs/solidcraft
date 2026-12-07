@@ -1450,7 +1450,7 @@ pub fn extrude_sheet_whole_curves(
         return made;
     }
     let base = plane.offset(lo);
-    let n = crate::shell_groups::unit(plane.normal()).ok_or_else(|| invalid("extrude frame has no normal"))?;
+    let n = crate::body::shell_groups::unit(plane.normal()).ok_or_else(|| invalid("extrude frame has no normal"))?;
     let joins =
         |s: &Seg2, t: &Seg2| crate::build::free_form_degree(s).is_some_and(|d| crate::build::free_form_degree(t) == Some(d)) && one_curve(s, t);
     let pieces = numbered(chains)
