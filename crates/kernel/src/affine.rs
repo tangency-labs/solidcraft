@@ -1,6 +1,10 @@
 //! The router's placement maths ([`solidcraft_kernel_api::Affine`]), as `solidcraft_kernel::affine`:
 //! affine maps as row-vector matrices, points, axes and lines through them, reaches along a
 //! direction, parallelograms on a plane, and the planar angle and curve helpers placement reads.
+//!
+//! The plain-value maths every build needs, kernel or none (compose and apply maps, translations,
+//! reaches along a direction), comes from the neutral `cad-geom` directly: the same code solidcore
+//! runs, so the answers are the same, and the stub build (no kernel) has it too.
 
 use solidcraft_kernel_api::record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel_api::{Affine, OpKind, Probes};
@@ -12,9 +16,7 @@ use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// Signed volume scale of the linear part.
 pub fn linear_determinant(matrix: &Matrix) -> f64 {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.linear_determinant(matrix),
-    }
+    cad_geom::affine::linear_determinant(matrix)
 }
 
 /// Unit direction with the input's sense.
@@ -26,9 +28,7 @@ pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
 
 /// Point carried by a displacement in the same frame.
 pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.translated_point(point, by),
-    }
+    cad_geom::affine::translated_point(point, by)
 }
 
 /// Apply the first turn and then the world-space turn.
@@ -40,9 +40,7 @@ pub fn compose_turn(first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -
 
 /// The move by `by`.
 pub fn translation(by: [f64; 3]) -> Result<Matrix, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.translation(by),
-    }
+    cad_geom::affine::translation(by).map_err(|r| AffineRefused(r.to_string()))
 }
 
 /// The turn by `angle` radians, right-handed about `axis` (any length but none), about the
@@ -62,9 +60,7 @@ pub fn scaling(center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused> {
 
 /// `first`, then `second`: steps stacked into one map.
 pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.then(first, second),
-    }
+    cad_geom::affine::then(first, second).map_err(|r| AffineRefused(r.to_string()))
 }
 
 /// The map that undoes `matrix`.
@@ -96,16 +92,12 @@ pub fn solve_banded(size: usize, band: usize, rows: &[f64], right: &[f64], least
 
 /// `point` under `matrix`.
 pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.apply_point(matrix, point),
-    }
+    cad_geom::affine::apply_point(matrix, point)
 }
 
 /// The translation that brings `from` to `to`.
 pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.translation_between(from, to),
-    }
+    cad_geom::affine::translation_between(from, to).map_err(|r| AffineRefused(r.to_string()))
 }
 
 /// Whether `matrix` is a rotation or reflection and a translation, with the axis and
@@ -196,9 +188,7 @@ pub fn placed_axis(
 /// The dot product of `point - origin` with `direction`: the distance from `origin` along a
 /// unit `direction` (a longer one scales it by its length); negative behind `origin`.
 pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64 {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.distance_along(origin, direction, point),
-    }
+    cad_geom::affine::distance_along(origin, direction, point)
 }
 
 /// The kernel's zone tolerance, in mm, for a model of size `size`: the distance below which two

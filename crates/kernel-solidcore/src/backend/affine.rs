@@ -23,24 +23,12 @@ fn axis_refused(e: solidcore_ops::Error) -> AxisRefusal {
 }
 
 impl Affine for Solidcore {
-    fn linear_determinant(&self, matrix: &Matrix) -> f64 {
-        ops::linear_determinant(matrix)
-    }
-
     fn directed_unit(&self, axis: [f64; 3]) -> Option<[f64; 3]> {
         ops::directed_unit(axis)
     }
 
-    fn translated_point(&self, point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
-        ops::translated_point(point, by)
-    }
-
     fn compose_turn(&self, first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -> Option<([f64; 3], f64)> {
         ops::compose_turn(first, radians, world, turn)
-    }
-
-    fn translation(&self, by: [f64; 3]) -> Result<Matrix, AffineRefused> {
-        ops::translation(by).map_err(refused)
     }
 
     fn rotation(&self, point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused> {
@@ -49,10 +37,6 @@ impl Affine for Solidcore {
 
     fn scaling(&self, center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused> {
         ops::scaling(center, factor).map_err(refused)
-    }
-
-    fn then(&self, first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused> {
-        ops::then(first, second).map_err(refused)
     }
 
     fn inverse(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused> {
@@ -65,14 +49,6 @@ impl Affine for Solidcore {
 
     fn solve_banded(&self, size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>> {
         solidcore_ops::spline::solve_banded(size, band, rows, right, least_pivot)
-    }
-
-    fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
-        ops::apply_point(matrix, point)
-    }
-
-    fn translation_between(&self, from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused> {
-        ops::translation_between(from, to).map_err(refused)
     }
 
     fn is_rigid(&self, matrix: &Matrix, axis_tol: f64, affine_tol: f64) -> bool {
@@ -119,10 +95,6 @@ impl Affine for Solidcore {
         direction: [f64; 3],
     ) -> Result<([f64; 3], [f64; 3]), AffineRefused> {
         ops::placed_axis(definition_to_world, world_to_author, origin, direction).map_err(refused)
-    }
-
-    fn distance_along(&self, origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64 {
-        ops::distance_along(origin, direction, point)
     }
 
     fn span_along(&self, min: [f64; 3], max: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> Result<[f64; 2], AffineRefused> {
@@ -265,11 +237,8 @@ mod tests {
         assert_eq!(turn, ops::rotation([1.0, 2.0, 3.0], [0.0, 0.0, 2.0], 0.7).unwrap());
         let back = Solidcore.inverse(&turn).unwrap();
         assert_eq!(back, ops::inverse(&turn).unwrap());
-        assert_eq!(Solidcore.then(&turn, &back).unwrap(), ops::then(&turn, &back).unwrap());
-        assert_eq!(Solidcore.apply_point(&turn, [4.0, 5.0, 6.0]), ops::apply_point(&turn, [4.0, 5.0, 6.0]));
         assert!(Solidcore.is_rigid(&turn, 1e-6, 1e-12));
         assert_eq!(Solidcore.pivot_displacement(&turn, [1.0, 2.0, 3.0]).unwrap(), ops::pivot_displacement(&turn, [1.0, 2.0, 3.0]).unwrap());
-        assert_eq!(Solidcore.distance_along([0.0; 3], [0.0, 0.0, 2.0], [1.0, 1.0, 3.0]), 6.0);
         assert_eq!(Solidcore.span_along([0.0; 3], [1.0, 2.0, 3.0], [0.0; 3], [0.0, 0.0, 1.0]).unwrap(), [0.0, 3.0]);
         let (c, s, e) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
         assert_eq!(Solidcore.counterclockwise_sweep(c, s, e), prism::counterclockwise_sweep(c, s, e));
@@ -318,7 +287,7 @@ mod tests {
 
     #[test]
     fn the_adapters_unchecked_inverse_and_banded_solve_are_solidcores() {
-        let m = Solidcore.translation([1.0, 2.0, 3.0]).unwrap();
+        let m = ops::translation([1.0, 2.0, 3.0]).unwrap();
         assert_eq!(Solidcore.inverse_unchecked(&m).unwrap(), solidcore_ops::affine::inverse_unchecked(&m).unwrap());
         assert_eq!(Solidcore.inverse_unchecked(&m).unwrap(), Solidcore.inverse(&m).unwrap());
         let rows = [0.0, 2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0, 0.0];

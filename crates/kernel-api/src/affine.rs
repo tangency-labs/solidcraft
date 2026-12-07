@@ -83,23 +83,15 @@ pub struct SquareFaceLevel {
 
 /// The placement maths of one kernel ([`crate::OpKind::Affine`]).
 pub trait Affine: Backend {
-    /// Signed volume scale of the linear part.
-    fn linear_determinant(&self, matrix: &Matrix) -> f64;
     /// Unit direction with the input sense; none for a zero or non-finite direction.
     fn directed_unit(&self, axis: [f64; 3]) -> Option<[f64; 3]>;
-    /// Point displaced by `by`, in the same frame.
-    fn translated_point(&self, point: [f64; 3], by: [f64; 3]) -> [f64; 3];
     /// Axis and radians after applying the first turn, then the world-space turn.
     fn compose_turn(&self, first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -> Option<([f64; 3], f64)>;
-    /// The move by `by`.
-    fn translation(&self, by: [f64; 3]) -> Result<Matrix, AffineRefused>;
     /// The turn by `angle` radians, right-handed about `axis` (any length but none), about the
     /// line through `point` along it.
     fn rotation(&self, point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused>;
     /// The uniform scale by `factor`, keeping `center` in place.
     fn scaling(&self, center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused>;
-    /// `first`, then `second`: steps stacked into one map.
-    fn then(&self, first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused>;
     /// The map that undoes `matrix`.
     fn inverse(&self, matrix: &Matrix) -> Result<Matrix, AffineRefused>;
     /// The map that undoes `matrix` by the kernel's own inversion, without [`Affine::inverse`]'s
@@ -112,10 +104,6 @@ pub trait Affine: Backend {
     /// number, and every pivot must be at least that and positive. `None` for no unknowns, a number
     /// not finite, sizes that disagree, or a matrix not positive definite to within that share.
     fn solve_banded(&self, size: usize, band: usize, rows: &[f64], right: &[f64], least_pivot: f64) -> Option<Vec<f64>>;
-    /// `point` under `matrix`.
-    fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3];
-    /// The translation that brings `from` to `to`.
-    fn translation_between(&self, from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused>;
     /// Whether `matrix` is a rotation or reflection and a translation, with the axis and
     /// homogeneous-entry tolerances given. A map not finite, or a tolerance not valid, is not.
     fn is_rigid(&self, matrix: &Matrix, axis_tol: f64, affine_tol: f64) -> bool;
@@ -152,9 +140,6 @@ pub trait Affine: Backend {
         origin: [f64; 3],
         direction: [f64; 3],
     ) -> Result<([f64; 3], [f64; 3]), AffineRefused>;
-    /// The dot product of `point - origin` with `direction`: the distance from `origin` along a
-    /// unit `direction` (a longer one scales it by its length); negative behind `origin`.
-    fn distance_along(&self, origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64;
     /// How far the box from `min` to `max` reaches from `origin` along `direction`, `[low,
     /// high]`.
     fn span_along(&self, min: [f64; 3], max: [f64; 3], origin: [f64; 3], direction: [f64; 3]) -> Result<[f64; 2], AffineRefused>;
