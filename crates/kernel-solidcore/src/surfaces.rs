@@ -1741,7 +1741,7 @@ pub fn loft_sheet_square_ends(
     continuity: [crate::Continuity; 2],
     crown: [f64; 2],
 ) -> Result<Body> {
-    use crate::continuity_order::Construction;
+    use crate::continuity_order::{BuiltBy, Construction};
     use solidcore_ops::sweep::LoftEnd;
     if continuity == [crate::Continuity::G0; 2] {
         return Err(invalid("a surface loft with square ends needs an end above g0"));
