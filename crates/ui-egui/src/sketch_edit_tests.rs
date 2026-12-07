@@ -897,9 +897,11 @@ fn extrude_opened_with_nothing_selected_keeps_the_sketch_of_its_first_profile_sh
     h.step(&json!({"click": {"world": [25, 5, 0]}})).unwrap();
     h.settle();
     assert_eq!(picked(&h), vec![Sel::Profile { sketch, index: profile_at(&h, sketch, 25.0, 5.0) }], "the click picks the second rectangle");
-    // The eye still hides the sketch while the window is open. Without the eye's hiding (taken
-    // away here without the Show that keeps a used sketch shown), the window shows it again.
-    h.app.run("browser.visibility", json!({"items": [sketch], "visible": false})).unwrap();
+    // The eye shows the used sketch as on while the window draws it, so one click hides it.
+    // Without the eye's hiding (taken away here without the Show that keeps a used sketch
+    // shown), the window shows it again.
+    assert!(crate::browser::sketch_visible(&h.app, sketch), "the eye is on for the sketch the window shows");
+    crate::browser::set_sketch_visible(&mut h.app, sketch, false);
     h.settle();
     assert!(!shown(&h, sketch), "the eye hides the sketch while Extrude is open");
     h.app.session.visibility.hidden_sketches.retain(|id| *id != sketch);
@@ -910,6 +912,7 @@ fn extrude_opened_with_nothing_selected_keeps_the_sketch_of_its_first_profile_sh
     assert!(h.app.dialog.is_none());
     assert_eq!(h.app.session.doc.features.len(), features + 1, "Cancel keeps what Apply made and adds nothing");
     assert!(!shown(&h, sketch), "the used sketch is hidden again once the window closes");
+    assert!(!h.app.session.visibility.shown_sketches.contains(&sketch), "nothing keeps the used sketch shown afterwards");
 }
 
 /// #6940: Apply in a fillet window starts the next fillet with no edges, and forgets the edges it
