@@ -592,6 +592,8 @@ fn fields_tile_every_drawing_border_exactly() {
                     label_sides: LabelSides::Fixed(Sides::ALL),
                     zone_labels: true,
                     grid_border_mm: 0.0,
+                    zone_label_cap_mm: default_zone_label_cap_mm(),
+                    zone_label_min_cap_mm: default_zone_label_min_cap_mm(),
                     centring_mark_mm: None,
                     centring_mark_start: CentringMarkStart::SheetEdge,
                     trimming_mark_mm: None,
