@@ -6200,7 +6200,8 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("component.create", &json!({"name": "Bracket"})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
         // Bar floats 4 mm above Base and touches nothing.
-        s.execute("solid.box", &json!({"length": 20, "width": 4, "height": 2, "corner": [0, 0, 14], "operation": "new", "body_name": "Bar"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 4, "height": 2, "corner": [0, 0, 14], "operation": "new", "body_name": "Bar"}))
+            .unwrap();
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
         let [(_, members)] = component_parts(&s).try_into().expect("one component with parts");
         let [base, bar] = <[String; 2]>::try_from(members).expect("two bodies");
@@ -6225,7 +6226,7 @@ Shape { geometry Box { size 2 2 2 } }",
         // stands up from Z = 0, and the object is as wide as it was high.
         s.execute("body.print_face", &json!({"body": base, "point": [20, 10, 5]})).unwrap();
         let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf).unwrap();
-        assert_eq!(sent.laid.bodies, [base.clone()], "{:?}", sent.laid.warnings);
+        assert_eq!(sent.laid.bodies, std::slice::from_ref(&base), "{:?}", sent.laid.warnings);
         let objects = read(&sent.bytes);
         assert!(near(objects[1].2, [0., 20.]), "{objects:?}");
         assert!((objects[1].1[1] - objects[1].1[0] - 16.).abs() < 1e-6, "{objects:?}");
