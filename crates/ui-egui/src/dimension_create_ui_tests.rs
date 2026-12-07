@@ -3432,8 +3432,8 @@ fn choose_orientation(h: &mut Harness, choice: &str) {
 }
 
 /// #26398: the Dimension tool's orientation is one Sketch Palette row, a kit dropdown labelled
-/// Dimension, shown while it places a linear dimension and hidden for angles and circles; no
-/// chip for it is drawn in the viewport.
+/// Dimension after the Line Type and display rows (never first), shown while it places a linear
+/// dimension and hidden for angles and circles; no chip for it is drawn in the viewport.
 #[test]
 fn orientation_is_a_palette_dropdown_for_linear_targets_and_never_a_viewport_chip() {
     crate::dim_view::cancel();
@@ -3462,6 +3462,11 @@ fn orientation_is_a_palette_dropdown_for_linear_targets_and_never_a_viewport_chi
     h.frames(2);
     assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_some(), "orientation row is in the Sketch Palette");
     assert!(crate::scenario::rect_of("dialog:widget:Dimension").is_some(), "the row is labelled Dimension");
+    // It comes after the palette's Line Type and display rows, not first.
+    let row = crate::scenario::rect_of("sketch_palette:dim_orientation").expect("orientation row");
+    let line_type = crate::scenario::rect_of("dialog:caption:Line Type").expect("palette's Line Type caption");
+    let snap = crate::scenario::rect_of("sketch_palette:toggle:snap").expect("palette's Snap row");
+    assert!(row.top() > line_type.bottom() && row.top() >= snap.bottom(), "row {row:?} must come after Line Type {line_type:?} and Snap {snap:?}");
     assert!(no_viewport_chip(&h), "no orientation chip in the viewport");
     // Its dropdown lists every choice by its whole name.
     h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation"}})).unwrap();
