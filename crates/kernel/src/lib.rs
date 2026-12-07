@@ -31,7 +31,6 @@ pub use solidcraft_kernel_api::error::{KernelError, Result};
 #[cfg(feature = "solidcore")]
 pub mod affine;
 pub mod curves;
-#[cfg(feature = "solidcore")]
 pub mod developables;
 #[cfg(feature = "solidcore")]
 pub mod dxf;
@@ -47,7 +46,6 @@ pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod planar;
-#[cfg(feature = "solidcore")]
 pub mod points;
 #[cfg(feature = "solidcore")]
 pub mod probe;
