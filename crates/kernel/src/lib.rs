@@ -14,7 +14,8 @@
 //! and their kinds; the [`boolean`]; the fillets and chamfers, [`fillet`], [`chamfer`] and their
 //! kinds; [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]; the splits and
 //! [`trim_keep`]; the sweeps, [`sweep`] and its kinds, and the lofts, [`loft`] and its kinds; the
-//! sheets made from curves, [`extrude_sheet`] and its kin; the model cache's [`decode_native_body`]; the
+//! sheets made from curves, [`extrude_sheet`] and its kin; the model cache's
+//! [`decode_native_body`]; what a report says of the route, [`kernel_route`] and its kin; the
 //! blends solidcore's adapter used to route part-way through, [`fillet_g2`] and its kin),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
@@ -86,7 +87,11 @@ pub mod profiles;
 pub mod projection;
 #[cfg(feature = "solidcore")]
 pub mod query;
+#[cfg(feature = "solidcore")]
+mod report;
 pub mod runtime;
+#[cfg(feature = "solidcore")]
+pub use report::{KernelRoute, active_backend, kernel_route, persistent_cache_backend, route_spelling, route_spelling_words};
 #[cfg(feature = "solidcore")]
 pub mod sections;
 #[cfg(feature = "solidcore")]

@@ -7,19 +7,13 @@
 //! the choice and the fallback counts live in the kernel interface
 //! ([`solidcraft_kernel_api::asked`]), because solidcore's operations count from inside (a body
 //! another kernel holds, met mid-operation) and this crate cannot depend on the router. What is
-//! left here is that count ([`fell_back`]) and the kernel a report names ([`registered`]). Builds
+//! left here is that count ([`fell_back`]). Builds
 //! we ship register none.
 
 #[cfg(feature = "backend-loopback")]
 pub(crate) use solidcraft_kernel_api::asked::bypassed;
 #[cfg(test)]
 pub(crate) use solidcraft_kernel_api::asked::{fallbacks, with};
-
-/// The kernel registered for the whole program, whatever a thread set with `with`: its name and
-/// version, for what a report records ([`solidcraft_kernel_api::asked::registered`]).
-pub(crate) fn registered() -> Option<(solidcraft_kernel_api::BackendId, Option<String>)> {
-    solidcraft_kernel_api::asked::registered().map(|k| (k.backend(), k.version()))
-}
 
 /// Counts one fallback to solidcore, by what it was: an operation the active kernel did not
 /// take, or solidcore's own operation reading the record of a body another kernel holds
@@ -62,22 +56,5 @@ mod tests {
             let refused = built_by(Continuity::G4, Construction::Bridge).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(refused.contains("probe") && refused.contains("g4") && refused.contains("not supported yet"), "{refused}");
         });
-    }
-
-    /// A report names the route: "all solidcore" when nothing else makes bodies, with
-    /// solidcore's version, and a registered kernel by name and version (or "unknown").
-    #[test]
-    fn a_report_names_the_kernels_route() {
-        let route = crate::kernel_route();
-        assert_eq!(route.versions.get("solidcore").map(String::as_str), Some(env!("CARGO_PKG_VERSION")));
-        if crate::active_backend() == "solidcore" && registered().is_none() {
-            assert_eq!(route.route, "all solidcore");
-            assert_eq!(route.line(), format!("Kernel: all solidcore (solidcore {})", env!("CARGO_PKG_VERSION")));
-        }
-        assert_eq!(
-            serde_json::to_value(&route).unwrap(),
-            serde_json::json!({"route": route.route, "versions": route.versions}),
-            "a report's JSON names the route and the versions"
-        );
     }
 }

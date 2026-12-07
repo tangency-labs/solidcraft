@@ -6787,6 +6787,8 @@ name = "solidcraft-kernel"
 version = "0.58.0"
 dependencies = [
  "log",
+ "serde",
+ "serde_json",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-solidcore",
