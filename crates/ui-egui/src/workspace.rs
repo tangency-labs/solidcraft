@@ -888,6 +888,8 @@ pub const SECTIONS: &[Section] = &[
         promoted: 4,
         ids: &["inspect.measure", "note.add", "inspect.center_of_mass", "component.properties"],
     },
+    // Datums and frames on the model (RFC 0025): the drawing's GD&T, read on the model's planes.
+    Section { tab: "INSPECT", panel: "ANNOTATE", promoted: 2, ids: &["annotation.datum.add", "annotation.frame.add"] },
     Section { tab: "INSPECT", panel: "SECTION", promoted: 1, ids: &["inspect.section"] },
     Section {
         tab: "INSPECT",
@@ -1147,6 +1149,8 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("render.stage.ground", "Ground"),
     ("render.settings.apply", "Saved Camera"),
     ("render.preflight", "Check"),
+    ("annotation.datum.add", "Datum"),
+    ("annotation.frame.add", "GD&T"),
     ("appearance.assign", "Appearance"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
@@ -1812,10 +1816,27 @@ mod tests {
         let mut help = plugin.declarations.panels[0].clone();
         help.id = "help".into();
         help.title = "Help".into();
+        let mut notes = plugin.declarations.panels[0].clone();
+        notes.id = "notes".into();
+        notes.title = "Notes".into();
+        notes.initially_visible = false;
+        notes.default_height = Some(200.0);
         plugin.declarations.panels[0].default_height = Some(160.0);
         plugin.declarations.panels.push(help);
+        plugin.declarations.panels.push(notes);
         plugin.declarations.workspaces[0].panels =
-            [(solidcraft_engine::plugin::ui::DockZone::Right, vec!["operations".into(), "help".into()])].into();
+            [(solidcraft_engine::plugin::ui::DockZone::Right, vec!["operations".into(), "help".into(), "notes".into()])].into();
+        h.app.plugin_menu.loaded = true;
+        let mut package = solidcraft_engine::plugin::PanelPackage {
+            name: plugin.name.clone(),
+            approval: plugin.approval.clone(),
+            declarations: plugin.declarations.clone(),
+            data: Default::default(),
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        };
+        package.visible.insert("notes".into(), false);
+        h.app.session.plugin_state.panels.insert(plugin.id.clone(), package);
         crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
         enter(&mut h.app, "plugin:manufacture/cam").unwrap();
         h.frames(3);
@@ -1823,6 +1844,18 @@ mod tests {
         let extent = |id: &str| layout.containing(&crate::plugin_workspaces::panel_instance(&plugin, id).unwrap()).unwrap().preferred_extent;
         assert_eq!(extent("operations"), Some(160.0), "the declared height is the section's preferred height");
         assert_eq!(extent("help"), None, "a panel without the key keeps sharing the column");
+        let notes = crate::plugin_workspaces::panel_instance(&plugin, "notes").unwrap();
+        let remembered = layout.instances.iter().find(|instance| instance.id == notes).unwrap();
+        assert_eq!(remembered.memory.preferred_extent, None, "a hidden panel claims its height when it opens, not before");
+        // show-panel(true): the panel opens and claims its declared height.
+        let package = h.app.session.plugin_state.panels.get_mut(&plugin.id).unwrap();
+        package.visible.insert("notes".into(), true);
+        package.visibility_revision.insert("notes".into(), 1);
+        h.frames(3);
+        let layout = h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        let section = layout.containing(&notes).unwrap();
+        assert_eq!(section.preferred_extent, Some(200.0), "the opened panel asks for its declared height");
+        assert!(section.extent_priority > 0, "its claim outranks the column's even share");
     }
 
     #[test]
