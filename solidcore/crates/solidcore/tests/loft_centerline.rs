@@ -13,13 +13,11 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use solidcore::curve::curve::Curve;
 use solidcore::error::SolidError;
 use solidcore::math::det;
-use solidcore::math::{Point2, Point3, Vec3};
+use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
-use solidcore::prism::profile::{Loop2, Seg2};
 use solidcore::query::api_queries::surface_closest_point;
 use solidcore::sweep::loft_rails::centerline::{
-    centerline_crossings, loft_centerline, rail_through_middles, straightened, CenterlineLoft,
-    OutlinedPlane, SectionPlane,
+    centerline_crossings, loft_centerline, straightened, CenterlineLoft, SectionPlane,
 };
 use solidcore::sweep::loft_rails::RailSection;
 use solidcore::sweep::stations::{Path, Piece};
@@ -388,6 +386,10 @@ fn a_centerline_that_cannot_carry_the_sections_is_refused() {
 /// that crosses a plane on its circle (a guide rail), or outside it, does not.
 #[test]
 fn a_rail_through_the_circles_middles_is_told_from_guide_rails() {
+    use solidcore::math::Point2;
+    use solidcore::prism::profile::{Loop2, Seg2};
+    use solidcore::sweep::loft_rails::centerline::{rail_through_middles, OutlinedPlane};
+
     let circle = Loop2 {
         segs: vec![Seg2::Arc {
             center: Point2::new(0.0, 0.0),
