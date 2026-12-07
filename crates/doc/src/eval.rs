@@ -14,11 +14,11 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::part::Contact;
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
+use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
 
@@ -70,11 +70,11 @@ pub struct ModelBody {
     /// Definition geometry coordinates to this computed body's frame: where a placement, a
     /// component frame or a transfer puts the body. It stays as it was through Move, Mirror and
     /// Pattern (frame_earlier.rs): a lineage sketch frame and saved face points are measured in it.
-    pub source_transform: crate::Mat,
+    pub source_transform: crate::SharedMat,
     /// [`Self::source_transform`] with the in-place Moves made since composed in, where a Form's
     /// support definition lies in this body's frame; `None` until a Move moves the body in place.
     /// Kept apart so a Move never shifts sketches already drawn on the body's faces (T-2073).
-    pub(crate) support_frame: Option<crate::Mat>,
+    pub(crate) support_frame: Option<std::sync::Arc<crate::Mat>>,
     pub body: Body,
     /// Feature that created it.
     pub feature: u64,
@@ -332,8 +332,8 @@ impl ModelBody {
         }
         let section = intersect()?.map(|body| ModelBody {
             source_name: self.source_name.clone(),
-            source_transform: self.source_transform,
-            support_frame: self.support_frame,
+            source_transform: self.source_transform.clone(),
+            support_frame: self.support_frame.clone(),
             component: self.component,
             transferred: self.transferred,
             imported: self.imported.clone(),
@@ -356,7 +356,7 @@ impl ModelBody {
             round_member: None,
             name,
             source_name: None,
-            source_transform: crate::IDENTITY,
+            source_transform: crate::SharedMat::IDENTITY,
             support_frame: None,
             body,
             feature,
@@ -562,7 +562,7 @@ impl ModelBody {
     /// Where a Form's support definition lies in this body's frame: [`Self::source_transform`]
     /// with the in-place Moves made since composed in.
     pub fn support_frame(&self) -> crate::Mat {
-        self.support_frame.unwrap_or(self.source_transform)
+        self.support_frame.as_deref().copied().unwrap_or(*self.source_transform)
     }
     pub fn definition_name(&self) -> &str {
         self.source_name.as_deref().unwrap_or(&self.name)
@@ -1894,11 +1894,11 @@ impl ModelState {
             {
                 b.transferred = true;
                 b.component = old.component;
-                b.source_transform = old.source_transform;
+                b.source_transform = old.source_transform.clone();
                 // Move has already composed the support frame in its result;
                 // retaining ownership must not replace it with the input frame.
                 if !matches!(f.kind, FeatureKind::Move { copy: false, .. }) {
-                    b.support_frame = old.support_frame;
+                    b.support_frame = old.support_frame.clone();
                 }
             }
             // An in-place operation can replace the solid while keeping its producer.
@@ -2517,6 +2517,19 @@ fn start_from(state: &ModelState, reserved: &std::collections::BTreeSet<String>,
         b.made = crate::lineage::Made::Before;
     }
     next
+}
+
+/// Gives a step's lists their exact sizes before the step is kept (#27041). [`start_from`] clones
+/// the state before at its exact length, so a feature that adds a body (or a sketch, a sheet...)
+/// grows a full list, and a growing Vec doubles: the kept state would hold room for up to twice its
+/// bodies for as long as the timeline keeps it. A timeline of 800 boxes kept about 280 MB of it.
+fn exact_size(state: &mut ModelState) {
+    state.bodies.shrink_to_fit();
+    state.sketches.shrink_to_fit();
+    state.threads.shrink_to_fit();
+    state.surface_sheets.shrink_to_fit();
+    state.construct.shrink_to_fit();
+    state.frame_members.shrink_to_fit();
 }
 
 /// Returns a cache-safe copy of `state` whose bodies detach `NamingOrigin` / `copy_of` chains
@@ -9580,6 +9593,7 @@ impl Model {
                                 };
                             }
                         }
+                        exact_size(&mut next);
                         state = Arc::new(next);
                         if let Some(s) = stepper.as_mut() {
                             s.advance(&mut resolved_joints, vals, f, &before, &state);
@@ -12707,7 +12721,7 @@ fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> 
     let holds = |k: usize| {
         let shells = regions.get(k).and_then(|&r| record.regions.get(r)).map(|r| r.shells.as_slice()).unwrap_or_default();
         shells.iter().any(|&s| match record.shells.get(s as usize) {
-            Some(solidcore_record::brep::Shell::Faces { faces, .. }) => faces.iter().any(|f| from.get(f.face as usize) == Some(&true)),
+            Some(solidcraft_kernel::api::record::brep::Shell::Faces { faces, .. }) => faces.iter().any(|f| from.get(f.face as usize) == Some(&true)),
             _ => false,
         })
     };
@@ -12751,8 +12765,8 @@ fn named_pieces_of(
         piece.component = mb.component;
         // Every piece is in the whole's frame. `lineage::order_lumps` may then hand the first
         // piece's body a later piece's name and mark, so the first carries the frame too.
-        piece.source_transform = mb.source_transform;
-        piece.support_frame = mb.support_frame;
+        piece.source_transform = mb.source_transform.clone();
+        piece.support_frame = mb.support_frame.clone();
         if k > 0 {
             piece.split_from = Some(mb.name.clone());
             // A piece stays with the body, in its component and its frame, as Split Body's pieces
@@ -16663,10 +16677,10 @@ fn bridge_tools(plane: &Plane, r: f64, rc: f64, dc: f64, bottom: f64, layer: f64
     let phi = q.atan2(a);
     let slot = Loop2 {
         segs: vec![
-            solidcore_record::Seg2::Line { a: Vec2::new(-a, -q), b: Vec2::new(a, -q) },
-            solidcore_record::Seg2::Arc { center: Vec2::ZERO, radius: rc, start: -phi, sweep: 2.0 * phi },
-            solidcore_record::Seg2::Line { a: Vec2::new(a, q), b: Vec2::new(-a, q) },
-            solidcore_record::Seg2::Arc { center: Vec2::ZERO, radius: rc, start: std::f64::consts::PI - phi, sweep: 2.0 * phi },
+            cad_values::Seg2::Line { a: Vec2::new(-a, -q), b: Vec2::new(a, -q) },
+            cad_values::Seg2::Arc { center: Vec2::ZERO, radius: rc, start: -phi, sweep: 2.0 * phi },
+            cad_values::Seg2::Line { a: Vec2::new(a, q), b: Vec2::new(-a, q) },
+            cad_values::Seg2::Arc { center: Vec2::ZERO, radius: rc, start: std::f64::consts::PI - phi, sweep: 2.0 * phi },
         ],
     };
     let square = Loop2::polygon(&[Vec2::new(-q, -q), Vec2::new(q, -q), Vec2::new(q, q), Vec2::new(-q, q)]);
@@ -16976,7 +16990,7 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     // A side drawn in collinear pieces is one face (#1788), and so is a side along one ellipse
     // or spline, whatever pieces the profile holds it in.
     let curves = sketch.map(crate::config::ExactSketchCurves::new);
-    let one_curve = |s: &solidcore_record::Seg2, t: &solidcore_record::Seg2| {
+    let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
         curves.as_ref().is_some_and(|c| c.find_free_form(s).is_some_and(|id| c.find_free_form(t).is_some_and(|other| other == id)))
     };
     let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
@@ -17172,7 +17186,7 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
 /// into one tool, failed with "shell count" (#20398). That cap now guards records that come from
 /// outside the kernel, not one the kernel builds (#23997); this limit stays, so one boolean never
 /// carries more than that many shells.
-const MAX_JOINED_SHELLS: usize = solidcore_record::brep::MAX_SHELLS;
+const MAX_JOINED_SHELLS: usize = solidcraft_kernel::api::record::brep::MAX_SHELLS;
 
 #[cfg(test)]
 thread_local! {
@@ -18207,7 +18221,7 @@ fn feature_tools_with_constructor(
                             cap_bindings.as_ref().and_then(|bindings| bindings.get(body_index)).cloned().unwrap_or_else(|| vec![None; curves.len()]);
                         // A cap moved off its designed height (into a Join target, or past a
                         // curved To face) is not the feature's start or end face.
-                        let nominal = |plane: &solidcore_record::Plane| {
+                        let nominal = |plane: &cad_values::Plane| {
                             let height = (plane.origin - ss.plane.origin).dot(n);
                             if let Some([(pos_lo, pos_hi), (neg_lo, neg_hi)]) = symmetric_intervals {
                                 let tolerance = 1e-9 * (1.0 + height.abs() + pos_hi.abs() + neg_lo.abs());
@@ -19154,8 +19168,8 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
                 Some(solidcraft_sketch::Wire { arc: Some(arc), .. }) => {
                     let x = (arc.start - arc.center).normalized().ok_or_else(|| DocError::Invalid("a 3D arc of no radius".into()))?;
                     let y = arc.normal.cross(x);
-                    let frame = solidcore_record::brep::Frame { origin: arc.center.into(), x_axis: x.into(), y_axis: y.into() };
-                    let circle = solidcore_record::brep::Curve::Circle { frame, radius: arc.radius };
+                    let frame = solidcraft_kernel::api::record::brep::Frame { origin: arc.center.into(), x_axis: x.into(), y_axis: y.into() };
+                    let circle = solidcraft_kernel::api::record::brep::Curve::Circle { frame, radius: arc.radius };
                     kernel::PathPiece::Segs(kernel::curve_path(&circle, [0.0, solidcraft_sketch::arc_sweep(arc)])?)
                 }
                 // A drawn control point spline is its B-spline, as its Bézier spans (a spline
@@ -19394,7 +19408,7 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
 
 /// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
 /// curve sampled and the nearest sample's piece narrowed.
-fn closest_on_curve(c: &solidcore_record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
+fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
     let eval = solidcraft_geom::brep::eval::CurveEval::new(c).ok()?;
     /// Samples along the curve to find the nearest piece.
     const SAMPLES: usize = 64;
@@ -19438,7 +19452,7 @@ pub(crate) fn path_segments_at(curves: &[PathCurve], start: Vec3, profile: Optio
     // Each curve as its exact pieces (Béziers, conics) where it has them, on the plane of the
     // sketch it is in: the path may join curves of several sketches, whose planes differ
     // (#16168). A curve is turned round whole: its pieces stay one run.
-    let mut curves: Vec<(Plane, Vec<solidcore_record::Seg2>)> = curves
+    let mut curves: Vec<(Plane, Vec<cad_values::Seg2>)> = curves
         .iter()
         .map(|c| {
             let ci = c.ss.sketch.curve_index(&c.id).ok_or_else(|| DocError::Unknown(format!("path curve `{}`", c.id)))?;
@@ -19446,9 +19460,8 @@ pub(crate) fn path_segments_at(curves: &[PathCurve], start: Vec3, profile: Optio
         })
         .collect::<Result<_>>()?;
     curves.retain(|(_, c)| !c.is_empty());
-    let ends = |(plane, c): &(Plane, Vec<solidcore_record::Seg2>)| {
-        c.first().zip(c.last()).map(|(f, l)| (plane.to_world(f.start()), plane.to_world(l.end())))
-    };
+    let ends =
+        |(plane, c): &(Plane, Vec<cad_values::Seg2>)| c.first().zip(c.last()).map(|(f, l)| (plane.to_world(f.start()), plane.to_world(l.end())));
     // Where two curves meet: one tolerance for telling which ends touch and for the joint.
     const JOINT: f64 = 1e-5;
     // Curves listed out of chain order are one chain all the same (#12199, #16168): when the
@@ -19474,7 +19487,7 @@ pub(crate) fn path_segments_at(curves: &[PathCurve], start: Vec3, profile: Optio
     // closed-path split below reads the run as it is ordered here.
     let mut segs: Vec<kernel::PathSeg> = Vec::new();
     for (plane, curve) in &mut curves {
-        let ends = |c: &[solidcore_record::Seg2]| c.first().zip(c.last()).map(|(f, l)| (plane.to_world(f.start()), plane.to_world(l.end())));
+        let ends = |c: &[cad_values::Seg2]| c.first().zip(c.last()).map(|(f, l)| (plane.to_world(f.start()), plane.to_world(l.end())));
         if let Some(prev_end) = segs.last().map(kernel::PathSeg::end)
             && let Some((a, b)) = ends(curve)
             && b.dist(prev_end) < a.dist(prev_end)
@@ -19492,7 +19505,7 @@ pub(crate) fn path_segments_at(curves: &[PathCurve], start: Vec3, profile: Optio
         && let Some((plane, _)) = curves.first()
         && curves.iter().all(|(p, _)| p == plane)
     {
-        let flat: Vec<solidcore_record::Seg2> = curves.iter().flat_map(|(_, c)| c.iter().copied()).collect();
+        let flat: Vec<cad_values::Seg2> = curves.iter().flat_map(|(_, c)| c.iter().copied()).collect();
         let split = from_profile_on_closed_path(flat, plane, profile, start);
         return Ok(split.iter().map(|s| kernel::PathSeg::of_sketch(plane, s)).collect());
     }
@@ -19663,9 +19676,9 @@ fn chain_order<T: Clone>(curves: Vec<T>, joint: f64, ends: impl Fn(&T) -> Option
 /// `start`: the curve there split in two, its second part first and its first part last (or the
 /// chain begun at the joint there). Unchanged when the chain is open, already starts on the
 /// profile's plane, or its point nearest `start` is off that plane.
-fn from_profile_on_closed_path(segs: Vec<solidcore_record::Seg2>, path: &Plane, profile: &Plane, start: Vec3) -> Vec<solidcore_record::Seg2> {
+fn from_profile_on_closed_path(segs: Vec<cad_values::Seg2>, path: &Plane, profile: &Plane, start: Vec3) -> Vec<cad_values::Seg2> {
     let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return segs };
-    let size: f64 = segs.iter().map(solidcore_record::Seg2::length).sum();
+    let size: f64 = segs.iter().map(cad_values::Seg2::length).sum();
     let on_plane = |p: Vec2| profile.height(path.to_world(p)).abs() <= (size * 1e-9).max(1e-9);
     if !start.is_finite() || !(size > 0.0 && size.is_finite()) || last.end().dist(first.start()) > 1e-5 || on_plane(first.start()) {
         return segs;
@@ -26365,8 +26378,8 @@ fn reconstruct_mesh(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind)> {
-    use solidcore_record::brep::envelope;
-    use solidcore_record::native::{self, Runtime, Saved};
+    use solidcraft_kernel::api::record::brep::envelope;
+    use solidcraft_kernel::api::record::native::{self, Runtime, Saved};
 
     let result = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_mesh(positions, triangles, tolerance)
         .map_err(|error| DocError::Invalid(error.to_string()))?;
@@ -26965,7 +26978,17 @@ fn eval_feature_kind(
             // off the material) has no wall to thread: it is told so by the warning above, as the
             // untapped hole is, and threads only the bore that is already there, as a copy does.
             // When material was removed, a thread that cannot be placed still fails the hole.
-            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
+            // A wall that is there but cannot take the thread leaves the hole unthreaded: say so,
+            // as the copies of a tapped hole do.
+            let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
+            if unthreaded > 0 {
+                let note = if unthreaded == 1 {
+                    "the hole is not threaded: its wall cannot take the thread".to_string()
+                } else {
+                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                };
+                append_warning(warning, note);
+            }
             Ok(())
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),
@@ -27262,7 +27285,7 @@ fn eval_feature_kind(
             }
             apply_traced(doc, st, f, made, *operation, &[])
         }
-        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, wires, direction } => {
+        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, wires, direction, drawn_polylines } => {
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mut picked: Vec<usize> = Vec::new();
@@ -27297,15 +27320,17 @@ fn eval_feature_kind(
                 }
                 (None, Some(sid)) => {
                     let ss = require_sketch(doc, st, sid.0, "sketch")?;
-                    // Each curve's exact segments (lines and arcs split by their own plane and cylinder),
-                    // or with `loops` the curves joined end to end: a closed chain is not extended.
-                    let curves: Vec<Vec<solidcore_record::Seg2>> = if *loops {
+                    // Each curve's exact segments (lines and arcs split by their own plane and cylinder,
+                    // splines, ellipses and conics by their own swept spans), or with `loops` the curves
+                    // joined end to end: a closed chain is not extended. A split saved before free-form
+                    // curves split exactly keeps their drawn polylines.
+                    let curves: Vec<Vec<cad_values::Seg2>> = if *loops {
                         let ids: Vec<String> = ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect();
                         surface::curve_chains(ss, &ids)?
                     } else {
                         (0..ss.sketch.curves.len())
                             .filter(|ci| ss.sketch.curves.get(*ci).is_some_and(|c| !c.construction))
-                            .map(|ci| ss.sketch.segs(ci))
+                            .map(|ci| if *drawn_polylines { None } else { ss.sketch.exact_segs(ci) }.unwrap_or_else(|| ss.sketch.segs(ci)))
                             .filter(|segs| !segs.is_empty())
                             .collect()
                     };
@@ -27526,8 +27551,10 @@ fn eval_feature_kind(
                 *slot = mb.remade(first);
             }
             let offset = doc.model_body_offset(&mb).filter(|m| !crate::is_identity(m));
-            let source_transform = offset.map_or(mb.source_transform, |m| crate::mat_mul(m, &mb.source_transform));
-            let support_frame = mb.support_frame.map(|frame| offset.map_or(frame, |m| crate::mat_mul(m, &frame)));
+            let source_transform: crate::SharedMat =
+                offset.map_or_else(|| mb.source_transform.clone(), |m| crate::mat_mul(m, &mb.source_transform).into());
+            let support_frame =
+                mb.support_frame.as_ref().map(|frame| offset.map_or_else(|| frame.clone(), |m| std::sync::Arc::new(crate::mat_mul(m, frame))));
             for (k, b) in it.enumerate() {
                 // A piece renamed with `body.rename` keeps its own name (#3510).
                 let mut name = match f.body_names.get(k).filter(|n| !n.trim().is_empty() && st.body(n).is_none()) {
@@ -27548,8 +27575,8 @@ fn eval_feature_kind(
                 let mut piece = ModelBody::traced_new(name, b, f.id);
                 piece.component = mb.component;
                 piece.transferred = true;
-                piece.source_transform = source_transform;
-                piece.support_frame = support_frame;
+                piece.source_transform = source_transform.clone();
+                piece.support_frame = support_frame.clone();
                 st.bodies.push(piece);
             }
             Ok(())
@@ -28881,7 +28908,7 @@ fn eval_sketch(
 fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
     let mut out = body.remade(Traced::step(moved, &[&body.traced()]));
     out.source_name = body.source_name.clone();
-    out.support_frame = Some(crate::mat_mul(motion, &body.support_frame()));
+    out.support_frame = Some(std::sync::Arc::new(crate::mat_mul(motion, &body.support_frame())));
     out
 }
 
@@ -29849,8 +29876,8 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.component = b.component;
     moved.transferred = b.transferred;
     moved.source_name = b.source_name.clone();
-    moved.source_transform = crate::mat_mul(m, &b.source_transform);
-    moved.support_frame = b.support_frame.map(|s| crate::mat_mul(m, &s));
+    moved.source_transform = crate::mat_mul(m, &b.source_transform).into();
+    moved.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(m, s)));
     moved.imported = b.imported.clone();
     // Moving a body keeps its faces (and their order): it keeps their names, and each face's
     // sketch frame moves with it.
@@ -30021,8 +30048,8 @@ fn world_state_placed(
             // With the model body's own frame, so its place is told apart from the placement's.
             placed.source_key = b.geometry_key().unwrap_or(0);
             placed.source_name = Some(b.definition_name().to_string());
-            placed.source_transform = crate::mat_mul(&bm, &b.source_transform);
-            placed.support_frame = b.support_frame.map(|s| crate::mat_mul(&bm, &s));
+            placed.source_transform = crate::mat_mul(&bm, &b.source_transform).into();
+            placed.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&bm, s)));
             placed.component = comp;
             placed.transferred = b.transferred;
             placed.imported = b.imported.clone();
@@ -30343,7 +30370,7 @@ mod world_placement_cache_tests {
                 let body = &state.bodies[0];
                 assert_eq!(body.support_frame(), expected, "ordinary Move discarded its support source frame (transferred={transferred})");
                 // The source frame is the transfer's alone: sketches on the faces stay put (T-2073).
-                assert_eq!(body.source_transform, transfer, "an in-place Move changed the source frame (transferred={transferred})");
+                assert_eq!(*body.source_transform, transfer, "an in-place Move changed the source frame (transferred={transferred})");
                 assert_eq!(body.transferred, transferred);
                 assert_eq!(doc.model_body_component(body), component);
                 let physical = kernel::edge_geometry(&body.body, &[0]).unwrap()[0].at(0.25).unwrap().0;
@@ -30356,7 +30383,7 @@ mod world_placement_cache_tests {
             let world_body = &world.bodies[0];
             let world_frame = crate::mat_mul(&placement, &expected);
             assert_eq!(world_body.support_frame(), world_frame);
-            assert_eq!(world_body.source_transform, crate::mat_mul(&placement, &transfer));
+            assert_eq!(*world_body.source_transform, crate::mat_mul(&placement, &transfer));
             let physical = kernel::edge_geometry(&world_body.body, &[0]).unwrap()[0].at(0.25).unwrap().0;
             assert!(physical.dist(crate::apply_point(&world_frame, point)) < 1e-9);
             // Component-local support resolution also uses the real frame path.
@@ -30532,7 +30559,7 @@ mod world_placement_cache_tests {
         assert!(!Arc::ptr_eq(&source.mesh, &placed.mesh), "a transformed mesh cannot be reused without mapping coordinates");
         assert_eq!(first.source_name.as_deref(), Some("Block"));
         assert_eq!(placed.source_name.as_deref(), Some("Block"));
-        assert_eq!(placed.source_transform, matrix);
+        assert_eq!(*placed.source_transform, matrix);
         assert_eq!(doc.model_body_component(placed), component);
         let bounds = placed.mesh().bounds();
         assert!(bounds.min.dist(Vec3::new(7., 20., 0.)) < 1e-9);
@@ -31042,7 +31069,7 @@ mod body_name_tests {
         base.component = 5;
         base.transferred = true;
         base.source_name = Some("Def".into());
-        base.source_transform = crate::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.5);
+        base.source_transform = crate::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::Z, 0.5).into();
         base
     }
 
@@ -31067,7 +31094,7 @@ mod body_name_tests {
         let names: Vec<_> = pieces.iter().map(|p| (p.name.as_str(), p.feature, p.transferred)).collect();
         assert_eq!(names, [("Base", 3, false), ("Base (1)", 9, true)]);
         for p in &pieces {
-            assert_eq!((p.component, p.source_transform), (5, base.source_transform), "{}", p.name);
+            assert_eq!((p.component, &p.source_transform), (5, &base.source_transform), "{}", p.name);
         }
     }
 }
@@ -31139,7 +31166,7 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
 fn sketch_curve_is_line(doc: &Document, st: &ModelState, sketch: u64, id: &str) -> Result<bool> {
     let ss = require_sketch(doc, st, sketch, "sketch")?;
     let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
-    Ok(matches!(ss.sketch.segs(ci).as_slice(), [solidcore_record::Seg2::Line { .. }]))
+    Ok(matches!(ss.sketch.segs(ci).as_slice(), [cad_values::Seg2::Line { .. }]))
 }
 
 /// The sheet Split Body cuts with for sketch curves that are not one straight line (#1552): the
@@ -31190,7 +31217,7 @@ fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bo
         let (start, back) = (first.start(), first.start_tangent());
         let (end, on) = (last.end(), last.end_tangent());
         let (head, tail) = (start - back * reach(start), end + on * reach(end));
-        let (head_line, tail_line) = (solidcore_record::Seg2::Line { a: head, b: start }, solidcore_record::Seg2::Line { a: end, b: tail });
+        let (head_line, tail_line) = (cad_values::Seg2::Line { a: head, b: start }, cad_values::Seg2::Line { a: end, b: tail });
         if !solidcraft_feature_sheet_metal::crossings(std::slice::from_ref(&head_line), std::slice::from_ref(&tail_line)).is_empty() {
             return Err(DocError::Invalid(
                 "the sketch curves' ends, continued past the body, cross each other: draw the curves past the body, or split with extend false"
@@ -31200,7 +31227,7 @@ fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bo
         chain.insert(0, head_line);
         chain.push(tail_line);
     }
-    let backwards: Vec<solidcore_record::Seg2> = chain.iter().rev().map(|s| s.reversed()).collect();
+    let backwards: Vec<cad_values::Seg2> = chain.iter().rev().map(|s| s.reversed()).collect();
     Ok(kernel::extrude_sheet(&ss.plane, &[backwards], below - pad, above + pad)?)
 }
 
@@ -31210,7 +31237,7 @@ pub fn sketch_line_plane(st: &ModelState, sketch: u64, line: &str) -> Result<Pla
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     let ci = ss.sketch.curve_index(line).ok_or_else(|| DocError::Unknown(format!("curve `{line}`")))?;
     let (a, b) = match ss.sketch.segs(ci).as_slice() {
-        [solidcore_record::Seg2::Line { a, b }] => (*a, *b),
+        [cad_values::Seg2::Line { a, b }] => (*a, *b),
         _ => return Err(DocError::Invalid(format!("`{line}` is not a straight line: split by a sketch line"))),
     };
     let (wa, wb) = (ss.plane.to_world(a), ss.plane.to_world(b));

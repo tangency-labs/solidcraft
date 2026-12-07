@@ -35,6 +35,15 @@ pub fn choose(name: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> Option<Ar
 /// in the builds we ship), registers the one [`KERNEL_ENV`] names, and says which. A name this
 /// binary has no kernel for is logged and solidcore runs every operation.
 pub fn install(compiled: Vec<Arc<dyn HeldKernel>>) -> Option<&'static str> {
+    // The loopback's operations, asked first as a registered kernel's are, when a measurement
+    // asks for them (`loopback::operations_on`).
+    #[cfg(feature = "backend-loopback")]
+    if solidcraft_kernel_solidcore::loopback::operations_on() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        log::info!("{KERNEL_ENV}={NAME} with its operations: the {NAME} kernel makes the bodies it takes; solidcore the rest");
+        register(Arc::new(LoopbackKernel));
+        return Some(NAME);
+    }
     let name = std::env::var(KERNEL_ENV).ok();
     match choose(name.as_deref(), &compiled) {
         Some(kernel) => {

@@ -8,7 +8,7 @@ use solidcraft_derive::json;
 
 use super::MassBody;
 use crate::Session;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::inertia::Tensor3 as Tensor;
 
 fn run(s: &mut Session, cmd: &str, params: Value) -> Value {

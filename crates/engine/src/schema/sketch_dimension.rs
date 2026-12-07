@@ -179,7 +179,6 @@ pub struct SketchDimensionParams {
     pub if_redundant: Option<String>,
     /// The dimension's tolerance or ISO 286 fit code (RFC 0025): `{plus, minus}` deviations or
     /// `{upper, lower}` limits in the design's units (degrees for an angle), or `{fit: "H7"}`.
-    /// A drawing that shows this dimension shows the same tolerance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ToleranceParam")]
     pub tolerance: Option<ToleranceParam>,
