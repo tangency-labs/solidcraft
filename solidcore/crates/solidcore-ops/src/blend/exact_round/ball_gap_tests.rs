@@ -427,6 +427,8 @@ struct GapWork {
     bisection_pieces: usize,
     closed_pieces: usize,
     answered: usize,
+    /// How many of the cover's calls gave a bound within the edge's tolerance.
+    within: usize,
     bisection_time: std::time::Duration,
     closed_time: std::time::Duration,
     /// What the counters of the kernel read after the calls through `curve_face_gap_bound`.
@@ -441,6 +443,7 @@ fn gap_work(k: &Kernel, b: &Brep) -> GapWork {
         bisection_pieces: 0,
         closed_pieces: 0,
         answered: 0,
+        within: 0,
         bisection_time: std::time::Duration::ZERO,
         closed_time: std::time::Duration::ZERO,
         hook: (0, 0, 0),
@@ -508,7 +511,7 @@ fn gap_work(k: &Kernel, b: &Brep) -> GapWork {
                 [tol, f64::INFINITY],
             )
             .unwrap();
-            assert!(gap.is_some_and(|g| g <= tol), "the cover's bound: {gap:?}");
+            w.within += usize::from(gap.is_some_and(|g| g <= tol));
         }
     }
     w.hook = (
@@ -534,6 +537,7 @@ fn rounding_every_edge_spares_the_bisection_of_the_corner_patches() {
         assert_eq!(w.edges, patch_edges);
         // every edge of every corner patch is shown within its tolerance, at once
         assert_eq!(w.answered, w.edges);
+        assert_eq!(w.within, w.edges);
         assert!(w.closed_pieces <= 8 * w.edges, "{} pieces", w.closed_pieces);
         assert!(
             w.bisection_pieces >= 1000 * w.edges,
@@ -543,5 +547,94 @@ fn rounding_every_edge_spares_the_bisection_of_the_corner_patches() {
         // and the cover's entry takes it: one bound each, no bisection
         assert_eq!(w.hook.0, w.edges as u64);
         assert_eq!(w.hook.2, 0);
+    }
+}
+
+/// The cube of side 10 with every edge rounded, `exact_round` active (no switch): the closed form
+/// does not cover a corner of rounds of different radii, nor a swept turn, so the fillet sessions
+/// build the corner's ball patch and the stitch covers its edges against it (`cover_joined_faces`).
+/// Counts of the kernel's work on the whole call, then (on the result) of the bisection the
+/// ball patch edges would have taken against the closed bound's.
+fn rounded_cube_counts(sizes: &[f64], turn: crate::blend::Turn) -> (Kernel, GapWork) {
+    use crate::blend::{blend_on_body, Blend, BlendOptions, Corners};
+    let rec = crate::make_box([0.0; 3], [10.0; 3])
+        .unwrap()
+        .to_record()
+        .unwrap()
+        .0;
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (mut b, _) = to_kernel(&mut k, &rec, true).unwrap();
+    let edges: Vec<usize> = (0..sizes.len()).collect();
+    let options = BlendOptions {
+        turn,
+        ..BlendOptions::default()
+    };
+    let mut crossing = Vec::new();
+    blend_on_body(
+        &mut k,
+        &mut b,
+        None,
+        Blend::Round,
+        &edges,
+        sizes,
+        &[],
+        &[],
+        Corners::Filled,
+        options,
+        &mut crossing,
+    )
+    .unwrap()
+    .unwrap();
+    let w = gap_work(&k, &b);
+    (k, w)
+}
+
+/// Two inputs on main that reach a ball patch's cover with the closed form active: the cube with
+/// one edge rounded wider than the others (a corner of different radii, which `exact_round` leaves
+/// to the sessions), and the cube with every round turning swept. Before the closed bound each ball
+/// patch edge of the result costs the bisection about 190 pieces (3412 for 18 edges, 4592 for 24) and the closed bound one.
+#[test]
+fn a_cube_rounded_by_the_sessions_covers_its_ball_patch_edges_in_one_piece_each() {
+    use crate::blend::Turn;
+    let mut mixed = vec![1.0; 12];
+    mixed[0] = 1.5;
+    for (name, sizes, turn, bisection_ceiling) in [
+        ("mixed radii", mixed, Turn::Mitre, 1_000),
+        ("swept", vec![1.0; 12], Turn::Swept, 50),
+    ] {
+        let (k, w) = rounded_cube_counts(&sizes, turn);
+        let c = &k.work_counters;
+        eprintln!(
+            "CUBE {name}: cover {} ball_bounds {} face_gap_pieces {} ball_pieces {} ; on the result: {w:?}",
+            c.cover_joined_faces_calls(),
+            c.ball_patch_gap_bounds(),
+            c.face_gap_pieces(),
+            c.ball_patch_gap_pieces()
+        );
+        assert!(
+            c.cover_joined_faces_calls() > 0,
+            "{name}: the stitch covered no edge"
+        );
+        assert!(
+            c.ball_patch_gap_bounds() > 0,
+            "{name}: no ball patch edge reached the closed bound"
+        );
+        // measured 12 and 16 bounds in 12 and 16 pieces; room for a 3x margin
+        assert!(
+            c.ball_patch_gap_pieces() <= 3 * c.ball_patch_gap_bounds().max(1) + 40,
+            "{name}"
+        );
+        // the bisection that is left is the other faces' (measured 658 and 0)
+        assert!(
+            c.face_gap_pieces() <= bisection_ceiling,
+            "{name}: {}",
+            c.face_gap_pieces()
+        );
+        // what the ball patch edges of the result would have cost the bisection
+        assert!(w.edges > 0 && w.answered == w.edges, "{name}: {w:?}");
+        assert!(w.closed_pieces * 20 < w.bisection_pieces, "{name}: {w:?}");
     }
 }
