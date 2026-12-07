@@ -323,7 +323,7 @@ pub(crate) fn paint(app: &mut SolveApp, painter: &egui::Painter, rect: egui::Rec
             };
             let pending: Pending = Arc::default();
             let (slot, repaint, k, limit) = (pending.clone(), ctx.clone(), shader.clone(), rs.device.limits().max_texture_dimension_2d);
-            let spawned = std::thread::Builder::new().name("background shader loader".into()).spawn(move || {
+            let spawned = crate::worker::spawn("background shader loader", move || {
                 let result = load(folder, k, pictures, limit);
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
                 repaint.request_repaint();
@@ -331,6 +331,7 @@ pub(crate) fn paint(app: &mut SolveApp, painter: &egui::Painter, rect: egui::Rec
             // No thread to load it on: the next frame reports it like a shader that failed to load.
             if let Err(e) = spawned {
                 *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err(e.to_string()));
+                ctx.request_repaint();
             }
             app.plugin_shaders.loading = Some((key.clone(), pending));
             return;
@@ -552,7 +553,7 @@ pub(crate) fn host_uniforms(
     const HALF_HEIGHT: f64 = 0.5;
     let (right, up, back) = cam.basis();
     let aspect = f64::from(size[0]) / f64::from(size[1].max(1));
-    let axis = |v: solidcore_record::Vec3, by: f64| [(v.x * by) as f32, (v.y * by) as f32, (v.z * by) as f32, 0.0];
+    let axis = |v: cad_values::Vec3, by: f64| [(v.x * by) as f32, (v.y * by) as f32, (v.z * by) as f32, 0.0];
     let dark = egui::Rgba::from(t.viewport_bottom).intensity() < 0.25;
     let mut f: Vec<f32> = vec![size[0] as f32, size[1] as f32, time, scale];
     f.extend(axis(right, HALF_HEIGHT * aspect));

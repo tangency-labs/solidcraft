@@ -10,7 +10,7 @@
 
 use std::f64::consts::TAU;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, Contour, FillOptions, affine, box_solid, transform};
 

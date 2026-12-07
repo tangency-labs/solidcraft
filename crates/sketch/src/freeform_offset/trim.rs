@@ -12,8 +12,8 @@
 //! to its source.
 use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point};
 use crate::{CurveKind, Sketch, fit_beziers_mode};
+use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 /// Samples of the plain offset used to find its crossings (whole chain).
 const MAX_SAMPLES: usize = 32_768;

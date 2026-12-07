@@ -4,8 +4,8 @@
 //! flange with 6 Ø9 holes at sketch points; an M8 tapped blind hole; plates moved, edited, in
 //! sheet metal and in a part placed twice.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_kernel::PointClass;
 

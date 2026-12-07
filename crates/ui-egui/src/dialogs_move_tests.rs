@@ -867,7 +867,7 @@ fn a_triad_drag_on_a_gpu_moves_its_layer_and_uploads_nothing() {
     assert_eq!((h.app.preview.key, moved.key), (still, layer.key), "a step of the drag hands the renderer no scene");
     assert!((h.app.preview.bounds.min.x - 20.0).abs() < 1e-6, "{:?}", h.app.preview.bounds);
     // Isocurves follow the bodies' places, which a layer moves on the GPU alone: built whole.
-    h.app.session.isocurves.push(solidcraft_engine::IsoPick { body: "Body1".into(), at: solidcore_record::Vec3::new(10.0, 15.0, 10.0), count: 3 });
+    h.app.session.isocurves.push(solidcraft_engine::IsoPick { body: "Body1".into(), at: cad_values::Vec3::new(10.0, 15.0, 10.0), count: 3 });
     h.frames(2);
     assert!(h.app.preview.moving_layer().is_none() && h.app.preview.active, "drawn where it lands, in the preview's own scene");
     assert_ne!(h.app.preview.key, still);

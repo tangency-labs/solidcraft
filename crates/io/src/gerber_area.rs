@@ -10,9 +10,9 @@
 
 use std::collections::HashMap;
 
+use cad_values::Vec2;
 use cavalier_contours::polyline::{BooleanOp, BooleanResultInfo, PlineSource, PlineSourceMut, Polyline};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::Geom2;
 

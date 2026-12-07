@@ -2,8 +2,8 @@
 //! the cable may round past. The engine resolves them against the assembly's placements and
 //! checks them along a motion; this crate holds only what a design saves.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::Document;
 
