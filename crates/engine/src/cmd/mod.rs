@@ -260,7 +260,7 @@ mod generator;
 mod generator_tests;
 mod hole_callout;
 pub(crate) mod inspect;
-mod interference;
+pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
 mod limit_warnings;

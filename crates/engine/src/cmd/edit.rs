@@ -623,6 +623,9 @@ fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
     if let Ok(mut cache) = s.clearance_cache.lock() {
         cache.clear();
     }
+    if let Ok(mut cache) = s.interference_cache.lock() {
+        cache.clear();
+    }
     s.set_validation(validation);
     s.refresh();
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
