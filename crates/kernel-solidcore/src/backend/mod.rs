@@ -87,8 +87,8 @@ impl Backend for Solidcore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel_api::BackendError;
     use solidcore_record::Vec3;
+    use solidcraft_kernel_api::BackendError;
 
     #[test]
     fn errors_keep_their_words_both_ways() {

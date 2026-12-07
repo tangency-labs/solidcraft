@@ -823,7 +823,7 @@ pub use validity::smlib_dump_dir;
 pub use validity::validity;
 pub use vertex_chamfer::chamfer_vertices;
 
-pub(crate) use solidcraft_kernel_api::error::{BREP_COORDINATE_CEILING, fold_wall_bound, wrapper_words};
+pub(crate) use solidcraft_kernel_api::error::{BREP_COORDINATE_CEILING, wrapper_words};
 /// The application's error, kernel-api's ([`solidcraft_kernel_api::error`]): solidcore's causes
 /// turn into it here (`smlib_error`, `call_error`, `tess_error`).
 pub use solidcraft_kernel_api::error::{KernelError, Result};
