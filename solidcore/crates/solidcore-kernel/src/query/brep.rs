@@ -1144,9 +1144,27 @@ impl<'a> BrepQuery<'a> {
     /// [`SolidError::InvalidInput`] for a hit face without a surface; those of the cache, the
     /// solve and the surface's evaluation.
     pub fn first_face_hit(&self, k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Option<FaceRayHit>> {
+        let cache = self.cache(k, b)?;
+        self.first_face_hit_in(k, b, cache, ray)
+    }
+
+    /// (Not upstream) [`Self::first_face_hit`] walking `cache`, a B-rep cache of `b` that its
+    /// caller keeps between rays (made as [`Self::cache`] makes it, for `b` as it is now),
+    /// instead of the one this query makes: the same hit, without the trees of every face
+    /// made again for each ray.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::first_face_hit`].
+    pub fn first_face_hit_in(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        cache: &BrepCache,
+        ray: Ray,
+    ) -> Result<Option<FaceRayHit>> {
         let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
         let identity = self.effective_identity();
-        let cache = self.cache(k, b)?;
         let vectors = [ray.direction];
         let solutions = ray::solve_mutable_brep_point_kept(
             k,
@@ -1185,7 +1203,7 @@ impl<'a> BrepQuery<'a> {
                     continue;
                 };
                 let on_ray = ray.origin + ray.direction * distance;
-                let entity = match self.entity_at(k, b, on_ray, tolerance)? {
+                let entity = match self.entity_at_in(k, b, cache, on_ray, tolerance)? {
                     Some(entity) => Some(entity),
                     None => solution
                         .objects
@@ -1250,8 +1268,20 @@ impl<'a> BrepQuery<'a> {
         point: Point3,
         tolerance: f64,
     ) -> Result<Option<EntityRef>> {
-        let identity = self.effective_identity();
         let cache = self.cache(k, b)?;
+        self.entity_at_in(k, b, cache, point, tolerance)
+    }
+
+    /// [`Self::entity_at`] walking `cache` ([`Self::first_face_hit_in`]'s).
+    fn entity_at_in(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        cache: &BrepCache,
+        point: Point3,
+        tolerance: f64,
+    ) -> Result<Option<EntityRef>> {
+        let identity = self.effective_identity();
         let solutions = ray::solve_mutable_brep_point_kept(
             k,
             b,
