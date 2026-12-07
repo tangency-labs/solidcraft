@@ -2107,7 +2107,8 @@ fn periodic_seams_complete_on_a_voided_solid() {
     use solidcore::boolean::api_brep::boolean_difference;
     use solidcore::math::Point3;
     use solidcore::primitive::api_primitives::{create_box, create_cylinder};
-    use solidcore_convert::brep::to_record;
+    use solidcore::topology::brep::enclosing::containment_tests;
+    use solidcore_convert::brep::{to_kernel, to_record};
     use solidcore_record::brep::{Curve2, Loop, Surface};
 
     let mut k = solidcore::Kernel::default();
@@ -2153,7 +2154,20 @@ fn periodic_seams_complete_on_a_voided_solid() {
     }
     assert!(shifted, "expected at least one cylindrical face");
 
+    let before_ctrl = containment_tests();
+    let _ = to_kernel(&mut k, &record, true).unwrap();
+    assert!(
+        containment_tests() > before_ctrl,
+        "ordinary to_kernel should run containment tests on a voided solid"
+    );
+
+    let before_seam = containment_tests();
     let (completed, skipped) = crate::pcurve::complete_periodic_seams_noted(&record).unwrap();
+    assert_eq!(
+        containment_tests() - before_seam,
+        0,
+        "complete_periodic_seams_noted must skip containment tests"
+    );
     assert!(skipped.is_none(), "unexpected skip: {skipped:?}");
     let (completed, _origins) = completed.expect("shifted periodic trims should complete");
     assert_eq!(completed.regions.len(), 3);

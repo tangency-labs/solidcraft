@@ -893,15 +893,28 @@ fn a_void_goes_round_as_its_own_region_and_shell() {
 #[test]
 fn to_kernel_enclosing_first_matches_to_kernel_on_a_void_record() {
     use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::topology::brep::enclosing::containment_tests;
     let mut k = kernel();
     let outer = boxed(&mut k, [0.0; 3], 10.0);
     let inner = boxed(&mut k, [3.0; 3], 4.0);
     let mut b = boolean_difference(&mut k, outer, inner).unwrap();
     let (record, _) = to_record(&mut k, &mut b).unwrap();
 
+    let before_ref = containment_tests();
     let (ref_body, _) = to_kernel(&mut k, &record, true).unwrap();
+    assert!(
+        containment_tests() > before_ref,
+        "ordinary to_kernel should run containment tests on a voided solid"
+    );
+
+    let before_skip = containment_tests();
     let (mut back, order) =
         solidcore_convert::brep::to_kernel_enclosing_first(&mut k, &record, true).unwrap();
+    assert_eq!(
+        containment_tests() - before_skip,
+        0,
+        "to_kernel_enclosing_first must skip containment tests"
+    );
     order_is_total(&order, &record, &back);
     valid(&mut k, &mut back);
 
