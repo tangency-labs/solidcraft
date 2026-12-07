@@ -13,6 +13,7 @@
 //! | [`TraceSkip`]     | none     |
 //! | [`refit_trace_or_skip`] | none |
 //! | [`collapse_short_runs`] | none |
+//! | [`collapse_trace`] | none |
 //!
 //! **What for.** The intersector's trace writes one cubic Hermite piece per trace step
 //! (`SurfaceIntersector::flush_curve`): knots at the trace parameters, each inner knot held
@@ -190,6 +191,66 @@ pub fn refit_trace(
     min_span: f64,
 ) -> Result<Option<TraceRefit>> {
     Ok(refit_trace_or_skip(k, members, budget, min_span)?.ok())
+}
+
+/// `members` (as [`refit_trace`]) with their runs of spans under `min_span` collapsed as they
+/// are, with no fit: each run into one C0 joint within `budget` in space (module docs, "Runs
+/// under the floor"; the sources' own points and knots elsewhere, to the bit). For a family
+/// whose spans under the floor are where its image stops (a run whose points lie within the
+/// budget in space), the source's shape is kept everywhere else, where a fit would follow it
+/// only within its budget. `None` where no run is collapsed, a member is not a polynomial
+/// B-spline, or the members are not on one knot vector.
+///
+/// # Errors
+///
+/// `InvalidInput` for no members, a budget not finite and positive, or a floor not finite or
+/// positive.
+pub fn collapse_trace(
+    k: &Kernel,
+    members: &[TraceMember<'_>],
+    budget: f64,
+    min_span: f64,
+) -> Result<Option<TraceRefit>> {
+    if members.is_empty() {
+        return Err(SolidError::invalid_input(OP, "no members"));
+    }
+    if !(budget.is_finite() && budget > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a budget not finite and positive",
+        ));
+    }
+    if !(min_span.is_finite() && min_span > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a span floor not finite or positive",
+        ));
+    }
+    let mut curves = Vec::new();
+    let mut first: Option<(usize, Vec<f64>)> = None;
+    for m in members {
+        let Some((c, _)) = polynomial_form(m.curve()) else {
+            return Ok(None);
+        };
+        match &first {
+            None => first = Some((c.degree(), c.knots().to_vec())),
+            Some((p, kv)) if *p == c.degree() && kv.as_slice() == c.knots() => {}
+            Some(_) => return Ok(None),
+        }
+        curves.push(m.curve().clone());
+    }
+    let before = match members.first().and_then(|m| polynomial_form(m.curve())) {
+        Some((c, _)) => c.cpts().len(),
+        None => return Ok(None),
+    };
+    let source = TraceRefit {
+        bounds: vec![0.0; curves.len()],
+        curves,
+        before,
+        after: before,
+    };
+    let out = collapse_short_runs(k, members, source, budget, min_span);
+    Ok((out.after < before).then_some(out))
 }
 
 /// Why [`refit_trace_or_skip`] left a family as it is (`member` the index in `members`).

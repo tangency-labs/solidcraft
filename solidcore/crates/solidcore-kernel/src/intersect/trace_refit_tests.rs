@@ -854,6 +854,50 @@ fn runs_under_the_floor_in_one_piece_are_collapsed_over_parameters_that_do_not_m
     }
 }
 
+/// A trace collapsed as it is, with no fit ([`collapse_trace`]): its runs under the floor are
+/// gone, every other span is the source's own (its knots past the runs and its ends kept), and
+/// each member is within its bound of its source at every parameter. A trace with no span
+/// under the floor is left (`None`).
+#[test]
+fn a_trace_is_collapsed_as_it_is_within_its_bound() {
+    let k = Kernel::default();
+    let s = saddle();
+    let (_, c3, c2) = trace();
+    let (s3, s2) = (nl(&c3), nl(&c2));
+    let members = [TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)];
+    let (floor, budget) = (1e-3, 1e-2);
+    let out = collapse_trace(&k, &members, budget, floor).unwrap().unwrap();
+    let (f3, f2) = (nl(&out.curves[0]), nl(&out.curves[1]));
+    assert!(out.after < s3.cpts().len());
+    let mut breaks = f3.knots().to_vec();
+    breaks.dedup();
+    assert!(
+        breaks.windows(2).all(|w| w[1] - w[0] >= floor),
+        "{breaks:?}"
+    );
+    // the stations away from the runs are the source's own knots
+    for i in 2..39 {
+        let x = f64::from(i) / 40.0;
+        assert!(breaks.contains(&x), "{x}");
+    }
+    for (f, src) in [(&f3, &s3), (&f2, &s2)] {
+        assert_eq!(f.cpts().first(), src.cpts().first());
+        assert_eq!(f.cpts().last(), src.cpts().last());
+    }
+    assert!(out.bounds.iter().all(|b| *b <= budget), "{:?}", out.bounds);
+    let mut samples: Vec<f64> = (0..=4000).map(|i| f64::from(i) / 4000.0).collect();
+    samples.extend([1e-7, 3e-6, 5e-5, 1e-3, 1.0 - 4e-5, 1.0 - 1e-6]);
+    for t in samples {
+        let gap = (at(&f3, t) - at(&s3, t)).length();
+        assert!(gap <= out.bounds[0], "3D at {t}: {gap:e} > {:e}", out.bounds[0]);
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
+        assert!(gap <= out.bounds[1], "UV image at {t}: {gap:e} > {:e}", out.bounds[1]);
+    }
+    // nothing under a floor below the shortest span
+    assert!(collapse_trace(&k, &members, budget, 1e-8).unwrap().is_none());
+}
+
 /// The path `(0.6 + (0.4 + 1e-7) t, 0.3 + 0.4 t + 0.05 sin 3t)`: it ends `1e-7` past the
 /// saddle's `u = 1`.
 fn a_rounding_past(t: f64) -> ([f64; 2], [f64; 2]) {
