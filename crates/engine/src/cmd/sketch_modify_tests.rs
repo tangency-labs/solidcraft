@@ -1440,6 +1440,67 @@ fn extend_joins_the_end_of_a_freeform_curve() {
     );
 }
 
+/// An open spline grows from the end nearest the click along its own end span, carried on past
+/// the end, to the first curve in the way. It stays one spline: up to its old end it is the
+/// spline as drawn, the new end lies on the stopping curve, held there, and the preview shows the
+/// piece the command adds. A fit point spline and a control point spline both grow, either end.
+#[test]
+fn extend_carries_an_open_spline_on_to_the_first_curve() {
+    let on = |q: Vec2, segs: &[solidcraft_kernel::api::record::Seg2]| {
+        segs.iter().map(|g| g.point_at(g.closest_param(q)).dist(q)).fold(f64::INFINITY, f64::min)
+    };
+    let points = json!([[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]]);
+    for (cmd, at, wall) in [
+        ("sketch.spline.fit_point", [40.0, 0.0], [[46.0, -20.0], [46.0, 20.0]]),
+        ("sketch.spline.control_point", [40.0, 0.0], [[44.0, -20.0], [44.0, 20.0]]),
+        ("sketch.spline.fit_point", [0.0, 0.0], [[-5.0, -20.0], [-5.0, 20.0]]),
+    ] {
+        let mut s = new_sketch();
+        let spline = ids(&run(&mut s, cmd, json!({"points": points, "connect": false}))["curves"])[0].clone();
+        let wall = ids(&run(&mut s, "sketch.line", json!({"points": wall, "connect": false, "infer": false}))["curves"])[0].clone();
+        let before = sketch(&s);
+        let ci = before.curve_index(&spline).unwrap();
+        let drawn = before.exact_segs(ci).unwrap();
+        let preview = crate::cmd::extend_spline_preview(&before, ci, Vec2::new(at[0], at[1])).expect("a preview");
+        run(&mut s, "sketch.extend", json!({"curve": spline, "at": at}));
+        let sk = sketch(&s);
+        assert_eq!(sk.curves.len(), before.curves.len(), "{cmd} {at:?}: the spline grows in place");
+        let ci = sk.curve_index(&spline).unwrap();
+        let grown = sk.exact_segs(ci).unwrap();
+        // Every point of the spline as drawn is still on it.
+        for g in &drawn {
+            for k in 0..=40 {
+                let q = g.point_at(k as f64 / 40.0);
+                assert!(on(q, &grown) < 1e-9, "{cmd} {at:?}: the spline moved off {q:?} by {}", on(q, &grown));
+            }
+        }
+        // It ends on the wall, held there, where the preview ends.
+        let (a, b) = sk.curves[ci].kind.ends().unwrap();
+        let end = if at[0] > 0.0 { b } else { a };
+        let x = sk.point(end).unwrap();
+        assert!(
+            (x.x - before.point(before.curves[before.curve_index(&wall).unwrap()].kind.ends().unwrap().0).unwrap().x).abs() < 1e-7,
+            "{cmd} {at:?}: ends at {x:?}"
+        );
+        assert!(preview.last().is_some_and(|p| p.dist(x) < 1e-6), "{cmd} {at:?}: the preview ends at {:?}, the spline at {x:?}", preview.last());
+        assert!(
+            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { p, .. } if p == end)),
+            "{cmd} {at:?}: the end is held on the wall"
+        );
+        // The end span is carried on, not bent: it leaves the old end in the old direction.
+        let old_end = if at[0] > 0.0 { drawn.last().unwrap().end() } else { drawn[0].start() };
+        assert!(on(old_end, &grown) < 1e-9);
+        assert!(grown.len() <= drawn.len() + 1, "{cmd}: {} spans from {}", grown.len(), drawn.len());
+    }
+    // Nothing in the way: refused, the sketch unchanged.
+    let mut s = new_sketch();
+    let spline = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": points, "connect": false}))["curves"])[0].clone();
+    let before = sketch(&s);
+    let e = s.execute("sketch.extend", &json!({"curve": spline, "at": [40, 0]})).unwrap_err().to_string();
+    assert!(e.contains("nothing is in the way"), "{e}");
+    assert_eq!(sketch(&s), before);
+}
+
 #[test]
 fn exact_extend_takes_one_of_two_stops_at_the_same_distance() {
     // A vertical line and a diagonal cross the line's support at the same point: two curves stop

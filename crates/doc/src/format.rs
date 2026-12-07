@@ -1359,7 +1359,7 @@ mod tests {
         let mut sketch = Sketch::new();
         // Keep the issue's point ordering and line orientation, using synthetic coordinates.
         for n in 1..=15 {
-            sketch.add_point(solidcore_record::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
+            sketch.add_point(cad_values::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
         }
         sketch
             .add_curve(
@@ -2085,8 +2085,8 @@ mod tests {
         doc.rename_param(&length, "qqkg").unwrap();
         doc.set_param("wide", "qqkg * 2", Some("mm"), None).unwrap();
         let mut sketch = solidcraft_sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::ZERO, None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(30.0, 0.0), None).unwrap();
+        let a = sketch.add_point(cad_values::Vec2::ZERO, None).unwrap();
+        let b = sketch.add_point(cad_values::Vec2::new(30.0, 0.0), None).unwrap();
         let line = sketch.add_line_pts(a, b, None).unwrap();
         let dimension = doc.new_model_param("qqlb * 3", "mm").unwrap();
         sketch.add_constraint(solidcraft_sketch::ConstraintKind::Length { l: line, value: 30.0 }, Some(dimension.clone())).unwrap();
@@ -2122,7 +2122,7 @@ mod tests {
             data: png.into(),
             pixels: [4, 2],
             plane: crate::PlaneRef::Offset { base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }), distance: "qqlb * 2".into() },
-            center: solidcore_record::Vec2::ZERO,
+            center: cad_values::Vec2::ZERO,
             width: 40.0,
             angle: 0.0,
             opacity: 0.5,
@@ -2250,7 +2250,7 @@ mod tests {
 
     #[test]
     fn opens_strokes_from_the_standalone_grease_pencil_patch() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_sketch::{Sketch, WireSpace};
 
         let mut document = Document::new("Studio notes");
@@ -2302,7 +2302,7 @@ mod tests {
     #[test]
     fn version_twenty_three_designs_open_and_an_edge_flange_relief_is_saved_in_twenty_four() {
         let flange = |shape: Option<&str>, size: Option<&str>| crate::FeatureKind::SheetFlange {
-            edges: vec![crate::FlangeEdge::at(solidcore_record::Vec3::ZERO)],
+            edges: vec![crate::FlangeEdge::at(cad_values::Vec3::ZERO)],
             height: "10 mm".into(),
             angle: "90 deg".into(),
             radius: None,
@@ -2415,7 +2415,7 @@ mod tests {
 
     #[test]
     fn version_nine_wire_spaces_preserve_saved_points_and_explicit_markers() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_sketch::{LinkKind, LinkSource, Sketch, WireSpace};
         let mut sketch = Sketch::new();
         sketch.add_drawn_wire(&[Vec3::new(12.0, 3.0, 4.0)]).unwrap();
@@ -2534,9 +2534,9 @@ mod tests {
                         taper: Some("0 deg".into()),
                         taper2: None,
                         corner: Default::default(),
-                        to: Some(crate::FacePick(solidcore_record::Vec3::new(0.0, 0.0, 10.0))),
+                        to: Some(crate::FacePick(cad_values::Vec3::new(0.0, 0.0, 10.0))),
                         to_offset: Some("offset + 1 mm".into()),
-                        from: Some(crate::FacePick(solidcore_record::Vec3::new(0.0, 0.0, 5.0))),
+                        from: Some(crate::FacePick(cad_values::Vec3::new(0.0, 0.0, 5.0))),
                         to_body_apart: false,
                         through_all2: false,
                         to2: None,
@@ -2602,7 +2602,7 @@ mod tests {
 
     #[test]
     fn saved_offset_cannot_alias_and_overwrite_its_source_geometry() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         use solidcraft_sketch::{CurveKind, Sketch};
         let mut sketch = Sketch::new();
         let center = sketch.add_point(Vec2::ZERO, None).unwrap();
@@ -2762,7 +2762,7 @@ mod tests {
 
     #[test]
     fn periodic_file_validation_refuses_damaged_closed_geometry() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         use solidcraft_sketch::{CurveKind, Sketch};
         let mut sketch = Sketch::new();
         let mut pts = Vec::new();
@@ -2922,7 +2922,7 @@ mod tests {
         use crate::joints::{Joint, JointExprs, JointKind, JointOrigin, Snap};
         let mut d = Document::new("configured joint");
         let joint_id = d.allocate_id().unwrap();
-        let origin = Snap::Frame { origin: solidcore_record::Vec3::ZERO, z: solidcore_record::Vec3::Z, x: None };
+        let origin = Snap::Frame { origin: cad_values::Vec3::ZERO, z: cad_values::Vec3::Z, x: None };
         d.assembly.joints.push(Joint {
             id: joint_id,
             name: "Angle1".into(),
@@ -2989,7 +2989,7 @@ mod tests {
 
     #[test]
     fn version_seven_origin_sketch_keeps_geometry_dimension_ids_and_expressions() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         use solidcraft_sketch::{ConstraintKind, Sketch};
         let mut d = Document::new("legacy origin dimensions");
         d.set_param("reach", "25 mm", Some("mm"), None).unwrap();
@@ -3020,7 +3020,7 @@ mod tests {
 
     #[test]
     fn version_eight_persistent_angle_sweep_and_slot_dimensions_roundtrip() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         use solidcraft_sketch::{ConstraintKind, Sketch};
         let mut d = Document::new("persistent typed dimensions");
         let heading = d.new_model_param("45 deg", "deg").unwrap();
@@ -3340,12 +3340,12 @@ mod tests {
         let (values, errors) = migrated.param_values();
         assert!(errors.is_empty());
         let p = migrated.resolve_plane(&values, plane, 0).unwrap();
-        assert_eq!(p.y, solidcore_record::Vec3::Z);
-        assert_eq!(p.normal(), -solidcore_record::Vec3::Y);
-        assert_eq!(p.origin, solidcore_record::Vec3::new(0.0, -7.0, 0.0));
+        assert_eq!(p.y, cad_values::Vec3::Z);
+        assert_eq!(p.normal(), -cad_values::Vec3::Y);
+        assert_eq!(p.origin, cad_values::Vec3::new(0.0, -7.0, 0.0));
         assert_eq!(read(&migrated.to_json()).unwrap(), migrated);
         let fresh = doc.resolve_plane(&values, &crate::PlaneRef::Origin { name: "XZ".into() }, 0).unwrap();
-        assert_eq!(fresh.normal(), solidcore_record::Vec3::Y);
+        assert_eq!(fresh.normal(), cad_values::Vec3::Y);
     }
 
     #[test]
@@ -3392,7 +3392,7 @@ mod tests {
         let mut sketch = Sketch::new();
         let mut previous = 0;
         while sketch.points.len() < MAX_POINTS {
-            let i = sketch.add_point(solidcore_record::Vec2::new(0.001 * sketch.points.len() as f64, 0.0), None).unwrap();
+            let i = sketch.add_point(cad_values::Vec2::new(0.001 * sketch.points.len() as f64, 0.0), None).unwrap();
             sketch.add_constraint(solidcraft_sketch::ConstraintKind::Coincident { p: previous, q: i }, None).unwrap();
             previous = i;
         }
@@ -3415,7 +3415,7 @@ mod tests {
         // pruned as the design opens, up to the ceiling; one past the ceiling is refused first, so a huge
         // list is neither built nor pruned away.
         let mut sketch = Sketch::new();
-        let v = solidcore_record::Vec3::new;
+        let v = cad_values::Vec3::new;
         let w = sketch.add_drawn_wire_in(&[v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)], solidcraft_sketch::WireSpace::Component).unwrap();
         let p = solidcraft_sketch::WirePoint { wire: w, index: 0 };
         sketch.add_wire_constraint(solidcraft_sketch::WireConstraintKind::Fix { p, at: v(0.0, 0.0, 0.0), exprs: None }).unwrap();
@@ -3896,7 +3896,7 @@ mod tests {
     #[test]
     fn integer_valued_coordinates_are_range_checked_and_large_ids_still_load() {
         let mut sketch = solidcraft_sketch::Sketch::new();
-        sketch.add_point(solidcore_record::Vec2::new(40.0, 0.0), None).unwrap();
+        sketch.add_point(cad_values::Vec2::new(40.0, 0.0), None).unwrap();
         let mut d = Document::new("range");
         d.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
         let last = |v: &Value| v["features"][0]["sketch"]["points"].as_array().map_or(0, |a| a.len() - 1);
@@ -3953,7 +3953,7 @@ mod tests {
             "orientation": {"direction": [0.0, 1.0, 0.0]}, "twist": "90 deg", "scale": "0.5"});
         let k: FeatureKind = serde_json::from_value(new.clone()).unwrap();
         let FeatureKind::SurfaceSweep { orientation, .. } = &k else { panic!("{k:?}") };
-        assert_eq!(*orientation, SweepOrientation::Direction(crate::Dir(solidcore_record::Vec3::Y)));
+        assert_eq!(*orientation, SweepOrientation::Direction(crate::Dir(cad_values::Vec3::Y)));
         assert_eq!(serde_json::to_value(&k).unwrap(), new);
         let parallel: SweepOrientation = serde_json::from_value(serde_json::json!("parallel")).unwrap();
         assert_eq!(parallel, SweepOrientation::Parallel);
@@ -3975,7 +3975,7 @@ mod tests {
 
         let mut d = Document::new("Streaming");
         let mut sk = solidcraft_sketch::Sketch::new();
-        sk.add_point(solidcore_record::Vec2::new(12.5, 3.0), None).unwrap();
+        sk.add_point(cad_values::Vec2::new(12.5, 3.0), None).unwrap();
         d.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("Sk")).unwrap();
         let base_json = d.to_json();
         assert_eq!(read(&base_json).unwrap(), d);

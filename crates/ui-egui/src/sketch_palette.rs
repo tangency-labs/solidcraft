@@ -379,6 +379,13 @@ fn active_feature(app: &SolveApp) -> Option<(&'static crate::sketch_families::Fa
 /// The tool whose degree the Feature Options' Degree row sets (#12323).
 const SPLINE_WITH_DEGREE: &str = "sketch.spline.control_point";
 
+/// The tool whose palette shows a Continuity row: `sketch.blend_curve`'s `continuity`.
+const BLEND_CURVE: &str = "sketch.blend_curve";
+
+/// The levels a sketch blend curve builds (`Construction::BlendCurve`): Tangent (G1) to Smooth
+/// curvature change (G4).
+pub(crate) const BLEND_CURVE_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continuity::Levels::new(1, 4);
+
 /// A Degree row's text as a degree: a whole number from 1 to 9, else none.
 fn degree_of(text: &str) -> Option<u8> {
     text.trim().parse::<u8>().ok().filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
@@ -559,6 +566,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // plane gets a construction rectangle in it to follow. A tool's mode, so it is here and not
     // in Preferences; it is kept for the next time either tool runs.
     let image_tool = image_tool(app);
+    // Blend Curve's Continuity row: the shared continuity picker, its level kept for the next
+    // blend curve. The panel only reads `app`, so it edits a copy.
+    let blend_curve = app.tool.as_ref().is_some_and(|t| t.cmd == BLEND_CURVE);
+    let mut blend_level = app.ui.blend_curve_continuity;
     let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
     let mut chosen_dim_orientation = None;
     let framing = app.preferences.frame_images_in_sketch;
@@ -707,6 +718,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui.add_space(t.space_6);
         } else {
             crate::dim_view::set_palette_orientation_rect(None);
+        }
+        if blend_curve {
+            crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                crate::ui_kit::continuity::row_ui(ui, "Continuity", "blend_curve_continuity", &mut blend_level, BLEND_CURVE_LEVELS);
+            });
+            section_alias("sketch_palette:feature_fold", "Feature Options");
+            ui.add_space(t.space_6);
         }
         crate::ui_kit::row(ui, "Line Type", |ui| {
             // Normal, Construction, Centerline and the Infinite line, as icons. With a
@@ -885,6 +903,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if listed_clicked {
         app.preferences.shortcut_starts_listed_tool = !listed;
     }
+    app.ui.blend_curve_continuity = blend_level;
     if degree_text != app.ui.spline_degree {
         // Text that is no degree yet (an emptied row, 12) keeps the last degree the tool had.
         if let Some(degree) = degree_of(&degree_text) {
@@ -1546,6 +1565,48 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Blend Curve's Feature Options has the shared continuity picker, Tangent (G1) to Smooth
+    /// curvature change (G4), Tangent by default and not sent; the level chosen there is the
+    /// curve's `continuity` and stays for the next blend curve.
+    #[test]
+    fn blend_curve_draws_at_the_continuity_in_feature_options() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[60,0]],"ids":["base"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,30],[60,30]],"ids":["keep"]})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+        h.app.start("sketch.line");
+        h.settle();
+        assert!(h.widget("Continuity").is_none(), "only Blend Curve has a Continuity row");
+        h.app.start("sketch.blend_curve");
+        h.settle();
+        assert!(h.widget("Continuity").is_some(), "Feature Options has a Continuity row");
+        assert_eq!(h.app.ui.blend_curve_continuity, 1, "Tangent (G1), the command's default");
+        assert_eq!(BLEND_CURVE_LEVELS.labels().first(), Some(&"Tangent (G1)"));
+        assert_eq!(BLEND_CURVE_LEVELS.labels().last(), Some(&"Smooth curvature change (G4)"));
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature change (G3)"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.ui.blend_curve_continuity, 3);
+        let sid = h.app.session.active_sketch.unwrap();
+        let before = h.app.session.model.state().sketch(sid).unwrap().sketch.curves.len();
+        for at in [[60, 0, 0], [60, 30, 0]] {
+            h.step(&json!({"move":{"world":at}})).unwrap();
+            h.step(&json!({"click":{"world":at}})).unwrap();
+        }
+        let state = h.app.session.model.state();
+        let curves = &state.sketch(sid).unwrap().sketch.curves;
+        assert_eq!(curves.len(), before + 1, "{:?}", h.app.status);
+        // A G3 blend is the degree 7 Bezier (G1 the cubic).
+        let degree = curves.iter().find_map(|c| match &c.kind {
+            solidcraft_engine::sketch::CurveKind::Spline { degree, .. } => Some(*degree),
+            _ => None,
+        });
+        assert_eq!(degree, Some(7), "{curves:?}");
+        assert_eq!(h.app.ui.blend_curve_continuity, 3, "kept for the next blend curve");
     }
 
     /// #12323: while Control Point Spline runs, Feature Options has a Degree row. The tool draws
