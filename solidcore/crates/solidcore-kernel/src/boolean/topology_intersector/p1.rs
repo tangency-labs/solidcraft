@@ -205,7 +205,7 @@ use crate::math::{max2, min2, Point2, Point3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
-use crate::query::face::p2::solve_surface_cache_of_face;
+use crate::query::face::p2::solve_face_tree;
 use crate::surface::surface::certified_line::LinePasses;
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::surface_cache;
@@ -4281,31 +4281,16 @@ impl<O: Copy + PartialEq> FaceCacheTarget<'_, O> {
         if self.brep.editing_enabled() || self.brep.is_surface_owner_cleared(self.face) {
             return Ok(None);
         }
-        let Some(surface) = self.brep.face(self.face)?.surface.as_ref() else {
-            return Ok(None);
-        };
-        let Some(owner) = surface.face()? else {
-            return Ok(None);
-        };
-        let surface = surface.clone_for_evaluation()?;
-        solve_surface_cache_of_face(
-            k,
-            self.brep,
-            self.face,
-            owner,
-            &surface,
-            Some(self.surface),
-            |entity| {
-                let handle = (self.handles)(entity)?;
-                if (self.entities)(handle)? != entity {
-                    return Err(SolidError::invalid_input(
-                        OP_FACE_CACHES,
-                        "handle and entity mappings are not inverse",
-                    ));
-                }
-                Ok(handle)
-            },
-        )
+        solve_face_tree(k, self.brep, self.face, self.surface, |entity| {
+            let handle = (self.handles)(entity)?;
+            if (self.entities)(handle)? != entity {
+                return Err(SolidError::invalid_input(
+                    OP_FACE_CACHES,
+                    "handle and entity mappings are not inverse",
+                ));
+            }
+            Ok(handle)
+        })
     }
 }
 
@@ -5034,12 +5019,8 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
         });
         geometry.set_editing_enabled(brep2, old_edit)?;
 
-        let solutions = match solved {
-            Ok(s) => s,
-            Err(e @ (SolidError::Unported { .. } | SolidError::InvalidInput { .. })) => {
-                return Err(e)
-            }
-            Err(_) => continue, // No ints for this Edge.
+        let Some(solutions) = ignore_soft(solved)? else {
+            continue; // No intersections for this edge.
         };
         if solutions.is_empty() {
             continue; // No ints for this Edge.
@@ -6064,12 +6045,27 @@ mod tests {
         assert!(!prepare(&mut brep).have_t_surface_cache);
         brep.set_editing_enabled(false);
 
-        brep.face(face)
+        use crate::topology::edgeuse::p1::{self as eu, UvTrimCurveArg};
+        let edgeuse = brep
+            .edgeuses()
+            .ids()
+            .find(|&edgeuse| eu::face(&brep, edgeuse).unwrap() == Some(face))
+            .unwrap();
+        let trim = eu::uv_trim_curve(&brep, edgeuse)
             .unwrap()
-            .surface
-            .as_ref()
+            .0
             .unwrap()
-            .mark_trim_cache_face_modified();
+            .clone_for_evaluation()
+            .unwrap();
+        eu::set_uv_trim_curve(
+            &mut brep,
+            edgeuse,
+            UvTrimCurveArg::New(Box::new(trim)),
+            0.0,
+            true,
+            None,
+        )
+        .unwrap();
         let rebuilt = prepare(&mut brep);
         assert!(rebuilt.have_t_surface_cache && !rebuilt.face_was_modified);
         assert_eq!(rebuilt.process_boundary_curves, initial);
