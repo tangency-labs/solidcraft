@@ -345,7 +345,8 @@ impl WeldSettings {
         if !["flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
         }
-        if self.size.is_empty()
+        // an edge weld needs no size: its cap spans the stack at its default face
+        if (self.size.is_empty() && self.weld_type != "edge")
             || self.size.len() > SIZE_KEYS.len()
             || self.size.iter().any(|(k, v)| !size_keys(&self.weld_type).contains(&k.as_str()) || !dimension(*v))
         {
