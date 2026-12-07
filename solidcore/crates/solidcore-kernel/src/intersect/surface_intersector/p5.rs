@@ -2150,4 +2150,179 @@ mod tests {
         );
         assert!(!meets(&copy, &dom, &dom), "two surfaces");
     }
+
+    #[test]
+    fn two_transverse_crossings_do_not_generate_a_spurious_curve() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let band = {
+            let net = [0.0, 100.0]
+                .iter()
+                .map(|&x| {
+                    vec![
+                        CPoint::new(x, 0.0, 0.0, 1.0),
+                        CPoint::new(x, 50.0, 16.0, 1.0),
+                        CPoint::new(x, 100.0, 0.0, 1.0),
+                    ]
+                })
+                .collect();
+            Surface::from(BSplineSurface::from_nurb(
+                NurbSurface::new(
+                    net,
+                    1,
+                    2,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+                .unwrap(),
+                false,
+            ))
+        };
+        let grid = {
+            let at = |i: usize| 5.0 * i as f64;
+            let net = (0..=20)
+                .map(|i| {
+                    (0..=20)
+                        .map(|j| CPoint::new(at(i), at(j), 4.0, 1.0))
+                        .collect()
+                })
+                .collect();
+            let knots = || {
+                let mut k = vec![0.0];
+                k.extend((0..=20).map(|i| at(i) / 100.0));
+                k.push(1.0);
+                k
+            };
+            Surface::from(BSplineSurface::from_nurb(
+                NurbSurface::new(net, 1, 1, knots(), knots()).unwrap(),
+                false,
+            ))
+        };
+        let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
+        let d2 = grid.natural_uv_domain_with_nurb(&k).unwrap();
+        let ys = [
+            50.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2),
+            50.0 * (1.0 + std::f64::consts::FRAC_1_SQRT_2),
+        ];
+        for tol in [None, Some(0.10)] {
+            for (order, (a, da, b, db)) in [(&band, &d1, &grid, &d2), (&grid, &d2, &band, &d1)]
+                .into_iter()
+                .enumerate()
+            {
+                let result = do_intersection(&k, a, da, b, db, [true, true], tol, None)
+                    .unwrap_or_else(|err| panic!("tol={tol:?}, order={order}: {err:?}"));
+                let mut counts = [0; 2];
+                let mut full_span = true;
+                let mut max_residual = 0.0_f64;
+                for (curve, kind) in result.curves_3d.iter().zip(&result.curve_types) {
+                    if *kind != TsectCurveType::Crossing {
+                        continue;
+                    }
+                    let ivl = curve.natural_interval();
+                    let at = |f: f64| {
+                        curve
+                            .evaluate_point(&k, ivl.min() + f * (ivl.max() - ivl.min()))
+                            .unwrap()
+                    };
+                    let (start, end) = (at(0.0), at(1.0));
+                    full_span &= (start.x.min(end.x)).abs() <= 1e-4
+                        && (start.x.max(end.x) - 100.0).abs() <= 1e-4;
+                    let line = usize::from(at(0.5).y > 50.0);
+                    counts[line] += 1;
+                    for n in 0..=20 {
+                        let p = at(f64::from(n) / 20.0);
+                        let t = p.y / 100.0;
+                        max_residual = max_residual
+                            .max((p.z - 4.0).abs())
+                            .max((p.z - 32.0 * t * (1.0 - t)).abs())
+                            .max((p.y - ys[line]).abs());
+                    }
+                }
+                assert_eq!(counts, [1, 1], "tol={tol:?}, order={order}");
+                assert!(
+                    full_span && max_residual < 1e-6,
+                    "tol={tol:?}, order={order}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nearby_transverse_crossings_remain_separate() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let linear_knots = || vec![0.0, 0.0, 1.0, 1.0];
+        let length = 10.0_f64;
+        // A quadratic arch z = 0.32*t*(1-t) intersected at z = 0.04.
+        // The roots are independent of the intersector and stay distinct at either width.
+        for width in [0.4_f64, 0.08] {
+            let net = [0.0, length]
+                .into_iter()
+                .map(|x| {
+                    vec![
+                        CPoint::new(x, 0.0, 0.0, 1.0),
+                        CPoint::new(x, width / 2.0, 0.16, 1.0),
+                        CPoint::new(x, width, 0.0, 1.0),
+                    ]
+                })
+                .collect();
+            let arch = NurbSurface::new(
+                net,
+                1,
+                2,
+                linear_knots(),
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let net = [0.0, length]
+                .into_iter()
+                .map(|x| {
+                    vec![
+                        CPoint::new(x, 0.0, 0.04, 1.0),
+                        CPoint::new(x, width, 0.04, 1.0),
+                    ]
+                })
+                .collect();
+            let plane = NurbSurface::new(net, 1, 1, linear_knots(), linear_knots()).unwrap();
+            let [a, b] = [arch, plane].map(|s| Surface::from(BSplineSurface::from_nurb(s, false)));
+            let da = a.natural_uv_domain_with_nurb(&k).unwrap();
+            let db = b.natural_uv_domain_with_nurb(&k).unwrap();
+            let eps = 1e-5_f64;
+            let delta = std::f64::consts::FRAC_1_SQRT_2;
+            let expected = [width / 2.0 * (1.0 - delta), width / 2.0 * (1.0 + delta)];
+
+            for tol in [None, Some(0.01)] {
+                for (order, (s0, d0, s1, d1)) in [(&a, &da, &b, &db), (&b, &db, &a, &da)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let r = do_intersection(&k, s0, d0, s1, d1, [true, true], tol, None).unwrap();
+                    assert_eq!(
+                        r.curve_types,
+                        [TsectCurveType::Crossing; 2],
+                        "width={width} tol={tol:?} order={order}"
+                    );
+                    let mut lines = [0; 2];
+                    for c in &r.curves_3d {
+                        let iv = c.natural_interval();
+                        let p = |t| c.evaluate_point(&k, iv.evaluate(t)).unwrap();
+                        let (start, mid, end) = (p(0.0), p(0.5), p(1.0));
+                        assert!(start.x.min(end.x).abs() < eps);
+                        assert!((start.x.max(end.x) - length).abs() < eps);
+                        let line = usize::from(mid.y > width / 2.0);
+                        lines[line] += 1;
+                        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                            let s = p(t);
+                            assert!((s.y - expected[line]).abs() < eps, "{s:?}");
+                            assert!((s.z - 0.04).abs() < eps, "{s:?}");
+                        }
+                    }
+                    assert_eq!(lines, [1, 1], "separate analytic roots");
+                }
+            }
+        }
+    }
 }
