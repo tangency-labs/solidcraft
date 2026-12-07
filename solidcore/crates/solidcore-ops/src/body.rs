@@ -1065,6 +1065,7 @@ impl Expect {
             return Ok(Expect {
                 solid,
                 touching: false,
+                valid: false,
             });
         }
         // (the trims only for a body the solid test will check: past its topology test)
