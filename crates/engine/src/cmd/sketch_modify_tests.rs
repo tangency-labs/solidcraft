@@ -1532,9 +1532,10 @@ fn extend_carries_a_conic_on_along_itself() {
     for rho in [0.3, 0.5, 0.8] {
         for at in [[40.0, 0.0], [0.0, 0.0]] {
             let mut s = new_sketch();
-            let conic = ids(&run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [20, 10], "end": [40, 0], "rho": rho, "connect": false}))["curves"])
-                [0]
-            .clone();
+            let conic =
+                ids(&run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [20, 10], "end": [40, 0], "rho": rho, "connect": false}))["curves"])
+                    [0]
+                .clone();
             run(&mut s, "sketch.line", json!({"points": [[-60, -2], [100, -2]], "connect": false, "infer": false}));
             let before = sketch(&s);
             let ci = before.curve_index(&conic).unwrap();
@@ -1565,8 +1566,9 @@ fn extend_carries_a_conic_on_along_itself() {
     }
     // An end another curve shares stays: a new conic runs on from it, on the same conic.
     let mut s = new_sketch();
-    let conic =
-        ids(&run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [20, 10], "end": [40, 0], "rho": 0.5, "connect": false}))["curves"])[0].clone();
+    let conic = ids(&run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [20, 10], "end": [40, 0], "rho": 0.5, "connect": false}))["curves"])
+        [0]
+    .clone();
     run(&mut s, "sketch.line", json!({"points": [format!("{conic}.end"), [40, 20]], "connect": false, "infer": false}));
     run(&mut s, "sketch.line", json!({"points": [[-60, -2], [100, -2]], "connect": false, "infer": false}));
     let before = sketch(&s);
