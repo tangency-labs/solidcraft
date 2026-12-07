@@ -332,7 +332,7 @@ pub struct SurfOfExtrusion {
     /// The `SmBSplineSurface` base object.
     pub(crate) base: BSplineSurface,
     /// `m_pGenCurve`: the generating curve (`None` only for [`Self::empty`]).
-    pub(crate) gen_curve: Option<Curve>,
+    pub gen_curve: Option<Curve>,
     /// `m_vOrigin`: a point on the generator, origin of the extrusion parameter.
     pub(crate) origin: Point3,
     /// `m_vExtrusionVec`: the sweep direction and speed.
@@ -780,7 +780,7 @@ impl SurfOfExtrusion {
     /// missing one is made by [`SurfOfExtrusion::make_nurb`] on a bounded exact copy
     /// and kept on this surface, as upstream keeps it on the object (the copy's
     /// generator adjustments are not kept; see the module docs, **Lazy NURB**).
-    pub(crate) fn base_with_nurb(&self, k: &Kernel) -> Result<Cow<'_, BSplineSurface>> {
+    pub fn base_with_nurb(&self, k: &Kernel) -> Result<Cow<'_, BSplineSurface>> {
         if self.base.gw_nurb().is_none() {
             let mut copy = self.clone_for_evaluation(0)?;
             copy.make_nurb(k)?;
@@ -2554,6 +2554,42 @@ mod tests {
         ];
         let cur = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
         Curve::from(BSplineCurve::from_nurb(cur, 3, false))
+    }
+
+    /// check-once: a face whose surface is an extrusion (a plane or cylinder fillet's round
+    /// among them) has a content digest, so the incremental body check keeps it clean: the same
+    /// for its copy, another for another extrusion.
+    #[test]
+    fn an_extrusion_surface_has_a_digest() {
+        use crate::geom::content::{Content, Digest};
+        use crate::surface::surface::Surface;
+        let k = k();
+        let extruded = |along: Vec3| {
+            Surface::from(
+                SurfOfExtrusion::new(
+                    &k,
+                    arc_gen(),
+                    Point3::ZERO,
+                    along,
+                    Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+                    false,
+                )
+                .unwrap(),
+            )
+        };
+        let digest = |s: &Surface| {
+            let mut d = Digest::new();
+            s.content(&mut d).map(|()| d.finish())
+        };
+        let a = extruded(Vec3::new(0.0, 0.0, 2.0));
+        let id = digest(&a);
+        assert!(id.is_some(), "an extrusion of a spline has a digest");
+        assert_eq!(id, digest(&a.clone()), "its copy has the same");
+        assert_ne!(
+            id,
+            digest(&extruded(Vec3::new(0.0, 0.0, 3.0))),
+            "another extrusion"
+        );
     }
 
     #[test]

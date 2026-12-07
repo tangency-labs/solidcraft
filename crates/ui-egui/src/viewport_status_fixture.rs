@@ -52,7 +52,13 @@ fn specimen(id: &str, readout: bool) -> crate::ui_kit::Details {
             enabled: true,
             stacked: false,
         },
-        DetailSetting { id: "check".into(), label: tr!("ui.details_hatch").into(), value: DetailValue::Check(true), enabled: true, stacked: false },
+        DetailSetting {
+            id: "check".into(),
+            label: tr!("section.hatch_lines").into(),
+            value: DetailValue::Check(true),
+            enabled: true,
+            stacked: false,
+        },
     ];
     if readout {
         description.readout = (0..9).map(|index| (tr(msg!("ui.details_fixture_readout")), format!("{index}.00 mm"))).collect();

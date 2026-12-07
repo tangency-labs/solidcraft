@@ -283,3 +283,77 @@ fn no_body_to_check_is_refused() {
     let mut s = Session::default();
     assert!(s.execute("inspect.machinability", &json!({})).is_err());
 }
+
+#[test]
+fn a_groove_narrower_than_every_shop_cutter_is_a_narrow_gap() {
+    let mut s = Session::default();
+    // Exact #25862 fixture: a 4 mm groove across a 200 x 100 x 12 plate.
+    plate(&mut s, 200.0, 100.0, 12.0);
+    run(&mut s, "solid.box", json!({"length": 202, "width": 4, "height": 7, "corner": [-1, 48, 6], "operation": "cut"}));
+
+    // Smallest shop cutter is 6 mm: does not fit the 4 mm groove.
+    let r = run(&mut s, "inspect.machinability", json!({"body": "Plate", "min_internal_radius_mm": 3, "tool_diameters_mm": [6, 12]}));
+    assert_eq!(found(&r, "narrow_gap"), 1, "{r}");
+    assert_eq!(r["summary"]["narrow_gaps"], 1, "{r}");
+    assert_eq!(r["summary"]["errors"], 1, "{r}");
+    assert_eq!(r["narrow_gaps_checked"], true, "{r}");
+    let gap = r["issues"].as_array().and_then(|a| a.iter().find(|i| i["kind"] == "narrow_gap")).cloned().unwrap_or_default();
+    assert_eq!((gap["severity"].clone(), gap["body"].clone(), gap["setup_index"].clone()), (json!("error"), json!("Plate"), json!(0)), "{gap}");
+    assert!(close(&gap["measured_mm"], 4.0) && close(&gap["limit"], 6.0), "{gap}");
+    let faces = gap["faces"].as_array().cloned().unwrap_or_default();
+    assert_eq!(faces.len(), 2, "{gap}");
+    assert_ne!(faces[0], faces[1], "{gap}");
+    assert_eq!(r["tool_rationalization"]["required_tools_mm"], json!([]), "{r}");
+
+    // With a 4 mm cutter in the shop, the 4 mm groove passes and asks for the 4 mm cutter.
+    let fits = run(&mut s, "inspect.machinability", json!({"body": "Plate", "min_internal_radius_mm": 3, "tool_diameters_mm": [4, 6, 12]}));
+    assert_eq!(found(&fits, "narrow_gap"), 0, "{fits}");
+    assert_eq!(fits["summary"]["errors"], 0, "{fits}");
+    assert_eq!(fits["tool_rationalization"]["required_tools_mm"], json!([4.0]), "{fits}");
+
+    // Without tool_diameters_mm, the groove is held to twice min_internal_radius_mm (2 * 3 = 6 mm).
+    let no_tools = run(&mut s, "inspect.machinability", json!({"body": "Plate", "min_internal_radius_mm": 3}));
+    assert_eq!(found(&no_tools, "narrow_gap"), 1, "{no_tools}");
+    let warn = no_tools["issues"].as_array().and_then(|a| a.iter().find(|i| i["kind"] == "narrow_gap")).cloned().unwrap_or_default();
+    assert_eq!(warn["severity"], "warning", "{warn}");
+    assert!(close(&warn["measured_mm"], 4.0) && close(&warn["limit"], 6.0), "{warn}");
+
+    // At min_internal_radius_mm = 2 (twice = 4 mm), the 4 mm groove meets the limit.
+    let at_limit = run(&mut s, "inspect.machinability", json!({"body": "Plate", "min_internal_radius_mm": 2}));
+    assert_eq!(found(&at_limit, "narrow_gap"), 0, "{at_limit}");
+}
+
+#[test]
+fn narrow_gaps_cover_boss_channels_and_ignore_rib_separated_grooves() {
+    let mut s = Session::default();
+    // Base plate with two parallel grooves (4 mm and 8 mm) separated by a 6 mm solid rib,
+    // plus two bosses standing 3 mm apart on top.
+    plate(&mut s, 100.0, 60.0, 12.0);
+    run(&mut s, "solid.box", json!({"length": 102, "width": 4, "height": 7, "corner": [-1, 10, 6], "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"length": 102, "width": 8, "height": 7, "corner": [-1, 20, 6], "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 8, "corner": [10, 40, 12], "operation": "join"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 8, "corner": [33, 40, 12], "operation": "join"}));
+
+    // Shop cutters [6, 12]: the 4 mm groove and the 3 mm boss channel are narrow_gap errors,
+    // while the 8 mm groove fits the 6 mm cutter (required_tools_mm: [6.0]), and the solid rib
+    // between the two grooves prevents a spurious 18 mm outer-to-outer gap from matching 12 mm.
+    let r = run(&mut s, "inspect.machinability", json!({"body": "Plate", "tool_diameters_mm": [6, 12]}));
+    assert_eq!(found(&r, "narrow_gap"), 2, "{r}");
+    let mut widths: Vec<f64> =
+        r["issues"].as_array().unwrap().iter().filter(|i| i["kind"] == "narrow_gap").filter_map(|i| i["measured_mm"].as_f64()).collect();
+    widths.sort_by(f64::total_cmp);
+    assert_eq!(widths.len(), 2, "{r}");
+    assert!((widths[0] - 3.0).abs() < 1e-6 && (widths[1] - 4.0).abs() < 1e-6, "{widths:?}");
+    assert_eq!(r["tool_rationalization"]["required_tools_mm"], json!([6.0]), "{r}");
+
+    // An untested blend surface whose enclosing box cannot rule out a candidate gap segment is
+    // never treated as clear air: no unproven gap is reported and narrow_gaps_checked is false.
+    let mut s = Session::default();
+    plate(&mut s, 120.0, 60.0, 12.0);
+    run(&mut s, "solid.box", json!({"length": 122, "width": 4, "height": 7, "corner": [-1, 10, 6], "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 8, "base": [90, 45, 12], "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[93.535534, 48.535534, 20]], "radius": 1}));
+    let r = run(&mut s, "inspect.machinability", json!({"body": "Plate", "tool_diameters_mm": [6, 12]}));
+    assert_eq!(found(&r, "narrow_gap"), 0, "{r}");
+    assert_eq!(r["narrow_gaps_checked"], false, "{r}");
+}

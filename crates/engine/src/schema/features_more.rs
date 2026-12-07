@@ -273,6 +273,13 @@ pub struct BoundaryFillParams {
     /// How the filled solid combines with the design's bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// True: the tool bodies are removed once the cells are filled. Default: false.
     #[serde(default)]
     pub remove_tools: Option<bool>,
@@ -360,10 +367,22 @@ pub struct CoilParams {
     /// How the coil combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on. Default: every body in the active component.
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

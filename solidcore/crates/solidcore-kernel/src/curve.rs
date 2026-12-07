@@ -36,6 +36,7 @@ pub mod geodesic_offset;
 pub mod hermite_curve;
 pub mod hyperbola;
 pub mod iso_curve;
+pub mod joint_copies;
 pub mod length_bound;
 pub mod line;
 pub(crate) mod native_affine;

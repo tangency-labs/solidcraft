@@ -2232,6 +2232,25 @@ impl Surface {
             .filter(Extent3d::is_defined))
     }
 
+    /// The points, row by row (one row per u index, along v), whose convex hull provably
+    /// holds every point of the surface over `uv_domain`, and the error bound of each of their coordinates, or `None` when none are
+    /// known: the control points of the piece of the net that
+    /// [`Surface::certified_bounding_box`] boxes ([`BSplineSurface::piece_points`]). Unlike
+    /// that box, the hull turns with the surface. Not upstream.
+    ///
+    /// # Errors
+    ///
+    /// Those of making a missing NURB.
+    pub fn certified_hull(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+    ) -> Result<Option<(Vec<Vec<Vec3>>, f64)>> {
+        Ok(self
+            .certified_net(k)?
+            .and_then(|net| net.piece_points(uv_domain)))
+    }
+
     /// The net the surface is evaluated on, for the kinds whose net is the surface: a
     /// B-spline's own, or the NURB of a cone, sphere, torus, surface of revolution or
     /// surface of extrusion, made when missing; `None` for every other kind (not upstream;
@@ -2657,9 +2676,10 @@ impl Surface {
                 BlendRef::Procedural(p) => {
                     procedural_offset(k, self, p, signed_offset_distance, approx_tol_3d)?
                 }
-                // a chamfer between planes (#2486), the chord: its offset is the chamfer of
-                // other sizes on the offset faces, which no definition is built for yet, so
-                // the plane offsets as its net does, exactly, and keeps no definition
+                // a chamfer, the chord (between planes, #2486; round a circle, #17875): its
+                // offset is the chamfer of other sizes on the offset faces, which no
+                // definition is built for yet, so the plane, cone or annulus offsets as its
+                // net does, exactly, and keeps no definition
                 BlendRef::Exact { round, .. }
                     if round.class()
                         == crate::surface::procedural_blend::exact::ExactClass::Chord =>
@@ -4942,6 +4962,12 @@ impl<'a> SspIntersectEnfo<'a> {
 pub struct SsiNormalizeEnfo<'a> {
     /// Caller context retained by evaluation callbacks.
     pub kernel: &'a Kernel,
+    /// Per-evaluator test sink; indices are requested derivative orders.
+    #[cfg(test)]
+    pub(super) request_sink: Option<&'a std::cell::Cell<[usize; 3]>>,
+    /// Test-only baseline order, absent from production builds.
+    #[cfg(test)]
+    pub(super) request_order: usize,
 
     /// `m_crSurface`.
     pub surface: &'a Surface,
@@ -4968,6 +4994,10 @@ impl<'a> SsiNormalizeEnfo<'a> {
     ) -> Self {
         Self {
             kernel: k,
+            #[cfg(test)]
+            request_sink: None,
+            #[cfg(test)]
+            request_order: 1,
             surface,
             other_surface,
             squared_tolerance,

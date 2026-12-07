@@ -110,7 +110,10 @@ fn section_card_keeps_its_distance_and_flip() {
     h.step(&json!({"start": "inspect.section"})).unwrap();
     card_is_drawn(&mut h);
     assert!(scenario::handle_at("dialog:Distance").is_some());
-    h.step(&json!({"widget": "Flip"})).unwrap();
+    // The card flips through Keep now (its second option), no longer a Flip checkbox.
+    h.step(&json!({"widget": "This side", "near": "Keep"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Other side"})).unwrap();
     h.frames(2);
     assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { flip: true, .. })));
 }
@@ -301,7 +304,7 @@ fn custom_opacity(percent: u8) -> Harness {
 fn checked_opacity(h: &Harness) -> Vec<String> {
     let body = crate::context_menu::Target::Body { name: "Block".into() };
     let opacity = crate::context_menu::items(&h.app, &body).into_iter().find(|i| i.label == "Opacity").unwrap();
-    opacity.children.into_iter().filter(|i| i.shortcut == "current").map(|i| i.label).collect()
+    opacity.children.into_iter().filter(|i| i.checked == Some(true)).map(|i| i.label).collect()
 }
 
 fn block_opacity(h: &Harness) -> u8 {
@@ -476,4 +479,83 @@ fn needs_capture_ignores_explode_show_and_prompts_for_driven_joints_with_revert_
     assert!(h.app.dialog.is_some(), "Revert lets sketch.create start");
     assert!(hinge_val(&h).abs() < 1e-6, "Revert must put pre-capture driven joint back to 0 deg, got {}", hinge_val(&h));
     crate::dialogs::cancel(&mut h.app);
+}
+
+/// Click `row` in the Browser, press Delete, then Enter: the confirmation's Delete answers
+/// Enter, not the Browser, which would open (activate) the row it last had the keyboard on
+/// (#26051). Returns the harness once Enter is in, for the caller's checks.
+fn delete_row_with_keys(mut h: Harness, row: &str) -> Harness {
+    assert!(h.app.preferences.browser_arrow_keys, "the Browser takes the arrow keys and Enter by default");
+    h.frames(3);
+    assert!(scenario::handle_at(row).is_some(), "no {row}");
+    h.step(&json!({"click": {"handle": row}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"key": "Delete"})).unwrap();
+    for _ in 0..40 {
+        if h.app.menu.confirm.is_some() {
+            break;
+        }
+        h.frames(1);
+    }
+    assert!(h.app.menu.confirm.is_some(), "deleting {row} asks first");
+    card_is_drawn(&mut h);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.confirm.is_none(), "Enter answered the confirmation");
+    h
+}
+
+#[test]
+fn enter_in_the_delete_confirmation_deletes_a_component_or_body_picked_in_the_browser() {
+    let (mut h, _, occurrence) = crate::test_support::component_box();
+    h.app.home.open = false;
+    let h = delete_row_with_keys(h, &format!("row:occurrence:{occurrence}"));
+    assert!(!h.app.session.doc.occurrences.iter().any(|o| o.id == occurrence), "Enter deleted the component");
+    assert_eq!(h.app.session.active_component, 0, "the deleted component was not activated");
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    // With the marker before the hole, removing the plate breaks the hole: the delete asks.
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [20, 10, -1], "radius": 2, "height": 10, "operation": "cut", "name": "Hole"})).unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 1})).unwrap();
+    let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    let h = delete_row_with_keys(h, &format!("row:{body}"));
+    assert!(h.app.session.world_state().unwrap().bodies.is_empty(), "Enter deleted the body");
+}
+
+/// Once the confirmation is answered the Browser has its keys again: Esc keeps everything, and
+/// the arrow keys then move the selection over the rows.
+#[test]
+fn esc_cancels_the_browser_delete_confirmation_and_the_arrow_keys_work_after() {
+    let (mut h, _, occurrence) = crate::test_support::component_box();
+    h.app.home.open = false;
+    // A second row for the arrow keys to move to.
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "base": [30, 0, 0]})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": format!("row:occurrence:{occurrence}")}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"key": "Delete"})).unwrap();
+    for _ in 0..40 {
+        if h.app.menu.confirm.is_some() {
+            break;
+        }
+        h.frames(1);
+    }
+    assert!(h.app.menu.confirm.is_some());
+    h.frames(3);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.menu.confirm.is_none(), "Esc closed the confirmation");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == occurrence), "Esc kept the component");
+    let before = h.app.session.selection.clone();
+    // The clicked row may be the first or the last one the keys can reach.
+    for key in ["ArrowDown", "ArrowUp"] {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(3);
+        if h.app.session.selection != before {
+            break;
+        }
+    }
+    assert_ne!(h.app.session.selection, before, "the arrow keys move the Browser's selection again");
 }

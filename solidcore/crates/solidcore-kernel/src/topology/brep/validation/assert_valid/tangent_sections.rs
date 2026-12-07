@@ -330,7 +330,7 @@ fn extremes(a: &Section, b: &Section, lo: f64, hi: f64) -> Option<(f64, f64)> {
 /// the faces leave the edge tangent to each other.
 #[derive(Clone, Copy, Debug)]
 struct Pair {
-    a: usize,
+    pub a: usize,
     b: usize,
     tangent: bool,
 }

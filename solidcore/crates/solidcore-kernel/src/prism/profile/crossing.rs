@@ -127,7 +127,7 @@ fn meets(a: &Seg2, b: &Seg2, joins: &[Point2], tol: f64) -> Vec<Point2> {
 }
 
 /// Whether `p` lies on the line or arc `s`, within `tol`.
-pub(crate) fn on_seg(s: &Seg2, p: Point2, tol: f64) -> bool {
+pub fn on_seg(s: &Seg2, p: Point2, tol: f64) -> bool {
     match *s {
         Seg2::Line { a, b } => {
             let d = b - a;
@@ -147,7 +147,7 @@ pub(crate) fn on_seg(s: &Seg2, p: Point2, tol: f64) -> bool {
 }
 
 /// Whether the direction of `p` from an arc's centre lies within its sweep (`tol` along it).
-pub(crate) fn on_arc(s: &Seg2, p: Point2, tol: f64) -> bool {
+pub fn on_arc(s: &Seg2, p: Point2, tol: f64) -> bool {
     let Seg2::Arc {
         center,
         radius,

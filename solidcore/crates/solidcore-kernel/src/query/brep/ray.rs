@@ -19,7 +19,7 @@
 //! open mid-edit.
 
 mod live;
-pub(crate) use live::{
+pub use live::{
     solve_mutable_brep_point, solve_mutable_brep_point_kept, solve_mutable_ray, KeptFaceCaches,
 };
 pub use live::{
@@ -61,8 +61,11 @@ pub struct RayPreparation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PreparationRequest {
+/// What a ray query asks to have prepared before it can go on.
+pub enum PreparationRequest {
+    /// The UV trim of an edge use.
     UvTrim(EdgeuseId),
+    /// The surface cache of a face.
     SurfaceCache(FaceId),
 }
 
@@ -94,16 +97,13 @@ impl RayPreparation {
         self.surface_caches.get(&face)
     }
 
-    pub(crate) fn take_request(&self) -> Option<PreparationRequest> {
+    /// The preparation the last query asked for, taken.
+    pub fn take_request(&self) -> Option<PreparationRequest> {
         self.pending.take()
     }
 
-    pub(crate) fn prepare(
-        &mut self,
-        k: &Kernel,
-        b: &mut Brep,
-        request: PreparationRequest,
-    ) -> Result<()> {
+    /// Prepares what `request` asks, once: a request already attempted is not repeated.
+    pub fn prepare(&mut self, k: &Kernel, b: &mut Brep, request: PreparationRequest) -> Result<()> {
         if !self.attempted.insert(request) {
             return Err(SolidError::invalid_input(
                 OP,

@@ -913,7 +913,7 @@ impl crate::SolidError {
     /// fails with `failure`.
     #[must_use]
     #[track_caller]
-    pub(crate) fn intersect(operation: &'static str, failure: IntersectFailure) -> Self {
+    pub fn intersect(operation: &'static str, failure: IntersectFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 

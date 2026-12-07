@@ -9,6 +9,8 @@ const MAX_BINDING: usize = 1 << 20;
 const MAX_ENTRIES: usize = 500;
 const IMPORT_CACHE_BYTES: u64 = 512 << 20;
 static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A converted STEP import's entry ([`ImportCache::step_store`]).
+const STORED_EXT: &str = "step-import";
 /// Writes still waiting for what they store to be complete ([`ImportCache::write_after`]), by
 /// entry path. Each stays listed until it is done, so every reader and [`ImportCache::clear`]
 /// that comes while it runs waits for it.
@@ -52,6 +54,34 @@ impl Drop for Finished {
     }
 }
 
+/// Cached exact mass properties and tight bounds stored in [`BINDING`] alongside an import cache
+/// entry's bodies, as raw IEEE-754 bit patterns.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct CachedMeasure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mass_bits: Option<[u64; 5]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bounds_bits: Option<[u64; 6]>,
+}
+
+/// Precompute exact mass properties and tight bounding boxes for non-mesh bodies not yet measured,
+/// deduplicated by underlying record identity, in parallel. Individual measurement failures are
+/// ignored so an unmeasurable body never prevents caching.
+fn warm_model_measures(bodies: &[solidcraft_kernel::Body]) {
+    let mut seen = HashSet::with_capacity(bodies.len());
+    let to_measure: Vec<&solidcraft_kernel::Body> =
+        bodies.iter().filter(|b| !b.is_mesh() && (!b.has_cached_mass() || !b.has_cached_exact_bounds()) && seen.insert(b.solid_id())).collect();
+    if to_measure.is_empty() {
+        return;
+    }
+    let results = solidcraft_kernel::measure_mass_many(&to_measure);
+    for (body, res) in to_measure.into_iter().zip(results) {
+        if res.is_err() && !body.has_cached_exact_bounds() {
+            let _ = body.exact_bounds();
+        }
+    }
+}
+
 /// One bounded store across application updates. Old builds' entries are evicted along with
 /// current ones, but the normal model reader never adopts another build's evaluation.
 #[derive(Clone)]
@@ -67,16 +97,76 @@ impl ImportCache {
 
     /// Exact source bytes, file name (which affects component names and format detection),
     /// and import options, plus the saved-design cache's producer and kernel identity.
+    /// The bytes are hashed with the header's volatile timestamp pinned (see
+    /// [`solidcraft_geom::step_text`]), so re-exporting unchanged geometry with only the
+    /// FILE_NAME timestamp different hits the same entry.
     pub fn key(bytes: &[u8], file: &str, options: &Value) -> String {
         digest(
-            json!([digest(bytes), Path::new(file).file_name().map(|f| f.to_string_lossy()), options, native_cache::identity()])
-                .to_string()
-                .as_bytes(),
+            json!([
+                digest(solidcraft_geom::step_text::normalize_header_timestamps(bytes).as_ref()),
+                Path::new(file).file_name().map(|f| f.to_string_lossy()),
+                options,
+                native_cache::identity()
+            ])
+            .to_string()
+            .as_bytes(),
         )
     }
 
     fn path(&self, key: &str) -> Option<PathBuf> {
-        (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then(|| self.directory.join(format!("{key}.sc")))
+        self.entry(key, "sc")
+    }
+
+    /// The entry `key` with extension `ext`, when `key` is one this cache makes (64 hex digits).
+    fn entry(&self, key: &str, ext: &str) -> Option<PathBuf> {
+        (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then(|| self.directory.join(format!("{key}.{ext}")))
+    }
+
+    /// The converted STEP imports of designs this build opens, kept in this cache beside the
+    /// opened files and under its budget ([`solidcraft_kernel::ImportStore`]): `None` when this
+    /// build trusts no cache.
+    pub fn step_store(&self) -> Option<std::sync::Arc<dyn solidcraft_kernel::ImportStore>> {
+        let identity = native_cache::import_store_identity()?;
+        Some(std::sync::Arc::new(StepStore { cache: self.clone(), identity }))
+    }
+
+    /// The kept import `key` ([`STORED_EXT`]), decompressed; any absent, oversized or damaged
+    /// entry is a miss.
+    fn read_stored(&self, key: &str) -> Option<Vec<u8>> {
+        let path = self.entry(key, STORED_EXT)?;
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.file_type().is_file() || metadata.len() > self.budget {
+            return None;
+        }
+        let file = std::fs::File::open(&path).ok()?;
+        let limit = max_expanded().saturating_mul(4) as u64;
+        let mut bytes = Vec::new();
+        flate2::read::DeflateDecoder::new(std::io::BufReader::new(file)).take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > limit {
+            return None;
+        }
+        // Read: it is the newest entry to keep when the cache is pruned.
+        let _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        Some(bytes)
+    }
+
+    /// Keep `bytes` as import `key`, compressed, replacing the file atomically.
+    fn write_stored(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.entry(key, STORED_EXT).ok_or_else(|| invalid("import cache key"))?;
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).map_err(invalid)?;
+        let packed = encoder.finish().map_err(invalid)?;
+        if packed.len() as u64 > self.budget {
+            return Err(invalid("import cache size"));
+        }
+        std::fs::create_dir_all(&self.directory).map_err(invalid)?;
+        let _writer = WRITER.lock().map_err(|_| invalid("import cache lock"))?;
+        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+            return Err(invalid("import cache entry is not a regular file"));
+        }
+        self.prune(packed.len() as u64, MAX_ENTRIES - 1)?;
+        crate::write_atomic(&path, &packed, false).map_err(invalid)?;
+        self.prune(0, MAX_ENTRIES)
     }
 
     /// Any absent, incompatible or damaged entry is a miss, before the caller changes a design.
@@ -98,6 +188,17 @@ impl ImportCache {
             return None;
         }
         let model = reader.geometry()?;
+        if let Some(raw_measures) = binding.get("measures") {
+            let measures: Vec<CachedMeasure> = serde_json::from_value(raw_measures.clone()).ok()?;
+            if measures.len() != model.bodies.len() {
+                return None;
+            }
+            for (body, m) in model.bodies.iter().zip(measures) {
+                if !body.seed_cached_measure_bits(m.mass_bits, m.bounds_bits) {
+                    return None;
+                }
+            }
+        }
         let doc = reader.read_document().ok()?;
         // No partial acceptance: feature fingerprints and every saved state must match too.
         solidcraft_doc::Model::adopt(&doc, &model).ok()?;
@@ -114,7 +215,23 @@ impl ImportCache {
         if reader.reader.limited_part(native_cache::ENTRIES[0], native_cache::max_manifest()).is_err() {
             return Err(invalid("import model was not stored"));
         }
-        let binding = serde_json::to_vec(&json!({"key": key, "reply": reply})).map_err(invalid)?;
+        let measures: Vec<CachedMeasure> = model
+            .bodies
+            .iter()
+            .map(|b| {
+                let (mass_bits, bounds_bits) = b.cached_measure_bits();
+                CachedMeasure { mass_bits, bounds_bits }
+            })
+            .collect();
+        let has_measures = measures.iter().any(|m| m.mass_bits.is_some() || m.bounds_bits.is_some());
+        let mut binding_json = json!({"key": key, "reply": reply});
+        if has_measures {
+            binding_json["measures"] = serde_json::to_value(&measures).map_err(invalid)?;
+        }
+        let mut binding = serde_json::to_vec(&binding_json).map_err(invalid)?;
+        if binding.len() > MAX_BINDING && has_measures {
+            binding = serde_json::to_vec(&json!({"key": key, "reply": reply})).map_err(invalid)?;
+        }
         if binding.len() > MAX_BINDING {
             return Err(invalid("import reply size"));
         }
@@ -161,6 +278,7 @@ impl ImportCache {
             if !finish(&mut model) {
                 return;
             }
+            warm_model_measures(&model.bodies);
             if let Err(e) = cache.write(&key, &doc, &model, &reply) {
                 log::info!("import was not cached: {e}");
             }
@@ -216,7 +334,7 @@ impl ImportCache {
             let entry = entry.map_err(invalid)?;
             let path = entry.path();
             let managed = path.file_stem().and_then(|name| name.to_str()).and_then(|key| self.path(key)).is_some();
-            if managed && entry.file_type().map_err(invalid)?.is_file() && path.extension().is_some_and(|e| e == "sc") {
+            if managed && entry.file_type().map_err(invalid)?.is_file() && path.extension().is_some_and(|e| e == "sc" || e == STORED_EXT) {
                 let meta = entry.metadata().map_err(invalid)?;
                 entries.push((meta.modified().map_err(invalid)?, path, meta.len()));
             }
@@ -248,5 +366,65 @@ impl ImportCache {
             std::fs::remove_file(path).map_err(invalid)?;
         }
         Ok(entries.len())
+    }
+}
+
+/// [`ImportCache::step_store`]: the kernel's converted imports, in the cache's folder.
+struct StepStore {
+    cache: ImportCache,
+    identity: String,
+}
+
+impl solidcraft_kernel::ImportStore for StepStore {
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    fn read(&self, key: &str) -> Option<Vec<u8>> {
+        self.cache.read_stored(key)
+    }
+
+    fn write(&self, key: &str, bytes: &[u8]) {
+        if let Err(e) = self.cache.write_stored(key, bytes) {
+            log::info!("a STEP import was not kept: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PREFIX: &[u8] = b"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('demo'),'2;1');\nFILE_NAME('part.step','";
+    const SUFFIX: &[u8] = b"',('author'),('org'),'pre','sys','none');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('P',(0.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n";
+
+    fn step_with_timestamp(ts: &str) -> Vec<u8> {
+        [PREFIX, ts.as_bytes(), SUFFIX].concat()
+    }
+
+    #[test]
+    fn key_ignores_the_file_name_timestamp() {
+        let a = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({}));
+        let b = ImportCache::key(&step_with_timestamp("1999-01-02T03:04:05"), "part.step", &json!({}));
+        assert_eq!(a, b, "a rebuild with only the FILE_NAME timestamp changed must hit the same import cache entry");
+    }
+
+    #[test]
+    fn key_reacts_to_geometry_bytes() {
+        let mut other = step_with_timestamp("2026-12-06T14:12:52");
+        let i = other.iter().position(|b| *b == b'(').unwrap();
+        other[i + 1] = b'#';
+        let a = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({}));
+        let b = ImportCache::key(&other, "part.step", &json!({}));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn key_still_reacts_to_file_name_and_options() {
+        let a = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({}));
+        let renamed = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "other.step", &json!({}));
+        assert_ne!(a, renamed);
+        let with_option = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({"y_up": true}));
+        assert_ne!(a, with_option);
     }
 }

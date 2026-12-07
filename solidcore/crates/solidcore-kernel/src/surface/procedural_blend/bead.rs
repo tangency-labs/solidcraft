@@ -29,8 +29,8 @@
 //!
 //! Not upstream (solidcore's, #15129). Deviations: none. No recursion.
 
-use crate::blend::fillet_executive::NoRoomReason;
 use crate::error::blend::BlendFailure;
+use crate::error::blend::NoRoomReason;
 use crate::error::{Failure, Fit, FitMeasure, Result, SolidError};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::det;

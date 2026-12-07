@@ -1,5 +1,5 @@
 //! `--step-corpus`: imports real-world STEP files with `solidcore-record`'s
-//! Part 21 parser and `step-export`'s mapper, and builds every B-rep body with solidcore.
+//! Part 21 parser and `solidcore-step-export`'s mapper, and builds every B-rep body with solidcore.
 //!
 //! The corpus is STEP Tools' AP203/AP214 sample set, fetched into `corpus/steptools/`
 //! by `scripts/fetch-steptools-corpus.sh` (All Rights Reserved; never committed). Each
@@ -714,7 +714,7 @@ pub fn build_rust_constructor(body: &Body) -> Record {
 
 fn load_body(path: &Path, index: usize) -> Result<Body, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let model = step_export::import(&bytes, &step_export::Limits::default())
+    let model = solidcore_step_export::import(&bytes, &solidcore_step_export::Limits::default())
         .map_err(|e| format!("parse: {e}"))?;
     let body = model
         .bodies
@@ -989,7 +989,7 @@ fn run_corpus_inner(root: &Path, opts: &CorpusOptions) -> Result<(), HarnessErro
     for (fi, f) in files.iter().enumerate() {
         let rel = corpus_rel(f, &dir);
         let bytes = std::fs::read(f).map_err(|e| HarnessError::new(format!("{rel}: {e}")))?;
-        match step_export::import(&bytes, &step_export::Limits::default()) {
+        match solidcore_step_export::import(&bytes, &solidcore_step_export::Limits::default()) {
             Err(e) => file_entries.push(json!({"file": rel, "parse": e.to_string(), "bodies": []})),
             Ok(m) => {
                 for s in &m.skipped {

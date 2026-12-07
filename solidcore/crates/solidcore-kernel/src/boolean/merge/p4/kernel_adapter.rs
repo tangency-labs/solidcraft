@@ -69,7 +69,9 @@ fn cache_kernels(k: &Kernel, other: Option<&Kernel>, context: &Context) -> [Kern
 }
 
 // Every topology class has its own slot in the caller-reserved namespace.
-pub(crate) fn notification_key(namespace: u32, other: bool, entity: EntityRef) -> ObjectRef {
+/// The notification key of `entity` in the caller-reserved `namespace`: one slot per topology class,
+/// `other` choosing the second body's.
+pub fn notification_key(namespace: u32, other: bool, entity: EntityRef) -> ObjectRef {
     let (kind, type_code, index) = match entity {
         EntityRef::Region(v) => (1, 16012, v.index()),
         EntityRef::Face(v) => (2, 16002, v.index()),
@@ -91,10 +93,7 @@ pub(crate) fn notification_key(namespace: u32, other: bool, entity: EntityRef) -
 
 /// The operand slot (`true` for the other B-rep) and entity that [`notification_key`]
 /// names `key` in `namespace`, if any (its inverse on keys).
-pub(crate) fn entity_of_notification_key(
-    namespace: u32,
-    key: ObjectKey,
-) -> Option<(bool, EntityRef)> {
+pub fn entity_of_notification_key(namespace: u32, key: ObjectKey) -> Option<(bool, EntityRef)> {
     if key.0 >> 37 != u64::from(namespace) {
         return None;
     }
@@ -132,7 +131,7 @@ pub(crate) fn entity_of_notification_key(
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling record (none in practice).
-pub(crate) fn adopt_namespace_owners(b: &mut Brep, namespace: u32, other: bool) -> Result<()> {
+pub fn adopt_namespace_owners(b: &mut Brep, namespace: u32, other: bool) -> Result<()> {
     use crate::topology::NamingScheme;
     let name = |e: EntityRef| -> Option<ObjectRef> {
         match b.naming() {
@@ -856,8 +855,11 @@ impl RegionLookup for Regions<'_> {
     }
 }
 
-impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
-    fn transform_brep(
+impl ManifoldKernelAdapter<'_> {
+    /// [`ManifoldIntersector::transform_brep`], or with `kept` the temporary scope's
+    /// [`ManifoldIntersector::shift_brep`]: the operand moved in its live kernel with the
+    /// adapter's notification records and the scope's attributes.
+    fn transform_operand(
         &mut self,
         kernels: &mut BooleanKernels<'_>,
         brep: &mut Brep,
@@ -866,6 +868,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         placement: &Axis2Placement,
         scale: Option<Vec3>,
         scale_tolerance: bool,
+        kept: Option<&mut crate::topology::edgeuse::p3::TemporaryMove>,
     ) -> Result<()> {
         let keys = self.keys;
         let key_of = |e| keys.object(other, e);
@@ -882,15 +885,71 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                 context: Some(context),
                 key_of: &key_of,
             };
-            crate::topology::brep::p5::transform_with_notifications(
-                k,
-                scope.body,
-                placement,
-                scale,
-                scale_tolerance,
-                Some(&mut env),
-            )
+            match kept {
+                Some(kept) => crate::topology::brep::p5::transform_temporarily(
+                    k,
+                    scope.body,
+                    placement,
+                    scale,
+                    scale_tolerance,
+                    Some(&mut env),
+                    kept,
+                ),
+                None => crate::topology::brep::p5::transform_with_notifications(
+                    k,
+                    scope.body,
+                    placement,
+                    scale,
+                    scale_tolerance,
+                    Some(&mut env),
+                ),
+            }
         })?
+    }
+}
+
+impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
+    fn transform_brep(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        brep: &mut Brep,
+        other: bool,
+        attributes: &mut AttributeStore,
+        placement: &Axis2Placement,
+        scale: Option<Vec3>,
+        scale_tolerance: bool,
+    ) -> Result<()> {
+        self.transform_operand(
+            kernels,
+            brep,
+            other,
+            attributes,
+            placement,
+            scale,
+            scale_tolerance,
+            None,
+        )
+    }
+
+    fn shift_brep(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        brep: &mut Brep,
+        other: bool,
+        attributes: &mut AttributeStore,
+        placement: &Axis2Placement,
+        kept: &mut crate::topology::edgeuse::p3::TemporaryMove,
+    ) -> Result<()> {
+        self.transform_operand(
+            kernels,
+            brep,
+            other,
+            attributes,
+            placement,
+            None,
+            true,
+            Some(kept),
+        )
     }
 
     fn intersect_insert_relate(

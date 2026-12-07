@@ -2491,6 +2491,8 @@ fn build(
             }
         }
     }
+    // Where every curve of a loft ends at one point, that point ([`Network::meet`]).
+    let mut meet: [Option<Vec3>; 2] = [None, None];
     if nv == 0 {
         // A loft passes through the curves in turn, so along each end it runs through their ends
         // in turn. Two neighbours that meet at an end (cross there, within the crossing
@@ -2498,20 +2500,17 @@ fn build(
         // has to move on, and a smooth path through a point it stands still at overshoots back
         // past it: the surface folds out past its curves. Curves that meet end to end are the
         // sides of a patch, not sections across it.
-        for e in [0.0, 1.0] {
+        for (slot, e) in meet.iter_mut().zip([0.0, 1.0]) {
             let ends: Vec<Vec3> = us.iter_mut().map(|t| t.point(e)).collect::<Step<_>>()?;
-            let Some(&first) = ends.first() else {
+            if let Some(first) = common_end(&ends, tol.cross)? {
+                // the side of a three-sided patch: the first curve's end stands for it
+                if ends.len() >= 2 {
+                    *slot = Some(first);
+                }
                 continue;
-            };
+            }
             let meet =
                 |a: Vec3, b: Vec3| -> Step<bool> { Ok(point_distance(a, b)?.value <= tol.cross) };
-            let mut all_meet = true;
-            for p in &ends {
-                all_meet &= meet(*p, first)?;
-            }
-            if all_meet {
-                continue;
-            }
             for (i, w) in ends.windows(2).enumerate() {
                 if let [a, b] = w {
                     if meet(*a, *b)? {
@@ -2592,6 +2591,19 @@ fn build(
         }
         vec![0.0]
     };
+    // Likewise with curves both ways, where every u-curve ends at one point and no v-curve
+    // crosses them there: two curves that meet at one end and a curve across their other ends
+    // (solidcraft#17053). The side there is that point, as in a loft. Only one v-curve leaves
+    // an end uncrossed: two or more cross at both ends, and one crossing at an end is placed
+    // at it exactly ([`network_params`]).
+    if nu >= 2 && nv >= 1 && points(&us) == 0 && points(&vs) == 0 {
+        for (slot, e) in meet.iter_mut().zip([0.0, 1.0]) {
+            if !ubar.contains(&e) {
+                let ends: Vec<Vec3> = us.iter_mut().map(|t| t.point(e)).collect::<Step<_>>()?;
+                *slot = common_end(&ends, tol.cross)?;
+            }
+        }
+    }
 
     // A point is placed evenly: its crossings sit at the network parameters themselves.
     for (i, row) in x.iter_mut().enumerate() {
@@ -2615,6 +2627,7 @@ fn build(
         end_order,
         end_order_v,
         both,
+        meet,
     };
     let made = construct(k, &mut us, &mut vs, &network, tol)?;
     if made.checks.is_empty() {
@@ -2638,11 +2651,17 @@ struct Network {
     end_order: [usize; 2],
     end_order_v: [usize; 2],
     both: bool,
+    /// In a loft of curves in one direction, the point every curve ends at (within the
+    /// crossing tolerance, as [`build`] finds them to meet), at their start and at their end:
+    /// the collapsed side of a three-sided patch, the first curve's end standing for it.
+    /// With curves in both directions, the same where every u-curve ends at one point and no
+    /// v-curve crosses them there. `None` where the curves' ends are apart.
+    meet: [Option<Vec3>; 2],
 }
 
 /// The surface [`construct`] makes, before the fold check: its spaces and net, and the
 /// conditioned ends whose strength is above 1.
-struct Made {
+pub struct Made {
     su: Space,
     sv: Space,
     net: Vec<Vec<Vec3>>,
@@ -2695,6 +2714,7 @@ fn construct<'a>(
         end_order,
         end_order_v,
         both,
+        meet,
     } = network;
     let (nu, nv, size, end_order, end_order_v, both) =
         (*nu, *nv, *size, *end_order, *end_order_v, *both);
@@ -2962,7 +2982,18 @@ fn construct<'a>(
     let v_op_space = across_v.space().clone();
     let Some(across_u) = across_u else {
         // Curves in one direction only: the skinned surface.
-        let pu = skinned(&across_v, &u_ctrl, &der_index, &[None, None], nu_ctrl)?;
+        let mut pu = skinned(&across_v, &u_ctrl, &der_index, &[None, None], nu_ctrl)?;
+        // Where every curve ends at one point the patch has three sides, and the side there
+        // is that point: stored once, in every row. Each curve is fitted from its own end,
+        // and two curves that end in one point, computed apart, end a rounding apart (one
+        // sketch point read through two sketch planes: 9e-13 on a body 7000 long,
+        // solidcraft#24714). Left so, the net has a fourth side of that length whose
+        // direction is the rounding's: the surface turns through an angle along it, its
+        // normal there is not the patch's, and no offset of the face is regular, while the
+        // face over it has one vertex there. The curves' ends are within the crossing
+        // tolerance of the point, as `build` found them to meet; what the surface leaves
+        // each curve by is for the caller's bound of the curve from the surface, as the fit's is.
+        collapse_sides(&mut pu, meet);
         return Ok(Made {
             su: u_space,
             sv: v_op_space,
@@ -3238,6 +3269,8 @@ fn construct<'a>(
             .collect();
         net.push(col);
     }
+    // A side where every u-curve ends at one point is that point, as in a loft above.
+    collapse_sides(&mut net, meet);
     if !both {
         return Ok(Made {
             su: u_space,
@@ -3348,12 +3381,43 @@ fn construct<'a>(
             *p += *w;
         }
     }
+    collapse_sides(&mut net, meet);
     Ok(Made {
         su: fu,
         sv: fv,
         net,
         checks: folds,
     })
+}
+
+/// The point the curves' `ends` (at one end of each) meet at, within `tol` of the first one:
+/// the side there of a three-sided patch ([`Network::meet`]); none if one ends apart.
+fn common_end(ends: &[Vec3], tol: f64) -> Step<Option<Vec3>> {
+    let Some(&first) = ends.first() else {
+        return Ok(None);
+    };
+    let mut all_meet = true;
+    for p in ends {
+        all_meet &= point_distance(*p, first)?.value <= tol;
+    }
+    Ok(all_meet.then_some(first))
+}
+
+/// The first and last columns of `net` (along u) each made the one point `meet` gives for
+/// that end, where it gives one ([`Network::meet`]).
+fn collapse_sides(net: &mut [Vec<Vec3>], meet: &[Option<Vec3>; 2]) {
+    for (end, point) in meet.iter().enumerate() {
+        let column = if end == 0 {
+            net.first_mut()
+        } else {
+            net.last_mut()
+        };
+        if let (Some(point), Some(column)) = (point, column) {
+            for c in column.iter_mut() {
+                *c = *point;
+            }
+        }
+    }
 }
 
 /// `P_u`: across v, column by column of the `count` u-direction control points. A field's data
@@ -4771,9 +4835,10 @@ fn sorted_breaks(mut b: Vec<f64>) -> Vec<f64> {
 /// The network parameters of the crossings along one direction: `rows[i][j]` is where curve `j`
 /// of the other direction crosses curve `i` (arc length). With two crossings or more each curve
 /// runs from its first to its last crossing; the parameters are the relative positions,
-/// averaged over the curves. With one, it is its mean position along the whole curves; one
-/// crossing curve at the start of some curves and the end of others (`across`, the curves of the
-/// other direction, names it) can't line them up, and is refused.
+/// averaged over the curves. With one, it is its mean position along the whole curves, or the
+/// end itself where it crosses each curve at that end (to rounding); one crossing curve at the
+/// start of some curves and the end of others (`across`, the curves of the other direction,
+/// names it) can't line them up, and is refused.
 fn network_params(rows: &[Vec<f64>], count: usize, across: &[CurveId]) -> Step<Vec<f64>> {
     let n = rows.len().max(1) as f64;
     match count {
@@ -4793,6 +4858,16 @@ fn network_params(rows: &[Vec<f64>], count: usize, across: &[CurveId]) -> Step<V
                     .copied()
                     .ok_or_else(|| internal("a crossing without its curve"))?;
                 return refuse(NetworkSurfaceRefusal::CrossOppositeEnds { curve });
+            }
+            // Crossings at an end to rounding are at that end: their mean a hair inside it
+            // would be a knot that close to the surface's edge (solidcraft#17053).
+            if all_at_ends {
+                let end = if firsts.iter().all(|x| *x < 0.5) {
+                    0.0
+                } else {
+                    1.0
+                };
+                return Ok(vec![end]);
             }
             Ok(vec![firsts.iter().sum::<f64>() / n])
         }
@@ -5266,6 +5341,202 @@ mod tests {
                 "{p:?} not on the surface"
             );
         }
+    }
+
+    /// Two straight lines one way that end in one point, `(0, -30, 0)`, the second's end
+    /// computed apart and stored one unit in the last place of 140 (2.8e-14) away in every
+    /// coordinate (`x` and `z` are 0 there): the sides of a flat triangle with corners
+    /// `(-90, -80, 140)` and `(90, -80, 140)`. The loft has three sides, and the side where
+    /// the lines meet is the first line's end, stored once: every control point of that side
+    /// of the net is that point bit for bit, so the net has a pole there and not a side
+    /// 2.8e-14 long pointing where the rounding left it. The far side still runs between the
+    /// lines' own starts, and the surface is the triangle's plane, whose offset is a plane at
+    /// any distance (`det(I - d W) = 1`): certified regular (solidcraft#24714: stored twice,
+    /// the corner made the offset "not proved regular").
+    #[test]
+    fn curves_one_way_that_end_in_one_point_loft_to_a_side_that_is_that_point() {
+        use crate::offset::construction::sheets::{certify_regular, Regularity};
+        let (a, b, top) = (
+            v(-90.0, -80.0, 140.0),
+            v(90.0, -80.0, 140.0),
+            v(0.0, -30.0, 0.0),
+        );
+        let e = 140.0_f64.next_up() - 140.0;
+        let apart = v(e, -30.0 - e, e);
+        assert!(top.distance(apart) > 0.0 && top.distance(apart) < 1.0e-13);
+        let s = built(vec![line(a, top), line(b, apart)], vec![]);
+        let (n, m) = (s.n(), s.m());
+        let at = |i: usize, j: usize| {
+            let c = s.cpt(i, j).unwrap();
+            (c.x, c.y, c.z)
+        };
+        // the net's four sides, as their control points
+        let sides: [Vec<(f64, f64, f64)>; 4] = [
+            (0..=m).map(|j| at(0, j)).collect(),
+            (0..=m).map(|j| at(n, j)).collect(),
+            (0..=n).map(|i| at(i, 0)).collect(),
+            (0..=n).map(|i| at(i, m)).collect(),
+        ];
+        let one_point = |side: &Vec<(f64, f64, f64)>| side.iter().all(|p| *p == (0.0, -30.0, 0.0));
+        assert_eq!(
+            sides.iter().filter(|side| one_point(side)).count(),
+            1,
+            "{sides:?}"
+        );
+        // the side across runs from one line's start to the other's
+        let corners: Vec<Vec3> = [(0, 0), (n, 0), (0, m), (n, m)]
+            .iter()
+            .map(|&(i, j)| {
+                let (x, y, z) = at(i, j);
+                v(x, y, z)
+            })
+            .collect();
+        for p in [a, b] {
+            assert!(
+                corners.iter().any(|q| q.distance(p) < TOL.fit),
+                "{p:?} is no corner of the net: {corners:?}"
+            );
+        }
+        let k = Kernel::default();
+        for d in [-12.0, 12.0, -1.0, 1.0] {
+            assert_eq!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular,
+                "d={d}"
+            );
+        }
+    }
+
+    /// solidcraft#17053: two u-curves that meet at one end (a quarter arc and a line rising
+    /// from its end) and one v-curve across their other ends. Where the v-curve ends on the arc
+    /// only to rounding, a hair inside its start (the end of a line in a sketch on a tilted
+    /// plane), it crosses the arc at its end all the same: the patch builds and passes through
+    /// that corner, as it does where the v-curve ends exactly at the arc's start or a hair
+    /// outside it. Before, the hair inside became a knot that far from the surface's edge and
+    /// the build failed (status 1001, or "knots must not decrease"). The side where the arc and
+    /// the line meet is that point, stored once: computed from each curve's end it was a side a
+    /// rounding long whose control points zigzag, a net that doubles back on itself (SMLib's
+    /// test #5), so that Stitch refused the face.
+    #[test]
+    fn one_cross_curve_ending_on_a_curve_to_rounding_crosses_it_at_its_end() {
+        use crate::surface::surface::assert_valid::fails_net_fold_test;
+        use crate::surface::surface::Surface as Whole;
+        let r = 1500.0;
+        let arc = move |t: f64| {
+            let a = std::f64::consts::FRAC_PI_2 * (1.0 + t);
+            v(r * det::cos(a), r * det::sin(a), 0.0)
+        };
+        let (corner, top) = (v(-r, 0.0, 0.0), v(-3000.0, 1500.0, 5000.0));
+        for dx in [0.0, 1e-9, -1e-12, -1e-9, -1e-6] {
+            let end = v(dx, r, 0.0);
+            let s = network_surface(
+                &Kernel::default(),
+                vec![curve(arc), line(corner, top)],
+                vec![line(top, end)],
+                TOL,
+            )
+            .unwrap_or_else(|e| panic!("dx {dx}: {e:?}"))
+            .unwrap_or_else(|e| panic!("dx {dx}: {e:?}"));
+            assert!(
+                !fails_net_fold_test(&Kernel::default(), &Whole::from(s.clone())).unwrap(),
+                "dx {dx}: the net doubles back"
+            );
+            let s = s.nurb.as_ref().unwrap();
+            let (n, m) = (s.n(), s.m());
+            let at = |i: usize, j: usize| {
+                let c = s.cpt(i, j).unwrap();
+                v(c.x, c.y, c.z)
+            };
+            let sides: [Vec<Vec3>; 4] = [
+                (0..=m).map(|j| at(0, j)).collect(),
+                (0..=m).map(|j| at(n, j)).collect(),
+                (0..=n).map(|i| at(i, 0)).collect(),
+                (0..=n).map(|i| at(i, m)).collect(),
+            ];
+            let one_point = |side: &Vec<Vec3>| {
+                side.iter().all(|p| *p == side[0]) && side[0].distance(corner) < 1e-9
+            };
+            assert_eq!(
+                sides.iter().filter(|side| one_point(side)).count(),
+                1,
+                "dx {dx}: {sides:?}"
+            );
+            let (du, dv) = domain(s);
+            let corners = [
+                eval(s, du[0], dv[0]),
+                eval(s, du[1], dv[0]),
+                eval(s, du[0], dv[1]),
+                eval(s, du[1], dv[1]),
+            ];
+            for p in [v(0.0, r, 0.0), top] {
+                assert!(
+                    corners.iter().any(|q| q.distance(p) < TOL.fit),
+                    "dx {dx}: {p:?} is no corner: {corners:?}"
+                );
+            }
+        }
+        // Curves that end apart (by more than the crossing tolerance) keep the side between
+        // their ends: no side of the net is one point.
+        let lifted = v(-r, 0.0, 0.5);
+        let s = built(
+            vec![curve(arc), line(lifted, top)],
+            vec![line(top, v(0.0, r, 0.0))],
+        );
+        let (n, m) = (s.n(), s.m());
+        let at = |i: usize, j: usize| {
+            let c = s.cpt(i, j).unwrap();
+            v(c.x, c.y, c.z)
+        };
+        for side in [
+            (0..=m).map(|j| at(0, j)).collect::<Vec<_>>(),
+            (0..=m).map(|j| at(n, j)).collect(),
+            (0..=n).map(|i| at(i, 0)).collect(),
+            (0..=n).map(|i| at(i, m)).collect(),
+        ] {
+            assert!(side.iter().any(|p| *p != side[0]), "{side:?}");
+        }
+        // A v-curve ending well along the arc still crosses one curve at its end and the other
+        // partway: refused, as before.
+        let along = arc(0.3);
+        assert_eq!(
+            refused(vec![curve(arc), line(corner, top)], vec![line(top, along)]),
+            NetworkSurfaceRefusal::CrossEndAndPartway
+        );
+    }
+
+    /// solidcraft#17053: two radii of a quarter disc that meet at its centre, and the arc across
+    /// their other ends as the one v-curve, fill the quarter disc: flat, inside it, with its
+    /// area. The side at the centre is that point; built from both radii's ends, the arc's sag
+    /// carried along the patch to it and the patch came out 1.5 % short of the disc.
+    #[test]
+    fn one_curved_cross_curve_over_two_curves_that_meet_fills_the_patch() {
+        let r = 10.0;
+        let arc = move |t: f64| {
+            v(
+                r * det::cos(std::f64::consts::FRAC_PI_2 * t),
+                r * det::sin(std::f64::consts::FRAC_PI_2 * t),
+                0.0,
+            )
+        };
+        let s = built(
+            vec![
+                line(Vec3::ZERO, v(r, 0.0, 0.0)),
+                line(Vec3::ZERO, v(0.0, r, 0.0)),
+            ],
+            vec![curve(arc)],
+        );
+        for q in grid(&s, 20) {
+            assert!(
+                q.z.abs() < 1e-9 && q.length() <= r + 1e-4,
+                "{q:?} off the quarter disc"
+            );
+        }
+        let quarter = area(&s, 200);
+        let want = std::f64::consts::PI * r * r / 4.0;
+        assert!(
+            (quarter - want).abs() < 1e-3 * want,
+            "quarter disc area {quarter} vs {want}"
+        );
     }
 
     /// A 3 × 3 network: the Gordon surface passes through all six curves (within the fit

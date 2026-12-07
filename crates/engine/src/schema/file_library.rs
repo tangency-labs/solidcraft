@@ -104,7 +104,9 @@ pub struct FileTransferResult {
     /// move the original name is gone.
     pub destination: String,
     /// Set when the check for link cycles reached its limit before it finished: the file is
-    /// filed, and no cycle was found in the links checked.
+    /// filed, and no cycle was found in the links checked. A move also names here each saved
+    /// design, in the moved file's old folder or the folder above it, whose component link to
+    /// the file is now missing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

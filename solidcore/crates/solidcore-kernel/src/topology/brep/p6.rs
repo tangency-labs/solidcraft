@@ -332,32 +332,37 @@ pub struct FaceTopologyAttempt {
 
 /// The single canonical location of a face-construction input surface.
 #[derive(Debug)]
-pub(crate) enum FaceSurfaceLocation {
+pub enum FaceSurfaceLocation {
+    /// The caller still owns the surface.
     Owned(Box<Surface>),
+    /// The surface is installed on this face.
     Installed(FaceId),
 }
 
 /// Retains the actual input surface or its actual installed face on every return.
 /// Unlike the legacy value API, the caller can recover ownership after failure.
 #[derive(Debug)]
-pub(crate) struct FaceSurfaceTransfer {
+pub struct FaceSurfaceTransfer {
     owned: Option<Surface>,
     installed_face: Option<FaceId>,
 }
 
 impl FaceSurfaceTransfer {
-    pub(crate) const fn new(surface: Surface) -> Self {
+    /// A transfer that owns `surface`.
+    pub const fn new(surface: Surface) -> Self {
         Self {
             owned: Some(surface),
             installed_face: None,
         }
     }
 
-    pub(crate) const fn installed_face(&self) -> Option<FaceId> {
+    /// The face the surface is installed on, once it is.
+    pub const fn installed_face(&self) -> Option<FaceId> {
         self.installed_face
     }
 
-    pub(crate) fn into_location(self) -> Result<FaceSurfaceLocation> {
+    /// Where the surface is now.
+    pub fn into_location(self) -> Result<FaceSurfaceLocation> {
         match (self.owned, self.installed_face) {
             (Some(surface), None) => Ok(FaceSurfaceLocation::Owned(Box::new(surface))),
             (None, Some(face)) => Ok(FaceSurfaceLocation::Installed(face)),
@@ -657,7 +662,7 @@ pub(crate) fn make_face_topology_attempt_with_state(
         options,
     );
     if let Err(error) = &attempt.status {
-        if error.upstream_status().is_none() {
+        if !error.is_failed_routine() {
             return Err(error.clone());
         }
     }
@@ -1318,7 +1323,7 @@ fn find_sector(
             )?;
         }
         // the status is ignored
-        Err(e) if e.upstream_status().is_some() => {}
+        Err(e) if e.is_failed_routine() => {}
         Err(error) => return Err(error),
     }
 
@@ -1483,7 +1488,7 @@ fn finish_split_attempt(
 ) -> Result<RegionSplitAttempt> {
     match status {
         Ok(()) => Ok(attempt),
-        Err(error) if error.upstream_status().is_some() => {
+        Err(error) if error.is_failed_routine() => {
             attempt.status = Err(error);
             Ok(attempt)
         }

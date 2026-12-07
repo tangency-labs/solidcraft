@@ -2315,7 +2315,7 @@ fn surface_global_point_solve(
 /// # Errors
 ///
 /// Those of the cache lookup and the classification's [`SolidError::Unported`].
-pub(crate) fn live_face_fast_drop_test(
+pub fn live_face_fast_drop_test(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
@@ -2390,7 +2390,7 @@ fn live_surface_global_point_solve(
 ///
 /// Those of the point solve, the cache lookup and the classification.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn live_owned_surface_global_point_solve(
+pub fn live_owned_surface_global_point_solve(
     k: &Kernel,
     surface: &Surface,
     b: &mut Brep,

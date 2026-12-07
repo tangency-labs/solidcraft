@@ -1,3 +1,4 @@
+pub(crate) use super::test_support::{round_blend, round_blend_with};
 use super::*;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector2d::Vec2;
@@ -315,6 +316,223 @@ fn a_weight_reaching_zero_is_refused_naming_the_distance_that_works() {
         panic!()
     };
     assert!(b.gw_nurb().unwrap().rows().flatten().all(|c| c.w > 0.0));
+}
+
+/// An ellipse of semi-axes 10 (along x) and `ry` about the z axis moved `shift` along x,
+/// turning `turn` degrees of its parameter from the x axis along u, in four rational quadratic
+/// spans (no analytic label), the `j`-th control point's weight times `lambda^j` (each span
+/// reparametrised, the same curve), extruded along z over `[0, 10]` in v.
+fn band_of(turn: f64, ry: f64, lambda: f64, shift: f64) -> Surface {
+    let half = (turn / 8.0).to_radians();
+    let w = det::cos(half);
+    let row = |j: i32, a: f64, r: f64, w: f64| {
+        let w = w * det::powi(lambda, j);
+        let (x, y) = (shift + r * det::cos(a), ry / 10.0 * r * det::sin(a));
+        vec![[w * x, w * y, 0.0, w], [w * x, w * y, 10.0 * w, w]]
+    };
+    let rows: Vec<_> = (0..9)
+        .map(|j| {
+            let a = f64::from(j) * half;
+            if j % 2 == 0 {
+                row(j, a, 10.0, 1.0)
+            } else {
+                row(j, a, 10.0 / w, w)
+            }
+        })
+        .collect();
+    spline(
+        &rows,
+        2,
+        1,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    )
+}
+
+/// A circle of radius 10 about z turning `turn` degrees ([`band_of`]).
+fn band(turn: f64) -> Surface {
+    band_of(turn, 10.0, 1.0, 0.0)
+}
+
+/// The distance an over-a-turn refusal of `distance` Natural past `side` names; that distance
+/// builds and meets itself.
+fn turn_named(s: &Surface, side: BoxSide, distance: f64) -> Option<f64> {
+    let err = s
+        .extended_by_distance(&k(), &dom(s), side, Continuity::Natural, distance)
+        .unwrap_err();
+    let SolidError::ExtendRefused {
+        refusal: ExtendRefusal::OverATurn,
+        distance: named,
+        ..
+    } = err
+    else {
+        panic!("{side:?}: {err:?}");
+    };
+    if let Some(named) = named {
+        let e = s
+            .extended_by_distance(&k(), &dom(s), side, Continuity::Natural, named)
+            .unwrap()
+            .expect("extended");
+        meets(&e, named);
+    }
+    named
+}
+
+/// A band of a circle turning 350 degrees, continued Natural past either end, stays on its
+/// circle up to the 10 degrees it leaves open and is refused past them as over a full turn,
+/// naming that arc (10 of radius 10), which builds (tangency-labs/solidcore#3481: it ran on
+/// over its own start). One turning 90 degrees has a reach its circle never closes on.
+#[test]
+fn natural_past_a_full_turn_of_a_circle_band_is_refused_naming_the_arc_to_it() {
+    let s = band(350.0);
+    let room = 10.0 * 10f64.to_radians();
+    for side in [BoxSide::UMax, BoxSide::UMin] {
+        let e = s
+            .extended_by_distance(&k(), &dom(&s), side, Continuity::Natural, 1.0)
+            .unwrap()
+            .expect("extended");
+        meets(&e, 1.0);
+        let named = turn_named(&s, side, 3.0).unwrap();
+        assert!(
+            (named - room).abs() <= 1e-9 * room,
+            "{side:?}: {named} vs {room}"
+        );
+    }
+    let s = band(90.0);
+    let e = s
+        .extended_by_distance(&k(), &dom(&s), BoxSide::UMax, Continuity::Natural, 20.0)
+        .unwrap()
+        .expect("extended");
+    meets(&e, 20.0);
+}
+
+/// The turn on other rows of a closing ellipse: an ellipse's own (10 degrees of its parameter
+/// left, measured on it), a band 2 m from the origin (its rounding bounds grow with that only
+/// linearly), and a last span whose end weights differ, which carries its continuation past
+/// the half turn opposite its middle (200 degrees turned, 160 left: 27.9 of radius 10). A band
+/// already a full turn is refused at once, naming nothing.
+#[test]
+fn natural_on_a_closing_ellipse_band_is_refused_at_its_turn_wherever_it_lies() {
+    // the ellipse (10 cos t, 5 sin t) from t = -10 degrees to 0, by Simpson's rule
+    let speed = |t: f64| det::hypot(10.0 * det::sin(t), 5.0 * det::cos(t));
+    let (n, a) = (2000, -10f64.to_radians());
+    let arc: f64 = (0..=n)
+        .map(|i| {
+            let f = speed(a - a * f64::from(i) / f64::from(n));
+            let m = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            m * f
+        })
+        .sum::<f64>()
+        * (-a / f64::from(n) / 3.0);
+    let named = turn_named(&band_of(350.0, 5.0, 1.0, 0.0), BoxSide::UMax, 3.0).unwrap();
+    assert!((named - arc).abs() <= 1e-7 * arc, "{named} vs {arc}");
+    let room = 10.0 * 10f64.to_radians();
+    let named = turn_named(&band_of(350.0, 10.0, 1.0, 2000.0), BoxSide::UMax, 3.0).unwrap();
+    assert!((named - room).abs() <= 1e-6 * room, "{named} vs {room}");
+    let room = 10.0 * 160f64.to_radians();
+    // the named distance is its measured enclosure's lower bound: within its rounding part,
+    // at most 1e-6 of it, of the arc (the extension here is long, its enclosure wider)
+    let named = turn_named(&band_of(200.0, 10.0, 0.5, 0.0), BoxSide::UMax, 40.0).unwrap();
+    assert!((named - room).abs() <= 1e-6 * room, "{named} vs {room}");
+    assert_eq!(turn_named(&band(360.0), BoxSide::UMax, 1.0), None);
+}
+
+/// A row whose first span is an arc of another circle (centre (-0.5, 0), from radius 9.53 to
+/// the band's circle at 87.5 degrees), its other three spans on the band's circle, only meets
+/// that circle there: it is not a full turn of it, and 3 past its end at 350 degrees (to 7.2
+/// degrees, outside the first span) builds.
+#[test]
+fn a_row_that_only_meets_its_last_spans_circle_is_not_a_turn_of_it() {
+    let q = 87.5_f64.to_radians();
+    let (o, j) = ([-0.5, 0.0], [10.0 * det::cos(q), 10.0 * det::sin(q)]);
+    let r1 = det::hypot(j[0] - o[0], j[1] - o[1]);
+    let b = det::atan2(j[1] - o[1], j[0] - o[0]);
+    let row = |p: [f64; 2], w: f64| {
+        vec![
+            [w * p[0], w * p[1], 0.0, w],
+            [w * p[0], w * p[1], 10.0 * w, w],
+        ]
+    };
+    let mut rows = vec![
+        row([o[0] + r1, 0.0], 1.0),
+        row(
+            [
+                o[0] + r1 / det::cos(0.5 * b) * det::cos(0.5 * b),
+                r1 / det::cos(0.5 * b) * det::sin(0.5 * b),
+            ],
+            det::cos(0.5 * b),
+        ),
+        row(j, 1.0),
+    ];
+    let half = 0.5 * q;
+    for i in 1..4 {
+        let m = f64::from(2 * i + 1) * half;
+        rows.push(row(
+            [
+                10.0 / det::cos(half) * det::cos(m),
+                10.0 / det::cos(half) * det::sin(m),
+            ],
+            det::cos(half),
+        ));
+        rows.push(row(
+            [10.0 * det::cos(m + half), 10.0 * det::sin(m + half)],
+            1.0,
+        ));
+    }
+    let s = spline(
+        &rows,
+        2,
+        1,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    );
+    let e = s
+        .extended_by_distance(&k(), &dom(&s), BoxSide::UMax, Continuity::Natural, 3.0)
+        .unwrap()
+        .expect("extended");
+    meets(&e, 3.0);
+}
+
+/// Extended on every side, the 350 degree band's sides round its circle each turn on a quarter
+/// of the 10 degrees it leaves open, as an analytic's round its axis, and say so; its straight
+/// sides are extended as asked. Asked less than that quarter, a side is extended as asked.
+#[test]
+fn every_side_of_a_circle_band_turns_on_a_quarter_of_its_open_turn() {
+    let s = band(350.0);
+    let e = s
+        .extended_sides(&k(), &BoxSide::ALL, Continuity::Natural, 3.0)
+        .unwrap();
+    let quarter = 0.25 * 10.0 * 10f64.to_radians();
+    for (side, done) in BoxSide::ALL.into_iter().zip(e.sides) {
+        match done {
+            SideExtension::UpToLimit(a) if side.is_u() => {
+                let mid = a.enclosure.mid();
+                assert!((mid - quarter).abs() <= 1e-9 * quarter, "{side:?}: {a:?}");
+            }
+            SideExtension::Extended(a) if !side.is_u() => {
+                assert!(
+                    (a.enclosure.mid() - 3.0).abs() <= 1e-9 * 3.0,
+                    "{side:?}: {a:?}"
+                );
+            }
+            other => panic!("{side:?}: {other:?}"),
+        }
+    }
+    let e = s
+        .extended_sides(&k(), &[BoxSide::UMax], Continuity::Natural, 0.3)
+        .unwrap();
+    let SideExtension::Extended(a) = e.sides[1] else {
+        panic!("{:?}", e.sides);
+    };
+    assert!((a.enclosure.mid() - 0.3).abs() <= 1e-9 * 0.3, "{a:?}");
 }
 
 #[test]
@@ -1421,70 +1639,6 @@ fn the_ruled_product_form_past_the_largest_degree_keeps_the_rows_refusal() {
     meets(&e, named);
 }
 
-/// A ball of radius 2 between the planes y = 0 (side -1) and z = 0 (side +1) along the
-/// leader (0, 2, 2) -> (10, 2, 2), of order `order`, on a toy net (a unit square, bound
-/// 1e-3); with `certified`, on its own net and bound ([`net_of_definition`]). The planes
-/// run to x = 20, so the feet have room along.
-pub(crate) fn round_blend(order: u32, certified: bool) -> (Kernel, ProceduralBlend) {
-    round_blend_with(order, certified, 0.5)
-}
-
-/// [`round_blend`] with the G^n section's thumbweight rule `thumbweight`.
-fn round_blend_with(order: u32, certified: bool, thumbweight: f64) -> (Kernel, ProceduralBlend) {
-    use crate::blend::fillet_section::recertify::net_of_definition;
-    use crate::blend::fillet_section::section::GnSectionFsg;
-    use crate::geom::vector3d::Point3;
-    use crate::nurbs::b_spline_curve::BSplineCurve;
-    use crate::surface::procedural_blend::BlendDefinitionInput;
-    let kk = k();
-    let (l, r) = (10.0, 2.0);
-    let bilinear =
-        |p: [Point3; 4]| BSplineSurface::create_bilinear_surface(p[0], p[1], p[2], p[3]).unwrap();
-    let o = Point3::new(0.0, 0.0, 0.0);
-    let a = Surface::from(bilinear([
-        o,
-        Point3::new(2.0 * l, 0.0, 0.0),
-        Point3::new(0.0, 0.0, l),
-        Point3::new(2.0 * l, 0.0, l),
-    ]));
-    let b = Surface::from(bilinear([
-        o,
-        Point3::new(2.0 * l, 0.0, 0.0),
-        Point3::new(0.0, l, 0.0),
-        Point3::new(2.0 * l, l, 0.0),
-    ]));
-    let toy = bilinear([
-        o,
-        Point3::new(1.0, 0.0, 0.0),
-        Point3::new(0.0, 1.0, 0.0),
-        Point3::new(1.0, 1.0, 0.0),
-    ]);
-    let line = |a: Point3, b: Point3| BSplineCurve::create_line_segment(3, a, b).unwrap();
-    let leader = line(Point3::new(0.0, r, r), Point3::new(l, r, r));
-    let seed = line(Point3::new(0.0, r / l, 0.0), Point3::new(0.5, r / l, 0.0));
-    let input = BlendDefinitionInput {
-        supports: [&a, &b],
-        sides: [-1.0, 1.0],
-        offsets: [r, r],
-        law: None,
-        order,
-        thumbweight: if order >= 2 { thumbweight } else { 0.0 },
-        leader: &leader,
-        seeds: [&seed, &seed],
-        bound: 1e-3,
-        chamfer: None,
-    };
-    let valid = |n: u32, w: f64| GnSectionFsg::is_valid(n as usize, w);
-    let pb = ProceduralBlend::create(&kk, &toy, &input, valid).unwrap();
-    if !certified {
-        return (kk, pb);
-    }
-    let (net, bound) = net_of_definition(&kk, &pb, 1e-12).unwrap();
-    let input = BlendDefinitionInput { bound, ..input };
-    let pb = ProceduralBlend::create(&kk, &net, &input, valid).unwrap();
-    (kk, pb)
-}
-
 #[test]
 fn a_round_continues_on_its_ball_past_a_foot_with_its_bound_grown_in_closed_form() {
     let (kk, pb) = round_blend(1, true);
@@ -1807,69 +1961,6 @@ fn a_round_along_past_its_supports_is_refused_naming_a_distance_that_works() {
         .unwrap()
         .expect("extended");
     meets(&e, named);
-}
-
-/// The octant ball patch of radius 2 about `(1, -2, 0.5)`, its pole on +x.
-fn octant_ball() -> (Surface, Vec3, f64) {
-    let (c, r) = (Vec3::new(1.0, -2.0, 0.5), 2.0);
-    let dirs = [Vec3::X, Vec3::Y, Vec3::Z];
-    let (net, _, _) =
-        crate::blend::blend_corner::ball::ball_triangle_patch(c, r, &dirs, 0, false).unwrap();
-    let patch = crate::surface::ball_patch::BallPatch::create(&net, c, r).unwrap();
-    (Surface::from(patch), c, r)
-}
-
-#[test]
-fn a_ball_patch_extends_its_own_net_on_its_sphere_up_to_its_caps() {
-    use crate::surface::implicit::{lies_on, Implicit};
-    let kk = k();
-    let (s, c, r) = octant_ball();
-    let SurfaceKind::BallPatch(src) = s.kind() else {
-        panic!("not a ball patch");
-    };
-    let src_net = src.net().gw_nurb().unwrap().clone();
-    // a short ask is met on every side but the pole's; a long one stops at the caps: round
-    // the pole r times a quarter of the 270 degrees left open, away half the 90 degrees
-    // left from the third side to the antipode
-    for (d, round, away) in [(0.1, 0.1, 0.1), (100.0, r * 0.375 * PI, r * 0.25 * PI)] {
-        let e = s
-            .extended_sides(&kk, &BoxSide::ALL, Continuity::Ruled, d)
-            .unwrap();
-        let SurfaceKind::BallPatch(out) = e.surface.kind() else {
-            panic!("{d}: not a ball patch");
-        };
-        assert_eq!(e.sides[2], SideExtension::Collapsed, "{:?}", e.sides);
-        for (i, want) in [(0, round), (1, round), (3, away)] {
-            let a = match e.sides[i] {
-                SideExtension::Extended(a) if d < 1.0 => a,
-                SideExtension::UpToLimit(a) if d > 1.0 => a,
-                other => panic!("{d}: side {i}: {other:?}"),
-            };
-            assert!(
-                (a.enclosure.mid() - want).abs() <= 1e-9 * want,
-                "{d}: {i}: {a:?}"
-            );
-        }
-        // the source's net bit for bit, the whole result on the sphere
-        let out_net = out.net().gw_nurb().unwrap();
-        let kept = src_net.cpts().iter().flatten().all(|p| {
-            out_net
-                .cpts()
-                .iter()
-                .flatten()
-                .any(|q| p.x == q.x && p.y == q.y && p.z == q.z && p.w == q.w)
-        });
-        assert!(kept, "{d}: the source's net moved");
-        assert!(lies_on(
-            out.net(),
-            &Implicit::Sphere {
-                centre: c,
-                radius: r
-            }
-        )
-        .unwrap());
-        assert!((out.radius() - r).abs() == 0.0 && out.centre() == c);
-    }
 }
 
 /// A small plane far from the origin extended far, keeping its parameters: the end cap of a
@@ -2546,50 +2637,6 @@ fn a_cylinder_widens_by_small_distances_along_its_axis() {
             Ok(None) | Err(SolidError::ExtendRefused { .. }) => {}
             other => panic!("by {d:e}: {:?}", other.map(|e| e.map(|e| e.across))),
         }
-    }
-}
-
-/// A ball patch far from the origin keeps the same small-distance certificate as at the
-/// origin; the sphere centre is the local frame for its iso.
-#[test]
-fn a_far_ball_patch_extends_by_the_same_small_distance_as_at_the_origin() {
-    use crate::surface::implicit::{lies_on, Implicit};
-    let kk = k();
-    for o in [0.0, 1e3, 1e5] {
-        let c = Vec3::new(o, o, 0.0);
-        let r = 2.0;
-        let (net, _, _) = crate::blend::blend_corner::ball::ball_triangle_patch(
-            c,
-            r,
-            &[Vec3::X, Vec3::Y, Vec3::Z],
-            0,
-            false,
-        )
-        .unwrap();
-        let s = Surface::from(crate::surface::ball_patch::BallPatch::create(&net, c, r).unwrap());
-        let d = 1e-3;
-        let e = s
-            .extended_sides(&kk, &[BoxSide::UMin], Continuity::Natural, d)
-            .unwrap_or_else(|err| panic!("at {o:e} by {d:e}: {err:?}"));
-        let SideExtension::Extended(a) = e.sides[0] else {
-            panic!("at {o:e}: {:?}", e.sides);
-        };
-        assert!(exact(&a, e.extension, d), "at {o:e}: {a:?}");
-        assert!(
-            (a.enclosure.mid() - d).abs() <= 1e-12 * d,
-            "at {o:e}: {a:?}"
-        );
-        let SurfaceKind::BallPatch(out) = e.surface.kind() else {
-            panic!("not a ball patch");
-        };
-        assert!(lies_on(
-            out.net(),
-            &Implicit::Sphere {
-                centre: c,
-                radius: r
-            }
-        )
-        .unwrap());
     }
 }
 
