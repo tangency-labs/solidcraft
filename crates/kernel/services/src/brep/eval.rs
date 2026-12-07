@@ -10,12 +10,12 @@
 //! cannot be had (a vanishing weight, a Newton step that does not converge) is `None`.
 use super::normal_section::normal_section;
 use super::{Curve, Frame, Surface};
-use crate::bspline::MAX_SPLINE_DEGREE;
-use crate::prelude::*;
-use crate::tess::partials::{Partials, tabulate, trig_derivative};
-use crate::tess::uv::{self, Domain};
-use crate::tess::{EvalCurve, EvalSurface, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, from_kernel, from_kernel3, to_kernel};
+use crate::plan_glue::partials::{Partials, tabulate, trig_derivative};
+use crate::plan_glue::uv::{self, Domain};
+use crate::plan_glue::{EvalCurve, EvalSurface, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, from_kernel, from_kernel3, to_kernel};
 use cad_values::Vec3;
+use solidcore_record::brep::MAX_SPLINE_DEGREE;
+use solidcraft_math::prelude::*;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 /// Why a record's point could not be had: the record is malformed or out of bounds (`Invalid`),
@@ -243,7 +243,7 @@ impl SurfaceEval {
         let at_v = |k: usize| trig_derivative(v, k);
         let lift = |a: &Axes, i: usize, j: usize, x: Vec3| if i == 0 && j == 0 { a.o + x } else { x };
         match self {
-            SurfaceEval::Eval(e, _) => e.partials(u, v).map(crate::tess::partials::from_kernel),
+            SurfaceEval::Eval(e, _) => e.partials(u, v).map(crate::plan_glue::partials::from_kernel),
             SurfaceEval::Cylinder { axes: a, radius } => tabulate(|i, j| {
                 let height = match j {
                     0 if i == 0 => a.z * v,

@@ -1307,6 +1307,17 @@ fn flange_faces(after: &ModelState, sources: &[[solidcraft_engine::doc::SheetEdg
         .collect()
 }
 
+/// Whether a pattern places components again: its copies are placements, which only the placed
+/// world shows (#22942).
+fn places_components(command: &str, params: &Value) -> bool {
+    let (command, params) = match command {
+        "timeline.redefine" => (params.get("command").and_then(Value::as_str).unwrap_or_default(), params.get("params").unwrap_or(&Value::Null)),
+        _ => (command, params),
+    };
+    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path")
+        && ["components", "occurrences"].iter().any(|key| params.get(*key).and_then(Value::as_array).is_some_and(|list| !list.is_empty()))
+}
+
 /// Evaluate the commands on the scratch session and build the preview scene.
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
@@ -1332,7 +1343,7 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
         ) || matches!(
             if command == "timeline.redefine" { params.get("command").and_then(Value::as_str) } else { Some(command.as_str()) },
             Some("construct.plane.along_path" | "solid.transform_face")
-        )
+        ) || places_components(command, params)
     }) {
         let preview = s.preview_visible_world(cmds).map_err(|error| error.to_string())?;
         return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
