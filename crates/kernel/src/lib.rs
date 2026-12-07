@@ -28,6 +28,10 @@
 
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
+/// The application's error, kernel-api's, in every build: the stub build's refusals and caught
+/// panics are it too (solidcore's adapter re-exports the same type above).
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::error::{KernelError, Result};
 
 #[cfg(feature = "solidcore")]
 pub mod affine;
