@@ -1062,7 +1062,24 @@ impl Session {
     }
 
     pub fn occurrence_visible(&self, path: &[u64]) -> bool {
-        !self.visibility.hidden_occurrences.iter().any(|hidden| path.starts_with(hidden))
+        !self.visibility.hidden_occurrences.iter().any(|hidden| path.starts_with(hidden)) && !self.occurrence_folder_hidden(path)
+    }
+
+    /// Is any occurrence along `path` hidden by a `"components"` browser group (or an ancestor
+    /// group of it) in its parent placement's scope?
+    pub fn occurrence_folder_hidden(&self, path: &[u64]) -> bool {
+        if self.visibility.hidden_folders.is_empty() || !self.doc.browser_groups.iter().any(|g| g.folder == "components") {
+            return false;
+        }
+        for (depth, &occ_id) in path.iter().enumerate() {
+            let Some(parent_comp) = self.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.parent) else { continue };
+            let Some(parent_path) = path.get(..depth) else { continue };
+            let scope = Self::folder_scope(parent_path);
+            if self.item_folder_hidden(&scope, parent_comp, "components", &occ_id.to_string()) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn occurrence_hidden(&self, path: &[u64]) -> bool {
@@ -1235,7 +1252,7 @@ impl Session {
 
     /// Is the placement a sketch or construction feature is drawn at shown?
     pub fn feature_placement_visible(&self, id: u64) -> bool {
-        if self.visibility.hidden_occurrences.is_empty() {
+        if self.visibility.hidden_occurrences.is_empty() && self.visibility.hidden_folders.is_empty() {
             return true;
         }
         let component = self.doc.feature(id).map_or(0, |f| f.component);

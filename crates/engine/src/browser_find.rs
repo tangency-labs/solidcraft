@@ -297,8 +297,11 @@ impl Walk<'_> {
                 self.hit(Kind::Feature, &f.name, || (f.id.to_string(), Some(Sel::Feature { id: f.id })), path);
             }
         }
-        for g in
-            s.doc.browser_groups.iter().filter(|g| g.component == component && matches!(g.folder.as_str(), "bodies" | "sketches" | "construction"))
+        for g in s
+            .doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == component && matches!(g.folder.as_str(), "bodies" | "sketches" | "construction" | "components"))
         {
             self.hit(Kind::Group, &g.name, || (g.id.to_string(), None), path);
         }

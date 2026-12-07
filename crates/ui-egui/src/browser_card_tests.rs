@@ -3115,3 +3115,48 @@ fn a_body_named_with_a_sketchs_id_hides_from_its_own_eye() {
     assert_eq!(h.app.session.visibility.hidden_sketches, [sketch]);
     assert!(h.app.session.visibility.hidden_bodies.is_empty(), "the body is not what the sketch's eye hid");
 }
+
+/// #28059: component groups (`folder: "components"`) render in the Browser, accept dragged
+/// sibling placements, support right-click Group Selected & Isolate, and toggle visibility.
+#[test]
+fn component_groups_render_drag_hide_and_group_selected() {
+    let mut h = Harness::new();
+    let make = |h: &mut Harness, name: &str, x: f64| -> u64 {
+        let occ = h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": format!("{name}_Body")})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        occ
+    };
+    let a = make(&mut h, "BoltA", 0.0);
+    let b = make(&mut h, "BoltB", 20.0);
+    let c = make(&mut h, "Bracket", 40.0);
+    h.settle();
+
+    // Selecting two sibling placements offers Group Selected on their context menu.
+    h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [a]}, {"type": "occurrence", "path": [b]}]})).unwrap();
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Occurrence { path: vec![a] });
+    let group_sel = menu.iter().find(|i| i.id == "ui.groupSelected").expect("Group Selected on multi-selected placements");
+    assert_eq!(group_sel.params.as_ref().and_then(|p| p.get("folder")), Some(&json!("components")));
+    crate::context_menu::run_item(&mut h.app, group_sel, egui::Pos2::ZERO);
+    h.settle();
+
+    let gid = h.app.session.doc.browser_groups.iter().find(|g| g.folder == "components").expect("component group created").id;
+    assert!(handle_at(&format!("row:group:{gid}")).is_some(), "component group row is drawn in the Browser");
+
+    // Dragging sibling placement `c` onto the component group moves it inside.
+    let from = handle_at(&format!("row:occurrence:{c}")).unwrap();
+    let to = handle_at(&format!("row:group:{gid}")).unwrap();
+    assert_eq!(h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 12}))["ok"], true);
+    h.settle();
+    assert!(h.app.session.doc.browser_group(gid).unwrap().has_item(&c.to_string()), "dragged placement moved into component group");
+
+    // Context menu on the component group offers Isolate (on its placements) and Show/Hide.
+    let gmenu = crate::browser::group_items(&h.app, gid, "c0");
+    assert!(gmenu.iter().any(|i| i.id == "ui.isolateOccurrence"), "component group menu offers Isolate");
+
+    // Hiding the component group hides all three placements' bodies without altering hidden_occurrences.
+    crate::browser::toggle_folder(&mut h.app, &format!("c0/g{gid}"));
+    assert!(!h.app.session.body_visible("BoltA_Body") && !h.app.session.body_visible("BoltB_Body") && !h.app.session.body_visible("Bracket_Body"));
+    crate::browser::toggle_folder(&mut h.app, &format!("c0/g{gid}"));
+    assert!(h.app.session.body_visible("BoltA_Body") && h.app.session.body_visible("Bracket_Body"));
+}
