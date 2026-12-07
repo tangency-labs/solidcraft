@@ -8648,6 +8648,7 @@ fn revolution_sector_fixture(
     transpose: bool,
     angles: [f64; 2],
     loop_start: usize,
+    full_circle: bool,
 ) -> p21::Exchange {
     let mut w = W::default();
     use solidcore::math::det::{cos, sin};
@@ -8691,8 +8692,9 @@ fn revolution_sector_fixture(
     let s1 = w.add(format!("EDGE_CURVE('',#{vb},#{vd},#{sc1},.T.)"));
 
     let half_surface = |w: &mut W, start: f64, end: f64| {
-        let step = (end - start) / 4.0;
-        let dir_xy: Vec<_> = (0..5)
+        let (start, end, count) = if full_circle { (0.0, 2.0 * PI, 9) } else { (start, end, 5) };
+        let step = (end - start) / f64::from(count - 1);
+        let dir_xy: Vec<_> = (0..count)
             .map(|i| {
                 let t = start + f64::from(i) * step;
                 let weight = if i % 2 == 0 { 1.0 } else { cos(step) };
@@ -8720,10 +8722,17 @@ fn revolution_sector_fixture(
             rows = transpose_rows(rows);
             wrows = transpose_rows(wrows);
         }
-        let (um, vm, uk, vk) =
-            if transpose { ("3,3", "3,2,3", "0.,1.5707963267948966", "0.,0.5,1.") } else { ("3,2,3", "3,3", "0.,0.5,1.", "0.,1.5707963267948966") };
+        let (cm, ck) = if full_circle { ("3,2,2,2,3", "0.,0.25,0.5,0.75,1.") } else { ("3,2,3", "0.,0.5,1.") };
+        let (uc, vc) = if full_circle && transpose {
+            (".F.", ".T.")
+        } else if full_circle {
+            (".T.", ".F.")
+        } else {
+            (".F.", ".F.")
+        };
+        let (um, vm, uk, vk) = if transpose { ("3,3", cm, "0.,1.5707963267948966", ck) } else { (cm, "3,3", ck, "0.,1.5707963267948966") };
         w.add(format!(
-            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS(({um}),({vm}),({uk}),({vk}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,{uc},{vc},.F.)B_SPLINE_SURFACE_WITH_KNOTS(({um}),({vm}),({uk}),({vk}),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
             rows.join(","), wrows.join(",")
         ))
     };
@@ -8799,6 +8808,7 @@ fn rational_revolution_quarter_round_crosses_zero() {
                 true,
                 angles,
                 loop_start,
+                false,
             );
             let (&id, _) = ex.entities.iter().find(|(_, e)| e.record("RATIONAL_B_SPLINE_SURFACE").is_some()).unwrap();
             let source = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(id).unwrap();
@@ -8810,6 +8820,32 @@ fn rational_revolution_quarter_round_crosses_zero() {
             let end = eval.project(v3(source.point(0.5, 1.0).unwrap()), None, f64::INFINITY).unwrap();
             // The recognized angle crosses zero, rather than merely the source spline's parameter.
             assert!(start[0] > PI && end[0] > 0.0 && end[0] < PI);
+            let solid = one_solid(&ex);
+            let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap();
+            assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+        }
+    }
+}
+
+/// A full-circle source trimmed across zero, with inner radii of 5–10% of
+/// the meridian radius. All dimensions are synthetic.
+#[test]
+fn rational_revolution_near_axis_full_circle_crosses_zero() {
+    for inner in [0.5, 0.8, 1.0] {
+        for loop_start in 0..5 {
+            let ex = revolution_sector_fixture(
+                [([inner + 10.0, 0.0], 1.0), ([inner + 10.0, 10.0], std::f64::consts::FRAC_1_SQRT_2), ([inner, 10.0], 1.0)],
+                Some((inner, 0.0, 10.0)),
+                true,
+                [-2.4, 1.0],
+                loop_start,
+                true,
+            );
+            let (&id, _) = ex.entities.iter().find(|(_, e)| e.record("RATIONAL_B_SPLINE_SURFACE").is_some()).unwrap();
+            let source = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(id).unwrap();
+            let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
+            let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE).unwrap();
+            assert!(matches!(mapped, BSurface::PlacedRevolution { forward: false, .. }), "{mapped:?}");
             let solid = one_solid(&ex);
             let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap();
             assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
