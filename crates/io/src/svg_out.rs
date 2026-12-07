@@ -198,7 +198,7 @@ impl Page {
             Seg2::Cubic { p1, p2, p3, .. } => {
                 let _ = write!(d, "C{} {} {}", self.xy(p1), self.xy(p2), self.xy(p3));
             }
-            Seg2::Conic { apex, b, w, .. } if w == 1.0 => {
+            Seg2::Conic { apex, b, w: 1.0, .. } => {
                 let _ = write!(d, "Q{} {}", self.xy(apex), self.xy(b));
             }
             _ => match self.elliptic_arc(s) {
