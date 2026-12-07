@@ -228,7 +228,12 @@ compared: one that now fails is the rig's own gate's, and one that now passes do
 Every failure says where the time or the calls went, what it means and what to do; the verdict goes
 to the shard's job summary and, on GitHub, an annotation per case; every case's numbers go to
 `perf.json` beside `results.json`. The repository variable `KERNEL_PERF_GATE=warn` reports without
-failing, for a rollout.
+failing, for a rollout. When main has no recorded results for the pull request's base (its newer
+runs were cancelled), CI compares with main's last recorded run before it and only shows what it
+finds (`KERNEL_PERF_GATE=older`), as a difference may then come from main. In both modes the
+report opens with why it does not block, a case is marked "shown (not blocking)" instead of FAIL,
+and its annotation is a yellow warning titled "(not blocking)": a red error annotation always
+means the check failed.
 
 The thresholds are far outside the noise. The gate on one build against itself, on a quiet
 machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and
@@ -249,7 +254,7 @@ main: the PR checks fail a pull request that adds a line until a maintainer adds
 taken off). When a later push fixes the slowdown instead, nobody has to unblock anything: the gate
 passes, it asks to remove the line it no longer needs, and once the pull request adds no line the
 PR checks take the label off again (best effort: a fork's token can't), so an old approval never
-stands for a line a later push adds. A line counts only for the change that adds it, or raises its limit (the gate compares the list with the base's, and a raised limit needs the label like a new line; a reworded reason does not);
+stands for a line a later push adds. A line counts only for the change that adds it, or raises its limit (the gate compares the list with that of the commit main's side comes from, and a raised limit needs the label like a new line; a reworded reason does not). Main's side is the base, or, with main's recorded results, the commit of the run they come from: a line main added after that run counts too, as those results do not have its slowdown yet (#28168);
 once merged, the base has the slowdown too and the line stays as its record. A line for a case
 the change does not make slower or worse fails, as does one naming no case.
 

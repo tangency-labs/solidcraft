@@ -299,8 +299,12 @@ jobs:
           done
           rm -rf "$out/download"
           compgen -G "$out/results/*" > /dev/null || warn "main's run $id kept no results."
-          # The base's accepted slowdowns: history, not this change's acceptances.
-          git show "$BASE_SHA:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
+          # The accepted slowdowns of the commit main's results come from: history, as those results
+          # already have them. Any line added since accepts a slowdown they do not have yet: this
+          # change's own, and main's own when the results are of an older main commit (#28168:
+          # main accepted #27834's slowdown after its last recorded run, and the gate blamed every
+          # pull request for it). With main's run of the base itself, both lists are the same.
+          git show "$sha:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
           if [ -f "$out/OLDER" ]; then
             echo "::notice::Speed and quality gate, report only: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since, so what it finds is shown and does not fail this change."
           else

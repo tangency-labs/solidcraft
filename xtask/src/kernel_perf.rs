@@ -408,14 +408,24 @@ pub(crate) fn this_run(
 /// an acceptance of a case that has no failure fails, so the list holds only what it needs.
 #[cfg(test)]
 pub(crate) fn verdict(what: &str, findings: &[Finding], accepted: &BTreeMap<String, String>, compared: usize) -> (String, bool) {
-    verdict_with(what, findings, accepted, compared, false)
+    verdict_with(what, findings, accepted, compared, false, true)
 }
 
 /// [`verdict`], saying how main's side was measured: `recorded` when it is main's own run of the
-/// cases (`--base-results`), not a base build run here.
-pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap<String, String>, compared: usize, recorded: bool) -> (String, bool) {
+/// cases (`--base-results`), not a base build run here. When the check does not block
+/// (`blocking` false: see [`blocks`]), a failure is labelled "shown", not FAIL, and its help does
+/// not say the pull request is blocked.
+pub(crate) fn verdict_with(
+    what: &str,
+    findings: &[Finding],
+    accepted: &BTreeMap<String, String>,
+    compared: usize,
+    recorded: bool,
+    blocking: bool,
+) -> (String, bool) {
     let mut md = String::new();
     let mut pass = true;
+    let fail = if blocking { "**FAIL**" } else { "shown (not blocking)" };
     let failing: BTreeSet<&str> = findings.iter().filter(|f| !f.fails.is_empty()).map(|f| f.case.as_str()).collect();
     let rows: Vec<&Finding> = findings.iter().filter(|f| !(f.fails.is_empty() && f.warns.is_empty() && f.better.is_empty())).collect();
     let (mut fails, mut warns, mut better) = (0, 0, 0);
@@ -428,12 +438,12 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
                     pass = false;
                     fails += 1;
                     let max = limit(why).map_or(String::new(), |(m, _)| format!("{m}×"));
-                    ("**FAIL**", format!("{}: past its accepted limit of {max} ({ACCEPTED})", f.fails.join("; ")))
+                    (fail, format!("{}: past its accepted limit of {max} ({ACCEPTED})", f.fails.join("; ")))
                 }
                 None => {
                     pass = false;
                     fails += 1;
-                    ("**FAIL**", f.fails.join("; "))
+                    (fail, f.fails.join("; "))
                 }
             }
         } else if !f.warns.is_empty() {
@@ -449,7 +459,7 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
     let stale: Vec<&String> = accepted.keys().filter(|c| !failing.contains(c.as_str())).collect();
     for c in &stale {
         pass = false;
-        let _ = writeln!(table, "| {c} | **FAIL** | listed in {ACCEPTED} but not slower or worse: remove its line |");
+        let _ = writeln!(table, "| {c} | {fail} | listed in {ACCEPTED} but not slower or worse: remove its line |");
     }
     let _ = writeln!(
         md,
@@ -460,13 +470,14 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
         md += &table;
     }
     if !unaccepted.is_empty() {
-        md += &explain(&unaccepted, recorded);
+        md += &explain_as(&unaccepted, recorded, blocking);
     }
     if !stale.is_empty() {
         let _ = write!(
             md,
-            "\n**Why this fails.** {ACCEPTED} accepts a slowdown for a case this change does not make slower or worse. \
-             **What to do:** remove that line. The list holds only the slowdowns a change needs, so each line keeps saying why its case got slower.\n"
+            "\n**{}** {ACCEPTED} accepts a slowdown for a case this change does not make slower or worse. \
+             **What to do:** remove that line. The list holds only the slowdowns a change needs, so each line keeps saying why its case got slower.\n",
+            if blocking { "Why this fails." } else { "Why the gate flags this." }
         );
     }
     (md, pass)
@@ -504,7 +515,14 @@ const MEANINGS: &[(&str, &str)] = &[
 
 /// The help under a failing verdict: why it fails, what each kind of failure means, and what to do,
 /// step by step, with the commands for these cases.
+#[cfg(test)]
 fn explain(failing: &[&Finding], recorded: bool) -> String {
+    explain_as(failing, recorded, true)
+}
+
+/// [`explain`], for a check that blocks (`blocking`) or one that only shows what it finds: then it
+/// says that nothing is required, and how the same finding would block.
+fn explain_as(failing: &[&Finding], recorded: bool, blocking: bool) -> String {
     let n = failing.len();
     let how = if recorded {
         format!(
@@ -518,11 +536,19 @@ fn explain(failing: &[&Finding], recorded: bool) -> String {
              and a slowdown was measured {CONFIRM_RUNS} more times on each, so it is not a slow or busy runner."
         )
     };
+    let cases = if n == 1 { "1 case".to_string() } else { format!("{n} cases") };
+    let why = if blocking {
+        format!("**Why this fails.** This change makes {cases} dramatically slower or worse than on main.")
+    } else {
+        format!(
+            "**Why the gate flags this, without blocking.** {cases} ran dramatically slower or worse than in main's results. \
+             The note at the top says why this check does not block your pull request."
+        )
+    };
     let mut md = format!(
-        "\n**Why this fails.** This change makes {} dramatically slower or worse than on main. {how} \
+        "\n{why} {how} \
          Main should not get dramatically slower or worse unless someone decides it is worth it: such a change \
-         reached main before and took weeks to find (#25995).\n\n**What it means:**\n\n",
-        if n == 1 { "1 case".to_string() } else { format!("{n} cases") }
+         reached main before and took weeks to find (#25995).\n\n**What it means:**\n\n"
     );
     for &(start, meaning) in MEANINGS {
         if failing.iter().any(|f| f.fails.iter().any(|m| m.starts_with(start) || (start == "body" && m.contains("no longer mesh")))) {
@@ -541,6 +567,16 @@ fn explain(failing: &[&Finding], recorded: bool) -> String {
         for line in reproduce(&f.case).lines() {
             let _ = writeln!(md, "   {line}");
         }
+    }
+    if !blocking {
+        let _ = write!(
+            md,
+            "   ```\n\n\
+             2. Nothing is required while this check does not block. If the cause is your change, fix it now: the same finding \
+             blocks once the gate compares with main's exact results.\n\n\
+             More: tests/kernel-cases/README.md, \"The speed and quality gate\".\n"
+        );
+        return md;
     }
     let _ = write!(
         md,
@@ -617,27 +653,47 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     let ran: BTreeSet<String> = list.iter().map(|c| rel(c)).collect();
     let (accepted, unknown) = this_run(accepted, &ran, |c| cases_dir.join(c).join("recipe.json").is_file());
     let what = if o.ladder { "the ladder".to_string() } else { o.area.clone().unwrap_or_else(|| "every area".into()) };
-    let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded);
+    let mode = std::env::var("KERNEL_PERF_GATE").ok();
+    let blocking = blocks(mode.as_deref());
+    let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded, blocking);
     for c in unknown {
         pass = false;
-        let _ = writeln!(md, "\n**FAIL**: {ACCEPTED} accepts `{c}`, which is not a case under tests/kernel-cases/.");
+        let fail = if blocking { "**FAIL**" } else { "Shown, not failed" };
+        let _ = writeln!(md, "\n{fail}: {ACCEPTED} accepts `{c}`, which is not a case under tests/kernel-cases/.");
     }
     crate::kernel_cases::save_json(&o.out, "perf.json", &runs)?;
     // On GitHub, each failure is an annotation too: it shows on the pull request's checks, by
     // name, without opening the log.
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        for line in annotations(&findings, &accepted) {
+        for line in annotations_as(&findings, &accepted, mode.as_deref()) {
             println!("{line}");
         }
     }
+    // The summary gets the report as the mode leaves it, with its note on whether it blocks.
+    let verdict = enforce(md, pass, mode.as_deref());
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         use std::io::Write as _;
         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(summary) {
+            let (Ok(md) | Err(md)) = &verdict;
             let _ = writeln!(file, "{md}");
         }
     }
-    enforce(md, pass, std::env::var("KERNEL_PERF_GATE").ok().as_deref())
+    verdict
 }
+
+/// Whether the gate's mode (`KERNEL_PERF_GATE`) lets a failing verdict fail the check: not in
+/// `warn` (the rollout) or `older` (compared with an older main run), as [`enforce`] decides.
+pub(crate) fn blocks(mode: Option<&str>) -> bool {
+    !matches!(mode, Some("warn" | "older"))
+}
+
+/// The note that opens a report the check does not fail, in `mode`, saying why it does not.
+const WARN_NOTE: &str = "_Shown, not failed: the gate is in its warning-only rollout (KERNEL_PERF_GATE=warn). \
+     What it finds below would fail the check, and does not yet._";
+const OLDER_NOTE: &str = "_Shown, not failed: main's last recorded run is of an older main commit, and main has changed kernel code since \
+     (its newer runs were cancelled by later pushes or are still running), so a difference may come from main, not from \
+     this change. Nothing to do unless your change touches the cases below; running CI again later compares with \
+     main's newer run._";
 
 /// The gate's verdict as the mode says: `warn` (the repository variable KERNEL_PERF_GATE, for a
 /// rollout that reports before it blocks) passes a failing verdict, saying so; so does `older` (CI
@@ -645,15 +701,9 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
 pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<String, String> {
     match (pass, mode) {
         (true, _) => Ok(md),
-        (false, Some("warn")) => {
-            Ok(format!("{md}\n_The gate is in its warning-only rollout (KERNEL_PERF_GATE=warn): this would fail the check, and does not yet._\n"))
-        }
-        (false, Some("older")) => Ok(format!(
-            "{md}\n_Shown, not failed: main's last recorded run is of an older main commit, and main has changed kernel code since \
-             (its newer runs were cancelled by later pushes or are still running), so a difference may come from main, not from \
-             this change. Nothing to do unless your change touches the cases above; running CI again later compares with \
-             main's newer run._\n"
-        )),
+        // The note comes first: it decides how the rest reads.
+        (false, Some("warn")) => Ok(format!("{WARN_NOTE}\n\n{md}")),
+        (false, Some("older")) => Ok(format!("{OLDER_NOTE}\n\n{md}")),
         (false, _) => Err(md),
     }
 }
@@ -884,17 +934,44 @@ pub(crate) fn reproduce(case: &str) -> String {
 
 /// One GitHub error annotation per failing case not accepted: `::error title=…::message`. The
 /// message is one line, as the workflow command needs; `%`, CR and LF are escaped as GitHub reads them.
+#[cfg(test)]
 pub(crate) fn annotations(findings: &[Finding], accepted: &BTreeMap<String, String>) -> Vec<String> {
+    annotations_as(findings, accepted, None)
+}
+
+/// [`annotations`] in the gate's `mode`: when the check does not block ([`blocks`]), each is a
+/// warning titled "(not blocking)" and says first why it does not block, so that nobody reads a
+/// finding the check passes as a failure of their change.
+pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, String>, mode: Option<&str>) -> Vec<String> {
+    let (level, gate, help) = match mode {
+        Some("older") => (
+            "warning",
+            "Speed and quality gate (not blocking)",
+            "Not blocking: CI compared with an older main run, and main has changed kernel code since, so this difference may \
+             come from main, not from your change. Nothing to do unless your change touches this case; the job summary says more.",
+        ),
+        Some("warn") => (
+            "warning",
+            "Speed and quality gate (not blocking)",
+            "Not blocking yet (the gate's warning-only rollout): this change makes the case dramatically slower or worse than on \
+             main (confirmed by repeated runs). The job summary says what it means and what to do.",
+        ),
+        _ => (
+            "error",
+            "Speed and quality gate",
+            "This change makes the case dramatically slower or worse than on main (confirmed by repeated runs). \
+             The job summary says what it means and what to do: fix it, or ask a maintainer to accept it.",
+        ),
+    };
+    debug_assert_eq!(level == "error", blocks(mode));
     let escape = |s: &str| s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
     findings
         .iter()
         .filter(|f| !f.fails.is_empty() && !covered(f, accepted))
         .map(|f| {
             // A property (the title) also escapes the colon and the comma that end it.
-            let title = escape(&format!("Speed and quality gate: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
-            let help = "This change makes the case dramatically slower or worse than on main (confirmed by repeated runs). \
-                        The job summary says what it means and what to do: fix it, or ask a maintainer to accept it.";
-            format!("::error title={title}::{}", escape(&format!("{}. {help}", f.fails.join("; "))))
+            let title = escape(&format!("{gate}: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
+            format!("::{level} title={title}::{}", escape(&format!("{}. {help}", f.fails.join("; "))))
         })
         .collect()
 }
@@ -1500,12 +1577,63 @@ echo 'RESULT'
     fn the_warning_only_rollout_reports_without_failing() {
         assert_eq!(enforce("ok".into(), true, Some("warn")), Ok("ok".into()));
         let warned = enforce("bad".into(), false, Some("warn")).unwrap();
-        assert!(warned.starts_with("bad") && warned.contains("warning-only rollout"), "{warned}");
+        assert!(warned.ends_with("bad") && warned.contains("warning-only rollout"), "{warned}");
         assert_eq!(enforce("bad".into(), false, None), Err("bad".into()));
         let older = enforce("bad".into(), false, Some("older")).unwrap();
-        assert!(older.starts_with("bad") && older.contains("Shown, not failed"), "{older}");
+        assert!(older.ends_with("bad") && older.contains("Shown, not failed"), "{older}");
         assert_eq!(enforce("bad".into(), false, Some("fail")), Err("bad".into()));
         assert_eq!(enforce("bad".into(), false, Some("WARN ")), Err("bad".into()), "only the exact word");
+    }
+
+    /// A finding the check passes (`older`: compared with an older main run; `warn`: the rollout)
+    /// is a yellow warning titled "(not blocking)" that says first why it does not block; only a
+    /// blocking one is a red error saying the change is at fault (#28168: 9 pull requests were
+    /// told in red that they made a case slower, for main's own accepted slowdown).
+    #[test]
+    fn a_finding_the_check_passes_is_a_warning_that_says_it_does_not_block() {
+        let slow = || Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
+        let older = annotations_as(&[slow()], &BTreeMap::new(), Some("older"));
+        assert_eq!(older.len(), 1);
+        assert!(older[0].starts_with("::warning title=Speed and quality gate (not blocking)%3A fillets/2852::slower"), "{}", older[0]);
+        assert!(older[0].contains("Not blocking: CI compared with an older main run"), "{}", older[0]);
+        assert!(!older[0].contains("This change makes"), "{}", older[0]);
+        let warn = annotations_as(&[slow()], &BTreeMap::new(), Some("warn"));
+        assert!(warn[0].starts_with("::warning title=Speed and quality gate (not blocking)%3A"), "{}", warn[0]);
+        assert!(warn[0].contains("Not blocking yet"), "{}", warn[0]);
+        for mode in [None, Some("fail"), Some("WARN ")] {
+            let blocked = annotations_as(&[slow()], &BTreeMap::new(), mode);
+            assert!(blocked[0].starts_with("::error title=Speed and quality gate%3A fillets/2852::"), "{mode:?}: {}", blocked[0]);
+            assert!(blocked[0].contains("This change makes the case dramatically slower"), "{}", blocked[0]);
+        }
+    }
+
+    /// A report the check passes opens with why it does not block, and nowhere says FAIL, "Why
+    /// this fails" or when it "stops blocking"; a blocking one keeps all three. The same report
+    /// goes to the job summary (#28168: the note reached only the log).
+    #[test]
+    fn a_report_the_check_passes_starts_with_why_and_never_says_fail() {
+        let slow =
+            Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ratio: Some(7.6), ..Finding::default() };
+        let none = BTreeMap::new();
+        for mode in ["older", "warn"] {
+            assert!(!blocks(Some(mode)));
+            let (md, pass) = verdict_with("fillets", std::slice::from_ref(&slow), &none, 1, true, false);
+            assert!(!pass);
+            let shown = enforce(md, pass, Some(mode)).expect("passes");
+            assert!(shown.starts_with("_Shown, not failed: "), "{mode}: {shown}");
+            for blocking_word in ["**FAIL**", "Why this fails", "stops blocking"] {
+                assert!(!shown.contains(blocking_word), "{mode}: {blocking_word} in {shown}");
+            }
+            assert!(shown.contains("| fillets/2852 | shown (not blocking) |"), "{shown}");
+            assert!(shown.contains("Nothing is required while this check does not block"), "{shown}");
+            assert!(shown.contains("kernel-cases tests/kernel-cases/fillets/2852"), "the commands to see it stay: {shown}");
+        }
+        assert!(blocks(None) && blocks(Some("fail")));
+        let (md, pass) = verdict_with("fillets", std::slice::from_ref(&slow), &none, 1, true, true);
+        let failed = enforce(md, pass, None).expect_err("fails");
+        for blocking_word in ["| fillets/2852 | **FAIL** |", "Why this fails", "stops blocking"] {
+            assert!(failed.contains(blocking_word), "{blocking_word} missing: {failed}");
+        }
     }
 
     #[test]

@@ -46,7 +46,8 @@ pub(crate) struct Options {
     /// `results.json`), compared with this run's instead of running a base build (CI: no second
     /// build per pull request).
     pub(crate) base_results: Option<PathBuf>,
-    /// `--accepted-base FILE`: the base's `SLOWDOWNS_ACCEPTED`, whose lines are history, not this
+    /// `--accepted-base FILE`: the `SLOWDOWNS_ACCEPTED` of the commit main's side comes from (the
+    /// base build's, or the commit of main's recorded run), whose lines are history, not this
     /// change's acceptances (required with `--base-cli` or `--base-results`; a missing file has none).
     pub(crate) accepted_base: Option<String>,
     /// The run is the ladder's (`--ladder`), for the gate's report.
@@ -569,8 +570,9 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         // solidcore's.
         return both(Ok(kernel_summary(k, &results, &o.out)), perf);
     }
-    println!("{}", write_report(&dir, &list, &results, Path::new("docs/kernel-cases.md"))?);
-    Ok(())
+    // The speed and quality gate's verdict counts here too (#28168: it was dropped, so a run with
+    // `--base-results` or `--base-cli` and without `--known-failing` passed whatever it found).
+    both(Ok(write_report(&dir, &list, &results, Path::new("docs/kernel-cases.md"))?), perf)
 }
 
 /// One line per status of a run on `kernel` (`--kernel`), with how many cases fell back to
