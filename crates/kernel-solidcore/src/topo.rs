@@ -367,6 +367,57 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     out
 }
 
+/// The record edges (in `Body::edges` order, sorted, `edge` among them) that are one free edge
+/// of a sheet to the user with `edge`: the pieces a seam of its curved face cuts its rim into,
+/// as [`whole_edge`] gathers the pieces of an edge between two faces. A loft through closed
+/// sections has its seam where the first section starts, so a half of it cut off beside the seam
+/// has a rim in two record edges where the other half's is one (#27910). Two free edges are one
+/// through a vertex they share when both lie on pieces of one curved surface, a seam ends there,
+/// every other edge at the vertex is a seam, and one runs on into the other, their exact curves'
+/// tangents within [`crate::smooth_edges::ANGLE`] of one line. A corner of the rim, a rim of a
+/// flat face and a vertex an authored split ends on stay apart. Just `edge` for an edge that is
+/// not free, one that closes on itself, an index out of range or a mesh body. Reads exact
+/// geometry only; each step scans the body's edges once.
+pub(crate) fn whole_rim(b: &Body, edge: usize) -> Vec<usize> {
+    let faces = Faces::of(b, surface_tol(b));
+    let keep = b.split_keep();
+    let free = |e: usize| faces.edge_use_count(e) == 1 && faces.edge_vertices(e).is_some_and(|[s, t]| s != t);
+    if edge >= faces.edge_count() || !free(edge) {
+        return vec![edge];
+    }
+    let mut out = vec![edge];
+    let mut k = 0;
+    while let Some(&a) = out.get(k) {
+        k += 1;
+        let Some(ends) = faces.edge_vertices(a) else { continue };
+        let fa = faces.edge_faces(a);
+        for v in ends {
+            if out.len() >= MAX_PIECES {
+                break;
+            }
+            let (mut next, mut seams, mut others) = (None, 0, 0);
+            for i in (0..faces.edge_count()).filter(|&i| i != a && faces.edge_vertices(i).is_some_and(|vs| vs.contains(&v))) {
+                let fo = faces.edge_faces(i);
+                let one_surface = matches!((&fa[..], &fo[..]), ([x], [y]) if !faces.planar(*x) && (x == y || faces.same(*x, *y)));
+                if is_seam(&faces, i, &fo) && (keep.is_empty() || !on_split_line(&faces.edge_points(i), keep)) {
+                    seams += 1;
+                } else if next.is_none() && free(i) && one_surface {
+                    next = Some(i);
+                } else {
+                    others += 1;
+                }
+            }
+            let Some(next) = next.filter(|_| seams > 0 && others == 0) else { continue };
+            let runs_on = faces.leaving(a, v).zip(faces.leaving(next, v)).is_some_and(|(da, db)| da.dot(db) <= -crate::smooth_edges::ANGLE.cos());
+            if runs_on && !out.contains(&next) {
+                out.push(next);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// The record vertices, sorted, where one piece of an edge runs on into the next as
 /// [`whole_edge`] joins them: inside the one edge the user sees, no corner of it, as where a
 /// ball's seam ends on a slot's arc (#18508). Picks, vertex markers and an edge's snap points
