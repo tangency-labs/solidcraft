@@ -14155,7 +14155,7 @@ pub(crate) fn note_callouts(app: &SolveApp, painter: &egui::Painter, proj: &Proj
         .doc
         .notes
         .iter()
-        .filter(|n| !n.hidden && Some(n.id) != editing && crate::model_annotations::notes_shown(app))
+        .filter(|n| !n.hidden && Some(n.id) != editing && crate::model_annotations::note_shown(app, n))
         .filter_map(|n| {
             let anchor = proj.to_screen(n.anchor)?;
             let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), t.text, NOTE_WRAP_WIDTH);
@@ -14323,6 +14323,8 @@ pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
             crate::view_angles::show(app, ui, rect);
         }
     }
+    crate::review_pins::poll(app, ui.ctx());
+    crate::review_pins::show(app, ui, rect);
     crate::navigation_bar_view::show(app, ui, rect);
 }
 

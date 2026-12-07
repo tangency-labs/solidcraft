@@ -322,7 +322,6 @@ pub fn cancel() {
     CONSUMED_OUTSIDE_PRESS.set(false);
     MENU_OVER_PLACEMENT.set(false);
     PAD_AT.set(None);
-    CHIP_RECT.with(|r| r.set(None));
     PALETTE_ORIENTATION_RECT.with(|r| r.set(None));
     window::forget();
     AXIS.with(|axis| *axis.borrow_mut() = None);
@@ -878,22 +877,19 @@ thread_local! {
     /// Explicit radius (`Some(false)`) or diameter (`Some(true)`) choice while placing a radial
     /// dimension in the Dimension tool (`None` keeps circle=diameter / arc=radius default).
     static RADIAL_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// Bounds of the Dimension orientation chip drawn below the sketch ribbon this frame (#26398).
-    static CHIP_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
-    /// Bounds of the Dimension orientation segmented control in the Sketch Palette (#26398).
+    /// Bounds of the Dimension orientation row in the Sketch Palette, with its list while open (#26398).
     static PALETTE_ORIENTATION_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
 }
 
-/// Record the Sketch Palette's orientation control rect so clicking it does not close an open
+/// Record the Sketch Palette's orientation row (and its open list) so clicking it does not close an open
 /// dimension value box before the click is handled (#26398).
 pub(crate) fn set_palette_orientation_rect(rect: Option<Rect>) {
     PALETTE_ORIENTATION_RECT.with(|r| r.set(rect));
 }
 
-/// Whether `pos` lies on the Dimension orientation chip or palette control (#26398).
-pub(crate) fn over_orientation_chip(pos: Pos2) -> bool {
-    CHIP_RECT.with(|r| r.get().is_some_and(|rect| rect.expand(2.0).contains(pos)))
-        || PALETTE_ORIENTATION_RECT.with(|r| r.get().is_some_and(|rect| rect.expand(2.0).contains(pos)))
+/// Whether `pos` lies on the Sketch Palette's Dimension orientation row or its open list (#26398).
+pub(crate) fn over_orientation_control(pos: Pos2) -> bool {
+    PALETTE_ORIENTATION_RECT.with(|r| r.get().is_some_and(|rect| rect.expand(2.0).contains(pos)))
 }
 
 /// Whether `tool` (the Dimension tool) is choosing or measuring a linear distance whose
@@ -983,70 +979,10 @@ pub(crate) fn set_dimension_orientation(app: &mut SolveApp, orientation: Dimensi
     });
 }
 
-/// Keep the inline dimension editor focused after changing orientation from a panel or chip.
+/// Keep the inline dimension editor focused after changing orientation in the Sketch Palette.
 pub(crate) fn restore_edit_focus(ctx: &egui::Context) {
     if editing() {
         ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_dim_edit")));
-    }
-}
-
-/// Compact orientation chip shown below the sketch ribbon while Sketch Dimension is active on a
-/// compatible linear target (#26398).
-fn orientation_chip(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
-    let Some(tool) = app.tool.as_ref().filter(|t| supports_orientation(app, t)) else {
-        return;
-    };
-    let _language = solidcraft_ui_text::scope(&app.preferences.language);
-    let tokens = Tokens::get();
-    let content = crate::shell::content_rect(app, proj.rect);
-    let free = crate::shell::workspace_content(app, content);
-    let bounds = if free.is_finite() && free.is_positive() { free } else { proj.rect };
-    let ribbon_bottom = app
-        .shell
-        .cards
-        .iter()
-        .copied()
-        .chain(app.shell.ribbon_overlay)
-        .filter(|r| r.is_finite() && r.is_positive())
-        .map(|r| r.bottom() + crate::ui_kit::SHELL_GAP)
-        .fold(bounds.top() + crate::ui_kit::SHELL_GAP, f32::max);
-    let center_x = app
-        .shell
-        .cards
-        .get(1)
-        .filter(|r| r.is_finite() && r.is_positive())
-        .map_or(bounds.center().x, |ribbon| ribbon.center().x.clamp(bounds.left(), bounds.right()));
-    let anchor = egui::pos2(center_x, ribbon_bottom);
-    let options = DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
-    let mut selected = DimensionOrientation::ALL.iter().position(|choice| *choice == tool.dimension_orientation).unwrap_or(0);
-    let frame = Container::popup_frame(ui.style()).inner_margin(egui::Margin::same(1)).fill(tokens.panel);
-    let shown = Container::new(ui.ctx(), Surface::Canvas)
-        .area(egui::Id::unique("sc_dim_orientation_chip"))
-        .fixed_pos(anchor)
-        .pivot(egui::Align2::CENTER_TOP)
-        .order(egui::Order::Background)
-        .show(ui.ctx(), |ui| {
-            Container::show_backing(ui, frame, |ui| {
-                let segments = crate::ui_kit::Segments {
-                    targets: &["dim_orientation:auto", "dim_orientation:aligned", "dim_orientation:horizontal", "dim_orientation:vertical"],
-                    small: true,
-                    intrinsic: true,
-                    compact: true,
-                    ..Default::default()
-                };
-                if crate::ui_kit::segmented(ui, &mut selected, &options, segments)
-                    && let Some(&choice) = DimensionOrientation::ALL.get(selected)
-                {
-                    set_dimension_orientation(app, choice);
-                    restore_edit_focus(ui.ctx());
-                }
-            });
-        });
-    let rect = shown.response.rect;
-    if rect.is_finite() && rect.is_positive() {
-        CHIP_RECT.with(|r| r.set(Some(rect)));
-        crate::scenario::publish_rect("dim_orientation:chip", rect);
-        crate::scenario::publish_target("dim_orientation:chip", rect);
     }
 }
 
@@ -1493,6 +1429,10 @@ pub(crate) enum Dragged {
     /// An annotation plane's dimension (RFC 0025), dragged in the model view on its plane:
     /// `sketch.dimension_text` with the plane's id as the sketch.
     Plane { sketch: u64, id: String, plane: solidcraft_kernel::api::record::Plane },
+    /// A feature control frame or datum feature on an annotation plane (RFC 0025), by its id,
+    /// dragged in the model view on its plane: `annotation.frame.edit` or `annotation.datum.edit`
+    /// with its new place, `at`.
+    Annotation { id: u64, frame: bool, plane: solidcraft_kernel::api::record::Plane },
 }
 
 /// A drag in progress: everything it moves, each from where it was (a sketch dimension's text; a
@@ -1563,6 +1503,11 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
                 let at = *from + by;
                 let _ = app.session.execute("sketch.dimension_text", &json!({"sketch": sketch, "dimension": id, "at": [at.x, at.y]}));
             }
+            Dragged::Annotation { id, frame, .. } => {
+                let at = *from + by;
+                let (command, key) = if *frame { ("annotation.frame.edit", "frame") } else { ("annotation.datum.edit", "datum") };
+                let _ = app.session.execute(command, &json!({key: id, "set": {"at": [at.x, at.y]}}));
+            }
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
         }
@@ -1584,20 +1529,29 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     app.session.undo.truncate(drag.depth + 1);
 }
 
-/// Start dragging the text of the annotation plane dimension under `press` in the model view
-/// (true: one took the drag). The pointer's place on the plane is where it meets the plane.
+/// Start dragging the text of the annotation plane dimension under `press` in the model view, or
+/// the feature control frame or datum feature drawn there (true: one took the drag). The pointer's
+/// place on the plane is where it meets the plane.
 pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
-    let Some(d) = model_hit(press) else { return false };
-    let Some((plane, text)) = d.on_plane.map(|b| *b) else { return false };
+    if let Some(d) = model_hit(press)
+        && let Some((plane, text)) = d.on_plane.map(|b| *b)
+        && let Some(at) = on_plane(proj, &plane, press)
+    {
+        begin_drag(app, Dragged::Plane { sketch: d.sketch, id: d.id, plane }, text, at);
+        return true;
+    }
+    let Some((id, kind)) = crate::model_annotations::hit(app, proj, press) else { return false };
+    let Some((plane, [x, y])) = crate::model_annotations::place_of(app, id) else { return false };
     let Some(at) = on_plane(proj, &plane, press) else { return false };
-    begin_drag(app, Dragged::Plane { sketch: d.sketch, id: d.id, plane }, text, at);
+    let frame = kind == crate::model_annotations::Kind::Frame;
+    begin_drag(app, Dragged::Annotation { id, frame, plane }, Vec2::new(x, y), at);
     true
 }
 
 /// The plane of the annotation plane dimension being dragged, if one is.
 pub(crate) fn dragged_plane() -> Option<solidcraft_kernel::api::record::Plane> {
     match dragged()? {
-        Dragged::Plane { plane, .. } => Some(plane),
+        Dragged::Plane { plane, .. } | Dragged::Annotation { plane, .. } => Some(plane),
         _ => None,
     }
 }
@@ -1676,10 +1630,6 @@ pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: b
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
     HOVER_TIP.with(|t| *t.borrow_mut() = None);
-    CHIP_RECT.with(|r| r.set(None));
-    if app.session.active_sketch.is_some() && !app.viewport.card && crate::workspace::tool_receives_input(app) {
-        orientation_chip(app, ui, proj);
-    }
     let mut drawn = Vec::new();
     let editor_draft = EDIT.with(|edit| {
         let mut edit = edit.borrow_mut();
@@ -1695,11 +1645,11 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             && let Some(live) = e.live.as_mut()
         {
             // The text follows the pointer once it leaves the pick on the open canvas. Hovering
-            // the orientation chip or a covering panel (such as the Sketch Palette) keeps the
+            // a covering panel (such as the Sketch Palette's orientation row) keeps the
             // text where it is rather than snapping it to the stale pick hover (#26398).
             let pointer = ui
                 .input(|i| i.pointer.hover_pos())
-                .filter(|p| proj.rect.contains(*p) && !over_orientation_chip(*p) && !crate::shell::covered(app, *p));
+                .filter(|p| proj.rect.contains(*p) && !over_orientation_control(*p) && !crate::shell::covered(app, *p));
             if !live.moved && pointer.is_some_and(|p| live.origin.is_none_or(|o| o.distance(p) > 4.0)) {
                 live.moved = true;
             }
@@ -2482,7 +2432,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
                     let on_popup = r.hovered() || pointer_pos.is_some_and(|p| ui.min_rect().expand(4.0).contains(p));
                     let in_viewport = pointer_pos.is_some_and(|p| {
-                        app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p) && !over_orientation_chip(p)
+                        app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p) && !over_orientation_control(p)
                     });
                     let left_click_outside = !on_popup && in_viewport && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_clicked());
                     let press_on_reference = ui.input(|i| i.pointer.primary_pressed())
@@ -2497,7 +2447,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     } else if e.fresh > 0
                         || on_pad
                         || (lost_or_outside_press && press_on_reference)
-                        || (r.lost_focus() && pointer_pos.is_some_and(over_orientation_chip))
+                        || (r.lost_focus() && pointer_pos.is_some_and(over_orientation_control))
                     {
                         if !r.has_focus() {
                             r.request_focus();

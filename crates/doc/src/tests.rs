@@ -3735,6 +3735,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 line: None,
                 curves: Vec::new(),
                 extend: true,
+                whole_curves: false,
             },
             None,
         )

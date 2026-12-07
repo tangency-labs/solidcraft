@@ -100,7 +100,7 @@ impl ConfigTable {
                     if value.len() > 4096 {
                         return Err(DocError::Invalid("configuration copied value exceeds length limit".into()));
                     }
-                    destination.cells.push(value);
+                    std::sync::Arc::make_mut(destination).cells.push(value);
                 }
             }
         }
@@ -148,11 +148,11 @@ mod tests {
                     certificate: None,
                 }),
             ],
-            rows: vec![ConfigRow {
+            rows: vec![std::sync::Arc::new(ConfigRow {
                 id: 1,
                 name: "Default".into(),
                 cells: vec!["d1 * 2 + d2".into(), "4 mm".into(), "d1".into(), String::new(), String::new()],
-            }],
+            })],
             active: Some("Default".into()),
             rules: vec![ConfigRule {
                 id: "Rule1".into(),
@@ -208,7 +208,7 @@ mod tests {
                     certificate: None,
                 }),
             ],
-            rows: vec![ConfigRow { id: 2, name: "Default".into(), cells: vec!["2 mm".into(), String::new()] }],
+            rows: vec![std::sync::Arc::new(ConfigRow { id: 2, name: "Default".into(), cells: vec!["2 mm".into(), String::new()] })],
             ..Default::default()
         };
         let original = table.clone();

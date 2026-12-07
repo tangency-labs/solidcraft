@@ -142,15 +142,6 @@ pub struct Hole {
 }
 
 impl Brep {
-    /// The tangent chain of the edges `seeds` (indices in this body's edge list, each once),
-    /// passing over the edges `passed`: solidcore-ops' walk ([`solidcore_ops::tangent_chain_with`])
-    /// at `angles`, its members in the order they joined (the seeds first) and the edges whose
-    /// smoothness it left undecided.
-    pub fn tangent_chain_with(&self, seeds: &[usize], passed: &[usize], angles: solidcore_ops::ChainAngles) -> Result<(Vec<usize>, Vec<usize>)> {
-        core::call::ops("tangent_chain", || solidcore_ops::tangent_chain_with(self.core(), None, seeds, passed, angles))
-            .map(|c| (c.members, c.undecided))
-    }
-
     /// `self` and `other` combined by `op`: `None` when the result is empty (disjoint bodies
     /// intersected, a body subtracted by one that encloses it). Several separate solids come back
     /// as one body, counted by [`Brep::solid_count`]. Tagged operands ([`Brep::tagged`]) give a

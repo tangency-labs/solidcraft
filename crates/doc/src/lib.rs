@@ -79,6 +79,7 @@ pub mod json_layout;
 pub mod kernel_stamp;
 mod lineage;
 pub mod manufacturing_intent;
+pub mod markup_image;
 mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;

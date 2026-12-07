@@ -2874,12 +2874,19 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
             }
         }
     }
+    let follow = |doc: &mut std::sync::Arc<solidcraft_doc::Document>| match renamed.iter().find(|(old, _)| *old == std::sync::Arc::as_ptr(doc)) {
+        Some((_, new)) => *doc = new.clone(),
+        None if doc.name == from => std::sync::Arc::make_mut(doc).name = to.to_string(),
+        None => {}
+    };
     for entry in s.undo.iter_mut().chain(s.redo.iter_mut()).filter_map(|snap| snap.sketch_entry.as_mut()).chain(s.sketch_entry.as_mut()) {
-        let follow = |doc: &mut std::sync::Arc<solidcraft_doc::Document>| match renamed.iter().find(|(old, _)| *old == std::sync::Arc::as_ptr(doc)) {
-            Some((_, new)) => *doc = new.clone(),
-            None if doc.name == from => std::sync::Arc::make_mut(doc).name = to.to_string(),
-            None => {}
-        };
+        follow(&mut entry.doc);
+        if let Some(top) = entry.undo_top.as_mut() {
+            follow(top);
+        }
+    }
+    // Annotate mode's entry finds its place the same way.
+    if let Some(entry) = s.annotating.as_mut() {
         follow(&mut entry.doc);
         if let Some(top) = entry.undo_top.as_mut() {
             follow(top);
