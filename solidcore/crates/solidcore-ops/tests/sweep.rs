@@ -36,8 +36,7 @@ use solidcore_ops::sweep::{
 };
 use solidcore_ops::sweep::{
     loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
-    screw_sweep_with,
-    LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
+    screw_sweep_with, LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -2330,7 +2329,11 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         assert!(rel(b.area(1e-8).unwrap(), 280.0) < 1e-9, "{ends:?}");
         let mut sides: Vec<Vec<usize>> = sources.expect("traced");
         sides.sort();
-        assert_eq!(sides, [vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]], "{ends:?}");
+        assert_eq!(
+            sides,
+            [vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]],
+            "{ends:?}"
+        );
     }
     let centred = |half: f64, z: f64| square(-half, -half, 2.0 * half, z);
     let flare = [centred(5.0, 0.0), centred(10.0, 12.0)];
@@ -2340,15 +2343,26 @@ fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
         let solid = lofted(&flare, [order(1.0, o); 2]);
         let caps = 10.0 * 10.0 + 20.0 * 20.0;
         let area = sheet.area(1e-9).unwrap();
-        assert!(rel(area + caps, solid.area(1e-9).unwrap()) < 1e-7, "order {o}");
+        assert!(
+            rel(area + caps, solid.area(1e-9).unwrap()) < 1e-7,
+            "order {o}"
+        );
         areas.push(area);
     }
-    assert!(areas.windows(2).all(|w| (w[0] - w[1]).abs() > 1e-6), "{areas:?}");
+    assert!(
+        areas.windows(2).all(|w| (w[0] - w[1]).abs() > 1e-6),
+        "{areas:?}"
+    );
     assert!(matches!(
         loft_sheet_with_ends(&stacked, [LoftEnd::Free; 2]),
         Err(Error::Argument)
     ));
-    for bad in [order(0.0, 1), order(f64::NAN, 2), order(1.0, 0), order(1.0, 4)] {
+    for bad in [
+        order(0.0, 1),
+        order(f64::NAN, 2),
+        order(1.0, 0),
+        order(1.0, 4),
+    ] {
         assert!(matches!(
             loft_sheet_with_ends(&stacked, [bad, LoftEnd::Free]),
             Err(Error::Argument)

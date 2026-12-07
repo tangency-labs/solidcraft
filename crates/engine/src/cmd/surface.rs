@@ -2984,7 +2984,8 @@ mod tests {
             run(&mut s, "sketch.finish", json!({}));
         }
         run(&mut s, "surface.extrude", json!({"sketch": "Base", "profiles": [0], "distance": 10, "body_name": "Wall"}));
-        let mut loft = json!({"sections": [{"sketch": "Top", "profiles": [0]}, {"sketch": "Small", "profiles": [0]}], "name": "Neck", "body_name": "Neck"});
+        let mut loft =
+            json!({"sections": [{"sketch": "Top", "profiles": [0]}, {"sketch": "Small", "profiles": [0]}], "name": "Neck", "body_name": "Neck"});
         for (k, v) in extra.as_object().unwrap() {
             loft[k.as_str()] = v.clone();
         }
@@ -3003,7 +3004,12 @@ mod tests {
         let v = run(s, "inspect.continuity", json!({"body": "Wall", "edges": [[h, h, 10.0]], "samples": 65}));
         let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
         let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
-        (e["order"].as_str().unwrap_or_default().to_string(), at("normal_angle_deg"), at("curvature_jump_per_mm"), at("curvature_change_jump_per_mm2"))
+        (
+            e["order"].as_str().unwrap_or_default().to_string(),
+            at("normal_angle_deg"),
+            at("curvature_jump_per_mm"),
+            at("curvature_change_jump_per_mm2"),
+        )
     }
 
     /// A surface loft through sketch sections meets the straight extrusion of its end section

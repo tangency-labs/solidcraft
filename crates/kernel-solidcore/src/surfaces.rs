@@ -1891,13 +1891,7 @@ fn lofted_sheet(
 
 /// The sheet a planar loft's skin `r` makes, each face named by the section curves `sources` says
 /// it is skinned from, and faced as [`lofted_sheet`] faces it.
-fn named_sheet(
-    r: Brep,
-    sources: Option<Vec<Vec<usize>>>,
-    matched: &[crate::loft_rails::Section],
-    all_closed: bool,
-    faced: bool,
-) -> Result<Body> {
+fn named_sheet(r: Brep, sources: Option<Vec<Vec<usize>>>, matched: &[crate::loft_rails::Section], all_closed: bool, faced: bool) -> Result<Body> {
     let h = match sources {
         // each face named by the curves of every section in the columns of its curves (curve k
         // of a section of n is any s n + k)
