@@ -35,6 +35,11 @@ pub mod dxf;
 #[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;
+
+/// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
+/// inputs and errors. The router's own, so the stub build has it too.
+pub use solidcraft_kernel_api as api;
+pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 #[cfg(feature = "solidcore")]
 pub mod nets;
 #[cfg(feature = "solidcore")]
