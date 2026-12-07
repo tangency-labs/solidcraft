@@ -66,6 +66,15 @@ pub trait Curves: Backend {
     /// common domain: a certified bound, every rounding counted. For a caller that fits a curve
     /// of its own and must know it lies within a tolerance of what it fits.
     fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused>;
+    /// Planar Bézier `pieces` of one degree (each its control points), each starting where the one
+    /// before ends, as the one clamped spline they are with the joints it does not need taken out.
+    /// The pieces are joined exactly, each on the knot width that keeps the speed through its
+    /// joint, so pieces meeting tangentially meet with one derivative; then at each joint copies of
+    /// its knot are removed one at a time while the kernel's certified bounds of the moves add up
+    /// to at most `tolerance`. Where the curve runs on smoothly (a spline cut into its Bézier
+    /// spans) the removals are exact but for rounding, and the spline holds as few control points
+    /// as its smoothness allows; a corner's knot stays. Its ends do not move.
+    fn join_bezier_pieces(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Curve, CurveRefused>;
     /// `curve` (a clamped spline) refitted as a clamped spline of `degree` on `[0, 1]` within
     /// `tolerance` of it at every parameter, through its ends (leaving along `start`, reaching
     /// along `end`, where given), with the certified bound of how far it is from `curve`.

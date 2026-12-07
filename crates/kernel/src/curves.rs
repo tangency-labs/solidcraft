@@ -57,6 +57,15 @@ pub fn join_curves(a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveR
     }
 }
 
+/// Planar Bézier `pieces` of one degree joined into one spline with the joints it does not need
+/// taken out, the moves' certified bounds adding up to at most `tolerance`
+/// ([`Curves::join_bezier_pieces`]).
+pub fn join_bezier_pieces(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Curve, CurveRefused> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.join_bezier_pieces(pieces, tolerance),
+    }
+}
+
 /// The cubic Bézier through `points` as pieces a model keeps, each with its standing.
 pub fn cubic_pieces(points: [[f64; 3]; 4]) -> Result<Vec<CubicPiece>, CurveRefused> {
     match which(OpKind::Curves) {
