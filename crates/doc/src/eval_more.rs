@@ -5,7 +5,7 @@ use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
-use solidcore_record::{Loop2, Seg2};
+use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
 

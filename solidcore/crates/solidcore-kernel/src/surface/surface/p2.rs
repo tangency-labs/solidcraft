@@ -3881,6 +3881,33 @@ impl Surface {
         self.transform_at_depth(k, rotate_n_move, scale, 0)
     }
 
+    /// Whether [`Surface::transform`] is this surface's own edit of its own data: a plane, a
+    /// cone, a sphere, a torus or a B-spline that is the net of no kept definition. `false` for
+    /// a kind with no transform (the base `SM_ERR`: curve bounded, step), for a kind that moves
+    /// through other geometry it holds (a revolution's or an extrusion's curve, an offset's
+    /// base, a volume's, a blend's supports), and for the net of a kept definition, which
+    /// moves with it and may refuse. Read by a caller that must know before it moves a copy
+    /// whether the move is the surface's alone (#27205).
+    #[must_use]
+    pub fn transforms_by_itself(&self) -> bool {
+        self.definition.is_none()
+            && match &self.kind {
+                SurfaceKind::Plane(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+                | SurfaceKind::BSpline(_) => true,
+                SurfaceKind::SurfOfRevolution(_)
+                | SurfaceKind::SurfOfExtrusion(_)
+                | SurfaceKind::ProceduralBlend(_)
+                | SurfaceKind::BallPatch(_)
+                | SurfaceKind::CurveBounded(_)
+                | SurfaceKind::Step(_)
+                | SurfaceKind::OffsetSurface(_)
+                | SurfaceKind::SrfInVolume(_) => false,
+            }
+    }
+
     /// Carry geometry depth through only the branches the native transform visits.
     pub(crate) fn transform_at_depth(
         &mut self,

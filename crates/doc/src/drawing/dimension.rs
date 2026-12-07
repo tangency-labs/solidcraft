@@ -1057,6 +1057,15 @@ impl Document {
         }
     }
 
+    /// The cylinder `face` lies on, as the view through `basis` shows it: its two silhouettes, and
+    /// which of them lie on the body's faces on that cylinder, as a `cylinder` or `silhouettes`
+    /// dimension reads them. A whole cylinder has both; a fillet's quarter round only one.
+    pub fn seen_cylinder(&self, model: &Model, face: &ModelFace, basis: &Plane) -> std::result::Result<SeenCylinder, Status> {
+        let on = Lookup::new(self, model).on_cylinder(face)?;
+        let way = measure::silhouette_side(basis, on.cylinder.axis).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+        Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.covers(way), on.covers(-way)] })
+    }
+
     /// Whether `reference` still finds on `model` (this design's) the one edge, corner or face it
     /// names, neither lost nor cut into pieces: a repair keeps such a reference, whatever else its
     /// dimension lost.
@@ -1216,6 +1225,17 @@ struct OnSurface {
     /// The kernel's tolerance for faces on one surface of the body.
     tol: f64,
     exact: bool,
+}
+
+/// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeenCylinder {
+    pub cylinder: Cylinder,
+    /// The way from the axis to one of its two silhouettes on the view, a unit vector square to the
+    /// axis and to the view's normal; the other silhouette is the opposite way.
+    pub way: Vec3,
+    /// Whether the silhouette `way`, then the one opposite, lies on the body's faces on the cylinder.
+    pub on: [bool; 2],
 }
 
 /// The cylinder a face lies on as the model has it now ([`Lookup::on_cylinder`]).

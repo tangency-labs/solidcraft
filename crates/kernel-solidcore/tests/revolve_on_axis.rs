@@ -3,6 +3,9 @@
 //! axis, a drill point whose tip does. Their volumes are analytic, and a half slot revolved about
 //! a centreline lying in a face of a plate, as a cut, takes what it should.
 
+// The adapter's own tests and examples, written against the router's name for it.
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::MeshGeom;
 use solidcraft_kernel::{BoolOp, boolean, box_solid, measure, revolve};
