@@ -759,6 +759,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-geom"
+version = "0.1.0"
+
+[[package]]
 name = "cad-values"
 version = "0.1.0"
 dependencies = [
@@ -6156,6 +6160,7 @@ version = "0.1.0"
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
  "serde",
  "solidcore-failure",
  "spade",
@@ -6175,6 +6180,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
  "serde",
  "solidcore",
  "solidcore-convert",

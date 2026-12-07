@@ -308,7 +308,7 @@ impl Vec3 {
     /// Negative behind `origin`.
     #[must_use]
     pub fn distance_along(self, origin: Self, direction: Self) -> f64 {
-        (self - origin).dot(direction)
+        cad_geom::vector::distance_along(self.to_array(), origin.to_array(), direction.to_array())
     }
 
     /// Cross product `self × o` (upstream `operator*` on two vectors).
@@ -397,9 +397,7 @@ impl Vec3 {
     /// Triple product `self · (b × c)` (`TripleProduct`).
     #[must_use]
     pub fn triple_product(self, b: Self, c: Self) -> f64 {
-        self.x * ((b.y * c.z) - (b.z * c.y))
-            + self.y * ((b.z * c.x) - (b.x * c.z))
-            + self.z * ((b.x * c.y) - (b.y * c.x))
+        cad_geom::vector::triple_product(self.to_array(), b.to_array(), c.to_array())
     }
 
     /// `(self × v) × self`: a vector normal to `self` in the plane of `self` and `v`
