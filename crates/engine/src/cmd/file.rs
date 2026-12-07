@@ -6236,7 +6236,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let all = ["Loose".to_string(), base.clone(), bar.clone()];
         let cmd = "file.send_to_slicer";
 
-        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf).unwrap();
+        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf, solidcraft_io::MeshQuality::Standard).unwrap();
         let objects = read(&sent.bytes);
         assert_eq!(objects.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
         // The object reaches from Base's foot to Bar's top: Bar is still where it floats.
@@ -6244,16 +6244,18 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(sent.laid.bodies.is_empty() && sent.laid.warnings.is_empty(), "{:?}", sent.laid);
 
         // One body of the component alone is an object of its own, as before.
-        let alone = read(&easyprint::export_bodies(&s, cmd, std::slice::from_ref(&bar), Format::ThreeMf).unwrap().bytes);
+        let alone = read(
+            &easyprint::export_bodies(&s, cmd, std::slice::from_ref(&bar), Format::ThreeMf, solidcraft_io::MeshQuality::Standard).unwrap().bytes,
+        );
         assert_eq!(alone.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), [bar.as_str()]);
         // An STL has no parts and is still written.
-        let stl = easyprint::export_bodies(&s, cmd, &all, Format::StlBinary).unwrap();
+        let stl = easyprint::export_bodies(&s, cmd, &all, Format::StlBinary, solidcraft_io::MeshQuality::Standard).unwrap();
         assert_eq!((stl.ext, stl.fell_back), ("stl", false));
 
         // A print face on Base (its +X side) lays the object, Bar with it: Base's 20 mm length
         // stands up from Z = 0, and the object is as wide as it was high.
         s.execute("body.print_face", &json!({"body": base, "point": [20, 10, 5]})).unwrap();
-        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf).unwrap();
+        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf, solidcraft_io::MeshQuality::Standard).unwrap();
         assert_eq!(sent.laid.bodies, std::slice::from_ref(&base), "{:?}", sent.laid.warnings);
         let objects = read(&sent.bytes);
         assert!(near(objects[1].2, [0., 20.]), "{objects:?}");

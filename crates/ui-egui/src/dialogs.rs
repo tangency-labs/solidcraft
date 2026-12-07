@@ -4244,7 +4244,7 @@ pub(crate) fn sync_hide_sketch(app: &mut SolveApp, hide: bool) {
 /// that have no other `Options` section of their own.
 pub(crate) fn hide_sketch_options_section(app: &mut SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str) {
     let mut hide = app.preferences.auto_hide_sketches;
-    crate::tool_form::render(host, [crate::tool_form::Field::section(id, "Options", true, vec![hide_sketch_field(&mut hide)])]);
+    crate::dialogs::tool_body::render(host, [crate::tool_form::Field::section(id, "Options", true, vec![hide_sketch_field(&mut hide)])]);
     sync_hide_sketch(app, hide);
 }
 fn tr(text: &str) -> &str {
