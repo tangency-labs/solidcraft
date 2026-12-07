@@ -2270,4 +2270,53 @@ mod tests {
         // the surfaces meet, so every start point is solved, as before the hull test
         assert_eq!(k.work_counters.ssi_starts_skipped(), 0);
     }
+
+    /// #27461: where the surfaces cross in part of their range, the hull test proves the pairs
+    /// far from the crossing apart, but no start point is dropped, so the intersection is bit
+    /// for bit the one without the test. The grid is tilted (`0.04 x`), so it lies 2 mm below
+    /// the band at x = 0 and crosses it near x = 50. The first version of this change dropped
+    /// the start points of the pairs proved apart and kept the rest. A dropped start point can
+    /// lead Newton to the crossing elsewhere, so the same curve was traced from another start
+    /// and its knots moved (5 golden units differed). Dropped start points show here in the
+    /// count of start points solved, which must equal the count without the test. The curves
+    /// themselves are the same on this small case even with the dropped starts (checked on 20
+    /// tilts and offsets): the goldens are where a moved knot shows.
+    #[test]
+    fn a_partial_crossing_gives_the_same_curves_with_and_without_the_hull_test() {
+        use crate::intersect::adv_surface_intersector::HULL_TEST_OFF;
+        let run = |off: bool| {
+            HULL_TEST_OFF.with(|c| c.set(off));
+            let k = Kernel::default();
+            let band = curved_band();
+            let tilted = grid_of(|x, y| band_height(y) - 2.0 + 0.04 * x);
+            let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
+            let d2 = tilted.natural_uv_domain_with_nurb(&k).unwrap();
+            let r = do_intersection(&k, &band, &d1, &tilted, &d2, [true, true], Some(0.01), None);
+            HULL_TEST_OFF.with(|c| c.set(false));
+            let apart = k.work_counters.ssi_leaf_pairs_apart();
+            let skipped = k.work_counters.ssi_starts_skipped();
+            let solved = k.work_counters.ssi_starts_solved();
+            (r.unwrap(), apart, skipped, solved)
+        };
+        let (with, apart, skipped, solved) = run(false);
+        let (without, apart_off, _, solved_off) = run(true);
+        assert!(
+            !with.curves_3d.is_empty(),
+            "the tilted grid crosses the band"
+        );
+        // the case reaches the mixed path: pairs were proved apart, yet none was skipped
+        assert!(apart > 0, "no leaf pair proved apart");
+        assert_eq!(apart_off, 0, "the switch turns the hull test off");
+        assert_eq!(
+            skipped, 0,
+            "the surfaces cross, so every start point is solved"
+        );
+        assert!(solved > 0, "no start point solved");
+        assert_eq!(solved, solved_off, "start points dropped by the hull test");
+        assert_eq!(
+            format!("{with:?}"),
+            format!("{without:?}"),
+            "the curves differ with the hull test"
+        );
+    }
 }

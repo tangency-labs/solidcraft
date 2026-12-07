@@ -298,6 +298,13 @@ const APART_DEPTH: usize = 3;
 /// tangent curves' charts `10 tol`), twice the largest.
 const APART_TOLERANCES: f64 = 20.0;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: turns [`AdvSurfaceIntersector::patches_apart`] off on this thread, so that a
+    /// test can compare an intersection with and without the hull test.
+    pub(crate) static HULL_TEST_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Unit directions along `normal` and two across it, for a separating axis test; `None`
 /// where the normal has no direction.
 fn frame_of(normal: Vec3) -> Option<[[f64; 3]; 3]> {
@@ -675,6 +682,8 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
                 .add_ssi_starts_skipped(u64::try_from(solutions.len()).unwrap_or(u64::MAX));
             solutions = SolutionArray::default();
         }
+        k.work_counters
+            .add_ssi_starts_solved(u64::try_from(solutions.len()).unwrap_or(u64::MAX));
 
         // The caches of the drops on `out.curves_3d` (upstream keeps them on the
         // curves): this loop only appends curves, so slot `i` stays curve `i`'s.
@@ -903,6 +912,10 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
     ///
     /// [`Piece::extent_along`]: crate::surface::distance_bound::Piece::extent_along
     fn patches_apart(&self, k: &Kernel, uv: [Extent2d; 2], size: [f64; 2]) -> bool {
+        #[cfg(test)]
+        if HULL_TEST_OFF.with(std::cell::Cell::get) {
+            return false;
+        }
         let tolerance = APART_TOLERANCES * self.solver.tolerance_3d;
         let index = |i: usize| {
             if i == 0 {

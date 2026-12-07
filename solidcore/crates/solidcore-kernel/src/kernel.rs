@@ -265,6 +265,7 @@ pub struct WorkCounters {
     ssi_leaf_pairs_apart: Cell<u64>,
     ssi_apart_pieces: Cell<u64>,
     ssi_starts_skipped: Cell<u64>,
+    ssi_starts_solved: Cell<u64>,
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
@@ -358,6 +359,14 @@ impl WorkCounters {
     #[must_use]
     pub fn ssi_starts_skipped(&self) -> u64 {
         self.ssi_starts_skipped.get()
+    }
+
+    /// Start points of surface intersections that `AdvSurfaceIntersector::find_interior_curves`
+    /// goes on to solve: with [`Self::ssi_starts_skipped`], every start point its tree search
+    /// found.
+    #[must_use]
+    pub fn ssi_starts_solved(&self) -> u64 {
+        self.ssi_starts_solved.get()
     }
 
     /// Inner loops of a face classified against the new face that a closed loop
@@ -890,6 +899,7 @@ impl WorkCounters {
         self.ssi_leaf_pairs_apart.set(0);
         self.ssi_apart_pieces.set(0);
         self.ssi_starts_skipped.set(0);
+        self.ssi_starts_solved.set(0);
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
@@ -1116,6 +1126,12 @@ impl WorkCounters {
     pub(crate) fn add_ssi_starts_skipped(&self, n: u64) {
         self.ssi_starts_skipped
             .set(self.ssi_starts_skipped.get().saturating_add(n));
+    }
+
+    /// Counts `n` start points solved.
+    pub(crate) fn add_ssi_starts_solved(&self, n: u64) {
+        self.ssi_starts_solved
+            .set(self.ssi_starts_solved.get().saturating_add(n));
     }
 
     /// Counts one inner loop classified against a new face.
