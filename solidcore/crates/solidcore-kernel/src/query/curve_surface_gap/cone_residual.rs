@@ -2125,8 +2125,10 @@ mod tests {
     /// (#21609) A residual is kept under everything its sweep reads: asked again with the same
     /// cone, out-of-bounds flag, net and window, it is given back, bit for bit what a kernel
     /// that keeps nothing sweeps, with no second sweep; the cone's flag flipped, the net lifted
-    /// or another window is swept on its own. A `None` is never kept. A cancelled kernel gets
-    /// its error, not the kept bound.
+    /// or another window is swept on its own. The flag is flipped both ways a kernel flips it:
+    /// on the cone and its generator, and on the cone's own surface only, in place, as the
+    /// mass integration's unclamped scope does, which leaves the cone's content as it was. A
+    /// `None` is never kept. A cancelled kernel gets its error, not the kept bound.
     #[test]
     fn a_kept_residual_is_the_swept_one_for_its_cone_flag_net_and_window() {
         use crate::surface::surface::SurfaceKind;
@@ -2153,7 +2155,17 @@ mod tests {
             ];
             let mut flipped = c.clone();
             flipped.set_out_of_bounds_enabled(!c.rev.is_out_of_bounds_enabled());
-            for cone in [c, &flipped] {
+            let scoped = c.clone();
+            scoped
+                .rev
+                .base
+                .set_out_of_bounds_enabled_in_place(!c.rev.is_out_of_bounds_enabled());
+            assert_ne!(
+                scoped.rev.is_out_of_bounds_enabled(),
+                c.rev.is_out_of_bounds_enabled(),
+                "{name}"
+            );
+            for cone in [c, &flipped, &scoped] {
                 for n in [&net, &lifted] {
                     for w in windows {
                         let swept = super::cone_net_residual_within(&keeps_none, cone, n, w);
@@ -2171,7 +2183,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, all.len() * 12);
+        assert_eq!(checked, all.len() * 18);
 
         let (name, s, _, _) = &all[0];
         let SurfaceKind::Cone(c) = s.kind() else {
