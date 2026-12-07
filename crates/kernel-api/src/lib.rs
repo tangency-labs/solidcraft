@@ -40,6 +40,7 @@ pub use solidcore_record as record;
 pub mod affine;
 pub mod asked;
 pub mod assembly;
+pub mod axes;
 pub mod body_values;
 pub mod brep_values;
 pub mod continuity;
@@ -84,6 +85,7 @@ pub mod validation;
 pub mod watch;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
+pub use axes::{AxialPiece, AxisSpread, CommonAxis, SurfaceAxes};
 pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
 pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 pub use datum::{DatumRefused, Datums};
