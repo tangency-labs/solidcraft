@@ -2,8 +2,8 @@
 //! the cable may round past. The engine resolves them against the assembly's placements and
 //! checks them along a motion; this crate holds only what a design saves.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::Document;
 
@@ -133,8 +133,10 @@ impl Document {
     }
 
     /// Whether `self` and `other` differ only in the saved cable routes and the shared id
-    /// counter: a route-only edit. Motion playback keeps its pre-study baseline across such
-    /// an edit (with the edit carried in); any other difference still discards it.
+    /// counter: a route-only edit, or a net-zero one (a route created and deleted again
+    /// leaves the routes as they were and only the counter moved). Motion playback keeps
+    /// its pre-study baseline across such an edit (with the edit carried in); any other
+    /// difference still discards it.
     pub fn differs_only_in_routes(&self, other: &Document) -> bool {
         if self.cable_routes == other.cable_routes && self.next_id == other.next_id {
             return false; // Nothing differs: the pointer check in the caller covers this.

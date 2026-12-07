@@ -953,6 +953,16 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         }
         let run = |app: &mut SolveApp, stored: Option<vfs::PathScope>| {
             if req.method == "ui.intent" {
+                // A scoped caller is authorised against the active design only. An intent that
+                // switches or loads a design would let the rest of its batch run on another one.
+                if stored.is_some()
+                    && let Some(c) = app
+                        .intent_commands(&p)
+                        .iter()
+                        .find_map(|step| switches_design(step).or_else(|| LOADS_A_FILE.into_iter().find(|id| is_command(command(step), id))))
+                {
+                    return err(format!("ui.intent: an intent runs {c}, which changes the active design; send it through engine.execute"));
+                }
                 return match app.post_module_intents(ctx, &p, req.reply.clone()) {
                     Ok(()) => {
                         // A caller with folders is authorised against this design and scope only:
@@ -1963,7 +1973,7 @@ fn ui_at(app: &mut SolveApp, at: params::At) -> Outcome {
             crate::viewport::origin_plane_target(app, &crate::viewport::projection(app, rect), &n)
         }
         At::Axis(n) => {
-            let size = crate::viewport::origin_axis_size_at(app, solidcore_record::Vec3::ZERO);
+            let size = crate::viewport::origin_axis_size_at(app, cad_values::Vec3::ZERO);
             crate::viewport::origin_axes(app).into_iter().find(|(name, _)| *name == n).map(|(_, d)| d * (size * 0.8))
         }
         At::Gizmo { name, by, turn } => crate::gizmo::handle_point(&name, by, turn),
@@ -1978,7 +1988,7 @@ fn ui_world_to_screen(app: &mut SolveApp, q: params::Points<[f64; 3]>) -> Outcom
     let Some(rect) = app.viewport.rect else { return err("no viewport") };
     let proj = crate::viewport::projection(app, rect);
     let pts: Vec<Value> =
-        q.points.iter().map(|&[x, y, z]| proj.to_screen(solidcore_record::Vec3::new(x, y, z)).map_or(Value::Null, |q| json!([q.x, q.y]))).collect();
+        q.points.iter().map(|&[x, y, z]| proj.to_screen(cad_values::Vec3::new(x, y, z)).map_or(Value::Null, |q| json!([q.x, q.y]))).collect();
     ok(json!(pts))
 }
 
@@ -1993,7 +2003,7 @@ fn ui_sketch_to_screen(app: &mut SolveApp, q: params::Points<[f64; 2]>) -> Outco
     let pts: Vec<Value> = q
         .points
         .iter()
-        .map(|&[x, y]| proj.to_screen(ss.plane.to_world(solidcore_record::Vec2::new(x, y))).map_or(Value::Null, |p| json!([p.x, p.y])))
+        .map(|&[x, y]| proj.to_screen(ss.plane.to_world(cad_values::Vec2::new(x, y))).map_or(Value::Null, |p| json!([p.x, p.y])))
         .collect();
     ok(json!(pts))
 }
@@ -2322,7 +2332,7 @@ pub(crate) fn post_background_saved(app: &mut SolveApp, events: Vec<BackgroundSa
 pub(crate) fn fit_background_camera(session: &solidcraft_engine::Session, cam: &mut Camera, fov: f64) {
     let bounds = solidcraft_engine::view::bounds(session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
     if bounds.is_empty() {
-        cam.target = solidcore_record::Vec3::ZERO;
+        cam.target = cad_values::Vec3::ZERO;
         cam.distance = 150.0;
         return;
     }
@@ -2885,9 +2895,9 @@ pub(crate) mod tests {
         h.frame();
         assert_eq!(h.call("ui.describe", json!({"all":false}))["result"]["modules"], json!([]));
         let hidden = h.call("ui.describe", json!({"all":true}));
-        assert_eq!(hidden["result"]["modules"][0]["id"], "status");
-        assert_eq!(hidden["result"]["modules"][0]["visible"], false);
-        assert_eq!(hidden["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+        let status = hidden["result"]["modules"].as_array().unwrap().iter().find(|module| module["id"] == "status").unwrap();
+        assert_eq!(status["visible"], false);
+        assert_eq!(status["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
     }
 
     #[test]
@@ -2904,9 +2914,11 @@ pub(crate) mod tests {
         assert_eq!(describe_before_paint(&h, false).pointer(units), Some(&json!("in")));
         h.app.run("document.activate", json!({"document_id":first})).unwrap();
         assert_eq!(describe_before_paint(&h, false)["modules"], json!([]));
-        let current = describe_before_paint(&h, true);
+        let all = describe_before_paint(&h, true);
+        let Some(status) = all["modules"].as_array().and_then(|m| m.iter().find(|m| m["id"] == "status")) else { panic!("no status module: {all}") };
+        let current = json!({"modules": [status]});
         assert_eq!(current.pointer(units), Some(&json!("mm")));
-        assert_eq!(current["modules"][0]["visible"], false);
+        assert_eq!(status["visible"], false);
     }
 
     #[test]
@@ -2931,6 +2943,29 @@ pub(crate) mod tests {
             );
             assert_eq!(description["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["pressed"], open);
         }
+    }
+
+    #[test]
+    fn control_scoped_intent_refuses_a_design_switch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frame();
+        let all = describe_before_paint(&h, true).to_string();
+        // Any catalog action that loads a file or switches designs will do.
+        let ids: Vec<String> = ["file.insert_step", "file.insert_mesh", "doc.open", "view.next_tab", "document.close"]
+            .iter()
+            .filter_map(|c| {
+                let needle = format!(r#""command":{{"id":"{c}""#);
+                let at = all.find(&needle)?;
+                let start = all[..at].rfind(r#""id":"catalog/"#)? + 6;
+                Some(all[start..start + all[start..].find('"')?].to_string())
+            })
+            .collect();
+        let Some(node) = ids.first() else { panic!("no design-changing catalog action") };
+        let intent = json!({"node":node,"instance":{"module":"catalog","instance":0},"act":"activate","phase":"commit",
+            "allow_paths":[std::env::temp_dir().to_string_lossy()]});
+        let reply = h.call("ui.intent", intent);
+        assert!(reply.to_string().contains("changes the active design"), "{reply}");
     }
 
     #[test]
@@ -6362,7 +6397,7 @@ pub(crate) mod tests {
         );
 
         // What is under the pointer is a selection-like item, not the viewport's Debug text.
-        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: "Body1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) });
+        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: "Body1".into(), index: 2, point: cad_values::Vec3::new(1.0, 2.0, 3.0) });
         let hover = json!({"type": "face", "body": "Body1", "index": 2, "point": [1.0, 2.0, 3.0]});
         assert_eq!(h.call("ui.selection", json!({}))["result"]["hover"], hover);
     }
@@ -6513,9 +6548,7 @@ pub(crate) mod tests {
         let edge = h.app.session.execute("model.edges", &json!({"body": "Body1"})).expect("edges")["edges"][0].clone();
         let face_name = face["name"].as_str().expect("face name").to_string();
         let edge_name = edge["name"].as_str().expect("edge name").to_string();
-        let vec3 = |v: &Value| {
-            solidcraft_kernel::api::record::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0))
-        };
+        let vec3 = |v: &Value| cad_values::Vec3::new(v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0));
         let face_sel = Sel::Face { body: "Body1".into(), index: face["index"].as_u64().unwrap_or(0) as usize, point: vec3(&face["centroid"]) };
         let edge_sel = Sel::Edge { body: "Body1".into(), index: edge["index"].as_u64().unwrap_or(0) as usize, point: vec3(&edge["mid"]) };
         let body_sel = Sel::Body { name: "Body1".into() };

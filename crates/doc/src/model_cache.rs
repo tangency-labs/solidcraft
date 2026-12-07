@@ -373,7 +373,7 @@ impl BodyKey {
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
-            support_frame: b.support_frame.map(|m| m.map(|col| col.map(f64::to_bits))),
+            support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
         }
     }
 }
@@ -535,10 +535,10 @@ impl Writer {
         if let Some(source) = &b.source_name {
             r["source_name"] = json!(source);
         }
-        if b.source_transform != crate::IDENTITY {
-            r["source_transform"] = json!(b.source_transform);
+        if *b.source_transform != crate::IDENTITY {
+            r["source_transform"] = json!(*b.source_transform);
         }
-        if let Some(m) = b.support_frame {
+        if let Some(m) = b.support_frame.as_deref() {
             r["support_frame"] = json!(m);
         }
         if let Some(line) = &b.frame_member_line {
@@ -1040,14 +1040,14 @@ impl SavedModel {
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: transform"));
                 }
-                b.source_transform = m;
+                b.source_transform = m.into();
             }
             if let Some(m) = r.get("support_frame") {
                 let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: support frame"));
                 }
-                b.support_frame = Some(m);
+                b.support_frame = Some(std::sync::Arc::new(m));
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
@@ -1683,6 +1683,7 @@ impl Model {
                 unkept: false,
                 unkept_error: false,
                 state: state.clone(),
+                unchecked: None,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -1877,6 +1878,7 @@ impl Model {
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
+                unchecked: None,
             };
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
             // and pieces of split lines included, needs reevaluation for trims. Path bodies
@@ -2081,6 +2083,7 @@ fn cache_adopted_result(
         lost_projections: None,
         ms: r.ms,
         state: r.state.clone(),
+        unchecked: None,
     };
     // And what it changed, by what it read, as an evaluation keeps it: the first edit
     // after opening then evaluates only the features that read what the edit changed,
@@ -2108,7 +2111,7 @@ fn cache_adopted_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::Sketch;
 
     /// A failing sketch's lost projections read back as they were saved, so a design opened
