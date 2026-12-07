@@ -11078,7 +11078,7 @@ mod tests {
         doc.feature_mut(mc_id).unwrap().suppressed = true;
         let mut other_session = Session::default();
         run(&mut other_session, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box"}));
-        let box_feat = other_session.doc.features.pop().unwrap();
+        let box_feat = other_session.doc.features.last().cloned().unwrap();
         let other_id = doc.add_feature(box_feat.kind, None).unwrap();
         let suppressed_saved = solidcraft_doc::SavedModel {
             records: json!({
