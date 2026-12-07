@@ -6,7 +6,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
-use crate::{EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
+use crate::{Contact, EdgeOnFace, KernelError, OpenStretch, Result, SideEdges, guard};
 
 /// What [`Body::nearest_in_section`] finds: the faces' points and their distance, or why there
 /// are none (solidcore-ops' own).
@@ -264,6 +264,16 @@ impl From<std::sync::Arc<Brep>> for RecordCell {
     }
 }
 
+/// What one SMLib integration of a body's record gives, kept in one slot so a clone shares both
+/// and a body with a slot of its own (made anew, or rigidly moved) has neither: `(volume, area,
+/// centroid)`, and the inertia tensor about the centroid at unit density (mm⁵, world axes, row by
+/// row). The tensor is empty when the values were seeded from a saved cache, which keeps none.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MassKept {
+    pub(crate) values: Option<(f64, f64, Vec3)>,
+    pub(crate) inertia: Option<[[f64; 3]; 3]>,
+}
+
 /// A solid body (one or more closed shells), or a mesh body (triangles only, like an imported
 /// 3MF or STL: it renders, measures and exports, but B-rep features cannot use it). Cheap to
 /// clone; never mutated in place.
@@ -292,9 +302,10 @@ pub struct Body {
     /// The last volume measured for this record and the tolerance it was measured at, shared by
     /// clones because they share the record.
     pub(crate) volume: Option<std::sync::Arc<std::sync::Mutex<Option<(u64, f64)>>>>,
-    /// SMLib mass properties `(volume, area, centroid)` measured on first use and shared by clones
-    /// because they share the record; reset on rigid moves because the centroid moves.
-    pub(crate) mass: std::sync::Arc<std::sync::Mutex<Option<(f64, f64, Vec3)>>>,
+    /// SMLib mass properties measured on first use and shared by clones because they share the
+    /// record; reset on rigid moves because the centroid moves and a turn turns the tensor
+    /// ([`MassKept`]).
+    pub(crate) mass: std::sync::Arc<std::sync::Mutex<MassKept>>,
     /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
     /// because they share the record.
     pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
@@ -1175,7 +1186,7 @@ impl Body {
             outline: std::sync::Arc::default(),
             size,
             volume: Some(std::sync::Arc::new(std::sync::Mutex::new(None))),
-            mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
@@ -2718,7 +2729,7 @@ impl Body {
             // exact bounds move.
             size: self.size,
             volume: self.volume.clone(),
-            mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
@@ -2764,7 +2775,7 @@ impl Body {
             outline: std::sync::Arc::default(),
             size: self.size,
             volume: self.volume.clone(),
-            mass: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            mass: std::sync::Arc::default(),
             // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
@@ -2994,12 +3005,12 @@ impl Body {
     /// Whether [`crate::measure_mass`] has a populated SMLib mass-properties cache entry.
     #[doc(hidden)]
     pub fn has_cached_mass(&self) -> bool {
-        self.mass.lock().ok().is_some_and(|g| g.is_some())
+        self.mass.lock().ok().is_some_and(|g| g.values.is_some())
     }
 
     /// Cached SMLib mass properties `(volume, area, centroid)` if already measured on this record.
     pub(crate) fn cached_mass(&self) -> Option<(f64, f64, Vec3)> {
-        self.mass.lock().ok().and_then(|g| *g)
+        self.mass.lock().ok().and_then(|g| g.values)
     }
 
     /// Cached tight bounding box ([`Body::exact_bounds`]) if already measured on this record.
@@ -3035,7 +3046,7 @@ impl Body {
             && centroid.is_finite()
         {
             let mut slot = self.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.get_or_insert((volume, area, centroid));
+            slot.values.get_or_insert((volume, area, centroid));
             if let Some(cell) = &self.volume
                 && let Ok(mut vslot) = cell.lock()
             {
@@ -4424,6 +4435,20 @@ impl Body {
         body.open_stretches(run, gap, air, tol).map_err(|e| ops_failure("open stretches", e))
     }
 
+    /// Every contact between this body and `other` within `reach`, this body as body 0
+    /// ([`solidcore_ops::edge_contacts::contacts`]): inside corners first (this body's edges on
+    /// `other`'s faces, then `other`'s on this body's), then flush edges, a corner found from an
+    /// edge of each given once. Both bodies are only read.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a `reach` that is not finite and at least 0 or a `tol` that is
+    /// not finite and positive; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn contacts_with(&self, other: &Body, reach: f64, tol: f64) -> Result<Vec<Contact>> {
+        const WHAT: &str = "contacts";
+        let (a, b) = (self.exact_form(WHAT)?, other.exact_form(WHAT)?);
+        solidcore_ops::edge_contacts::contacts((&a.0, &a.1), (&b.0, &b.1), reach, tol).map_err(|e| ops_failure(WHAT, e))
+    }
+
     /// The closest points of `p` and faces `faces` (as trimmed) and edges `edges` (over their
     /// intervals), by the kernel's minimum-distance solve on the exact geometry
     /// ([`solidcore_ops::Body::closest_to_point`]). `None` where the solve finds no points.
@@ -5282,6 +5307,21 @@ pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::mea
         })
         .collect();
     solidcore_ops::measure::straight_direction(&reads).map_err(|e| ops_failure("straight direction", e))
+}
+
+/// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`
+/// leaves open beside it, each in turn on what the ones before left
+/// ([`solidcore_ops::edge_contacts::open_stretches_among`]); a mesh body among them cuts nothing.
+/// `gap` and `air` are the contact's own, each stretch's `t` is along `run`. The bodies are only
+/// read.
+///
+/// # Errors
+/// As [`Body::open_stretches`].
+pub fn open_stretches_among(others: &[&Body], run: [[f64; 3]; 2], gap: [f64; 2], air: [f64; 3], tol: f64) -> Result<Vec<OpenStretch>> {
+    const WHAT: &str = "open stretches";
+    let forms = others.iter().filter(|b| !b.is_mesh()).map(|b| b.exact_form(WHAT)).collect::<Result<Vec<_>>>()?;
+    let bodies: Vec<&solidcore_ops::Body> = forms.iter().map(|form| &form.0).collect();
+    solidcore_ops::edge_contacts::open_stretches_among(&bodies, run, gap, air, tol).map_err(|e| ops_failure(WHAT, e))
 }
 
 pub(crate) fn ops_failure(what: &str, e: solidcore_ops::Error) -> KernelError {

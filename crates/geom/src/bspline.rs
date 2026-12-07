@@ -255,6 +255,127 @@ pub(crate) fn insert_row<P: Blend>(p: usize, knots: &[f64], ctrl: &[P], u: f64) 
     Ok((nk, q))
 }
 
+/// Each knot of `us` inserted until it repeats `times` times, in order, into a B-spline with
+/// degree `p`, knots and homogeneous control points: the knots and points that calling
+/// [`insert_knot`] once per missing repeat gives (`while` the count of `u` is below `times`,
+/// insert `u`), the same arithmetic in the same order, so the same numbers to the last bit.
+/// Cutting a curve into its Bézier spans is this with every knot of its domain and `times = p`.
+///
+/// Calling [`insert_knot`] that way copies and checks the whole curve once per insertion, so
+/// cutting a 500-point spline took about a million steps (T-5058: a sketch on a rounded
+/// spline's top face cut its rim's projection every frame). An insertion only changes the `p`
+/// points before the knot, and with `us` increasing every insertion lands at or after the one
+/// before it: the points before that are final, and the knots and points after it are the
+/// input's own. Here each is copied once, so the work is the curve's length plus `p` blends per
+/// insertion. Input this cannot take that way (`us` not increasing or past the domain, knots not
+/// in order) goes through [`insert_knot`] itself, with its errors.
+pub fn insert_to_multiplicity(p: usize, knots: &[f64], ctrl: &[HPoint], us: &[f64], times: usize) -> SplineResult<(Vec<f64>, Vec<HPoint>)> {
+    let n = ctrl.len();
+    let in_order = n > p
+        && knots.len() == n + p + 1
+        && check_knots(knots).is_ok()
+        && us.windows(2).all(|w| w[0] <= w[1])
+        && knots.get(p).zip(knots.get(n)).is_some_and(|(&lo, &hi)| us.iter().all(|&u| lo <= u && u <= hi));
+    if !in_order {
+        let (mut k, mut c) = (knots.to_vec(), ctrl.to_vec());
+        for &u in us {
+            while k.iter().filter(|x| **x == u).count() < times {
+                (k, c) = insert_knot(p, &k, &c, u)?;
+            }
+        }
+        return Ok((k, c));
+    }
+    // The curve as it stands: `kf` then the input's knots from `kb` on, `cf` then its points
+    // from `cb` on. The knots stay in order, each insertion putting `u` after the last knot not
+    // above it.
+    let (mut kf, mut kb): (Vec<f64>, usize) = (Vec::with_capacity(knots.len() + us.len() * times), 0);
+    let (mut cf, mut cb): (Vec<HPoint>, usize) = (Vec::with_capacity(n + us.len() * times), 0);
+    for &u in us {
+        loop {
+            let len = kf.len() + knots.len() - kb;
+            let at = |i: usize| if i < kf.len() { kf.get(i).copied() } else { knots.get(kb + i - kf.len()).copied() };
+            // The repeats of `u`: a run, the knots being in order.
+            let first = partition(len, &at, |x| x < u);
+            if partition(len, &at, |x| x <= u) - first >= times {
+                break;
+            }
+            if len >= MAX_KNOTS {
+                return Err(SplineError::TooLarge("too many knots".into()));
+            }
+            let n = len - p - 1;
+            let k = span_of(len, &at, p, n, u).ok_or_else(|| SplineError::Invalid(format!("knot {u} is outside the domain")))?;
+            // What the insertion reads: knots up to k + p, points up to k.
+            while kf.len() <= k + p {
+                let Some(&x) = knots.get(kb) else { break };
+                kf.push(x);
+                kb += 1;
+            }
+            while cf.len() <= k {
+                let Some(&q) = ctrl.get(cb) else { break };
+                cf.push(q);
+                cb += 1;
+            }
+            let kn = |i: usize| kf.get(i).copied().unwrap_or(0.0);
+            // Point k moves up one; points k − p + 1 ..= k blend with the one before, the
+            // highest first so each reads its neighbour unchanged ([`insert_row`]).
+            let last = cf.get(k).copied().unwrap_or(HPoint::ZERO);
+            cf.insert(k + 1, last);
+            for i in (k + 1 - p..=k).rev() {
+                if kn(i + p) > kn(i) {
+                    let (alpha, beta) = HPoint::factors(kn(i), u, kn(i + p));
+                    let (Some(&here), Some(&before)) = (cf.get(i), cf.get(i - 1)) else { continue };
+                    if let Some(slot) = cf.get_mut(i) {
+                        *slot = here.blend(alpha, before, beta);
+                    }
+                }
+            }
+            kf.insert(k + 1, u);
+        }
+    }
+    kf.extend_from_slice(knots.get(kb..).unwrap_or_default());
+    cf.extend_from_slice(ctrl.get(cb..).unwrap_or_default());
+    Ok((kf, cf))
+}
+
+/// How many of the first `len` knots `at` gives satisfy `below` (they come first: the knots are
+/// in order), by bisection.
+fn partition(len: usize, at: &impl Fn(usize) -> Option<f64>, below: impl Fn(f64) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if at(mid).is_some_and(&below) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// [`find_span`] over knots read through `at` (`len` of them).
+fn span_of(len: usize, at: &impl Fn(usize) -> Option<f64>, p: usize, n: usize, u: f64) -> Option<usize> {
+    if n <= p || len != n + p + 1 || !u.is_finite() {
+        return None;
+    }
+    let (lo, hi) = (at(p)?, at(n)?);
+    let slack = DOMAIN_ROUNDING * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
+    if u < lo - slack || u > hi + slack {
+        return None;
+    }
+    let u = u.clamp(lo, hi);
+    let mut k = if u >= hi {
+        n - 1
+    } else {
+        // Knots p..n not above u, as `find_span` counts them.
+        let below = partition(n, at, |x| x <= u).max(p) - p;
+        p + below.checked_sub(1)?
+    };
+    while k > p && !(at(k)? < at(k + 1)?) {
+        k -= 1;
+    }
+    Some(k)
+}
+
 /// The piece of a B-spline (degree `p`, knots, homogeneous control points) on `[a, b]`, a
 /// sub-interval of its domain, as a clamped B-spline of its own whose domain is exactly
 /// `[a, b]`: the same points at the same parameters. Exact up to rounding: Boehm insertion of
@@ -1193,6 +1314,64 @@ pub(crate) mod tests {
             assert!(surface.iso_curve_segment(Dir::S, 0.5, range).is_err());
         }
         assert!(surface.iso_curve_segment(Dir::S, f64::INFINITY, [0.0, 1.0]).is_err());
+    }
+
+    /// T-5058: inserting every knot to a multiplicity in one pass gives exactly what one
+    /// [`insert_knot`] per repeat gives, bit for bit, on clamped, open, rational and long curves,
+    /// and input it cannot take in one pass (knots out of order, `us` decreasing or outside the
+    /// domain) gives what the repeated insertion gives, errors too.
+    #[test]
+    fn insertion_to_a_multiplicity_is_repeated_boehm_insertion() {
+        let repeated = |p: usize, knots: &[f64], ctrl: &[HPoint], us: &[f64], times: usize| -> SplineResult<(Vec<f64>, Vec<HPoint>)> {
+            let (mut k, mut c) = (knots.to_vec(), ctrl.to_vec());
+            for &u in us {
+                while k.iter().filter(|x| **x == u).count() < times {
+                    (k, c) = insert_knot(p, &k, &c, u)?;
+                }
+            }
+            Ok((k, c))
+        };
+        type Bits = Result<(Vec<u64>, Vec<u64>), SplineError>;
+        fn bits(r: &SplineResult<(Vec<f64>, Vec<HPoint>)>) -> Bits {
+            r.clone().map(|(k, c)| (k.iter().map(|x| x.to_bits()).collect(), c.iter().flat_map(|q| [q.x, q.y, q.z, q.w].map(f64::to_bits)).collect()))
+        }
+        let mut rng = Lcg(5058);
+        let mut cases: Vec<(usize, Vec<f64>, Vec<HPoint>)> = Vec::new();
+        for (p, n) in [(1, 6), (2, 9), (3, 12), (3, 500), (5, 40)] {
+            let ctrl: Vec<HPoint> =
+                (0..n).map(|_| HPoint::weighted(Vec3::new(rng.unit(), rng.unit(), rng.unit()) * 50.0, 0.25 + rng.unit())).collect();
+            // Clamped, with uneven interior knots, some already repeated.
+            let mut interior: Vec<f64> = (0..n - p - 1).map(|_| (rng.unit() * 8.0).round() / 8.0 * 0.98 + 0.01).collect();
+            interior.sort_by(f64::total_cmp);
+            let mut clamped = vec![0.0; p + 1];
+            clamped.extend(&interior);
+            clamped.extend(vec![1.0; p + 1]);
+            cases.push((p, clamped, ctrl.clone()));
+            // Open and uniform: its domain ends repeat once.
+            cases.push((p, (0..n + p + 1).map(|i| i as f64 * 0.5).collect(), ctrl));
+        }
+        for (p, knots, ctrl) in &cases {
+            let (lo, hi) = (knots[*p], knots[ctrl.len()]);
+            let mut domain: Vec<f64> = knots.iter().copied().filter(|x| *x >= lo && *x <= hi).collect();
+            domain.dedup();
+            for times in [1, *p, p + 1] {
+                let want = repeated(*p, knots, ctrl, &domain, times);
+                assert!(want.is_ok(), "degree {p}, {} points", ctrl.len());
+                assert_eq!(bits(&insert_to_multiplicity(*p, knots, ctrl, &domain, times)), bits(&want), "degree {p}, times {times}");
+            }
+            // New knots between the old ones, and the domain's ends.
+            let fresh = [lo, lo + (hi - lo) * 0.123, lo + (hi - lo) * 0.5, hi];
+            assert_eq!(bits(&insert_to_multiplicity(*p, knots, ctrl, &fresh, *p)), bits(&repeated(*p, knots, ctrl, &fresh, *p)));
+            // What one pass cannot take: decreasing, past the domain, not a number.
+            for us in [vec![hi, lo], vec![lo - 1.0], vec![hi + 1e-15], vec![f64::NAN]] {
+                assert_eq!(bits(&insert_to_multiplicity(*p, knots, ctrl, &us, *p)), bits(&repeated(*p, knots, ctrl, &us, *p)), "{us:?}");
+            }
+        }
+        let (p, knots, ctrl) = &cases[2];
+        let mut shuffled = knots.clone();
+        shuffled.swap(5, 9);
+        assert_eq!(bits(&insert_to_multiplicity(*p, &shuffled, ctrl, &[0.5], *p)), bits(&repeated(*p, &shuffled, ctrl, &[0.5], *p)));
+        assert!(insert_to_multiplicity(*p, &knots[1..], ctrl, &[0.5], *p).is_err());
     }
 
     #[test]
