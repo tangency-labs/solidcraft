@@ -88,6 +88,15 @@ pending. Scripts and agents do the same with `occurrence.drag {occurrence or pat
 which moves the placement by `point - at` in world coordinates and answers the placements it
 `moved`.
 
+**Snap parts together in Assemble mode.** While you drag a part in Assemble mode, the face you
+grabbed snaps to the other parts: its corners, the middles of its straight edges, its centre and
+the centres of its holes and round edges (a pin's end centres) land exactly on the same kinds of
+points of another part when you bring them within a few pixels. Centre to centre, centre to middle
+and corner to corner all snap, and a hole's or pin's centre also slides onto another part's
+parallel axis. A marker shows the point it snapped to, and letting go there keeps that position,
+in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centres, Middles,
+Corners and Axes on or off.
+
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
 **Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
