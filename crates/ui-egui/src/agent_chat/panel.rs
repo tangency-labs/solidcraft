@@ -1860,7 +1860,7 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
     // The height inside the margins, less a point so rounding never shows a scroll bar.
     let room = (height - 2.0 * f32::from(margin) - 1.0).max(0.0);
     let mut prose_rects = Vec::new();
-    let scroll_id = ui.make_persistent_id("sc_agent_chat_scroll");
+    let scroll_id = ui.make_persistent_id(egui::IdSalt::new("sc_agent_chat_scroll"));
     let conv_id = chat.ensure_conversation_scroll_id();
     let owner_key = scroll_id.with("conversation_id");
     let previous_owner = ui.ctx().data(|d| d.get_temp::<u64>(owner_key));
@@ -4844,6 +4844,26 @@ mod tests {
         // Returning to chat A in the same host scope restores chat A's bottom offset.
         let (a_restored, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
         assert!((a_restored - a_bottom).abs() < 1.0, "per-tab chat A lost its scroll after rendering chat B: expected={a_bottom}, got={a_restored}");
+
+        // #28309: `last_scroll_area_id` must match `ScrollArea`'s own persistent state key so
+        // mid-transcript (non-bottom) offsets restore cleanly across conversations sharing a host.
+        let scroll_key = chat_a.last_scroll_area_id.expect("scroll_id recorded");
+        let mut mid_state = egui::scroll_area::State::load(&ctx, scroll_key).expect("scroll_id must match ScrollArea::id_salt state");
+        mid_state.offset.y = 80.0;
+        mid_state.store(&ctx, scroll_key);
+        let (a_mid, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+        assert!((a_mid - 80.0).abs() < 1.0, "expected scrolled-up chat A at 80.0, got={a_mid}");
+
+        let mut chat_c = AgentChat::default();
+        seed_long_conversation(&mut chat_c, 20);
+        let (c_bottom, _) = draw_transcript_in_scope(&ctx, &mut chat_c, &view, "shared-host", size);
+        assert!(c_bottom > 200.0);
+
+        let (a_mid_restored, _) = draw_transcript_in_scope(&ctx, &mut chat_a, &view, "shared-host", size);
+        assert!(
+            (a_mid_restored - a_mid).abs() < 1.0,
+            "returning to scrolled-up chat A in shared host lost mid offset: expected={a_mid}, got={a_mid_restored}"
+        );
     }
 
     /// #28309: Clearing a conversation forgets saved scroll state cleanly.
