@@ -2261,7 +2261,7 @@ impl Sketch {
                 let (Some(pa), Some(pb)) = (self.point(a), self.point(b)) else { continue };
                 let near = if p.dist(pa) <= p.dist(pb) { pa } else { pb };
                 // A line only needs one when the corner is beyond its ends.
-                let inside = {
+                let inside = matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. })) && {
                     let d = pb - pa;
                     let t = (p - pa).dot(d) / d.dot(d).max(1e-300);
                     (0.0..=1.0).contains(&t)
