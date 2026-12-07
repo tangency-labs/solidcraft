@@ -77,7 +77,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
-        .icon("new").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
+        .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Model Feature Control Frame", crate::checked!("annotation.frame.edit", frame_edit))
         .icon("edit").contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("inspect").noundo().read_only().contract(&FRAME_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("frame: id → the saved record, its text, the faces and edges it references by persistent name, its status (a lost reference reads lost and is kept) and why it needs attention. Read-only."),
     CommandSpec::new(DATUM_ADD, "Add Model Datum Feature", crate::checked!("annotation.datum.add", datum_add))
-        .icon("new").contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
+        .at("SOLID", "INSPECT").icon("drawing_datum").contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls (as annotation.frame.add); at: [x, y] the middle of the box's lower side, mm on the plane; letters?: one or two capitals without I, O and Q, not used in the component (default: the next free letter); dry_run? → the datum feature. One undo step."),
     CommandSpec::new(DATUM_EDIT, "Edit Model Datum Feature", crate::checked!("annotation.datum.edit", datum_edit))
         .icon("edit").contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
@@ -131,6 +131,12 @@ fn view_axes(view: &str) -> Option<(Vec3, Vec3, &'static str)> {
         "left" => (v(0.0, -1.0, 0.0), v(0.0, 0.0, 1.0), "Left"),
         _ => return None,
     })
+}
+
+/// The plane `annotation.plane.add {on: {view}}` makes for standard view `view`: square to it,
+/// through the origin, Z up.
+pub fn view_plane(view: &str) -> Option<Plane> {
+    view_axes(view).map(|(x, y, _)| Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y })
 }
 
 fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -459,7 +465,13 @@ fn attention(
     id: u64,
 ) -> (String, Vec<String>) {
     let mut out = Vec::new();
-    let status = s.doc.resolve_model_controls(&s.model, plane, controls).0;
+    let status = match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
+        // A frame on a size dimension is lost with what the dimension measures.
+        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
+            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
+        }
+        status => status,
+    };
     let lost = !matches!(status, Status::Ok);
     let (word, why, _) = status_words(status);
     if lost {
@@ -663,14 +675,12 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             // Evaluated now, lazily (RFC 0025): the plane's links found again by name on the model
             // as it is. A lost link marks the dimensions on it lost; the others still read.
             let plane_status = status_words(s.doc.annotation_plane_status(&s.model, plane)).0;
-            let mut sketch = plane.sketch.clone();
-            let mut lost = Vec::new();
-            let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
-            let lost: Vec<&str> = lost.iter().map(|l| l.link.as_str()).collect();
+            let now = plane_now(s, plane);
+            let sketch = &now.sketch;
             for c in sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
-                let links = dimension_links(&sketch, c);
-                let gone = links.iter().any(|l| lost.contains(&l.id.as_str()));
-                let measured = solidcraft_sketch::measure_dimension(&sketch, &c.kind);
+                let links = dimension_links(sketch, c);
+                let gone = now.is_lost(&c.id);
+                let measured = solidcraft_sketch::measure_dimension(sketch, &c.kind);
                 let mut attention = Vec::new();
                 if gone {
                     attention.push("what it measures is gone from the model".to_owned());
@@ -707,6 +717,52 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     json(ListResult { items })
+}
+
+/// An annotation plane's sketch as the model is now (RFC 0025: worked out when read): its links found
+/// again on the model by name, and which of its dimensions measure geometry the model no longer
+/// has. A lost link keeps its last geometry, so a lost dimension stays where it was.
+#[derive(Clone, Debug)]
+pub struct PlaneNow {
+    pub sketch: solidcraft_sketch::Sketch,
+    /// The ids of the dimensions whose links' names find nothing now.
+    pub lost: Vec<String>,
+}
+
+impl PlaneNow {
+    /// Dimension `constraint` measures geometry the model no longer has.
+    pub fn is_lost(&self, constraint: &str) -> bool {
+        self.lost.iter().any(|c| c == constraint)
+    }
+}
+
+/// [`PlaneNow`] for `plane`.
+pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
+    let mut sketch = plane.sketch.clone();
+    let mut lost = Vec::new();
+    let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
+    // Every dimension on a plane is driven: each reads what it measures on the geometry as found
+    // now, whether or not the refresh solved the sketch.
+    let measured: Vec<(usize, f64)> = sketch
+        .constraints
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.driven && c.kind.is_dimension())
+        .filter_map(|(i, c)| solidcraft_sketch::measure_dimension(&sketch, &c.kind).map(|v| (i, v)))
+        .collect();
+    for (i, v) in measured {
+        if let Some(c) = sketch.constraints.get_mut(i) {
+            c.kind.set_value(v);
+        }
+    }
+    let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).collect();
+    let lost = sketch
+        .constraints
+        .iter()
+        .filter(|c| c.kind.is_dimension() && dimension_links(&sketch, c).iter().any(|l| lost_links.contains(&l.id.as_str())))
+        .map(|c| c.id.clone())
+        .collect();
+    PlaneNow { sketch, lost }
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.

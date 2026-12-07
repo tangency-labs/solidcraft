@@ -938,7 +938,7 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
         for count in 2..=4 {
             let what = format!("{family}, {count} sections");
             let sections: Vec<(Plane, Vec<Piece>)> = (0..count).map(at).collect();
-            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], false).unwrap();
+            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false).unwrap();
             let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
             assert_eq!(joined.face_count(), alone.face_count(), "{what}");
             let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
@@ -974,7 +974,7 @@ fn a_piece_in_halves_stays_in_halves_at_a_matched_tangent_joint() {
     };
     let sections = [section(0, 10.0), section(1, 20.0)];
     assert!(!smlib_sweeps::loft_joined_turns_back(&sections).unwrap(), "a curve for the skin turns back past 160°");
-    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], false).unwrap();
+    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false).unwrap();
     let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
     assert!(joined.validity().is_empty(), "{:?}", joined.validity());
     assert_eq!(joined.face_count(), alone.face_count());
@@ -1303,7 +1303,7 @@ fn a_loft_from_a_blob_to_a_folded_outline_does_not_pass_through_itself() {
         .unwrap();
     let rb::Surface::Spline { points, .. } = side else { panic!("a side wall that is not a spline: {side:?}") };
     assert_eq!(points.len(), 2, "the side wall is ruled from the first section to the second");
-    let e = solidcraft_geom::brep::eval::SurfaceEval::new(side).unwrap();
+    let e = solidcraft_kernel_services::brep::eval::SurfaceEval::new(side).unwrap();
     for k in 1..50 {
         let u = f64::from(k) / 50.0;
         let ring: Vec<Vec2> = (0..1500)

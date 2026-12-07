@@ -2,6 +2,9 @@
 //! models built by hand from boxes and a cylinder, with the values the design's own readers give
 //! (the design's walk, shown placements, looks) written out.
 
+// They read and write exact shapes through solidcore-cadir (the `cadir` feature).
+#![cfg(feature = "cadir")]
+
 use std::collections::{HashMap, HashSet};
 
 use cad_values::Vec3;

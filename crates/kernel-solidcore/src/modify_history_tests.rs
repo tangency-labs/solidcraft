@@ -647,14 +647,25 @@ mod smlib {
     /// tangency-labs/solidcore#380: a closed shell whose wall leaves no room inside the body is
     /// refused before SMLib's offset sees it, by the body's own inradius (the L's legs are 15
     /// wide, the largest ball fits at the inner corner: 15 * sqrt(2) / (1 + sqrt(2)) = 8.79),
-    /// never by its box (whose half extent, 10, the old guard used).
+    /// never by its box (whose half extent, 10, the old guard used). The deepest point the
+    /// search reports is what it found, not the inradius (#27213: "found", not "is"): measured
+    /// 8.784922, 0.0019 short of the inner corner's 8.786797.
     #[test]
     fn a_wall_with_no_room_inside_is_refused() {
         let b = ell();
+        // 15 sqrt 2 / (1 + sqrt 2) = 8.786797..., rounded up
+        let inradius = 8.786_8;
         for t in [8.8, 9.5, 12.0] {
-            let e = offset_backend::shell(&b, &[], t).unwrap_err();
-            assert!(e.to_string().contains("no room"), "{t}: {e}");
+            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
+            assert!(e.contains("no room"), "{t}: {e}");
+            let deepest =
+                e.split("the deepest point the search found is ").nth(1).and_then(|r| r.split(" mm").next()).and_then(|d| d.parse::<f64>().ok());
+            assert!(deepest.is_some_and(|d| d > 8.78 && d <= inradius), "{t}: {e}");
         }
+        // 8.78 leaves a cavity 0.0136 across at the inner corner: the room test finds it, and
+        // the offset is what refuses it (an edge of the wall closes to nothing)
+        let e = offset_backend::shell(&b, &[], 8.78).unwrap_err().to_string();
+        assert!(!e.contains("no room") && e.contains("closes to nothing"), "{e}");
         let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], 8.8).unwrap_err();
         assert!(e.to_string().contains("no room"), "{e}");
     }
@@ -824,6 +835,25 @@ mod smlib {
         }
     }
 
+    /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
+    /// their gap, which is the refused wall itself: the walls meet there at that wall, so the hint
+    /// says a wall must be thinner than it, never that the refused wall is the largest that fits.
+    #[test]
+    fn a_shell_where_the_walls_meet_asks_for_a_thinner_wall_than_the_refused_one() {
+        use crate::offset_backend::thinner_shell_hint;
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as SmError;
+        let failure = SmError::RefusedWithDiagnostic {
+            refusal: Ops::OffsetRefused { face: None, why: Why::WallsMeetAcross { distance: -2.0, largest: 2.0 } },
+            diagnostic: "offset::…".into(),
+        };
+        let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
+        let e = thinner_shell_hint(2.0, &failure, first, |w| w <= 1.0).to_string();
+        assert!(e.contains("shell: a wall of 2 mm does not fit: the wall reaches half the width between two opposite faces"), "{e}");
+        assert!(e.contains("a wall there must be thinner than 2 mm") && e.contains("a wall of 1 mm builds"), "{e}");
+        assert!(!e.contains("largest wall that fits"), "{e}");
+    }
+
     /// The typed refusal SMLib gives a closed shell of `b` with a wall of `t`.
     fn closed_shell_refusal(b: &Body, t: f64) -> solidcraft_smlib::Error {
         let (sb, _) = crate::native::smlib_body_ordered(b).unwrap();
@@ -988,6 +1018,20 @@ mod smlib {
                 assert!(!e.contains("shell_brep") && !e.contains("status") && !e.contains("1001"), "{e}");
             }
         }
+    }
+
+    /// A fold refusal is refused at once only where the kernel bounds it under the wall: a
+    /// fold with no bound, or any other refusal, goes on to the thinner walls.
+    #[test]
+    fn only_a_bounded_fold_skips_the_thinner_walls() {
+        use crate::offset_backend::fold_bound;
+        use solidcraft_smlib::Error as SmError;
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(0.67), at: Some([1.0, 2.0, 3.0]) }, 3.0), Some(0.67));
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(0.0), at: None }, 3.0), Some(0.0));
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: None, at: None }, 3.0), None);
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(3.5), at: None }, 3.0), None);
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(f64::NAN), at: None }, 3.0), None);
+        assert_eq!(fold_bound(&SmError::NotSolid, 3.0), None);
     }
 
     #[test]
