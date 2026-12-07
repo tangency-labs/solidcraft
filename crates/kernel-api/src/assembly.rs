@@ -28,6 +28,13 @@ fn invalid(m: impl std::fmt::Display) -> AssemblyError {
 
 type Result<T> = std::result::Result<T, AssemblyError>;
 
+impl From<AssemblyError> for crate::error::KernelError {
+    /// The assembly's refusal as the operation's failure, in its words.
+    fn from(e: AssemblyError) -> crate::error::KernelError {
+        crate::error::KernelError::Failed(e.0)
+    }
+}
+
 /// One edge of the assembly: its curve on `interval`, from `vertices[0]` to `vertices[1]`.
 #[derive(Clone, Debug)]
 pub struct AEdge {

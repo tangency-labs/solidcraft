@@ -27,13 +27,6 @@ use solidcraft_kernel_api::assembly::reverse;
 /// The assembly and its plain edits, kernel-api's, under the path the builders always used.
 pub use solidcraft_kernel_api::assembly::{AEdge, AFace, AUse, Assembly, AssemblyError, Finished};
 
-impl From<AssemblyError> for KernelError {
-    /// The assembly's refusal as the operation's failure, in its words.
-    fn from(e: AssemblyError) -> KernelError {
-        KernelError::Failed(e.0)
-    }
-}
-
 /// Finishing an assembly into a record: solidcore's (pcurves, NURBS forms, canonical order).
 pub trait Finish {
     /// The record of the faces left and added, in canonical order (`Brep::canonical`), checked:
