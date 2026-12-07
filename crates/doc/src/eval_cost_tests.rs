@@ -8902,7 +8902,7 @@ fn world_state_moved_reusing_and_body_frames_match_nested_assembly() {
         assert_eq!(wname, &wb.name);
         assert_eq!(def, wb.definition_name());
         assert_eq!(*comp, wb.component);
-        assert_eq!(*mat, wb.source_transform);
+        assert_eq!(*mat, *wb.source_transform);
     }
 
     // Sketches and constructions belong only to each component's primary (first) placement.
@@ -11257,6 +11257,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 centerline: None,
                 connectors: Vec::new(),
                 leave: [None, None],
+                continuity: [kernel::Continuity::G0; 2],
             },
             None,
         )
@@ -11946,6 +11947,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 centerline: None,
                 connectors,
                 leave,
+                continuity: [kernel::Continuity::G0; 2],
             },
             None,
         )

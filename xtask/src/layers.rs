@@ -168,8 +168,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
     &["gpu", "mcp"],
-    &["smlib", "kernel-solidcore", "kernel"],
-    &["step", "kernel-solidcore", "kernel"],
+    // the adapter uses smlib and step; the router uses only the adapter
+    &["smlib", "kernel-solidcore"],
+    &["step", "kernel-solidcore"],
+    &["kernel-solidcore", "kernel"],
     &["kernel", "sketch"],
     &["io", "exchange"],
     &["cadmpeg", "io"],
@@ -1290,6 +1292,9 @@ mod tests {
     fn only_the_router_names_a_kernel_adapter() {
         let adapter = "solidcraft-kernel-solidcore";
         assert!(check(&[c(ROUTER_CRATE, &[(adapter, Normal, true), ("solidcraft-kernel-api", Normal, true)])]).is_empty());
+        // the router reaches solidcore's wrapper only through the adapter
+        assert!(!check(&[c(ROUTER_CRATE, &[("solidcraft-smlib", Normal, true)])]).is_empty());
+        assert!(check(&[c(adapter, &[("solidcraft-smlib", Normal, true)])]).is_empty());
         for kind in [Normal, Dev, Build] {
             let v = check(&[c("solidcraft-doc", &[(adapter, kind, true)])]);
             assert!(v.iter().any(|v| matches!(v, Violation::AdapterOutsideRouter { krate, .. } if krate == "solidcraft-doc")), "{kind:?}: {v:?}");

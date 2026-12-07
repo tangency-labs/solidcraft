@@ -7231,14 +7231,24 @@ fn remember(app: &mut SolveApp, dialog: &Dialog) {
         return;
     }
     let kind = &dialog.kind;
+    // Constrain keeps its rule and that rule's value, never its picks (#27345).
+    if let Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)) = kind {
+        crate::dialogs_constrain::remember(app, f, &dialog.inputs);
+        return;
+    }
     if !rememberable(kind) {
         return;
     }
-    let Some(command) = dense::command(kind) else { return };
     let extra =
         remembered_extra_keys(kind).iter().filter_map(|key| dialog.extra.get(*key).map(|value| ((*key).to_string(), value.clone()))).collect();
+    keep_applied(app, kind.clone(), extra);
+}
+
+/// Keep `kind` as the last applied dialog of its command, in place of the one kept before.
+pub(crate) fn keep_applied(app: &mut SolveApp, kind: Kind, extra: serde_json::Map<String, Value>) {
+    let Some(command) = dense::command(&kind) else { return };
     app.remembered_commands.retain(|remembered| dense::command(&remembered.kind) != Some(command));
-    app.remembered_commands.push(RememberedCommand { kind: kind.clone(), extra });
+    app.remembered_commands.push(RememberedCommand { kind, extra });
 }
 
 /// A new dialog starts from what the last one of its command applied. Picks and context-dependent
