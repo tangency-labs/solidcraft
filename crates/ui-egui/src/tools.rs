@@ -547,7 +547,11 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 let p = crate::sketch_dims::placed(app, &tool, &squared(&tool, p));
                 // A repeated initial point supplies no extent. Keep waiting rather than
                 // attempting a degenerate shape; explicit typed values still validate.
-                if n != 1 && tool.pts.len() == 1 && tool.pts.first().is_some_and(|first| first.0 == p.0) && !tool.dims.iter().any(|b| b.locked) {
+                if n != 1
+                    && tool.pts.len() == 1
+                    && tool.pts.first().is_some_and(|first| first.0 == p.0)
+                    && !tool.dims.iter().any(crate::sketch_dims::is_typed)
+                {
                     app.tool = Some(tool);
                     return;
                 }
@@ -914,7 +918,7 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
         if tool.pts.len() >= 2 {
             let (a, b) = (tool.pts[tool.pts.len() - 2].clone(), tool.pts[tool.pts.len() - 1].clone());
             let angled = crate::sketch_dims::has_locked(&tool, "Angle");
-            let dimensioned = tool.dims.iter().any(|dimension| dimension.locked);
+            let dimensioned = tool.dims.iter().any(crate::sketch_dims::is_typed);
             if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": !angled})) {
                 let curves: Vec<String> = v["curves"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                 // Chain: the next segment starts at this one's end point.
