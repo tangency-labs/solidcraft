@@ -2047,3 +2047,126 @@ fn extrude_from_an_edited_sketch_with_two_profiles_waits_for_a_pick() {
     h.settle();
     assert_eq!(h.app.dialog.as_ref().expect("Extrude opens").inputs[0].items, vec![]);
 }
+
+/// #7958: Finish Sketch pressed while a spline is still being placed. The points are placed by
+/// real clicks, the first on the end of a solid line and the last on the end of a construction
+/// line, and the spline they make has to be in the design the file saves.
+#[test]
+fn finish_sketch_adds_the_spline_still_being_placed() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    use solidcraft_engine::Session;
+    use solidcraft_engine::doc::Document;
+    use solidcraft_engine::sketch::CurveKind;
+
+    // The line type of the end point is not what decides it, so the last click lands on the
+    // end of a solid line and on the end of a construction line.
+    for construction in [false, true] {
+        // The ribbon's Finish runs the command; the palette's and the context menu's call
+        // `finish_sketch` directly. Both have to keep the spline.
+        for ribbon in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[-40, -10], [-20, 0]], "ids": ["base"]})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[30, 20], [30, 40]], "construction": construction, "ids": ["guide"]})).unwrap();
+            let sid = h.app.session.active_sketch.unwrap();
+            h.app.cam.distance = 120.0;
+            h.settle();
+            h.step(&json!({"start": "sketch.spline.fit_point"})).unwrap();
+            for at in [[-20.0, 0.0], [5.0, 25.0], [30.0, 40.0]] {
+                h.step(&json!({"click": {"sketch": at}})).unwrap();
+            }
+            assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 3, "three clicks are placed and none is committed yet");
+            if ribbon {
+                h.app.start("sketch.finish");
+            } else {
+                h.app.finish_sketch();
+            }
+            h.settle();
+            assert!(h.app.session.active_sketch.is_none(), "construction={construction} ribbon={ribbon}: the sketch is left");
+
+            // What the file holds, read back the way a reopened design reads it.
+            let saved = h.app.session.doc.to_json();
+            let reopened = Session::new(Document::from_json(&saved).unwrap());
+            let state = reopened.model.state();
+            let sk = &state.sketch(sid).unwrap().sketch;
+            let spline = sk
+                .curves
+                .iter()
+                .find_map(|curve| match &curve.kind {
+                    CurveKind::Spline { pts, .. } => Some(pts),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Finish Sketch lost the spline; construction={construction} ribbon={ribbon}; status={:?}", h.app.status));
+            assert_eq!(spline.len(), 3, "construction={construction} ribbon={ribbon}");
+            let end_of = |id: &str| match &sk.curves[sk.curve_index(id).unwrap()].kind {
+                CurveKind::Line { b, .. } => *b,
+                _ => panic!("{id} is a line"),
+            };
+            assert_eq!(spline[0], end_of("base"), "the spline starts on the solid line's end");
+            assert_eq!(spline[2], end_of("guide"), "the spline ends on the other line's end");
+            assert_eq!(sk.curves[sk.curve_index("guide").unwrap()].construction, construction);
+        }
+    }
+}
+
+/// #7958: a spline with fewer than two points makes no curve, so Finish Sketch leaves as it did.
+#[test]
+fn finish_sketch_drops_a_spline_with_fewer_than_two_points() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    for clicks in [0, 1] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.app.cam.distance = 120.0;
+        h.settle();
+        h.step(&json!({"start": "sketch.spline.fit_point"})).unwrap();
+        for at in [[-20.0, 0.0], [20.0, 10.0]].into_iter().take(clicks) {
+            h.step(&json!({"click": {"sketch": at}})).unwrap();
+        }
+        h.app.finish_sketch();
+        h.settle();
+        assert!(h.app.session.active_sketch.is_none(), "{clicks} clicks: the sketch is left");
+        assert!(h.app.tool.is_none());
+        let state = h.app.session.model.state();
+        let sk = &state.sketch(sid).unwrap().sketch;
+        assert!(sk.curves.is_empty(), "{clicks} clicks make no curve: {:?}", sk.curves);
+    }
+}
+
+/// #7958: a spline the command refuses leaves the sketch open with its points still placed, so
+/// the error can be corrected. Cancel Sketch still leaves without what was not finished.
+#[test]
+fn a_refused_spline_keeps_the_sketch_open_with_its_points() {
+    use crate::scenario::Harness;
+    use cad_values::Vec2;
+    use serde_json::json;
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.start("sketch.spline.fit_point");
+    // Two points on the same spot: the command refuses them ("consecutive points must differ"),
+    // which is the failure a finished tool has to survive.
+    let points = vec![(Vec2::new(10.0, 10.0), None), (Vec2::new(10.0, 10.0), None)];
+    h.app.tool.as_mut().unwrap().pts = points.clone();
+    let before = h.app.session.doc.to_json();
+    h.app.finish_sketch();
+    assert_eq!(h.app.session.active_sketch, Some(sid), "the sketch stays open");
+    assert_eq!(h.app.tool.as_ref().unwrap().pts, points, "the placed points stay");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing was added");
+    // The ribbon's Finish keeps them too.
+    h.app.start("sketch.finish");
+    assert_eq!(h.app.session.active_sketch, Some(sid));
+    assert_eq!(h.app.tool.as_ref().unwrap().pts, points);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    // Cancel Sketch throws them away, as it always did.
+    h.app.cancel_sketch();
+    assert!(h.app.session.active_sketch.is_none());
+    assert!(h.app.tool.is_none());
+    assert!(h.app.session.doc.features.is_empty());
+}
