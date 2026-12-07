@@ -361,10 +361,17 @@ pub(crate) fn held_one(
     held_one_with(body, op, |k, h| ask(k, h).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
 }
 
-/// Whether `body` is held by the registered kernel that is active, so [`held_one`] asks that
-/// kernel for an operation on it (a caller checks its inputs first then, as solidcore's would).
+/// Whether `body` is held by a registered kernel the route asks for some operation, so
+/// [`held_one`] may ask that kernel for an operation on it (a caller checks its inputs first
+/// then, as solidcore's would; which operations, [`held_by_asked`] says).
 pub(crate) fn held_by_active(body: &Body) -> bool {
-    body.held_body().is_some_and(|held| super::held_kernel::active_backend() == Some(held.backend()))
+    body.held_body().is_some_and(|held| solidcraft_kernel_api::asked::asks(held.backend()))
+}
+
+/// Whether `body` is held by the kernel the route asks first for operation `op`: that kernel's
+/// own bodies are its to operate on.
+fn held_by_asked(body: &Body, op: &str) -> bool {
+    body.held_body().is_some_and(|held| super::held_kernel::active_backend_for(op) == Some(held.backend()))
 }
 
 /// A body the registered kernel makes from profiles alone, `what` naming the operation (a
@@ -389,7 +396,7 @@ pub(crate) fn held_one_named(
         &dyn solidcraft_kernel_api::HeldBody,
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
-    if !held_by_active(body) {
+    if !held_by_asked(body, what) {
         return None;
     }
     let held = body.held_body()?;
@@ -413,7 +420,7 @@ pub(crate) fn held_pieces_named(
         >,
     >,
 ) -> Option<Result<(Vec<Body>, Option<Body>)>> {
-    if !held_by_active(body) {
+    if !held_by_asked(body, what) {
         return None;
     }
     let held = body.held_body()?;
@@ -446,7 +453,7 @@ pub(crate) fn held_of_many_with<T>(
         &[&dyn solidcraft_kernel_api::HeldBody],
     ) -> Option<std::result::Result<(std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, T), solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<(Body, T)>> {
-    if bodies.is_empty() || !bodies.iter().all(|b| held_by_active(b)) {
+    if bodies.is_empty() || !bodies.iter().all(|b| held_by_asked(b, what)) {
         return None;
     }
     let held: Vec<&dyn solidcraft_kernel_api::HeldBody> = bodies.iter().map(|b| b.held_body()).collect::<Option<_>>()?;
@@ -471,8 +478,8 @@ pub(crate) fn held_one_with<T>(
     ) -> Option<std::result::Result<(std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, T), solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<(Body, T)>> {
     let held = body.held_body()?;
-    // Only the active kernel's own bodies are its to operate on.
-    if super::held_kernel::active_backend()? != held.backend() {
+    // Only the asked kernel's own bodies are its to operate on.
+    if super::held_kernel::active_backend_for(op.name())? != held.backend() {
         return None;
     }
     let (made, extra) = super::held_kernel::run(op.name(), |k| ask(k, held))?;
@@ -501,7 +508,7 @@ fn held_parts(
     ) -> Option<std::result::Result<Vec<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Vec<Body>>> {
     let held = body.held_body()?;
-    if super::held_kernel::active_backend()? != held.backend() {
+    if super::held_kernel::active_backend_for(op.name())? != held.backend() {
         return None;
     }
     let made = super::held_kernel::run(op.name(), |k| ask(k, held))?;
@@ -550,7 +557,7 @@ fn split_map(split: &Body) -> Result<Vec<usize>> {
 /// kernel is registered, it does not hold both bodies, or it does not take the boolean: solidcore
 /// runs it then.
 fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
-    let kernel = super::held_kernel::active_backend()?;
+    let kernel = super::held_kernel::active_backend_for(OpKind::Boolean.name())?;
     let ours = |b: &Body| b.held_body().is_some_and(|h| h.backend() == kernel);
     // Neither operand the kernel's: solidcore's boolean, no fallback.
     if !ours(a) && !ours(b) {
@@ -895,7 +902,7 @@ pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usiz
 /// closed solids (`None` where it doesn't); `face` gives the sides.
 pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
     if let Some(held) = body.held_body()
-        && super::held_kernel::active_backend() == Some(held.backend())
+        && super::held_kernel::active_backend_for(OpKind::Split.name()) == Some(held.backend())
         && let Some(made) = super::held_kernel::run(OpKind::Split.name(), |k| {
             k.split_body_by_sheet_where_it_cuts(held, held_sheet(sheet, held)?, sheet.held_face_ids(&[face])?.first().copied()?)
         })
