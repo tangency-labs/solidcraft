@@ -44,19 +44,19 @@ impl EdgeCurve {
     /// The edge's parameter interval on its curve.
     #[must_use]
     pub fn interval(&self) -> [f64; 2] {
-        self.held.interval()
+        self.0.interval()
     }
 
     /// The point at parameter `t`.
     #[must_use]
     pub fn point(&self, t: f64) -> Option<Vec3> {
-        self.held.point(t).map(Vec3::from)
+        self.0.point(t).map(Vec3::from)
     }
 
     /// The unit tangent at parameter `t`.
     #[must_use]
     pub fn tangent(&self, t: f64) -> Option<Vec3> {
-        self.held.tangent(t).map(Vec3::from)
+        self.0.tangent(t).map(Vec3::from)
     }
 }
 
