@@ -34,6 +34,19 @@ mod span;
 
 pub use span::{basis_ders, basis_ders_into, basis_funs, span_of};
 
+mod knot_span;
+pub use knot_span::{find_span, reversed_metadata, DOMAIN_ROUNDING};
+
+pub mod clamped;
+pub mod form_fill;
+pub mod interpolation;
+pub mod knot_cut;
+pub mod ordered_solve;
+pub mod parameter_line;
+pub mod rim_coincidence;
+pub mod spline_space;
+pub mod tensor;
+
 /// The highest spline degree the evaluator takes.
 pub const MAX_SPLINE_DEGREE: usize = 16;
 /// Most knots in one evaluable knot vector (bounds the shader's span search). A record spline
@@ -43,3 +56,31 @@ pub const MAX_EVAL_KNOTS: usize = 1 << 18;
 pub const MAX_EVAL_POINTS: usize = 1 << 18;
 /// Basis slots for the highest evaluable degree.
 pub const W: usize = MAX_SPLINE_DEGREE + 1;
+
+/// The next double above `x` (`f64::next_up` needs Rust 1.86; the MSRV is 1.85). The
+/// sign branches prevent integer wrap: positive finite bits are below +infinity's, and
+/// negative nonzero bits are above the sign bit. NaN and +infinity are returned as is.
+#[must_use]
+pub fn next_up(x: f64) -> f64 {
+    if x.is_nan() || x == f64::INFINITY {
+        x
+    } else if x == 0.0 {
+        f64::from_bits(1)
+    } else if x > 0.0 {
+        f64::from_bits(x.to_bits() + 1)
+    } else {
+        f64::from_bits(x.to_bits() - 1)
+    }
+}
+
+/// The next double below `x`, using the same MSRV-compatible primitive as
+/// [`next_up`]. Both signed zeros step to the negative minimum subnormal;
+/// negative infinity and NaN (including its sign and payload) are unchanged.
+#[must_use]
+pub fn next_down(x: f64) -> f64 {
+    if x.is_nan() {
+        x
+    } else {
+        -next_up(-x)
+    }
+}

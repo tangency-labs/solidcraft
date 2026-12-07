@@ -26,6 +26,24 @@ mod rebuild;
 /// Most entities a single link may produce.
 pub const MAX_LINK_ENTITIES: usize = 20_000;
 
+/// Which normal a [`LinkSource::OnSurface`] curve is projected along onto its face.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceDirection {
+    /// The normal of the sketch that holds the link (designs saved before #6994 mean this).
+    #[default]
+    Sketch,
+    /// The normal of the sketch the projected curve is drawn in.
+    Curve,
+}
+
+impl SurfaceDirection {
+    /// The default, which a design does not save.
+    pub fn is_sketch(&self) -> bool {
+        *self == Self::Sketch
+    }
+}
+
 /// How the geometry was brought in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,9 +97,17 @@ pub enum LinkSource {
     /// An origin plane (`XY`, `XZ`, `YZ`) or a construction plane (by name): its trace on the
     /// sketch plane.
     Plane { name: String },
-    /// A curve of a sketch projected onto a body face (through `at`) along the normal of the
-    /// sketch that holds the link: a 3D curve.
-    OnSurface { sketch: u64, curve: String, body: String, at: Vec3 },
+    /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
+    /// along the normal of the sketch that holds the link, or along the normal of the curve's
+    /// own sketch (`direction`, #6994).
+    OnSurface {
+        sketch: u64,
+        curve: String,
+        body: String,
+        at: Vec3,
+        #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
+        direction: SurfaceDirection,
+    },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),

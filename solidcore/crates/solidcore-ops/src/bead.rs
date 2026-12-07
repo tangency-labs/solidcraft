@@ -597,6 +597,14 @@ pub struct MeetRead {
     pub angle: f64,
     /// The joints found that are cut short where a part ends, in the joints' order.
     pub cut_short: Vec<CutShort>,
+    /// The first joint's start and end, in the order its spans count from.
+    pub ends: [[f64; 3]; 2],
+    /// The first joint's length along its own curve, between [`MeetRead::ends`]: where a part
+    /// ends first, only the stretch the faces meet along.
+    pub length: f64,
+    /// How many joints the faces meet along: more than one where an edge meets the other face
+    /// along several stretches (an opening in a plate under a web), or along several edges.
+    pub joints: usize,
 }
 
 /// The angle of `meet` ([`meet_angle`]) and the joints of it cut short where a part ends, or
@@ -624,11 +632,38 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
             return Ok(Ok(None));
         };
         let cut_short = found.iter().filter_map(|(_, cut)| *cut).collect();
-        match angle_of(k, &refs, first) {
-            Ok(angle) => Ok(Ok(Some(MeetRead { angle, cut_short }))),
+        let read = angle_of(k, &refs, first)
+            .and_then(|angle| joint_ends(k, first).map(|(ends, length)| (angle, ends, length)));
+        match read {
+            Ok((angle, ends, length)) => Ok(Ok(Some(MeetRead {
+                angle,
+                cut_short,
+                ends,
+                length,
+                joints: found.len(),
+            }))),
             Err(e) => first_refused(k, &refs, e),
         }
     })?
+}
+
+/// How closely [`meet_read`] reads a joint's length, as the kernel's joints are measured.
+const JOINT_LENGTH_ACCURACY: f64 = 1e-12;
+
+/// The start and the end of the kernel's joint `joint` (a [`BeadJoint::Faces`]) over its own
+/// interval, and its length between them along its curve.
+fn joint_ends(k: &Kernel, joint: &BeadJoint) -> solidcore::Result<([[f64; 3]; 2], f64)> {
+    let BeadJoint::Faces { joint, .. } = joint else {
+        return Err(SolidError::invalid_input(
+            "meet_read",
+            "a joint between two parts",
+        ));
+    };
+    let interval = joint.natural_interval();
+    let a = joint.evaluate_point(k, interval.min())?;
+    let b = joint.evaluate_point(k, interval.max())?;
+    let length = joint.length(k, &interval, JOINT_LENGTH_ACCURACY)?;
+    Ok(([[a.x, a.y, a.z], [b.x, b.y, b.z]], length))
 }
 
 /// How far the T check's probe points stand off the joint's faces at least (mm): well inside any
@@ -930,6 +965,7 @@ fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
                 at: None,
                 face: site.and_then(|s| s.face.and(s.at)).map(|p| [p.x, p.y, p.z]),
                 why: None,
+                builds: false,
             };
             return sized_on(k, b, edge.map(TargetEdge::id), too_large);
         }

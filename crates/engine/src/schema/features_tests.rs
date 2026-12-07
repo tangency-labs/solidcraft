@@ -216,8 +216,10 @@ fn schemas_and_the_key_check_agree() {
             "all_bodies_touched",
             "body_name",
             "body_names",
+            "component_name",
             "diameter",
             "name",
+            "new_component",
             "operation",
             "participants",
             "path",
@@ -641,6 +643,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "sketch",
         "targets",
         "touching",
+        "whole_curves",
     ];
     solid.extend(shape);
     solid.sort_unstable();
@@ -659,6 +662,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "profiles",
         "sketch",
         "stays_surface",
+        "whole_curves",
     ];
     surface.extend(shape);
     surface.sort_unstable();
