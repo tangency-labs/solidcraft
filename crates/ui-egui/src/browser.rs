@@ -4576,7 +4576,8 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
 /// shown dimensions are, each one's value box kept in `drawn` for clicks. A dimension with a
 /// tolerance shows it after its value. An annotation plane's (`annotation`) are driven because they
 /// measure the model, but they are the part's dimensions, so they read as normal ones: no
-/// parentheses, the normal dimension colour.
+/// parentheses, the normal dimension colour. Their text lies along the plane, never upside down,
+/// and they fade as the view turns the plane edge-on (RFC 0025, §5.3); a drag moves their text.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sketch_dims(
     app: &SolveApp,
@@ -4601,6 +4602,10 @@ pub(crate) fn sketch_dims(
     let hidden = crate::sketch_group_canvas::hidden_set(sk);
     let units = &app.session.doc.units;
     let unit_scale = solidcraft_engine::doc::display_units::unit_scale(units).0;
+    let fade = if annotation { crate::model_annotations::edge_on_fade(proj, plane) } else { 1.0 };
+    if fade <= 0.0 {
+        return;
+    }
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
         let anchor = match frame {
@@ -4615,7 +4620,8 @@ pub(crate) fn sketch_dims(
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else {
             crate::prefs::dimension_colour(&app.preferences, reference)
-        };
+        }
+        .gamma_multiply(fade);
         let angle = c.kind.is_angle();
         let tolerance = c.tolerance.as_ref().map(|t| t.suffix(|v| if angle { v.to_degrees() } else { v * unit_scale })).unwrap_or_default();
         let label =
@@ -4637,13 +4643,49 @@ pub(crate) fn sketch_dims(
             }
         }
         let Some(tc) = to(lay.text) else { continue };
-        let r = Rect::from_center_size(tc, size);
-        painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(0.85));
-        painter.galley(r.min + vec2(3.0, 1.0), galley, col);
+        let back = tk.viewport_top.gamma_multiply(0.85 * fade);
+        let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
+        let r = if angle == 0.0 {
+            let r = Rect::from_center_size(tc, size);
+            painter.rect_filled(r, tk.radius_sm / 2, back);
+            painter.galley(r.min + vec2(3.0, 1.0), galley, col);
+            r
+        } else {
+            let turn = egui::emath::Rot2::from_angle(angle);
+            let h = size * 0.5;
+            let corners: Vec<Pos2> =
+                [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)].into_iter().map(|v| tc + turn * v).collect();
+            let r = Rect::from_points(&corners);
+            painter.add(egui::Shape::convex_polygon(corners, back, Stroke::NONE));
+            let mut text = egui::epaint::TextShape::new(tc + turn * vec2(3.0 - h.x, 1.0 - h.y), galley, col);
+            text.angle = angle;
+            painter.add(text);
+            r
+        };
         if rect.contains(tc) {
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
-            drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r });
+            let on_plane = annotation.then(|| Box::new((*plane, lay.text)));
+            drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r, on_plane });
         }
+    }
+}
+
+/// The turn on screen that lays text along a plane's x direction at `at` (a point of the plane, `px`
+/// millimetres a pixel there), turned half round when that would read upside down. None (0) when
+/// the plane's x runs into the screen.
+fn along_plane(to: impl Fn(cad_values::Vec2) -> Option<Pos2>, at: cad_values::Vec2, px: f64) -> f32 {
+    let (Some(a), Some(b)) = (to(at), to(at + cad_values::Vec2::new(px * 20.0, 0.0))) else { return 0.0 };
+    let run = b - a;
+    if run.length() < 4.0 {
+        return 0.0;
+    }
+    let angle = run.angle();
+    if angle > std::f32::consts::FRAC_PI_2 {
+        angle - std::f32::consts::PI
+    } else if angle < -std::f32::consts::FRAC_PI_2 {
+        angle + std::f32::consts::PI
+    } else {
+        angle
     }
 }
 
