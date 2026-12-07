@@ -2442,6 +2442,12 @@ pub enum FeatureKind {
         /// where their curves end (#13019).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// The wall's side along its curves follows them exactly, one face per spline or
+        /// ellipse, as Extrude's walls do; with a depth that the body does not cut short, so
+        /// does the far side. Across the plane only: a rib along the normal keeps its sampled
+        /// outline. Ribs saved before keep a face per sample, so their stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// Move planar faces (at the given points) onto a target plane parallel to them.
     ReplaceFace {
