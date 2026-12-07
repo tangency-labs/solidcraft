@@ -4,8 +4,8 @@ use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::Mat;
 use solidcraft_doc::joints::{self, JointKind};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
@@ -295,6 +295,14 @@ fn free_name<'a>(prefix: &str, taken: impl Iterator<Item = &'a str>) -> String {
 }
 
 fn occurrences(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
+    occurrences_in(s, p, cmd, false)
+}
+
+fn occurrences_with_root(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
+    occurrences_in(s, p, cmd, true)
+}
+
+fn occurrences_in(s: &Session, p: &Value, cmd: &str, allow_root: bool) -> Result<Vec<u64>> {
     let list = p.get("occurrences").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`occurrences` must list occurrences"))?;
     if list.len() > MAX_ITEMS {
         return Err(bad(cmd, "too many occurrences"));
@@ -302,7 +310,7 @@ fn occurrences(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
     let mut out = Vec::new();
     for v in list {
         let id = occurrence_id(s, Some(v), cmd)?;
-        if id == 0 {
+        if id == 0 && !allow_root {
             return Err(bad(cmd, "the root is not an occurrence"));
         }
         if !out.contains(&id) {

@@ -39,16 +39,29 @@ fn evaluation() -> String {
 }
 
 pub(super) fn identity() -> Value {
-    identity_for_kernel(solidcraft_kernel::active_backend())
+    identity_for_route(solidcraft_kernel::active_backend(), &solidcraft_kernel::held_kernel::route().spelling())
 }
 
 /// Keep the normal import identity unchanged and separate caches from other kernels.
+#[cfg(test)]
 pub(super) fn identity_for_kernel(kernel: &str) -> Value {
-    if kernel == "solidcore" {
-        json!([FORMAT, PRODUCER, env!("CARGO_PKG_VERSION"), build()])
-    } else {
-        json!([FORMAT, PRODUCER, env!("CARGO_PKG_VERSION"), build(), kernel])
+    identity_for_route(kernel, &std::collections::BTreeMap::new())
+}
+
+/// [`identity_for_kernel`] on a route that asks registered kernels for some operations (its
+/// spelling, `docs/design/kernel-layer.md` §8: "the route enters the evaluation cache key only
+/// when it isn't all-solidcore"): its bodies are those kernels', so its caches are its own. The
+/// all-solidcore route (empty) keeps the identity every cache has today.
+pub(super) fn identity_for_route(kernel: &str, route: &std::collections::BTreeMap<String, String>) -> Value {
+    let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(env!("CARGO_PKG_VERSION")), json!(build())];
+    if kernel != "solidcore" {
+        identity.push(json!(kernel));
     }
+    if !route.is_empty() {
+        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
+        identity.push(json!(format!("route:{}", spelled.join(","))));
+    }
+    Value::Array(identity)
 }
 
 /// A 4 x 4 matrix as its 16 numbers, in storage order.
@@ -419,20 +432,20 @@ fn decode_mesh_body(bytes: &[u8]) -> Option<solidcraft_kernel::Body> {
     let marked = rest.split_at_checked(diagonals.checked_mul(8)?)?.0;
     let f64_at = |c: &[u8], at: usize| c.get(at..at + 8)?.try_into().ok().map(f64::from_le_bytes);
     let u32_at = |c: &[u8], at: usize| c.get(at..at + 4)?.try_into().ok().map(u32::from_le_bytes);
-    let positions: Vec<solidcraft_kernel::api::record::Vec3> = coordinates
+    let positions: Vec<cad_values::Vec3> = coordinates
         .as_chunks::<24>()
         .0
         .iter()
-        .map(|c| Some(solidcraft_kernel::api::record::Vec3::new(f64_at(c, 0)?, f64_at(c, 8)?, f64_at(c, 16)?)))
+        .map(|c| Some(cad_values::Vec3::new(f64_at(c, 0)?, f64_at(c, 8)?, f64_at(c, 16)?)))
         .collect::<Option<_>>()?;
     let triangles: Vec<[u32; 3]> =
         corners.as_chunks::<12>().0.iter().map(|c| Some([u32_at(c, 0)?, u32_at(c, 4)?, u32_at(c, 8)?])).collect::<Option<_>>()?;
-    let normals: Vec<[solidcraft_kernel::api::record::Vec3; 3]> = shading
+    let normals: Vec<[cad_values::Vec3; 3]> = shading
         .as_chunks::<72>()
         .0
         .iter()
         .map(|c| {
-            let n = |offset| Some(solidcraft_kernel::api::record::Vec3::new(f64_at(c, offset)?, f64_at(c, offset + 8)?, f64_at(c, offset + 16)?));
+            let n = |offset| Some(cad_values::Vec3::new(f64_at(c, offset)?, f64_at(c, offset + 8)?, f64_at(c, offset + 16)?));
             Some([n(0)?, n(24)?, n(48)?])
         })
         .collect::<Option<_>>()?;
@@ -449,7 +462,7 @@ fn decode_mesh_body(bytes: &[u8]) -> Option<solidcraft_kernel::Body> {
 /// fan diagonals, colour and paint.
 fn same_mesh(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
     let (Some((pa, ta)), Some((pb, tb))) = (a.triangle_mesh(), b.triangle_mesh()) else { return false };
-    let bits = |p: &[solidcraft_kernel::api::record::Vec3]| p.iter().map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect::<Vec<_>>();
+    let bits = |p: &[cad_values::Vec3]| p.iter().map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect::<Vec<_>>();
     let normals = |body: &solidcraft_kernel::Body| {
         body.triangle_corner_normals().unwrap_or_default().iter().flatten().map(|n| [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()]).collect::<Vec<_>>()
     };

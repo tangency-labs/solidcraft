@@ -114,10 +114,7 @@ pub(super) fn plan(doc: &Document, id: u64, params: &mut Value, cmd: &str) -> Re
 /// A change that keeps New Body (New Component to or from New Body) only moves ownership, so it
 /// is refused when it would give any body another shape or place, or break a later feature.
 pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: Option<solidcraft_doc::Mat>, cmd: &str) -> Result<()> {
-    let new_body = matches!(
-        trial.doc.feature(id).map(|f| &f.kind),
-        Some(FeatureKind::Extrude { operation: Operation::NewBody, .. } | FeatureKind::Revolve { operation: Operation::NewBody, .. })
-    );
+    let new_body = trial.doc.feature(id).is_some_and(|f| f.kind.can_start_component());
     match change {
         Change::Stay(None) => Ok(()),
         Change::Stay(Some((component, name))) => {

@@ -7,6 +7,7 @@ use solidcore_record::{Vec3, brep};
 
 use crate::hash::BitsMap;
 use crate::mesher::{Purpose, Shape, Sides, plan_at};
+use crate::tolerance::ToleranceRules;
 use crate::{MeshTolerance, PlanStats, RefusedFace, Result, TessError, TessPlan};
 
 /// The smallest angle the mesh path aims for unless asked otherwise (degrees).

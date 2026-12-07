@@ -1,0 +1,140 @@
+//! Multi-section blends: one face that runs through many cross-sections and still leaves the
+//! first and last of them the way a support surface wants.
+//!
+//! The sections run in order along the face's **u**, each sampled at the same `samples` stations
+//! along the face's **v**. Section `i` sits at `u = i/(n−1)`, and the face passes through it
+//! exactly: its v-curve there is that section's own cross-section curve through its stations.
+//! Along v the stations are interpolated by a B-spline of degree `min(3, samples − 1)` — the same
+//! interpolation [`crate::bridge`] builds its boundary curves with — so every station of every
+//! section lies on the face.
+//!
+//! Along u the face is a B-spline whose knots are clamped at both ends and repeated at every
+//! interior section, so every span is one Bézier; a span's leading control rows are the Hermite
+//! rows of `bridge::section` — position, tangent (`leave`), curvature (`bend`) and change of
+//! curvature (`bend_change`), scaled to that span's parameter interval. The degree is the largest
+//! `c + c′ − 1` over the spans (`c` conditions at the section the span leaves, `c′` at the one it
+//! arrives at), and a span whose two ends carry fewer conditions than that is elevated exactly,
+//! which moves no point of the curve. A blend of two sections is therefore the [`crate::bridge`]
+//! of those two boundaries, only with the two parameters the other way round.
+//!
+//! **The first and last section** take their tangent, curvature and change of curvature from the
+//! caller's frames, exactly as a bridge takes them from a support surface's boundary, and hold
+//! them to the requested [`Continuity`] (G0 up to G3). The `leave` direction of the last section's
+//! frames points back into the blend, towards the interior, as a bridge's far boundary does.
+//!
+//! **Interior sections** take nothing from the caller's frames but their positions: the run
+//! direction's tangent there is the secant of the two neighbouring sections' stations, its
+//! curvature their second difference and its change of curvature their third difference, all
+//! along the run. The two spans that meet at such a section are given exactly those rows, so they
+//! agree in ∂/∂u, ∂²/∂u² and ∂³/∂u³ there and the joint is **C³** in the run parameter (hence G³)
+//! whenever a fourth station is there to take the third difference over — that is, whenever the
+//! blend runs through at least four sections. A blend of exactly three sections has only its one
+//! interior section's two neighbours to read, so no third difference can be taken: the interior
+//! section then keeps position, tangent and curvature only and its joint is **C²** (G²). Dropping
+//! interior conditions, never the surface, is also how this blend stays within
+//! [`MAX_SPLINE_DEGREE`]: a section family asks for at most `c + c′ − 1 ≤ 7` at the four conditions
+//! a section can carry today, and a caller that ever asked for more would lose interior
+//! conditions (change of curvature first, then curvature, then tangent) rather than fail.
+//!
+//! `crown` scales how fast the face leaves the first and the last section (0 the plain blend, up
+//! to 3 fuller, down to −0.9 flatter), exactly as a bridge's crown does. It shapes the middle of
+//! each end span and leaves every joint's conditions alone.
+//!
+//! The surface is solidcore's ([`solidcore_ops::sweep::railed::loft_blend`], its
+//! `sweep::section_blend`), and so are a section's frames read off a body
+//! ([`solidcore_ops::sweep::railed::section_frames_ordered`]): this module only turns picks into
+//! the body's edges and the frames into solidcore's, and checks the continuity a bridge builds.
+
+use solidcore_ops::sweep::railed;
+use solidcore_record::Vec3;
+use solidcraft_geom::prelude::*;
+
+use crate::body::Body;
+use crate::bridge::{Continuity, Frame};
+use crate::{KernelError, Result};
+
+/// Most cross-sections one blend may run through (solidcore's `section_blend::MAX_SECTIONS`).
+pub const MAX_BLEND_SECTIONS: usize = 50;
+/// Fewest stations one cross-section may be sampled at (a straight line across it).
+pub const MIN_BLEND_STATIONS: usize = 2;
+/// Most stations one cross-section may be sampled at (solidcore's `section_blend::MAX_STATIONS`).
+pub const MAX_BLEND_STATIONS: usize = 257;
+
+/// The least share of the leave direction the support face's tangent plane must keep for
+/// [`section_frames`]: a direction nearer the face's normal has no tangent plane to leave in.
+const MIN_IN_PLANE: f64 = 0.2;
+
+/// A blend surface through `sections`, in order, that leaves the first and the last of them with
+/// the continuity their frames ask for.
+///
+/// Each section is one cross-section: `samples` stations (`samples` must match every section's
+/// length, so that the stations correspond from one section to the next). Section `i` is
+/// interpolated at `u = i/(n−1)`, and its stations run along `v`, so the face of the body holds
+/// every station of every section. `orders[0]` and `orders[1]` are what the face holds at the
+/// first and the last section, read from their frames; the interior sections join the face
+/// smoothly by finite differences along the run (see the module comment for the order each joint
+/// holds). `crown` scales how fast the face leaves the first (`crown[0]`) and the last
+/// (`crown[1]`) section and must be within −0.9 and 3.
+///
+/// Refused, without ever panicking: fewer than 2 or more than [`MAX_BLEND_SECTIONS`] sections,
+/// sections of unequal station counts or a `samples` below [`MIN_BLEND_STATIONS`] or above
+/// [`MAX_BLEND_STATIONS`], a frame that is not finite or a `leave` with no direction, a crown
+/// outside its range, and two neighbouring sections that meet at a station (no room for a blend).
+pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
+    let mut ends = [railed::Continuity::G0; 2];
+    for (g, end) in orders.into_iter().zip(ends.iter_mut()) {
+        g.built_by(crate::continuity_order::Construction::Bridge)?;
+        *end = match g {
+            Continuity::G0 => railed::Continuity::G0,
+            Continuity::G1 => railed::Continuity::G1,
+            Continuity::G2 => railed::Continuity::G2,
+            Continuity::G3 => railed::Continuity::G3,
+            Continuity::G4 => return Err(KernelError::Invalid("a blend holds at most G3 at its ends".into())),
+        };
+    }
+    if !(MIN_BLEND_STATIONS..=MAX_BLEND_STATIONS).contains(&samples) {
+        return Err(KernelError::Invalid(format!("a cross-section takes {MIN_BLEND_STATIONS} to {MAX_BLEND_STATIONS} stations")));
+    }
+    if sections.iter().any(|s| s.len() != samples) {
+        return Err(KernelError::Invalid("every cross-section must have the same number of stations".into()));
+    }
+    // A frame always names the direction the blend leaves in, though solidcore reads it only at
+    // the first and the last section.
+    if sections.iter().flatten().any(|f| f.leave.x == 0.0 && f.leave.y == 0.0 && f.leave.z == 0.0) {
+        return Err(KernelError::Invalid("a cross-section's frame leaves in no direction".into()));
+    }
+    let a = |v: Vec3| [v.x, v.y, v.z];
+    let frames: Vec<Vec<railed::BlendFrame>> = sections
+        .iter()
+        .map(|s| s.iter().map(|f| railed::BlendFrame { p: a(f.p), leave: a(f.leave), bend: a(f.bend), bend_change: a(f.bend_change) }).collect())
+        .collect();
+    let sheet = railed::loft_blend(&frames, ends, crown).map_err(|e| crate::body::ops_failure("loft blend", e))?;
+    let (record, _) = sheet.to_record().map_err(|e| crate::body::ops_failure("loft blend", e))?;
+    Body::from_record(record)
+}
+
+/// The frames of one cross-section picked as an edge chain of a body, sampled at `stations`
+/// stations: the chain itself, with the neighbouring face's tangent plane, curvature vector and
+/// change of curvature read along `leave` — the direction the blend runs on from this section —
+/// exactly as [`crate::bridge::frames`] reads a support surface's own boundary.
+///
+/// Hand the result to [`loft_blend`] as one section. The face the section repeats is the body's
+/// face that holds the whole chain and faces the run best; `leave` must have a part in that face's
+/// tangent plane (a direction normal to it has no tangent plane to leave in). The last section's
+/// `leave` runs back into the blend, towards the section before it.
+pub fn section_frames(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<Frame>> {
+    let chain = crate::bridge::chain(body, edges)?;
+    let leave =
+        leave.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
+    let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
+    let (ops, order) = &*form;
+    let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
+    let frames = railed::section_frames_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations, MIN_IN_PLANE)
+        .map_err(|e| crate::body::ops_failure("loft blend", e))?;
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    Ok(frames.into_iter().map(|f| Frame { p: v(f.p), leave: v(f.leave), bend: v(f.bend), bend_change: v(f.bend_change) }).collect())
+}
+
+#[cfg(test)]
+#[path = "loft_blend_tests.rs"]
+mod tests;

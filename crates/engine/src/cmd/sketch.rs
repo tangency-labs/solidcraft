@@ -642,7 +642,7 @@ pub(super) fn edit_solved<T>(
     };
     // A curve that took an offset spline's generated node (drawn from its end) gets its own point there.
     sk.detach_offset_points()?;
-    let offsets = !sk.offsets.is_empty() || !sk.freeform_offsets.is_empty();
+    let offsets = !sk.offsets.is_empty() || sk.has_freeform_offsets();
     let rep = match left {
         // A drag step solved it (held, with the dimensions' values applied).
         Left::Solved if !offsets => None,
@@ -968,8 +968,13 @@ fn point_is_protected(sk: &Sketch, idx: usize) -> bool {
     {
         return true;
     }
-    let offset_curves: std::collections::HashSet<&str> =
-        sk.offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)).chain(sk.freeform_offsets.iter().map(|o| o.output.as_str())).collect();
+    let offset_curves: std::collections::HashSet<&str> = sk
+        .offsets
+        .iter()
+        .flat_map(|o| o.outputs.iter().map(String::as_str))
+        .chain(sk.freeform_offsets.iter().map(|o| o.output.as_str()))
+        .chain(sk.freeform_chain_offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)))
+        .collect();
     if sk.curves.iter().enumerate().any(|(ci, c)| c.kind.uses(idx) && (sk.is_linked_curve(ci) || offset_curves.contains(c.id.as_str()))) {
         return true;
     }
@@ -3565,9 +3570,41 @@ fn apply_in_order_with_size(
     let conflicts = if conflicts.is_empty() { conflict_probe(sk, new) } else { conflicts };
     let conflicts = if conflicts.is_empty() { direction_conflicts(sk, new) } else { conflicts };
     if !conflicts.is_empty() {
-        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", conflicts.join(", "))));
+        let names: Vec<String> =
+            conflicts.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
+        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names.join(", "))));
     }
     Err(bad(cmd, "that conflicts with the sketch: neither entity can move to satisfy it (they are fixed or fully constrained)"))
+}
+
+/// One constraint named for a refusal: its id and, in brackets, the name of its type and the
+/// entities it holds — "k4 (Vertical on `br.start` and `B.center`)". A list of bare ids left
+/// people to work out for themselves which constraint was in the way, and a Tangent refused
+/// against nine of them read as a bug in Tangent itself (#18474).
+///
+/// The name is [`ConstraintKind::name`], the one the glyphs, the sketch report and
+/// `sketch.glyphs` already show, so the person can find the constraint on screen. The ids are
+/// backticked, as ids in prose are elsewhere, so an id that reads like message text stays one
+/// unit: a sketch read from a file may carry any id at all.
+pub(super) fn named(sk: &Sketch, c: &solidcraft_sketch::Constraint) -> String {
+    let (points, curves) = c.kind.indices();
+    let mut held: Vec<&str> = points
+        .iter()
+        .filter_map(|i| sk.points.get(*i).map(|p| p.id.as_str()))
+        .chain(curves.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.as_str())))
+        .collect();
+    // An offset dimension holds the curve it drives by id rather than by index, so `indices`
+    // reports none for it.
+    if let ConstraintKind::OffsetDistance { output, .. } = &c.kind {
+        held.push(output);
+    }
+    let name = c.kind.name();
+    let quoted = |ids: &[&str]| ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ");
+    match held.split_last() {
+        None => format!("{} ({name})", c.id),
+        Some((last, [])) => format!("{} ({name} on `{last}`)", c.id),
+        Some((last, rest)) => format!("{} ({name} on {} and `{last}`)", c.id, quoted(rest)),
+    }
 }
 
 /// The sketch with the free geometry joined to the point of a just-added MidPoint (one of
@@ -6183,8 +6220,13 @@ fn find_mirrored_curve(
                 .iter()
                 .any(|c| matches!(c.kind, ConstraintKind::Symmetric { p, q, l: axis } if axis == l && ((p == x && q == y) || (p == y && q == x))))
     };
-    let offset_curves: std::collections::HashSet<&str> =
-        sk.offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)).chain(sk.freeform_offsets.iter().map(|o| o.output.as_str())).collect();
+    let offset_curves: std::collections::HashSet<&str> = sk
+        .offsets
+        .iter()
+        .flat_map(|o| o.outputs.iter().map(String::as_str))
+        .chain(sk.freeform_offsets.iter().map(|o| o.output.as_str()))
+        .chain(sk.freeform_chain_offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)))
+        .collect();
 
     sk.curves.iter().enumerate().position(|(mc, cu)| {
         if mc == cur_ci
@@ -6327,8 +6369,7 @@ fn detach_point(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "cannot detach a projected or linked curve; break its link first"));
         }
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&curve_id), cmd)?;
-        let in_offset =
-            sk.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &curve_id)) || sk.freeform_offsets.iter().any(|o| o.output == curve_id);
+        let in_offset = sk.offsets.iter().any(|o| o.outputs.iter().any(|id| id == &curve_id)) || sk.is_freeform_offset_output(&curve_id);
         if in_offset {
             return Err(bad(cmd, "break the offset association before detaching its curve"));
         }
