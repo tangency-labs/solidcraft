@@ -24,7 +24,7 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 use super::CommandSpec;
 use super::design_link::{
     CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, inside_design_folder,
-    link_presence, link_target, read_linked_file, real_file, resolve, same_file, stored,
+    link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -202,6 +202,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("chain")
         .noundo()
         .read_only()
+        .doc_only()
         .contract(&LINKS_CONTRACT)
         .output(output_schema_for::<LinksResult>)
         .params(
@@ -7049,80 +7050,107 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
         }
     }
 
-    // Deduplicate presence/is_file checks per unique resolved path.
-    let mut statuses: std::collections::HashMap<String, (Option<bool>, Option<(LinkState, String)>)> =
-        std::collections::HashMap::with_capacity(unique_shown.len());
-    for shown in unique_shown {
-        let found = solidcraft_io::vfs::design_path_is_file(&shown, own);
-        let presence = link_presence(Path::new(&shown), own).map(|why| (why.state, why.reason));
-        statuses.insert(shown, (found, presence));
-    }
-
-    // Deduplicate SHA-256 checks per unique resolved `(absolute_path, any)` and hash uncached files in parallel.
-    let mut need_whole_map: std::collections::HashMap<(PathBuf, bool), bool> = std::collections::HashMap::new();
-    let mut digest_keys: Vec<(PathBuf, bool)> = Vec::new();
-    for entry in &entries {
-        let ListEntry::LookUp { shown, abs, any, kept_sha256, .. } = entry else { continue };
-        if kept_sha256.is_none() || statuses.get(shown).is_none_or(|(found, _)| *found != Some(true)) {
-            continue;
-        }
-        let needs = kept_sha256.as_deref().is_some_and(|k| !k.starts_with(CONTENT_DIGEST_PREFIX));
-        let key = (abs.clone(), *any);
-        match need_whole_map.entry(key.clone()) {
-            std::collections::hash_map::Entry::Occupied(mut existing) => {
-                *existing.get_mut() |= needs;
-            }
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                vacant.insert(needs);
-                digest_keys.push(key);
-            }
-        }
-    }
-    struct UncachedDigest {
-        abs: PathBuf,
-        any: bool,
-        need_whole: bool,
-        generation: u64,
-        stamp: Option<(std::time::SystemTime, u64)>,
-    }
+    // Coalesce presence, regular-file, and stamp lookups into one stat per unique resolved path.
+    // Capture the digest cache generation beforehand so a concurrent save invalidation cannot pair
+    // an earlier stat stamp with a later cache entry.
+    type LinkStatus = (Option<bool>, Option<(LinkState, String)>, Option<(std::time::SystemTime, u64)>);
+    let mut statuses: std::collections::HashMap<String, LinkStatus> = std::collections::HashMap::with_capacity(unique_shown.len());
     let mut digests_map: std::collections::HashMap<(PathBuf, bool), Option<FileDigests>> = std::collections::HashMap::new();
-    let mut uncached: Vec<UncachedDigest> = Vec::new();
-    for (abs, any) in digest_keys {
-        let need_whole = need_whole_map.get(&(abs.clone(), any)).copied().unwrap_or(false);
-        match lookup_cached_sha256(&abs, own, any, need_whole) {
-            Some(DigestLookup::Hit(known)) => {
-                digests_map.insert((abs, any), Some(known));
+    if !unique_shown.is_empty() {
+        let stat_generation = digests_cache().lock().ok().map(|d| d.generation);
+        for shown in unique_shown {
+            let (found, presence, stamp) = link_stat(Path::new(&shown), own);
+            statuses.insert(shown, (found, presence.map(|why| (why.state, why.reason)), stamp));
+        }
+
+        // Deduplicate SHA-256 checks per unique resolved `(absolute_path, any)` and hash uncached
+        // files in parallel. Left-out links are unconditionally out of date when present, so their
+        // files need not be read or hashed here.
+        struct DigestJobMeta {
+            need_whole: bool,
+            stamp: Option<(std::time::SystemTime, u64)>,
+        }
+        let mut digest_meta: std::collections::HashMap<(PathBuf, bool), DigestJobMeta> = std::collections::HashMap::new();
+        let mut digest_keys: Vec<(PathBuf, bool)> = Vec::new();
+        for entry in &entries {
+            let ListEntry::LookUp { shown, abs, any, kept_sha256, is_left_out, .. } = entry else { continue };
+            if *is_left_out || kept_sha256.is_none() {
+                continue;
             }
-            Some(DigestLookup::Miss { generation, stamp }) => {
-                uncached.push(UncachedDigest { abs, any, need_whole, generation, stamp });
-            }
-            None => {
-                digests_map.insert((abs, any), None);
+            let Some((Some(true), _, stamp)) = statuses.get(shown) else {
+                continue;
+            };
+            let needs = kept_sha256.as_deref().is_some_and(|k| !k.starts_with(CONTENT_DIGEST_PREFIX));
+            let key = (abs.clone(), *any);
+            match digest_meta.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut existing) => {
+                    existing.get_mut().need_whole |= needs;
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(DigestJobMeta { need_whole: needs, stamp: *stamp });
+                    digest_keys.push(key);
+                }
             }
         }
-    }
-    if !uncached.is_empty() {
-        let computed = map_link_work(&uncached, |item| compute_file_sha256(&item.abs, own, item.any, item.need_whole));
-        for (item, outcome) in uncached.into_iter().zip(computed) {
-            let digest = match outcome.flatten() {
-                Some((d, bytes_hash)) => {
-                    if let Some(stamp) = item.stamp {
-                        store_cached_entry(
-                            item.abs.clone(),
-                            item.any,
-                            item.generation,
-                            DigestEntry { stamp, bytes_hash, digests: d.clone(), link_paths: None },
-                        );
-                    }
-                    Some(d)
+        struct UncachedDigest {
+            abs: PathBuf,
+            any: bool,
+            need_whole: bool,
+            generation: u64,
+            stamp: Option<(std::time::SystemTime, u64)>,
+        }
+        let mut uncached: Vec<UncachedDigest> = Vec::new();
+        if !digest_keys.is_empty()
+            && let Some(stat_generation) = stat_generation
+            && let Ok(mut cache) = digests_cache().lock()
+        {
+            let current_generation = cache.generation;
+            for (abs, any) in digest_keys {
+                let meta = digest_meta.get(&(abs.clone(), any));
+                let need_whole = meta.is_some_and(|m| m.need_whole);
+                let stamp = meta.and_then(|m| m.stamp);
+                if current_generation == stat_generation
+                    && let Some(stamp) = stamp
+                    && let Some(entry) = cache.entries.get(&(abs.clone(), any))
+                    && entry.stamp == stamp
+                    && (!need_whole || entry.digests.has_whole())
+                {
+                    digests_map.insert((abs, any), Some(entry.digests.clone()));
+                } else {
+                    uncached.push(UncachedDigest {
+                        abs,
+                        any,
+                        need_whole,
+                        generation: stat_generation,
+                        stamp: (current_generation == stat_generation).then_some(stamp).flatten(),
+                    });
                 }
-                None => None,
-            };
-            digests_map.insert((item.abs, item.any), digest);
+            }
+        }
+        if !uncached.is_empty() {
+            let computed = map_link_work(&uncached, |item| compute_file_sha256(&item.abs, own, item.any, item.need_whole));
+            for (item, outcome) in uncached.into_iter().zip(computed) {
+                let digest = match outcome.flatten() {
+                    Some((d, bytes_hash)) => {
+                        if let Some(stamp) = item.stamp {
+                            store_cached_entry(
+                                item.abs.clone(),
+                                item.any,
+                                item.generation,
+                                DigestEntry { stamp, bytes_hash, digests: d.clone(), link_paths: None },
+                            );
+                        }
+                        Some(d)
+                    }
+                    None => None,
+                };
+                digests_map.insert((item.abs, item.any), digest);
+            }
         }
     }
 
     let mut observations = Vec::new();
+    let mut recorded_stamps: std::collections::BTreeMap<u64, Option<(std::time::SystemTime, u64)>> = std::collections::BTreeMap::new();
     // How the link keeps its design: whether it keeps the design's components, and which of its
     // occurrences are flexible.
     let keeping = |c: u64| -> (bool, Vec<u64>) {
@@ -7132,68 +7160,100 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
     let links: Vec<LinkInfo> = entries
         .into_iter()
         .map(|entry| match entry {
-            ListEntry::Empty { c, name, configuration } => LinkInfo::Looked {
-                component: c,
-                configuration,
-                importer: None,
-                name,
-                path: String::new(),
-                file: String::new(),
-                found: None,
-                changed: None,
-                structure: keeping(c).0,
-                flexible: keeping(c).1,
-                state: None,
-                reason: None,
-            },
-            ListEntry::ImporterNotAllowed { c, name, configuration, importer, path, shown, reason } => LinkInfo::Looked {
-                component: c,
-                configuration,
-                importer,
-                name,
-                path,
-                file: shown,
-                found: None,
-                changed: None,
-                structure: keeping(c).0,
-                flexible: keeping(c).1,
-                state: Some(LinkState::NotAllowed),
-                reason: Some(reason),
-            },
-            ListEntry::Network { c, name, configuration, importer, path, shown, host } => LinkInfo::Network {
-                component: c,
-                configuration,
-                importer,
-                name,
-                path,
-                file: shown,
-                found: None,
-                state: LinkState::NotAllowed,
-                reason: format!("on the network location \\\\{host}, which is not allowed"),
-                host,
-            },
-            ListEntry::Device { c, name, configuration, importer, path, shown } => LinkInfo::Device {
-                component: c,
-                configuration,
-                importer,
-                name,
-                path,
-                file: shown,
-                found: None,
-                state: LinkState::Unreadable,
-                reason: "names a device, not a file".into(),
-            },
+            ListEntry::Empty { c, name, configuration } => {
+                recorded_stamps.insert(c, None);
+                let (structure, flexible) = keeping(c);
+                LinkInfo::Looked {
+                    component: c,
+                    configuration,
+                    importer: None,
+                    name,
+                    path: String::new(),
+                    file: String::new(),
+                    found: None,
+                    changed: None,
+                    structure,
+                    flexible,
+                    state: None,
+                    reason: None,
+                }
+            }
+            ListEntry::ImporterNotAllowed { c, name, configuration, importer, path, shown, reason } => {
+                recorded_stamps.insert(c, None);
+                let (structure, flexible) = keeping(c);
+                LinkInfo::Looked {
+                    component: c,
+                    configuration,
+                    importer,
+                    name,
+                    path,
+                    file: shown,
+                    found: None,
+                    changed: None,
+                    structure,
+                    flexible,
+                    state: Some(LinkState::NotAllowed),
+                    reason: Some(reason),
+                }
+            }
+            ListEntry::Network { c, name, configuration, importer, path, shown, host } => {
+                recorded_stamps.insert(c, None);
+                LinkInfo::Network {
+                    component: c,
+                    configuration,
+                    importer,
+                    name,
+                    path,
+                    file: shown,
+                    found: None,
+                    state: LinkState::NotAllowed,
+                    reason: format!("on the network location \\\\{host}, which is not allowed"),
+                    host,
+                }
+            }
+            ListEntry::Device { c, name, configuration, importer, path, shown } => {
+                recorded_stamps.insert(c, None);
+                LinkInfo::Device {
+                    component: c,
+                    configuration,
+                    importer,
+                    name,
+                    path,
+                    file: shown,
+                    found: None,
+                    state: LinkState::Unreadable,
+                    reason: "names a device, not a file".into(),
+                }
+            }
             ListEntry::LookUp { c, name, configuration, importer, path, shown, abs, any, kept_sha256, is_left_out } => {
-                let (found, presence) = statuses.get(&shown).cloned().unwrap_or((None, None));
+                let (found, presence, stamp) = statuses.get(&shown).cloned().unwrap_or((None, None, None));
+                recorded_stamps.insert(c, if found == Some(true) { stamp } else { None });
                 // Whether the file is no longer what this design last read (#9739): `null`
                 // when it isn't found, or the link keeps no digest (made before they were).
-                let current = kept_sha256
-                    .as_ref()
-                    .filter(|_| found == Some(true))
-                    .and_then(|kept| digests_map.get(&(abs, any)).cloned().flatten().and_then(|d| d.against(kept).map(str::to_string)));
-                let changed = current.as_ref().zip(kept_sha256.as_ref()).map(|(now, kept)| now != kept);
-                // A link opened without its bodies has read nothing of its file yet.
-                let changed = if found == Some(true) && is_left_out { Some(true) } else { changed };
+                // A link opened without its bodies has read nothing of its file yet, so its file
+                // is not read or hashed here; when present it is unconditionally out of date, while
+                // still recording an unread observation token for `design.links_changed` listeners.
+                let (current, changed) = if is_left_out {
+                    let present = found == Some(true);
+                    let token = present.then(|| match stamp {
+                        Some((mtime, len)) => match mtime.duration_since(std::time::UNIX_EPOCH) {
+                            Ok(d) => format!("left-out:{}:{}:{}", d.as_secs(), d.subsec_nanos(), len),
+                            Err(e) => {
+                                let d = e.duration();
+                                format!("left-out:-{}:{}:{}", d.as_secs(), d.subsec_nanos(), len)
+                            }
+                        },
+                        None => "left-out:present".to_string(),
+                    });
+                    (token, present.then_some(true))
+                } else {
+                    let current = kept_sha256
+                        .as_ref()
+                        .filter(|_| found == Some(true))
+                        .and_then(|kept| digests_map.get(&(abs, any)).cloned().flatten().and_then(|d| d.against(kept).map(str::to_string)));
+                    let changed = current.as_ref().zip(kept_sha256.as_ref()).map(|(now, kept)| now != kept);
+                    (current, changed)
+                };
                 if let (Some(digest), Some(changed)) = (current, changed)
                     && (changed || s.plugin_state.link_changes.get(&c).is_some_and(|change| !change.read))
                 {
@@ -7222,6 +7282,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
             }
         })
         .collect();
+    s.last_link_stamps = recorded_stamps;
     for (component, path, digest, read) in observations {
         crate::plugin::record_link_change(s, component, path, digest, read);
     }
@@ -11408,6 +11469,123 @@ mod tests {
             cold_ms / fast_fail_ms.max(1e-6),
             cold_ms / cache_hit_ms.max(1e-6),
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scratch_for_links_matches_scratch_component_links_output() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-scratch-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let kept_part = dir.join("kept.sc");
+        let changed_part = dir.join("changed.sc");
+        let missing_part = dir.join("missing.sc");
+        save_box(&kept_part, 10.0);
+        save_box(&changed_part, 15.0);
+        save_box(&missing_part, 20.0);
+
+        let assembly = dir.join("assembly.sc");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Own"}));
+        run(&mut s, "component.insert_design", json!({"path": &kept_part, "name": "Kept"}));
+        run(&mut s, "component.insert_design", json!({"path": &changed_part, "name": "Changed", "translate": [30, 0, 0]}));
+        let gone_comp = run(&mut s, "component.insert_design", json!({"path": &missing_part, "name": "Gone", "translate": [60, 0, 0]}))["component"]
+            .as_u64()
+            .unwrap();
+        let net_comp = run(&mut s, "component.insert_design", json!({"path": &kept_part, "name": "Net", "translate": [90, 0, 0]}))["component"]
+            .as_u64()
+            .unwrap();
+        run(&mut s, "file.save", json!({"path": &assembly}));
+
+        save_box(&changed_part, 25.0);
+        std::fs::remove_file(&missing_part).unwrap();
+        let net_feature = s.doc.links[&net_comp].feature;
+        s.doc_mut().links.insert(net_comp, DesignLink { path: r"\\server.example\share\part.sc".into(), feature: net_feature, ..Default::default() });
+        assert!(s.doc.links.contains_key(&gone_comp));
+        assert!(!s.model.results.is_empty(), "source session holds evaluated bodies");
+
+        let mut full = s.scratch();
+        full.path.clone_from(&s.path);
+        let mut light = s.scratch_for_links();
+        assert!(light.model.results.is_empty(), "scratch_for_links must not clone evaluated model");
+        assert_eq!(light.path, s.path);
+        assert_eq!(light.uid, s.uid);
+
+        let full_reply = run(&mut full, "component.links", json!({}));
+        let light_reply = run(&mut light, "component.links", json!({}));
+        assert_eq!(light_reply, full_reply);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_links_coalesces_stat_calls_and_skips_hashing_left_out_links() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-list-links-stat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part_a = dir.join("part_a.sc");
+        let part_b = dir.join("part_b.sc");
+        let part_gone = dir.join("part_gone.sc");
+        save_box(&part_a, 10.0);
+        save_box(&part_b, 20.0);
+        save_box(&part_gone, 30.0);
+
+        // 1. Warm listing on 2 unique existing files (with 3 total links) performs 1 VFS stat per unique file.
+        let mut normal = Session::default();
+        run(&mut normal, "component.insert_design", json!({"path": &part_a, "name": "A1"}));
+        run(&mut normal, "component.insert_design", json!({"path": &part_a, "name": "A2", "translate": [30, 0, 0]}));
+        run(&mut normal, "component.insert_design", json!({"path": &part_b, "name": "B1", "translate": [60, 0, 0]}));
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_file_digests();
+        let cold = run(&mut normal, "component.links", json!({}));
+        let calls_before = solidcraft_io::vfs::file_calls();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let warm = run(&mut normal, "component.links", json!({}));
+        assert_eq!(warm, cold);
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0);
+        assert_eq!(solidcraft_io::vfs::file_calls() - calls_before, 2, "expected 1 stat per unique file");
+        drop(_digest_guard);
+
+        // 2. Left-out links (present and missing) skip reading/hashing even with a cold digest cache
+        // while preserving bit-exact JSON fields. Place the assembly in a sibling folder so
+        // `doc.open` with `linked_bodies: "folder"` keeps both links left out.
+        let asm_dir = dir.join("asm");
+        std::fs::create_dir_all(&asm_dir).unwrap();
+        let assembly = asm_dir.join("left_out_asm.sc");
+        let mut saved = Session::default();
+        run(&mut saved, "component.insert_design", json!({"path": &part_a, "name": "LeftA"}));
+        run(&mut saved, "component.insert_design", json!({"path": &part_gone, "name": "LeftGone", "translate": [40, 0, 0]}));
+        run(&mut saved, "file.save", json!({"path": &assembly, "linked_bodies": false}));
+        std::fs::remove_file(&part_gone).unwrap();
+
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": &assembly, "linked_bodies": "folder"}));
+        assert!(opened.doc.links.iter().all(|(&c, l)| left_out(&opened.doc, c, l)), "both links must be left out");
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_file_digests();
+        let calls_before = solidcraft_io::vfs::file_calls();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let listed = run(&mut opened, "component.links", json!({}));
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "left-out links must not read or hash files: {listed}");
+        assert_eq!(solidcraft_io::vfs::file_calls() - calls_before, 2, "one stat per unique left-out link");
+        let rows = listed["links"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{listed}");
+        assert_eq!(
+            (rows[0]["name"].as_str(), &rows[0]["found"], &rows[0]["changed"], &rows[0]["state"]),
+            (Some("LeftA"), &json!(true), &json!(true), &Value::Null)
+        );
+        let left_a_comp = rows[0]["component"].as_u64().unwrap();
+        let left_a_change = opened.plugin_state.link_changes.get(&left_a_comp).expect("present left-out link must record unread link_change");
+        assert!(!left_a_change.read);
+        assert!(opened.last_link_stamps().get(&left_a_comp).copied().flatten().is_some(), "engine must capture stat stamp for found link");
+        assert_eq!(
+            (rows[1]["name"].as_str(), &rows[1]["found"], &rows[1]["changed"], &rows[1]["state"]),
+            (Some("LeftGone"), &json!(false), &Value::Null, &json!("missing"))
+        );
+        drop(_digest_guard);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
