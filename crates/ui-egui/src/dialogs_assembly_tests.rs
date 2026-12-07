@@ -3930,7 +3930,7 @@ fn motion_envelope_dialog_checks_saves_and_reopens_a_slider_travel() {
 #[test]
 fn motion_envelope_reopens_exact_endpoints_and_previews_the_current_fields() {
     let mut h = motion_envelope_ui_fixture();
-    let (from, to) = (1.0 / 3.0, 2.0 / 3.0);
+    let (from, to): (f64, f64) = (1.0 / 3.0, 2.0 / 3.0);
     let joint = h.app.session.doc.assembly.joints[0].id;
     let id = solidcraft_engine::doc::ids::encode(joint);
     h.app.run("joint.limits", json!({"joint":"Travel axis", "min":from, "max":to})).unwrap();
