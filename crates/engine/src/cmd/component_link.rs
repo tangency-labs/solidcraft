@@ -1544,8 +1544,8 @@ struct LinkReadKey {
 /// Bounded LRU negative cache of linked designs that deterministically failed evaluation (a
 /// failing feature or failing link-parameter override). Keyed by exact file path, file byte
 /// SHA-256, configuration, validation mode, tolerance-heal preference, and rigor policy, and only
-/// populated for designs without left-out nested links so any file edit on disk (or any nested
-/// link edit) invalidates immediately (#27285).
+/// populated for designs with no links of their own (`doc.links.is_empty()`), so any file edit or
+/// nested link fix invalidates immediately (#27285).
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FailedDesignKey {
     file: PathBuf,
@@ -2627,11 +2627,13 @@ fn evaluate_parsed_design(
     {
         return Err(EngineError::Other(format!("{shown}: configuration `{row}` was replaced; select a configuration again")));
     }
+    let has_own_links = !doc.links.is_empty();
     let has_left_out_links = doc.links.iter().any(|(c, l)| left_out(&doc, *c, l));
     // Fast-fail before adopting states or evaluating features when this build's current saved
-    // model cache already records a non-suppressed feature failure for the exact same settings.
+    // model cache already records a non-suppressed feature failure for the exact same settings
+    // (only for leaf designs with no links of their own, so fixing a nested link takes effect).
     if configuration.is_none()
-        && !has_left_out_links
+        && !has_own_links
         && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none()
         && let Some(saved_ref) = saved.as_ref()
         && let Some(err) = saved_errored_feature(&doc, saved_ref, validation)
@@ -2640,6 +2642,7 @@ fn evaluate_parsed_design(
         FAST_FAILED.with(|n| n.set(n.get() + 1));
         let reason = FailedDesignReason::FeatureFailed(err);
         if let Some(key) = failed_key
+            && !has_own_links
             && !is_cancelled()
         {
             remember_failed_design_read(key, reason.clone());
@@ -2702,7 +2705,7 @@ fn evaluate_parsed_design(
             {
                 let reason = FailedDesignReason::LinkParametersFailed(e);
                 if let Some(key) = failed_key
-                    && !has_left_out_links
+                    && !has_own_links
                     && !is_cancelled()
                     && !failed.internal
                 {
@@ -2718,7 +2721,7 @@ fn evaluate_parsed_design(
     {
         let reason = FailedDesignReason::FeatureFailed(e);
         if let Some(key) = failed_key
-            && !has_left_out_links
+            && !has_own_links
             && !is_cancelled()
             && !failed.internal
         {
@@ -10956,6 +10959,40 @@ mod tests {
         assert_eq!(FAST_FAILED.with(std::cell::Cell::get), 0);
         assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 0);
         assert_eq!(EVALUATED.with(std::cell::Cell::get), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_design_cache_does_not_keep_stale_failure_after_nested_link_is_fixed() {
+        let _failed_guard = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("solidcraft-nested-link-failed-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let b_path = dir.join("b.sc");
+        let a_path = dir.join("a.sc");
+
+        save_part_with_optional_error(&b_path, 10.0, false, true);
+        let mut a_session = Session::default();
+        run(&mut a_session, "component.insert_design", json!({"path": &b_path, "name": "B", "structure": false}));
+        run(&mut a_session, "file.save", json!({"path": &a_path, "linked_bodies": false}));
+        let a_bytes_before = std::fs::read(&a_path).unwrap();
+
+        clear_failed_design_reads();
+        let mut top = Session::default();
+        let inserted = run(&mut top, "component.insert_design", json!({"path": &a_path, "name": "A", "structure": false}));
+        let comp = inserted["component"].as_u64().unwrap();
+
+        // Break B while leaving A's bytes untouched: A's read/update fails.
+        save_part_with_optional_error(&b_path, 10.0, true, true).expect("broken B error");
+        let err = top.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(!err.is_empty());
+
+        // Fix B while leaving A's bytes unchanged: A must NOT keep a cached failure and must succeed.
+        save_part_with_optional_error(&b_path, 12.0, false, true);
+        assert_eq!(std::fs::read(&a_path).unwrap(), a_bytes_before, "A's own file bytes stayed unchanged");
+        let updated = run(&mut top, "component.update_links", json!({"component": comp}));
+        assert_eq!(updated["updated"], json!(["A"]), "{updated}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

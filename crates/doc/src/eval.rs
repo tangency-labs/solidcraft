@@ -7875,10 +7875,10 @@ fn now() -> web_time::Instant {
 ///   certified run built one, and where its words differed it had spent its time proving a
 ///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
 ///   the fast run's cause, the corner, is the more useful refusal;
-/// - an external geometry import ([`FeatureKind::Import`]): STEP and native-record imports decode
-///   stored geometry without kernel proof rigor, so retrying a failed import under
-///   [`kernel::rigor::Rigor::Certified`] repeats the whole parse and conversion for the exact
-///   same failure.
+/// - an external geometry import ([`FeatureKind::Import`]) that failed STEP/record decoding or
+///   coordinate-ceiling input checks (`DocError::Invalid` or `KernelError::Invalid` /
+///   `CoordinateCeiling`): retrying under [`kernel::rigor::Rigor::Certified`] repeats the same
+///   decode refusal without invoking kernel proofs, whereas kernel/build failures still retry;
 ///
 /// Every other failure keeps its certified run: a step that failed (a check of the result, a
 /// blend whose session failed, a trim that leaked) may be one the proofs refine away. The kinds
@@ -7887,7 +7887,8 @@ fn now() -> web_time::Instant {
 /// refused by the check of its result came back with other numbers.
 fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
     use kernel::KernelError as K;
-    matches!(kind, FeatureKind::Import { .. })
+    let import_decode = matches!(kind, FeatureKind::Import { .. }) && matches!(error, DocError::Invalid(_) | DocError::Kernel(K::CoordinateCeiling));
+    import_decode
         || matches!(
             error,
             DocError::Kernel(K::Invalid(_) | K::TooLarge(_) | K::WallFolds { .. })
