@@ -7,7 +7,6 @@ use solidcraft_kernel_api::{
 
 use crate::{PathSeg, PointPath, SplitTool, SweepControl};
 
-use super::{Which, which};
 use crate::Result;
 use crate::backend::Solidcore;
 use crate::body::Body;
@@ -41,11 +40,14 @@ pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Resu
 
 fn primitive(p: &Primitive) -> Result<Body> {
     if let Some(held) = super::held_kernel::ask(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
-        let body = Body::held(held?);
-        return Ok(match *p {
-            Primitive::Box { a, b } => with_box_sources(body, a, b),
-            _ => body,
-        });
+        // With the history the kernel gives, renumbered and checked over no operands as any body
+        // it makes from nothing, and named as solidcore names its own, as another kernel's
+        // primitive is.
+        let body = made_from_nothing(held?)?;
+        return match *p {
+            Primitive::Box { a, b } => Ok(with_box_sources(body, a, b)),
+            _ => named_primitive(p, body),
+        };
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::of_primitive(p), &[], |k, _| k.primitive(p).map(Some)) {
@@ -56,30 +58,30 @@ fn primitive(p: &Primitive) -> Result<Body> {
             Err(e) => log::warn!("{}: Open CASCADE's faces don't name as solidcore's do ({e}); solidcore runs it", OpKind::of_primitive(p).name()),
         }
     }
-    match which(OpKind::of_primitive(p)) {
-        Which::Solidcore => Solidcore.primitive(p),
-    }
+    Solidcore.primitive(p)
 }
 
 /// A registered kernel's box from `a` to `b` with the construction sources solidcore gives its
-/// own box's faces, each found by the plane the kernel gives it (square to an axis, at one end
-/// of the box); a box whose faces are not six such planes, one at each end of each axis, keeps none.
+/// own box's faces, each found by the plane the kernel gives it: square to an axis, at the box's
+/// low or high end of it within the body's tolerance (a kernel puts a face at the end it reaches:
+/// the top of a box from z 2.4 asked 4.0 tall is at 6.3999999999999995, where its corner says
+/// 6.4). A box whose faces are not six such planes, one at each end of each axis, keeps none.
 fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
     use solidcraft_geom::prelude::*;
     let (lo, hi) = (a.min(b), a.max(b));
+    let tolerance = body.tolerance();
+    let along = |v: Vec3| [v.x, v.y, v.z];
     // A box face lies square to the axis its plane does not run along, at the box's low or high
     // end of it.
     let role = |f: usize| {
         let p = body.planar_face(f)?;
-        let along = |v: Vec3| [v.x, v.y, v.z];
         let (x, y, at) = (along(p.x), along(p.y), along(p.origin));
         let axis = (0..3).find(|&k| x[k] == 0.0 && y[k] == 0.0)?;
-        let high = if at[axis] == along(hi)[axis] {
-            true
-        } else if at[axis] == along(lo)[axis] {
-            false
-        } else {
-            return None;
+        let near = |end: Vec3| (at[axis] - along(end)[axis]).abs() <= tolerance;
+        let high = match (near(hi), near(lo)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => return None,
         };
         Some((u8::try_from(axis).ok()?, high))
     };
@@ -99,7 +101,6 @@ fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
 /// Another kernel's primitive with the history and construction sources solidcore gives its own:
 /// a cylinder's wall and caps, a sphere's or torus's faces swept from its one profile segment. A
 /// box or a wedge keeps what came back.
-#[cfg(feature = "backend-occt")]
 fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
     match *p {
         Primitive::Cylinder { base, axis, radius, height } => {
@@ -148,9 +149,7 @@ fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: Ext
     ) {
         return made;
     }
-    match which(OpKind::Extrude) {
-        Which::Solidcore => Solidcore.extrude(plane, regions, start, end, sides),
-    }
+    Solidcore.extrude(plane, regions, start, end, sides)
 }
 
 /// A registered kernel's extrusion of `regions` (one body per region, in their order), each body
@@ -195,9 +194,7 @@ pub fn extrude_planar_regions(plane: &Plane, regions: &[Region2], start: f64, en
     if let Some(made) = held_make(OpKind::Extrude, |k| k.extrude_material(plane, regions, start, end)) {
         return made;
     }
-    match which(OpKind::Extrude) {
-        Which::Solidcore => Solidcore.extrude_material(plane, regions, start, end),
-    }
+    Solidcore.extrude_material(plane, regions, start, end)
 }
 
 /// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
@@ -223,9 +220,7 @@ pub fn extrude_tapered_between(
     if let Some(made) = held_make(OpKind::Extrude, |k| k.extrude_tapered(plane, region, &taper)) {
         return made;
     }
-    match which(OpKind::Extrude) {
-        Which::Solidcore => Solidcore.extrude_tapered(plane, region, &taper),
-    }
+    Solidcore.extrude_tapered(plane, region, &taper)
 }
 
 /// `regions` on `plane`, turned by `angle` (radians) about the axis through `axis_origin` along
@@ -288,9 +283,7 @@ fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: 
     ) {
         return made;
     }
-    match which(OpKind::Revolve) {
-        Which::Solidcore => Solidcore.revolve(plane, regions, Axis2 { origin, dir }, angle, whole, sides),
-    }
+    Solidcore.revolve(plane, regions, Axis2 { origin, dir }, angle, whole, sides)
 }
 
 /// Boolean of two bodies. The result may be empty (`Ok(None)`) for a cut that removes
@@ -307,9 +300,7 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     }) {
         return made;
     }
-    match which(OpKind::Boolean) {
-        Which::Solidcore => Solidcore.boolean(a, b, op),
-    }
+    Solidcore.boolean(a, b, op)
 }
 
 /// A body the registered kernel ([`super::held_kernel`]) makes from profiles alone (a sweep, a
@@ -563,17 +554,44 @@ fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> 
     if let Err(e) = super::held_kernel::holds_all(&[a, b], OpKind::Boolean.name())? {
         return Some(Err(e));
     }
+    // A tool apart from the body (their boxes, grown by the tolerances, do not meet) leaves a cut
+    // the body itself, with everything it carries, and an intersection nothing, as solidcore's
+    // boolean has them (`ops::boolean`): no kernel is asked to intersect what cannot meet. Only
+    // that test says so: a kernel's result whose history keeps every face of the body is still
+    // its own answer (a cut by a tool through material cut away already makes its edges again).
+    if matches!(op, BoolOp::Cut | BoolOp::Intersect) {
+        match crate::ops::apart(a, b) {
+            Ok(true) => {
+                let left = match op {
+                    BoolOp::Cut => Some(crate::boolean_record::operand(a, 0, &crate::record::counts(&[a, b]))),
+                    _ => None,
+                };
+                return Some(crate::ops::with_operand_roles(a, b, op, Ok(left)));
+            }
+            Ok(false) => {}
+            Err(e) => return Some(Err(e)),
+        }
+    }
     let made = match super::held_kernel::ask(OpKind::Boolean.name(), |k| k.boolean(a.held_body()?, b.held_body()?, op))? {
         Ok(made) => made,
         Err(e) => return Some(Err(e)),
     };
     let Some(made) = made else { return Some(Ok(None)) };
     let body = Body::held(made);
-    Some(match body.kernel_history(Some(&[a, b])) {
-        Some(Ok(history)) => body.with_history(history, &[a, b]).map(Some),
-        Some(Err(e)) => Err(e),
-        None => Ok(Some(body)),
-    })
+    let body = match body.kernel_history(Some(&[a, b])) {
+        Some(Ok(history)) => match body.with_history(history, &[a, b]) {
+            Ok(body) => body,
+            Err(e) => return Some(Err(e)),
+        },
+        Some(Err(e)) => return Some(Err(e)),
+        None => body,
+    };
+    // What solidcore's boolean keeps on its result beside the shape, read from the operands as
+    // the model holds them and the result's history: their regularization protection, the lines
+    // their faces were split along on purpose, imported faces' identities and the planar
+    // construction and shell roles on supports the result kept. The kernel made the shape from
+    // its own forms of the operands, which know none of what the model set on them after.
+    Some(crate::ops::with_operand_roles(a, b, op, Ok(Some(body))))
 }
 
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
@@ -590,9 +608,7 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     }) {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into())));
     }
-    match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet(body, edges, radius, FilletTurn::Mitre),
-    }
+    Solidcore.fillet(body, edges, radius, FilletTurn::Mitre)
 }
 
 /// [`fillet`], its rounds turning at side edges as `turn` says, with the picks whose edges are
@@ -616,9 +632,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
             return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into()))).map(|b| (b, gone));
         }
     }
-    match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_removing(body, edges, radius, turn),
-    }
+    Solidcore.fillet_removing(body, edges, radius, turn)
 }
 
 /// The fillet of each edge at its own radius (`radii` in `edges`' order), in one blend.
@@ -633,9 +647,7 @@ pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn)
     }) {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into())));
     }
-    match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_each(body, edges, radii, turn),
-    }
+    Solidcore.fillet_each(body, edges, radii, turn)
 }
 
 /// Constant-radius rounds set back from the corners at the vertices nearest each point by its
@@ -644,9 +656,7 @@ pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec
     if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_setback(h, edges, radius, setbacks)) {
         return made;
     }
-    match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_setback(body, edges, radius, setbacks),
-    }
+    Solidcore.fillet_setback(body, edges, radius, setbacks)
 }
 
 /// [`chamfer`], and where a single concave chamfer runs off the flat face it rolls on, that face
@@ -662,9 +672,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     }) {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the chamfer is empty".into())));
     }
-    match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_carrying_face(body, edges, distance),
-    }
+    Solidcore.chamfer_carrying_face(body, edges, distance)
 }
 
 /// [`chamfer_sides`], carrying a flat face on as [`chamfer_carrying_face`].
@@ -672,9 +680,7 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
     if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer_sides_carrying_face(h, edges, d1, side, flip)) {
         return made;
     }
-    match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip),
-    }
+    Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip)
 }
 
 /// An equal chamfer of the edges nearest to the given points.
@@ -689,9 +695,7 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     }) {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
-    match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer(body, edges, distance),
-    }
+    Solidcore.chamfer(body, edges, distance)
 }
 
 /// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
@@ -700,9 +704,7 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
     if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer_sides(h, edges, d1, side, flip)) {
         return made;
     }
-    match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_sides(body, edges, d1, side, flip),
-    }
+    Solidcore.chamfer_sides(body, edges, d1, side, flip)
 }
 
 /// The body hollowed to `thickness`, open at the faces nearest `open`.
@@ -720,9 +722,7 @@ pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     }) {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
-    match which(OpKind::Shell) {
-        Which::Solidcore => Solidcore.shell(b, open, thickness),
-    }
+    Solidcore.shell(b, open, thickness)
 }
 
 /// A sheet thickened to `thickness`, to both sides when `symmetric`.
@@ -737,9 +737,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     }) {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
-    match which(OpKind::Thicken) {
-        Which::Solidcore => Solidcore.thicken(body, thickness, symmetric),
-    }
+    Solidcore.thicken(body, thickness, symmetric)
 }
 
 /// The faces nearest `at` moved `distance` along their normals.
@@ -754,9 +752,7 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     }) {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
-    match which(OpKind::OffsetFaces) {
-        Which::Solidcore => Solidcore.offset_faces(b, at, distance),
-    }
+    Solidcore.offset_faces(b, at, distance)
 }
 
 /// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
@@ -765,9 +761,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     if let Some(made) = held_one(b, OpKind::TransformFace, |k, h| k.transform_face(h, at, translate, origin, axis, angle)) {
         return made;
     }
-    match which(OpKind::TransformFace) {
-        Which::Solidcore => Solidcore.transform_face(b, at, translate, origin, axis, angle),
-    }
+    Solidcore.transform_face(b, at, translate, origin, axis, angle)
 }
 
 /// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they
@@ -783,9 +777,7 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
     }) {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
-    match which(OpKind::Draft) {
-        Which::Solidcore => Solidcore.draft(b, faces, neutral, pull, angle),
-    }
+    Solidcore.draft(b, faces, neutral, pull, angle)
 }
 
 /// Split the given faces (indices in `body`'s face order) where the tool meets them, with the
@@ -795,9 +787,7 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
     if let Some(made) = held_one(body, OpKind::Split, |k, h| k.split_faces(h, &body.held_face_ids(faces)?, &held_tool(tool, h)?)) {
         return made.and_then(|b| split_map(&b).map(|map| (b, map)));
     }
-    match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_faces(body, faces, tool),
-    }
+    Solidcore.split_faces(body, faces, tool)
 }
 
 /// [`split_faces_with_map`], except that a listed face the tool misses is left whole and named
@@ -826,9 +816,7 @@ pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool)
             .collect::<Result<Vec<_>>>()?;
         return Ok((b, map, missed));
     }
-    match which(OpKind::Split) {
-        Which::Solidcore => crate::splitface::split_faces_where_crossed(body, faces, tool),
-    }
+    crate::splitface::split_faces_where_crossed(body, faces, tool)
 }
 
 /// [`split_faces_with_map`] without the map.
@@ -857,9 +845,7 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     {
         return made;
     }
-    match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_body(body, tool),
-    }
+    Solidcore.split_body(body, tool)
 }
 
 /// Another kernel's pieces of a body split by `plane` in solidcore's order, the one on the
@@ -892,9 +878,7 @@ pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usiz
     }) {
         return made;
     }
-    match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_body_by_faces(body, sheet, face, faces),
-    }
+    Solidcore.split_body_by_faces(body, sheet, face, faces)
 }
 
 /// Split a body with every face of the surface body `sheet` as it is, where that cuts it into
@@ -908,9 +892,7 @@ pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize)
             return made?.map(|parts| parts.into_iter().map(|m| made_from(m, body)).collect()).transpose();
         }
     }
-    match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face),
-    }
+    Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face)
 }
 
 /// A surface body trimmed by a tool, keeping what `keep` says. Each kept face is the face it is
@@ -929,9 +911,7 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
     {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the trim is empty".into())));
     }
-    match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.trim_keep(body, tool, keep),
-    }
+    Solidcore.trim_keep(body, tool, keep)
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
@@ -943,22 +923,37 @@ pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> 
 /// [`sweep`] with sweep options. The default options are exactly [`sweep`]; a twist, an end
 /// scale, guide rails or an orientation direction place the profile at stations along the path.
 pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl) -> Result<Body> {
+    swept(plane, region, path, ctl, ExtrudeSides::AsDrawn)
+}
+
+/// [`sweep_with`] with each run of lines that carry on one another in a straight line one wall,
+/// and each run of free-form segments that `one_curve` says are pieces of one curve (the spans of
+/// one spline or ellipse) swept as that curve into one wall, as [`extrude_whole_sides`] makes an
+/// extrusion's sides. A profile placed at stations (a twist, an end scale, rails, a direction) is
+/// swept as [`sweep_with`] sweeps it.
+pub fn sweep_whole_sides(
+    plane: &Plane,
+    region: &Region2,
+    path: &[PathSeg],
+    ctl: &SweepControl,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    swept(plane, region, path, ctl, ExtrudeSides::Whole(one_curve))
+}
+
+fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, sides: ExtrudeSides<'_>) -> Result<Body> {
     let (path, options) = (crate::sweep_api::spans(path), crate::sweep_api::options(ctl));
     if let Some(made) = held_make(OpKind::Sweep, |k| k.sweep(plane, region, &path, &options)) {
         return made;
     }
-    match which(OpKind::Sweep) {
-        Which::Solidcore => Solidcore.sweep(plane, region, &path, &options),
-    }
+    Solidcore.sweep(plane, region, &path, &options, sides)
 }
 
 /// Sweep a planar region along a path through 3D sketch curves: its splines exactly, its
 /// polylines as lines.
 pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
     let (path, options) = (crate::sweep_api::point_path(path), crate::sweep_api::options(ctl));
-    match which(OpKind::Sweep) {
-        Which::Solidcore => Solidcore.sweep_points(plane, region, &path, &options),
-    }
+    Solidcore.sweep_points(plane, region, &path, &options)
 }
 
 /// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`: `turns`
@@ -989,9 +984,7 @@ fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
     if let Some(made) = held_make(OpKind::Sweep, |k| k.sweep_helix(plane, region, helix)) {
         return made;
     }
-    match which(OpKind::Sweep) {
-        Which::Solidcore => Solidcore.sweep_helix(plane, region, helix),
-    }
+    Solidcore.sweep_helix(plane, region, helix)
 }
 
 /// A solid through closed planar sections in order.
@@ -1018,9 +1011,7 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
     ) {
         return made.and_then(|mut b| b.pop().ok_or_else(|| crate::KernelError::Failed("the loft is empty".into())));
     }
-    match which(OpKind::Loft) {
-        Which::Solidcore => Solidcore.loft(sections, rails, fit),
-    }
+    Solidcore.loft(sections, rails, fit)
 }
 
 /// A loft through regions with matching hole counts: hole walls are built alongside the outline
@@ -1029,9 +1020,7 @@ pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
     if let Some(made) = held_make(OpKind::Loft, |k| k.loft_regions(sections)) {
         return made;
     }
-    match which(OpKind::Loft) {
-        Which::Solidcore => Solidcore.loft_regions(sections),
-    }
+    Solidcore.loft_regions(sections)
 }
 
 /// [`loft_regions`] where the pieces of one drawn curve are one curve for the loft (#17014),
@@ -1113,9 +1102,7 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
     if let Some(made) = held_make(OpKind::Loft, |k| k.loft_to_point_tangent(plane, lp, apex)) {
         return made;
     }
-    match which(OpKind::Loft) {
-        Which::Solidcore => Solidcore.loft_to_point_tangent(plane, lp, apex),
-    }
+    Solidcore.loft_to_point_tangent(plane, lp, apex)
 }
 
 /// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),
@@ -1138,9 +1125,7 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
     {
         return made.and_then(|mut b| b.pop().ok_or_else(|| crate::KernelError::Failed("the loft is empty".into())));
     }
-    match which(OpKind::Loft) {
-        Which::Solidcore => Solidcore.loft_to_point(plane, lp, apex, rails, fit),
-    }
+    Solidcore.loft_to_point(plane, lp, apex, rails, fit)
 }
 
 /// Everything `b` passes through as `motion` carries it (its swept volume): solidcore's, the only

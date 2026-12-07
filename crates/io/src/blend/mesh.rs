@@ -1,7 +1,7 @@
 use super::dna::{File, View, text};
 use super::{Import, Object, Result, bad};
 use solidcraft_geom::subdivision::{Cage, EdgeCrease, MAX_FACES, MAX_POINTS, VertexCrease};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 mod mirror;
 mod shapes;

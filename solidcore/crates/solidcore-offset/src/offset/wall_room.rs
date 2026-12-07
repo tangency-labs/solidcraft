@@ -156,16 +156,8 @@ impl FaceSet {
         p: Point3,
     ) -> Result<(f64, Option<Point3>)> {
         let (mut best, mut at) = (f64::INFINITY, None);
-        for ((&f, (lo, hi)), shape) in self.faces.iter().zip(&self.boxes).zip(&self.shapes) {
-            let mut bx = 0.0;
-            for (l, (h, x)) in [lo.x, lo.y, lo.z]
-                .into_iter()
-                .zip([hi.x, hi.y, hi.z].into_iter().zip([p.x, p.y, p.z]))
-            {
-                let out = (l - x).max((x - h).max(0.0));
-                bx += out * out;
-            }
-            if f64::sqrt(bx) >= best {
+        for ((&f, bx), shape) in self.faces.iter().zip(&self.boxes).zip(&self.shapes) {
+            if box_distance(bx, p) >= best {
                 continue;
             }
             let c = match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
@@ -180,6 +172,73 @@ impl FaceSet {
         }
         Ok((best, at))
     }
+
+    /// Whether `nearest(p)` is finite and at least `h`, without solving for a face whose box
+    /// is `h` or farther from `p` (its distance is at least its box's, so it cannot be under
+    /// `h`): the faces whose boxes are nearer are solved, the face at index `first` (the one
+    /// the ball was stepped in from, where a face curving tighter than `h` comes back under
+    /// it) before the rest, then nearest box first, and the first one found under `h` ends it.
+    /// Where none of them answers, `nearest` is asked in full (a far face's answer decides
+    /// whether any face answers). The same verdict as `nearest`'s, whatever the order.
+    fn clear_of(
+        &self,
+        k: &Kernel,
+        live: &LiveBrepObjects<'_, '_>,
+        p: Point3,
+        h: f64,
+        first: usize,
+    ) -> Result<bool> {
+        let mut near: Vec<(f64, usize)> = self
+            .boxes
+            .iter()
+            .enumerate()
+            .map(|(i, bx)| (box_distance(bx, p), i))
+            .filter(|&(d, _)| d < h)
+            .collect();
+        // (many boxes can hold `p`, all at box distance 0: the face the step left from is the
+        // likeliest under `h`, and nearest-box order could solve every other one first)
+        near.sort_by(|a, b| {
+            (a.1 != first)
+                .cmp(&(b.1 != first))
+                .then(a.0.total_cmp(&b.0))
+                .then(a.1.cmp(&b.1))
+        });
+        let mut answered = false;
+        for (_, i) in near {
+            let (Some(&f), Some(shape)) = (self.faces.get(i), self.shapes.get(i)) else {
+                continue;
+            };
+            let c = match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
+                Ok(c) => c,
+                Err(e) if e.is_operation_failure() => continue,
+                Err(e) => return Err(e),
+            };
+            if c.distance.is_finite() {
+                if c.distance < h {
+                    return Ok(false);
+                }
+                answered = true;
+            }
+        }
+        if answered {
+            return Ok(true);
+        }
+        let (r, _) = self.nearest(k, live, p)?;
+        Ok(r.is_finite() && r >= h)
+    }
+}
+
+/// The distance from `p` to the box `(lo, hi)`: 0 inside it.
+fn box_distance((lo, hi): &(Point3, Point3), p: Point3) -> f64 {
+    let mut bx = 0.0;
+    for (l, (h, x)) in [lo.x, lo.y, lo.z]
+        .into_iter()
+        .zip([hi.x, hi.y, hi.z].into_iter().zip([p.x, p.y, p.z]))
+    {
+        let out = (l - x).max((x - h).max(0.0));
+        bx += out * out;
+    }
+    f64::sqrt(bx)
 }
 
 /// What [`shell_wall_room`] shows.
@@ -368,8 +427,11 @@ fn wall_room(
     if walls.faces.is_empty() {
         return Ok(WallRoom::NoWalls);
     }
-    let mut samples: Vec<(Point3, Vec3)> = Vec::new();
+    // each sample with its face's index in `all`
+    let mut samples: Vec<(Point3, Vec3, usize)> = Vec::new();
     for &f in &walls.faces {
+        // (every offset face is in `all`: none first otherwise)
+        let own = all.faces.iter().position(|&g| g == f).unwrap_or(usize::MAX);
         let Some(fu) = outer_faceuse(b, f)? else {
             continue;
         };
@@ -413,7 +475,7 @@ fn wall_room(
                     if !above(len, 0.0) || !len.is_finite() {
                         continue;
                     }
-                    samples.push((at, n * (inward / len)));
+                    samples.push((at, n * (inward / len), own));
                 }
             }
             side *= 2;
@@ -445,9 +507,21 @@ fn wall_room(
         }
     };
     // First the direct step from each sample.
-    for &(s, n) in &samples {
-        let (inside, c, _) = ball(s, n, m.step)?;
-        if !inside {
+    let h = m.step * (1.0 - 1e-9);
+    for &(s, n, own) in &samples {
+        let c = s + n * m.step;
+        // A sample is a point on a face: one nearer than `h` to `c` (its distance computed
+        // below `h` by more than its rounding) shows the ball is not clear without a solve,
+        // the nearest face being no farther. On T-5017's vase the samples across each flute
+        // do, for nearly every sample: a closest-point solve per sample otherwise.
+        let under = |q: &(Point3, Vec3, usize)| (q.0 - c).length() < h * (1.0 - 1e-12);
+        if samples.iter().filter(|q| q.2 == own).any(under) || samples.iter().any(under) {
+            continue;
+        }
+        // (the ball's verdict alone: `clear_of` solves only the faces whose boxes are nearer
+        // than the step and stops at the first one under it, where most samples of a fluted
+        // or ribbed face end, T-5017's vase: 3.5 s of nearest-face solves)
+        if !all.clear_of(k, &objects, c, h, own)? {
             continue;
         }
         let d = walls.nearest(k, &objects, c)?.0;
@@ -466,7 +540,7 @@ fn wall_room(
     // never more than a hundredth of the tolerance, so a large part still closes in on its
     // middle to well within the tolerance.
     let creep = |d: f64| (1e-9 * d).min(0.01 * tol);
-    for &(s, n) in &samples {
+    for &(s, n, _) in &samples {
         let (inside, mut c, mut r) = ball(s, n, (m.step - wall).max(1e3 * tol))?;
         if !inside {
             continue;
