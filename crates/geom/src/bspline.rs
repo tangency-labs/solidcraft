@@ -182,7 +182,7 @@ pub fn check_knots(knots: &[f64]) -> SplineResult<()> {
 /// c₂·N[last p+2 merged knots]` (Sederberg et al. 2004, §3; the single-function case of the
 /// NURBS Book eq. 5.10). `None` when `k` is outside the support or the knots are too few.
 pub fn split_basis(knots: &[f64], k: f64) -> Option<(f64, f64)> {
-    solidcraft_kernel_services::parameter_line::split_basis(knots, k)
+    cad_nurbs::parameter_line::split_basis(knots, k)
 }
 
 /// The two knot vectors of a split basis function (see [`split_basis`]): `k` merged into
@@ -201,7 +201,7 @@ pub fn split_knots<T: Copy + PartialOrd>(knots: &[T], k: T) -> [Vec<T>; 2] {
 /// every surviving piece is a Bernstein polynomial `N[a…a, b…b]` (Sederberg et al. 2004, §3;
 /// NURBS Book §5.4, decomposition into Bézier segments).
 pub fn basis_bezier(knots: &[f64], a: f64, b: f64) -> SplineResult<Vec<f64>> {
-    solidcraft_kernel_services::parameter_line::basis_bezier(knots, a, b).map_err(parameter_line::error)
+    cad_nurbs::parameter_line::basis_bezier(knots, a, b).map_err(parameter_line::error)
 }
 
 /// Ulps of the domain's magnitude a parameter may lie past a spline's domain end and still be
