@@ -23789,6 +23789,9 @@ thread_local! {
     static FILLET_COPIES_TOGETHER_MIN: std::cell::Cell<usize> = const { std::cell::Cell::new(FILLET_COPIES_TOGETHER) };
     /// The copies this thread's tests blended together with others, after the first one.
     static FILLET_COPIES_BLENDED_TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The first copies this thread's tests blended on their own and then again one by one,
+    /// because a check after that blend did not hold.
+    static FILLET_FIRST_COPIES_REDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -23811,6 +23814,14 @@ fn copy_blend_is_the_source(src: &Feature) -> bool {
         FeatureKind::Chamfer { .. } => true,
         _ => false,
     }
+}
+
+/// Whether the edges picked at `pts`, `per_copy` points for each copy in turn, fall in groups of
+/// [`kernel::blend_edge_groups`] that each hold one copy's edges only.
+fn copies_apart(body: &kernel::Body, pts: &[Vec3], per_copy: usize) -> bool {
+    let Some(groups) = kernel::blend_edge_groups(body, pts) else { return false };
+    let copy_of = |i: &usize| i.checked_div(per_copy);
+    groups.iter().all(|g| g.iter().map(copy_of).collect::<std::collections::BTreeSet<_>>().len() <= 1)
 }
 
 /// A pattern's copies of a fillet or chamfer blended in one call when no two copies can meet, as
@@ -23862,24 +23873,32 @@ fn fillet_copies_together(
     let Some(ti) = target else { return Ok(false) };
     let Some(before) = st.bodies.get(ti).cloned() else { return Ok(false) };
     let Some((first, rest)) = copies.split_first() else { return Ok(false) };
+    // No copy's edges may meet another copy's before any is blended: where they do (rounds on one
+    // shared face), nothing is blended here, so the one-by-one path does no work twice.
+    if !copies_apart(&before.body, &copies.concat(), found.len()) {
+        return Ok(false);
+    }
     // The first copy on its own: the faces one copy adds.
     let Some(made) = blend(&before, first)? else { return Ok(false) };
     let one = before.remade(made);
-    let Some(added) = one.body.face_count().checked_sub(before.body.face_count()) else { return Ok(false) };
-    // The other copies' edges, picked on that result, must not meet across copies.
-    let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
-    let Some(groups) = kernel::blend_edge_groups(&one.body, &pts) else { return Ok(false) };
-    let copy_of = |i: &usize| i.checked_div(found.len());
-    if groups.iter().any(|g| g.iter().map(copy_of).collect::<std::collections::BTreeSet<_>>().len() > 1) {
+    // The other copies together, on that result: `None` where a check below does not hold.
+    let all = || -> Option<ModelBody> {
+        let added = one.body.face_count().checked_sub(before.body.face_count())?;
+        // The other copies' edges, picked on that result, must not meet across copies.
+        let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
+        if !copies_apart(&one.body, &pts, found.len()) {
+            return None;
+        }
+        let together = blend(&one, &pts).ok()??;
+        let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
+        (expected == Some(together.body.face_count())).then(|| one.remade(together))
+    };
+    let (Some(made), Some(slot)) = (all(), st.bodies.get_mut(ti)) else {
+        // The first copy's blend is redone one by one: work done twice, counted for the tests.
+        #[cfg(test)]
+        FILLET_FIRST_COPIES_REDONE.with(|c| c.set(c.get().saturating_add(1)));
         return Ok(false);
-    }
-    let Ok(Some(together)) = blend(&one, &pts) else { return Ok(false) };
-    let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
-    if expected != Some(together.body.face_count()) {
-        return Ok(false);
-    }
-    let made = one.remade(together);
-    let Some(slot) = st.bodies.get_mut(ti) else { return Ok(false) };
+    };
     *slot = made;
     #[cfg(test)]
     FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(c.get().saturating_add(rest.len())));
