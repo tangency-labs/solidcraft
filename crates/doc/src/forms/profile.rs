@@ -4,11 +4,11 @@ use super::{
     support::{BoundaryBinding, BoundaryCoordinate, BoundarySupport},
 };
 use crate::{DocError, ModelBody, ModelState, Result, kernel};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::subdivision::Cage;
 use solidcraft_geom::tess::{from_kernel, to_kernel};
-use solidcraft_kernel::api::record::Vec3;
 use std::collections::BTreeSet;
 
 mod partition;

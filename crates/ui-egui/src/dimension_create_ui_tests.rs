@@ -12,7 +12,7 @@ fn line(end: [f64; 2]) -> Harness {
     // Leave room around the measured shape while testing the draft itself. Separate Fit
     // tests exercise measured dock occlusion without changing the picking projection.
     h.app.cam.distance = 80.0;
-    h.app.cam.target = solidcore_record::Vec3::new(end[0] * 0.5, end[1] * 0.5, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(end[0] * 0.5, end[1] * 0.5, 0.0);
     h.settle();
     h
 }
@@ -84,7 +84,7 @@ fn dimensioning_another_sketchs_curve_requires_the_projection_ui_option() {
         h.app.run("sketch.line", json!({"points":[[20,20],[60,40]],"infer":false})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 120.0;
-        h.app.cam.target = solidcore_record::Vec3::new(15.0, 10.0, 0.0);
+        h.app.cam.target = cad_values::Vec3::new(15.0, 10.0, 0.0);
         h.settle();
         h.step(&json!({"start":"sketch.dimension"})).unwrap();
         // An off-midpoint line pick measures its angle to the next line. A midpoint pick
@@ -844,7 +844,7 @@ fn rectangle_side_and_fixed_origin_line_dimensions_preserve_other_constraints() 
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.;
-        h.app.cam.target = solidcore_record::Vec3::new(10., 5., 0.);
+        h.app.cam.target = cad_values::Vec3::new(10., 5., 0.);
         h.settle();
         let baseline = h.app.session.doc.to_json();
         let undo = h.app.session.undo.len();
@@ -873,7 +873,7 @@ fn the_first_dimension_scales_the_drawing_unless_the_preference_is_off() {
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.;
-        h.app.cam.target = solidcore_record::Vec3::new(10., 5., 0.);
+        h.app.cam.target = cad_values::Vec3::new(10., 5., 0.);
         h.settle();
         place(&mut h, &[[10., 0.]], [10., -5.]);
         type_value(&mut h, &format!("{side} mm"));
@@ -899,7 +899,7 @@ fn the_first_dimension_scales_a_free_drawing_about_its_middle_unless_the_prefere
         h.app.run("sketch.rectangle.two_point", json!({"p0":[20,10],"p1":[40,20]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.;
-        h.app.cam.target = solidcore_record::Vec3::new(30., 15., 0.);
+        h.app.cam.target = cad_values::Vec3::new(30., 15., 0.);
         h.settle();
         place(&mut h, &[[30., 10.]], [30., 5.]);
         type_value(&mut h, "40 mm");
@@ -908,16 +908,16 @@ fn the_first_dimension_scales_a_free_drawing_about_its_middle_unless_the_prefere
         let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         let corners: Vec<_> = sketch.points.iter().filter(|p| !p.fixed).map(|p| p.pos).collect();
         assert_eq!(corners.len(), 4);
-        let middle = corners.iter().fold(solidcore_record::Vec2::ZERO, |m, &p| m + p * 0.25);
+        let middle = corners.iter().fold(cad_values::Vec2::ZERO, |m, &p| m + p * 0.25);
         // Scaled 2×: about (30, 15) the middle stays; about the origin it doubles.
-        let want = if about_origin { solidcore_record::Vec2::new(60., 30.) } else { solidcore_record::Vec2::new(30., 15.) };
+        let want = if about_origin { cad_values::Vec2::new(60., 30.) } else { cad_values::Vec2::new(30., 15.) };
         assert!(middle.dist(want) < 1e-6, "about origin {about_origin}: middle {middle:?}");
     }
 }
 
 #[test]
 fn pending_second_nested_plane_uses_world_picks_but_one_local_dimension() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     crate::dim_view::cancel();
     let mut h = Harness::new();
     let parent = h.app.run("component.create", json!({"name":"Assembly"})).unwrap();
@@ -1032,7 +1032,7 @@ fn dimension_to_fillet_virtual_sharp_keeps_the_arc_and_fixed_origin() {
     let corner = fillet["virtual_corners"][0].as_str().unwrap().to_string();
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 90.;
-    h.app.cam.target = solidcore_record::Vec3::new(5., 10., 0.);
+    h.app.cam.target = cad_values::Vec3::new(5., 10., 0.);
     h.settle();
     let baseline = h.app.session.doc.to_json();
     let undo = h.app.session.undo.len();
@@ -1063,7 +1063,7 @@ fn a_committed_dimension_moves_with_the_typed_preview_and_is_picked_where_drawn(
     let width = h.app.run("sketch.dimension", json!({"entities":["l3"],"value":20})).unwrap()["param"].as_str().unwrap().to_string();
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 80.;
-    h.app.cam.target = solidcore_record::Vec3::new(10., 5., 0.);
+    h.app.cam.target = cad_values::Vec3::new(10., 5., 0.);
     h.settle();
     let at = crate::dim_view::text_at(&width).unwrap();
     let drawn = crate::dim_view::drawn();
@@ -1123,7 +1123,7 @@ fn inch_dimension_entry_survives_unit_changes_undo_and_reopen() {
 #[test]
 fn placing_a_two_point_dimension_picks_horizontal_vertical_or_aligned() {
     // What each placement fixes at 10 mm: the X span, the Y span, or the length.
-    let spans = |a: solidcore_record::Vec2, b: solidcore_record::Vec2| [(b.x - a.x).abs(), (b.y - a.y).abs(), a.dist(b)];
+    let spans = |a: cad_values::Vec2, b: cad_values::Vec2| [(b.x - a.x).abs(), (b.y - a.y).abs(), a.dist(b)];
     for (at, measured) in
         [([6., 25.], 0), ([8., 26.], 0), ([-10., 1.], 1), ([22., 14.], 1), ([10., 4.], 2), ([-6., 22.], 2), ([2., 20.], 2), ([15., 4.], 2)]
     {
@@ -1265,7 +1265,7 @@ fn sketch_with(setup: &[(&str, serde_json::Value)], centre: [f64; 2]) -> Harness
     }
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 80.0;
-    h.app.cam.target = solidcore_record::Vec3::new(centre[0], centre[1], 0.0);
+    h.app.cam.target = cad_values::Vec3::new(centre[0], centre[1], 0.0);
     h.settle();
     h.step(&json!({"start":"sketch.dimension"})).unwrap();
     h
@@ -1850,7 +1850,7 @@ fn type_first_switching_between_aligned_horizontal_and_vertical_keeps_the_picked
                 let a = sk.point(sk.resolve_point("l1.start").unwrap()).unwrap();
                 let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
                 assert!(
-                    a.dist(solidcore_record::Vec2::new(0., 0.)) < 1e-6 && b.dist(solidcore_record::Vec2::new(end[0], end[1])) < 1e-6,
+                    a.dist(cad_values::Vec2::new(0., 0.)) < 1e-6 && b.dist(cad_values::Vec2::new(end[0], end[1])) < 1e-6,
                     "{ctx}: the preview moved the points to {a:?} {b:?}"
                 );
             }
@@ -1861,7 +1861,7 @@ fn type_first_switching_between_aligned_horizontal_and_vertical_keeps_the_picked
             let a = sk.point(sk.resolve_point("l1.start").unwrap()).unwrap();
             let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
             assert!(
-                a.dist(solidcore_record::Vec2::new(0., 0.)) < 1e-6 && b.dist(solidcore_record::Vec2::new(end[0], end[1])) < 1e-6,
+                a.dist(cad_values::Vec2::new(0., 0.)) < 1e-6 && b.dist(cad_values::Vec2::new(end[0], end[1])) < 1e-6,
                 "{picks:?} at {commit_at:?}: {a:?} {b:?}"
             );
             let new = added(&h, 0);
@@ -1922,7 +1922,7 @@ fn midpoint_then_edge_creates_a_distance_in_one_undo_step() {
 
 /// The short sketch edge overlaps a face's automatically projected boundary.
 fn midpoint_face_sketch() -> Harness {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     crate::dim_view::cancel();
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -2173,7 +2173,7 @@ fn shown_dimensions() -> (Harness, u64) {
     h.app.session.visibility.shown_dimensions.push(sketch);
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 80.0;
-    h.app.cam.target = solidcore_record::Vec3::new(10.0, 5.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(10.0, 5.0, 0.0);
     h.settle();
     (h, sketch)
 }
@@ -2411,7 +2411,7 @@ fn a_sketch_seen_edge_on_keeps_its_dimension_lines_near_it() {
 #[test]
 fn a_dimension_is_sized_from_whichever_direction_reaches_the_screen() {
     use crate::dim_view::mm_per_pixel;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let at = Vec2::new(3.0, 4.0);
     // 1 mm along x is 4 px, 1 mm along y is 2 px.
     let screen = |p: Vec2| egui::Pos2::new(4.0 * p.x as f32, 2.0 * p.y as f32);
@@ -2796,7 +2796,7 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
         h.app.run("sketch.dimension", json!({"entities":["c1"],"type":"radius","value":"5 mm"})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
-        h.app.cam.target = solidcore_record::Vec3::new(15., 10., 0.);
+        h.app.cam.target = cad_values::Vec3::new(15., 10., 0.);
         h.settle();
         h.step(&json!({"start":"sketch.dimension"})).unwrap();
         for p in &picks {
@@ -2825,7 +2825,7 @@ fn a_line_is_dimensioned_against_the_sketch_x_axis() {
         h.app.run("sketch.dimension", json!({"entities":["l1"],"type":"length","value":"28.284271247461902 mm"})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
-        h.app.cam.target = solidcore_record::Vec3::new(10., 10., 0.);
+        h.app.cam.target = cad_values::Vec3::new(10., 10., 0.);
         h.settle();
         h.step(&json!({"start":"sketch.dimension"})).unwrap();
         for p in &picks {
@@ -2909,7 +2909,7 @@ fn shown_dimensions_in_a_conflict_take_the_conflict_colour() {
     }
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 80.0;
-    h.app.cam.target = solidcore_record::Vec3::new(10.0, 0.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(10.0, 0.0, 0.0);
     h.settle();
 
     let failing = {
@@ -2967,7 +2967,7 @@ fn reference_pick_and_slight_drag_outside_work_on_dimension_editor() {
     type_value(&mut h, "25");
     let view = h.app.viewport.rect.unwrap();
     let proj = crate::viewport::projection(&h.app, view);
-    let end = proj.to_screen(solidcore_record::Vec3::new(30.0, 0.0, 0.0)).unwrap();
+    let end = proj.to_screen(cad_values::Vec3::new(30.0, 0.0, 0.0)).unwrap();
     let start = [end.x + 12.0, end.y - 10.0];
     h.step(&json!({"drag":[start, [end.x, end.y]], "steps": 4})).unwrap();
     h.frames(2);
@@ -3298,7 +3298,7 @@ fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves
     h.app.run("sketch.arc.center_point", json!({"center": [35, -30], "start": [43, -30], "end": [35, -22]})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 120.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(15.0, -15.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(15.0, -15.0, 0.0);
     h.settle();
 
     // First circle: defaults to Diameter ("Ø"), right-click menu switches live preview & value to Radius ("R").
@@ -3384,7 +3384,7 @@ fn editing_radial_dimension_shows_r_or_diameter_prefix_in_inline_and_window_edit
         h.app.run("sketch.dimension", json!({"entities": [l], "text_at": [35, 6]})).unwrap()["created"]["dimensions"][0].as_str().unwrap().to_owned();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 90.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(15.0, 5.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(15.0, 5.0, 0.0);
     h.settle();
 
     // Inline editor: Diameter -> "Ø", toggled to Radius -> "R", Length -> None.
@@ -3435,7 +3435,7 @@ fn orientation_chip_shows_below_ribbon_for_linear_targets_and_hides_for_circles_
     h.app.run("sketch.circle.center", json!({"center": [60, 0], "radius": 8})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 120.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(30.0, 10.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(30.0, 10.0, 0.0);
     h.settle();
 
     // Outside the Dimension tool: no chip.
@@ -3488,7 +3488,7 @@ fn dimension_orientation_starts_auto_persists_in_tool_run_and_resets_on_restart(
     let mut h = line([30.0, 40.0]);
     h.app.home.open = false;
     h.app.cam.distance = 240.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(35.0, 25.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(35.0, 25.0, 0.0);
     h.settle();
 
     // Starting Sketch Dimension begins in Auto; placing text above the line infers Horizontal.
@@ -3561,7 +3561,7 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
     h.app.run("sketch.line", json!({"points": [[50, 0], [70, 1]], "ids": ["l2"], "infer": false, "connect": false})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 240.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(35.0, 25.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(35.0, 25.0, 0.0);
     h.settle();
 
     let line_ends = |h: &Harness, id: &str| {

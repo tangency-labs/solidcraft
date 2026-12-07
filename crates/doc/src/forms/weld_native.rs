@@ -2,7 +2,7 @@
 use super::{Definition, EdgeCurve, FittedSource, RefinedWeldSeam, convert_source, edge_curve};
 use crate::kernel::history::{BodyHistory, EdgeOrigin, FaceOrigin};
 use crate::{DocError, Document, FeatureId, FeatureKind, Result, kernel};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcore_record::brep::{Curve, Shell};
 use solidcraft_geom::bspline::{CurveN, rational_rim_gap, rational_rim_to_native_gap};
 use solidcraft_geom::subdivision::hierarchy::FreeRimSide;

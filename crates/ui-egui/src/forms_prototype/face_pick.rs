@@ -1,8 +1,8 @@
 //! Read-only native face picking on a qualified accepted Form snapshot.
 use super::{Element, context, live_cad};
 use crate::SolveApp;
+use cad_values::Vec3;
 use solidcraft_engine::geom::brep::ray;
-use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::api::record::brep::Brep;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};

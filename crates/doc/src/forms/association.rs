@@ -5,6 +5,7 @@ use super::{
 };
 use crate::kernel::form_curves::{continued_control, continued_control_within_roundoff, fitted_station, stations_agree};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::subdivision::{
     Cage, EdgeCrease, VertexCrease,
@@ -12,7 +13,6 @@ use solidcraft_geom::subdivision::{
     hierarchy::{Hierarchy, Layout, LevelSharpness},
     matching::{self, Config, Domain, Report, Tolerances},
 };
-use solidcraft_kernel::api::record::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid(message: impl Into<String>) -> DocError {

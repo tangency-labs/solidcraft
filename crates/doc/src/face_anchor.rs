@@ -2,9 +2,9 @@
 //! fallback is an extrude cap whose sketch loop changed (`Document::anchored_face_indices`).
 use crate::config::ConfigFaceTarget;
 use crate::{DocError, Document, EmbossFace, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
+use cad_values::Plane;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Plane;
 use solidcraft_geom::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -320,8 +320,8 @@ impl Document {
                     if crate::config::same_oriented_plane(&new, &old, 0.) {
                         // Same plane: carry the point and axis through world space with the
                         // planes' own maps, so no geometry is computed here.
-                        let origin = old.to_world(solidcore_record::Vec2::new(anchor.coordinates[0], anchor.coordinates[1]));
-                        let x = old.dir_to_world(solidcore_record::Vec2::new(anchor.x_axis[0], anchor.x_axis[1]));
+                        let origin = old.to_world(cad_values::Vec2::new(anchor.coordinates[0], anchor.coordinates[1]));
+                        let x = old.dir_to_world(cad_values::Vec2::new(anchor.x_axis[0], anchor.x_axis[1]));
                         let at = new.to_local(origin);
                         let along = new.to_local(new.origin + x);
                         anchor.coordinates = [at.x, at.y];
@@ -382,7 +382,7 @@ impl Document {
         &self,
         anchor: &FaceAnchor,
         name: Option<&str>,
-        at: solidcore_record::Vec3,
+        at: cad_values::Vec3,
         saved: &Plane,
         state: &ModelState,
     ) -> Option<(Plane, Option<String>)> {
@@ -938,7 +938,7 @@ pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     fn fixture() -> (Document, ModelBody, usize, Plane) {
         let mut doc = Document::default();
         let kind: FeatureKind =
@@ -1065,7 +1065,7 @@ mod tests {
     }
     #[test]
     fn extrude_cap_profile_reordering_never_retargets_an_ordinal_body() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         let mut sketch = solidcraft_sketch::Sketch::new();
         for offset in [0., 30.] {
             let points: Vec<_> = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)]
@@ -1158,7 +1158,7 @@ mod tests {
     }
     #[test]
     fn warm_root_body_offset_edit_matches_cold_attached_sketch_and_downstream_bounds() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         let (mut doc, _, _, _) = fixture();
         let mut warm = Model::new();
         warm.evaluate(&doc);

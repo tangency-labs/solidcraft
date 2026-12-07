@@ -61,11 +61,11 @@ pub struct DesignHistory {
     /// `Axis` names, by pattern object name: cadmpeg (0.6.6 and still 0.6.7) takes such an axis's
     /// direction from the third column of its placement, where a FreeCAD origin axis runs along
     /// the first.
-    pub pattern_axes: std::collections::HashMap<String, (solidcraft_kernel::api::record::Vec3, solidcraft_kernel::api::record::Vec3)>,
+    pub pattern_axes: std::collections::HashMap<String, (cad_values::Vec3, cad_values::Vec3)>,
     /// A point on each model edge a feature names (a string of the feature arena that is an edge
     /// id), in model coordinates: its carrier at the middle of its range. An edge whose point
     /// cannot be computed is absent.
-    pub edge_points: std::collections::HashMap<String, solidcraft_kernel::api::record::Vec3>,
+    pub edge_points: std::collections::HashMap<String, cad_values::Vec3>,
     /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
     /// import, only sketches or other edges.
     pub faces: usize,
@@ -457,7 +457,7 @@ pub fn needs(format: Format, options: &ExportOptions) -> ExportNeeds {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyMass {
     pub mass: f64,
-    pub centre: solidcraft_kernel::api::record::Vec3,
+    pub centre: cad_values::Vec3,
     pub inertia: [[f64; 3]; 3],
 }
 

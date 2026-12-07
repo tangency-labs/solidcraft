@@ -1,6 +1,7 @@
 //! Exact closed support boundaries, sampled only to choose an arc-length parameter.
 use super::{Definition, Placement, association::domain_layout};
 use crate::{DocError, Result, kernel};
+use cad_values::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{
     subdivision::{
@@ -9,7 +10,6 @@ use solidcraft_geom::{
     },
     tess::SurfaceJet,
 };
-use solidcraft_kernel::api::record::{Plane, Vec3};
 
 #[path = "support_binding.rs"]
 mod binding;

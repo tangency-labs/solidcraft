@@ -1,7 +1,7 @@
 //! Rigid Form placement is independent of its local subdivision controls.
 use crate::{DocError, Mat, Result};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::services::form_affine as affine;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
