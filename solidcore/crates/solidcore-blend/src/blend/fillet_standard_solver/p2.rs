@@ -3651,7 +3651,6 @@ impl CircularCrossSectionFsg {
                 Ok(None) | Err(_) => {}
             }
         }
-        let uv = [uv_a, uv_b];
         let mut gn = GnSectionFsg::circle(arcs);
         let law_round = law_curves
             .as_ref()
@@ -3661,16 +3660,91 @@ impl CircularCrossSectionFsg {
                 points: kept,
                 range: *range,
             });
-        gn.build_given_ball(
+        let built = gn.build_given_ball(
             k,
             center_line,
-            [rail1, rail2],
+            [&mut *rail1, &mut *rail2],
             approx_tol_3d,
             bases,
-            uv,
+            [&mut *uv_a, &mut *uv_b],
             radius,
             law_round.as_ref(),
-        )
+        )?;
+        // the traced round's edges as compact splines: each rail and its uv curve on its
+        // support refitted together (`trace_refit`), within a share of the tolerance of the
+        // net's boundary row they were; the net itself stays as built
+        if built.is_some() && law_round.is_none() {
+            compact_rails(k, approx_tol_3d, [rail1, rail2], bases, [uv_a, uv_b])?;
+        }
+        Ok(built)
+    }
+}
+
+/// The share of the round's tolerance its compact edges may move off the rails the build
+/// wrote (the net's boundary rows): the edge's gap to its face grows by at most that.
+const RAIL_SHARE: f64 = 0.05;
+
+/// The share of a rail's parameter range under which no span of its refit falls.
+const RAIL_SPAN_FLOOR: f64 = 1e-3;
+
+/// Each rail with its uv curve on its support refitted compact ([`refit_trace`]), within
+/// [`RAIL_SHARE`] of `tol` in space (the uv curve's image on its support too), no span under
+/// [`RAIL_SPAN_FLOOR`] of the rail's range; a rail whose refit is not proved stays as built.
+///
+/// # Errors
+///
+/// Cancellation and those of the refit's surfaces; a refit that does not hold is no error.
+///
+/// [`refit_trace`]: crate::intersect::trace_refit::refit_trace
+fn compact_rails(
+    k: &Kernel,
+    tol: f64,
+    rails: [&mut BSplineCurve; 2],
+    supports: [&Surface; 2],
+    uvs: [&mut BSplineCurve; 2],
+) -> Result<()> {
+    use crate::intersect::trace_refit::{refit_trace, TraceMember};
+    for ((rail, uv), support) in rails.into_iter().zip(uvs).zip(supports) {
+        k.check_cancelled(OP_DEFINITION_RAILS)?;
+        let range = rail.natural_interval();
+        let floor = RAIL_SPAN_FLOOR * (range.max() - range.min());
+        if !(floor.is_finite() && floor >= 0.0) {
+            continue;
+        }
+        let space = Curve::from(rail.clone());
+        let on = Curve::from(uv.clone());
+        let refit = match refit_trace(
+            k,
+            &[
+                TraceMember::Space(&space),
+                TraceMember::OnSurface(&on, support),
+            ],
+            RAIL_SHARE * tol,
+            floor,
+        ) {
+            Ok(Some(fit)) => fit,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => continue,
+        };
+        let (Some(new_rail), Some(new_uv)) = (
+            spline_of(refit.curves.first(), rail.dim()),
+            spline_of(refit.curves.get(1), uv.dim()),
+        ) else {
+            continue;
+        };
+        *rail = new_rail;
+        *uv = new_uv;
+    }
+    Ok(())
+}
+
+const OP_DEFINITION_RAILS: &str = "blend::fillet_standard_solver::p2::compact_rails";
+
+/// The B-spline of a refit curve, of dimension `dim`; `None` for any other curve.
+fn spline_of(c: Option<&Curve>, dim: u64) -> Option<BSplineCurve> {
+    match c?.kind() {
+        CurveKind::BSpline(b) if b.dim() == dim => Some(b.clone()),
+        _ => None,
     }
 }
 

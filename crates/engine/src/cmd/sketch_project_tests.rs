@@ -5053,6 +5053,47 @@ fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
     assert!(n <= rim_points, "the projection holds {n} points, the rim {rim_points}");
 }
 
+/// A round on the cap of a lofted wall has no closed form (the wall is not pushed straight out
+/// of the cap), so it is traced: its rail held one cubic piece per station (486 control points).
+/// The rail is refitted with its uv curve on the cap now (`trace_refit`), within a twentieth of
+/// the round's tolerance (339 control points), and a sketch on the cap reads the rim as one
+/// spline of that size.
+#[test]
+fn a_filleted_loft_caps_rim_is_one_compact_spline() {
+    use solidcraft_kernel::api::record::brep::Curve as RecCurve;
+    let mut s = Session::default();
+    let low = [[40, 0], [62, 8], [78, 28], [70, 50], [48, 58], [30, 66], [8, 54], [-2, 30], [6, 12], [22, 6]];
+    let high = [[40, 10], [58, 14], [66, 30], [60, 46], [44, 50], [30, 56], [14, 46], [8, 30], [14, 18], [26, 12]];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L0"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": low, "periodic": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L1", "offset": 30}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": high, "periodic": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "L0"}, {"sketch": "L1"}], "operation": "new"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 10, 30]], "radius": 2}));
+    let st = s.model.state();
+    let record = st.bodies[0].body.record();
+    let on_cap =
+        |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 30.0).abs() < 1e-6);
+    let spline_points = |e: &solidcraft_kernel::api::record::brep::Edge| match &e.curve {
+        RecCurve::Spline { points, .. } => Some(points.len()),
+        RecCurve::RationalSpline { homogeneous, .. } => Some(homogeneous.len()),
+        _ => None,
+    };
+    let rim = record.edges.iter().find(|e| on_cap(e) && spline_points(e).is_some()).unwrap();
+    let rim_points = spline_points(rim).unwrap();
+    // the traced rail's 486 refitted to 339 (Blacksmith, this commit): within 360, a margin of
+    // about 6 percent for the fit's knot choice
+    assert!(rim_points <= 360, "the rim holds {rim_points} control points");
+    run(&mut s, "sketch.create", json!({"plane": {"face": [37, 32, 30]}, "name": "Cap"}));
+    let si = inspect(&mut s);
+    let lc = linked_curves(&si);
+    assert_eq!(lc.len(), 1, "one curve for the one rim edge: {lc:?}");
+    let n = lc[0]["points"].as_array().unwrap().len();
+    assert!(n <= rim_points, "the projection holds {n} points, the rim {rim_points}");
+}
+
 /// `fillet-rim-sketch-0.51.2.sc`, saved by the released SolidCraft 0.51.2: the filleted blob, a
 /// sketch Top on its top face holding the rim as the two splines s1 and s2 (the budget split the
 /// rail), and Extrude2, a 3 mm boss on the profile named by exactly those curves. The rim is read

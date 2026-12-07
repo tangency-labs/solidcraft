@@ -39,6 +39,9 @@
 //! member's UV extent) and cut to the surface's natural domain; `L` is the largest of their
 //! certified partial bounds ([`MoveBound::speed_over`]: a B-spline surface or an offset of one,
 //! rounding included). The UV budget is the smaller of `g` and `budget / sqrt(L_u^2 + L_v^2)`.
+//! A plane is its own affine map `O + u su X + v sv Y`: its partials are `su X` and `sv Y`
+//! everywhere, so its UV budget is `budget / sqrt(L_u^2 + L_v^2)` with no box, its domain the
+//! one it evaluates on without clamping.
 //! Proof that the image bound holds: at each parameter `t` the source's point `c(t)` is in its
 //! span's polygon box `B`, the fit's `f(t)` is within the UV budget `<= g` of it, so both are in
 //! `B` grown by `g`; the source's and the fit's control points are all in the domain (checked;
@@ -66,6 +69,7 @@ use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::crv_fit::shared::{fit_shared_knots_spaced, HeldKnot};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 
 const OP: &str = "intersect::trace_refit::refit_trace";
@@ -335,6 +339,24 @@ fn uv_budget(
     budget: f64,
     member: usize,
 ) -> Result<core::result::Result<(f64, f64, Extent2d), TraceSkip>> {
+    // a plane is its own affine map `O + u su X + v sv Y` over its domain: its speeds are
+    // `|su| |X|` and `|sv| |Y|` everywhere, so no box is needed (only the domain, where it
+    // clamps)
+    if let SurfaceKind::Plane(plane) = s.kind() {
+        let domain = plane.step_uv_domain();
+        if domain != s.natural_uv_domain_with_nurb(k)? || !inside(c, &domain) {
+            return Ok(Err(TraceSkip::OffDomain { member }));
+        }
+        let (scale, at) = (plane.uv_scale(), plane.position());
+        let lu = up(scale.x.abs() * up(at.x_axis().length()));
+        let lv = up(scale.y.abs() * up(at.y_axis().length()));
+        let hyp = up(det::hypot(lu, lv));
+        let uv = budget / hyp * (1.0 - 4.0 * f64::EPSILON);
+        if !(hyp.is_finite() && hyp > 0.0 && uv > 0.0) {
+            return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
+        }
+        return Ok(Ok((uv, hyp, domain)));
+    }
     let Some(speed) = MoveBound::of(k, s, 0.0) else {
         return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     };
