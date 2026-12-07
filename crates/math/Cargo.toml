@@ -11,4 +11,7 @@ workspace = true
 [dependencies]
 # The plain values (points, planes, profiles), which belong to no kernel.
 cad-values = { workspace = true }
+# Kernel-neutral maths shared with kernels: a sketch segment's ends, points and polyline, and its
+# plane's map into space, one implementation (solidcore/docs/layers.md).
+cad-geom = { workspace = true }
 serde = { workspace = true }

@@ -6867,6 +6867,7 @@ dependencies = [
 name = "solidcraft-math"
 version = "0.57.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
 ]

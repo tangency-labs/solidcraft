@@ -15,6 +15,7 @@ pub mod det;
 pub mod exact;
 pub mod interval;
 pub mod planar;
+pub mod sketch;
 pub mod vector;
 
 /// A computation refused for its input (numbers that are not finite, a map that cannot be
