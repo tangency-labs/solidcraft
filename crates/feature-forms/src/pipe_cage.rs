@@ -1,8 +1,10 @@
-//! Arc-length sampling and branch clearances of sampled Form pipe paths.
+//! Arc-length sampling and branch clearances of sampled Form pipe paths. This is Form's own
+//! maths, moved here from solidcore (`geom::form_pipe`) with its arithmetic and refusal words
+//! unchanged.
 
-use crate::eval::vec::VecExt;
-use crate::math::det;
-use crate::{Result, SolidError, Vec3};
+use super::refusal::{FormRefusal, Result};
+use cad_values::Vec3;
+use solidcraft_geom::Vec3Geom;
 
 pub mod junction;
 pub mod sweep;
@@ -12,18 +14,6 @@ pub use sweep::JOIN_TOLERANCE;
 pub const MAX_PATH_SAMPLES: usize = 32_768;
 /// Maximum number of named source paths in a pipe network.
 pub const MAX_PATHS: usize = 128;
-/// Maximum number of controls in a pipe cage (Form's editable cage budget).
-pub const MAX_POINTS: usize = 40_000;
-/// Maximum number of faces in a pipe cage (Form's editable cage budget).
-pub const MAX_FACES: usize = 30_000;
-
-/// A generated pipe cage: control coordinates in millimetres and oriented quad faces.
-pub struct CageGeometry {
-    /// Control coordinates in millimetres.
-    pub points: Vec<Vec3>,
-    /// Oriented quad faces indexing the controls.
-    pub faces: Vec<Vec<usize>>,
-}
 
 /// Coordinate-only endpoint clustering, in the caller's stable source order.
 pub struct NetworkGeometry {
@@ -36,25 +26,27 @@ pub struct NetworkGeometry {
 }
 
 /// Prepare bounded network geometry without assigning persistent source keys.
-pub fn prepare_network(mut paths: Vec<Vec<Vec3>>) -> Result<NetworkGeometry> {
+pub fn prepare_network(paths: &[&[Vec3]]) -> Result<NetworkGeometry> {
+    // the old record wrapper's budget check ran first
     if paths.is_empty()
         || paths.len() > MAX_PATHS
-        || paths
-            .iter()
-            .any(|p| !(2..=MAX_PATH_SAMPLES).contains(&p.len()))
+        || paths.iter().any(|p| !(2..=MAX_PATH_SAMPLES).contains(&p.len()))
         || paths.iter().fold(0usize, |n, p| n.saturating_add(p.len())) > MAX_PATH_SAMPLES
     {
-        return Err(bad(
-            "a pipe needs 1..128 source edges and bounded curve samples",
-        ));
+        return Err(bad("pipe path sample budget exceeded"));
+    }
+    let mut paths: Vec<Vec<Vec3>> = paths.iter().map(|p| p.to_vec()).collect();
+    if paths.is_empty()
+        || paths.len() > MAX_PATHS
+        || paths.iter().any(|p| !(2..=MAX_PATH_SAMPLES).contains(&p.len()))
+        || paths.iter().fold(0usize, |n, p| n.saturating_add(p.len())) > MAX_PATH_SAMPLES
+    {
+        return Err(bad("a pipe needs 1..128 source edges and bounded curve samples"));
     }
     let mut nodes = Vec::<Vec3>::new();
     let mut ends = Vec::with_capacity(paths.len());
     for points in &mut paths {
-        if points
-            .iter()
-            .any(|p| !p.is_finite() || p.length() > 100_000.0)
-        {
+        if points.iter().any(|p| !p.is_finite() || p.length() > 100_000.0) {
             return Err(bad("pipe source points must be finite and bounded"));
         }
         points.dedup_by(|a, b| (*a - *b).length() <= 1e-10);
@@ -66,24 +58,13 @@ pub fn prepare_network(mut paths: Vec<Vec<Vec3>>) -> Result<NetworkGeometry> {
         }
         let mut indices = [0; 2];
         for (slot, point) in indices.iter_mut().zip([a, b]) {
-            *slot = nodes
-                .iter()
-                .position(|p| (*p - point).length() <= JOIN_TOLERANCE)
-                .unwrap_or_else(|| {
-                    nodes.push(point);
-                    nodes.len() - 1
-                });
+            *slot = nodes.iter().position(|p| (*p - point).length() <= JOIN_TOLERANCE).unwrap_or_else(|| {
+                nodes.push(point);
+                nodes.len() - 1
+            });
         }
-        *points
-            .first_mut()
-            .ok_or_else(|| bad("empty pipe source edge"))? = *nodes
-            .get(indices[0])
-            .ok_or_else(|| bad("missing pipe endpoint"))?;
-        *points
-            .last_mut()
-            .ok_or_else(|| bad("empty pipe source edge"))? = *nodes
-            .get(indices[1])
-            .ok_or_else(|| bad("missing pipe endpoint"))?;
+        *points.first_mut().ok_or_else(|| bad("empty pipe source edge"))? = *nodes.get(indices[0]).ok_or_else(|| bad("missing pipe endpoint"))?;
+        *points.last_mut().ok_or_else(|| bad("empty pipe source edge"))? = *nodes.get(indices[1]).ok_or_else(|| bad("missing pipe endpoint"))?;
         ends.push(indices);
     }
     Ok(NetworkGeometry { paths, nodes, ends })
@@ -105,23 +86,25 @@ pub fn validate_branch_count(count: usize) -> Result<()> {
     Ok(())
 }
 
-fn bad(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput {
-        operation: "Form pipe",
-        reason,
+fn bad(reason: &'static str) -> FormRefusal {
+    FormRefusal::new("Form pipe", reason)
+}
+
+/// The old record wrapper's path budget, checked before a path's own checks.
+fn budgeted(points: &[Vec3]) -> Result<()> {
+    if points.len() > MAX_PATH_SAMPLES {
+        return Err(bad("pipe path sample budget exceeded"));
     }
+    Ok(())
 }
 
 fn segments(points: &[Vec3]) -> impl Iterator<Item = [Vec3; 2]> + '_ {
-    points
-        .iter()
-        .copied()
-        .zip(points.iter().copied().skip(1))
-        .map(|(a, b)| [a, b])
+    points.iter().copied().zip(points.iter().copied().skip(1)).map(|(a, b)| [a, b])
 }
 
 /// Length of a bounded sampled path.
 pub fn length(points: &[Vec3]) -> Result<f64> {
+    budgeted(points)?;
     if !(2..=MAX_PATH_SAMPLES).contains(&points.len()) {
         return Err(bad("a path requires at least two bounded samples"));
     }
@@ -141,22 +124,18 @@ fn at_length(points: &[Vec3], mut distance: f64) -> Result<Vec3> {
         }
         distance -= length;
     }
-    points
-        .last()
-        .copied()
-        .ok_or_else(|| bad("pipe source edge has no endpoint"))
+    points.last().copied().ok_or_else(|| bad("pipe source edge has no endpoint"))
 }
 
 /// Retain a sampled path between two distances measured from its ends.
 pub fn trim(points: &[Vec3], start: f64, end: f64) -> Result<Vec<Vec3>> {
+    budgeted(points)?;
     if !start.is_finite() || !end.is_finite() || start < 0.0 || end < 0.0 {
         return Err(bad("invalid pipe branch clearance"));
     }
     let total = length(points)?;
     if start + end >= total * 0.9 {
-        return Err(bad(
-            "pipe branches are too short for this diameter; reduce the diameter or lengthen the path",
-        ));
+        return Err(bad("pipe branches are too short for this diameter; reduce the diameter or lengthen the path"));
     }
     let mut out = vec![at_length(points, start)?];
     let mut walked = 0.0;
@@ -176,17 +155,11 @@ pub fn sample(paths: &[(&[Vec3], bool)], average: usize, minimum: usize) -> Resu
     if !(1..=MAX_PATHS).contains(&paths.len())
         || !(1..=20).contains(&average)
         || minimum > 3
-        || paths
-            .iter()
-            .fold(0usize, |n, (path, _)| n.saturating_add(path.len()))
-            > MAX_PATH_SAMPLES
+        || paths.iter().fold(0usize, |n, (path, _)| n.saturating_add(path.len())) > MAX_PATH_SAMPLES
     {
         return Err(bad("pipe path sample budget exceeded"));
     }
-    let lengths = paths
-        .iter()
-        .map(|(points, _)| length(points))
-        .collect::<Result<Vec<_>>>()?;
+    let lengths = paths.iter().map(|(points, _)| length(points)).collect::<Result<Vec<_>>>()?;
     let total = lengths.iter().sum::<f64>();
     if !total.is_finite() || total <= 1e-7 {
         return Err(bad("pipe chain has no finite length"));
@@ -203,22 +176,13 @@ pub fn sample(paths: &[(&[Vec3], bool)], average: usize, minimum: usize) -> Resu
             }
         }
         let (widest, _) = best.ok_or_else(|| bad("empty sampled pipe path"))?;
-        *counts
-            .get_mut(widest)
-            .ok_or_else(|| bad("missing sample path"))? += 1;
+        *counts.get_mut(widest).ok_or_else(|| bad("missing sample path"))? += 1;
     }
     let mut out = Vec::new();
     for (((points, forward), count), length) in paths.iter().zip(counts).zip(lengths) {
         for i in usize::from(!out.is_empty())..=count {
             let t = i as f64 / count as f64;
-            out.push(at_length(
-                points,
-                if *forward {
-                    t * length
-                } else {
-                    (1.0 - t) * length
-                },
-            )?);
+            out.push(at_length(points, if *forward { t * length } else { (1.0 - t) * length })?);
         }
     }
     Ok(out)
@@ -233,9 +197,7 @@ pub fn clearance(chords: &[([Vec3; 2], f64)]) -> Result<f64> {
         let chord = next - start;
         let len = chord.length();
         if !len.is_finite() || len <= 1e-9 || !(0.1..=10_000.0).contains(&diameter) {
-            return Err(bad(
-                "pipe junction has no finite branch direction or diameter",
-            ));
+            return Err(bad("pipe junction has no finite branch direction or diameter"));
         }
         directions.push(chord / len);
         clearance = clearance.max(diameter * 1.1);
@@ -244,10 +206,8 @@ pub fn clearance(chords: &[([Vec3; 2], f64)]) -> Result<f64> {
     for (i, a) in directions.iter().enumerate() {
         for b in directions.iter().skip(i + 1) {
             let dot = a.dot(*b).clamp(-1.0, 1.0);
-            if dot > det::cos(10.0_f64.to_radians()) {
-                return Err(bad(
-                    "pipe branches meet at an angle too small for a junction",
-                ));
+            if dot > f64::cos(10.0_f64.to_radians()) {
+                return Err(bad("pipe branches meet at an angle too small for a junction"));
             }
             sine = sine.min(((1.0 - dot) * 0.5).sqrt());
         }
@@ -256,27 +216,22 @@ pub fn clearance(chords: &[([Vec3; 2], f64)]) -> Result<f64> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
     #[test]
     fn network_preparation_deduplicates_and_clusters_in_stable_order() {
-        let prepared = prepare_network(vec![
-            vec![Vec3::ZERO, Vec3::ZERO, Vec3::X],
-            vec![
-                Vec3::X + Vec3::Y * (JOIN_TOLERANCE * 0.5),
-                Vec3::X + Vec3::Y,
-            ],
-        ])
-        .unwrap();
+        let prepared =
+            prepare_network(&[&[Vec3::ZERO, Vec3::ZERO, Vec3::X], &[Vec3::X + Vec3::Y * (JOIN_TOLERANCE * 0.5), Vec3::X + Vec3::Y]]).unwrap();
         assert_eq!(prepared.nodes, vec![Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y]);
         assert_eq!(prepared.ends, vec![[0, 1], [1, 2]]);
         assert_eq!(prepared.paths[0], vec![Vec3::ZERO, Vec3::X]);
         assert_eq!(prepared.paths[1][0], Vec3::X);
-        let closed = prepare_network(vec![vec![Vec3::ZERO, Vec3::X, Vec3::ZERO]]).unwrap();
+        let closed = prepare_network(&[&[Vec3::ZERO, Vec3::X, Vec3::ZERO]]).unwrap();
         assert_eq!(closed.ends, vec![[0, 0]]);
-        assert!(prepare_network(vec![vec![Vec3::ZERO, Vec3::ZERO]]).is_err());
-        assert!(prepare_network(vec![vec![Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0)]]).is_err());
+        assert!(prepare_network(&[&[Vec3::ZERO, Vec3::ZERO]]).is_err());
+        assert!(prepare_network(&[&[Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0)]]).is_err());
         assert_eq!(outward_port(Vec3::X, 0).unwrap(), Vec3::X);
         assert_eq!(outward_port(Vec3::X, 1).unwrap(), -Vec3::X);
         assert!(outward_port(Vec3::X, 2).is_err());
@@ -290,22 +245,14 @@ mod tests {
         assert_eq!(path.len(), 7);
         assert_eq!(path[1], Vec3::X);
         assert_eq!(path[6], Vec3::X * 10.0);
-        assert_eq!(
-            trim(&[Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y], 0.5, 0.25).unwrap(),
-            [Vec3::X * 0.5, Vec3::X, Vec3::X + Vec3::Y * 0.75]
-        );
+        assert_eq!(trim(&[Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y], 0.5, 0.25).unwrap(), [Vec3::X * 0.5, Vec3::X, Vec3::X + Vec3::Y * 0.75]);
         assert!(trim(&a, 0.7, 0.3).is_err());
     }
 
     #[test]
     fn branch_clearance_responds_to_angle_and_rejects_a_folded_path() {
         let branch = |axis, diameter| ([Vec3::ZERO, axis], diameter);
-        assert!(
-            (clearance(&[branch(Vec3::X, 2.0), branch(Vec3::Y, 1.0)]).unwrap()
-                - 2.2 * 0.75 * 2.0_f64.sqrt())
-            .abs()
-                < 1e-12
-        );
+        assert!((clearance(&[branch(Vec3::X, 2.0), branch(Vec3::Y, 1.0)]).unwrap() - 2.2 * 0.75 * 2.0_f64.sqrt()).abs() < 1e-12);
         assert!(clearance(&[branch(Vec3::X, 2.0), branch(Vec3::X + Vec3::Y * 0.01, 1.0)]).is_err());
     }
 }

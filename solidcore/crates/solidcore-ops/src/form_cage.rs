@@ -1,27 +1,11 @@
-//! The record-coordinate cage a Form pipe returns, and the cubic spline fits Form calls. Form's
-//! own cage maths (primitives, extrusion, projection, control offsets, ruled strips) lives in
-//! SolidCraft's `solidcraft-geom` (`subdivision::cage`).
+//! The cubic spline fits Form calls. Form's own cage maths (primitives, extrusion, projection,
+//! control offsets, ruled strips, pipes) lives in SolidCraft's `solidcraft-geom`
+//! (`subdivision::cage`, `subdivision::pipe_cage`).
 
-use solidcore::geom::form_pipe as kernel;
 use solidcore::geom::spline_interpolation;
 pub use solidcore::geom::spline_interpolation::curve as interpolate_curve;
-use solidcore_convert::{record_vec3, vec3};
+use solidcore_convert::vec3;
 use solidcore_record::Vec3;
-
-/// Coordinates and oriented quad faces of a generated control cage.
-pub struct CageGeometry {
-    /// Control coordinates in millimetres.
-    pub points: Vec<Vec3>,
-    /// Faces indexing the controls, in source order.
-    pub faces: Vec<Vec<usize>>,
-}
-
-pub(crate) fn record_cage(cage: kernel::CageGeometry) -> CageGeometry {
-    CageGeometry {
-        points: cage.points.into_iter().map(record_vec3).collect(),
-        faces: cage.faces,
-    }
-}
 
 /// Fit a V-fast square sample grid and return clamped knots and U-fast cubic controls.
 pub fn fit_cubic_tensor(

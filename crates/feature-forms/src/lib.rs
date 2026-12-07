@@ -10,6 +10,7 @@ pub mod edit;
 pub mod fitting;
 pub mod hierarchy;
 pub mod matching;
+pub mod pipe_cage;
 pub mod pipe_network;
 pub mod primitives;
 pub mod projection;

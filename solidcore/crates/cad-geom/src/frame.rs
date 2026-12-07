@@ -1,8 +1,8 @@
 //! Proper orthonormal frames from a first axis and a second direction, the check that three
 //! axes form one, and the parallel transport of a perpendicular from one tangent to the next, on
-//! plain `[x, y, z]` numbers. The arithmetic is solidcore's (`geom::affine_fit`,
-//! `geom::form_pipe::sweep`) operation for operation, and those modules call these, so the two
-//! give the same bits.
+//! plain `[x, y, z]` numbers. The arithmetic is the kernel code it came from (solidcore's
+//! `geom::affine_fit`, which calls these, and Form's pipe sweep), operation for operation, so the
+//! results are the same bits.
 
 use crate::vector::{add, cross, dot, length, length_squared, scaled, sub};
 

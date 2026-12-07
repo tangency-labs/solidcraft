@@ -81,7 +81,7 @@ impl Network {
         }
         let clearance = chords
             .iter()
-            .map(|branches| solidcraft_geom::form_services::form_pipe::clearance(branches).map_err(|error| bad(&error.to_string())))
+            .map(|branches| crate::pipe_cage::clearance(branches).map_err(|error| bad(&error.to_string())))
             .collect::<Result<Vec<_>>>()?;
         let mut cage = Cage::default();
         let mut ports = BTreeMap::<usize, Vec<junction::Port>>::new();
@@ -91,8 +91,7 @@ impl Network {
             let path = if chain.closed {
                 source_path.clone()
             } else {
-                solidcraft_geom::form_services::form_pipe::trim(source_path, clearance[chain.nodes[0]], clearance[chain.nodes[1]])
-                    .map_err(|error| bad(&error.to_string()))?
+                crate::pipe_cage::trim(source_path, clearance[chain.nodes[0]], clearance[chain.nodes[1]]).map_err(|error| bad(&error.to_string()))?
             };
             let caps = chain.nodes.map(|node| self.degree[node] == 1);
             let sweep = sweep::tube(&path, radius, settings.section_density, chain.closed, caps)?;
@@ -106,8 +105,7 @@ impl Network {
                     let node = chain.nodes[end];
                     if self.degree[node] > 2 {
                         ports.entry(node).or_default().push(junction::Port {
-                            direction: solidcraft_geom::form_services::form_pipe::outward_port(sweep.tangents[end], end)
-                                .map_err(|error| bad(&error.to_string()))?,
+                            direction: crate::pipe_cage::outward_port(sweep.tangents[end], end).map_err(|error| bad(&error.to_string()))?,
                             ring: sweep.ends[end].iter().map(|v| v + offset).collect(),
                             radius,
                             reverse: end == 1,

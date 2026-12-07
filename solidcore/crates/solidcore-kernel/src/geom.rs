@@ -29,7 +29,6 @@ pub mod facing_trough;
 pub mod footprint;
 pub mod form_curves;
 pub mod form_fill;
-pub mod form_pipe;
 pub mod form_surface_replace;
 pub mod geom_utility;
 pub mod global_solver;
