@@ -3909,6 +3909,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("start_offset").or_insert_with(|| json!(start));
     }
+    if let FeatureKind::SurfaceExtrude { whole_curves, .. } = &old.kind
+        && cid == "surface.extrude"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
     if let FeatureKind::Revolve { convention, join_profile_arcs, .. } = &old.kind
         && cid == "solid.revolve"
         && let Some(parameters) = params.as_object_mut()

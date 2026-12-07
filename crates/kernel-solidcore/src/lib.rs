@@ -340,8 +340,13 @@ pub use continuity::SeamVerdict;
 pub use continuity::SeamWorst;
 pub use continuity::pick_edges;
 pub use continuity::seam_diagnostics;
+pub use continuity_order::Builds;
+pub use continuity_order::BuiltBy;
 pub use continuity_order::Construction;
 pub use continuity_order::Continuity;
+pub use continuity_order::ContinuityLevels;
+pub use continuity_order::continuity_levels;
+pub use continuity_order::solidcore_levels;
 pub use corner_g2::CURVATURE_SHARE;
 pub use corner_g2::DEFAULT_SETBACK_FACTOR;
 pub use curvature_comb::CombTooth;
@@ -752,6 +757,7 @@ pub use surfaces::copy_faces;
 pub use surfaces::extend;
 pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
+pub use surfaces::extrude_sheet_whole_curves;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
@@ -1114,6 +1120,25 @@ pub fn kernel_route() -> KernelRoute {
         None => format!("{backend} first, solidcore the rest"),
     };
     KernelRoute { route, versions }
+}
+
+/// The route this process runs, as a design records it (`docs/design/kernel-layer.md` §5): each
+/// operation not on solidcore by name, `*` for the kernel asked first for the rest
+/// ([`solidcraft_kernel_api::route::Route::spelling`]). Empty on the all-solidcore route, so a
+/// design built on it records nothing; a backend the router runs itself (the loopback, Open
+/// CASCADE) is `*` then.
+pub fn route_spelling() -> std::collections::BTreeMap<String, String> {
+    let spelling = solidcraft_kernel_api::asked::route().spelling();
+    match active_backend() {
+        backend if spelling.is_empty() && backend != "solidcore" => std::collections::BTreeMap::from([("*".to_owned(), backend.to_owned())]),
+        _ => spelling,
+    }
+}
+
+/// A route a design records ([`route_spelling`]) in words, for what a report says: `all
+/// solidcore` for an empty one.
+pub fn route_spelling_words(spelling: &std::collections::BTreeMap<String, String>) -> String {
+    solidcraft_kernel_api::route::Route::from_spelling(spelling).0.words()
 }
 
 /// The backend whose persistent geometry caches can be trusted. An experimental

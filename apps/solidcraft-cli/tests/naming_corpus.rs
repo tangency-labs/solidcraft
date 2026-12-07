@@ -469,7 +469,16 @@ fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option
             }
         }
         let summary: Vec<String> = counts.iter().map(|(how, n)| format!("{n} {}", how.words())).collect();
-        let report = format!("naming corpus on {kernel} against solidcore, {} designs: {}\n{details}", results.len(), summary.join(", "));
+        // What the run on the kernel fell back to solidcore for, by kind, as it counted them: the
+        // operations it has yet to take.
+        let said = String::from_utf8_lossy(&run.stderr);
+        let fell: Vec<&str> = said
+            .lines()
+            .skip_while(|l| !(l.starts_with("kernel ") && l.contains("fallback(s) to solidcore")))
+            .take_while(|l| l.starts_with("kernel ") || l.starts_with("  "))
+            .collect();
+        let fell = if fell.is_empty() { String::new() } else { format!("{}\n", fell.join("\n")) };
+        let report = format!("naming corpus on {kernel} against solidcore, {} designs: {}\n{details}{fell}", results.len(), summary.join(", "));
         match std::env::var_os("NAMING_CORPUS_KERNEL_REPORT") {
             Some(path) => std::fs::write(&path, &report)
                 .map_err(|e| format!("NAMING_CORPUS_KERNEL_REPORT: could not write {}: {e}", Path::new(&path).display()))?,
