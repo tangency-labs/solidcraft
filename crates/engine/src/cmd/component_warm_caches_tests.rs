@@ -487,7 +487,7 @@ fn skips_network_missing_excluded_and_honors_silent_cancellation() {
     // Inject a UNC network link path directly into the saved document link table without touching any network host.
     let net_comp = top_s.doc.links.keys().copied().max().unwrap_or(0) + 100;
     let mut net_link = top_s.doc.links.values().next().unwrap().clone();
-    net_link.path = r"\\fileserver\cad_share\remote_part.sc".to_string();
+    net_link.path = "//fileserver/cad_share/remote_part.sc".to_string();
     top_s.doc_mut().links.insert(net_comp, net_link);
     run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
     strip_all_caches(&top);
