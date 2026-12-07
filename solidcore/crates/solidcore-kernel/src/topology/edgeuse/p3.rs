@@ -7187,7 +7187,7 @@ mod tests {
             let t = t0 + (t1 - t0) * f64::from(i) / 100.0;
             let a = made.curve.evaluate_point(&k, t).unwrap();
             let s = (t - t0) / (t1 - t0);
-            let gap = crate::math::det::hypot(
+            let gap = det::hypot(
                 a.x - (p0.x + s * (p1.x - p0.x)),
                 a.y - (p0.y + s * (p1.y - p0.y)),
             );
