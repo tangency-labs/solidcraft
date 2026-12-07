@@ -148,10 +148,20 @@ impl Document {
 
     /// [`Document::rebind_linked_faces`] for several linked sources one after the other, each with
     /// its own `(feature, before, after)`; the notes come back in the same order. A source no
-    /// attachment names a face of costs nothing, and the design is copied once, for the reads the
-    /// sources share, only when some source has an attachment to renew: the copy is read for
-    /// feature kinds, components and joints, which a rebinding never writes, so what each source
-    /// sees is what it saw when each took its own copy.
+    /// attachment names a face of costs nothing, and the design is copied once, before the first
+    /// source, only when some source has an attachment to renew.
+    ///
+    /// One copy for all the sources reads what a copy of its own, taken after the sources before
+    /// it, read. A renewal writes only face attachments: the anchors inside the features' kinds
+    /// (`PlaneRef::Face { anchor }`, their target, coordinates and axis), the configured face
+    /// appearances, the print faces and the face appearances (the design's and those its links
+    /// inherit). The copy is read, through [`Document::configuration_face_indices`],
+    /// [`Document::configuration_face_certificate`] and `anchor_canonical_plane` (whose anchor is
+    /// the design's own, never the copy's), only for: the features' ids, names, components,
+    /// `suppressed` and kinds apart from their face anchors (which kind made a face, an extrude's
+    /// sketch, extent and `thin`, a sketch's curves, a pattern's occurrences), the timeline
+    /// marker, the occurrences, `body_components` and `body_offsets`. It reads no joints, no
+    /// parameters (a taper is taken only as a literal) and no face attachments.
     pub fn rebind_linked_faces_batch(&mut self, links: &[(u64, &ModelState, &ModelState)]) -> Vec<Vec<String>> {
         let mut notes = vec![Vec::new(); links.len()];
         let wanted: std::collections::HashSet<u64> = links.iter().map(|link| link.0).collect();
@@ -281,7 +291,10 @@ impl Document {
 
         fn by_name(state: &ModelState) -> std::collections::HashMap<&str, &ModelBody> {
             #[cfg(test)]
-            rebind_tests::count(|c| c.body_maps += 1);
+            rebind_tests::count(|c| {
+                c.body_maps += 1;
+                c.bodies_visited += state.bodies.len();
+            });
             let mut bodies = std::collections::HashMap::new();
             for body in &state.bodies {
                 bodies.entry(body.definition_name()).or_insert(body);
