@@ -199,7 +199,6 @@ mod sweep_path;
 mod sweep_rails_tests;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
-mod tangent_edge;
 mod text;
 #[cfg(test)]
 mod thin_face_tests;
