@@ -11288,7 +11288,7 @@ fn visible_models_switches_active_session_on_restore_and_settings_sync() {
     // Restricting visible models to `neon` before connect switches away from the default `carbon`.
     app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into()]);
     script.report(Event::ConfigOptions(vec![model_option("carbon")]));
-    script.report(Event::Ready);
+    script.report(Event::Ready { agent: "scripted".into(), images: false });
     poll(&mut app, &ctx);
     assert!(script.calls().iter().any(|c| c == "set_config_option: model=neon"), "expected auto-switch to allowed model: {:?}", script.calls());
 
