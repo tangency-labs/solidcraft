@@ -4870,6 +4870,60 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
     assert_eq!(h.app.session.model.state().bodies.len(), 2);
 }
 
+/// #27872: a pattern started with a component selected in the Browser opens with Object Type
+/// Components and that component, not with its bodies. Bodies still holds the bodies, a selection
+/// that also holds a body opens as Bodies, and Mirror (which takes no components) is unchanged.
+#[test]
+fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
+    let mut h = Harness::new();
+    let comp = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 4, "body_name": "Base"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let world: Vec<String> = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| b.name.clone()).collect();
+    let bodies: Vec<Sel> = world.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+    assert_eq!(bodies.len(), 1);
+    let component = vec![Sel::Occurrence { path: vec![first] }];
+
+    for command in ["solid.pattern.rectangular", "solid.pattern.circular", "solid.pattern.path"] {
+        h.app.session.selection = component.clone();
+        h.app.start(command);
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::OCCURRENCES, "{command}");
+        assert_eq!(d.inputs[0].label, "Components", "{command}");
+        assert_eq!(d.inputs[0].items, component, "{command}");
+        mirror_object_type(&mut h, "Bodies");
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, bodies, "{command}");
+        mirror_object_type(&mut h, "Components");
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, component, "{command}");
+        h.app.dialog = None;
+    }
+    h.app.session.selection = component.clone();
+    h.app.start("solid.pattern.rectangular");
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["components"], json!(["Bracket"]));
+    assert!(commands[0].1.get("bodies").is_none());
+    h.app.dialog = None;
+
+    h.app.session.selection = vec![component[0].clone(), bodies[0].clone()];
+    h.app.start("solid.pattern.rectangular");
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
+    assert_eq!(d.inputs[0].items, bodies);
+    h.app.dialog = None;
+
+    h.app.session.selection = component;
+    h.app.start("solid.mirror");
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
+    assert_eq!(d.inputs[0].items, bodies);
+}
+
 /// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens
 /// it in its Bodies mode (Remove); Faces turns it into Delete Face, which heals the gap, its pick
 /// taking faces; Bodies turns it back. Repeat repeats the mode the dialog is in.
