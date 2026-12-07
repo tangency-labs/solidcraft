@@ -44,6 +44,14 @@ pub fn choose(name: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> Option<Ar
 /// in the builds we ship), registers the one [`KERNEL_ENV`] names, and says which. A name this
 /// binary has no kernel for is logged and solidcore runs every operation.
 pub fn install(compiled: Vec<Arc<dyn HeldKernel>>) -> Option<&'static str> {
+    // The loopback's operations, asked first as a registered kernel's are, when a measurement
+    // asks for them (`crate::loopback::operations_on`).
+    #[cfg(feature = "backend-loopback")]
+    if crate::loopback::operations_on() {
+        log::info!("{KERNEL_ENV}={0} with its operations: the {0} kernel makes the bodies it takes; solidcore the rest", crate::loopback::NAME);
+        register(Arc::new(crate::loopback::LoopbackKernel));
+        return Some(crate::loopback::NAME);
+    }
     let name = std::env::var(KERNEL_ENV).ok();
     match choose(name.as_deref(), &compiled) {
         Some(kernel) => {
@@ -99,6 +107,12 @@ fn active() -> Option<Arc<dyn HeldKernel>> {
         return None;
     }
     SCOPED.with(|s| s.borrow().clone()).or_else(|| REGISTERED.read().unwrap_or_else(PoisonError::into_inner).clone())
+}
+
+/// The kernel registered for the whole program ([`register`]), whatever a thread set with
+/// [`with`]: its name and version, for what a report records.
+pub(crate) fn registered() -> Option<(solidcraft_kernel_api::BackendId, Option<String>)> {
+    REGISTERED.read().unwrap_or_else(PoisonError::into_inner).as_ref().map(|k| (k.backend(), k.version()))
 }
 
 /// The active kernel's name: the one [`with`] set on this thread, else the registered one.
@@ -173,5 +187,22 @@ mod tests {
             assert_eq!(pick(none), None, "{none:?}");
         }
         assert!(choose(Some("probe"), &[]).is_none(), "a build with no kernels compiled in picks none");
+    }
+
+    /// A report names the route: "all solidcore" when nothing else makes bodies, with
+    /// solidcore's version, and a registered kernel by name and version (or "unknown").
+    #[test]
+    fn a_report_names_the_kernels_route() {
+        let route = crate::kernel_route();
+        assert_eq!(route.versions.get("solidcore").map(String::as_str), Some(env!("CARGO_PKG_VERSION")));
+        if crate::active_backend() == "solidcore" && registered().is_none() {
+            assert_eq!(route.route, "all solidcore");
+            assert_eq!(route.line(), format!("Kernel: all solidcore (solidcore {})", env!("CARGO_PKG_VERSION")));
+        }
+        assert_eq!(
+            serde_json::to_value(&route).unwrap(),
+            serde_json::json!({"route": route.route, "versions": route.versions}),
+            "a report's JSON names the route and the versions"
+        );
     }
 }
