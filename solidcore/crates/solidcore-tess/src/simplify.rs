@@ -861,6 +861,8 @@ impl Level {
         // compass direction from what is left over, so rounding noise would shade each triangle
         // of a flat top differently.
         let clean = |n: Vec3| {
+            // The cutoff: on a 10 mm cylinder's flat top the leftover was up to 3e-13, so 1e-9
+            // clears it with room to spare. A real tilt that small (1e-9 radians) cannot be seen.
             let zero = |x: f64| if x.abs() < 1e-9 { 0.0 } else { x };
             Vec3::new(zero(n.x), zero(n.y), zero(n.z))
         };
