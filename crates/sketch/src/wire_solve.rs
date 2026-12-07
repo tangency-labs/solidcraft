@@ -179,7 +179,7 @@ pub struct ModelPlane {
     pub face_name: Option<String>,
     /// Where it is now, in the 3D curves' component coordinates. Not saved.
     #[serde(skip)]
-    pub resolved: Option<solidcraft_kernel::api::record::Plane>,
+    pub resolved: Option<cad_values::Plane>,
     /// Face index in the same current body as `resolved`, for duplicate-target checks. Not saved.
     #[serde(skip)]
     pub resolved_face: Option<usize>,

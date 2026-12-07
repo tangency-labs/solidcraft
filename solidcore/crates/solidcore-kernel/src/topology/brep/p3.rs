@@ -5653,7 +5653,10 @@ fn squeeze_edge_in(
     for vu in vertex::vertexuses(b, del_vertex)? {
         vertex_remove_vertexuse(b, del_vertex, vu)?;
         b.vertex_mut(survivor)?.vertexuses.push(vu);
-        b.vertexuse_mut(vu)?.vertex = Some(survivor);
+        let v_rec = b.vertexuse_mut(vu)?;
+        v_rec.vertex = Some(survivor);
+        v_rec.vertex_face_gap.reset();
+        v_rec.vertex_edge_gap.reset();
     }
 
     // Delete squeezeEdge and deleteVertex now that they are removed from the topology
