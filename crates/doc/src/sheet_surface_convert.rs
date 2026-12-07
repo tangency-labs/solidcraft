@@ -1095,6 +1095,45 @@ fn level_of(f: &Shape, g: &Shape, tol: f64) -> Option<(f64, bool)> {
     }
 }
 
+/// Recognizing, the steps that are a strip of a larger face, among a plane face's edges (`meets`,
+/// each with the face across it), as `(e1, g1, e2, g2)` in the order the pairs come: two edges to
+/// faces `level` with the face and `beside` each other, not already `joined` by a step, whose
+/// points (`along`) all lie `low` on the first face's plane, `e1` lying `on` `e2`.
+///
+/// Each test is pure, so the cheap ones go first and an edge's points are read last, once, the
+/// first time a pair needs them: the pairs kept, their order and each test's answer are those
+/// of testing everything for every pair.
+fn strip_steps<P>(
+    meets: &[(usize, usize)],
+    level: impl Fn(usize) -> Option<P>,
+    joined: impl Fn(usize, usize) -> bool,
+    beside: impl Fn(usize, usize) -> bool,
+    along: impl Fn(usize) -> Option<Vec<Vec3>>,
+    low: impl Fn(&P, &Vec3) -> bool,
+    on: impl Fn(usize, &[Vec3]) -> bool,
+) -> Vec<(usize, usize, usize, usize)> {
+    let read: Vec<std::cell::OnceCell<Option<Vec<Vec3>>>> = meets.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let mut found = Vec::new();
+    for (i, (&(ex, gx), rx)) in meets.iter().zip(&read).enumerate() {
+        for (&(ey, gy), ry) in meets.iter().zip(&read).skip(i + 1) {
+            let (Some(plane), Some(_)) = (level(gx), level(gy)) else { continue };
+            if joined(gx, gy) || !beside(gx, gy) {
+                continue;
+            }
+            let (Some(px), Some(py)) = (rx.get_or_init(|| along(ex)).as_deref(), ry.get_or_init(|| along(ey)).as_deref()) else { continue };
+            if !px.iter().chain(py).all(|p| low(&plane, p)) {
+                continue;
+            }
+            if on(ex, py) {
+                found.push((ex, gx, ey, gy));
+            } else if on(ey, px) {
+                found.push((ey, gy, ex, gx));
+            }
+        }
+    }
+    found
+}
+
 /// How to chart a face on shape `g`, level with `f` (see [`level_of`]), in `f`'s parameters, each
 /// point where the normal through it meets `f`: the shape to chart it with, and the shift that
 /// then puts it in `f`'s chart.
@@ -1409,26 +1448,13 @@ fn read_surfaces(
         }
         let along = |e: usize| q.edge_points(e, sag).map(|v| v.into_iter().map(|(_, p)| p).collect::<Vec<Vec3>>());
         let on = |e: usize, ps: &[Vec3]| ps.iter().all(|p| q.edge_distance(e, *p, sag).is_some_and(|d| d <= tol * 10.0));
+        let low = |(plane, out): &(Plane, Vec3), p: &Vec3| (*p - plane.origin).dot(*out).abs() <= tol * 10.0;
         for (r, meets) in around.iter().enumerate() {
             if risers.contains(&r) || !matches!(probe(r), Some(Shape::Plane { .. })) {
                 continue;
             }
-            let mut found = Vec::new();
-            for (i, &(ex, gx)) in meets.iter().enumerate() {
-                for &(ey, gy) in meets.iter().skip(i + 1) {
-                    let joined = stepped.values().any(|&(a, b, _)| (a, b) == (gx, gy) || (a, b) == (gy, gx));
-                    let (Some((p1, n1)), Some(_), Some(px), Some(py)) = (level(r, gx), level(r, gy), along(ex), along(ey)) else { continue };
-                    let low = px.iter().chain(&py).all(|p| (*p - p1.origin).dot(n1).abs() <= tol * 10.0);
-                    if joined || !beside(gx, gy) || !low {
-                        continue;
-                    }
-                    if on(ex, &py) {
-                        found.push((ex, gx, ey, gy));
-                    } else if on(ey, &px) {
-                        found.push((ey, gy, ex, gx));
-                    }
-                }
-            }
+            let joined = |gx: usize, gy: usize| stepped.values().any(|&(a, b, _)| (a, b) == (gx, gy) || (a, b) == (gy, gx));
+            let found = strip_steps(meets, |g| level(r, g), joined, beside, along, low, on);
             let [(e1, g1, e2, g2)] = found.as_slice() else { continue };
             if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
                 continue;
@@ -6308,3 +6334,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sheet_surface_convert_steps_tests.rs"]
+mod steps_tests;
