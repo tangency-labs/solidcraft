@@ -15,7 +15,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Loop2, Vec2};
 use solidcraft_sketch::{PaperFonts, TextStyle};
 
-use crate::drawing_dimension_paper::{ARROW, GAP_MM, Layout, OnPaper, TEXT_MM, Text, placed};
+use crate::drawing_dimension_paper::{ARROW, GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed};
 
 /// A balloon's radius, or more when its number needs it.
 const RADIUS_MM: f64 = 5.0;
@@ -29,25 +29,32 @@ pub fn balloon_group(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>, l
     let radius = RADIUS_MM.max(text.half.len() + GAP_MM);
     let mut items = vec![Item::Stroke { path: Loop2::circle(centre, radius).segs, closed: true, width_mm: line_mm, pattern: None }];
     let mut why = text.why;
+    let mut layout = Layout::default();
     if let Some(tip) = tip {
         match leader(tip, centre, radius, line_mm) {
-            Some(leader) => items.extend(leader),
+            Some((leader_items, rim, dir)) => {
+                items.extend(leader_items);
+                layout.lines.push((LineRole::Leader, vec![tip, rim]));
+                layout.arrows.push((tip, dir));
+            }
             None => why = why.or_else(|| Some("its arrow ends too near its circle to draw".to_string())),
         }
     }
     items.extend(placed(text.runs, text.half, TEXT_MM, centre, Vec2::X));
     let group = Group { object: balloon.id, kind: ObjectKind::Balloon, items };
-    OnPaper { group, fonts: text.fonts, why, pending: text.pending, layout: Layout::default() }
+    OnPaper { group, fonts: text.fonts, why, pending: text.pending, layout }
 }
 
 /// The leader from `tip` to the rim of the circle `radius` round `centre`, along the line to the
 /// centre. None when `tip` is inside the circle or nearer its rim than an arrowhead.
-fn leader(tip: Vec2, centre: Vec2, radius: f64, line_mm: f64) -> Option<Vec<Item>> {
+fn leader(tip: Vec2, centre: Vec2, radius: f64, line_mm: f64) -> Option<(Vec<Item>, Vec2, Vec2)> {
     if tip.dist(centre) <= radius {
         return None;
     }
-    let rim = centre + (tip - centre).normalized()? * radius;
-    Leader { points: vec![tip, rim], landing_mm: None, terminator: ARROW, width_mm: line_mm }.items().ok()
+    let dir = (tip - centre).normalized()?;
+    let rim = centre + dir * radius;
+    let items = Leader { points: vec![tip, rim], landing_mm: None, terminator: ARROW, width_mm: line_mm }.items().ok()?;
+    Some((items, rim, dir))
 }
 
 #[cfg(test)]

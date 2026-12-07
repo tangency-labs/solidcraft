@@ -4923,6 +4923,7 @@ fn nothing_on_a_flat_pattern_view_points_at_the_model() {
             at: [40.0, 40.0],
             parts_list: None,
             along: None,
+            tip: None,
         })]);
         Ok(())
     })

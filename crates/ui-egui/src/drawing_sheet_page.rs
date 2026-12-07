@@ -642,7 +642,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &view.objects) {
+    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &view.objects, &view.balloons) {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
             box_free = input.primary_nav.is_none() && input.mode.is_none();
@@ -756,15 +756,18 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         drawing: &drawing,
         sheet,
         objects: &view.objects,
+        balloons: &view.balloons,
         free: free_area(app, canvas),
     }
     .show(app, ui, placing);
     if owns_tools {
-        view_tools::box_select(app, ui, &painter, &response, at, &drawing, &view.objects, canvas, box_free && !placing);
+        view_tools::box_select(app, ui, &painter, &response, at, &drawing, &view.objects, &view.balloons, canvas, box_free && !placing);
     }
+    let hovered_balloon_tip = hover.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, p, at));
     let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
+    let hovered_object = hovered_balloon_tip.map(|(id, _)| id).or_else(|| hit.map(|hit| hit.object));
     app.drawing_workspace.page.hover =
-        hit.filter(|hit| drawing.has_object(hit.object)).map(|hit| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object: hit.object });
+        hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
     // A right-click, as in the model and a sketch: it finishes the tool in hand, or else opens the
     // menu on what is under the pointer.
@@ -780,7 +783,19 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::context_menu::open(app, point, held);
         }
     }
+    // Double-clicking a manually moved balloon arrow tip snaps it back to its resolved model edge.
+    let reset_balloon_tip = owns_tools
+        && response.double_clicked()
+        && !placing
+        && hovered_balloon_tip.and_then(|(id, _)| drawing.balloons.by_id(id).filter(|b| b.tip.is_some()).map(|_| id)).is_some();
+    if reset_balloon_tip && let Some((balloon_id, _)) = hovered_balloon_tip {
+        let encode = solidcraft_engine::doc::ids::encode;
+        if let Err(error) = app.run("drawing.balloon.edit", json!({"balloon": encode(balloon_id), "set": {"tip": null}})) {
+            app.set_status(error, true);
+        }
+    }
     if owns_tools
+        && !reset_balloon_tip
         && response.double_clicked()
         && !placing
         && let Some(hit) = hit
@@ -818,11 +833,17 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // hovered and selected dimensions and curves: no box round it.
     // Anything that drags lights up under the pointer, a table or revision tag too.
     let mut lit = view_tools::selected(app, drawing.id);
+    if let Some((balloon_id, _)) = hovered_balloon_tip {
+        lit.push(balloon_id);
+    }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &lit, t.accent);
+    }
+    if owns_tools {
+        view_tools::paint_balloon_handles(app, ui, &painter, at, &drawing, &view.balloons, hover, placing);
     }
     let states = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
     let first_lines = waiting_views(&painter, &at, &drawing, &view);

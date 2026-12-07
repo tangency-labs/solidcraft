@@ -7,8 +7,8 @@ use serde_json::json;
 use solidcraft_engine::{
     Sel,
     doc::{drawing::Drawing, ids::encode},
-    drawing_scene::{self, SheetObject},
-    geom::{Aabb2, paper::ObjectKind},
+    drawing_scene::{self, BalloonState, SheetObject},
+    geom::{Aabb2, Vec2Geom, paper::ObjectKind},
 };
 use solidcraft_theme::Tokens;
 
@@ -31,8 +31,37 @@ struct Drag {
     revision: u64,
 }
 
+/// Hit radius on screen (px) for grabbing a balloon's leader arrow tip handle.
+const BALLOON_TIP_HIT_PX: f64 = 8.0;
+
 fn view_at(objects: &[SheetObject], point: Vec2, at: OnScreen) -> Option<u64> {
     drawing_scene::hit(objects, point, HOVER_BAND / at.scale).filter(|hit| hit.kind == ObjectKind::View).map(|hit| hit.object)
+}
+
+/// Closest balloon leader arrow tip within [`BALLOON_TIP_HIT_PX`] of `point` (paper mm).
+pub(super) fn balloon_tip_at(balloons: &[BalloonState], point: Vec2, at: OnScreen) -> Option<(u64, Vec2)> {
+    let limit = BALLOON_TIP_HIT_PX / at.scale;
+    let limit2 = limit * limit;
+    balloons
+        .iter()
+        .filter_map(|b| {
+            let tip = b.tip_mm?;
+            let d2 = (tip - point).len2();
+            (d2 <= limit2).then_some((d2, b.balloon, tip))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, id, tip)| (id, tip))
+}
+
+/// A balloon's arrow tip a drag starts on: `(balloon_id, tip_mm_on_sheet, press_mm_on_sheet)`.
+fn balloon_tip_origin(app: &SolveApp, response: &egui::Response, at: OnScreen, balloons: &[BalloonState]) -> Option<(u64, Vec2, Vec2)> {
+    let screen = response.ctx.input(|input| input.pointer.press_origin())?;
+    if crate::shell::covered(app, screen) {
+        return None;
+    }
+    let pointer = at.paper(screen);
+    let (id, tip) = balloon_tip_at(balloons, pointer, at)?;
+    Some((id, tip, pointer))
 }
 
 fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject]) -> Option<(u64, Vec2)> {
@@ -44,7 +73,7 @@ fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[Sh
     Some((view_at(objects, pointer, at)?, pointer))
 }
 
-pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject]) -> bool {
+pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject], balloons: &[BalloonState]) -> bool {
     // With the Dimension tool in hand what is placed on the sheet still drags, as a sketch's
     // dimension text does; a view does not.
     let tool = drawing_workspace::placing_dimension(app);
@@ -55,6 +84,7 @@ pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen,
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
                 && ((!tool && (origin(app, response, at, objects).is_some() || selected_origin(app, response, at, objects).is_some()))
+                    || balloon_tip_origin(app, response, at, balloons).is_some()
                     || placed_origin(app, response, at, objects)
                         .is_some_and(|(hit, pointer)| !tool || in_tool(app, &hit, pointer, HOVER_BAND / at.scale)))))
 }
@@ -181,6 +211,7 @@ pub(super) fn box_select(
     at: OnScreen,
     drawing: &Drawing,
     objects: &[SheetObject],
+    balloons: &[BalloonState],
     canvas: Rect,
     free: bool,
 ) {
@@ -193,6 +224,7 @@ pub(super) fn box_select(
         && let (Some(a), Some(b)) = (origin, response.interact_pointer_pos())
         && canvas.contains(a)
         && !crate::shell::covered(app, a)
+        && balloon_tip_at(balloons, at.paper(a), at).is_none()
         && drawing_scene::hit(objects, at.paper(a), HOVER_BAND / at.scale).is_none()
     {
         let lasso = app.ui.lasso_select;
@@ -239,6 +271,7 @@ pub(super) struct Canvas<'a> {
     pub drawing: &'a Drawing,
     pub sheet: u64,
     pub objects: &'a [SheetObject],
+    pub balloons: &'a [BalloonState],
     pub free: Rect,
 }
 
@@ -263,6 +296,18 @@ impl Canvas<'_> {
         }
         if placing && !tool {
             state.drag = None;
+        } else if !navigating
+            && self.response.drag_started_by(PointerButton::Primary)
+            && let Some((balloon_id, tip_mm, pointer)) = balloon_tip_origin(app, self.response, self.at, self.balloons)
+            && let Some(balloon) = self.drawing.balloons.by_id(balloon_id)
+            && let Ok(view_centre) = self.drawing.view_centre(balloon.view)
+        {
+            // Dragging a balloon's leader arrow tip repositions the tip independently of the balloon
+            // head, in mm from its view's centre, in one undo step.
+            if !selected(app, self.drawing.id).contains(&balloon_id) {
+                crate::viewport::select(app, Some(pick(self.drawing.id, balloon_id)), false, false);
+            }
+            crate::dim_view::begin_drag(app, crate::dim_view::Dragged::BalloonTip(balloon_id), tip_mm - view_centre, pointer);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -301,9 +346,14 @@ impl Canvas<'_> {
             // The model's click: replace, or add and toggle with Shift and Ctrl; nothing clears.
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
             let hit = hover
-                .and_then(|point| drawing_scene::hit(self.objects, self.at.paper(point), HOVER_BAND / self.at.scale))
-                .filter(|hit| self.drawing.has_object(hit.object));
-            crate::viewport::select(app, hit.map(|hit| pick(self.drawing.id, hit.object)), add, toggle);
+                .and_then(|point| {
+                    let paper = self.at.paper(point);
+                    balloon_tip_at(self.balloons, paper, self.at)
+                        .map(|(id, _)| id)
+                        .or_else(|| drawing_scene::hit(self.objects, paper, HOVER_BAND / self.at.scale).map(|hit| hit.object))
+                })
+                .filter(|object| self.drawing.has_object(*object));
+            crate::viewport::select(app, hit.map(|object| pick(self.drawing.id, object)), add, toggle);
         }
 
         if dragging_dimension() {
@@ -401,5 +451,64 @@ impl Canvas<'_> {
         let offset = after - drag.from;
         let text = tr!("ui.drawing_view_selection.offset", x = &format!("{:+.1}", offset.x), y = &format!("{:+.1}", offset.y));
         self.painter.text(destination + egui::vec2(t.space_8, t.space_8), Align2::LEFT_TOP, text, egui::FontId::proportional(t.font_label), t.accent);
+    }
+}
+
+/// Paints interactive arrow-tip drag handles for selected, hovered, or actively dragged balloons
+/// and sets an appropriate grab cursor when hovering or dragging a balloon's arrow tip.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_balloon_handles(
+    app: &SolveApp,
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    at: OnScreen,
+    drawing: &Drawing,
+    balloons: &[BalloonState],
+    hover_paper: Option<Vec2>,
+    placing: bool,
+) {
+    if balloons.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    let dragged = crate::dim_view::dragged();
+    let dragging_tip_id = match dragged {
+        Some(crate::dim_view::Dragged::BalloonTip(id)) => Some(id),
+        _ => None,
+    };
+    let dragging_balloon_id = match dragged {
+        Some(crate::dim_view::Dragged::Drawing(id)) if drawing.balloons.by_id(id).is_some() => Some(id),
+        _ => None,
+    };
+    let hovered_tip = hover_paper.filter(|_| !placing).and_then(|p| balloon_tip_at(balloons, p, at));
+    let hovered_object = match app.drawing_workspace.page.hover {
+        Some(Sel::Drawing { drawing: d, object }) if d == drawing.id => Some(object),
+        _ => None,
+    };
+    let chosen = selected(app, drawing.id);
+
+    for b in balloons {
+        let Some(tip_mm) = b.tip_mm else { continue };
+        let is_dragged_tip = dragging_tip_id == Some(b.balloon);
+        let is_hovered_tip = hovered_tip.is_some_and(|(id, _)| id == b.balloon);
+        let show = is_dragged_tip
+            || is_hovered_tip
+            || dragging_balloon_id == Some(b.balloon)
+            || hovered_object == Some(b.balloon)
+            || chosen.contains(&b.balloon);
+        if !show {
+            continue;
+        }
+        let pos = at.screen(tip_mm);
+        let active = is_dragged_tip || is_hovered_tip;
+        let radius = if active { 5.5 } else { 4.5 };
+        let fill = if active { t.accent } else { t.panel };
+        painter.circle(pos, radius, fill, Stroke::new(1.5, t.accent));
+    }
+
+    if dragging_tip_id.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if !placing && hovered_tip.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 }
