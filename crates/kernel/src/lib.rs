@@ -9,7 +9,7 @@
 //! in; [`which`], the kernel that runs each operation; and the families whose dispatch moved up
 //! ([`affine`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
 //! [`step_brep_with_forms`]), [`hatch`], [`nets`], [`planar`], [`points`], [`probe`], [`profiles`],
-//! [`projection`], [`runtime`], [`sections`], [`tessellate`], [`threads`]),
+//! [`projection`], [`query`], [`runtime`], [`sections`], [`tessellate`], [`threads`]),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
 //! changed no caller); an item defined here shadows the adapter's of the same name. The rest of
@@ -54,6 +54,8 @@ pub mod probe;
 pub mod profiles;
 #[cfg(feature = "solidcore")]
 pub mod projection;
+#[cfg(feature = "solidcore")]
+pub mod query;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub mod sections;

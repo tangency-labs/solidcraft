@@ -1142,20 +1142,22 @@ mod tests {
         }
     }
 
-    /// Exact face and edge queries of a held body ([`crate::query::Query::of`]) read the loopback's
-    /// own form, as solidcore's: the same faces at a point and the same edge points, with no
-    /// record made.
+    /// Exact face and edge queries of a held body (solidcore's
+    /// [`solidcraft_kernel_api::Queries::query_of`]) read the loopback's own form, as solidcore's:
+    /// the same faces at a point and the same edge points, with no record made.
     #[test]
     fn a_held_body_answers_exact_queries_on_its_own_form_with_no_record() {
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
         let held = hold(Body::from_record_unheld(drilled.record().clone()).unwrap());
-        let (q, solid) = (crate::query::Query::of(&held), crate::query::Query::of(&drilled));
+        use crate::backend::Solidcore;
+        use solidcraft_kernel_api::Queries;
+        let (q, solid) = (Solidcore.query_of(&held), Solidcore.query_of(&drilled));
         for p in [Vec3::new(8.0, 5.0, 10.0), Vec3::new(0.0, 10.0, 15.0), Vec3::new(10.0, 20.0, 30.0)] {
-            assert_eq!(q.faces_at(p, 1e-6), solid.faces_at(p, 1e-6), "at {p:?}");
+            assert_eq!(Solidcore.query_faces_at(&q, p, 1e-6), Solidcore.query_faces_at(&solid, p, 1e-6), "at {p:?}");
         }
         for e in 0..drilled.edge_count() {
-            assert_eq!(q.edge_points(e, 1e-3), solid.edge_points(e, 1e-3), "edge {e}");
+            assert_eq!(Solidcore.query_edge_points(&q, e, 1e-3), Solidcore.query_edge_points(&solid, e, 1e-3), "edge {e}");
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
