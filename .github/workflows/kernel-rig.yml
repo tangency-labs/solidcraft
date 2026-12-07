@@ -315,7 +315,7 @@ jobs:
       # The profiling profile is the release profile without LTO: the same opt-level 3 code, and
       # the thin-LTO link alone took about 11 minutes and 10.8 GB (#25070). On all 1044 cases the
       # results were the same as the release build's, with 2 percent more instructions.
-      - name: Build the CLI (profiling: release without LTO) and the rig's runner
+      - name: "Build the CLI (profiling: release without LTO) and the rig's runner"
         run: |
           cargo build --profile profiling --locked -p solidcraft-cli
           cargo build --locked -p xtask
