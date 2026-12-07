@@ -173,7 +173,7 @@ pub struct FootStation {
     /// The feet on support 1 and support 2: solved to rounding, except a foot taken at the
     /// edge of its support's domain (`rim_foot`), which is the support's point there, within
     /// twice `FOOT_ROOT_GAP` (a micrometre) of the foot its equations name: proved where the
-    /// support's NURBS form is the support, to first order on a procedural blend or ball patch.
+    /// support's NURBS form is the support and the proof decides, otherwise to first order.
     pub feet: [Point3; 2],
     /// Each foot's parameters on its support.
     pub uv: [Point2; 2],
@@ -3423,11 +3423,12 @@ struct RimEdge<'a> {
 /// form's rounding, a few nanometres on a plane's wide net), that distance is at most
 /// `2 FOOT_ROOT_GAP + tol`, and the point lies on the face's side. So a foot taken here on a
 /// proof is within `2 FOOT_ROOT_GAP + tol` of the equations' foot, a bound a caller can rely
-/// on ([`FootStation::feet`]); a foot not proved and a foot further past the edge are no toe,
-/// as before. A support with no NURBS form, or whose form is only a net near it
-/// ([`form_is_the_surface`]), cannot have its foot proved this way: there the foot is judged
+/// on ([`FootStation::feet`]); a foot whose proved enclosure is further off, and a foot further
+/// past the edge, are no toe, as before. Where the proof cannot decide (a support with no
+/// NURBS form, or whose form is only a net near it ([`form_is_the_surface`]), a point not
+/// placed on the form, no box held by the test, or the box not enclosed), the foot is judged
 /// by its Newton correction, as before the proof ([`rim_foot_estimated`]), so a weld that
-/// built on such a face still builds. Inside the domain the feet stay solved to rounding:
+/// built before still builds. Inside the domain the feet stay solved to rounding:
 /// this reads only the edge.
 ///
 /// # Errors
@@ -3472,8 +3473,10 @@ fn rim_foot(
         Some(s) if form_is_the_surface(k, surface)? => s,
         _ => return rim_foot_estimated(k, surface, edge, uv, gap),
     };
+    // so too where the point cannot be placed on the form, the test holds no box, or the box
+    // cannot be enclosed: the proof has not decided, so the foot is not refused for it
     let Some(x0) = support.place(k, p, None)? else {
-        return Ok(None);
+        return rim_foot_estimated(k, surface, edge, uv, gap);
     };
     // the foot's equations on the form, `w = S − e`: `G₁ = w·e′`, `G₂ = |w|² − z²`
     let root = V3::<Ivl>::from_vec3(Vec3::new(edge.root.x, edge.root.y, edge.root.z));
@@ -3497,10 +3500,10 @@ fn rim_foot(
         }))
     };
     let Some((held, _)) = krawczyk_about([x0.x, x0.y], &value, &jacobian)? else {
-        return Ok(None);
+        return rim_foot_estimated(k, surface, edge, uv, gap);
     };
     let Some(foot) = support.partials(held, 0)? else {
-        return Ok(None);
+        return rim_foot_estimated(k, surface, edge, uv, gap);
     };
     // the largest distance from the point to the foot the equations name, enclosed, and how
     // wide the form's own enclosure of the foot is (its rounding: a plane's form is a wide net)
