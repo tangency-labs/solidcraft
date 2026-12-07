@@ -156,12 +156,21 @@ save the design. Run this example from the directory containing `airbox.sc`. Rep
 body names with the placed body names in your design.
 
 ```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import solidcraft as sc
 
 group = "outer"
 bodies = ["Air", "Magnet", "Steel"]
+output = Path("airbox.step")
 
 with sc.headless("airbox.sc") as design:
+    placed = design.call("inspect.measure", names_only=True)
+    missing = sorted(set(bodies) - {body["name"] for body in placed["bodies"]})
+    if missing:
+        raise ValueError(f"Unknown placed body names {', '.join(missing)}.")
+
     restored = design.call("named_selection.apply", selection=group)
     if restored["skipped"] or not restored["selected"]:
         raise ValueError(f"{group!r} has missing faces or is empty. Update the selection.")
@@ -179,13 +188,20 @@ with sc.headless("airbox.sc") as design:
             raise ValueError(f"Add {body!r} to the list of bodies to export.")
         face_names.setdefault(body, {})[item["name"]] = group
 
-    design.call("file.export_step", path="airbox.step", bodies=bodies, face_names=face_names)
+    with TemporaryDirectory(dir=output.parent) as temp_dir:
+        candidate = Path(temp_dir) / output.name
+        result = design.call("file.export_step", path=str(candidate), bodies=bodies, face_names=face_names)
+        if skipped := result.get("skipped"):
+            raise ValueError(f"STEP export skipped {', '.join(skipped)}.")
+        candidate.replace(output)
 ```
 
 The headless session resolves the saved faces without changing the selection in the desktop app.
 The explicit body list writes a flat STEP file and includes the magnet and steel even though their
 faces are outside the saved selection. Each selected face gets the STEP name `outer`, which
-Netgen can use as a boundary name.
+Netgen can use as a boundary name. The example checks the placed body names before exporting.
+It stages the STEP file in a temporary directory and replaces `airbox.step` only after a complete
+export. If STEP skips a mesh body, the example reports the body's name and discards the temporary file.
 
 ### Transport
 
