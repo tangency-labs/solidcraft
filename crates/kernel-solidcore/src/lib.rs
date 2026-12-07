@@ -431,6 +431,7 @@ pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
+pub use loft_centerline::loft_rail_runs_through_middles;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -524,7 +525,6 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-pub use route::Which;
 pub use route::boolean;
 pub use route::box_solid;
 pub use route::chamfer;
@@ -565,8 +565,6 @@ pub use route::revolve_whole;
 pub use route::revolve_whole_sides;
 pub use route::shell;
 pub use route::sphere;
-pub use route::step_brep_with_forms;
-pub use route::step_string;
 pub use route::sweep;
 pub use route::sweep_helix;
 pub use route::sweep_helix_radial;
@@ -578,7 +576,6 @@ pub use route::thicken;
 pub use route::torus;
 pub use route::transform_face;
 pub use route::wedge;
-pub use route::which;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;

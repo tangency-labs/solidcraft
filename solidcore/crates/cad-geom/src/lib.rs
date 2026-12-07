@@ -11,7 +11,9 @@
 pub mod affine;
 pub mod constraint;
 pub mod det;
+pub mod eigen;
 pub mod exact;
+pub mod frame;
 pub mod interval;
 pub mod planar;
 pub mod vector;

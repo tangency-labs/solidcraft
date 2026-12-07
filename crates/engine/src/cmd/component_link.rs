@@ -55,6 +55,11 @@ pub(super) mod robot_links;
 mod relink_tests;
 
 #[cfg(test)]
+#[path = "component_link_reads_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod reads_tests;
+
+#[cfg(test)]
 #[path = "component_link_tree_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tree_tests;
@@ -2922,6 +2927,18 @@ fn linked_stem(name: &str) -> &str {
     stem
 }
 
+/// Whether this thread reads evaluations and occurrences as an update did before #27260, for the
+/// tests that compare the two. Never outside tests.
+#[cfg(test)]
+fn old_link_reads() -> bool {
+    reads_tests::old_paths()
+}
+
+#[cfg(not(test))]
+fn old_link_reads() -> bool {
+    false
+}
+
 fn is_linked_copy(name: &str) -> bool {
     linked_stem(name) != name
 }
@@ -4421,16 +4438,19 @@ fn apply_evaluated_link(
     // The same bodies, their faces named for the first time (a link made before names were
     // kept): nothing a reference finds changes. Names the design gave other faces since do.
     let changed = !same || kept.is_some_and(|k| !k.is_empty()) || took;
+    // The design's occurrences, read once for the three lookups below: nothing changes them
+    // between the first and the last.
+    let occurrences = (!same && !old_link_reads()).then(|| OccurrenceComponents::of(&ctx.s.doc));
     // Joints on faces told apart only by a positional tie number, and where they were, so a
     // shift this update gives them is said instead of passing unnoticed.
-    let tie_before = if same { Vec::new() } else { snapshot_tie_numbered_joints(ctx.s, comp, link.feature) };
+    let tie_before = if same { Vec::new() } else { snapshot_tie_numbered_joints_in(ctx.s, occurrences.as_ref(), comp, link.feature) };
     if !same {
-        for name in numbered_references(ctx.s, comp, link.feature) {
+        for name in numbered_references(ctx.s, occurrences.as_ref(), comp, link.feature) {
             ctx.link_warnings[slot].push(format!(
                 "{name} refers to faces of {cname} by their place in the linked file, which this update can change: check it, and pick its faces again so it follows them by name"
             ));
         }
-        for name in tie_numbered_origin_references(ctx.s, comp, link.feature) {
+        for name in tie_numbered_origin_references(ctx.s, occurrences.as_ref(), comp, link.feature) {
             ctx.link_warnings[slot].push(format!(
                 "{name} refers to a positional tie-numbered face of {cname}, which can shift when sibling faces are added or removed: check it, and pick its face again"
             ));
@@ -4806,6 +4826,14 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut post_entries: Vec<PostRefreshEntry> = Vec::new();
     let mut needs_first_refresh = false;
     let mut tree_queue: Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
+    // How many links still to come read each evaluation: the last of them takes it, the others
+    // copy it.
+    let mut readers: std::collections::HashMap<UpdateSourceKey, usize> = std::collections::HashMap::new();
+    for key in eval_keys.iter().flatten() {
+        *readers.entry(key.clone()).or_insert(0) += 1;
+    }
+    // The imports of the evaluations taken, held to the end of the update as their map held them.
+    let mut held_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
 
     for (slot, target) in targets.into_iter().enumerate() {
         if solidcraft_doc::progress::cancelled() {
@@ -4939,6 +4967,12 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             }
             TargetLink::Native { comp, cname, link, old, file, canonical, step_mode, before } => {
                 solidcraft_doc::progress::item(Some((&cname, slot, count)));
+                // Counted before any way out, so the last link to read its evaluation is known.
+                let mut last_reader = false;
+                if let Some(left) = eval_keys[slot].as_ref().and_then(|key| readers.get_mut(key)) {
+                    *left = left.saturating_sub(1);
+                    last_reader = *left == 0 && !old_link_reads();
+                }
                 if let Some(error) = unfitted[slot].take() {
                     // It keeps its bodies and the digest of the file it last read, so a later
                     // update reads the design again.
@@ -5007,8 +5041,25 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     structure: false,
                     joints: false,
                 });
-                let (eval_file, eval) = match evaluated.get(&source_key) {
-                    Some(Ok((eval_file, eval))) => (eval_file, eval.clone()),
+                // No link after this one reads the evaluation: it takes it instead of a copy.
+                let found = if last_reader {
+                    let found = evaluated.remove(&source_key);
+                    if let Some(Ok((_, eval))) = &found {
+                        held_imports.push(eval.import.clone());
+                    }
+                    found
+                } else {
+                    evaluated.get(&source_key).map(|found| match found {
+                        Ok((eval_file, eval)) => {
+                            #[cfg(test)]
+                            reads_tests::count(|c| c.eval_clones += 1);
+                            Ok((eval_file.clone(), eval.clone()))
+                        }
+                        Err(e) => Err(e.clone()),
+                    })
+                };
+                let (eval_file, eval) = match found {
+                    Some(Ok((eval_file, eval))) => (eval_file, eval),
                     Some(Err(e)) if go_on => {
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: None });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
@@ -5025,8 +5076,8 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         return Err(bad(cmd, format!("{cname}: {error}")));
                     }
                 };
-                if absolute(&file) != absolute(eval_file)
-                    && read_was_remembered(eval_file, configuration, link.step_names.as_deref(), step_mode, bytes_hash)
+                if absolute(&file) != absolute(&eval_file)
+                    && read_was_remembered(&eval_file, configuration, link.step_names.as_deref(), step_mode, bytes_hash)
                 {
                     remember_read_parts(
                         &file,
@@ -5230,13 +5281,43 @@ fn set_link_meshes(s: &mut Session, comp: u64, link: u64, name: &str, file: &str
     }
 }
 
+/// The components the design's occurrences are of, by occurrence id, so the joints on a linked
+/// component are found without reading every occurrence for each joint (an update makes one for
+/// each link it changes; the design's occurrences do not change while one link is applied).
+struct OccurrenceComponents(std::collections::HashMap<u64, Vec<u64>>);
+
+impl OccurrenceComponents {
+    fn of(doc: &Document) -> Self {
+        #[cfg(test)]
+        reads_tests::count(|c| c.occurrence_scans += 1);
+        let mut by_id: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+        for occurrence in &doc.occurrences {
+            by_id.entry(occurrence.id).or_default().push(occurrence.component);
+        }
+        Self(by_id)
+    }
+}
+
+/// Whether the occurrence `part` is one of a component within `comp`: `index` answers, or one
+/// read of the design's occurrences when there is none.
+fn part_within(s: &Session, index: Option<&OccurrenceComponents>, part: u64, comp: u64) -> bool {
+    match index {
+        Some(index) => index.0.get(&part).is_some_and(|components| components.iter().any(|c| s.doc.component_within(*c, comp))),
+        None => {
+            #[cfg(test)]
+            reads_tests::count(|c| c.occurrence_scans += 1);
+            s.doc.occurrences.iter().any(|x| x.id == part && s.doc.component_within(x.component, comp))
+        }
+    }
+}
+
 /// The joints and joint origins on occurrences of `comp` that name its linked faces by their
 /// place in the file (`F<feature>:face:<k>`, made before the design's own names were kept), which
 /// an update can give to another face.
-fn numbered_references(s: &Session, comp: u64, feature: u64) -> Vec<String> {
+fn numbered_references(s: &Session, index: Option<&OccurrenceComponents>, comp: u64, feature: u64) -> Vec<String> {
     let numbered = format!("F{feature}:face:");
     let on = |o: &solidcraft_doc::joints::JointOrigin| {
-        s.doc.occurrences.iter().any(|x| x.id == o.part() && s.doc.component_within(x.component, comp))
+        part_within(s, index, o.part(), comp)
             && o.snap.face_names().iter().any(|n| n.trim_start_matches(solidcraft_doc::naming::LEGACY_MARK).starts_with(&numbered))
     };
     let joints = s.doc.assembly.joints.iter().filter(|j| on(&j.a) || on(&j.b)).map(|j| format!("joint {}", j.name));
@@ -5256,10 +5337,17 @@ struct TieNumberedJointSide {
 
 /// Snapshot every joint side on occurrences of `comp` that references a positional tie-numbered
 /// linked face of `feature`, together with its resolved origin frame before the update.
+#[cfg(test)]
 fn snapshot_tie_numbered_joints(s: &Session, comp: u64, feature: u64) -> Vec<TieNumberedJointSide> {
+    snapshot_tie_numbered_joints_in(s, None, comp, feature)
+}
+
+/// The snapshot of the joint sides on a tie-numbered face of `feature` before the update, with
+/// the design's occurrences read once already (`index`), or read for each side when there is none.
+fn snapshot_tie_numbered_joints_in(s: &Session, index: Option<&OccurrenceComponents>, comp: u64, feature: u64) -> Vec<TieNumberedJointSide> {
     let st = s.model.state();
     let tie_face = |o: &solidcraft_doc::joints::JointOrigin| -> Option<String> {
-        if !s.doc.occurrences.iter().any(|x| x.id == o.part() && s.doc.component_within(x.component, comp)) {
+        if !part_within(s, index, o.part(), comp) {
             return None;
         }
         o.snap.face_names().into_iter().find(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature)).cloned()
@@ -5278,13 +5366,13 @@ fn snapshot_tie_numbered_joints(s: &Session, comp: u64, feature: u64) -> Vec<Tie
 
 /// Named joint origins on occurrences of `comp` that reference a positional tie-numbered linked
 /// face of `feature`.
-fn tie_numbered_origin_references(s: &Session, comp: u64, feature: u64) -> Vec<String> {
+fn tie_numbered_origin_references(s: &Session, index: Option<&OccurrenceComponents>, comp: u64, feature: u64) -> Vec<String> {
     s.doc
         .assembly
         .origins
         .iter()
         .filter(|o| {
-            s.doc.occurrences.iter().any(|x| x.id == o.origin.part() && s.doc.component_within(x.component, comp))
+            part_within(s, index, o.origin.part(), comp)
                 && o.origin.snap.face_names().iter().any(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature))
         })
         .map(|o| format!("joint origin {}", o.name))
