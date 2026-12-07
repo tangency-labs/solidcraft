@@ -235,6 +235,28 @@ fn a_bridge_the_walls_cannot_take_is_refused() {
         matches!(reason(deep), Some(Reason::Fill(FillFailure::FaceBelowRoot { below })) if below == 5.0)
     );
     assert!(fit < 5.0 && fit > 5.0 - 1e-4, "{fit}");
+    // circles of radius 2^40 touching at the origin, the line touching both at x = 2^40: there a
+    // step of the root's depth (2^-12) outweighs the tolerance, and the fit still meets the check
+    let big = 2.0_f64.powi(40);
+    let walls = [round(0.0, -big, big), round(0.0, big, big)];
+    let side = Vec2::new(1.0, 0.0);
+    let far = bridge(&k, &walls[0], &walls[1], side, big).unwrap_err();
+    assert!(matches!(
+        reason(far.clone()),
+        Some(Reason::Fill(FillFailure::FaceBelowRoot { .. }))
+    ));
+    let fit = far.fit().unwrap();
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true));
+    assert!(fit.size < big && fit.size > big - 1e-3, "{}", fit.size);
+    let retry = bridge(&k, &walls[0], &walls[1], side, fit.size).err();
+    assert!(
+        !matches!(
+            retry.and_then(reason),
+            Some(Reason::Fill(FillFailure::FaceBelowRoot { .. }))
+        ),
+        "a face lowered by the fit {} is refused as below the root",
+        fit.size
+    );
     // the left wall the quarter of its circle facing away from the right one
     let away = Seg2::Arc {
         center: p(-5.0, 0.0),
