@@ -1789,7 +1789,7 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
             // The section starts on the seating plane, so the washer stands on it and rises by the
             // free height less its own thickness, as every other part starts at z = 0. The sketch's
             // y is −z, so the section runs from −t up to 0 there.
-            let corners = vec![(mean - b / 2.0, -t), (mean + b / 2.0, -t), (mean + b / 2.0, 0.0), (mean - b / 2.0, 0.0)];
+            let corners = [(mean - b / 2.0, -t), (mean + b / 2.0, -t), (mean + b / 2.0, 0.0), (mean - b / 2.0, 0.0)];
             let points: Vec<[f64; 2]> = corners.iter().map(|(u, v)| [*u, *v]).collect();
             run(s, "sketch.line", json!({"points": points, "closed": true}))?;
             fix_all(s)?;
@@ -3732,7 +3732,8 @@ mod tests {
 
         // The spring washer builds at its standard sizes. Its volume follows the drawing's major
         // dimensions; how much of its turn the ends leave open is a construction choice.
-        for (family, size, low, high) in [("spring_washer", "M6", 60.0, 200.0)] {
+        {
+            let (family, size, low, high) = ("spring_washer", "M6", 60.0, 200.0);
             let mut s = Session::default();
             run(&mut s, "parts.insert", json!({"family": family, "size": size}));
             let got = volume(&mut s);
