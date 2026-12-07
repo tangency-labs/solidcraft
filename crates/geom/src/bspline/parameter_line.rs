@@ -1,8 +1,8 @@
 //! Authoring adapter for kernel-owned exact straight UV restrictions.
 use super::{HPoint, NurbsSurface, SplineError, SplineResult};
 
-pub(super) fn error(error: solidcraft_kernel_services::parameter_line::Error) -> SplineError {
-    use solidcraft_kernel_services::parameter_line::Error;
+pub(super) fn error(error: cad_nurbs::parameter_line::Error) -> SplineError {
+    use cad_nurbs::parameter_line::Error;
     match error {
         Error::Invalid(message) => SplineError::Invalid(message),
         Error::Unsupported(message) => SplineError::Unsupported(message),

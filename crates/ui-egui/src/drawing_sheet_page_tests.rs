@@ -2712,13 +2712,19 @@ fn a_sheets_lines_are_tessellated_once_until_it_moves() {
     let zoomed = OnScreen { scale: 20.0, ..at };
     let after_zoom = meshes(&run(&|painter| marks.paint(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures)));
     assert!(after_zoom.iter().all(|a| first.iter().all(|b| !std::sync::Arc::ptr_eq(a, b))), "a zoom tessellates again");
-    // Stroked every frame, then tessellated as the window does: the same vertices.
+    // The kept meshes sample only the font atlas's white texel, never a disc prepared in it: those
+    // texture coordinates are fractions of the atlas's size, which text can grow later.
+    let kept_shapes = run(&|painter| marks.paint(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures));
+    let uvs: Vec<Pos2> = meshes(&kept_shapes).iter().flat_map(|mesh| mesh.vertices.iter().map(|v| v.uv)).collect();
+    assert!(!uvs.is_empty() && uvs.iter().all(|uv| *uv == egui::epaint::WHITE_UV), "kept meshes use no atlas discs");
+    // Stroked every frame, then tessellated the same way: the same vertices.
     let vertices = |shapes: Vec<egui::epaint::ClippedShape>| -> Vec<[f32; 2]> {
-        let primitives = ctx.tessellate(shapes, 1.0);
+        let options = ctx.tessellation_options(|o| *o);
+        let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(shapes);
         let meshes = primitives.iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None });
         meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y])).collect()
     };
-    let kept = vertices(run(&|painter| marks.paint(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures)));
+    let kept = vertices(kept_shapes);
     let stroked = vertices(run(&|painter| marks.paint_some(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures, None, false)));
     assert!(!kept.is_empty());
     assert_eq!(kept, stroked, "the kept meshes are what stroking the marks paints");

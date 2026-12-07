@@ -57,6 +57,10 @@ impl PlacementCell {
             _ => false,
         }
     }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.as_ref().is_none_or(|stored| stored.strong_count() > 0)
+    }
 }
 
 /// A body in the evaluated model.
@@ -124,6 +128,10 @@ pub struct ModelBody {
     /// The plan evaluated on the CPU (none without a plan), shared like the mesh: the triangles a
     /// GPU viewport draws, so a highlight over a face lies exactly on it.
     plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
+    /// The display plan the kernel holding the body gives, when another kernel holds it and
+    /// gives one ([`solidcraft_kernel::Body::display_plan`]), asked once per level and shared
+    /// like the mesh. `None` inside: it gives none, and the body is drawn from its mesh.
+    held_plan: Arc<[OnceLock<Option<Arc<dyn solidcraft_kernel::api::DisplayPlan>>>; 4]>,
     /// Identity of this body's content for the evaluation cache: the key of the evaluation
     /// that produced it (kept while later features pass it through unchanged).
     key: u64,
@@ -375,6 +383,7 @@ impl ModelBody {
             opposite_hand: Arc::new(OnceLock::new()),
             plan: Arc::new(Default::default()),
             plan_mesh: Arc::new(Default::default()),
+            held_plan: Arc::new(Default::default()),
             key: 0,
             names: Default::default(),
             made: Default::default(),
@@ -674,11 +683,19 @@ impl ModelBody {
         }
     }
 
-    /// The display plan at a given display quality in the form the GPU evaluates
-    /// ([`ModelBody::display_plan_at`]): shares the cached plan allocation directly without
-    /// cloning it into a second cache (#23914).
-    pub fn gpu_plan_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<solidcraft_kernel::services::tess::TessPlan>> {
-        self.display_plan_at(q)
+    /// The display plan at a given display quality as the GPU viewport evaluates it
+    /// ([`solidcraft_kernel::api::DisplayPlan`]): the cached [`ModelBody::display_plan_at`]
+    /// allocation itself, not a copy in a second cache (#23914), or, for a body another kernel
+    /// holds, the plan that kernel gives, asked once per level. `None`: the body is drawn from its
+    /// mesh.
+    pub fn gpu_plan_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
+        if self.body.held_body().is_none() || self.mesh_placement.is_some() {
+            return self.display_plan_at(q).map(|plan| plan as Arc<dyn solidcraft_kernel::api::DisplayPlan>);
+        }
+        self.held_plan
+            .get(q.index())?
+            .get_or_init(|| self.body.display_plan(&solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) }))
+            .clone()
     }
 
     /// The display plan's mesh, evaluated on the CPU once per level: the same triangles a GPU
@@ -883,11 +900,22 @@ impl ModelBody {
         k: u8,
     ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
         if k == 0 {
-            return Some((self.gpu_plan_at(q)?, self.plan_mesh_at(q)?));
+            return Some((self.display_plan_at(q)?, self.plan_mesh_at(q)?));
         }
-        let plan = match self
-            .body
-            .mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(self.body.size(), k), angle: Some(q.refined_angle(k)) })
+        Some(self.refined_in_place(&self.refined_source(q, k)?))
+    }
+
+    /// [`ModelBody::refined_display`] `k` steps finer than `q`, made each call in the frame of
+    /// what [`ModelBody::refinement_identity`] names: a rigidly placed copy's definition, or the
+    /// body itself. Every placement of a part, and every pose a motion study moves it to, is
+    /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
+    pub fn refined_source(
+        &self,
+        q: crate::display_quality::DisplayQuality,
+        k: u8,
+    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+        let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
+        let plan = match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) })
         {
             Ok(plan) => plan,
             Err(e) => {
@@ -895,8 +923,32 @@ impl ModelBody {
                 return None;
             }
         };
-        let mesh = self.body.mesh_of(&plan).ok()?;
+        let mesh = body.mesh_of(&plan).ok()?;
         Some((Arc::new(plan), Arc::new(mesh)))
+    }
+
+    /// A refinement [`ModelBody::refined_source`] made, in this body's place: moved by its
+    /// placement, or the very same plan and mesh for a body that is its own definition.
+    pub fn refined_in_place(
+        &self,
+        (plan, mesh): &(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>),
+    ) -> (Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>) {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => (Arc::new(plan.transformed(placed.transform())), Arc::new(placed.moved(mesh))),
+            None => (plan.clone(), mesh.clone()),
+        }
+    }
+
+    /// What this body's refined display plans are made of and kept by
+    /// ([`ModelBody::refined_source`]): for a rigidly placed copy its definition's display cells
+    /// (the same for every placement, [`ModelBody::placed_definition`]), else its own
+    /// ([`ModelBody::display_identity`]). A motion study moves a part to a new body at each step;
+    /// kept by this, its refinement is made once rather than at every step.
+    pub fn refinement_identity(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.definition_cell(),
+            None => self.mesh.clone(),
+        }
     }
 
     /// The chord tolerance of [`ModelBody::mesh`] (mm): 1/1000 of the definition's size, at least
@@ -3148,6 +3200,9 @@ pub struct Model {
     resolved_occurrences: BTreeMap<u64, Mat>,
     /// Post-marker joint snapshots from active `CapturePosition` features `< marker`.
     resolved_joints: BTreeMap<u64, crate::CapturedJoint>,
+    /// The solids the results an evaluation starts from hold, counted once per state: a
+    /// superseded body keeps its kernel forms while one of them holds it.
+    held_solids: release::HeldSolids,
 }
 
 /// A failed sketch built for its editor (#12085): `shown` is the final state `base` with that
@@ -3194,6 +3249,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
         ("tolerance heal", "off").hash(&mut h);
+    }
+    // Without `mesh-convert`, a Convert Mesh result is the "not available in this build" refusal,
+    // not the conversion: keep it apart, so a build with the feature never adopts it. Builds with
+    // the feature (every shipped one) hash as before.
+    if !cfg!(feature = "mesh-convert") && matches!(f.kind, FeatureKind::MeshConvert { .. }) {
+        ("mesh-convert", "off").hash(&mut h);
     }
     // An import whose checks healed its parts is the healed import ([`ImportDigests::heals`]).
     if let Some(digest) = steps.heal_digest(f.id) {
@@ -3575,17 +3636,19 @@ impl ImportDigests {
     }
 }
 
-fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
+pub fn mesh_content_digest(mesh: &crate::MeshData) -> u64 {
     #[cfg(test)]
     cost_tests::count(|c| c.mesh_digested += 1);
+    let canon = |v: f64| if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     mesh.positions.len().hash(&mut h);
-    for coordinate in mesh.positions.iter() {
-        coordinate.to_bits().hash(&mut h);
+    for &coordinate in mesh.positions.iter() {
+        canon(coordinate).hash(&mut h);
     }
     mesh.triangles.hash(&mut h);
-    for n in mesh.corner_normals.iter() {
-        n.to_bits().hash(&mut h);
+    mesh.corner_normals.len().hash(&mut h);
+    for &n in mesh.corner_normals.iter() {
+        canon(n).hash(&mut h);
     }
     for d in mesh.fan_diagonals.iter() {
         d.hash(&mut h);
@@ -7799,8 +7862,12 @@ fn now() -> web_time::Instant {
 /// - the kernel's refusal of the input ([`kernel::KernelError::Invalid`]: a smooth edge, a
 ///   setback shorter than its corner needs, a corner of a kind no blend builds) and a size too
 ///   large for the faces around it ([`kernel::KernelError::TooLarge`]);
+/// - a wall thicker than a face of the input curves ([`kernel::KernelError::WallFolds`]): the
+///   fold is proved on the input face's own net (`certify_regular` over its parameter box),
+///   before any wall is built and whatever the rigor, so a certified run proves the same fold
+///   (T-5017: 4.2 s fast and 4.2 s again certified, the same fold at the same point);
 /// - a blend whose corner's edges the kernel could not compute
-///   ([`kernel::ErrorCode::corner_edges_not_computed`], told by the failed call's code): no
+///   ([`kernel::failure::corner_edges_not_computed`], told by the failed call's code): no
 ///   certified run built one, and where its words differed it had spent its time proving a
 ///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
 ///   the fast run's cause, the corner, is the more useful refusal.
@@ -7814,7 +7881,10 @@ fn proofs_cannot_change(error: &DocError) -> bool {
     use kernel::KernelError as K;
     matches!(
         error,
-        DocError::Kernel(K::Invalid(_) | K::TooLarge(_)) | DocError::Unknown(_) | DocError::Reselect { .. } | DocError::LostProjections { .. }
+        DocError::Kernel(K::Invalid(_) | K::TooLarge(_) | K::WallFolds { .. })
+            | DocError::Unknown(_)
+            | DocError::Reselect { .. }
+            | DocError::LostProjections { .. }
     )
 }
 
@@ -8663,11 +8733,12 @@ impl Model {
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
-        // untouched while a scratch copy evaluates (#19629). Built lazily only when a feature
-        // actually supersedes a body in this pass, avoiding an O(features × bodies) scan on
-        // every incremental edit (#24011).
+        // untouched while a scratch copy evaluates (#19629). The solids they hold are brought up
+        // to date only when a feature actually supersedes a body in this pass (#24011), and then
+        // only for the states that changed since the last count (the last evaluation that needed
+        // it), not every body of every state (#27041).
         let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
-        let mut kept_before: Option<std::collections::HashSet<usize>> = None;
+        let mut held_synced = false;
         self.context = base_ctx;
         // Certify geometry is not part of a feature's fingerprint. Reusing the results after it
         // changes would keep a fast blend's unchecked faces once it is on, and would skip naming
@@ -9406,7 +9477,7 @@ impl Model {
                                         e => {
                                             kernel_error_code = feature_failure_code(&e);
                                             settled = proofs_cannot_change(&e)
-                                                || kernel_error_code.as_ref().is_some_and(kernel::ErrorCode::corner_edges_not_computed);
+                                                || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
                                             if let crate::DocError::LostProjections { links, .. } = &e {
                                                 lost_projections = Some(Arc::new(links.clone()));
                                             }
@@ -9612,17 +9683,11 @@ impl Model {
                                 while let Some(body) = cur {
                                     let id = body.solid_id();
                                     if !held_now.contains(&id) {
-                                        let kept = kept_before.get_or_insert_with(|| {
-                                            #[cfg(test)]
-                                            cost_tests::count(|c| c.kept_before_scanned += self.results.len());
-                                            self.results
-                                                .iter()
-                                                .map(|r| &r.state)
-                                                .chain(rolled_states.iter())
-                                                .flat_map(|s| s.bodies.iter().map(|b| b.body.solid_id()))
-                                                .collect()
-                                        });
-                                        if !kept.contains(&id) {
+                                        if !held_synced {
+                                            held_synced = true;
+                                            self.held_solids.sync(self.results.iter().map(|r| &r.state).chain(rolled_states.iter()));
+                                        }
+                                        if !self.held_solids.holds(id) {
                                             body.release_kernel_form();
                                             // A check still running may make this form again: see `let_go`.
                                             if checks.running() {
@@ -17289,6 +17354,28 @@ fn with_slivers(
     taken.then_some(tools)
 }
 
+/// The draft a loft end on the section drawn in sketch `sketch` leaves it with to meet the faces
+/// beside it the way its end continuity says (#20545): 0 for a sketch that is not on a body's
+/// face; on a face (a face section's sketch, attached to it), the one draft its walls all have
+/// (`kernel::walls_draft_to`: 0 for straight walls square to it, the angle of planes and cones
+/// drafted alike), and `None` when they have none, which no end above g0 follows exactly.
+fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> Result<Option<f64>> {
+    let Some(FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(anchor), .. }, .. }) = doc.feature(sketch).map(|f| &f.kind) else {
+        return Ok(Some(0.0));
+    };
+    let Some(body) = doc.anchored_body(st, &anchor.target) else { return Ok(Some(0.0)) };
+    let (faces, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
+    let mut draft = None;
+    for face in &faces {
+        match (kernel::walls_draft_to(&body.body, *face).flatten(), draft) {
+            (None, _) => return Ok(None),
+            (Some(a), Some(b)) if a != b => return Ok(None),
+            (Some(a), _) => draft = Some(a),
+        }
+    }
+    Ok(Some(draft.unwrap_or(0.0)))
+}
+
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
 /// `to_body` is the bodies the To Object extents run to (an extrude: one per side), when found.
 #[allow(clippy::too_many_arguments)]
@@ -18405,9 +18492,14 @@ fn feature_tools_with_constructor(
                 })
                 .collect()
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } if sections.iter().any(|s| s.point.is_some()) => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, .. }
+            if sections.iter().any(|s| s.point.is_some()) =>
+        {
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: a centerline on a loft to a point".into()));
+            }
+            if *continuity != [kernel::Continuity::G0; 2] {
+                return Err(DocError::Invalid("not supported yet: a loft to a point whose ends are above g0".into()));
             }
             if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
                 return Err(DocError::Invalid(
@@ -18646,7 +18738,7 @@ fn feature_tools_with_constructor(
             let coil = Traced::unnamed(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?);
             Ok(vec![coil.with_recipe(tool_recipe(doc, f, vals))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, .. } => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
             // Which segments come from the drawn curve of the segment before them, outline then
@@ -18668,6 +18760,32 @@ fn feature_tools_with_constructor(
                 secs.push((ss.plane, r.clone()));
                 sketches.push(ss);
             }
+            // An end above g0 meets the extrusion of its section square to its plane (#20545). On
+            // a body's face it follows the faces beside it: square walls as they are, planes and
+            // cones drafted at one angle along the section's extrusion drafted alike; anything
+            // else it would crease against, so it is refused (exact, or not offered).
+            let mut draft = [0.0; 2];
+            for (end, g) in continuity.iter().enumerate() {
+                let at = if end == 0 { sections.first() } else { sections.last() };
+                if *g == kernel::Continuity::G0 {
+                    continue;
+                }
+                let Some(sec) = at else { continue };
+                let which = if end == 0 { "first" } else { "last" };
+                let Some(a) = loft_end_draft(doc, st, sec.sketch.0)? else {
+                    return Err(DocError::Invalid(format!(
+                        "not supported yet: the loft's {which} section is a face whose neighbouring faces are not straight or drafted walls, so an end above g0 cannot follow them: set that end to g0"
+                    )));
+                };
+                if a != 0.0 && secs.get(if end == 0 { 0 } else { secs.len().saturating_sub(1) }).is_some_and(|(_, r)| !r.holes.is_empty()) {
+                    return Err(DocError::Invalid(format!(
+                        "not supported yet: the loft's {which} section is a face with holes beside drafted walls, so an end above g0 cannot follow them: set that end to g0"
+                    )));
+                }
+                if let Some(slot) = draft.get_mut(end) {
+                    *slot = a;
+                }
+            }
             // Its caps are the first and last sections, its sides named by the curves they run
             // between. The pieces of one drawn curve are one curve for the loft (#17014).
             let body = if let Some(line) = centerline {
@@ -18681,6 +18799,9 @@ fn feature_tools_with_constructor(
                         "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
                     ));
                 }
+                if *continuity != [kernel::Continuity::G0; 2] {
+                    return Err(DocError::Invalid("not supported yet: a loft along a centerline whose ends are above g0".into()));
+                }
                 if secs.iter().any(|(_, r)| !r.holes.is_empty()) {
                     return Err(DocError::Invalid("not supported yet: a centerline on a loft whose sections have holes".into()));
                 }
@@ -18692,7 +18813,8 @@ fn feature_tools_with_constructor(
                 // Connectors on the outlines, and how the loft leaves its ends (#16528).
                 let shaped: Vec<loft_shape::ShapeSection> =
                     secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
-                let shape = loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                // How smoothly it meets each end section's extrusion (#20545).
+                let shape = kernel::LoftShape { continuity: *continuity, draft, ..loft_shape::kernel_shape(connectors, leave, &shaped)? };
                 if rails.is_empty() {
                     kernel::loft_regions_shaped(&secs, &joins, &shape)?
                 } else {
@@ -19409,7 +19531,7 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
 /// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
 /// curve sampled and the nearest sample's piece narrowed.
 fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
-    let eval = solidcraft_geom::brep::eval::CurveEval::new(c).ok()?;
+    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(c).ok()?;
     /// Samples along the curve to find the nearest piece.
     const SAMPLES: usize = 64;
     let step = (t1 - t0) / SAMPLES as f64;
@@ -26378,6 +26500,7 @@ fn eval_finger_joint(
 /// construction both live below the record boundary; document replay only restores state.
 /// A mesh repaired for Convert Mesh's Repair option, refused with what is still wrong when the
 /// repair cannot close it.
+#[cfg(feature = "mesh-convert")]
 fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_feature_mesh_fit::ops::mesh::MeshRepair> {
     // A cancelled repair stays a cancelled kernel step (the words of the kernel's own), not a
     // refusal of the mesh.
@@ -26405,7 +26528,7 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_
     Ok(repaired)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mesh-convert"))]
 mod repair_mesh_tests {
     use super::*;
 
@@ -26440,6 +26563,27 @@ mod repair_mesh_tests {
     }
 }
 
+/// The mesh Convert Mesh converts with the Repair option: the repaired one.
+#[cfg(feature = "mesh-convert")]
+fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
+    let solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. } = repair_mesh(positions, triangles)?;
+    Ok((positions, triangles))
+}
+
+/// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
+#[cfg(not(feature = "mesh-convert"))]
+fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
+    Err(DocError::Invalid("Convert Mesh's Repair option is not available in this build".into()))
+}
+
+/// A build without `mesh-convert` (the kernel stub build) has no Standard method; Reconstruct
+/// stays.
+#[cfg(not(feature = "mesh-convert"))]
+fn reconstruct_mesh(_: &[Vec3], _: &[[u32; 3]], _: f64) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind)> {
+    Err(DocError::Invalid("Convert Mesh's Standard method is not available in this build; the Reconstruct method is".into()))
+}
+
+#[cfg(feature = "mesh-convert")]
 fn reconstruct_mesh(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
@@ -26920,7 +27064,7 @@ fn eval_feature_kind(
             if let Some(p) = tab_plates.iter().chain(slot_plates).find(|p| doc.body_offsets.contains_key(p.body.as_ref())) {
                 return Err(DocError::Invalid(tab_slot::offset_plate_text(p.body.as_ref())));
             }
-            let report = tab_slot::apply(vals, &f.kind, st, warning)?;
+            let report = tab_slot::apply(vals, &f.kind, f.plate_face_history, st, warning)?;
             st.tab_slots.insert(f.id, report);
             Ok(())
         }
@@ -28661,9 +28805,9 @@ fn eval_feature_kind(
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
             // Repair first, when asked, then convert the repaired mesh by either method.
-            let repaired = if *repair { Some(repair_mesh(positions, triangles)?) } else { None };
+            let repaired = if *repair { Some(repaired_mesh(positions, triangles)?) } else { None };
             let (positions, triangles) = match &repaired {
-                Some(solidcraft_feature_mesh_fit::ops::mesh::MeshRepair { positions, triangles, .. }) => (positions.as_slice(), triangles.as_slice()),
+                Some((positions, triangles)) => (positions.as_slice(), triangles.as_slice()),
                 None => (positions, triangles),
             };
             let converted = match method {
@@ -28815,7 +28959,7 @@ fn eval_feature_kind(
             // SMLib's check of the parts may still be running: the report holds it, and what it
             // finds joins the warning when it ends ([`Model::settle_import_checks`]).
             *warning = import_warning(&imp.warnings);
-            if warning.is_some() || !imp.report.checks.is_empty() {
+            if warning.is_some() || !imp.report.issues.is_empty() || !imp.report.checks.is_empty() {
                 *import_report = Some(Arc::new(imp.report.clone()));
             }
             Ok(())
@@ -29871,8 +30015,38 @@ impl PlacedBodies {
             fresh.measure_placement = placed.measure_placement.clone();
             fresh.plan = placed.plan.clone();
             fresh.plan_mesh = placed.plan_mesh.clone();
+            fresh.held_plan = placed.held_plan.clone();
             fresh
         })
+    }
+
+    /// Release kernel forms (`smlib`, `ops`) of every placed copy in this cache whose solid is not
+    /// in `keep_ids` (e.g. superseded placements left behind after a rebuild or move).
+    pub fn release_superseded(&self, keep_ids: &std::collections::HashSet<usize>) {
+        for (_, placed) in self.by_source.values() {
+            if !keep_ids.contains(&placed.body.solid_id()) {
+                placed.body.release_kernel_form();
+            }
+        }
+    }
+
+    /// Add the solid IDs of any placed copies whose source body is still in `held_sources`, so
+    /// stale-cache sweeps do not strip kernel forms from placed copies the next `world_state()`
+    /// call is about to reuse.
+    pub fn retain_reusable_ids(&self, held_sources: &std::collections::HashSet<usize>, keep_ids: &mut std::collections::HashSet<usize>) {
+        for (source, placed) in self.by_source.values() {
+            if held_sources.contains(&source.body.solid_id()) {
+                keep_ids.insert(placed.body.solid_id());
+            }
+        }
+    }
+
+    /// Release kernel forms (`smlib`, `ops`) of every placed copy held by this cache (e.g. when a
+    /// tab moves to the background while keeping its display meshes intact).
+    pub fn release_kernel_forms(&self) {
+        for (_, placed) in self.by_source.values() {
+            placed.body.release_kernel_form();
+        }
     }
 }
 
@@ -29891,6 +30065,8 @@ pub(crate) struct FrameBodies {
     before: PlacedBodies,
     /// An evaluation began and has not used the cache yet: its first use starts the generation.
     pending: bool,
+    /// Entries changed since the last superseded-form release sweep.
+    dirty: bool,
 }
 
 impl FrameBodies {
@@ -29902,9 +30078,37 @@ impl FrameBodies {
         self.pending = true;
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.now.by_source.is_empty() && self.before.by_source.is_empty()
+    }
+
+    pub(crate) fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Release kernel forms of superseded moved bodies while preserving any body referenced by
+    /// `keep_ids` (the model's active and rolled-back states).
+    pub(crate) fn release_superseded(&self, keep_ids: &std::collections::HashSet<usize>) {
+        self.before.release_superseded(keep_ids);
+        for (source, moved) in self.now.by_source.values() {
+            if !keep_ids.contains(&source.body.solid_id()) && !keep_ids.contains(&moved.body.solid_id()) {
+                moved.body.release_kernel_form();
+            }
+        }
+    }
+
+    /// Release kernel forms of all moved copies held in this frame cache.
+    pub(crate) fn release_kernel_forms(&self) {
+        self.now.release_kernel_forms();
+        self.before.release_kernel_forms();
+    }
+
     fn begin(&mut self) {
         if std::mem::take(&mut self.pending) {
             self.before = std::mem::take(&mut self.now);
+            if !self.before.by_source.is_empty() {
+                self.dirty = true;
+            }
         }
     }
 
@@ -29929,6 +30133,7 @@ impl FrameBodies {
         self.begin();
         if self.now.by_source.len() < Self::CAP {
             self.now.by_source.insert(placed_key(b, m), (b.clone(), moved.clone()));
+            self.dirty = true;
         }
     }
 }
@@ -29940,6 +30145,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.mesh = placed.mesh.clone();
     moved.plan = placed.plan.clone();
     moved.plan_mesh = placed.plan_mesh.clone();
+    moved.held_plan = placed.held_plan.clone();
     moved.component = b.component;
     moved.transferred = b.transferred;
     moved.source_name = b.source_name.clone();
@@ -29982,14 +30188,25 @@ pub fn world_state_moved_reusing(
     moves: &std::collections::BTreeMap<u64, crate::Mat>,
     placed_before: &mut PlacedBodies,
 ) -> Result<ModelState> {
-    world_state_placed(doc, st, placed_before, doc.placements_moved(moves))
+    world_state_placed(doc, st, placed_before, doc.placements_moved(moves), true)
+}
+
+/// Like [`world_state_moved_reusing`], but leaves superseded kernel forms untouched: used by
+/// scratch/copy sessions that share [`PlacedBodies`] with a live session.
+pub fn world_state_moved_reusing_keeping_forms(
+    doc: &Document,
+    st: &ModelState,
+    moves: &std::collections::BTreeMap<u64, crate::Mat>,
+    placed_before: &mut PlacedBodies,
+) -> Result<ModelState> {
+    world_state_placed(doc, st, placed_before, doc.placements_moved(moves), false)
 }
 
 /// The world with every occurrence where the design has it, without the poses flexible
 /// occurrences of linked subassemblies have: what evaluation builds on
 /// ([`Document::placements_as_designed`]). The world a design shows is [`world_state`].
 pub fn world_state_as_designed(doc: &Document, st: &ModelState) -> Result<ModelState> {
-    world_state_placed(doc, st, &mut PlacedBodies::default(), doc.placements_as_designed())
+    world_state_placed(doc, st, &mut PlacedBodies::default(), doc.placements_as_designed(), false)
 }
 
 /// [`world_state_moved_reusing`] with the design's placements given.
@@ -29998,6 +30215,7 @@ fn world_state_placed(
     st: &ModelState,
     placed_before: &mut PlacedBodies,
     placements: Vec<(u64, Vec<u64>, crate::Mat)>,
+    release_superseded: bool,
 ) -> Result<ModelState> {
     if doc.occurrences.is_empty() {
         return Ok(st.clone());
@@ -30167,6 +30385,16 @@ fn world_state_placed(
             t2.axis = crate::apply_vector(&frame, *t.axis).unit().ok_or_else(|| DocError::Invalid("a thread's axis cannot be placed".into()))?;
             out.modelled_threads.entry(t.feature).or_default().push(t2);
         }
+    }
+    if release_superseded && !placed_before.by_source.is_empty() {
+        let mut keep_ids: std::collections::HashSet<usize> = std::collections::HashSet::with_capacity(out.bodies.len() + st.bodies.len());
+        for b in &out.bodies {
+            keep_ids.insert(b.body.solid_id());
+        }
+        for b in &st.bodies {
+            keep_ids.insert(b.body.solid_id());
+        }
+        placed_before.release_superseded(&keep_ids);
     }
     *placed_before = placed_now;
     Ok(out)
