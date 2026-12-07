@@ -777,10 +777,20 @@ pub(crate) fn retry_crashed_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
     let _ = (app, ui);
 }
 
-/// The app is closing normally: a setup still running did not stop it.
+/// The app is closing normally: a setup still running did not stop it, and a GPU path render
+/// still running, or just cancelled, ends before the GPU is torn down.
 pub fn close(app: &mut SolveApp) {
     if matches!(app.render_workspace.path_host, PathHost::Preparing(..)) {
         app.render_workspace.clear_setup_marker();
+    }
+    // The render worker drops a cancelled job's GPU work, and maybe the device, after the job
+    // says it is cancelled. Done while the process exits, that can crash the driver (seen on
+    // Linux with NVIDIA, #26384). Every design's session shares this one host.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let PathHost::Ready(host) = &app.render_workspace.path_host
+        && !host.close(std::time::Duration::from_secs(5))
+    {
+        log::warn!("a GPU path render was still stopping as the app closed");
     }
 }
 
@@ -1151,7 +1161,7 @@ pub fn invalidate_scene(app: &mut SolveApp) {
 /// Inspect tools that only pick what an analysis shows. They edit nothing, so ending one loses
 /// no work, and a running one does not hold the Render workspace closed (#14993).
 const LOOK_ONLY_TOOLS: &[&str] =
-    &["inspect.center_of_mass", "inspect.continuity", "inspect.curvature_comb", "inspect.isocurve", "inspect.minimum_radius"];
+    &["inspect.center_of_mass", "inspect.continuity", "inspect.control_net", "inspect.curvature_comb", "inspect.isocurve", "inspect.minimum_radius"];
 
 /// Whether the Render workspace can be entered now: no sketch, dialog or file load is open and
 /// no tool is running, except a look-only Inspect tool, which [`enter`] ends as Esc does.

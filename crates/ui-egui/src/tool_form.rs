@@ -58,7 +58,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
     let mut fields = fields.into_iter().peekable();
     let short_group = fields.size_hint().1.is_some_and(|count| count <= 4);
     let mut first = true;
-    while let Some(Field { id, mut element, help, target, enabled }) = fields.next() {
+    while let Some(Field { id, mut element, help, target, enabled, .. }) = fields.next() {
         if let Element::Reference { attention, .. } = &mut element {
             *attention = ReferenceAttention::Fixed(match *attention {
                 ReferenceAttention::Edited => true,

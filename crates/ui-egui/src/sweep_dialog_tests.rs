@@ -4,10 +4,10 @@ use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
 use crate::viewport::Hit;
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, PathEntry, SweepOrientation};
-use solidcraft_kernel::api::record::Vec3;
 
 /// A square `Q` on XY and a path `P` 40 up the Z axis; the square's sketch id.
 fn setup(h: &mut Harness) -> u64 {
@@ -517,4 +517,116 @@ fn double_click_selects_connected_sweep_path_curves() {
         assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty());
         h.app.dialog = None;
     }
+}
+
+/// The Sweep window shows the bodies a Join joins, and joins the body picked there (#17895).
+/// With none picked (All), a Join takes every body the material meets. Its row sits under
+/// Operation, above the Advanced section.
+#[test]
+fn sweep_join_joins_the_target_bodies_picked_in_the_dialog() {
+    for picked in [vec![], vec!["Left"]] {
+        let mut h = Harness::new();
+        // Two slabs the swept square passes through: All joins both of them.
+        h.app.run("solid.box", json!({"length":6,"width":6,"height":10,"corner":[-3,-3,-5],"body_name":"Left"})).unwrap();
+        h.app.run("solid.box", json!({"length":6,"width":6,"height":15,"corner":[-3,-3,30],"body_name":"Right"})).unwrap();
+        let sketch = setup(&mut h);
+        h.step(&json!({"call":"ui.start","params":{"command":"solid.sweep"}})).unwrap();
+        h.frames(3);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+            d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
+            let Kind::Sweep { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+            *operation = 1;
+        }
+        // The operation is picked by hand, as in the window's list.
+        h.app.dialog.as_mut().unwrap().op_auto.manual = true;
+        h.frames(2);
+        let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+        assert_eq!(shown(&h), Some(vec![]), "a sketch on no body: All");
+        let y = |text: &str| h.widget(text).map(|at| at[1]).unwrap_or_else(|| panic!("no {text} row"));
+        assert!(y("Operation") < y("Target Bodies") && y("Target Bodies") < y("Advanced"), "Target Bodies under Operation");
+        if !picked.is_empty() {
+            crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
+            h.frames(2);
+            assert_eq!(shown(&h), Some(picked.iter().map(|n| n.to_string()).collect()));
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        let FeatureKind::Sweep { targets, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("sweep") };
+        let targets: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+        let bodies = crate::open_meshing::session_world(&h.app.session).bodies.len();
+        if picked.is_empty() {
+            assert!(targets.is_empty(), "All stores no targets");
+            assert_eq!(bodies, 1, "the swept square joins both slabs");
+        } else {
+            assert_eq!(targets, picked, "the picked bodies");
+            assert_eq!(bodies, 2, "the slab that was not picked stays apart");
+        }
+    }
+}
+
+#[test]
+fn a_sweep_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = Harness::new();
+    let sketch = setup(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.sweep"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
+    let Kind::Sweep { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = NEW_COMPONENT;
+    d.op_auto.manual = true;
+    d.extra.insert("component_name".into(), json!(" Rod "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let component = h.app.session.doc.find_component("Rod").unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(feature.kind, FeatureKind::Sweep { .. }));
+    assert_eq!(feature.component, component);
+    assert_eq!(h.app.session.active_component, 0);
+    let name = feature.name.clone();
+
+    // Edited again, the window opens on New Component with the component's name.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Sweep { operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
+    assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Rod"));
+}
+
+#[test]
+fn a_box_from_the_dialog_can_make_a_new_component_and_coil_does_not_offer_it() {
+    use crate::dialogs_new_component::{NEW_COMPONENT, primitive_offers};
+    assert!(["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone"].into_iter().all(primitive_offers));
+    assert!(!primitive_offers("solid.coil"));
+    let mut h = Harness::new();
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.box"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Primitive { operation, fields, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = NEW_COMPONENT;
+    for (key, value) in fields.iter_mut() {
+        if matches!(*key, "length" | "width" | "height") {
+            *value = "10".into();
+        }
+    }
+    d.op_auto.manual = true;
+    d.extra.insert("component_name".into(), json!(" Block "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let component = h.app.session.doc.find_component("Block").unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(feature.kind, FeatureKind::Box { .. }));
+    assert_eq!(feature.component, component);
+    let name = feature.name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Primitive { operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
+    assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Block"));
 }

@@ -33,6 +33,7 @@ pub use measure::PointClass;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferSecond;
+pub use ops::EdgeTurn;
 pub use ops::Hole;
 pub use ops::HoleEdge;
 pub use ops::MAX_POINTS;
@@ -55,9 +56,16 @@ pub enum Error {
     NoMatch { point: usize },
     /// Selection point `point` is equally near to two edges (faces).
     Ambiguous { point: usize },
-    /// No room for the operation: an inward offset (a shell's wall, faces moved in) leaves none
-    /// inside the body, or a blend is larger than the faces it rolls on allow.
+    /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
+    /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
+    /// that leaves none is [`Error::WallLeavesNoRoom`].
     NoRoom,
+    /// A shell's inward wall that leaves no cavity, with its sizes (solidcore-ops'
+    /// `WallLeavesNoRoom`, solidcraft#27213): the wall; how far in from the faces it is offset
+    /// from a point had to be shown to be (more than this: the wall and half the kernel's
+    /// resolution); the deepest point the kernel's room test reached (not a proof; `None` where
+    /// it reached none); and whether a point that deep was found but its distance not proved.
+    WallLeavesNoRoom { wall: f64, needs: f64, deepest: Option<f64>, unproved: bool },
     /// An offset whose walls would meet (a shell's): the offsets of two faces touch without
     /// crossing, a hole's wall offset just reaching a side's, so the result would pinch to
     /// nothing along a line. A thinner or a thicker wall builds.
@@ -82,8 +90,9 @@ pub enum Error {
     SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool },
     /// A shell, offset or thicken whose wall is thicker than a face curves: the face's offset
     /// folds (solidcore's `OffsetFailure::Folds`). The largest wall that works,
-    /// when solidcore names one.
-    WallFolds { largest: Option<f64> },
+    /// when solidcore names one, and a point of the face where the fold is proved, when it
+    /// gives one.
+    WallFolds { largest: Option<f64>, at: Option<[f64; 3]> },
     /// SMLib cannot build this operation exactly.
     Unsupported,
     /// A draft refused by the kernel whose drafted face would cut through a face it does not
@@ -183,6 +192,10 @@ impl std::fmt::Display for Error {
             Error::NoMatch { point } => write!(f, "selection point {} is not near any edge or face", point + 1),
             Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two edges or faces", point + 1),
             Error::NoRoom => write!(f, "there is no room for it: an offset leaves none inside the body, or a blend is larger than its faces allow"),
+            // solidcore-ops' own words, once
+            &Error::WallLeavesNoRoom { wall, needs, deepest, unproved } => {
+                write!(f, "{}", solidcore_ops::Error::WallLeavesNoRoom { wall, needs, deepest, unproved })
+            }
             Error::WallsTouch => write!(f, "the offset's walls would meet along a line, which leaves no solid there"),
             Error::OutlineTouches { at: [x, y, z], detail } => write!(
                 f,
@@ -212,7 +225,7 @@ impl std::fmt::Display for Error {
                     write!(f, ": solidcore's corner needs a setback of at least {least}")
                 }
             }
-            Error::WallFolds { largest } => {
+            Error::WallFolds { largest, .. } => {
                 write!(f, "the wall is thicker than a face curves, so the face's offset folds")?;
                 match largest {
                     Some(w) => write!(f, "; the largest wall that works is {w}"),
@@ -273,6 +286,8 @@ impl std::fmt::Display for Error {
             Error::Solidcore(e) => write!(f, "solidcore: {e}"),
             Error::Refused(e) => write!(f, "{e}"),
             Error::Rejected { operation, reason } => write!(f, "SMLib rejected the input: {reason} ({operation})"),
+            // (#26460) a refusal with no kernel detail is said alone, with no separator after it
+            Error::RefusedWithDiagnostic { refusal, diagnostic } if diagnostic.is_empty() => write!(f, "{refusal}"),
             Error::RefusedWithDiagnostic { refusal, diagnostic } => write!(f, "{refusal}: {diagnostic}"),
             Error::Internal(e) => write!(f, "solidcore failed internally in {e}"),
             Error::Unported(what) => write!(f, "not supported yet: {what}"),

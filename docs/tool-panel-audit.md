@@ -84,7 +84,7 @@ Flange selects its branch from the geometry roles. Each edge and corner uses a s
 The edge owns its angle override, height override and authored segments. A segment owns its endpoints, bend angle, height and turn direction. The producer uses the selected rim's identity for the edge and the saved draft ID for the segment. Display ordinals such as “Segment 2” can change when a neighbour is removed. A host can traverse the same parent and child IDs after that edit.
 
 ```rust
-let range = Field::control("range", Control::TextPair {
+let range = Field::control(range_id, Control::TextPair {
     label: "sheet.flange.segment_range",
     values: [&mut row.from, &mut row.to],
     captions: ["From", "To"],

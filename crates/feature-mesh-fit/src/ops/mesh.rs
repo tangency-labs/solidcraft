@@ -1,16 +1,44 @@
 //! The mesh reconstruction operation at the record boundary. The kernel fits and certifies
 //! the geometry. This call converts positions on the way in and the resulting solid on the way out.
+//!
+//! The conversion itself needs the `mesh-convert` feature (on by default); without it only the
+//! representation kinds and the face order version are here, which designs' names keep using.
 
-pub use crate::mesh_reconstruction::{FACE_ORDER_VERSION, ReconstructionKind};
+#[cfg(feature = "mesh-convert")]
 use crate::mesh_reconstruction::{MAX_TRIANGLES, ReconstructionError, reconstruct_with_diagnostics};
+#[cfg(feature = "mesh-convert")]
 use solidcore_convert::vec3;
+#[cfg(feature = "mesh-convert")]
 use solidcore_record::{Vec3, brep::Brep};
 
+#[cfg(feature = "mesh-convert")]
 use solidcore::SolidError;
+#[cfg(feature = "mesh-convert")]
 use solidcore_ops::body::Body;
+#[cfg(feature = "mesh-convert")]
+pub use solidcore_ops::faceted_exchange::repair::RepairReport;
+#[cfg(feature = "mesh-convert")]
+use solidcore_ops::faceted_exchange::repair::{self, RepairError};
+#[cfg(feature = "mesh-convert")]
 use solidcore_ops::session::run;
+#[cfg(feature = "mesh-convert")]
 use solidcore_ops::{Error, Result};
 
+/// Version of this producer's face, edge and vertex construction order.
+/// Bump this when either representation changes that order; applications include the
+/// version in source-bound geometry identities rather than assuming an unstated order.
+pub const FACE_ORDER_VERSION: u32 = 1;
+
+/// How the converter represented the source mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconstructionKind {
+    /// Certified planes and circular cylinders, including planar shoulders.
+    Analytic,
+    /// The source mesh's planar facets, with adjacent coplanar triangles joined.
+    Faceted,
+}
+
+#[cfg(feature = "mesh-convert")]
 /// A converted source mesh at the record boundary.
 #[derive(Clone, Debug)]
 pub struct MeshReconstruction {
@@ -20,6 +48,7 @@ pub struct MeshReconstruction {
     pub kind: ReconstructionKind,
 }
 
+#[cfg(feature = "mesh-convert")]
 /// Convert a source triangle mesh within the length tolerance, retaining its facets when
 /// analytic reconstruction is inapplicable. Source normals and display settings are unused.
 ///
@@ -54,7 +83,40 @@ pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f
     Ok(MeshReconstruction { body, kind })
 }
 
-#[cfg(test)]
+#[cfg(feature = "mesh-convert")]
+/// A source mesh repaired toward the closed boundary of a solid, with what was done to it.
+#[derive(Clone, Debug)]
+pub struct MeshRepair {
+    /// The repaired mesh's corners (mm).
+    pub positions: Vec<Vec3>,
+    /// Its triangles over them.
+    pub triangles: Vec<[u32; 3]>,
+    /// What the repair did, and the edges it left open or crowded.
+    pub report: RepairReport,
+}
+
+#[cfg(feature = "mesh-convert")]
+/// Repair a damaged source mesh (holes, flipped, doubled and stray facets, corners a hair apart,
+/// edges of more than two facets, slivers, folds) keeping its shape (no triangle uses a corner
+/// more than 10 µm from where its own was), under the current cooperative
+/// cancellation context and the stop of the work it runs under (Cancel in the app):
+/// `solidcore_ops::faceted_exchange::repair`. A mesh it cannot close comes back as far as it got;
+/// its report counts what is still open.
+///
+/// # Errors
+/// A malformed or too large mesh, and cancellation.
+pub fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRepair> {
+    let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let stopped = || solidcore_ops::cancel::is_cancelled() || solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled());
+    let repaired = repair::repair(&points, triangles, &stopped).map_err(|error| match error {
+        RepairError::Cancelled => Error::Cancelled,
+        other => Error::Mesh(other.to_string().into()),
+    })?;
+    let (points, triangles) = repaired.mesh.into_parts();
+    Ok(MeshRepair { positions: points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect(), triangles, report: repaired.report })
+}
+
+#[cfg(all(test, feature = "mesh-convert"))]
 mod tests {
     use super::*;
 
