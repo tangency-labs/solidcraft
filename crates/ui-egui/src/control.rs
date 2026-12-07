@@ -237,6 +237,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (app.crashes.open, "crashes"),
         (app.issue_report.draft.is_some(), "report"),
         (app.messages.open, "messages"),
+        (app.review.open, "view.review"),
     ]
     .into_iter()
     .filter_map(|(open, command)| open.then_some(command))
@@ -322,6 +323,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.browser"
             | "view.timeline"
             | "view.parts_library"
+            | "view.review"
             | "view.ribbon_tabs_only"
             | "view.toolbar_reset_all"
             | "view.next_tab"
