@@ -960,8 +960,6 @@ crates/kernel-solidcore/src/offset.rs:axes cross,normalized
 crates/kernel-solidcore/src/offset.rs:surf_from cross,dot,normalized
 crates/kernel-solidcore/src/offset_backend.rs:area cross
 crates/kernel-solidcore/src/offset_backend.rs:draft dot,normalized
-crates/kernel-solidcore/src/offset_backend.rs:face_points triangles
-crates/kernel-solidcore/src/offset_backend.rs:faces_under closest_on_triangle,triangles
 crates/kernel-solidcore/src/offset_backend.rs:with_offsets closest_on_triangle,triangles
 crates/kernel-solidcore/src/ops.rs:transform normalized
 crates/kernel-solidcore/src/placement.rs:Affine::conic atan2
