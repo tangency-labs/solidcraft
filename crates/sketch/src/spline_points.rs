@@ -83,7 +83,7 @@ fn insertion_preserves_curve(original: &[Seg2], rebuilt: &[Seg2], split_span: us
         return false;
     }
     for (index, source) in original.iter().enumerate() {
-        let Some(left) = rebuilt.get(if index < split_span { index } else { index + 1 }) else { return false };
+        let Some(left) = rebuilt.get(if index <= split_span { index } else { index + 1 }) else { return false };
         let right = if index == split_span { rebuilt.get(index + 1) } else { None };
         for sample in 0..=16 {
             let t = sample as f64 / 16.0;
@@ -1023,6 +1023,7 @@ impl Sketch {
             _ => return Err(SketchError::Invalid("unknown spline".into())),
         };
         if degree == 3 && continuity == 1 && !periodic && !has_parameters {
+            self.add_spline_derivative_rows_in_place(ci, None)?;
             self.parameterize_cubic_for_exact_insert(ci, &pts, &pos)?;
         }
         let parameterized = self.curves.get(ci).is_some_and(|curve| curve.fit_parameters.is_some());
@@ -1104,20 +1105,24 @@ impl Sketch {
     /// Insert the dense derivative row for a new fit point and create a tangent guide when the
     /// spline already has tangent guides.
     fn add_spline_handle(&mut self, ci: usize, at: usize, p: usize, handle: Vec2, last: bool) -> Result<()> {
-        let (spline_id, points, degree, periodic, show_guides, polynomial) = match self.curves.get(ci) {
+        let (spline_id, points, degree, periodic, show_guides, polynomial, has_rows) = match self.curves.get(ci) {
             Some(curve) => match &curve.kind {
-                CurveKind::Spline { pts, control: false, degree, periodic, .. } => (
+                CurveKind::Spline { pts, control: false, degree, periodic, handles, .. } => (
                     curve.id.clone(),
                     pts.clone(),
                     *degree,
                     *periodic,
                     self.curves.iter().any(|helper| helper.spline_handle_of.as_deref() == Some(curve.id.as_str())),
                     curve.is_polynomial_fit_point_spline(),
+                    !handles.is_empty(),
                 ),
                 _ => return Ok(()),
             },
             None => return Ok(()),
         };
+        if !polynomial && !has_rows && !show_guides {
+            return Ok(());
+        }
         let fit: Vec<Vec2> = points
             .iter()
             .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline fit point".into())))

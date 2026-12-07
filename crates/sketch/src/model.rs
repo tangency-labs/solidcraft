@@ -1364,8 +1364,8 @@ impl TryFrom<SketchWire> for Sketch {
             .curves
             .iter()
             .enumerate()
-            .filter_map(|(index, curve)| match curve.kind {
-                CurveKind::Spline { control: false, ref handles, .. } if handles.is_empty() => Some(index),
+            .filter_map(|(index, curve)| match &curve.kind {
+                CurveKind::Spline { control: false, handles, .. } if handles.is_empty() && curve.is_polynomial_fit_point_spline() => Some(index),
                 _ => None,
             })
             .collect();
@@ -2924,16 +2924,25 @@ impl Sketch {
             CurveKind::Conic { a, b, apex, rho } => Some(vec![Seg2::Conic { a: pt(a)?, apex: pt(apex)?, b: pt(b)?, w: rho / (1.0 - rho).max(1e-9) }]),
             CurveKind::Spline { pts, control: false, degree, periodic, handles, .. } => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
-                let tips: Option<Vec<Vec<Vec2>>> = handles.iter().map(|row| row.iter().map(pt).collect()).collect();
-                let tips = tips?;
-                let differentiability = cu.spline_differentiability();
-                let result = if let Some(parameters) = cu.fit_parameters.as_deref() {
-                    crate::curves::fit_point_spline_beziers_with_parameters(&p, &tips, *degree, *periodic, differentiability, parameters)
+                if *degree == 3 && cu.fit_parameters.is_none() {
+                    let tangents: Option<Vec<Vec2>> = handles.iter().map(|row| row.first().and_then(pt)).collect();
+                    crate::curves::fit_beziers_with_handles(&p, &tangents?, *periodic)
+                        .ok()?
+                        .into_iter()
+                        .map(|[p0, p1, p2, p3]| Some(Seg2::Cubic { p0, p1, p2, p3 }))
+                        .collect()
                 } else {
-                    crate::curves::fit_point_spline_beziers(&p, &tips, *degree, *periodic, differentiability)
-                };
-                let (spans, _) = result.ok()?;
-                spans.iter().map(|span| fit_spline_segment(span)).collect()
+                    let tips: Option<Vec<Vec<Vec2>>> = handles.iter().map(|row| row.iter().map(pt).collect()).collect();
+                    let tips = tips?;
+                    let differentiability = cu.spline_differentiability();
+                    let result = if let Some(parameters) = cu.fit_parameters.as_deref() {
+                        crate::curves::fit_point_spline_beziers_with_parameters(&p, &tips, *degree, *periodic, differentiability, parameters)
+                    } else {
+                        crate::curves::fit_point_spline_beziers(&p, &tips, *degree, *periodic, differentiability)
+                    };
+                    let (spans, _) = result.ok()?;
+                    spans.iter().map(|span| fit_spline_segment(span)).collect()
+                }
             }
             CurveKind::Spline { pts, control: true, degree, periodic: true, .. } => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
@@ -3114,7 +3123,10 @@ impl Sketch {
             fit_parameters,
         });
         let index = self.curves.len() - 1;
-        if matches!(self.curves.get(index).map(|curve| &curve.kind), Some(CurveKind::Spline { control: false, handles, .. }) if handles.is_empty()) {
+        let needs_derivative_rows = self.curves.get(index).is_some_and(|curve| {
+            curve.is_polynomial_fit_point_spline() && matches!(&curve.kind, CurveKind::Spline { control: false, handles, .. } if handles.is_empty())
+        });
+        if needs_derivative_rows {
             self.add_spline_derivative_rows_in_place(index, taken)?;
         }
         Ok(index)
@@ -3377,6 +3389,11 @@ impl Sketch {
     /// point, projected, equation, patterned or offset spline). A selected spline shows these, and
     /// the first drag of one stores them (#6502).
     pub fn spline_handle_preview(&self, curve: usize) -> Option<Vec<Vec2>> {
+        let curve_data = self.curves.get(curve)?;
+        if curve_data.is_chord_scaled_cubic_fit_point_spline() && matches!(&curve_data.kind, CurveKind::Spline { handles, .. } if !handles.is_empty())
+        {
+            return None;
+        }
         self.spline_derivative_preview(curve, 1)
     }
 
@@ -3516,6 +3533,16 @@ impl Sketch {
             let order_count = usize::from(degree.saturating_sub(1)) / 2;
             let expected_count = if *periodic { pts.len().saturating_sub(1) } else { pts.len() };
             let handle_ids: Vec<usize> = handles.iter().flatten().copied().collect();
+            let legacy_cubic = *degree == 3 && fit_parameters.is_none();
+            if legacy_cubic && spline.differentiability.is_some() {
+                return Err(SketchError::Invalid("an unparameterized cubic fit spline cannot store differentiability".into()));
+            }
+            if legacy_cubic && handles.is_empty() {
+                if !helper_lines.is_empty() {
+                    return Err(SketchError::Invalid("invalid spline tangent construction lines".into()));
+                }
+                continue;
+            }
             work = work.saturating_add(pts.len()).saturating_add(handle_ids.len()).saturating_add(helper_lines.len());
             if work > 1_000_000
                 || handles.len() != expected_count
@@ -3529,10 +3556,6 @@ impl Sketch {
                 || handle_ids.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != handle_ids.len()
             {
                 return Err(SketchError::Invalid("invalid spline derivative handles".into()));
-            }
-            let legacy_cubic = *degree == 3 && fit_parameters.is_none();
-            if legacy_cubic && spline.differentiability.is_some() {
-                return Err(SketchError::Invalid("an unparameterized cubic fit spline cannot store differentiability".into()));
             }
             if !legacy_cubic && (fit_parameters.is_none() || spline.differentiability.is_none()) {
                 return Err(SketchError::Invalid("a polynomial fit-point spline needs parameter values and differentiability".into()));

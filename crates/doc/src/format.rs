@@ -723,6 +723,9 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
     let mut malformed_rows = Vec::new();
     for curve in &sketch.curves {
         let CurveKind::Spline { pts, control: false, degree, periodic, handles, .. } = &curve.kind else { continue };
+        if curve.is_chord_scaled_cubic_fit_point_spline() && handles.is_empty() {
+            continue;
+        }
         row_work = row_work.saturating_add(pts.len()).saturating_add(handles.iter().fold(0usize, |count, row| count.saturating_add(row.len())));
         if row_work > 1_000_000 {
             return Err(DocError::Invalid("spline derivative-row repair exceeds the 1000000 work budget".into()));
@@ -1445,7 +1448,20 @@ mod tests {
         let mut second = sketch.curves[0].clone();
         second.id = "s2".into();
         sketch.curves.push(second);
-        sketch.curves.retain(|c| c.id != "h1" && c.id != "h3");
+        let second_guides: Vec<_> = sketch
+            .curves
+            .iter()
+            .filter(|curve| curve.spline_handle_of.as_deref() == Some("s1"))
+            .enumerate()
+            .map(|(index, curve)| {
+                let mut guide = curve.clone();
+                guide.id = format!("h{}", index + 7);
+                guide.spline_handle_of = Some("s2".into());
+                guide
+            })
+            .collect();
+        sketch.curves.extend(second_guides);
+        sketch.curves.retain(|c| !matches!(c.id.as_str(), "h1" | "h3" | "h7" | "h9"));
         let surviving = sketch.curves.iter().find(|c| c.id == "h2").unwrap().clone();
         let constraint = sketch.add_constraint(solidcraft_sketch::ConstraintKind::Horizontal { l: 1 }, None).unwrap();
         let notes = repair_spline_handles(&mut sketch).unwrap();

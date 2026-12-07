@@ -5474,9 +5474,13 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
             deleted.remove_curves(&[guides[2]]);
             round_trip(&deleted);
             let parent = &deleted.curves[deleted.curve_index("s1").unwrap()];
-            assert!(
-                matches!(&parent.kind, CurveKind::Spline { pts, handles, .. } if handles.len() == pts.len() && handles.iter().all(|row| row.len() == 1))
-            );
+            let CurveKind::Spline { pts, periodic, handles, .. } = &parent.kind else { panic!("the parent is a spline") };
+            if control {
+                assert!(handles.is_empty());
+            } else {
+                assert_eq!(handles.len(), if *periodic { pts.len().saturating_sub(1) } else { pts.len() });
+                assert!(handles.iter().all(|row| row.len() == 1));
+            }
             assert!(deleted.curves.iter().all(|c| c.spline_guide_owner().is_none()));
         }
         for handle in [false, true] {
