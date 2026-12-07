@@ -65,5 +65,5 @@ Both are made by the same code. The bearing size comes from the Housing cutout g
 seats in a keep-out cut, turn the housing cutout on as well (with Targets set, its space is cut
 from them instead of being left as a separate body).
 
-Example: `examples/gears/01-spur-pair.sc` (608 seats at two bearing points on gear A's shaft) and
-`09-everything-drivetrain.sc`.
+Example: `examples/gears/scripts/01-spur-pair.json` (608 seats at two bearing points on gear A's shaft) and
+`09-everything-drivetrain.json`.

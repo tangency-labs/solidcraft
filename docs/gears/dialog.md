@@ -60,7 +60,7 @@ to go back to picking gears."
 
 ## Gears
 
-![The Gears tab of 09-everything-drivetrain: cards and the selected gear's size](img/tab-gears.png)
+![The Gears tab: the gear cards and the selected gear's size](img/dialog/tabs-fresh-gears.png)
 
 ### Type and New gear
 
@@ -194,7 +194,7 @@ group's **Differential tab →** button opens it. Unticked, the differential goe
 
 ## Teeth
 
-![The Teeth tab: the selected gear's helix and profile shift, the tooth form and chamfer](img/tab-teeth.png)
+![The Teeth tab: the selected gear's helix and profile shift, the tooth form and chamfer](img/dialog/tabs-tab09-teeth.png)
 
 **Gear** row: the gear these rows are for (see [the selected gear](#the-gears-dialog-tab-by-tab)).
 
@@ -238,7 +238,6 @@ and short slanted lines between them.
 
 ## Shafts & Bores
 
-![The Shafts & Bores tab: bore, hub and the bearing points](img/tab-shafts.png)
 
 The tab keeps two things apart. A **shaft** is a solid rod made along an axis (its Ø, its length,
 its ends or bearing points). A **bore** is the hole through a gear (its Ø, where it comes from).
@@ -279,7 +278,7 @@ warning.
 
 ## Links & Motion
 
-![The Links & Motion tab: links, the drive and the ratio between two gears](img/tab-motion.png)
+![The Links & Motion tab: links, the drive and the ratio between two gears](img/dialog/tabs-fresh-motion.png)
 
 With fewer than two gears (and no links) the tab says to make them on the Gears tab.
 
@@ -297,7 +296,6 @@ dashed. **Hover a link row** to light that link and its two gears in the view.
 
 ## Housing & Output
 
-![The Housing & Output tab with the housing cutout on](img/tab-housing.png)
 
 ### Housing cutout (checkbox group)
 
@@ -346,7 +344,7 @@ too small for a differential.
 
 ## Results
 
-![The Results tab of 09-everything-drivetrain](img/tab-results.png)
+![The Results tab of 09-everything-drivetrain](img/dialog/tabs-tab09-results.png)
 
 | Group | What it holds |
 |---|---|

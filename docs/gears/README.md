@@ -22,7 +22,7 @@ This guide is for people who know CAD and gears in general, but not this tool.
 | [FAQ and glossary](faq-glossary.md) | Short answers and gear terms (module, pitch circle, face side, …) |
 | [Scripting](scripting.md) | `gear.create`, `gear.calculate`, `gear.update`, `gear.ratio` parameters, with an example |
 
-Worked examples: [`examples/gears/`](../../examples/gears/README.md) (ten `.sc` files, from a
+Worked examples: [`examples/gears/`](../../examples/gears/README.md) (ten scripts that build designs, from a
 spur pair to a full mixed drivetrain).
 
 ## Where to find it
