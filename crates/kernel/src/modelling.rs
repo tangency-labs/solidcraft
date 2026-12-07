@@ -6,10 +6,10 @@
 //! The primitives: [`box_solid`], [`cylinder`], [`sphere`], [`torus`], [`wedge`]. Extrusions:
 //! [`extrude`], [`extrude_whole_sides`], [`extrude_planar_regions`], [`extrude_tapered`],
 //! [`extrude_tapered_between`]. Revolutions: [`revolve`], [`revolve_whole`],
-//! [`revolve_joining_arcs`], [`revolve_whole_sides`].
+//! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`].
 
 use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{Axis2, DraftCorner, ExtrudeSides, Modelling, OpKind, Primitive, RevolveSides, Taper};
+use solidcraft_kernel_api::{Axis2, BoolOp, DraftCorner, ExtrudeSides, Modelling, OpKind, Primitive, RevolveSides, Taper};
 
 use crate::{Body, Result, Which, which};
 use solidcraft_kernel_solidcore::adopt;
@@ -214,6 +214,42 @@ fn revolved(plane: &Plane, regions: &[Region2], axis: Axis2, angle: f64, whole: 
     match which(op) {
         Which::Solidcore => Solidcore.revolve(plane, regions, axis, angle, whole, sides),
     }
+}
+
+/// Boolean of two bodies. The result may be empty (`Ok(None)`) for a cut that removes
+/// everything or an intersection of disjoint bodies. The result carries its exact history
+/// ([`Body::history`]) over the operands `[a, b]` where the kernel reports it.
+///
+/// # Errors
+/// The kernel's refusal (a result its check refuses).
+pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    if let Some(made) = held_boolean(a, b, op) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::boolean(a, b, op) {
+        return made;
+    }
+    match which(OpKind::Boolean) {
+        Which::Solidcore => Solidcore.boolean(a, b, op),
+    }
+}
+
+/// The boolean of two bodies the registered kernel the route asks first holds, made by that
+/// kernel and adopted (`adopt::boolean`). A tool apart from the body is no kernel's work
+/// (`adopt::boolean_apart`). `None` when no kernel is asked, it does not hold both bodies, or it
+/// does not take the boolean: solidcore runs it then.
+fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
+    let what = OpKind::Boolean.name();
+    // An operand another kernel's (or solidcore's): solidcore runs it, counted as a fallback.
+    if let Err(e) = crate::held_kernel::holds_all(&[a, b], what)? {
+        return Some(Err(e));
+    }
+    if let Some(apart) = adopt::boolean_apart(a, b, op) {
+        return Some(apart);
+    }
+    let made = crate::held_kernel::ask(what, |k| k.boolean(a.held_body()?, b.held_body()?, op))?;
+    Some(made.and_then(|made| adopt::boolean(a, b, op, made)))
 }
 
 #[cfg(test)]
@@ -468,5 +504,69 @@ mod tests {
                 assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
             }
         }
+    }
+
+    /// Two boxes the registered kernel holds are intersected by that kernel: the result is held
+    /// by it and carries its history renumbered over both operands, and no record of any of the
+    /// three is asked for. Boxes apart leave nothing. An operand it does not hold (solidcore's
+    /// sphere) is refused in a run that takes no fallback, naming whose it is.
+    #[test]
+    fn a_registered_kernel_intersects_the_bodies_it_holds() {
+        use solidcraft_kernel_api::asked::{Fallback, with_fallback};
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        let probe = || std::sync::Arc::new(ProbeKernel);
+        let v = Vec3::new;
+        crate::held_kernel::with(probe(), || {
+            let a = box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap();
+            let b = box_solid(v(5.0, 0.0, 2.0), v(20.0, 10.0, 8.0)).unwrap();
+            let both = boolean(&a, &b, BoolOp::Intersect).unwrap().unwrap();
+            let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
+            assert_eq!(probe(&both), Some(0), "the probe holds the result: {:?}", crate::record_reads().sites);
+            let bounds = both.outline_bounds();
+            assert_eq!((bounds.min, bounds.max), (v(5.0, 0.0, 2.0), v(10.0, 10.0, 8.0)));
+            let history = both.history().expect("the kernel's history, renumbered");
+            assert_eq!((history.operands, history.faces.len(), history.edges.len()), (2, 6, 12));
+            assert_eq!((probe(&a), probe(&b)), (Some(0), Some(0)), "{:?}", crate::record_reads().sites);
+            let apart = box_solid(v(50.0, 0.0, 0.0), v(60.0, 1.0, 1.0)).unwrap();
+            assert!(boolean(&a, &apart, BoolOp::Intersect).unwrap().is_none(), "boxes apart share nothing");
+        });
+        let ball = sphere(v(0.0, 0.0, 0.0), 4.0).unwrap();
+        let boxed = crate::held_kernel::with(probe(), || box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap());
+        let joined = with_fallback(Fallback::Refuse, || crate::held_kernel::with(probe(), || boolean(&boxed, &ball, BoolOp::Union)));
+        assert!(matches!(&joined, Err(crate::KernelError::Refused { op, why, .. }) if op == "boolean" && why.contains("solidcore's")), "{joined:?}");
+    }
+
+    /// With the loopback registered, its booleans carry what solidcore's carry beside the shape,
+    /// from the operands as the model holds them: the planar roles of certified boxes through a
+    /// join and a cut, and a body cut by a tool apart from it kept whole, its construction sources
+    /// and all. A cut that takes nothing more though its tool meets the body is the kernel's
+    /// result, to the bit, as solidcore's is. (The adapter's loopback tests check the rest of what
+    /// the adoption carries.)
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernels_booleans_carry_the_operands_roles() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let v = Vec3::new;
+        let make = || {
+            let a = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap().with_box_certificate(1).unwrap();
+            let b = box_solid(v(10.0, 5.0, 0.0), v(30.0, 15.0, 15.0)).unwrap().with_box_certificate(2).unwrap();
+            let far = box_solid(v(50.0, 0.0, 0.0), v(60.0, 10.0, 10.0)).unwrap();
+            let flush = box_solid(v(5.0, 5.0, 10.0), v(5.0 + 2.2, 5.0 + 0.6, 10.0 + 0.4)).unwrap().with_box_certificate(3).unwrap();
+            let join = |x: &Body, y: &Body, op| boolean(x, y, op).unwrap().unwrap();
+            let cut = join(&a, &b, BoolOp::Cut);
+            let again = join(&cut, &b, BoolOp::Cut);
+            [join(&a, &b, BoolOp::Union), cut, join(&a, &far, BoolOp::Cut), join(&a, &flush, BoolOp::Union), again]
+        };
+        let want = make();
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), make);
+        for (what, got, want) in ["join", "cut", "cut apart", "join flush", "cut again"].into_iter().zip(&got).zip(&want).map(|((w, g), x)| (w, g, x))
+        {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+            assert_eq!(got.record(), want.record(), "{what}: solidcore's shape, to the bit");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history");
+            assert_eq!(got.face_sources(), want.face_sources(), "{what}: solidcore's construction sources");
+        }
+        assert!(want[0].face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the join keeps the boxes' roles");
+        assert!(want[2].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "the body cut by a tool apart keeps its own");
     }
 }

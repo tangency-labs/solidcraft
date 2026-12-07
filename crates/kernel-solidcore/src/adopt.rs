@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use solidcore_record::{Plane, Region2, Vec3};
-use solidcraft_kernel_api::{ExtrudeSides, HeldBody, Primitive};
+use solidcraft_kernel_api::{BoolOp, ExtrudeSides, HeldBody, Primitive};
 
 use crate::Result;
 use crate::body::Body;
@@ -77,6 +77,50 @@ pub fn extrusion(
             }
         })
         .collect())
+}
+
+/// A cut or an intersection of `a` by a tool `b` apart from it (their boxes, grown by the
+/// tolerances, do not meet), as solidcore's boolean has it (`ops::boolean`): a cut leaves the body
+/// itself, with everything it carries, an intersection nothing. No kernel is asked to intersect
+/// what cannot meet. Only that test says so: a kernel's result whose history keeps every face of
+/// the body is still its own answer (a cut by a tool through material cut away already makes its
+/// edges again). `None` for a union, or bodies that may meet.
+pub fn boolean_apart(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
+    if !matches!(op, BoolOp::Cut | BoolOp::Intersect) {
+        return None;
+    }
+    match crate::ops::apart(a, b) {
+        Ok(true) => {
+            let left = match op {
+                BoolOp::Cut => Some(crate::boolean_record::operand(a, 0, &crate::record::counts(&[a, b]))),
+                _ => None,
+            };
+            Some(crate::ops::with_operand_roles(a, b, op, Ok(left)))
+        }
+        Ok(false) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Another kernel's boolean of `a` and `b` (`made`; `None`: nothing left), adopted: with its
+/// history renumbered and checked over `[a, b]`, and what solidcore's boolean keeps on its result
+/// beside the shape, read from the operands as the model holds them and the result's history:
+/// their regularization protection, the lines their faces were split along on purpose, imported
+/// faces' identities and the planar construction and shell roles on supports the result kept.
+/// The kernel made the shape from its own forms of the operands, which know none of what the
+/// model set on them after.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn boolean(a: &Body, b: &Body, op: BoolOp, made: Option<Arc<dyn HeldBody>>) -> Result<Option<Body>> {
+    let Some(made) = made else { return Ok(None) };
+    let body = Body::held(made);
+    let body = match body.kernel_history(Some(&[a, b])) {
+        Some(Ok(history)) => body.with_history(history, &[a, b])?,
+        Some(Err(e)) => return Err(e),
+        None => body,
+    };
+    crate::ops::with_operand_roles(a, b, op, Ok(Some(body)))
 }
 
 /// Another kernel's primitive `p`, adopted: with the history the kernel gives, renumbered and

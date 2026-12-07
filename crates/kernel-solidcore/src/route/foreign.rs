@@ -134,6 +134,17 @@ pub fn primitive(p: &solidcraft_kernel_api::Primitive) -> Option<Result<Body>> {
     }
 }
 
+/// The boolean of `a` and `b` made by Open CASCADE, the operands taken there as their records
+/// and the result brought back: `None` when it stays on solidcore (another kernel chosen, or an
+/// operand Open CASCADE doesn't take, logged).
+pub fn boolean(a: &Body, b: &Body, op: solidcraft_kernel_api::BoolOp) -> Option<Result<Option<Body>>> {
+    use solidcraft_kernel_api::Modelling;
+    run(&crate::backend::Occt, OpKind::Boolean, &[a, b], |k, f| match f {
+        [fa, fb] => k.boolean(fa, fb, op),
+        _ => Err(BackendError::Invalid("a boolean takes two bodies".into())),
+    })
+}
+
 /// `regions` on `plane` extruded from `start` to `end` by Open CASCADE, one body per region,
 /// each named as solidcore names its own extrusion: `None` when it stays on solidcore (another
 /// kernel chosen, or Open CASCADE's faces don't name as solidcore's do, logged).

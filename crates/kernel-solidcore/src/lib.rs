@@ -40,6 +40,9 @@ pub use build::{box_solid, cylinder, sphere, torus, wedge};
 pub use build::{
     extrude, extrude_tapered, extrude_tapered_between, extrude_whole_sides, revolve, revolve_joining_arcs, revolve_whole, revolve_whole_sides,
 };
+/// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
+/// first.
+pub use ops::boolean;
 pub use prism::extrude_planar_regions;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
@@ -537,7 +540,6 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-pub use route::boolean;
 pub use route::chamfer;
 pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;

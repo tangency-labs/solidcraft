@@ -566,7 +566,7 @@ mod tests {
         crate::route::foreign::set_kernel(crate::route::foreign::Kernel::Occt);
         let a = crate::box_solid(v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0)).unwrap();
         let b = crate::box_solid(v(1.0, 1.0, 1.0), v(3.0, 3.0, 3.0)).unwrap();
-        let cut = crate::route::boolean(&a, &b, BoolOp::Cut).unwrap().unwrap();
+        let cut = crate::route::foreign::boolean(&a, &b, BoolOp::Cut).expect("Open CASCADE makes it").unwrap().unwrap();
         assert!((volume(&cut) - 7.0).abs() < 1e-9);
         assert!(cut.history().is_none(), "the STEP exchange carries no history yet");
     }

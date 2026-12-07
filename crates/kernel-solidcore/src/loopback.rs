@@ -1558,27 +1558,36 @@ mod tests {
         let v = Vec3::new;
         // The boxes as the router makes them: solidcore's own, and with the loopback registered
         // the loopback's, adopted (crates/kernel's modelling.rs).
-        let make = |box_solid: &dyn Fn(Vec3, Vec3) -> Body| {
+        let make = |box_solid: &dyn Fn(Vec3, Vec3) -> Body, boolean: &dyn Fn(&Body, &Body, crate::BoolOp) -> Body| {
             let a = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).with_box_certificate(1).unwrap();
             let b = box_solid(v(10.0, 5.0, 0.0), v(30.0, 15.0, 15.0)).with_box_certificate(2).unwrap();
             let far = box_solid(v(50.0, 0.0, 0.0), v(60.0, 10.0, 10.0));
             let flush = box_solid(v(5.0, 5.0, 10.0), v(5.0 + 2.2, 5.0 + 0.6, 10.0 + 0.4)).with_box_certificate(3).unwrap();
-            let joined = crate::boolean(&a, &b, crate::BoolOp::Union).unwrap().unwrap();
-            let cut = crate::boolean(&a, &b, crate::BoolOp::Cut).unwrap().unwrap();
-            let apart = crate::boolean(&a, &far, crate::BoolOp::Cut).unwrap().unwrap();
-            let ribbed = crate::boolean(&a, &flush, crate::BoolOp::Union).unwrap().unwrap();
+            let joined = boolean(&a, &b, crate::BoolOp::Union);
+            let cut = boolean(&a, &b, crate::BoolOp::Cut);
+            let apart = boolean(&a, &far, crate::BoolOp::Cut);
+            let ribbed = boolean(&a, &flush, crate::BoolOp::Union);
             // Cut again by its own tool: nothing more goes, and the kernel's result is the
             // kernel's (its edges made again), not the body as it was.
-            let again = crate::boolean(&cut, &b, crate::BoolOp::Cut).unwrap().unwrap();
+            let again = boolean(&cut, &b, crate::BoolOp::Cut);
             [joined, cut, apart, ribbed, again]
         };
-        let want = make(&|a, b| crate::box_solid(a, b).unwrap());
+        let want = make(&|a, b| crate::box_solid(a, b).unwrap(), &|a, b, op| crate::boolean(a, b, op).unwrap().unwrap());
         let adopted = |a, b| {
             use solidcraft_kernel_api::HeldKernel;
             let p = solidcraft_kernel_api::Primitive::Box { a, b };
             crate::adopt::primitive(&p, LoopbackKernel.primitive(&p).unwrap().unwrap()).unwrap()
         };
-        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || make(&adopted));
+        // The loopback's boolean as the router asks for it and adopts it.
+        let joined = |a: &Body, b: &Body, op| {
+            use solidcraft_kernel_api::HeldKernel;
+            let made = || {
+                let made = LoopbackKernel.boolean(a.held_body().unwrap(), b.held_body().unwrap(), op).unwrap().unwrap();
+                crate::adopt::boolean(a, b, op, made)
+            };
+            crate::adopt::boolean_apart(a, b, op).unwrap_or_else(made).unwrap().unwrap()
+        };
+        let got = make(&adopted, &joined);
         for (what, got, want) in ["join", "cut", "cut apart", "join flush", "cut again"].into_iter().zip(&got).zip(&want).map(|((w, g), x)| (w, g, x))
         {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
