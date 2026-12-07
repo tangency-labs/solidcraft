@@ -94,6 +94,7 @@ mod dialogs_new_component;
 pub mod dialogs_package;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
+pub mod dialogs_pipe_route;
 pub mod dialogs_plastic;
 pub mod dialogs_pulley;
 pub mod dialogs_rotate_member;
@@ -373,7 +374,6 @@ mod revolve_manipulator_tests;
 pub use solidcraft_ui_kit::ribbon;
 #[cfg(test)]
 mod round_pick_tests;
-pub mod route_ui;
 mod row_rename;
 mod rule_editor;
 #[cfg(test)]
@@ -986,8 +986,6 @@ pub struct SolveApp {
     pub design_report: Option<design_report::DesignReport>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
-    /// The Pipe Routes window, when open.
-    pub routes: Option<route_ui::RoutePanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
     /// Context menus, rename box and Properties window.
     pub menu: context_menu::MenuState,
@@ -1480,7 +1478,6 @@ impl SolveApp {
             sketch_report: None,
             design_report: None,
             bom: None,
-            routes: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
             gesture: mouse_gesture::State::default(),
@@ -3738,9 +3735,9 @@ impl SolveApp {
             }
             return;
         }
-        // Any pipe route command from the toolbar or the command search: the Pipe Routes window.
+        // Any pipe route command from the ribbon or the command search: the Pipe Route tool panel.
         if id.starts_with("pipe_route.") {
-            route_ui::open(self);
+            dialogs_pipe_route::open(self);
             return;
         }
         // Inspect → Measure → Properties: the window, not a reply nobody sees (#8095).
@@ -6020,7 +6017,6 @@ impl SolveApp {
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
-        route_ui::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());
@@ -6664,6 +6660,6 @@ const STARTED_WITH_VALUES: &[&str] = &[
 ];
 
 /// Command id prefixes `SolveApp::start` handles as a group (pipe route commands open the Pipe
-/// Routes window, Settings profiles open Preferences
-/// on their page), so command search lists their commands too (#9734).
+/// Route tool panel, Settings profiles open Preferences on their page), so command search lists
+/// their commands too (#9734).
 const STARTED_BY_PREFIX: &[&str] = &["pipe_route.", "settings.profile."];
