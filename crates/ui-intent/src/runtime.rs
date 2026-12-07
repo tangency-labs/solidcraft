@@ -1,0 +1,272 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use crate::validate::{validate_tree, validate_window};
+use crate::{
+    Act, Described, Effect, Frame, Host, HostInstance, InstanceEpoch, Intent, IntentQueue, IntentSink, Module, ModuleId, Node, NodeId, NodeKind,
+    Phase, RowWindow, UndoClass, ValidationError,
+};
+
+#[derive(Debug, PartialEq)]
+pub enum IntentOutcome {
+    Handled(Vec<Effect>),
+    Stale,
+    Unroutable,
+    Invalid,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct FrameReport {
+    /// One entry per post, including coalesced previews (handled with no effects).
+    pub outcomes: BTreeMap<u64, IntentOutcome>,
+    pub handled: usize,
+    pub stale: Vec<Intent>,
+    pub unroutable: Vec<Intent>,
+    pub invalid: Vec<(ModuleId, Vec<ValidationError>)>,
+    pub undo: Vec<(ModuleId, UndoClass)>,
+    pub repaint_after_ms: Option<u64>,
+}
+
+pub struct Runtime<Cx> {
+    modules: BTreeMap<ModuleId, Box<dyn Module<Cx>>>,
+    fetched: RefCell<BTreeMap<ModuleId, (InstanceEpoch, HashSet<NodeId>)>>,
+    queue: IntentQueue,
+    last_frame: Frame,
+    /// Application-selected modules for the presenting host.
+    pub visible: BTreeSet<ModuleId>,
+}
+
+impl<Cx> Default for Runtime<Cx> {
+    fn default() -> Self {
+        Self {
+            modules: BTreeMap::new(),
+            fetched: RefCell::default(),
+            queue: IntentQueue::new(),
+            last_frame: Frame::default(),
+            visible: BTreeSet::new(),
+        }
+    }
+}
+
+impl<Cx> Runtime<Cx> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A replacement using the same id must supply a new instance epoch.
+    pub fn register(&mut self, module: Box<dyn Module<Cx>>) -> Option<Box<dyn Module<Cx>>> {
+        self.fetched.get_mut().remove(module.id());
+        self.modules.insert(module.id().clone(), module)
+    }
+
+    /// The main host uses instance zero. Other producers can bind their own host instance.
+    pub fn post(&self) -> IntentSink {
+        self.queue.sink(HostInstance::default())
+    }
+
+    /// Include valid descriptions from every registered module, including hidden modules.
+    pub fn describe_all(&self, cx: &Cx) -> Frame {
+        self.describe(cx, |_| true, &mut Vec::new())
+    }
+
+    pub fn last_frame(&self) -> &Frame {
+        &self.last_frame
+    }
+
+    /// Describe only the requested registrations, e.g. hidden modules missing from a host snapshot.
+    pub fn describe_matching(&self, cx: &Cx, include: impl Fn(&ModuleId) -> bool) -> Frame {
+        self.describe(cx, include, &mut Vec::new())
+    }
+
+    fn describe(&self, cx: &Cx, include: impl Fn(&ModuleId) -> bool, invalid: &mut Vec<(ModuleId, Vec<ValidationError>)>) -> Frame {
+        let mut frame = Frame::default();
+        for (id, module) in &self.modules {
+            if !include(id) {
+                continue;
+            }
+            let root = module.describe(cx);
+            match description_ids(id, &root) {
+                Ok(_) => {
+                    frame.modules.push(Described { module: id.clone(), role: module.role(), instance: module.instance(), root });
+                }
+                Err(errors) => {
+                    invalid.push((id.clone(), errors));
+                }
+            }
+        }
+        frame
+    }
+
+    pub fn fill(&self, cx: &Cx, module: &ModuleId, key: &str) -> Option<Node> {
+        let provider = self.modules.get(module)?;
+        let epoch = provider.instance();
+        let subtree = provider.fill(cx, key)?;
+        self.remember(module, epoch, validate_tree(&subtree, Some(module)).ok()?);
+        Some(subtree)
+    }
+
+    /// Request rows that fit the collection snapshot the host will update.
+    pub fn rows(&self, cx: &Cx, node: &Node, start: u32, len: u32) -> Option<RowWindow> {
+        let NodeKind::Collection(collection) = &node.kind else { return None };
+        let module = self.modules.get(node.id.first_segment())?;
+        let epoch = module.instance();
+        let window = module.rows(cx, &node.id, start, len)?;
+        self.remember(module.id(), epoch, validate_window(&node.id, collection.total_rows, &window, module.id()).ok()?);
+        Some(window)
+    }
+
+    fn remember(&self, module: &ModuleId, epoch: InstanceEpoch, ids: HashSet<&NodeId>) {
+        let mut fetched = self.fetched.borrow_mut();
+        let (stored_epoch, stored_ids) = fetched.entry(module.clone()).or_insert_with(|| (epoch.clone(), HashSet::new()));
+        if *stored_epoch != epoch {
+            *stored_epoch = epoch;
+            stored_ids.clear();
+        }
+        stored_ids.extend(ids.into_iter().cloned());
+    }
+
+    pub fn frame(&mut self, cx: &mut Cx, host: &mut dyn Host) -> FrameReport {
+        let mut report = FrameReport::default();
+        let sink = self.post();
+        self.last_frame = self.describe(cx, |id| self.visible.contains(id), &mut report.invalid);
+        host.present(&self.last_frame, &sink);
+
+        let mut effects = Vec::new();
+        let mut batch = self.queue.drain().into_iter().peekable();
+        let mut targets = BTreeMap::new();
+        while let Some(post) = batch.next() {
+            let intent = post.intent;
+            let Some(module) = self.modules.get_mut(intent.node.first_segment()) else {
+                report.outcomes.insert(post.sequence, IntentOutcome::Unroutable);
+                report.unroutable.push(intent);
+                continue;
+            };
+            if intent.instance != module.instance() {
+                report.outcomes.insert(post.sequence, IntentOutcome::Stale);
+                report.stale.push(intent);
+                continue;
+            }
+            let id = module.id();
+            let fetched = self.fetched.get_mut().get(id).is_some_and(|(epoch, ids)| epoch == &intent.instance && ids.contains(&intent.node));
+            if !fetched {
+                let nodes = targets.entry(id.clone()).or_insert_with(|| {
+                    if report.handled == 0 && self.visible.contains(id) {
+                        self.last_frame.modules.iter().find(|m| &m.module == id).map(|m| node_ids(&m.root))
+                    } else {
+                        let root = module.describe(cx);
+                        (&root.id == id.as_node_id() && validate_tree(&root, Some(id)).is_ok()).then(|| node_ids(&root))
+                    }
+                });
+                let Some(nodes) = nodes else {
+                    report.outcomes.insert(post.sequence, IntentOutcome::Invalid);
+                    continue;
+                };
+                if !nodes.contains(&intent.node) {
+                    report.outcomes.insert(post.sequence, IntentOutcome::Unroutable);
+                    report.unroutable.push(intent);
+                    continue;
+                }
+            }
+            if live_set(&intent)
+                && batch
+                    .peek()
+                    .is_some_and(|next| live_set(&next.intent) && next.intent.node == intent.node && next.intent.instance == intent.instance)
+            {
+                report.outcomes.insert(post.sequence, IntentOutcome::Handled(Vec::new()));
+                continue;
+            }
+            let epoch = intent.instance.clone();
+            let outcome = module.handle(cx, intent);
+            // A handler can change any module's description through the shared context.
+            targets.clear();
+            let id = module.id();
+            if module.instance() != epoch {
+                self.fetched.get_mut().remove(id);
+            }
+            report.handled += 1;
+            report.undo.push((id.clone(), outcome.undo));
+            for effect in &outcome.effects {
+                if let Effect::WakeAfter { ms } = effect {
+                    report.repaint_after_ms = Some(report.repaint_after_ms.map_or(*ms, |prior| prior.min(*ms)));
+                }
+                effects.push((id.clone(), effect.clone()));
+            }
+            report.outcomes.insert(post.sequence, IntentOutcome::Handled(outcome.effects));
+        }
+
+        if report.handled > 0 {
+            self.last_frame = self.describe(cx, |id| self.visible.contains(id), &mut report.invalid);
+            host.present(&self.last_frame, &sink);
+        }
+        host.apply_effects(&effects);
+        report
+    }
+}
+
+fn node_ids(root: &Node) -> BTreeSet<NodeId> {
+    let mut ids = BTreeSet::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        ids.insert(node.id.clone());
+        if let NodeKind::Collection(collection) = &node.kind {
+            ids.extend(collection.window.rows.iter().map(|row| row.id.clone()));
+        }
+        pending.extend(node.children());
+    }
+    ids
+}
+
+fn description_ids<'a>(id: &ModuleId, root: &'a Node) -> Result<HashSet<&'a NodeId>, Vec<ValidationError>> {
+    if &root.id != id.as_node_id() {
+        return Err(vec![ValidationError::InvalidModuleRoot { module: id.clone(), node: root.id.clone() }]);
+    }
+    validate_tree(root, Some(id))
+}
+
+fn live_set(intent: &Intent) -> bool {
+    intent.phase == Phase::Live && matches!(intent.act, Act::Set(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InstanceEpoch, Outcome, Role, TestHost, ValueData};
+
+    struct Probe(ModuleId);
+
+    impl Module<()> for Probe {
+        fn id(&self) -> &ModuleId {
+            &self.0
+        }
+        fn role(&self) -> Role {
+            Role::Inspector
+        }
+        fn instance(&self) -> InstanceEpoch {
+            InstanceEpoch { module: self.0.to_string(), instance: 1 }
+        }
+        fn describe(&self, _: &()) -> Node {
+            Node { id: self.0.as_node_id().clone(), kind: NodeKind::FocusScope { children: Vec::new() }, hints: Default::default() }
+        }
+        fn handle(&mut self, _: &mut (), _: Intent) -> Outcome {
+            Outcome { effects: vec![Effect::WakeAfter { ms: 10 }], ..Default::default() }
+        }
+    }
+
+    #[test]
+    fn frame_reports_coalesced_and_dispatched_posts_by_sequence() {
+        let module = Probe(ModuleId::new("probe").unwrap());
+        let preview =
+            Intent { node: module.id().as_node_id().clone(), instance: module.instance(), act: Act::Set(ValueData::Integer(1)), phase: Phase::Live };
+        let mut rt = Runtime::new();
+        rt.visible.insert(module.id().clone());
+        rt.register(Box::new(module));
+        let first = rt.post().post_tracked(preview.clone()).unwrap();
+        let second = rt.post().for_host(HostInstance(1)).post_tracked(preview).unwrap();
+        let report = rt.frame(&mut (), &mut TestHost::default());
+        assert_eq!(report.handled, 1);
+        assert_eq!(
+            report.outcomes,
+            BTreeMap::from([(first, IntentOutcome::Handled(vec![])), (second, IntentOutcome::Handled(vec![Effect::WakeAfter { ms: 10 }]))])
+        );
+    }
+}

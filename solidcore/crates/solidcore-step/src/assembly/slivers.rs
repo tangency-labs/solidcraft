@@ -258,7 +258,25 @@ impl Assembly<'_> {
         copy.drop_faces(&HashSet::from([fi]), &mut [])?;
         let uses_kept = |f: &super::FaceB| f.loops.iter().any(|l| matches!(l, Bound::Edges(es) if es.iter().any(|u| u.0 == kept)));
         let Some(last) = copy.faces.iter().rposition(uses_kept) else { return Ok(None) };
-        for f in 0..=last {
+        let kept_verts = copy.edges.get(kept as usize).map(|e| e.vertices);
+        let relevant: Vec<usize> = (0..=last)
+            .filter(|&idx| {
+                copy.faces.get(idx).is_some_and(|f| {
+                    f.loops.iter().any(|l| match l {
+                        Bound::Edges(es) => es.iter().any(|&(e, _)| {
+                            e == kept
+                                || kept_verts.is_some_and(|[va, vb]| {
+                                    copy.edges.get(e as usize).is_some_and(|ed| {
+                                        ed.vertices[0] == va || ed.vertices[0] == vb || ed.vertices[1] == va || ed.vertices[1] == vb
+                                    })
+                                })
+                        }),
+                        Bound::Vertex(v) => kept_verts.is_some_and(|[va, vb]| *v == va || *v == vb),
+                    })
+                })
+            })
+            .collect();
+        for f in relevant {
             if copy.face_pcurves(f).is_err() {
                 return Ok(None);
             }

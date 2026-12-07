@@ -1157,38 +1157,51 @@ pub fn design_stamp_facts_file(path: &str) -> Result<DesignStampFacts> {
     design_stamp_facts(&bytes)
 }
 
+fn hash_container_content<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(b"container\0");
+    hash.update(provenance::sha256(document));
+    let mut names: Vec<(String, usize)> = reader.indexed_part_names().into_iter().filter(|(name, _)| provenance::is_authoritative(name)).collect();
+    names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name, index) in names {
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(provenance::sha256(&reader.limited_part_at(index, part_limit(&name))?));
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn hash_plain_json_content(bytes: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    // Plain designs have no cache entries. Ignore layout of JSON text and object order.
+    let doc: Value = serde_json::from_slice(bytes).map_err(invalid)?;
+    if !doc.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_doc::format::version_of(f).is_some()) {
+        return Err(invalid("this JSON is not a SolidCraft design"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"json\0");
+    hash.update(serde_json::to_vec(&doc).map_err(invalid)?);
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 /// Fingerprint the authored design. A container contributes its document and every other
 /// authoritative part, by name and uncompressed content. Model/display caches, signatures,
 /// container packaging metadata, compression and entry order do not contribute.
 pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
-    use sha2::{Digest, Sha256};
-
     crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
-    let mut hash = Sha256::new();
     if is_design_container(bytes) {
         let mut reader = PackageReader::new(Cursor::new(bytes))?;
         if drawing::container_kind(&mut reader)? == FileKind::Drawing {
             return Err(invalid("this file is a SolidCraft drawing, not a design"));
         }
-        hash.update(b"container\0");
-        hash.update(provenance::sha256(&reader.document(max_design())?));
-        let mut names = reader.part_names();
-        names.sort_unstable();
-        for name in names.into_iter().filter(|name| provenance::is_authoritative(name)) {
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-            hash.update(provenance::sha256(&reader.limited_part(&name, part_limit(&name))?));
-        }
+        let document = reader.document(max_design())?;
+        hash_container_content(&mut reader, &document)
     } else {
-        // Plain designs have no cache entries. Ignore layout of JSON text and object order.
-        let doc: Value = serde_json::from_slice(bytes).map_err(invalid)?;
-        if !doc.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_doc::format::version_of(f).is_some()) {
-            return Err(invalid("this JSON is not a SolidCraft design"));
-        }
-        hash.update(b"json\0");
-        hash.update(serde_json::to_vec(&doc).map_err(invalid)?);
+        hash_plain_json_content(bytes)
     }
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 #[derive(serde::Deserialize)]
@@ -1233,6 +1246,45 @@ pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
         serde_json::from_slice(bytes).map_err(invalid)?
     };
     links.paths()
+}
+
+/// Inspect a design's component link paths and authored content SHA-256 fingerprint in a single
+/// pass over its bytes.
+///
+/// For `.sc` containers this opens the ZIP archive once and decompresses `document.json` once,
+/// computing both [`read_design_link_paths_bytes`] and [`design_content_sha256`] from the same
+/// buffer while preserving each function's independent success/error semantics.
+pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<String>>, Result<String>) {
+    if let Err(e) = crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64) {
+        let msg = e.to_string();
+        return (Err(invalid(&msg)), Err(invalid(msg)));
+    }
+    if is_design_container(bytes) {
+        let mut reader = match PackageReader::new(Cursor::new(bytes)) {
+            Ok(reader) => reader,
+            Err(e) => {
+                let msg = e.to_string();
+                return (Err(IoError::Invalid(msg)), Err(e));
+            }
+        };
+        let document = reader.document(max_design()).map_err(IoError::from);
+        let link_paths = match &document {
+            Ok(doc) => serde_json::from_slice::<ComponentLinks>(doc).map_err(invalid).and_then(ComponentLinks::paths),
+            Err(e) => Err(IoError::Invalid(e.to_string())),
+        };
+        let content_sha256 = (|| -> Result<String> {
+            if drawing::container_kind(&mut reader)? == FileKind::Drawing {
+                return Err(invalid("this file is a SolidCraft drawing, not a design"));
+            }
+            let doc = document?;
+            hash_container_content(&mut reader, &doc)
+        })();
+        (link_paths, content_sha256)
+    } else {
+        let link_paths = serde_json::from_slice::<ComponentLinks>(bytes).map_err(invalid).and_then(ComponentLinks::paths);
+        let content_sha256 = hash_plain_json_content(bytes);
+        (link_paths, content_sha256)
+    }
 }
 
 /// Read a dependency's component links without buffering its document or reading its other
@@ -6712,5 +6764,59 @@ mod tests {
         let modified = writer.finish().unwrap().into_inner();
         let restored = crate::read_design(&modified).unwrap();
         assert_eq!(restored.to_json(), doc.to_json());
+    }
+
+    #[test]
+    fn inspect_design_links_and_content_sha256_matches_separate_calls() {
+        // 1. Packaged `.sc` container with component links and authoritative STEP + mesh blobs.
+        let mut doc = document();
+        doc.links.insert(1, solidcraft_doc::DesignLink { path: "parts/bracket.sc".into(), ..Default::default() });
+        doc.links.insert(2, solidcraft_doc::DesignLink { path: "parts/bolt.sc".into(), ..Default::default() });
+        let container = write_design_container(&doc).unwrap();
+        let (links_single, sha_single) = inspect_design_links_and_content_sha256(&container);
+        assert_eq!(links_single.unwrap(), read_design_link_paths_bytes(&container).unwrap());
+        assert_eq!(sha_single.unwrap(), design_content_sha256(&container).unwrap());
+
+        // 2. Plain JSON design with links.
+        let json_bytes = crate::write_design(&without_images(&doc)).unwrap();
+        let (links_single, sha_single) = inspect_design_links_and_content_sha256(&json_bytes);
+        assert_eq!(links_single.unwrap(), read_design_link_paths_bytes(&json_bytes).unwrap());
+        assert_eq!(sha_single.unwrap(), design_content_sha256(&json_bytes).unwrap());
+
+        // 3. Drawing container: content_sha256 must return the drawing error just like design_content_sha256.
+        let mut ids = solidcraft_doc::ids::IdSource::seeded(27254);
+        let sheet = solidcraft_geom::drawing_sheet::Sheet::standard(
+            solidcraft_geom::drawing_sheet::PaperSize::A3,
+            solidcraft_geom::drawing_sheet::Orientation::Landscape,
+        );
+        let drawing = solidcraft_doc::drawing::Drawing::new(
+            "Sheet",
+            "en-GB",
+            "Sheet 1",
+            sheet,
+            Some(solidcraft_geom::drawing_sheet::DrawingBorderProfile::iso()),
+            &BTreeSet::new(),
+            &mut ids,
+        )
+        .unwrap();
+        let drawing_bytes = write_drawing_container(&drawing).unwrap();
+        let (links_single, sha_single) = inspect_design_links_and_content_sha256(&drawing_bytes);
+        assert_eq!(links_single.is_ok(), read_design_link_paths_bytes(&drawing_bytes).is_ok());
+        assert!(sha_single.is_err());
+        assert_eq!(sha_single.unwrap_err().to_string(), design_content_sha256(&drawing_bytes).unwrap_err().to_string());
+
+        // 4. Non-ZIP / non-JSON bytes (e.g. STEP payload) and corrupt ZIP bytes.
+        for non_design in [b"ISO-10303-21;\nHEADER;\nENDSEC;\nEND-ISO-10303-21;".as_slice(), b"PK\x03\x04truncated".as_slice()] {
+            let (links_single, sha_single) = inspect_design_links_and_content_sha256(non_design);
+            assert_eq!(links_single.is_ok(), read_design_link_paths_bytes(non_design).is_ok());
+            assert_eq!(sha_single.is_ok(), design_content_sha256(non_design).is_ok());
+        }
+
+        // 5. Legacy untagged format-1 plain JSON: link paths succeed while content_sha256 rejects missing format.
+        let untagged = br#"{"links":{"1":{"path":"sub.sc"}}}"#;
+        let (links_single, sha_single) = inspect_design_links_and_content_sha256(untagged);
+        assert_eq!(links_single.unwrap(), read_design_link_paths_bytes(untagged).unwrap());
+        assert!(sha_single.is_err());
+        assert!(design_content_sha256(untagged).is_err());
     }
 }
