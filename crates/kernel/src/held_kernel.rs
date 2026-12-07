@@ -205,6 +205,15 @@ pub(crate) fn holds_all(bodies: &[&crate::Body], what: &str) -> Option<crate::Re
     })
 }
 
+/// [`holds_all`] of one body, giving the body as the asked kernel holds it.
+#[cfg(feature = "solidcore")]
+pub(crate) fn holds<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Result<&'a dyn solidcraft_kernel_api::HeldBody>> {
+    match holds_all(&[body], what)? {
+        Ok(_) => body.held_body().map(Ok),
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// Counts one fallback to solidcore; the first of each kind is logged.
 #[cfg(feature = "solidcore")]
 fn fell_back(what: &str) {

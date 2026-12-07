@@ -715,23 +715,6 @@ mod tests {
         assert!(crate::decode_native_body(&bytes).is_err(), "without the probe kernel the cache misses");
     }
 
-    /// With another kernel registered, an operation it does not take falls back to solidcore
-    /// visibly: counted by what it was, and solidcore's operation on that kernel's body is
-    /// counted where it read the body's record. The probe gives no record, so such an operation
-    /// is refused, never run on an empty body. (A primitive it does not take: the router's
-    /// `modelling` tests.)
-    #[test]
-    fn an_operation_a_registered_kernel_does_not_take_falls_back_counted() {
-        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
-        let boxed = Body::held(std::sync::Arc::new(ProbeBox::new([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap()));
-        let chamfered = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || crate::chamfer(&boxed, &[Vec3::new(5.0, 0.0, 0.0)], 1.0));
-        assert!(chamfered.is_err(), "solidcore cannot chamfer a body whose kernel gives no record");
-        let fallbacks = crate::held_kernel::fallbacks();
-        let has = |text: &str| fallbacks.iter().any(|(what, n)| what.contains(text) && *n > 0);
-        assert!(has("chamfer: probe does not take it"), "{fallbacks:?}");
-        assert!(has("a solidcore operation on a body of probe"), "{fallbacks:?}");
-    }
-
     /// An operation routed to a kernel on a body that kernel does not hold (solidcore made it)
     /// runs on solidcore counted, never silently; a run that takes no fallback refuses it, and
     /// what the kernel does not take, naming the kernel.

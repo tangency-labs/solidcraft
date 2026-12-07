@@ -32,6 +32,9 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 pub mod build;
+/// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
+/// registered kernel first.
+pub use blend::{chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback};
 /// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
 /// kernel first.
 pub use build::{box_solid, cylinder, sphere, torus, wedge};
@@ -540,15 +543,7 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-pub use route::chamfer;
-pub use route::chamfer_carrying_face;
-pub use route::chamfer_sides;
-pub use route::chamfer_sides_carrying_face;
 pub use route::draft;
-pub use route::fillet;
-pub use route::fillet_each;
-pub use route::fillet_removing;
-pub use route::fillet_setback;
 #[cfg(any(test, feature = "backend-loopback"))]
 pub(crate) use route::held_kernel;
 pub use route::loft;

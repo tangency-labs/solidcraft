@@ -1,7 +1,7 @@
 //! The router's body-making operations ([`solidcraft_kernel_api::Modelling`]).
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec3};
-use solidcraft_kernel_api::{ChamferSide, ExtrudeSides, FilletTurn, Helix, Modelling, OpKind, RailFit, TrimKeep};
+use solidcraft_kernel_api::{ExtrudeSides, Helix, Modelling, OpKind, RailFit, TrimKeep};
 
 use crate::{PathSeg, PointPath, SplitTool, SweepControl};
 
@@ -70,7 +70,7 @@ pub(crate) fn held_one_named(
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
     };
-    Some(super::held_kernel::ask(what, |k| ask(k, held))?.and_then(|made| made_from(made, body)))
+    Some(super::held_kernel::ask(what, |k| ask(k, held))?.and_then(|made| crate::adopt::made_from(made, body)))
 }
 
 /// The pieces the registered kernel made of `body` (`what` naming the operation), each held by
@@ -97,8 +97,8 @@ pub(crate) fn held_pieces_named(
         Ok(made) => made,
         Err(e) => return Some(Err(e)),
     };
-    let pieces = pieces.into_iter().map(|m| made_from(m, body)).collect::<Result<Vec<_>>>();
-    Some(pieces.and_then(|p| Ok((p, rest.map(|m| made_from(m, body)).transpose()?))))
+    let pieces = pieces.into_iter().map(|m| crate::adopt::made_from(m, body)).collect::<Result<Vec<_>>>();
+    Some(pieces.and_then(|p| Ok((p, rest.map(|m| crate::adopt::made_from(m, body)).transpose()?))))
 }
 
 /// One body the registered kernel made of `bodies` (all held by it; `what` naming the
@@ -160,18 +160,7 @@ pub(crate) fn held_one_with<T>(
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
     };
-    Some(super::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|(made, extra)| made_from(made, body).map(|b| (b, extra))))
-}
-
-/// A body the registered kernel made from `body`, held, with its history renumbered and
-/// checked over `[body]`.
-fn made_from(made: std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, body: &Body) -> Result<Body> {
-    let result = Body::held(made);
-    match result.kernel_history(Some(&[body])) {
-        Some(Ok(history)) => result.with_history(history, &[body]),
-        Some(Err(e)) => Err(e),
-        None => Ok(result),
-    }
+    Some(super::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|(made, extra)| crate::adopt::made_from(made, body).map(|b| (b, extra))))
 }
 
 /// [`held_one`] for an operation that makes several bodies of one (a split): each held by the
@@ -188,7 +177,7 @@ fn held_parts(
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
     };
-    Some(super::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|made| made.into_iter().map(|m| made_from(m, body)).collect()))
+    Some(super::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|made| made.into_iter().map(|m| crate::adopt::made_from(m, body)).collect()))
 }
 
 /// `tool` as the kernel holding `held` names it ([`solidcraft_kernel_api::HeldSplitTool`]):
@@ -226,119 +215,6 @@ fn split_map(split: &Body) -> Result<Vec<usize>> {
             _ => Err(crate::KernelError::Failed("a held split gives a face that is not one face of the body".into())),
         })
         .collect()
-}
-
-/// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
-/// faces around the edges is refused with [`crate::KernelError::TooLarge`] ([`crate::fillet_max`]
-/// finds the largest that works).
-pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
-    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet(h, edges, radius, FilletTurn::Mitre)) {
-        return made;
-    }
-    #[cfg(feature = "backend-occt")]
-    if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Fillet, &[body], |k, f| match f {
-        [fb] => k.fillet(fb, edges, radius, FilletTurn::Mitre).map(Some),
-        _ => Err(solidcraft_kernel_api::BackendError::Invalid("a fillet takes one body".into())),
-    }) {
-        return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into())));
-    }
-    Solidcore.fillet(body, edges, radius, FilletTurn::Mitre)
-}
-
-/// [`fillet`], its rounds turning at side edges as `turn` says, with the picks whose edges are
-/// gone: where some rounds overflow their faces those are built first, and a picked edge one of
-/// them removes whole is not rounded; a single concave round running off the flat face it rolls
-/// on carries that face on.
-pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
-    if let Some(made) = held_one_with(body, OpKind::Fillet, |k, h| k.fillet_removing(h, edges, radius, turn)) {
-        return made;
-    }
-    #[cfg(feature = "backend-occt")]
-    {
-        let mut gone = Vec::new();
-        if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Fillet, &[body], |k, f| match f {
-            [fb] => k.fillet_removing(fb, edges, radius, turn).map(|(s, g)| {
-                gone = g;
-                Some(s)
-            }),
-            _ => Err(solidcraft_kernel_api::BackendError::Invalid("a fillet takes one body".into())),
-        }) {
-            return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into()))).map(|b| (b, gone));
-        }
-    }
-    Solidcore.fillet_removing(body, edges, radius, turn)
-}
-
-/// The fillet of each edge at its own radius (`radii` in `edges`' order), in one blend.
-pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
-    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_each(h, edges, radii, turn)) {
-        return made;
-    }
-    #[cfg(feature = "backend-occt")]
-    if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Fillet, &[body], |k, f| match f {
-        [fb] => k.fillet_each(fb, edges, radii, turn).map(Some),
-        _ => Err(solidcraft_kernel_api::BackendError::Invalid("a fillet takes one body".into())),
-    }) {
-        return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into())));
-    }
-    Solidcore.fillet_each(body, edges, radii, turn)
-}
-
-/// Constant-radius rounds set back from the corners at the vertices nearest each point by its
-/// distance, with a patch between the rounds there.
-pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
-    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_setback(h, edges, radius, setbacks)) {
-        return made;
-    }
-    Solidcore.fillet_setback(body, edges, radius, setbacks)
-}
-
-/// [`chamfer`], and where a single concave chamfer runs off the flat face it rolls on, that face
-/// carried on.
-pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
-    if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer_carrying_face(h, edges, distance)) {
-        return made;
-    }
-    #[cfg(feature = "backend-occt")]
-    if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Chamfer, &[body], |k, f| match f {
-        [fb] => k.chamfer_carrying_face(fb, edges, distance).map(Some),
-        _ => Err(solidcraft_kernel_api::BackendError::Invalid("a chamfer takes one body".into())),
-    }) {
-        return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the chamfer is empty".into())));
-    }
-    Solidcore.chamfer_carrying_face(body, edges, distance)
-}
-
-/// [`chamfer_sides`], carrying a flat face on as [`chamfer_carrying_face`].
-pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer_sides_carrying_face(h, edges, d1, side, flip)) {
-        return made;
-    }
-    Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip)
-}
-
-/// An equal chamfer of the edges nearest to the given points.
-pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
-    if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer(h, edges, distance)) {
-        return made;
-    }
-    #[cfg(feature = "backend-occt")]
-    if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Chamfer, &[body], |k, f| match f {
-        [fb] => k.chamfer(fb, edges, distance).map(Some),
-        _ => Err(solidcraft_kernel_api::BackendError::Invalid("it takes one body".into())),
-    }) {
-        return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
-    }
-    Solidcore.chamfer(body, edges, distance)
-}
-
-/// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
-/// (the one facing up most, the other with `flip`), the second side by distance or angle.
-pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer_sides(h, edges, d1, side, flip)) {
-        return made;
-    }
-    Solidcore.chamfer_sides(body, edges, d1, side, flip)
 }
 
 /// The body hollowed to `thickness`, open at the faces nearest `open`.
@@ -523,7 +399,7 @@ pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize)
         if let Some(made) = super::held_kernel::ask(OpKind::Split.name(), |k| {
             k.split_body_by_sheet_where_it_cuts(held, held_sheet(sheet, held)?, sheet.held_face_ids(&[face])?.first().copied()?)
         }) {
-            return made?.map(|parts| parts.into_iter().map(|m| made_from(m, body)).collect()).transpose();
+            return made?.map(|parts| parts.into_iter().map(|m| crate::adopt::made_from(m, body)).collect()).transpose();
         }
     }
     Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face)

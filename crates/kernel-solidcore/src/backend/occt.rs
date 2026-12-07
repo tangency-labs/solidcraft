@@ -496,6 +496,14 @@ impl Modelling for Occt {
 mod tests {
     use super::*;
 
+    /// `$op` in the router's order (crates/kernel's modelling.rs): Open CASCADE when chosen, else
+    /// solidcore's own.
+    macro_rules! routed {
+        ($op:ident, $($a:expr),* $(,)?) => {
+            crate::route::foreign::$op($($a),*).unwrap_or_else(|| crate::$op($($a),*))
+        };
+    }
+
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
     }
@@ -788,7 +796,7 @@ mod tests {
     fn chamfers_shells_and_thickened_sheets_match_solidcore() {
         let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         // One edge, 1 back: a prism of section 1/2 along it.
-        same_solid("a chamfered edge", 1000.0 - 5.0, || crate::route::chamfer(&cube()?, &[v(5.0, 0.0, 10.0)], 1.0));
+        same_solid("a chamfered edge", 1000.0 - 5.0, || routed!(chamfer, &cube()?, &[v(5.0, 0.0, 10.0)], 1.0));
         // Open at the top, walls 1 thick: the 8 x 8 x 9 hollow taken out.
         same_solid("a box shelled open at the top", 1000.0 - 576.0, || crate::route::shell(&cube()?, &[v(5.0, 5.0, 10.0)], 1.0));
         let square = Region2 { outer: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), holes: vec![] };
@@ -969,7 +977,7 @@ mod tests {
         let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         let removing = |edges: Vec<Vec3>, r: f64| {
             move || {
-                let (b, gone) = crate::route::fillet_removing(&cube()?, &edges, r, FilletTurn::Mitre)?;
+                let (b, gone) = routed!(fillet_removing, &cube()?, &edges, r, FilletTurn::Mitre)?;
                 assert!(gone.is_empty(), "no pick removed");
                 Ok(b)
             }
@@ -1005,7 +1013,7 @@ mod tests {
         let off = |r: f64| 10.0 * r * r * (1.0 - PI / 4.0);
         // Two edges apart (top front, bottom back), r 1 and r 2: each its own section along 10.
         same_solid("two edges apart, r 1 and r 2", 1000.0 - off(1.0) - off(2.0), || {
-            crate::route::fillet_each(&cube()?, &[v(5.0, 0.0, 10.0), v(5.0, 10.0, 0.0)], &[1.0, 2.0], FilletTurn::Mitre)
+            routed!(fillet_each, &cube()?, &[v(5.0, 0.0, 10.0), v(5.0, 10.0, 0.0)], &[1.0, 2.0], FilletTurn::Mitre)
         });
     }
 
@@ -1015,17 +1023,17 @@ mod tests {
         let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         let off = |r: f64| 10.0 * r * r * (1.0 - PI / 4.0);
         same_solid("one edge, turns automatic", 1000.0 - off(1.0), || {
-            crate::route::fillet_removing(&cube()?, &[v(5.0, 0.0, 10.0)], 1.0, FilletTurn::Auto).map(|(b, _)| b)
+            routed!(fillet_removing, &cube()?, &[v(5.0, 0.0, 10.0)], 1.0, FilletTurn::Auto).map(|(b, _)| b)
         });
         same_solid("two edges apart, turns automatic", 1000.0 - 2.0 * off(1.0), || {
-            crate::route::fillet_removing(&cube()?, &[v(5.0, 0.0, 10.0), v(5.0, 10.0, 0.0)], 1.0, FilletTurn::Auto).map(|(b, _)| b)
+            routed!(fillet_removing, &cube()?, &[v(5.0, 0.0, 10.0), v(5.0, 10.0, 0.0)], 1.0, FilletTurn::Auto).map(|(b, _)| b)
         });
         // Two top edges meeting at a corner: the automatic turn is solidcore's to choose.
         use crate::route::foreign::{Kernel, fell_back, set_kernel};
         let _chosen = crate::route::foreign::choosing();
         set_kernel(Kernel::Occt);
         let before = fell_back();
-        crate::route::fillet_removing(&cube().unwrap(), &[v(5.0, 0.0, 10.0), v(10.0, 5.0, 10.0)], 1.0, FilletTurn::Auto).unwrap();
+        routed!(fillet_removing, &cube().unwrap(), &[v(5.0, 0.0, 10.0), v(10.0, 5.0, 10.0)], 1.0, FilletTurn::Auto).unwrap();
         set_kernel(Kernel::Solidcore);
         assert!(fell_back() > before, "edges that meet run on solidcore");
     }
@@ -1034,8 +1042,8 @@ mod tests {
     fn the_chamfer_feature_s_chamfers_match_solidcore() {
         let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         // One edge, 1 back: a prism of section 1/2 along it; two edges apart, twice that.
-        same_solid("one edge", 995.0, || crate::route::chamfer_carrying_face(&cube()?, &[v(5.0, 0.0, 10.0)], 1.0));
-        same_solid("two edges apart", 990.0, || crate::route::chamfer_carrying_face(&cube()?, &[v(5.0, 0.0, 10.0), v(5.0, 10.0, 0.0)], 1.0));
+        same_solid("one edge", 995.0, || routed!(chamfer_carrying_face, &cube()?, &[v(5.0, 0.0, 10.0)], 1.0));
+        same_solid("two edges apart", 990.0, || routed!(chamfer_carrying_face, &cube()?, &[v(5.0, 0.0, 10.0), v(5.0, 10.0, 0.0)], 1.0));
     }
 
     #[test]
@@ -1045,9 +1053,9 @@ mod tests {
         let _chosen = crate::route::foreign::choosing();
         let edges = [v(5.0, 0.0, 10.0)];
         set_kernel(Kernel::Solidcore);
-        let ours = crate::route::fillet_removing(&cube(), &edges, 12.0, FilletTurn::Mitre).map(|(b, g)| (volume(&b), g.len()));
+        let ours = routed!(fillet_removing, &cube(), &edges, 12.0, FilletTurn::Mitre).map(|(b, g)| (volume(&b), g.len()));
         set_kernel(Kernel::Occt);
-        let theirs = crate::route::fillet_removing(&cube(), &edges, 12.0, FilletTurn::Mitre).map(|(b, g)| (volume(&b), g.len()));
+        let theirs = routed!(fillet_removing, &cube(), &edges, 12.0, FilletTurn::Mitre).map(|(b, g)| (volume(&b), g.len()));
         set_kernel(Kernel::Solidcore);
         match (ours, theirs) {
             (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),

@@ -1162,45 +1162,20 @@ mod tests {
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
-    /// With the loopback registered as the kernel the router asks first, a fillet, a chamfer and
-    /// a shell of a body it holds are made by it (solidcore's on its own form), held by it, and carry
-    /// the history solidcore gives the same operation, renumbered through its topology; no
-    /// record of the operand is made.
+    /// With the loopback registered as the kernel the router asks first, the rounds and chamfers
+    /// whose kernel the adapter still chooses mid-way (a varying radius, G2, two distances, a
+    /// radius per edge, a corner cut off) and a shell of a body it holds are made by it
+    /// (solidcore's on its own form), held by it, and carry the history solidcore gives the same
+    /// operation, renumbered through its topology; no record of the operand is made. (The
+    /// router's own fillets and chamfers: its `modelling` tests.)
     #[test]
     fn a_registered_kernel_rounds_chamfers_and_shells_the_bodies_it_holds() {
         let edge = [Vec3::new(5.0, 0.0, 0.0)];
         let solid = boxed();
-        let want_fillet = crate::fillet(&solid, &edge, 2.0).unwrap();
-        let want_chamfer = crate::chamfer(&solid, &edge, 2.0).unwrap();
         let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
-        let (rounded, chamfered) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            (crate::fillet(&held, &edge, 2.0).unwrap(), crate::chamfer(&held, &edge, 2.0).unwrap())
-        });
-        let turn = solidcraft_kernel_api::FilletTurn::Mitre;
-        let want_each = crate::fillet_each(&solid, &edge, &[1.5], turn).unwrap();
-        let want_removing = crate::fillet_removing(&solid, &edge, 2.0, turn).unwrap().0;
-        let side = solidcraft_kernel_api::ChamferSide::Distance(1.0);
-        let want_sides = crate::chamfer_sides(&solid, &edge, 2.0, side, false).unwrap();
         // Three rounds meeting at a corner, set back from it.
         let corner_edges = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 15.0)];
         let corner = [(Vec3::new(0.0, 0.0, 0.0), 3.0)];
-        let want_setback = crate::fillet_setback(&solid, &corner_edges, 2.0, &corner).unwrap();
-        let want_carrying = crate::chamfer_carrying_face(&solid, &edge, 2.0).unwrap();
-        let want_sides_carrying = crate::chamfer_sides_carrying_face(&solid, &edge, 2.0, side, false).unwrap();
-        let (setback, carrying, sides_carrying) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            (
-                crate::fillet_setback(&held, &corner_edges, 2.0, &corner).unwrap(),
-                crate::chamfer_carrying_face(&held, &edge, 2.0).unwrap(),
-                crate::chamfer_sides_carrying_face(&held, &edge, 2.0, side, false).unwrap(),
-            )
-        });
-        let (each, removing, sides) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            (
-                crate::fillet_each(&held, &edge, &[1.5], turn).unwrap(),
-                crate::fillet_removing(&held, &edge, 2.0, turn).unwrap().0,
-                crate::chamfer_sides(&held, &edge, 2.0, side, false).unwrap(),
-            )
-        });
         // A radius that varies along the edge, alone and as a chain; a tapered and a chord round.
         let law = crate::RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], radii: vec![1.0, 2.5] };
         let start = Vec3::new(0.0, 0.0, 0.0);
@@ -1238,15 +1213,7 @@ mod tests {
         let want_shell = crate::shell(&solid, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap();
         let shelled = crate::held_kernel::with(Arc::new(LoopbackKernel), || crate::shell(&held, &[Vec3::new(5.0, 10.0, 30.0)], 1.0).unwrap());
         for (what, got, want) in [
-            ("fillet", &rounded, &want_fillet),
-            ("chamfer", &chamfered, &want_chamfer),
             ("shell", &shelled, &want_shell),
-            ("fillet_each", &each, &want_each),
-            ("fillet_removing", &removing, &want_removing),
-            ("chamfer_sides", &sides, &want_sides),
-            ("fillet_setback", &setback, &want_setback),
-            ("chamfer_carrying_face", &carrying, &want_carrying),
-            ("chamfer_sides_carrying_face", &sides_carrying, &want_sides_carrying),
             ("fillet_variable", &variable, &want_variable),
             ("fillet_variable_chain", &chain, &want_chain),
             ("fillet_tapered", &tapered.0, &want_tapered.0),

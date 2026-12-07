@@ -134,6 +134,67 @@ pub fn primitive(p: &solidcraft_kernel_api::Primitive) -> Option<Result<Body>> {
     }
 }
 
+/// `op` on `body` made by Open CASCADE (`run`), the body taken there as its record and the result
+/// brought back: `None` when it stays on solidcore (another kernel chosen, or a body Open CASCADE
+/// doesn't take, logged). An empty result is an error.
+fn on_one(
+    op: OpKind,
+    body: &Body,
+    run: impl FnOnce(
+        &crate::backend::Occt,
+        &<crate::backend::Occt as Backend>::Form,
+    ) -> std::result::Result<<crate::backend::Occt as Backend>::Form, BackendError>,
+) -> Option<Result<Body>> {
+    let made = self::run(&crate::backend::Occt, op, &[body], |k, f| match f {
+        [fb] => run(k, fb).map(Some),
+        _ => Err(BackendError::Invalid(format!("{} takes one body", op.name()))),
+    })?;
+    Some(made.and_then(|b| b.ok_or_else(|| KernelError::Failed(format!("the {} is empty", op.name())))))
+}
+
+/// A fillet of `body`'s `edges` made by Open CASCADE ([`on_one`]).
+pub fn fillet(body: &Body, edges: &[solidcore_record::Vec3], radius: f64) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    on_one(OpKind::Fillet, body, |k, f| k.fillet(f, edges, radius, solidcraft_kernel_api::FilletTurn::Mitre))
+}
+
+/// A fillet of `body`'s `edges` made by Open CASCADE, with the picks whose edges are gone
+/// ([`on_one`]).
+pub fn fillet_removing(
+    body: &Body,
+    edges: &[solidcore_record::Vec3],
+    radius: f64,
+    turn: solidcraft_kernel_api::FilletTurn,
+) -> Option<Result<(Body, Vec<solidcore_record::Vec3>)>> {
+    use solidcraft_kernel_api::Modelling;
+    let mut gone = Vec::new();
+    let made = on_one(OpKind::Fillet, body, |k, f| {
+        k.fillet_removing(f, edges, radius, turn).map(|(s, g)| {
+            gone = g;
+            s
+        })
+    })?;
+    Some(made.map(|b| (b, gone)))
+}
+
+/// A fillet of each of `body`'s `edges` at its own radius made by Open CASCADE ([`on_one`]).
+pub fn fillet_each(body: &Body, edges: &[solidcore_record::Vec3], radii: &[f64], turn: solidcraft_kernel_api::FilletTurn) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    on_one(OpKind::Fillet, body, |k, f| k.fillet_each(f, edges, radii, turn))
+}
+
+/// A chamfer of `body`'s `edges` carrying a flat face on, made by Open CASCADE ([`on_one`]).
+pub fn chamfer_carrying_face(body: &Body, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    on_one(OpKind::Chamfer, body, |k, f| k.chamfer_carrying_face(f, edges, distance))
+}
+
+/// An equal chamfer of `body`'s `edges` made by Open CASCADE ([`on_one`]).
+pub fn chamfer(body: &Body, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    on_one(OpKind::Chamfer, body, |k, f| k.chamfer(f, edges, distance))
+}
+
 /// The boolean of `a` and `b` made by Open CASCADE, the operands taken there as their records
 /// and the result brought back: `None` when it stays on solidcore (another kernel chosen, or an
 /// operand Open CASCADE doesn't take, logged).

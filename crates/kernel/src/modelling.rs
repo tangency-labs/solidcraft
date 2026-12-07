@@ -6,10 +6,14 @@
 //! The primitives: [`box_solid`], [`cylinder`], [`sphere`], [`torus`], [`wedge`]. Extrusions:
 //! [`extrude`], [`extrude_whole_sides`], [`extrude_planar_regions`], [`extrude_tapered`],
 //! [`extrude_tapered_between`]. Revolutions: [`revolve`], [`revolve_whole`],
-//! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`].
+//! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`]. Fillets and chamfers:
+//! [`fillet`], [`fillet_removing`], [`fillet_each`], [`fillet_setback`], [`chamfer`],
+//! [`chamfer_sides`], [`chamfer_carrying_face`], [`chamfer_sides_carrying_face`].
 
 use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{Axis2, BoolOp, DraftCorner, ExtrudeSides, Modelling, OpKind, Primitive, RevolveSides, Taper};
+use solidcraft_kernel_api::{
+    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Modelling, OpKind, Primitive, RevolveSides, Taper,
+};
 
 use crate::{Body, Result, Which, which};
 use solidcraft_kernel_solidcore::adopt;
@@ -250,6 +254,167 @@ fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> 
     }
     let made = crate::held_kernel::ask(what, |k| k.boolean(a.held_body()?, b.held_body()?, op))?;
     Some(made.and_then(|made| adopt::boolean(a, b, op, made)))
+}
+
+/// `op` on `body` made by the registered kernel the route asks first for it, when that kernel
+/// holds the body, and adopted (`adopt::made_from`), with what the operation also gives back
+/// (`T`: the picks a fillet left out, say). `None` when no kernel is asked, it does not hold the
+/// body (counted), or it does not take the operation: solidcore runs it then.
+#[allow(clippy::type_complexity)]
+fn held_one<T>(
+    body: &Body,
+    op: OpKind,
+    ask: impl FnOnce(
+        &dyn HeldKernel,
+        &dyn HeldBody,
+    ) -> Option<std::result::Result<(std::sync::Arc<dyn HeldBody>, T), solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<(Body, T)>> {
+    let held = match crate::held_kernel::holds(body, op.name())? {
+        Ok(held) => held,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|(made, extra)| adopt::made_from(made, body).map(|b| (b, extra))))
+}
+
+/// [`held_one`] for an operation that gives back the body alone.
+fn held_body(
+    body: &Body,
+    op: OpKind,
+    ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<Body>> {
+    held_one(body, op, |k, h| ask(k, h).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
+}
+
+/// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
+/// faces around the edges is refused with [`crate::KernelError::TooLarge`] ([`crate::fillet_max`]
+/// finds the largest that works).
+///
+/// # Errors
+/// The kernel's refusal (a radius too large, an edge it cannot round).
+pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet(h, edges, radius, FilletTurn::Mitre)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::fillet(body, edges, radius) {
+        return made;
+    }
+    match which(OpKind::Fillet) {
+        Which::Solidcore => Solidcore.fillet(body, edges, radius, FilletTurn::Mitre),
+    }
+}
+
+/// [`fillet`], its rounds turning at side edges as `turn` says, with the picks whose edges are
+/// gone: where some rounds overflow their faces those are built first, and a picked edge one of
+/// them removes whole is not rounded; a single concave round running off the flat face it rolls
+/// on carries that face on.
+///
+/// # Errors
+/// As [`fillet`].
+pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_removing(h, edges, radius, turn)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::fillet_removing(body, edges, radius, turn) {
+        return made;
+    }
+    match which(OpKind::Fillet) {
+        Which::Solidcore => Solidcore.fillet_removing(body, edges, radius, turn),
+    }
+}
+
+/// The fillet of each edge at its own radius (`radii` in `edges`' order), in one blend.
+///
+/// # Errors
+/// As [`fillet`].
+pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet_each(h, edges, radii, turn)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::fillet_each(body, edges, radii, turn) {
+        return made;
+    }
+    match which(OpKind::Fillet) {
+        Which::Solidcore => Solidcore.fillet_each(body, edges, radii, turn),
+    }
+}
+
+/// Constant-radius rounds set back from the corners at the vertices nearest each point by its
+/// distance, with a patch between the rounds there.
+///
+/// # Errors
+/// As [`fillet`].
+pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet_setback(h, edges, radius, setbacks)) {
+        return made;
+    }
+    match which(OpKind::Fillet) {
+        Which::Solidcore => Solidcore.fillet_setback(body, edges, radius, setbacks),
+    }
+}
+
+/// [`chamfer`], and where a single concave chamfer runs off the flat face it rolls on, that face
+/// carried on.
+///
+/// # Errors
+/// As [`chamfer`].
+pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_carrying_face(h, edges, distance)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::chamfer_carrying_face(body, edges, distance) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => Solidcore.chamfer_carrying_face(body, edges, distance),
+    }
+}
+
+/// [`chamfer_sides`], carrying a flat face on as [`chamfer_carrying_face`].
+///
+/// # Errors
+/// As [`chamfer`].
+pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides_carrying_face(h, edges, d1, side, flip)) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip),
+    }
+}
+
+/// An equal chamfer of the edges nearest to the given points.
+///
+/// # Errors
+/// The kernel's refusal (a distance too large, an edge it cannot cut).
+pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer(h, edges, distance)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::chamfer(body, edges, distance) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => Solidcore.chamfer(body, edges, distance),
+    }
+}
+
+/// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
+/// (the one facing up most, the other with `flip`), the second side by distance or angle.
+///
+/// # Errors
+/// As [`chamfer`].
+pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides(h, edges, d1, side, flip)) {
+        return made;
+    }
+    match which(OpKind::Chamfer) {
+        Which::Solidcore => Solidcore.chamfer_sides(body, edges, d1, side, flip),
+    }
 }
 
 #[cfg(test)]
@@ -568,5 +733,91 @@ mod tests {
         }
         assert!(want[0].face_sources().is_some_and(|s| s.iter().any(Option::is_some)), "the join keeps the boxes' roles");
         assert!(want[2].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "the body cut by a tool apart keeps its own");
+    }
+
+    /// With no kernel registered, every routed fillet and chamfer is solidcore's own: the same
+    /// record (and, for [`fillet_removing`], the same picks left out).
+    #[test]
+    fn routed_fillets_and_chamfers_are_solidcores() {
+        let sc = Solidcore;
+        let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let edges = [Vec3::new(30.0, 40.0, 20.0), Vec3::new(60.0, 20.0, 20.0), Vec3::new(60.0, 40.0, 10.0)];
+        let (routed, gone) = fillet_removing(&b, &edges, 3.0, FilletTurn::Mitre).unwrap();
+        let (direct, gone_direct) = sc.fillet_removing(&b, &edges, 3.0, FilletTurn::Mitre).unwrap();
+        assert_eq!((routed.record(), gone), (direct.record(), gone_direct));
+        assert_eq!(fillet(&b, &edges[..1], 3.0).unwrap().record(), sc.fillet(&b, &edges[..1], 3.0, FilletTurn::Mitre).unwrap().record());
+        let radii = [2.0, 3.0, 4.0];
+        assert_eq!(
+            fillet_each(&b, &edges, &radii, FilletTurn::Mitre).unwrap().record(),
+            sc.fillet_each(&b, &edges, &radii, FilletTurn::Mitre).unwrap().record()
+        );
+        let corner = [(Vec3::new(60.0, 40.0, 20.0), 8.0)];
+        assert_eq!(fillet_setback(&b, &edges, 5.0, &corner).unwrap().record(), sc.fillet_setback(&b, &edges, 5.0, &corner).unwrap().record());
+        assert_eq!(chamfer(&b, &edges[..1], 2.0).unwrap().record(), sc.chamfer(&b, &edges[..1], 2.0).unwrap().record());
+        assert_eq!(chamfer_carrying_face(&b, &edges[..1], 2.0).unwrap().record(), sc.chamfer_carrying_face(&b, &edges[..1], 2.0).unwrap().record());
+        let side = ChamferSide::Distance(3.0);
+        assert_eq!(
+            chamfer_sides(&b, &edges[..1], 2.0, side, true).unwrap().record(),
+            sc.chamfer_sides(&b, &edges[..1], 2.0, side, true).unwrap().record()
+        );
+        assert_eq!(
+            chamfer_sides_carrying_face(&b, &edges[..1], 2.0, side, true).unwrap().record(),
+            sc.chamfer_sides_carrying_face(&b, &edges[..1], 2.0, side, true).unwrap().record()
+        );
+    }
+
+    /// With another kernel registered, an operation it does not take falls back to solidcore
+    /// visibly: counted by what it was, and solidcore's operation on that kernel's body is
+    /// counted where it read the body's record. The probe gives no record, so such an operation
+    /// is refused, never run on an empty body.
+    #[test]
+    fn an_operation_a_registered_kernel_does_not_take_falls_back_counted() {
+        use solidcraft_kernel_probe::ProbeKernel;
+        let probe = || std::sync::Arc::new(ProbeKernel);
+        let boxed = crate::held_kernel::with(probe(), || box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap());
+        let chamfered = crate::held_kernel::with(probe(), || chamfer(&boxed, &[Vec3::new(5.0, 0.0, 0.0)], 1.0));
+        assert!(chamfered.is_err(), "solidcore cannot chamfer a body whose kernel gives no record");
+        let fallbacks = crate::held_kernel::fallbacks();
+        let has = |text: &str| fallbacks.iter().any(|(what, n)| what.contains(text) && *n > 0);
+        assert!(has("chamfer: probe does not take it"), "{fallbacks:?}");
+        assert!(has("a solidcore operation on a body of probe"), "{fallbacks:?}");
+    }
+
+    /// With the loopback registered as the kernel the router asks first, the fillets and chamfers
+    /// of a body it holds are made by it (solidcore's on its own form), held by it, and carry the
+    /// history solidcore gives the same operation, renumbered through its topology; no record of
+    /// the operand is made.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_rounds_and_chamfers_the_bodies_it_holds() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let edge = [Vec3::new(5.0, 0.0, 0.0)];
+        let solid = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = hold(solid.clone());
+        let turn = FilletTurn::Mitre;
+        let side = ChamferSide::Distance(1.0);
+        // Three rounds meeting at a corner, set back from it.
+        let corner_edges = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 15.0)];
+        let corner = [(Vec3::new(0.0, 0.0, 0.0), 3.0)];
+        let make = |b: &Body| {
+            [
+                ("fillet", fillet(b, &edge, 2.0).unwrap()),
+                ("chamfer", chamfer(b, &edge, 2.0).unwrap()),
+                ("fillet_each", fillet_each(b, &edge, &[1.5], turn).unwrap()),
+                ("fillet_removing", fillet_removing(b, &edge, 2.0, turn).unwrap().0),
+                ("chamfer_sides", chamfer_sides(b, &edge, 2.0, side, false).unwrap()),
+                ("fillet_setback", fillet_setback(b, &corner_edges, 2.0, &corner).unwrap()),
+                ("chamfer_carrying_face", chamfer_carrying_face(b, &edge, 2.0).unwrap()),
+                ("chamfer_sides_carrying_face", chamfer_sides_carrying_face(b, &edge, 2.0, side, false).unwrap()),
+            ]
+        };
+        let want = make(&solid);
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || make(&held));
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 }

@@ -22,6 +22,20 @@ pub fn made_from_nothing(made: Arc<dyn HeldBody>) -> Result<Body> {
     }
 }
 
+/// A body the registered kernel made from `body` (a fillet of it, say), held, with its history
+/// renumbered and checked over `[body]`.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
+    let result = Body::held(made);
+    match result.kernel_history(Some(&[body])) {
+        Some(Ok(history)) => result.with_history(history, &[body]),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    }
+}
+
 /// Several bodies the registered kernel made from no operands (the bodies of a revolution, one
 /// per region), each adopted as [`made_from_nothing`].
 ///
