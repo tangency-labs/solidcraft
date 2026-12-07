@@ -2738,8 +2738,10 @@ pub fn blend_with_turns(
 
 /// [`blend`] and [`blend_ordered`]: the edges and setback vertices picked natively or through
 /// `order`, blended with every pass turning and chamfers closing as `options` says (or per-edge
-/// `edge_turns` when non-empty). A blend of one size refused as too large names a size it was
-/// built at ([`sized_by_building`]), or none ([`Error::NoRoom`]) where no size tried builds.
+/// `edge_turns` when non-empty). A blend of one size refused as too large names the kernel's
+/// estimate of the largest that fits only where the blend builds at it, built once with the
+/// same `options` (its contract: the rigor the blend asked is built at); else it names none
+/// (size 0). [`with_estimated_sizes`] skips that build.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl(
     body: &Body,
@@ -2798,58 +2800,54 @@ fn blend_impl(
     let Some(asked) = asked.filter(|_| sized && !estimated_sizes()) else {
         return Err(refused());
     };
-    let builds = |size: f64, contract: Contract| -> Result<bool> {
-        // each on a copy: a blend that builds changes the body it is given
-        let (copy, mapped) = match order {
-            Some(o) => {
-                let (c, m) = body.copy_with_order(o)?;
-                (c, Some(m))
-            }
-            None => (body.copy()?, None),
-        };
-        let each = vec![size; sizes.len()];
-        match blend_impl_in(
-            &copy,
-            mapped.as_ref(),
-            kind,
-            edges,
-            &each,
-            edge_turns,
-            setbacks,
-            corners,
-            BlendOptions {
-                contract,
-                ..options
-            },
-            InTurn::No,
-        ) {
-            Ok(_) => Ok(true),
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-            Err(_) => Ok(false),
-        }
+    // The kernel's estimate, built once at the rigor of the blend asked (its contract): named
+    // where it builds, else no size at all. One blend more for a refusal, never a search.
+    if !(estimate.is_finite() && estimate > 0.0 && estimate < asked) {
+        return Err(refused());
+    }
+    // on a copy: a blend that builds changes the body it is given
+    let copied = match order {
+        Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
+        None => body.copy().map(|c| (c, None)),
     };
-    match sized_by_building(asked, estimate, builds) {
-        Ok(Some(size)) => Err(Error::TooLarge {
-            size,
+    let Ok((copy, mapped)) = copied else {
+        // a copy the kernel could not make: the refusal as the kernel gave it
+        return Err(refused());
+    };
+    let each = vec![estimate; sizes.len()];
+    match blend_impl_in(
+        &copy,
+        mapped.as_ref(),
+        kind,
+        edges,
+        &each,
+        edge_turns,
+        setbacks,
+        corners,
+        options,
+        InTurn::No,
+    ) {
+        Ok(_) => Err(Error::TooLarge {
+            size: estimate,
             kind: fit,
             at,
             face,
             why,
             builds: true,
         }),
-        // no size tried builds: the refusal names none rather than one not shown to build
-        Ok(None) => Err(Error::NoRoom),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        // a copy the kernel could not make: the refusal as the kernel gave it
-        Err(_) => Err(refused()),
+        // the estimate does not build: the refusal keeps where and why, and names no size
+        // (0) rather than one not shown to build
+        Err(_) => Err(Error::TooLarge {
+            size: 0.0,
+            kind: fit,
+            at,
+            face,
+            why,
+            builds: false,
+        }),
     }
 }
-
-/// The most blends [`sized_by_building`] tries cheaply ([`Contract::Closed`]) for a size a blend
-/// refused as too large builds at, before it builds the size it names once more under
-/// [`Contract::Proved`]: a refusal costs at most this many blends and one more, never a clock, so
-/// the size named is the same on every computer however busy it is.
-pub const SIZE_TRIES: usize = 6;
 
 thread_local! {
     /// [`with_estimated_sizes`] is running on this thread.
@@ -2864,8 +2862,8 @@ fn estimated_sizes() -> bool {
 /// `f`, with the blends it makes on this thread refused as too large naming the kernel's
 /// estimate of the largest size that fits ([`Error::TooLarge`] with `builds` false), as
 /// before any size is tried: for a caller that searches the sizes itself and reads the
-/// refusals only for where to look next, which would otherwise pay [`SIZE_TRIES`] blends more
-/// for each size it tries.
+/// refusals only for where to look next, which would otherwise pay a blend more for each size
+/// it tries.
 pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -2876,79 +2874,6 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(ESTIMATED_SIZES.with(|c| c.replace(true)));
     f()
-}
-
-/// A size below `asked` (a blend of that size refused as too large, the kernel estimating
-/// `estimate` the largest that fits) the blend builds at, as `builds(size, contract)` says,
-/// tried on at most [`SIZE_TRIES`] sizes under [`Contract::Closed`], the one named built again
-/// under [`Contract::Proved`]; `None` where none of them builds, or the one named fails proved.
-///
-/// The kernel's estimate is tried first: where it builds it is the size named, as the kernel
-/// gives it, the usual case, at two blends. Where it does not, the sizes go down by quarters from
-/// it until one builds, then bisect between that and the smallest size refused above it (each to
-/// three significant digits, rounded down), so the size named is the largest built, below the estimate: building is not
-/// monotone in the size (a round can build again past both its faces, cut as though the faces
-/// went on), so no size above a refused estimate is tried and the note says only that the blend
-/// builds at the size, not that it is the largest that does.
-///
-/// # Errors
-/// Those of `builds`.
-fn sized_by_building(
-    asked: f64,
-    estimate: f64,
-    mut builds: impl FnMut(f64, Contract) -> Result<bool>,
-) -> Result<Option<f64>> {
-    // the largest size of three significant digits at most `x`: n 10^e, divided where e < 0
-    // so 24.9 is the number written 24.9
-    let snap = |x: f64| {
-        let e = x.log10().floor() as i32 - 2;
-        let size = |n: f64| {
-            if e < 0 {
-                n / 10f64.powi(-e)
-            } else {
-                n * 10f64.powi(e)
-            }
-        };
-        let n = (x * 10f64.powi(-e)).floor();
-        if size(n + 1.0) <= x {
-            size(n + 1.0)
-        } else {
-            size(n)
-        }
-    };
-    let mut refused = asked;
-    let mut built: Option<f64> = None;
-    let mut tries = 0;
-    // the estimate as the kernel gives it: where it builds the size named is the kernel's own
-    if estimate.is_finite() && estimate > 0.0 && estimate < asked {
-        tries += 1;
-        if builds(estimate, Contract::Closed)? {
-            built = Some(estimate);
-        } else {
-            refused = estimate;
-        }
-    }
-    // a size the estimate gave stands: the note names a size that builds, not the largest
-    let searching = built.is_none();
-    while searching && tries < SIZE_TRIES {
-        let next = match built {
-            Some(b) => snap(b + (refused - b) / 2.0),
-            None => snap(refused / 4.0),
-        };
-        if !(next > built.unwrap_or(0.0) && next < refused && size_ok(next)) {
-            break;
-        }
-        tries += 1;
-        if builds(next, Contract::Closed)? {
-            built = Some(next);
-        } else {
-            refused = next;
-        }
-    }
-    match built {
-        Some(size) if builds(size, Contract::Proved)? => Ok(Some(size)),
-        _ => Ok(None),
-    }
 }
 
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or

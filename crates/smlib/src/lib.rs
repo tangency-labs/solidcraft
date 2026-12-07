@@ -79,9 +79,10 @@ pub enum Error {
     /// A blend larger than its faces allow, refused with a smaller size (solidcore-ops'
     /// `Error::TooLarge`): the size, what it sizes, a point at the middle of the edge it was found
     /// for, a point on the limiting face, and why there is no room, when the refusal names them.
-    /// `builds`: solidcore built the blend at `size` (a blend of one size: solidcore tries a few
-    /// below the size asked and builds the one it names again, proved); else `size` is
-    /// solidcore's estimate of the largest that fits, not shown to build.
+    /// `builds`: solidcore built the blend at `size` (a blend of one size: solidcore builds its
+    /// estimate once, at the blend's own rigor); else `size` is solidcore's estimate of the
+    /// largest that fits, not shown to build, or 0 where that estimate was built and refused
+    /// (no size named).
     TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason>, builds: bool },
     /// A corner's setback too short for its fill: solidcore's `BlendRefusal::SetbackTooShort`
     /// from the fill's test, the corner's fill not certified at the setback asked. `least` is
@@ -216,8 +217,10 @@ impl std::fmt::Display for Error {
                 }
                 if *builds {
                     write!(f, "; it builds at a {} of {size}", kind.word())
-                } else {
+                } else if *size > 0.0 {
                     write!(f, "; the largest {} that fits is {size}", kind.word())
+                } else {
+                    Ok(())
                 }
             }
             Error::SetbackTooShort { least, at, builds } => {

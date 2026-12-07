@@ -81,13 +81,14 @@ pub enum Error {
     /// A blend larger than its faces allow, refused with a smaller size: the size, what it
     /// sizes, a point at the middle of the edge it was found for, a point on the limiting face,
     /// and why there is no room, when the refusal names them. `builds` says whether the blend
-    /// was built at that size ([`crate::blend`]'s refusals of one size: a few blends tried below
-    /// the size asked, the one named built again under [`crate::Contract::Proved`]), or the size
-    /// is the kernel's estimate of the largest that fits, not shown to build (building is not
-    /// monotone in the size, so the estimate itself can be refused).
+    /// was built at that size ([`crate::blend`]'s refusals of one size build the kernel's
+    /// estimate once, with the blend's own contract, and name it only where it builds), or the
+    /// size is the kernel's estimate of the largest that fits, not shown to build (building is
+    /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {
         /// The size: one the blend built at (`builds`), else the kernel's estimate of the
-        /// largest that fits.
+        /// largest that fits; 0 where a blend of one size was built at that estimate and
+        /// refused, so no size is named.
         size: f64,
         /// What the size sizes.
         kind: FitKind,
@@ -1437,9 +1438,10 @@ impl std::fmt::Display for Error {
             } => {
                 write!(f, "too large: it builds at a {kind:?} of {size}")
             }
-            Error::TooLarge { size, kind, .. } => {
+            Error::TooLarge { size, kind, .. } if *size > 0.0 => {
                 write!(f, "too large: the largest {kind:?} that fits is {size}")
             }
+            Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,
                 "the blend could not be certified within its tolerance in the work allowed ({halvings} spans halved, {stations} stations)"

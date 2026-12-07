@@ -672,12 +672,15 @@ mod imp {
                     }
                     // A size solidcore built at is named as one it builds at; else its estimate of
                     // the largest that fits.
+                    // A size solidcore built at is named as one it builds at; else its estimate of
+                    // the largest that fits, or none where that estimate was built and refused (0).
                     let fits = match kind {
-                        solidcraft_smlib::FitKind::Scale => crate::blend::scale_fit_note(size),
-                        kind if builds => crate::blend::built_fit_note(kind.word(), size),
-                        kind => crate::blend::largest_fit_note(kind.word(), size),
+                        _ if !(size > 0.0) => String::new(),
+                        solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
+                        kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
+                        kind => format!("; {}", crate::blend::largest_fit_note(kind.word(), size)),
                     };
-                    KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}; {fits}"))
+                    KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow{beside}{fits}"))
                 }
                 SmError::Unported(why) => KernelError::Invalid(format!("not supported yet: {why}")),
                 // Not too large: a longer setback. Named as building only where solidcore's fill

@@ -10469,13 +10469,12 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
                 why,
                 builds,
             }) if reason.is_some() => {
-                // the kernel's 2.99 (the full round less its margin), built; with the setback
-                // 2.99 itself does not build at its corner, and the refusal names a smaller
-                // radius that does, below it
+                // the kernel's 2.99 (the full round less its margin), built at; with the
+                // setback 2.99 does not build at its corner, so no size is named (0)
                 if *case == "plate setback" {
-                    assert!(*builds && *size > 0.0 && *size < 2.99, "{case}: {r:?}");
+                    assert!(!*builds && *size == 0.0, "{case}: {r:?}");
                 } else {
-                    assert!((size - 2.99).abs() < 1e-9, "{case}: {r:?}");
+                    assert!(*builds && (size - 2.99).abs() < 1e-9, "{case}: {r:?}");
                 }
                 assert_eq!((kind, why), (&fit, &reason), "{case}: {r:?}");
             }
