@@ -375,17 +375,29 @@ fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
         &parts,
     );
     assert_eq!(both.len(), 2, "one weld on each side");
-    let want = (6.0 * 0.7 - segment(0.5) / 30.0) * 30.0;
-    for (body, (lo, hi)) in both.iter().zip([(0.0, 0.7), (-15.7, -15.0)]) {
+    // concave `h` 0.5: the toes 0.5 high, dipping to the 0.2 mark in the middle
+    let want = 6.0 * 0.5 * 30.0 - segment(0.3);
+    for (body, (lo, hi)) in both.iter().zip([(0.0, 0.5), (-15.5, -15.0)]) {
         let bb = body.exact_bounds().unwrap();
         assert!((bb.min.z - lo).abs() < 1e-6 && (bb.max.z - hi).abs() < 1e-6, "{bb:?}");
         assert!((volume(body) - want).abs() < 1e-6 * want, "concave: {} against {want}", volume(body));
     }
+    // `h` the face's highest point, `c` its bulge: sides 1 high, rising 1 more
+    let crowned = built(&saved("edge", &[("w", 6.0), ("h", 2.0), ("c", 1.0)], vec![("area", area())], |s| s.face = "convex".into()), &parts);
+    let want = 6.0 * 30.0 + segment(1.0);
+    assert!((volume(&crowned[0]) - want).abs() < 1e-6 * want, "convex h 2 c 1: {}", volume(&crowned[0]));
     let other = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.side = "other".into()), &parts);
     assert!(other.len() == 1 && other[0].exact_bounds().unwrap().max.z < -15.0 + 1e-6, "the other side only");
     let rounded = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.ends = "rounded".into()), &parts);
     let bb = rounded[0].exact_bounds().unwrap();
     assert!(bb.min.y > -1e-6 && bb.max.y < 30.0 + 1e-6 && volume(&rounded[0]) < segment(1.5), "rounded ends within the path: {bb:?}");
+    // a width narrower than the stack: the cap on the joint; wider: the stack
+    let narrow = built(&saved("edge", &[("w", 2.0)], vec![("area", area())], |_| ()), &parts);
+    let bb = narrow[0].exact_bounds().unwrap();
+    assert!((bb.min.x - 2.0).abs() < 1e-6 && (bb.max.x - 4.0).abs() < 1e-6, "w 2 on the joint: {bb:?}");
+    let wide = built(&saved("edge", &[("w", 10.0)], vec![("area", area())], |_| ()), &parts);
+    let bb = wide[0].exact_bounds().unwrap();
+    assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 6.0).abs() < 1e-6, "w 10 spans the stack: {bb:?}");
 }
 
 #[test]
