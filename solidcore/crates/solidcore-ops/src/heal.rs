@@ -252,7 +252,8 @@ fn count_grown_tolerances(
 /// tolerance-scale defects (module docs), or `None` (keep `body`) when nothing could be healed,
 /// when it passes the full check, or when the healed copy's check is not better (fewer failed
 /// tests, no kind failed more often); the report says which and why. `body` is checked only
-/// when the heal proved an edit. `body` is unchanged.
+/// when the heal made an edit, and before either proof (its copy's, the healed copy's): a body
+/// the check passes is given back without them. `body` is unchanged.
 ///
 /// # Errors
 /// [`Error::Argument`] for an `order` not of `body`; [`Error::Cancelled`] when the caller's
@@ -279,7 +280,7 @@ pub fn heal_tolerance_defects(
         why_not: None,
     };
     let made = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
-        let (mut a, mut expect_copy, copies, tolerances, proof) = {
+        let (mut a, expect_copy, copies, tolerances, proof) = {
             let g = body.lock();
             if order.faces.iter().any(|&f| g.face(f).is_err()) {
                 return Ok(Err(Error::Argument));
@@ -314,17 +315,7 @@ pub fn heal_tolerance_defects(
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Ok(Err(format!("the heal failed: {e}")))),
         };
-        // check-once: a heal that took nothing gives back no body (below), so neither the body
-        // nor the copy is proved out; the body's own proof, where it holds one, stands for its
-        // copy's (the same content). The proof runs on its own copy, so `a` is the same either way.
-        if nothing_healed(&healed) {
-            return Ok(Ok(Ok((a, healed, copies, tolerances))));
-        }
-        let expect = Expect::of_unless_held(k, &mut expect_copy, Some(&proof))?;
-        Ok(Ok(match finish(k, a, expect)? {
-            Ok(a) => Ok((a, healed, copies, tolerances)),
-            Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
-        }))
+        Ok(Ok(Ok((a, expect_copy, proof, healed, copies, tolerances))))
     });
     // An error from the run is an error only for a body the check fails: a body it passes needs
     // no heal, and is given back as it is.
@@ -341,7 +332,7 @@ pub fn heal_tolerance_defects(
             return Ok((None, report));
         }
     };
-    let (healed_brep, healed, copies, tolerances) = match made {
+    let (a, mut expect_copy, proof, healed, copies, tolerances) = match made {
         Ok(made) => made,
         Err(why) => {
             report.why_not = Some(why);
@@ -349,10 +340,38 @@ pub fn heal_tolerance_defects(
         }
     };
     summarise(&healed, &mut report);
+    // check-once: a heal that took nothing gives back no body, so nothing is checked or proved.
     if nothing_healed(&healed) {
         report.why_not = Some("nothing the heal takes could be proved".into());
         return Ok((None, report));
     }
+    // The body's check decides whether the healed copy is kept at all, so it runs before either
+    // proof: a body it passes is given back as it is, and neither the body's copy nor the healed
+    // copy is proved (check-once). The verdicts are those the old order reached: a passing body
+    // was never kept whatever the proofs said.
+    let before = body.check(CheckLevel::All)?;
+    report.before = Some(before.clone());
+    if before.is_valid() {
+        report.why_not = Some("the body passes the check".into());
+        return Ok((None, report));
+    }
+    // The body's own proof, where it holds one, stands for its copy's (the same content). The
+    // proof runs on its own copy, so `a` is the same either way.
+    let finished = run_on("heal_tolerance_defects", &[("brep", body)], |k| {
+        let expect = Expect::of_unless_held(k, &mut expect_copy, Some(&proof))?;
+        Ok(Ok(match finish(k, a, expect)? {
+            Ok(a) => Ok(a),
+            Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
+        }))
+    });
+    // the body fails the check, so an error from the proofs is the caller's
+    let healed_brep = match finished.and_then(|r| r)? {
+        Ok(a) => a,
+        Err(why) => {
+            report.why_not = Some(why);
+            return Ok((None, report));
+        }
+    };
     // Check tolerance growth after both `edit_brep` and `finish` (`give_missing_trims`).
     {
         let grew = count_grown_tolerances(&healed_brep, &tolerances, None);
@@ -360,13 +379,6 @@ pub fn heal_tolerance_defects(
             report.why_not = Some(format!("the heal would grow {grew} tolerances"));
             return Ok((None, report));
         }
-    }
-    // An edit was proved: the body's check decides whether the healed copy is better.
-    let before = body.check(CheckLevel::All)?;
-    report.before = Some(before.clone());
-    if before.is_valid() {
-        report.why_not = Some("the body passes the check".into());
-        return Ok((None, report));
     }
     let candidate = Body::new(healed_brep);
     let after = candidate.check(CheckLevel::All)?;
