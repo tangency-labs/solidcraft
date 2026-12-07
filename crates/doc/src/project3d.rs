@@ -644,8 +644,8 @@ mod tests {
     use solidcraft_kernel::api::record::brep::Curve;
 
     /// A piece the kernel refuses to take joints out of comes back as it was, not as an error:
-    /// an unclamped spline, a rational one and a line. A clamped spline of two spans of one
-    /// polynomial loses the joint.
+    /// an unclamped spline and a line. A clamped spline of two spans of one polynomial loses the
+    /// joint, and so does the same curve as a rational spline (every weight one).
     #[test]
     fn a_piece_the_kernel_refuses_is_kept_as_it_is() {
         let third = 1.0 / 3.0;
@@ -666,11 +666,12 @@ mod tests {
         open[0] = -1.0;
         open[10] = 3.0;
         let homogeneous = points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect();
-        for curve in [
-            Curve::Spline { knots: open, points: points.clone() },
-            Curve::RationalSpline { knots, homogeneous },
-            Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] },
-        ] {
+        let Curve::RationalSpline { homogeneous: fewer, .. } = super::without_smooth_joints(&Curve::RationalSpline { knots, homogeneous }, 1e-9)
+        else {
+            panic!("a rational spline")
+        };
+        assert_eq!(fewer.len(), 4);
+        for curve in [Curve::Spline { knots: open, points: points.clone() }, Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] }] {
             assert_eq!(super::without_smooth_joints(&curve, 1e-9), curve);
         }
     }
