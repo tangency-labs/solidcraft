@@ -158,13 +158,14 @@ pub const TABLE: &[(&str, Class)] = &[
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
-/// geom uses math and the kernel services; the kernel services use math. The GPU crate is used by the UI and the MCP server. The
+/// geom uses math and the kernel services; the kernel services use math and re-export kernel-api's forms. The GPU crate is used by the UI and the MCP server. The
 /// kernel adapter uses `step` and is used by sketch and by every feature crate. io is used by the
 /// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["math", "geom"],
     &["kernel-services", "geom"],
     &["math", "kernel-services"],
+    &["kernel-api", "kernel-services"],
     &["gpu", "ui-egui"],
     &["gpu", "mcp"],
     // the adapter uses smlib and step; the router uses only the adapter
@@ -632,10 +633,10 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 
 /// Crates kept in the solidcore subtree that belong to no kernel (docs/design/kernel-layer.md §3,
 /// "The neutral crate"): plain values and the display mesh a kernel and the app both name, and the
-/// B-spline basis both run (`cad-nurbs`). They live there only so
+/// B-spline basis (`cad-nurbs`) and the placement maths (`cad-geom`) both run. They live there only so
 /// solidcore's mirror builds on its own; any crate may depend on them, and they are not solidcore
 /// dependencies for the seam, adapter or coupling rules.
-pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs", "cad-refusals"];
+pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs", "cad-geom", "cad-refusals"];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";

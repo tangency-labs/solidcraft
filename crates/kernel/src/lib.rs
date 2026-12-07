@@ -7,8 +7,9 @@
 //!
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled
 //! in; [`which`], the kernel that runs each operation; and the families whose dispatch moved up
-//! ([`affine`], [`curves`], [`developables`], [`dxf`], [`hatch`], [`nets`], [`planar`], [`points`],
-//! [`probe`], [`profiles`], [`projection`], [`runtime`], [`sections`], [`tessellate`], [`threads`]),
+//! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], [`hatch`], [`nets`],
+//! [`planar`], [`points`], [`probe`], [`profiles`], [`projection`], [`runtime`], [`sections`],
+//! [`tessellate`], [`threads`]),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
 //! changed no caller); an item defined here shadows the adapter's of the same name. The rest of
@@ -35,8 +36,9 @@ pub use stub::body::*;
 #[cfg(not(feature = "solidcore"))]
 pub use stub::query;
 
-#[cfg(feature = "solidcore")]
 pub mod affine;
+#[cfg(feature = "solidcore")]
+pub mod assemble;
 pub mod curves;
 pub mod developables;
 #[cfg(feature = "solidcore")]

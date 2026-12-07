@@ -1,7 +1,9 @@
 //! solidcore's body-making operations ([`Modelling`]): each the call this crate made before the
 //! interface existed.
 
+use solidcore_record::brep::history::FaceProv;
 use solidcore_record::{Loop2, Plane, Region2, Vec3};
+use solidcraft_kernel_api::assembly::Assembly;
 use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, Modelling, Primitive, RevolveSides, Taper, TrimKeep};
 use solidcraft_kernel_api::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
 
@@ -160,5 +162,13 @@ impl Modelling for Solidcore {
 
     fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Body> {
         crate::helix::loft_to_point_tangent(plane, section, apex)
+    }
+
+    fn assemble(&self, assembly: &Assembly, from: Option<(&Body, Vec<FaceProv>)>) -> Result<Body> {
+        let finished = crate::assemble::Finish::finish(assembly)?;
+        match from {
+            Some((from, faces)) => crate::assemble::body_with_history(finished, assembly, from, faces),
+            None => Body::from_record(finished.record),
+        }
     }
 }

@@ -49,6 +49,7 @@ version = "0.1.0"
 dependencies = [
  "cad-nurbs",
  "cad-values",
+ "serde",
 ]
 
 [[package]]

@@ -11,4 +11,6 @@ workspace = true
 [dependencies]
 # The plain values (points, planes, profiles), which belong to no kernel.
 cad-values = { workspace = true }
+# The neutral placement maths, whose value types (the unit vector, the box) this crate re-exports.
+cad-geom = { workspace = true }
 serde = { workspace = true }
