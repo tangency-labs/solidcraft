@@ -341,7 +341,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             });
             let label = tr!(app, "prefs.double_click_part");
-            let width = ui_kit::ContentWidth::label(ui, label);
+            // Room for the help icon beside the label, as the page's other label column leaves.
+            let width = ui_kit::ContentWidth::label(ui, label) + t.space_16 + t.space_4;
             ui_kit::settings_form(ui, width, |ui| {
                 ui_kit::settings_row_help(ui, label, tr!(app, "prefs.double_click_part_help"), |ui| {
                     let current = DoubleClickPart::of(app);
