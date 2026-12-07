@@ -573,6 +573,15 @@ lazy, so a body another kernel made exports it only when something asks for it.
   record anyway, for names and display.
 - **Backends don't convert directly into each other.** They always go through the record, so N
   backends need N adapters, not N².
+- **Built (2026-12-07): an operation routed to a kernel imports solidcore's operands.** A kernel
+  the route asks for an operation on a body it did not make imports that body from its record
+  (`HeldKernel::import`, which gives the kernel's id of each record face and edge). The import
+  happens once per record and kernel, kept by the record's identity while the record lives. The
+  router renumbers the result's history through those ids exactly. An import that does not map
+  the record one to one is refused, so solidcore runs the operation, counted. A body another
+  kernel holds is not imported: a route of one kernel never has one, and solidcore runs that
+  operation, counted. `cargo xtask naming-corpus --kernel loopback --route fillet=loopback` measures
+  one operation at a time this way.
 
 ### Exact bodies: crossing in memory
 
