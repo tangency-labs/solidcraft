@@ -340,8 +340,13 @@ pub use continuity::SeamVerdict;
 pub use continuity::SeamWorst;
 pub use continuity::pick_edges;
 pub use continuity::seam_diagnostics;
+pub use continuity_order::Builds;
+pub use continuity_order::BuiltBy;
 pub use continuity_order::Construction;
 pub use continuity_order::Continuity;
+pub use continuity_order::ContinuityLevels;
+pub use continuity_order::continuity_levels;
+pub use continuity_order::solidcore_levels;
 pub use corner_g2::CURVATURE_SHARE;
 pub use corner_g2::DEFAULT_SETBACK_FACTOR;
 pub use curvature_comb::CombTooth;
@@ -932,6 +937,13 @@ const BREP_COORDINATE_CEILING: &str = "non-finite or excessive coordinate";
 pub const MAX_LOFT_RAILS: usize = 16;
 
 /// The mesher's error as the kernel's: the same words.
+/// An order the kernels do not build (`Continuity::built_by`) is invalid input.
+impl From<solidcraft_kernel_api::NotBuilt> for KernelError {
+    fn from(e: solidcraft_kernel_api::NotBuilt) -> Self {
+        KernelError::Invalid(e.0)
+    }
+}
+
 impl From<solidcore_tess::TessError> for KernelError {
     fn from(e: solidcore_tess::TessError) -> KernelError {
         match e {
