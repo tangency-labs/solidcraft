@@ -107,6 +107,30 @@ impl Curves for Solidcore {
         Ok(out)
     }
 
+    fn without_smooth_joints(&self, curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
+        let Curve::Spline { knots, points } = curve else {
+            return Err(CurveRefused("only a clamped, unweighted spline has joints to take out".into()));
+        };
+        let degree = knots.len().checked_sub(points.len() + 1).ok_or_else(|| CurveRefused("the spline's knots do not fit its points".into()))?;
+        let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
+            return Err(CurveRefused("the spline has no knots".into()));
+        };
+        let mut out = curve.clone();
+        let mut spent = 0.0;
+        for t in curve_knots::joints(curve, [lo, hi]).map_err(refused)? {
+            for _ in 0..degree {
+                match curve_knots::remove_knot(&out, t, (tolerance - spent).max(0.0)) {
+                    Ok((next, bound)) => {
+                        out = next;
+                        spent += bound;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn rebuild_within(
         &self,
         curve: &Curve,
