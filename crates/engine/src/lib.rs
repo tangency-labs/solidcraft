@@ -5600,6 +5600,7 @@ impl Session {
             model_focus: false,
             sketch_entry: None,
             annotating: None,
+            assembling: None,
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
