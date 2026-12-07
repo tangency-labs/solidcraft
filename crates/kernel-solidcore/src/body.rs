@@ -376,6 +376,109 @@ impl OpsRefusal {
     }
 }
 
+/// Weak counterpart to [`RecordCell`] for cache keys that compare body identity without pinning
+/// the B-rep record or lazy-move wrapper alive after the owning model drops.
+#[derive(Clone, Debug)]
+enum WeakRecord {
+    Ready(std::sync::Weak<Brep>),
+    Moved { cell: std::sync::Weak<LazyMove>, source: std::sync::Weak<Brep>, made: Option<std::sync::Weak<Brep>>, motion: crate::placement::Rigid },
+    Held(std::sync::Weak<crate::held::HeldCell>),
+}
+
+impl WeakRecord {
+    fn of(record: &RecordCell) -> Self {
+        match record {
+            RecordCell::Ready(r) => Self::Ready(std::sync::Arc::downgrade(r)),
+            RecordCell::Moved(m) => Self::Moved {
+                cell: std::sync::Arc::downgrade(m),
+                source: std::sync::Arc::downgrade(&m.source),
+                made: m.made.get().map(std::sync::Arc::downgrade),
+                motion: m.motion,
+            },
+            RecordCell::Held(h) => Self::Held(std::sync::Arc::downgrade(h)),
+        }
+    }
+
+    fn matches(&self, other: &RecordCell) -> bool {
+        match (self, other) {
+            (Self::Ready(a), RecordCell::Ready(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
+            (Self::Moved { cell, source, motion, .. }, RecordCell::Moved(b)) => {
+                std::ptr::eq(cell.as_ptr(), std::sync::Arc::as_ptr(b))
+                    || (std::ptr::eq(source.as_ptr(), std::sync::Arc::as_ptr(&b.source)) && *motion == b.motion)
+            }
+            (Self::Moved { cell, made, .. }, RecordCell::Ready(r)) => {
+                made.as_ref().is_some_and(|m| std::ptr::eq(m.as_ptr(), std::sync::Arc::as_ptr(r)))
+                    || cell.upgrade().is_some_and(|m| m.made.get().is_some_and(|m| std::sync::Arc::ptr_eq(m, r)))
+            }
+            (Self::Ready(r), RecordCell::Moved(m)) => m.made.get().is_some_and(|made| std::ptr::eq(r.as_ptr(), std::sync::Arc::as_ptr(made))),
+            (Self::Held(a), RecordCell::Held(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
+            (Self::Held(_), _) | (_, RecordCell::Held(_)) => false,
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Ready(r) => r.strong_count() > 0,
+            Self::Moved { cell, source, made, .. } => {
+                cell.strong_count() > 0 || source.strong_count() > 0 || made.as_ref().is_some_and(|m| m.strong_count() > 0)
+            }
+            Self::Held(h) => h.strong_count() > 0,
+        }
+    }
+}
+
+/// A weak identity for a [`Body`] ([`Body::weak_identity`]): matches the same body as
+/// [`Body::same`] without keeping its B-rep record, display mesh, or kernel forms alive, while
+/// preventing pointer reuse (ABA) as long as this key lives.
+#[derive(Clone, Debug)]
+pub struct WeakBodyIdentity {
+    record: WeakRecord,
+    mesh: Option<std::sync::Weak<crate::meshbody::TriMesh>>,
+    color: Option<[f32; 3]>,
+    paint: Option<std::sync::Weak<Paint>>,
+    splits: Option<std::sync::Weak<Vec<Vec<Vec3>>>>,
+    face_sources: Option<std::sync::Weak<Vec<Option<FaceSource>>>>,
+    regularization_protected: bool,
+}
+
+impl WeakBodyIdentity {
+    /// Whether the referenced body's geometry (record or mesh) is still alive anywhere.
+    pub fn is_alive(&self) -> bool {
+        self.record.is_alive() && self.mesh.as_ref().is_none_or(|m| m.strong_count() > 0)
+    }
+
+    /// Whether `body` is the same body as the one this identity came from ([`Body::same`]).
+    pub fn matches(&self, body: &Body) -> bool {
+        self.record.matches(&body.record)
+            && match (&self.mesh, &body.mesh) {
+                (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.color == body.color
+            && same_weak_shared(&self.paint, &body.paint)
+            && same_weak_shared(&self.splits, &body.splits)
+            && same_weak_shared(&self.face_sources, &body.face_sources)
+            && self.regularization_protected == body.regularization_protected
+    }
+}
+
+/// Heap bytes allocated inside a [`solidcore_record::brep::Curve`] (points/knots/homogeneous buffers).
+pub fn record_curve_heap_bytes(curve: &solidcore_record::brep::Curve) -> usize {
+    match curve {
+        solidcore_record::brep::Curve::Polyline { points } => points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>()),
+        solidcore_record::brep::Curve::Spline { knots, points } => knots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>())),
+        solidcore_record::brep::Curve::RationalSpline { knots, homogeneous } => knots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(homogeneous.capacity().saturating_mul(std::mem::size_of::<[f64; 4]>())),
+        _ => 0,
+    }
+}
+
 /// A body's kernel forms ([`Body::kernel_forms`]) without the body: what lets them go once the
 /// body is only kept somewhere to find its result again. It keeps neither the body nor its forms.
 #[derive(Clone, Debug)]
@@ -745,10 +848,59 @@ fn span_of(record: &Brep) -> f64 {
     if d.is_finite() && d > 0.0 { d } else { 0.0 }
 }
 
+/// [`span_of`] of a body another kernel holds, from what its kernel gives: its topology's
+/// vertices and three points along each edge's curve. `None` when the kernel gives no topology,
+/// or no point or curve where it is asked (the record's would have to be made); an edge whose
+/// curve it cannot evaluate is passed over, as [`span_of`] passes over one in a record.
+fn held_span(body: &dyn solidcraft_kernel_api::HeldBody) -> Option<f64> {
+    use solidcraft_kernel_api::{HeldLoop, HeldShell};
+    let topology = body.topology()?.ok()?;
+    let mut vertices: std::collections::BTreeSet<u64> = topology.edges.iter().flat_map(|e| e.vertices).collect();
+    for face in &topology.faces {
+        vertices.extend(face.loops.iter().filter_map(|l| match l {
+            HeldLoop::Vertex(v) => Some(*v),
+            HeldLoop::Edges(_) => None,
+        }));
+    }
+    for region in &topology.regions {
+        vertices.extend(region.shells.iter().filter_map(|s| match s {
+            HeldShell::Vertex { vertex } => Some(*vertex),
+            HeldShell::Faces { .. } | HeldShell::Wire { .. } => None,
+        }));
+    }
+    let mut bounds = Aabb3::EMPTY;
+    for v in vertices {
+        bounds.add(v3(body.vertex_point(v)?.ok()?));
+    }
+    for e in &topology.edges {
+        let Ok(c) = body.edge_curve(e.id)? else { continue };
+        let [t0, t1] = c.interval();
+        for i in 1..4 {
+            if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0).map(v3)
+                && p.is_finite()
+            {
+                bounds.add(p);
+            }
+        }
+    }
+    let d = if bounds.is_empty() { 0.0 } else { bounds.diagonal() };
+    Some(if d.is_finite() && d > 0.0 { d } else { 0.0 })
+}
+
 /// Equal shared values: the same allocation (a clone of the body), else equal contents.
 fn same_shared<T: PartialEq>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync::Arc<T>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Weak counterpart to [`same_shared`]: same allocation without touching refcounts, else upgrade
+/// and compare contents if still alive.
+fn same_weak_shared<T: PartialEq>(a: &Option<std::sync::Weak<T>>, b: &Option<std::sync::Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)) || a.upgrade().is_some_and(|a| &a == b),
         (None, None) => true,
         _ => false,
     }
@@ -1139,13 +1291,15 @@ impl Body {
 
     /// A body another kernel holds in its own form ([`solidcraft_kernel_api::HeldBody`]): it
     /// stays there, and its record is made only when something reads it ([`Body::record`]).
-    /// Its box is the kernel's when it gives one ([`solidcraft_kernel_api::HeldBody::bounds`]),
-    /// and its size is that box's diagonal (a solidcore body's is its vertices' box's, a little
-    /// smaller when a face bulges past its corners).
+    /// Its box is the kernel's when it gives one ([`solidcraft_kernel_api::HeldBody::bounds`]).
+    /// Its size is measured as a solidcore body's is (the box of its vertices and of three
+    /// points along each edge, [`span_of`]) from what its kernel gives, so the same shape has the
+    /// same size, and so the same tolerances and display mesh, on any kernel; that box's
+    /// diagonal when its kernel gives no topology or curves.
     pub fn held(body: std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>) -> Body {
         let bounds =
             body.bounds().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).filter(|b| b.min.is_finite() && b.max.is_finite() && !b.is_empty());
-        let size = bounds.map_or(0.0, |b| b.diagonal()).max(0.0);
+        let size = held_span(&*body).unwrap_or_else(|| bounds.map_or(0.0, |b| b.diagonal()).max(0.0));
         Body {
             record: RecordCell::Held(std::sync::Arc::new(crate::held::HeldCell::new(body))),
             size: if size.is_finite() { size } else { 0.0 },
@@ -1721,6 +1875,20 @@ impl Body {
             && same_shared(&self.splits, &other.splits)
             && same_shared(&self.face_sources, &other.face_sources)
             && self.regularization_protected == other.regularization_protected
+    }
+
+    /// A weak identity for caches ([`WeakBodyIdentity`]) that matches [`Body::same`] without
+    /// retaining the body's B-rep record, display mesh, or kernel forms.
+    pub fn weak_identity(&self) -> WeakBodyIdentity {
+        WeakBodyIdentity {
+            record: WeakRecord::of(&self.record),
+            mesh: self.mesh.as_ref().map(std::sync::Arc::downgrade),
+            color: self.color,
+            paint: self.paint.as_ref().map(std::sync::Arc::downgrade),
+            splits: self.splits.as_ref().map(std::sync::Arc::downgrade),
+            face_sources: self.face_sources.as_ref().map(std::sync::Arc::downgrade),
+            regularization_protected: self.regularization_protected,
+        }
     }
 
     /// The very same shape (shared record or mesh), whatever its colour, paint or face splits.
@@ -3219,9 +3387,6 @@ impl Body {
         if self.is_mesh() {
             return Ok(Vec::new());
         }
-        // The crossing test below sweeps the segments along u, so its cost follows the segments
-        // that overlap in u, not every pair: the cap only bounds hostile input.
-        const MAX_SEGMENTS: usize = 100_000;
         let size = self.size();
         let tol = (size * 1e-6).max(1e-9);
         let chord = (size * 1e-3).max(1e-4);
@@ -3229,13 +3394,15 @@ impl Body {
         for (fi, f) in self.record.faces.iter().enumerate() {
             let Some(plane) = self.planar_face(fi) else { continue };
             let (o, u, v) = (plane.origin, plane.x, plane.y);
+            let edge_count: usize = f.loops.iter().map(|l| if let Loop::Edges { edges } = l { edges.len() } else { 0 }).sum();
+            let max_segments = crossed_segment_budget(edge_count);
             let flat = |p: Vec3| {
                 let d = p - o;
                 (d.dot(u), d.dot(v))
             };
             // The face's boundary segments, in its plane: each edge followed at its own chord
             // ([`edge_chord`]) over `fine`, or, where that is more than the cap, at the body's
-            // chord. A face too large for either is not checked.
+            // chord. A face too large for either counts as crossed (below).
             let segments = |fine: f64| -> Result<Option<Vec<((f64, f64), (f64, f64))>>> {
                 let mut segs = Vec::new();
                 for l in &f.loops {
@@ -3244,7 +3411,7 @@ impl Body {
                         let e = self.record.edges.get(use_.edge as usize).ok_or_else(|| KernelError::Invalid("edge reference".into()))?;
                         let pts = edge_points(e, if fine > 0.0 { edge_chord(e, chord) / fine } else { chord })?;
                         segs.extend(pts.windows(2).filter_map(|q| Some((flat(*q.first()?), flat(*q.get(1)?)))));
-                        if segs.len() > MAX_SEGMENTS {
+                        if segs.len() > max_segments {
                             return Ok(None);
                         }
                     }
@@ -3286,6 +3453,24 @@ impl Body {
                 Some(s) => Some(s),
                 None => segments(0.0)?,
             }) else {
+                // Too large to check even at the body's chord: counted as crossed, not passed
+                // unchecked, as when following it closer would pass the cap (below). It is placed
+                // at the mean of its edges' ends, whichever way each edge runs: the same for a face
+                // an operation carried over unchanged, so a fillet is refused only for one it made.
+                let mut sum = Vec3::ZERO;
+                let mut k = 0usize;
+                for l in &f.loops {
+                    let Loop::Edges { edges } = l else { continue };
+                    for use_ in edges {
+                        let e = self.record.edges.get(use_.edge as usize).ok_or_else(|| KernelError::Invalid("edge reference".into()))?;
+                        for &v in &e.vertices {
+                            let end = self.record.vertices.get(v as usize).ok_or_else(|| KernelError::Invalid("vertex reference".into()))?;
+                            sum += v3(end.point);
+                            k += 1;
+                        }
+                    }
+                }
+                crossed.push(sum * (1.0 / k.max(1) as f64));
                 continue;
             };
             if !crosses(&all) {
@@ -4937,6 +5122,25 @@ fn edge_mid_length(edge: &brep::Edge, points: &[Vec3]) -> (Vec3, f64) {
         }
     }
     polyline_mid(points)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only (least, per edge) for [`crossed_segment_budget`] on this thread.
+    pub(crate) static CROSSED_SEGMENT_BUDGET: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most boundary segments [`Body::crossed_faces`] follows on a face of `edges` edges: 64 an
+/// edge, and never fewer than 100,000. It grows with the face, so a face of many small loops (a
+/// grille of thousands of holes) is followed whole, while the work stays bounded by the input's
+/// own size: each edge is followed at most [`edge_points`]'s 4096 points. Its crossing test sweeps
+/// the segments along u, so its cost follows the segments that overlap in u, not every pair.
+fn crossed_segment_budget(edges: usize) -> usize {
+    #[cfg(test)]
+    if let Some((least, per_edge)) = CROSSED_SEGMENT_BUDGET.with(std::cell::Cell::get) {
+        return least.max(per_edge.saturating_mul(edges));
+    }
+    100_000usize.max(64usize.saturating_mul(edges))
 }
 
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the

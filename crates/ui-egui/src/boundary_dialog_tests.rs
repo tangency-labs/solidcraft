@@ -46,6 +46,51 @@ fn a_loop_of_sketch_curves_is_the_loop_patch() {
     assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1);
 }
 
+/// The loop patch is a bridge, built up to Curvature change (G3): with a loop picked the
+/// Continuity row offers G3, sends it and an edit brings it back in the row. A curve network
+/// builds up to Curvature (G2), so with one picked the row offers no G3 and comes down to G2.
+#[test]
+fn a_loop_offers_curvature_change_and_a_network_does_not() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Loop"})).unwrap();
+    for (id, a, b) in [("s1", [0, 0], [10, 0]), ("s2", [10, 0], [10, 10]), ("s3", [10, 10], [0, 10]), ("s4", [0, 10], [0, 0])] {
+        h.app.run("sketch.line", json!({"points":[a, b],"ids":[id]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let curves: Vec<Sel> = ["s1", "s2", "s3", "s4"].iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
+    started(&mut h, curves.clone(), Vec::new());
+    click(&mut h, "dialog:Continuity");
+    assert!(shown("dialog:Continuity:Curvature change (G3)"), "a loop offers G3");
+    click(&mut h, "dialog:Continuity:Curvature change (G3)");
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Surface(k) = &d.kind else { panic!("{:?}", d.kind) };
+    assert!(matches!(k, Surf::Boundary { continuity: Continuity::G3, .. }), "{k:?}");
+    let (cmd, p) = crate::dialogs_surface::commands(&h.app, k, &d.inputs, &d.extra).unwrap().remove(0);
+    assert_eq!((cmd.as_str(), &p["continuity"]), ("surface.boundary", &json!("g3")), "{p}");
+    ok(&mut h);
+    let f = h.app.session.doc.features.last().unwrap();
+    let FeatureKind::SurfaceBoundary { orders, .. } = &f.kind else { panic!("{:?}", f.kind) };
+    assert!(orders.iter().all(|o| *o == Continuity::G3), "{orders:?}");
+    let name = f.name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Surface(Surf::Boundary { continuity: Continuity::G3, .. })), "{:?}", d.kind);
+    assert!(!d.extra.contains_key("continuity"), "the row holds G3, not the kept extras: {:?}", d.extra);
+    ok(&mut h);
+
+    // Join makes the picks a network: G2 is its highest, and the row comes down to it.
+    started(&mut h, curves, Vec::new());
+    if let Some(Kind::Surface(Surf::Boundary { continuity, join, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *continuity = Continuity::G3;
+        *join = true;
+    }
+    h.frames(2);
+    click(&mut h, "dialog:Continuity");
+    assert!(shown("dialog:Continuity:Curvature (G2)") && !shown("dialog:Continuity:Curvature change (G3)"), "a network offers up to G2");
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Boundary { continuity: Continuity::G2, .. })));
+}
+
 /// A quarter cylinder sheet (its top edge open at y = 10, z = 0) and a 3D line above it.
 fn cylinder_and_line(h: &mut Harness) -> String {
     h.app.run("sketch.create", json!({"plane":"YZ","name":"Arc"})).unwrap();
