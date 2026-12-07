@@ -660,7 +660,8 @@ impl<'a> TangentTracer<'a> {
                     // the judge accepts can have, the solve stops.
                     if ratio > STALL_RATIO && it >= STALL_MIN_ITS {
                         let left = 200 - it - 1;
-                        let reach = cost * ratio.powi(i32::try_from(left).unwrap_or(i32::MAX));
+                        let reach =
+                            cost * det::powi(ratio, i32::try_from(left).unwrap_or(i32::MAX));
                         if reach > STALL_MARGIN * self.accepted_cost(&cur.e, mode, i_fix, d_fix)? {
                             stalled = true;
                             break;
