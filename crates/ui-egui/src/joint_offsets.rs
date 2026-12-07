@@ -29,10 +29,10 @@ const STUB_PX: f32 = 34.0;
 const ARC_PX: f32 = 58.0;
 /// How far a handle keeps from the joint's symbol (screen points): past a badge's rim.
 const CLEAR_PX: f32 = 26.0;
-/// The arrowhead at a dimension's fixed start (screen points).
-const ARROW_PX: f32 = 10.0;
-/// The arrowhead at its moving end, which is the handle (screen points).
+/// The arrowhead at a dimension's moving end, which is the handle (screen points).
 const HANDLE_PX: f32 = 18.0;
+/// A dimension line's width (screen points); its rim is wider by 3.
+const LINE_PX: f32 = 3.0;
 
 /// One of a joint's offsets, or its angle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,26 +400,34 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
     let doc = &app.session.doc;
     for h in &hs {
         let lit = drag == Some(h.axis) || (drag.is_none() && under == Some(h.axis));
-        let colour = if lit { tk.accent } else { tk.text };
+        // The sketch dimensions' colour (the theme's, or the one Preferences sets), the accent
+        // while hovered or dragged, each line and mark over a rim in the theme's halo colour so
+        // it reads on any face.
+        let colour = if lit { tk.accent } else { crate::prefs::dimension_colour(&app.preferences, false) };
+        let rim = tk.sketch_halo;
         // The dimension: its line out to the handle (an offset's from where it starts, the
-        // angle's arc after the spoke from the axis), a small arrowhead at the fixed start, and
-        // the large arrowhead at the moving end, which is the handle.
-        let stroke = Stroke::new(2.0, colour);
-        if h.line.len() >= 2 && h.line.windows(2).any(|w| w[0].distance(w[1]) > 0.5) {
-            painter.add(egui::Shape::line(h.line.clone(), stroke));
-        }
+        // angle's arc after the spoke from the axis), a point at the fixed start, and the
+        // arrowhead at the moving end, which is the handle.
+        let mut run = h.line.clone();
         if let Some([a, b]) = h.stub.filter(|[a, b]| a.distance(*b) > 0.5) {
-            painter.line_segment([a, b], Stroke::new(2.0, colour.gamma_multiply(0.6)));
+            if run.last().is_some_and(|l| l.distance(a) < 0.5) {
+                run.push(b);
+            } else {
+                crate::icons::markers::rounded_rim_line(painter, &[a, b], LINE_PX + 3.0, rim);
+                painter.line_segment([a, b], Stroke::new(LINE_PX, colour));
+            }
+        }
+        if run.len() >= 2 && run.windows(2).any(|w| w[0].distance(w[1]) > 0.5) {
+            crate::icons::markers::rounded_rim_line(painter, &run, LINE_PX + 3.0, rim);
+            painter.add(egui::Shape::line(run, Stroke::new(LINE_PX, colour)));
         }
         let ends = if h.axis == Axis::Angle { &h.line[1..] } else { &h.line[..] };
         if let Some(&first) = ends.first()
-            && first.distance(h.at) > HANDLE_PX + ARROW_PX * 1.5
-            && let Some(next) = ends.iter().skip(1).copied().find(|p| p.distance(first) > 1.0)
+            && first.distance(h.at) > HANDLE_PX
         {
-            arrowhead(painter, first, first - next, ARROW_PX, colour, Stroke::NONE);
+            painter.circle(first, LINE_PX + 1.5, colour, Stroke::new(1.5, rim));
         }
-        let fill = if lit { tk.accent } else { tk.text };
-        arrowhead(painter, h.at, h.toward, HANDLE_PX, fill, Stroke::new(1.5, tk.panel));
+        arrowhead(painter, h.at, h.toward, HANDLE_PX, colour, Stroke::new(1.5, rim));
         let value = if h.axis == Axis::Angle { degrees(h.value, app.preferences.angle_decimals) } else { crate::length_input::shown(doc, h.value) };
         // A small value on a light backing, so it hides as little of the model as it can.
         let galley = painter.layout_no_wrap(format!("{} {value}", h.axis.letter()), FontId::proportional(10.5), colour);
