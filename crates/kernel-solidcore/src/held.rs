@@ -764,6 +764,38 @@ mod tests {
         assert!(has("a solidcore operation on a body of probe"), "{fallbacks:?}");
     }
 
+    /// An operation routed to a kernel on a body that kernel does not hold (solidcore made it)
+    /// runs on solidcore counted, never silently; a run that takes no fallback refuses it, and
+    /// what the kernel does not take, naming the kernel.
+    #[test]
+    fn an_operation_on_a_body_the_routed_kernel_does_not_hold_is_counted_or_refused() {
+        use solidcraft_kernel_api::asked::{Fallback, with_fallback};
+        use solidcraft_kernel_probe::ProbeKernel;
+        let probe = || std::sync::Arc::new(ProbeKernel);
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0).unwrap();
+        let before = crate::held_kernel::fallbacks();
+        let n = |all: &[(String, u64)], what: &str| all.iter().find(|(w, _)| w == what).map_or(0, |(_, n)| *n);
+        let what = "fillet: probe does not hold its operand (solidcore's)";
+        let filleted = crate::held_kernel::with(probe(), || crate::fillet_g2(&ball, &[Vec3::new(0.0, 0.0, 4.0)], 1.0));
+        assert_eq!(n(&crate::held_kernel::fallbacks(), what), n(&before, what) + 1, "counted once: {:?}", crate::held_kernel::fallbacks());
+        assert!(!matches!(filleted, Err(crate::KernelError::Refused { .. })), "solidcore answers by default: {filleted:?}");
+        let (refused, sphere) = with_fallback(Fallback::Refuse, || {
+            crate::held_kernel::with(probe(), || {
+                (crate::fillet_g2(&ball, &[Vec3::new(0.0, 0.0, 4.0)], 1.0), crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0))
+            })
+        });
+        assert_eq!(
+            refused.unwrap_err(),
+            crate::KernelError::Refused { op: "fillet".into(), kernel: "probe".into(), why: "does not hold its operand (it is solidcore's)".into() }
+        );
+        assert_eq!(sphere.unwrap_err(), crate::KernelError::Refused { op: "sphere".into(), kernel: "probe".into(), why: "does not take it".into() });
+        let boxed = crate::held_kernel::with(probe(), || crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap());
+        let joined = with_fallback(Fallback::Refuse, || {
+            crate::held_kernel::with(probe(), || crate::boolean(&boxed, &ball, solidcraft_kernel_api::BoolOp::Union))
+        });
+        assert!(matches!(&joined, Err(crate::KernelError::Refused { op, why, .. }) if op == "boolean" && why.contains("solidcore's")), "{joined:?}");
+    }
+
     /// A body a kernel outside the tree holds is measured by that kernel: its volume, area and
     /// centre, with no record asked for and no fallback.
     #[test]
