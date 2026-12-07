@@ -113,7 +113,8 @@
 //! - **Loops.** `FlushCurve`'s span equalisation stops once the knot count exceeds
 //!   three times its start, as upstream; each pass at most doubles it. The skin's
 //!   stations are added in at most `SKIN_ROUNDS` rounds and to at most
-//!   `SKIN_STATION_FACTOR` times the stations the curve starts with; past either the
+//!   `SKIN_STATION_FACTOR` times the stations the curve starts with, and only while each
+//!   round brings the worst distance down; past either, or at a round that does not, the
 //!   round is refused. No recursion.
 //! - **Not ported.** `Dump` and the `SM_DEBUG_CODE` drawing blocks; `SM_ASSERT`s.
 
@@ -187,7 +188,9 @@ const SRFS: [SrfIndex; 2] = [SrfIndex::First, SrfIndex::Second];
 /// circles is farther than the tolerance from them (#15256). Between stations the skin
 /// is a cubic interpolant, whose distance from the balls falls about sixteenfold each
 /// time a span is halved: the farthest measured, 10.2 times the tolerance, needs one
-/// round, and six reach a skin `16^6` times the tolerance off.
+/// round, and six reach a skin `16^6` times the tolerance off. A round whose worst distance
+/// is not below the last round's ends the refinement before that (#27335): the stations
+/// it added did not bring the skin closer, and the next rounds only add more of them.
 const SKIN_ROUNDS: usize = 6;
 
 /// The most stations a curve's skin may take, as a multiple of the stations it starts
@@ -2182,13 +2185,14 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         //     5b to 10 build the curves and the skin, then each span's middle section is
         //     solved and the skin measured against it (`skin_splits`); a span whose skin
         //     is farther than the tolerance takes that section as a station, the spans are
-        //     equalised again and everything is built again, at most `SKIN_ROUNDS` times.
+        //     equalised again and everything is built again, at most `SKIN_ROUNDS` times
+        //     and only while each round brings the worst distance down.
         let skin_held = Self::holds_skin(solver)?;
         let station_cap = pnts.len().saturating_mul(SKIN_STATION_FACTOR);
         let (deviations, curve_types) = (out.deviations.len(), out.curve_types.len());
         let mut round = 0;
-        // (#27335) whether an earlier round measured every span's section
-        let mut measured_all = false;
+        // (#27335) the last round's worst distance
+        let mut last_worst: Option<f64> = None;
         // (#15482) each span's middle section, kept across the rounds
         let mut mid_sections = MidSections::new();
         let built = loop {
@@ -2243,18 +2247,23 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 };
                 SolidError::blend(OP_FLUSH, failure)
             };
-            // (#27335) a round that loses sections an earlier round measured is refused at
-            // once: more stations only crowd the spans where no section is found, and each
-            // further round costs a full build of the skin (seconds on a variable round run
-            // past its edge's end into a corner round)
-            let lost_sections = measured_all && !worst.is_finite();
+            // (#27335) a round whose worst distance is not below the last round's is refused
+            // at once: the stations that round added did not bring the skin closer, among
+            // them a round that loses sections an earlier round measured and a round that
+            // again finds no section in some span (an infinite worst twice). More stations
+            // only crowd the spans where it stalls, and each further round costs a full build
+            // of the skin (seconds on a variable round run past its edge's end into a corner
+            // round)
+            // (not below: equal, above, or not comparable, as a NaN is)
+            let stalled = last_worst
+                .is_some_and(|last| worst.partial_cmp(&last) != Some(core::cmp::Ordering::Less));
             if round == SKIN_ROUNDS
-                || lost_sections
+                || stalled
                 || measured.saturating_add(splits.len()) > station_cap
             {
                 return Err(past_cap());
             }
-            measured_all |= worst.is_finite();
+            last_worst = Some(worst);
             let Some((more, more_knots)) =
                 self.add_skin_stations(solver, k, pnts, knots, splits, station_cap)?
             else {
