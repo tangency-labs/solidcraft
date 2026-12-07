@@ -2336,7 +2336,10 @@ impl SolveApp {
             && params.get("direction").is_none()
             && params.get("motion").is_none()
         {
-            self.cam_anim = self.cam_anim.map(Self::screen_up_turn);
+            // The custom navigator turns about the model's middle, not about the camera's target:
+            // the animation keeps that point where it is on screen all the way round (#27674).
+            let pivot = params.get("pivot").and_then(solidcraft_engine::params::vec3);
+            self.cam_anim = self.cam_anim.map(|animation| Self::screen_up_turn(animation).about(pivot));
         }
         issue_report::ticket::step_params(self, id, params);
         if self.session.revision != revision {
