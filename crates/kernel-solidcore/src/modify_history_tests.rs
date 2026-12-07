@@ -990,6 +990,20 @@ mod smlib {
         }
     }
 
+    /// A fold refusal is refused at once only where the kernel bounds it under the wall: a
+    /// fold with no bound, or any other refusal, goes on to the thinner walls.
+    #[test]
+    fn only_a_bounded_fold_skips_the_thinner_walls() {
+        use crate::offset_backend::fold_bound;
+        use solidcraft_smlib::Error as SmError;
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(0.67), at: Some([1.0, 2.0, 3.0]) }, 3.0), Some(0.67));
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(0.0), at: None }, 3.0), Some(0.0));
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: None, at: None }, 3.0), None);
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(3.5), at: None }, 3.0), None);
+        assert_eq!(fold_bound(&SmError::WallFolds { largest: Some(f64::NAN), at: None }, 3.0), None);
+        assert_eq!(fold_bound(&SmError::NotSolid, 3.0), None);
+    }
+
     #[test]
     fn draft_tilts_a_side_and_keeps_its_name() {
         let b = cube();
