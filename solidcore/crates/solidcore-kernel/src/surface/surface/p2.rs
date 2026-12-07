@@ -8469,8 +8469,9 @@ impl Surface {
 /// tolerance recorded from the face reached (a copy has neither) and the notification
 /// identity say which object the surface is and who owns it, not what it is; a digest of a
 /// neighbourhood writes the face's tolerance itself. The cache slot and the memos are caches.
-/// A surface that keeps a blend's definition, and the kinds that hold curves, other surfaces
-/// or volumes with state of their own, have no digest yet.
+/// A surface that keeps a corner's, a draft's or a section blend's definition, and the kinds
+/// that hold other surfaces or volumes with state of their own, have no digest yet; a surface
+/// of revolution or extrusion has its generator curve's (none for a curve kind with none).
 impl crate::geom::content::Content for Surface {
     fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
         let Self {
@@ -8530,6 +8531,18 @@ impl crate::geom::content::Content for Surface {
             }
             SurfaceKind::Torus(s) => {
                 d.tag(5);
+                s.content(d)
+            }
+            // check-once: a surface of revolution or of extrusion (a plane or cylinder fillet's
+            // round, a revolved or extruded face), as it evaluates: its generator through the
+            // curve's own digest (none for a curve kind with none), with the tags
+            // [`Surface::eval_content`] writes them under
+            SurfaceKind::SurfOfRevolution(s) => {
+                d.tag(6);
+                s.content(d)
+            }
+            SurfaceKind::SurfOfExtrusion(s) => {
+                d.tag(7);
                 s.content(d)
             }
             // Not upstream: a procedural blend (a round rolled between two faces), as it
