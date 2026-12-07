@@ -135,6 +135,10 @@ pub struct SurfaceRevolveParams {
     /// Default: true. False makes a solid of it, as surface revolves saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// Default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's
+    /// are. False: a wall per span, as surface revolves saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
