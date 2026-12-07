@@ -593,7 +593,7 @@ fn explain_as(failing: &[&Finding], recorded: bool, blocking: bool) -> String {
         md,
         "   ```\n\n\
          2. Look in the functions the message names and fix the cause. Before you push the fix, run step 1's `cargo xtask perf` \
-         on your machine: it builds upstream/main and your branch and compares them the way CI does, so you see in minutes whether \
+         on your machine: it builds your branch and its merge-base with upstream/main and compares them, so you see in minutes whether \
          the fix works, without waiting for CI. Then push: the check runs again. Re-running CI without a change gives the same \
          result, as each failure is already confirmed.\n\
          3. If the slowdown is the point of your change (an exact result where an approximate one was, a model that used to be refused), \
@@ -992,8 +992,8 @@ pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, S
             // A finding that does not block says why first, so nobody reads it as their failure.
             // Each says how to check the case on the developer's own machine before the next push.
             let local = format!(
-                " Before you push again, check it on your machine: `cargo xtask perf {}` builds upstream/main and your branch and \
-                 compares them as CI does.",
+                " Before you push again, check it on your machine: `cargo xtask perf {}` builds your branch and its merge-base \
+                 with upstream/main, then compares them.",
                 perf_scope(&f.case)
             );
             let message = if level == "error" {
@@ -1659,6 +1659,9 @@ echo 'RESULT'
                 let line = annotations_as(&[slow(case)], &BTreeMap::new(), mode);
                 let want = format!("Before you push again, check it on your machine: `cargo xtask perf {scope}`");
                 assert!(line[0].contains(&want), "{mode:?} {case}: {}", line[0]);
+                // the base it builds is the merge-base, not upstream/main's tip (CodeRabbit on #28191)
+                assert!(line[0].contains("its merge-base with upstream/main"), "{mode:?} {case}: {}", line[0]);
+                assert!(!line[0].contains("builds upstream/main"), "{mode:?} {case}: {}", line[0]);
             }
         }
         let none = BTreeMap::new();
@@ -1671,6 +1674,7 @@ echo 'RESULT'
                 md.contains("`cargo xtask perf` on your machine before you push the fix")
             };
             assert!(asked, "blocking {blocking}: {md}");
+            assert!(!md.contains("builds upstream/main"), "blocking {blocking}: {md}");
         }
     }
 

@@ -273,9 +273,9 @@ incremental).
 
 **After the gate flags a case**, every message says how to check it on your machine: the
 annotation on the pull request names the `cargo xtask perf` scope of its case (`--area <area>`, or
-`--ladder`), and the job summary asks you to run it before you push the fix. It compares your
-branch with upstream/main the way CI does, so you see in minutes whether the fix works, instead of
-waiting for the next CI run. By hand: `cargo xtask kernel-cases [--ladder] [--area A] --cli BIN --base-cli BASE
+`--ladder`), and the job summary asks you to run it before you push the fix. It builds your
+branch and its merge-base with upstream/main and compares them, so you see in minutes whether the
+fix works, instead of waiting for the next CI run. By hand: `cargo xtask kernel-cases [--ladder] [--area A] --cli BIN --base-cli BASE
 --accepted-base FILE`.
 
 ## The complexity ladder
