@@ -7854,7 +7854,7 @@ fn now() -> web_time::Instant {
 ///   before any wall is built and whatever the rigor, so a certified run proves the same fold
 ///   (T-5017: 4.2 s fast and 4.2 s again certified, the same fold at the same point);
 /// - a blend whose corner's edges the kernel could not compute
-///   ([`kernel::ErrorCode::corner_edges_not_computed`], told by the failed call's code): no
+///   ([`kernel::failure::corner_edges_not_computed`], told by the failed call's code): no
 ///   certified run built one, and where its words differed it had spent its time proving a
 ///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
 ///   the fast run's cause, the corner, is the more useful refusal.
@@ -9464,7 +9464,7 @@ impl Model {
                                         e => {
                                             kernel_error_code = feature_failure_code(&e);
                                             settled = proofs_cannot_change(&e)
-                                                || kernel_error_code.as_ref().is_some_and(kernel::ErrorCode::corner_edges_not_computed);
+                                                || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
                                             if let crate::DocError::LostProjections { links, .. } = &e {
                                                 lost_projections = Some(Arc::new(links.clone()));
                                             }
@@ -17341,6 +17341,19 @@ fn with_slivers(
     taken.then_some(tools)
 }
 
+/// Whether a loft end on the section drawn in sketch `sketch` meets the faces beside it the way
+/// its end continuity says (#20545): always, for a sketch that is not on a body's face; on a face
+/// (a face section's sketch, attached to it), when every face beside it is a straight wall square
+/// to it (`kernel::walls_square_to`), the walls the square end's prism runs along.
+fn loft_end_meets_its_face_walls(doc: &Document, st: &ModelState, sketch: u64) -> Result<bool> {
+    let Some(FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(anchor), .. }, .. }) = doc.feature(sketch).map(|f| &f.kind) else {
+        return Ok(true);
+    };
+    let Some(body) = doc.anchored_body(st, &anchor.target) else { return Ok(true) };
+    let (faces, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
+    Ok(faces.iter().all(|face| kernel::walls_square_to(&body.body, *face).unwrap_or(false)))
+}
+
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
 /// `to_body` is the bodies the To Object extents run to (an extrude: one per side), when found.
 #[allow(clippy::too_many_arguments)]
@@ -18725,6 +18738,22 @@ fn feature_tools_with_constructor(
                 secs.push((ss.plane, r.clone()));
                 sketches.push(ss);
             }
+            // An end above g0 meets the straight extrusion of its section square to its plane
+            // (#20545). On a body's face, that is the faces beside it only where they are such
+            // walls; anywhere else it would crease against them, so it is refused (exact, or not
+            // offered).
+            for (end, g) in continuity.iter().enumerate() {
+                let at = if end == 0 { sections.first() } else { sections.last() };
+                if *g != kernel::Continuity::G0
+                    && let Some(sec) = at
+                    && !loft_end_meets_its_face_walls(doc, st, sec.sketch.0)?
+                {
+                    let which = if end == 0 { "first" } else { "last" };
+                    return Err(DocError::Invalid(format!(
+                        "not supported yet: the loft's {which} section is a face whose neighbouring faces are not straight walls square to it, so an end above g0 cannot follow them: set that end to g0"
+                    )));
+                }
+            }
             // Its caps are the first and last sections, its sides named by the curves they run
             // between. The pieces of one drawn curve are one curve for the loft (#17014).
             let body = if let Some(line) = centerline {
@@ -19470,7 +19499,7 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
 /// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
 /// curve sampled and the nearest sample's piece narrowed.
 fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
-    let eval = solidcraft_geom::brep::eval::CurveEval::new(c).ok()?;
+    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(c).ok()?;
     /// Samples along the curve to find the nearest piece.
     const SAMPLES: usize = 64;
     let step = (t1 - t0) / SAMPLES as f64;

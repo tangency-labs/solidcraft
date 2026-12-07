@@ -349,4 +349,57 @@ mod tests {
         assert_eq!(points.len(), 4, "{points:?}");
         assert!(points.last().is_some_and(|p| (p[0] - 3.0).abs() < 1e-12 && (p[1] - 27.0).abs() < 1e-9), "{points:?}");
     }
+
+    /// The adapter's placed sketch segment is solidcore-ops' sweep curve's record.
+    #[test]
+    fn the_adapters_seg_curve_is_solidcore_ops() {
+        use solidcore_ops::sweep::Curve as Placed;
+        let p = Vec2::new;
+        let segs = [
+            Seg2::Line { a: p(0.0, 0.0), b: p(3.0, 4.0) },
+            Seg2::Arc { center: p(0.0, 0.0), radius: 2.0, start: 0.0, sweep: 1.0 },
+            Seg2::Arc { center: p(0.0, 0.0), radius: 2.0, start: 0.0, sweep: 0.0 },
+        ];
+        for seg in &segs {
+            let direct = Placed::from_seg2(seg, &Plane::XY).map(|c| c.to_record().map(|r| r.curve).map_err(|e| CurveRefused(e.to_string())));
+            assert_eq!(Solidcore.seg_curve(seg, &Plane::XY), direct.transpose());
+        }
+    }
+
+    /// The adapter's curve queries and fits are solidcore-ops' own, a refusal in its words.
+    #[test]
+    fn the_adapters_curves_are_solidcore_ops() {
+        let s = Solidcore;
+        let arc = s.arc_through([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]).unwrap();
+        assert_eq!(arc, curve::arc_through([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]).unwrap());
+        let near = s.closest_point(&arc, [0.0, 2.0, 0.0], 1e-9).unwrap();
+        assert_eq!(near, curve::closest_point(&arc, [0.0, 2.0, 0.0], 1e-9).unwrap());
+        let len = s.arc_length(&arc, None).unwrap();
+        assert_eq!(len, curve::arc_length(&arc, None).unwrap());
+        let sample = s.point_at_arc_length(&arc, None, false, len * 0.5).unwrap();
+        assert_eq!(sample.point, curve::point_at_arc_length(&arc, None, false, len * 0.5).unwrap().point);
+        let cubic = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [3.0, 2.0, 0.0], [4.0, 0.0, 0.0]];
+        assert_eq!(s.cubic_pieces(cubic).unwrap(), curve::cubic_pieces(cubic).unwrap());
+        let pts = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(2.0, 0.0), Vec2::new(3.0, 1.0)];
+        assert_eq!(s.fit_beziers(&pts, false).unwrap(), fit_projection::fit_beziers(&pts, false).unwrap());
+        assert_eq!(s.fit_splines(&pts, false, 100).unwrap(), fit_projection::fit_splines(&pts, false, 100).unwrap());
+        // a refusal carries solidcore's words whole
+        let words = curve::arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]).unwrap_err().to_string();
+        assert_eq!(s.arc_through([[0.0; 3], [0.0; 3], [0.0; 3]]), Err(CurveRefused(words)));
+    }
+
+    /// The adapter's planar splines are solidcore-ops' splines.
+    #[test]
+    fn the_adapters_splines_are_solidcore_ops() {
+        let s = Solidcore;
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let control = [[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]];
+        let a = s.spline(3, &knots, &control).unwrap();
+        let d = spline::spline(3, &knots, &control).unwrap();
+        assert_eq!(s.spline_derivatives(&a, 0.5, 1, true).unwrap(), spline::derivatives(&d, 0.5, 1, true).unwrap());
+        assert_eq!(s.spline_max_degree(), spline::MAX_DEGREE);
+        let uniform: Vec<f64> = (0..10).map(f64::from).collect();
+        assert_eq!(s.basis_functions(3, &uniform, 4.0, true), spline::basis_functions(3, &uniform, 4.0, true));
+        assert_eq!(s.spline(3, &knots, &[]).unwrap_err().0, spline::spline(3, &knots, &[]).unwrap_err().to_string());
+    }
 }

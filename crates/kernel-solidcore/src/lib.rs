@@ -525,7 +525,6 @@ pub use route::chamfer;
 pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
-pub use route::curves;
 pub use route::cylinder;
 pub use route::draft;
 pub use route::extrude;
@@ -553,8 +552,6 @@ pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
 pub use route::offset_faces;
-pub use route::points;
-pub use route::projection;
 pub use route::query;
 pub use route::revolve;
 pub use route::revolve_joining_arcs;
@@ -730,6 +727,7 @@ pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
+pub use surface_kind::walls_square_to;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
@@ -753,12 +751,14 @@ pub use surfaces::extend;
 pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::loft_section_closed;
+pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
 pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_with_rails;
 pub use surfaces::loft_sheet_space_with_rails_joined;
 pub use surfaces::loft_sheet_space_with_rails_legacy_sides;
+pub use surfaces::loft_sheet_square_ends;
 pub use surfaces::loft_sheet_with_rails;
 pub use surfaces::loft_sheet_with_rails_joined;
 pub use surfaces::loft_sheet_with_rails_legacy_sides;
@@ -956,7 +956,7 @@ impl Cause for solidcraft_smlib::CheckReport {}
 impl Cause for solidcraft_smlib::export::ExportError {}
 impl Cause for solidcore_record::brep::history::Failed {}
 impl Cause for solidcore_ops::pcurve::Error {}
-impl Cause for solidcraft_geom::brep::eval::Error {}
+impl Cause for solidcraft_kernel_services::brep::eval::Error {}
 impl<T: Cause + ?Sized> Cause for &T {
     fn panic(&self) -> Option<&str> {
         (**self).panic()
@@ -1208,10 +1208,16 @@ pub fn kernel_route() -> KernelRoute {
     if backend != "solidcore" {
         versions.insert(backend.to_owned(), built_in);
     }
+    let routed = solidcraft_kernel_api::asked::route();
     let route = match route::held_kernel::registered() {
         Some((name, version)) => {
             versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
-            format!("{} first, {backend} the rest", name.0)
+            // The route in words (which operations go where), its rest on this backend.
+            let words = if routed.is_all_solidcore() { format!("{} first, solidcore the rest", name.0) } else { routed.words() };
+            match words.strip_suffix("solidcore the rest") {
+                Some(head) => format!("{head}{backend} the rest"),
+                None => words,
+            }
         }
         None if backend == "solidcore" => "all solidcore".to_owned(),
         // The loopback holds every body; Open CASCADE takes only the operations it supports.

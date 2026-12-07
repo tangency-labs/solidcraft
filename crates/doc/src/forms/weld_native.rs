@@ -1,4 +1,5 @@
 //! Native qualification of a two-source refined Form seam.
+use super::edge_curve::{rim_curve, rim_pieces};
 use super::{Definition, EdgeCurve, FittedSource, RefinedWeldSeam, convert_source, edge_curve};
 use crate::kernel::history::{BodyHistory, EdgeOrigin, FaceOrigin};
 use crate::{DocError, Document, FeatureId, FeatureKind, Result, kernel};
@@ -97,7 +98,10 @@ pub(super) fn qualify(sources: [FeatureId; 2], pairs: &[[FreeRimSide; 2]], input
         let second_curve = b.curves.get(index).ok_or_else(|| invalid("missing second refined Weld rim restriction"))?;
         let curves = [first_curve.rational_pieces_bounded(&mut work)?, second_curve.rational_pieces_bounded(&mut work)?];
         let directions = [reversed(first, first_curve)?, reversed(second, second_curve)?];
-        if rational_rim_gap(&curves[0], &curves[1], [directions[0], !directions[1]], MAP_TOLERANCE, &mut work).map_err(invalid)?.is_none() {
+        if rational_rim_gap(&mut rim_pieces(&curves[0]), &mut rim_pieces(&curves[1]), [directions[0], !directions[1]], MAP_TOLERANCE, &mut work)
+            .map_err(invalid)?
+            .is_none()
+        {
             return Err(invalid("refined Weld rim curves do not coincide under the selected winding"));
         }
         let [left, right] = &mut rims;
@@ -195,7 +199,10 @@ impl<'a> Rim<'a> {
                 return Err(invalid("refined Weld cannot distinguish the native coedge endpoints"));
             }
             let native = native_curve(edge.parameters(), edge.interval)?;
-            if rational_rim_to_native_gap(fitted, &native, [false, backward], MAP_TOLERANCE, work).map_err(invalid)?.is_none() {
+            if rational_rim_to_native_gap(&mut rim_pieces(fitted), rim_curve(&native), [false, backward], MAP_TOLERANCE, work)
+                .map_err(invalid)?
+                .is_none()
+            {
                 continue;
             }
             let vertices = if backward != side_reversed { [b, a] } else { [a, b] };
