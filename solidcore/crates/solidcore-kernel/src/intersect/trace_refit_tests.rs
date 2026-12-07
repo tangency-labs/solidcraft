@@ -249,3 +249,58 @@ fn a_trace_touching_the_domain_edge_is_refitted_inside_the_domain_or_left_as_it_
         }
     }
 }
+
+#[test]
+fn a_family_left_as_it_is_says_why() {
+    let k = Kernel::default();
+    let s = saddle();
+    let (_, c3, c2) = trace();
+    let line = NlCurve::new(
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(1.0, 0.0, 0.0, NOW),
+        ],
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let other = Curve::from(BSplineCurve::from_nurb(line, 3, false));
+    let why = |members: &[TraceMember<'_>], budget: f64| {
+        refit_trace_or_skip(&k, members, budget, 0.0).unwrap().err()
+    };
+    assert_eq!(
+        why(&[TraceMember::Space(&c3), TraceMember::Space(&other)], 1e-4),
+        Some(TraceSkip::KnotsDiffer)
+    );
+    assert!(matches!(
+        why(&[TraceMember::OnSurface(&c2, &s)], 1e-300),
+        Some(TraceSkip::PastBudget { member: 0, .. } | TraceSkip::NotFewer)
+    ));
+    // a uv curve off the saddle's unit square
+    let shifted = {
+        let n = nl(&c2);
+        let pw = n
+            .cpts()
+            .iter()
+            .map(|q| CPoint::new(q.x + 1.0, q.y, NOZ, NOW))
+            .collect();
+        Curve::from(BSplineCurve::from_nurb(
+            NlCurve::new(pw, n.degree(), n.knots().to_vec()).unwrap(),
+            2,
+            false,
+        ))
+    };
+    assert_eq!(
+        why(&[TraceMember::OnSurface(&shifted, &s)], 1e-4),
+        Some(TraceSkip::OffDomain { member: 0 })
+    );
+    // and the families it refits are refit_trace's
+    let ok = refit_trace_or_skip(
+        &k,
+        &[TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)],
+        1e-4,
+        1e-3,
+    )
+    .unwrap();
+    assert!(ok.is_ok());
+}

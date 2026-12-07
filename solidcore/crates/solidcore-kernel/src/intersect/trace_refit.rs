@@ -10,6 +10,8 @@
 //! | [`refit_trace`]   | none     |
 //! | [`TraceMember`]   | none     |
 //! | [`TraceRefit`]    | none     |
+//! | [`TraceSkip`]     | none     |
+//! | [`refit_trace_or_skip`] | none |
 //!
 //! **What for.** The intersector's trace writes one cubic Hermite piece per trace step
 //! (`SurfaceIntersector::flush_curve`): knots at the trace parameters, each inner knot held
@@ -122,6 +124,73 @@ pub fn refit_trace(
     budget: f64,
     min_span: f64,
 ) -> Result<Option<TraceRefit>> {
+    Ok(refit_trace_or_skip(k, members, budget, min_span)?.ok())
+}
+
+/// Why [`refit_trace_or_skip`] left a family as it is (`member` the index in `members`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TraceSkip {
+    /// A member is not a B-spline, or is rational with weights other than 1.
+    NotPolynomial {
+        /// The member.
+        member: usize,
+    },
+    /// The members are not of one degree on one knot vector.
+    KnotsDiffer,
+    /// A UV member's surface has no certified partials: neither a plane, a B-spline surface nor
+    /// an offset of one, or one with a procedural definition.
+    SurfaceUnbounded {
+        /// The member.
+        member: usize,
+    },
+    /// A UV member's control points leave its surface's domain.
+    OffDomain {
+        /// The member.
+        member: usize,
+    },
+    /// A UV member has no extent (all its control points at one point).
+    NoExtent {
+        /// The member.
+        member: usize,
+    },
+    /// A UV member's surface's partials are not proved over the box of one of its spans (an
+    /// offset's box past its net's domain or holding a C0 knot line of it, weights or `|N|` not
+    /// proved positive).
+    SpeedUnproved {
+        /// The member.
+        member: usize,
+        /// The box `[u0, u1, v0, v1]`.
+        boxed: [f64; 4],
+    },
+    /// The fit would not have fewer control points.
+    NotFewer,
+    /// A member's fit is past its budget (the bound is the member's, in its own coordinates).
+    PastBudget {
+        /// The member.
+        member: usize,
+        /// Its bound.
+        bound: f64,
+        /// Its budget.
+        budget: f64,
+    },
+    /// A UV member's fit leaves its surface's domain.
+    FitOffDomain {
+        /// The member.
+        member: usize,
+    },
+}
+
+/// [`refit_trace`] saying why a family is left as it is ([`TraceSkip`]).
+///
+/// # Errors
+///
+/// As [`refit_trace`].
+pub fn refit_trace_or_skip(
+    k: &Kernel,
+    members: &[TraceMember<'_>],
+    budget: f64,
+    min_span: f64,
+) -> Result<core::result::Result<TraceRefit, TraceSkip>> {
     if members.is_empty() {
         return Err(SolidError::invalid_input(OP, "no members"));
     }
@@ -138,34 +207,35 @@ pub fn refit_trace(
         ));
     }
     let mut sources = Vec::new();
-    for m in members {
+    for (member, m) in members.iter().enumerate() {
         let Some(nl) = polynomial_form(m.curve()) else {
-            return Ok(None);
+            return Ok(Err(TraceSkip::NotPolynomial { member }));
         };
         sources.push(nl);
     }
     let Some((first, _)) = sources.first() else {
-        return Ok(None);
+        return Ok(Err(TraceSkip::KnotsDiffer));
     };
     let (p, knots) = (first.degree(), first.knots().to_vec());
     if sources
         .iter()
         .any(|(c, _)| c.degree() != p || c.knots() != knots.as_slice())
     {
-        return Ok(None);
+        return Ok(Err(TraceSkip::KnotsDiffer));
     }
     // each member's budget in its own coordinates, and for a UV member its speed and domain
     let mut budgets = Vec::new();
     let mut images: Vec<Option<(f64, Extent2d)>> = Vec::new();
-    for (m, (c, _)) in members.iter().zip(&sources) {
+    for (member, (m, (c, _))) in members.iter().zip(&sources).enumerate() {
         match m {
             TraceMember::Space(_) => {
                 budgets.push(budget);
                 images.push(None);
             }
             TraceMember::OnSurface(_, s) => {
-                let Some((uv_budget, speed, domain)) = uv_budget(k, c, s, budget)? else {
-                    return Ok(None);
+                let (uv_budget, speed, domain) = match uv_budget(k, c, s, budget, member)? {
+                    Ok(b) => b,
+                    Err(why) => return Ok(Err(why)),
                 };
                 budgets.push(uv_budget);
                 images.push(Some((speed, domain)));
@@ -175,33 +245,49 @@ pub fn refit_trace(
     let curves: Vec<NlCurve> = sources.iter().map(|(c, _)| c.clone()).collect();
     let held = corners(&curves)?;
     let fit = fit_shared_knots_spaced(&curves, &budgets, &held, true, min_span)?;
-    if !fit.within(&budgets) || fit.knots.len() >= knots.len() {
-        return Ok(None);
+    if fit.knots.len() >= knots.len() {
+        return Ok(Err(TraceSkip::NotFewer));
+    }
+    for (member, (&bound, &member_budget)) in fit.bounds.iter().zip(&budgets).enumerate() {
+        if bound.is_nan() || bound > member_budget {
+            return Ok(Err(TraceSkip::PastBudget {
+                member,
+                bound,
+                budget: member_budget,
+            }));
+        }
     }
     let mut out = Vec::new();
     let mut bounds = Vec::new();
-    for ((c, (_, dim)), (image, &b)) in fit
+    for (member, ((c, (_, dim)), (image, &b))) in fit
         .curves
         .iter()
         .zip(&sources)
         .zip(images.iter().zip(&fit.bounds))
+        .enumerate()
     {
         match image {
             None => bounds.push(b),
             Some((speed, domain)) => {
                 if !inside(c, domain) {
-                    return Ok(None);
+                    return Ok(Err(TraceSkip::FitOffDomain { member }));
                 }
                 bounds.push(up(speed * b));
             }
         }
         out.push(Curve::from(BSplineCurve::from_nurb(c.clone(), *dim, false)));
     }
-    if bounds.iter().any(|b| b.is_nan() || *b > budget) {
-        return Ok(None);
+    for (member, &bound) in bounds.iter().enumerate() {
+        if bound.is_nan() || bound > budget {
+            return Ok(Err(TraceSkip::PastBudget {
+                member,
+                bound,
+                budget,
+            }));
+        }
     }
     let after = fit.curves.first().map_or(0, |c| c.cpts().len());
-    Ok(Some(TraceRefit {
+    Ok(Ok(TraceRefit {
         curves: out,
         bounds,
         before: first.cpts().len(),
@@ -247,13 +333,14 @@ fn uv_budget(
     c: &NlCurve,
     s: &Surface,
     budget: f64,
-) -> Result<Option<(f64, f64, Extent2d)>> {
+    member: usize,
+) -> Result<core::result::Result<(f64, f64, Extent2d), TraceSkip>> {
     let Some(speed) = MoveBound::of(k, s, 0.0) else {
-        return Ok(None);
+        return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     };
     let domain = s.natural_uv_domain_with_nurb(k)?;
     if !inside(c, &domain) {
-        return Ok(None);
+        return Ok(Err(TraceSkip::OffDomain { member }));
     }
     let pts = c.cpts();
     let extent = |f: fn(&CPoint) -> f64| {
@@ -264,7 +351,7 @@ fn uv_budget(
     let size = (us.end() - us.start()).max(vs.end() - vs.start());
     let g = GROW_SHARE * size;
     if !(g.is_finite() && g > 0.0) {
-        return Ok(None);
+        return Ok(Err(TraceSkip::NoExtent { member }));
     }
     let p = c.degree();
     let knots = c.knots();
@@ -288,18 +375,23 @@ fn uv_budget(
         let ub = lo_hi(|q| q.x, domain.u_min(), domain.u_max());
         let vb = lo_hi(|q| q.y, domain.v_min(), domain.v_max());
         let Some((su, sv)) = speed.speed_over(ub, vb) else {
-            return Ok(None);
+            let [u0, u1] = ub;
+            let [v0, v1] = vb;
+            return Ok(Err(TraceSkip::SpeedUnproved {
+                member,
+                boxed: [u0, u1, v0, v1],
+            }));
         };
         lu = lu.max(su);
         lv = lv.max(sv);
     }
     let hyp = up(det::hypot(lu, lv));
-    if !(hyp.is_finite() && hyp > 0.0) {
-        return Ok(None);
-    }
     // (budget / hyp rounded down, so that hyp times it, rounded up, stays within the budget)
     let uv = (budget / hyp * (1.0 - 4.0 * f64::EPSILON)).min(g);
-    Ok((uv > 0.0).then_some((uv, hyp, domain)))
+    if !(hyp.is_finite() && hyp > 0.0 && uv > 0.0) {
+        return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
+    }
+    Ok(Ok((uv, hyp, domain)))
 }
 
 /// Whether every control point of the 2D curve `c` lies in `domain` (then the curve does: the
