@@ -582,16 +582,8 @@ impl Transform {
     /// caller then keeps the axes it has.
     #[must_use]
     pub fn axis_squared_frame(x: Vec3, y: Vec3, noise: f64) -> Option<[Vec3; 2]> {
-        if !(finite3(x) && finite3(y) && noise.is_finite() && noise >= 0.0) {
-            return None;
-        }
-        let clean = |v: Vec3| {
-            let c = |a: f64| if a.abs() < noise { 0.0 } else { a };
-            Vec3::new(c(v.x), c(v.y), c(v.z)).unitize().ok()
-        };
-        let (x, y) = (clean(x)?, clean(y)?);
-        x.cross(y).unitize().ok()?;
-        Some([x, y])
+        let [x, y] = cad_geom::affine::axis_squared_axes(x.to_array(), y.to_array(), noise)?;
+        Some([Vec3::from_array(x), Vec3::from_array(y)])
     }
 
     /// Not upstream: the axes `x` and `y` of a frame whose normal runs along `d`: `x` is the unit
@@ -3718,6 +3710,92 @@ mod cad_geom_pins {
                     b3(p.to_array()),
                     b3(q.to_array())
                 ))
+            );
+        }
+    }
+
+    /// Slice 4's kernel code from before it called cad-geom, verbatim.
+    mod before4 {
+        use crate::math::Vec3;
+
+        pub fn canonical_axis_direction(v: Vec3) -> Vec3 {
+            let s = v;
+            let coordinates = s.to_array();
+            let largest = coordinates
+                .iter()
+                .fold(0.0_f64, |size, coordinate| size.max(coordinate.abs()));
+            match coordinates
+                .iter()
+                .find(|coordinate| coordinate.abs() >= largest * (1.0 - 1e-9))
+            {
+                Some(coordinate) if *coordinate < 0.0 => -s,
+                _ => s,
+            }
+        }
+
+        pub fn unit_axis_direction(s: Vec3, min_length: f64) -> Option<Vec3> {
+            let length = s.length();
+            (length > min_length && length.is_finite())
+                .then(|| canonical_axis_direction(s / length))
+        }
+
+        pub fn axis_squared_frame(x: Vec3, y: Vec3, noise: f64) -> Option<[Vec3; 2]> {
+            if !(crate::math::finite3(x)
+                && crate::math::finite3(y)
+                && noise.is_finite()
+                && noise >= 0.0)
+            {
+                return None;
+            }
+            let clean = |v: Vec3| {
+                let c = |a: f64| if a.abs() < noise { 0.0 } else { a };
+                Vec3::new(c(v.x), c(v.y), c(v.z)).unitize().ok()
+            };
+            let (x, y) = (clean(x)?, clean(y)?);
+            x.cross(y).unitize().ok()?;
+            Some([x, y])
+        }
+    }
+
+    /// Slice 4: an axis's canonical sense, unit axis directions and axis-squared plane axes.
+    #[test]
+    fn cad_geom_axis_directions_are_bit_identical_to_the_kernels() {
+        let mut g = Gen(0x0004_CAD6);
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let b3 = |p: [f64; 3]| bits3(p);
+        for _ in 0..N {
+            let (a, b) = (g.v(), g.v());
+            // ties for the largest coordinate, and axes a hair off the world axes
+            let a = match g.next() % 4 {
+                0 => [a[0], -a[0], a[2]],
+                1 => [1.0, 1e-13 * a[1], -1e-14 * a[2]],
+                _ => a,
+            };
+            let (min, noise) = (g.f(), g.f().abs() * 1e-6);
+            assert_eq!(
+                b3(cad_geom::affine::canonical_axis_direction(a)),
+                b3(before4::canonical_axis_direction(v(a)).to_array())
+            );
+            assert_eq!(
+                b3(v(a).canonical_axis_direction().to_array()),
+                b3(before4::canonical_axis_direction(v(a)).to_array())
+            );
+            assert_eq!(
+                cad_geom::affine::unit_axis_direction(a, min).map(b3),
+                before4::unit_axis_direction(v(a), min).map(|p| b3(p.to_array()))
+            );
+            assert_eq!(
+                v(a).unit_axis_direction(min).map(|p| b3(p.to_array())),
+                before4::unit_axis_direction(v(a), min).map(|p| b3(p.to_array()))
+            );
+            let fa = |o: Option<[Vec3; 2]>| o.map(|[p, q]| [b3(p.to_array()), b3(q.to_array())]);
+            assert_eq!(
+                cad_geom::affine::axis_squared_axes(a, b, noise).map(|[p, q]| [b3(p), b3(q)]),
+                fa(before4::axis_squared_frame(v(a), v(b), noise))
+            );
+            assert_eq!(
+                fa(Transform::axis_squared_frame(v(a), v(b), noise)),
+                fa(before4::axis_squared_frame(v(a), v(b), noise))
             );
         }
     }

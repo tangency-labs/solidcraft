@@ -183,17 +183,7 @@ impl Vec3 {
     /// order, at any scale, so a zero component never decides; the zero vector stays as it is.
     #[must_use]
     pub fn canonical_axis_direction(self) -> Self {
-        let coordinates = self.to_array();
-        let largest = coordinates
-            .iter()
-            .fold(0.0_f64, |size, coordinate| size.max(coordinate.abs()));
-        match coordinates
-            .iter()
-            .find(|coordinate| coordinate.abs() >= largest * (1.0 - 1e-9))
-        {
-            Some(coordinate) if *coordinate < 0.0 => -self,
-            _ => self,
-        }
+        Self::from_array(cad_geom::affine::canonical_axis_direction(self.to_array()))
     }
 
     /// The unit direction of an undirected axis, oriented as [`Vec3::canonical_axis_direction`]
@@ -201,9 +191,7 @@ impl Vec3 {
     /// `min_length` or one whose length is not finite.
     #[must_use]
     pub fn unit_axis_direction(self, min_length: f64) -> Option<Self> {
-        let length = self.length();
-        (length > min_length && length.is_finite())
-            .then(|| (self / length).canonical_axis_direction())
+        cad_geom::affine::unit_axis_direction(self.to_array(), min_length).map(Self::from_array)
     }
 
     /// Creates a vector from its components (`SmVector3d(dX, dY, dZ)`, `Set`).
