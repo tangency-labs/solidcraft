@@ -6,11 +6,12 @@ use crate::schema::tests::assert_keys;
 fn route_check_params_list_their_keys() {
     assert_keys(
         input_schema_for::<RouteCheckParams>(),
-        &["against", "anchors", "budget_s", "cut_length", "from", "index", "joint", "od", "radius", "route", "samples", "study", "to"],
+        &["against", "anchors", "budget_s", "cut_length", "from", "index", "joint", "lengths", "od", "radius", "route", "samples", "study", "to"],
     );
 }
 
-/// The anchor's own keys: what an entry of `anchors` takes, the `round` flag included.
+/// The anchor's own keys: what an entry of `anchors` takes, the `round` flag and a cable's
+/// `direction` and `slides` included.
 #[test]
 fn route_check_anchor_lists_its_keys() {
     let binding = input_schema_for::<RouteCheckParams>();
@@ -22,5 +23,5 @@ fn route_check_anchor_lists_its_keys() {
     };
     let mut keys: Vec<&str> = anchor.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["occurrence", "point", "radius", "round"]);
+    assert_eq!(keys, ["direction", "occurrence", "point", "radius", "round", "slides"]);
 }

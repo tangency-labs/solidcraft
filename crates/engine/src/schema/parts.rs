@@ -42,6 +42,12 @@ pub struct PartsInsertParams {
     pub length: Option<f64>,
     #[serde(default)]
     pub at: Option<HolePicks>,
+    /// Structured face or edge selections on bore walls, countersinks, their rims, or flat faces
+    /// (at most 1000). Preserves the exact picked surface when coordinates would be ambiguous.
+    /// Mutually exclusive with `at`.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 1000))]
+    pub picks: Option<Vec<BorePick>>,
     /// Without `at`: where the part's origin goes, with no joint.
     #[serde(default)]
     pub point: Option<Point3>,

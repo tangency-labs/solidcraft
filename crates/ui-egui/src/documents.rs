@@ -112,6 +112,14 @@ impl DocSlot {
     pub(crate) fn is_busy_for_edit_in_place(&self) -> bool {
         self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.chat_jobs.is_busy()
     }
+
+    fn is_idle_for_background_release(&self) -> bool {
+        self.session.active_sketch.is_none()
+            && self.pending_feature_edit.is_none()
+            && !self.work.is_working()
+            && self.jobs.is_idle()
+            && !self.agent_chat.has_active_turn()
+    }
 }
 
 /// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
@@ -869,7 +877,10 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     };
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
-    let out = swap_in(app, incoming, false);
+    let mut out = swap_in(app, incoming, false);
+    if out.is_idle_for_background_release() && !app.agent_chat.is_busy_on_tab(out.tab) {
+        out.session.release_background_forms();
+    }
     // Showing the tab is seeing what its Assistant finished meanwhile.
     app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
