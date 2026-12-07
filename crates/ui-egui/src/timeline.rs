@@ -1056,11 +1056,21 @@ const OPEN_REBUILD_IDLE: f32 = 1.5;
 /// asks for no frames: it wakes the window once when it ends, and a body that came out
 /// differently is said on the status line with the feature that made it.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
+    // Idle: no input of any kind (keys too, not only the pointer) and no file being read or
+    // written, for OPEN_REBUILD_IDLE since the last of them.
+    let (now, active) =
+        ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down() || i.pointer.time_since_last_movement() < OPEN_REBUILD_IDLE));
+    let busy = active || app.file_load.busy() || app.saving.is_some();
+    let last = egui::Id::new("open-rebuild-last-activity");
+    if busy {
+        ctx.data_mut(|d| d.insert_temp(last, now));
+    }
+    // Stamped while nothing rebuilds too: the frame a file finished loading in is not idle.
     if !app.session.rechecking() {
         return;
     }
-    let quiet = ctx.input(|i| i.events.is_empty() && !i.pointer.any_down() && i.pointer.time_since_last_movement() >= OPEN_REBUILD_IDLE);
-    if !quiet || app.file_load.busy() || app.saving.is_some() {
+    let since = now - ctx.data(|d| d.get_temp::<f64>(last)).unwrap_or(f64::NEG_INFINITY);
+    if busy || since < f64::from(OPEN_REBUILD_IDLE) {
         // Looked at again once the window could be idle.
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
         return;
@@ -1071,6 +1081,11 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     let said = app.session.settle_recheck(false);
     if !said.is_empty() {
         app.set_status(said.join(" "), false);
+    }
+    if app.session.recheck_waiting() {
+        // A design edited while it rebuilt is rebuilt again from a later idle frame, which nothing
+        // else asks for.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
     }
 }
 

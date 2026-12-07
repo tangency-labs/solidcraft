@@ -218,7 +218,10 @@ impl OpenSteps {
             .located_with(Some(&self.path), self.checked.chain.clone());
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
-        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())?;
+        // Another build's model that could not be taken after all (another check mode): the
+        // design was evaluated here, and is compared with it as an open that rebuilt first is.
+        let compare = self.stale.as_ref().or(self.taken.as_ref().filter(|_| evaluated));
+        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
         if let Some(keep) = keep {
             keep.write(s);
         }
