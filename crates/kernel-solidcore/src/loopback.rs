@@ -1384,49 +1384,6 @@ mod tests {
         }
     }
 
-    /// With the loopback registered, sweeps (along a path, along a helix) and lofts (of loops, of
-    /// regions, to a point, to a dome) are made by it and held by it, with the faces and the
-    /// history solidcore gives the same operation.
-    #[test]
-    fn a_registered_kernel_sweeps_and_lofts() {
-        use solidcore_record::{Loop2, Plane, Region2, Vec2};
-        use solidcraft_geom::prelude::*;
-        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
-        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(4.0, 4.0), Vec2::new(0.0, 4.0)]);
-        let region = Region2 { outer: square.clone(), holes: Vec::new() };
-        let path = [crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(0.0, 0.0, 10.0) }];
-        let top = Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
-        let sections =
-            [(plane, square.clone()), (top, Loop2::polygon(&[Vec2::new(1.0, 1.0), Vec2::new(3.0, 1.0), Vec2::new(3.0, 3.0), Vec2::new(1.0, 3.0)]))];
-        let apex = Vec3::new(2.0, 2.0, 8.0);
-        let make = || {
-            [
-                crate::sweep(&plane, &region, &path).unwrap(),
-                crate::loft(&sections).unwrap(),
-                crate::sweep_helix(
-                    &plane,
-                    &Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() },
-                    Vec3::new(0.0, 0.0, 0.0),
-                    Vec3::new(0.0, 1.0, 0.0),
-                    4.0,
-                    1.5,
-                )
-                .unwrap(),
-                crate::loft_regions(&[(plane, region.clone()), (top, region.clone())]).unwrap(),
-                crate::loft_to_point(&plane, &square, apex).unwrap(),
-                crate::loft_to_point_tangent(&plane, &square, apex).unwrap(),
-            ]
-        };
-        let want = make();
-        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
-        let names = ["sweep", "loft", "sweep_helix", "loft_regions", "loft_to_point", "loft_to_point_tangent"];
-        for ((what, got), want) in names.iter().zip(&got).zip(&want) {
-            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
-            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
-            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
-        }
-    }
-
     /// With the loopback registered, its booleans carry what solidcore's carry beside the shape,
     /// from the operands as the model holds them (the loopback runs them on its own forms, which
     /// know nothing the model set after): the planar roles of certified boxes through a join and

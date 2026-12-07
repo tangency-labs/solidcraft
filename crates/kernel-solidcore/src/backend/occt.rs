@@ -842,18 +842,23 @@ mod tests {
         let one = |b: crate::Result<Body>| b.map(|b| vec![b]);
         // A frustum of a square pyramid: h/3 (A + B + sqrt(A B)).
         parity("a square to a smaller square", Some(5.0 / 3.0 * (16.0 + 4.0 + 8.0)), || {
-            one(crate::route::loft(&[(up(0.0), sq(2.0)), (up(5.0), sq(1.0))]))
+            one(routed!(loft_with_rails, &[(up(0.0), sq(2.0)), (up(5.0), sq(1.0))], &[], crate::RailFit::Scale))
         });
         // A frustum of a cone from a circle of 3 to one of 1, 4 apart.
         parity("a circle to a smaller circle", Some(PI * 4.0 / 3.0 * (9.0 + 1.0 + 3.0)), || {
-            one(crate::route::loft(&[(up(0.0), Loop2::circle(Vec2::ZERO, 3.0)), (up(4.0), Loop2::circle(Vec2::ZERO, 1.0))]))
+            one(routed!(
+                loft_with_rails,
+                &[(up(0.0), Loop2::circle(Vec2::ZERO, 3.0)), (up(4.0), Loop2::circle(Vec2::ZERO, 1.0))],
+                &[],
+                crate::RailFit::Scale
+            ))
         });
         // A square to a circle pairs a line with an arc: that stays on solidcore.
         use crate::route::foreign::{Kernel, fell_back, set_kernel};
         let _chosen = crate::route::foreign::choosing();
         set_kernel(Kernel::Occt);
         let before = fell_back();
-        crate::route::loft(&[(up(0.0), sq(2.0)), (up(3.0), Loop2::circle(Vec2::ZERO, 1.5))]).unwrap();
+        routed!(loft_with_rails, &[(up(0.0), sq(2.0)), (up(3.0), Loop2::circle(Vec2::ZERO, 1.5))], &[], crate::RailFit::Scale).unwrap();
         set_kernel(Kernel::Solidcore);
         assert!(fell_back() > before);
     }
@@ -996,13 +1001,15 @@ mod tests {
         let one = |b: crate::Result<Body>| b.map(|b| vec![b]);
         let sq = Loop2::polygon(&[Vec2::new(-2.0, -2.0), Vec2::new(2.0, -2.0), Vec2::new(2.0, 2.0), Vec2::new(-2.0, 2.0)]);
         // A square pyramid: A h / 3.
-        parity("a square to a point above", Some(16.0 * 3.0 / 3.0), || one(crate::route::loft_to_point(&Plane::XY, &sq, v(0.0, 0.0, 3.0))));
+        parity("a square to a point above", Some(16.0 * 3.0 / 3.0), || {
+            one(routed!(loft_to_point_with_rails, &Plane::XY, &sq, v(0.0, 0.0, 3.0), &[], crate::RailFit::Scale))
+        });
         parity("a square to a point below, off centre", Some(16.0 * 2.0 / 3.0), || {
-            one(crate::route::loft_to_point(&Plane::XY, &sq, v(1.0, 0.5, -2.0)))
+            one(routed!(loft_to_point_with_rails, &Plane::XY, &sq, v(1.0, 0.5, -2.0), &[], crate::RailFit::Scale))
         });
         // A cone of r 2, 3 high.
         parity("a circle to a point", Some(PI * 4.0 * 3.0 / 3.0), || {
-            one(crate::route::loft_to_point(&Plane::XY, &Loop2::circle(Vec2::ZERO, 2.0), v(0.0, 0.0, 3.0)))
+            one(routed!(loft_to_point_with_rails, &Plane::XY, &Loop2::circle(Vec2::ZERO, 2.0), v(0.0, 0.0, 3.0), &[], crate::RailFit::Scale))
         });
     }
 

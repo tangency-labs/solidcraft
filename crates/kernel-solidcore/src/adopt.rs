@@ -302,3 +302,19 @@ pub fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
         Primitive::Box { .. } | Primitive::Wedge { .. } => Ok(body),
     }
 }
+
+/// A sweep path as the kernel interface's plain data, span for span, to ask a kernel with.
+pub fn sweep_path(path: &[crate::PathSeg]) -> Vec<solidcraft_kernel_api::PathSpan> {
+    crate::sweep_api::spans(path)
+}
+
+/// Sweep options as the kernel interface's plain data, field for field, to ask a kernel with.
+pub fn sweep_options(ctl: &crate::SweepControl) -> solidcraft_kernel_api::SweepOptions {
+    crate::sweep_api::options(ctl)
+}
+
+/// A path through 3D sketch curves as the kernel interface's plain data, piece for piece, to ask
+/// a kernel with.
+pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
+    crate::sweep_api::point_path(path)
+}

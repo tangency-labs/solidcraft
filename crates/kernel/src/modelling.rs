@@ -12,14 +12,17 @@
 //! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]. Splits
 //! and trims: [`split_faces_with_map`], [`split_faces_where_crossed`], [`split_faces`],
 //! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`].
+//! Sweeps and lofts: [`sweep`], [`sweep_with`], [`sweep_whole_sides`], [`sweep_point_path_with`],
+//! [`sweep_helix`], [`sweep_helix_radial`], [`swept_volume`], [`loft`], [`loft_with_rails`],
+//! [`loft_regions`], [`loft_to_point`], [`loft_to_point_tangent`], [`loft_to_point_with_rails`].
 
-use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Modelling, OpKind, Primitive, RevolveSides, Taper,
-    TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Helix, Modelling, OpKind, Primitive, RailFit,
+    RevolveSides, Taper, TrimKeep,
 };
 
-use crate::{Body, Result, SplitTool, Which, which};
+use crate::{Body, PathSeg, PointPath, Result, SplitTool, SweepControl, Which, which};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
@@ -660,6 +663,203 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
     }
 }
 
+/// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
+/// the path; at sharp corners the walls meet in mitres.
+///
+/// # Errors
+/// The kernel's refusal (a path it cannot sweep along, a profile that meets itself).
+pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> {
+    sweep_with(plane, region, path, &SweepControl::default())
+}
+
+/// [`sweep`] with sweep options. The default options are exactly [`sweep`]; a twist, an end
+/// scale, guide rails or an orientation direction place the profile at stations along the path.
+///
+/// # Errors
+/// As [`sweep`].
+pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl) -> Result<Body> {
+    swept(plane, region, path, ctl, ExtrudeSides::AsDrawn)
+}
+
+/// [`sweep_with`] with each run of lines that carry on one another in a straight line one wall,
+/// and each run of free-form segments that `one_curve` says are pieces of one curve (the spans of
+/// one spline or ellipse) swept as that curve into one wall, as [`extrude_whole_sides`] makes an
+/// extrusion's sides. A profile placed at stations (a twist, an end scale, rails, a direction) is
+/// swept as [`sweep_with`] sweeps it.
+///
+/// # Errors
+/// As [`sweep`].
+pub fn sweep_whole_sides(
+    plane: &Plane,
+    region: &Region2,
+    path: &[PathSeg],
+    ctl: &SweepControl,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    swept(plane, region, path, ctl, ExtrudeSides::Whole(one_curve))
+}
+
+/// A sweep made by the registered kernel the route asks first for it and adopted with the
+/// history solidcore gives its own, else by the kernel [`which`] names.
+fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, sides: ExtrudeSides<'_>) -> Result<Body> {
+    let op = OpKind::Sweep;
+    let (path, options) = (adopt::sweep_path(path), adopt::sweep_options(ctl));
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.sweep(plane, region, &path, &options)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.sweep(plane, region, &path, &options, sides),
+    }
+}
+
+/// Sweep a planar region along a path through 3D sketch curves: its splines exactly, its
+/// polylines as lines.
+///
+/// # Errors
+/// As [`sweep`].
+pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => Solidcore.sweep_points(plane, region, &adopt::point_path(path), &adopt::sweep_options(ctl)),
+    }
+}
+
+/// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`: `turns`
+/// revolutions (right-handed about `axis`), rising `pitch` per turn, the profile keeping its
+/// attitude to the axis as a screw motion does.
+///
+/// # Errors
+/// The kernel's refusal (a zero pitch or axis, too many turns, a profile crossing the axis).
+pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
+    helical(plane, region, &Helix { origin: axis_origin, axis, pitch, turns, law: None, continuous_flanks: false })
+}
+
+/// [`sweep_helix`] with the profile moved off the axis as it turns, `offset` piecewise linear
+/// through `law`'s (turn, offset) pairs; `continuous_flanks` joins the spline walls across
+/// cylinder seams.
+///
+/// # Errors
+/// As [`sweep_helix`].
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_helix_radial(
+    plane: &Plane,
+    region: &Region2,
+    axis_origin: Vec3,
+    axis: Vec3,
+    pitch: f64,
+    turns: f64,
+    law: &[(f64, f64)],
+    continuous_flanks: bool,
+) -> Result<Body> {
+    helical(plane, region, &Helix { origin: axis_origin, axis, pitch, turns, law: Some(law), continuous_flanks })
+}
+
+/// A helical sweep made by the registered kernel the route asks first for it, else by the
+/// kernel [`which`] names.
+fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
+    let op = OpKind::Sweep;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.sweep_helix(plane, region, helix)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.sweep_helix(plane, region, helix),
+    }
+}
+
+/// Everything `b` passes through as `motion` carries it (its swept volume).
+///
+/// # Errors
+/// The kernel's refusal (a motion it cannot follow).
+pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => Solidcore.swept_volume(b, motion),
+    }
+}
+
+/// A solid through closed planar sections in order.
+///
+/// # Errors
+/// The kernel's refusal (sections it cannot pair, fewer than two).
+pub fn loft(sections: &[(Plane, Loop2)]) -> Result<Body> {
+    loft_with_rails(sections, &[], RailFit::Scale)
+}
+
+/// [`loft`] following 1…16 guide rails (polylines from the first section to the last, through
+/// every section's curve), `fit` saying how they reshape the sections between. Without rails,
+/// the plain loft.
+///
+/// # Errors
+/// As [`loft`], and rails that miss a section.
+pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
+    let op = OpKind::Loft;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft(sections, rails, fit)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::loft_with_rails(sections, rails, fit) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.loft(sections, rails, fit),
+    }
+}
+
+/// A loft through regions with matching hole counts: hole walls are built alongside the outline
+/// and share the end caps.
+///
+/// # Errors
+/// As [`loft`], and sections whose hole counts differ.
+pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
+    let op = OpKind::Loft;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_regions(sections)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.loft_regions(sections),
+    }
+}
+
+/// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).
+///
+/// # Errors
+/// The kernel's refusal (an apex on the loop's plane).
+pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
+    loft_to_point_with_rails(plane, lp, apex, &[], RailFit::Scale)
+}
+
+/// [`loft_to_point`] with a tangent tip: the solid closes in a dome instead of a point, its walls
+/// reaching the apex tangent to the plane through it parallel to `plane`.
+///
+/// # Errors
+/// As [`loft_to_point`].
+pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
+    let op = OpKind::Loft;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_to_point_tangent(plane, lp, apex)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.loft_to_point_tangent(plane, lp, apex),
+    }
+}
+
+/// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),
+/// `fit` saying how they reshape the section on the way. Without rails, the plain loft to a point.
+///
+/// # Errors
+/// As [`loft_to_point`], and rails that miss the loop or the apex.
+pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
+    let op = OpKind::Loft;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_to_point(plane, lp, apex, rails, fit)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::loft_to_point_with_rails(plane, lp, apex, rails, fit) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => Solidcore.loft_to_point(plane, lp, apex, rails, fit),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,5 +1403,90 @@ mod tests {
         assert_eq!((&got_split.1, &got_split.2), (&want_split.1, &want_split.2), "split where crossed: the face map and the faces missed");
         assert_eq!(want_split.2.len(), 2, "the plane misses the top and the bottom");
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With no kernel registered, every routed sweep and loft is solidcore's own builder, its path
+    /// and options copied to the interface's plain data and back: the same records.
+    #[test]
+    fn routed_sweeps_and_lofts_are_solidcores() {
+        use solidcraft_kernel_api::SweepOrientation;
+        use solidcraft_kernel_solidcore as adapter;
+        let sq = |h: f64| Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]);
+        let rec = |b: Result<Body>| b.map(|b| b.record().clone());
+        let region = Region2 { outer: sq(1.0), holes: vec![] };
+        let path = [
+            PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(0.0, 0.0, 10.0) },
+            PathSeg::Arc { a: Vec3::new(0.0, 0.0, 10.0), center: Vec3::new(5.0, 0.0, 10.0), axis: Vec3::new(0.0, 1.0, 0.0), angle: 1.0 },
+        ];
+        let pl = Plane::XY;
+        assert_eq!(rec(sweep(&pl, &region, &path)), rec(adapter::sweep(&pl, &region, &path)));
+        let ctl = SweepControl { twist: 0.5, scale: 1.5, orientation: SweepOrientation::Perpendicular, ..SweepControl::default() };
+        assert_eq!(rec(sweep_with(&pl, &region, &path, &ctl)), rec(adapter::sweep_with(&pl, &region, &path, &ctl)));
+        let points = PointPath::polyline(vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 5.0), Vec3::new(3.0, 0.0, 9.0)]);
+        let plain = SweepControl::default();
+        assert_eq!(rec(sweep_point_path_with(&pl, &region, &points, &plain)), rec(adapter::sweep_point_path_with(&pl, &region, &points, &plain)));
+        let off =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(4.0, -0.5), Vec2::new(5.0, -0.5), Vec2::new(5.0, 0.5), Vec2::new(4.0, 0.5)]), holes: vec![] };
+        let xz = Plane::XZ;
+        let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        assert_eq!(rec(sweep_helix(&xz, &off, o, z, 2.0, 1.5)), rec(adapter::sweep_helix(&xz, &off, o, z, 2.0, 1.5)));
+        let law = [(0.0, 0.0), (1.5, -0.3)];
+        assert_eq!(
+            rec(sweep_helix_radial(&xz, &off, o, z, 2.0, 1.5, &law, true)),
+            rec(adapter::sweep_helix_radial(&xz, &off, o, z, 2.0, 1.5, &law, true))
+        );
+        let sections = [(Plane::XY, sq(2.0)), (Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, sq(1.0))];
+        assert_eq!(rec(loft(&sections)), rec(adapter::loft(&sections)));
+        let rails = [vec![Vec3::new(2.0, 2.0, 0.0), Vec3::new(1.5, 1.5, 2.5), Vec3::new(1.0, 1.0, 5.0)]];
+        assert_eq!(rec(loft_with_rails(&sections, &rails, RailFit::Stretch)), rec(adapter::loft_with_rails(&sections, &rails, RailFit::Stretch)));
+        let regions =
+            [(Plane::XY, region.clone()), (Plane { origin: Vec3::new(0.0, 0.0, 4.0), ..Plane::XY }, Region2 { outer: sq(2.0), holes: vec![] })];
+        assert_eq!(rec(loft_regions(&regions)), rec(adapter::loft_regions(&regions)));
+        let apex = Vec3::new(0.0, 0.0, 6.0);
+        assert_eq!(rec(loft_to_point(&pl, &sq(2.0), apex)), rec(adapter::loft_to_point(&pl, &sq(2.0), apex)));
+        assert_eq!(rec(loft_to_point_tangent(&pl, &sq(2.0), apex)), rec(adapter::loft_to_point_tangent(&pl, &sq(2.0), apex)));
+    }
+
+    /// With the loopback registered, sweeps (along a path, along a helix) and lofts (of loops, of
+    /// regions, to a point, to a dome) are made by it and held by it, with the faces and the
+    /// history solidcore gives the same operation.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_sweeps_and_lofts() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let plane = Plane::XY;
+        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(4.0, 4.0), Vec2::new(0.0, 4.0)]);
+        let region = Region2 { outer: square.clone(), holes: Vec::new() };
+        let path = [PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(0.0, 0.0, 10.0) }];
+        let top = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
+        let sections =
+            [(plane, square.clone()), (top, Loop2::polygon(&[Vec2::new(1.0, 1.0), Vec2::new(3.0, 1.0), Vec2::new(3.0, 3.0), Vec2::new(1.0, 3.0)]))];
+        let apex = Vec3::new(2.0, 2.0, 8.0);
+        let make = || {
+            [
+                sweep(&plane, &region, &path).unwrap(),
+                loft(&sections).unwrap(),
+                sweep_helix(
+                    &plane,
+                    &Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() },
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    4.0,
+                    1.5,
+                )
+                .unwrap(),
+                loft_regions(&[(plane, region.clone()), (top, region.clone())]).unwrap(),
+                loft_to_point(&plane, &square, apex).unwrap(),
+                loft_to_point_tangent(&plane, &square, apex).unwrap(),
+            ]
+        };
+        let want = make();
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), make);
+        let names = ["sweep", "loft", "sweep_helix", "loft_regions", "loft_to_point", "loft_to_point_tangent"];
+        for ((what, got), want) in names.iter().zip(&got).zip(&want) {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
     }
 }

@@ -272,6 +272,52 @@ pub fn trim_keep(body: &Body, tool: &crate::SplitTool, keep: solidcraft_kernel_a
     on_one(OpKind::Split, body, |k, f| k.trim_keep(f, &solidcraft_kernel_api::SplitTool::Plane(*plane), keep))
 }
 
+/// A loft through `sections` made by Open CASCADE and named as solidcore names its own: `None`
+/// when it stays on solidcore (another kernel chosen, or sections it can't name, logged).
+pub fn loft_with_rails(
+    sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],
+    rails: &[Vec<solidcore_record::Vec3>],
+    fit: crate::RailFit,
+) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    let made = run_each(
+        &crate::backend::Occt,
+        OpKind::Loft,
+        |k| k.loft(sections, rails, fit).map(|s| vec![s]),
+        |bodies| {
+            let (pieces, first) = crate::build::loft_plan(sections)?;
+            bodies.into_iter().map(|b| crate::smlib_sweeps::name_loft(b, &pieces, first)).collect()
+        },
+    )?;
+    Some(made.and_then(|mut b| b.pop().ok_or_else(|| KernelError::Failed("the loft is empty".into()))))
+}
+
+/// A loft from `lp` on `plane` to `apex` made by Open CASCADE and named as solidcore names its
+/// own: `None` when it stays on solidcore (another kernel chosen, rails, or a loop it can't
+/// name, logged).
+pub fn loft_to_point_with_rails(
+    plane: &solidcore_record::Plane,
+    lp: &solidcore_record::Loop2,
+    apex: solidcore_record::Vec3,
+    rails: &[Vec<solidcore_record::Vec3>],
+    fit: crate::RailFit,
+) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    if !rails.is_empty() {
+        return None;
+    }
+    let made = run_each(
+        &crate::backend::Occt,
+        OpKind::Loft,
+        |k| k.loft_to_point(plane, lp, apex, rails, fit).map(|s| vec![s]),
+        |bodies| {
+            let pieces = crate::helix::loft_to_point_plan(plane, lp, apex)?;
+            bodies.into_iter().map(|b| crate::smlib_sweeps::name_loft_to_point(b, plane, &pieces)).collect()
+        },
+    )?;
+    Some(made.and_then(|mut b| b.pop().ok_or_else(|| KernelError::Failed("the loft is empty".into()))))
+}
+
 /// The boolean of `a` and `b` made by Open CASCADE, the operands taken there as their records
 /// and the result brought back: `None` when it stays on solidcore (another kernel chosen, or an
 /// operand Open CASCADE doesn't take, logged).
