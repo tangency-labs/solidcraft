@@ -251,6 +251,20 @@ pub fn install_kernel() -> Option<&'static str> {
     solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
 }
 
+/// The CLI's leading `--kernel NAME` and `--kernel-route SPEC` (before the command), taken out
+/// of `args`: the kernel asked first and the route, over `SOLIDCRAFT_KERNEL` and
+/// `SOLIDCRAFT_KERNEL_ROUTE` (`docs/design/kernel-layer.md` §8). A command's own `--kernel`
+/// (the rig's) comes after the command and is left alone.
+fn kernel_flags(args: &mut Vec<String>) -> Result<(Option<String>, Option<String>), String> {
+    let (mut kernel, mut route) = (None, None);
+    while let Some(flag) = args.first().filter(|a| *a == "--kernel" || *a == "--kernel-route").cloned() {
+        let Some(value) = args.get(1).cloned() else { return Err(format!("{flag} needs a value")) };
+        args.drain(..2);
+        if flag == "--kernel" { kernel = Some(value) } else { route = Some(value) }
+    }
+    Ok((kernel, route))
+}
+
 /// After a run with another kernel registered: every fallback to solidcore it made, and the
 /// records of held bodies read, so no operation ran on solidcore unseen.
 fn report_kernel(kernel: &str) {
@@ -259,6 +273,9 @@ fn report_kernel(kernel: &str) {
     solidcraft_engine::note!("kernel {kernel}: {total} fallback(s) to solidcore");
     for (what, n) in &fallbacks {
         solidcraft_engine::note!("  {n:>6}  {what}");
+    }
+    for ((op, by), c) in solidcraft_engine::kernel::held_kernel::counts() {
+        solidcraft_engine::note!("  {op} on {by}: {} made, {} declined, {} failed", c.made, c.declined, c.failed);
     }
     let reads = solidcraft_engine::kernel::record_reads();
     solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
@@ -272,6 +289,13 @@ pub fn run() -> ExitCode {
         args.remove(0);
     }
     logger::init(&mut args);
+    let (kernel_flag, route_flag) = match kernel_flags(&mut args) {
+        Ok(flags) => flags,
+        Err(e) => {
+            solidcraft_engine::note!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
     // Each design's work runs with its own "Certify geometry", as in the app; the kernel rig's
@@ -279,7 +303,7 @@ pub fn run() -> ExitCode {
     if args.first().map(String::as_str) != Some("kernel-cases") {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
-    let kernel = install_kernel();
+    let kernel = solidcraft_engine::kernel::held_kernel::install_with(compiled_kernels(), kernel_flag.as_deref(), route_flag.as_deref());
     // Designs that hold STEP files open from the converted imports this build kept (the rig's
     // cases read every file themselves).
     if args.first().map(String::as_str) != Some("kernel-cases") {
@@ -658,13 +682,20 @@ fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Res
 /// the session keeps.
 fn load_with(path: &str, check: solidcraft_engine::schema::ParamCheck, validation: solidcraft_engine::kernel::Validation) -> Result<Session, String> {
     let mut s = read_session(path, check, validation)?;
-    // An import's SMLib check of its parts runs on beside the read, as a window wants: the CLI
-    // reports the design as checked, so the same file says the same every run (#5727).
+    settle_import_checks(&mut s);
+    Ok(s)
+}
+
+/// Wait for the imports' SMLib checks of their parts that are still running, and take what they
+/// found. An import's check runs on beside the read, as a window wants: the CLI reports the
+/// design as checked, so the same file says the same every run (#5727), and saves it so, as
+/// `file.save_as` keeps no model cache while a check runs (#20133): a design saved then is
+/// rebuilt in full every time it opens.
+fn settle_import_checks(s: &mut Session) {
     for (_, checks) in s.model.running_import_checks() {
         checks.wait();
     }
     s.settle_import_checks();
-    Ok(s)
 }
 
 fn read_session(
@@ -692,7 +723,9 @@ fn read_session(
         // the model and that decision come from one file.
         let (doc, saved) = solidcraft_engine::io::read_design_with_model(&bytes).map_err(|e| format!("{path}: {e}"))?;
         // `--profile` (or SOLIDCRAFT_PROFILE) records the evaluation, as before the model was taken.
-        let saved = if solidcraft_engine::profile::enabled() { None } else { saved };
+        // Asked of this command, not read off the process-wide profiler, which a kernel case
+        // running beside it switches on too.
+        let saved = if profiling::asked() { None } else { saved };
         for warning in
             solidcraft_engine::cmd::component_link_open_warning(&doc, path).into_iter().chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
         {
@@ -999,6 +1032,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     } else {
         (open_overriding(base, path, check, validation, "run", &overrides, &mut lost)?, None)
     };
+    // The checks of what the script imported end before anything is checked, written or
+    // measured, as those of the design it opened did (`load_with`).
+    settle_import_checks(&mut s);
     // A feature that fails leaves the bodies as they were before it (a parameter change can
     // break a feature without failing the command that made it): writing them would hand out
     // the wrong part with success, so fail the run unless asked to write it anyway.
@@ -1910,6 +1946,7 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
     };
     let v = s.execute(id, &p).map_err(|e| e.to_string())?;
     if let Some(path) = save {
+        settle_import_checks(&mut s);
         warn_if_open_elsewhere(path);
         let reply = s.execute("file.save_as", &json!({"path": path})).map_err(|e| e.to_string())?;
         print_file_warnings(path, &reply);
@@ -2401,6 +2438,17 @@ mod tests {
         read_session, skipped_body_lines,
     };
 
+    /// The leading `--kernel` and `--kernel-route` are the CLI's; a command's own come after it.
+    #[test]
+    fn the_leading_kernel_flags_are_the_clis() {
+        let mut args: Vec<String> = ["--kernel-route", "fillet=probe", "--kernel", "alt", "kernel-cases", "--kernel", "x"].map(String::from).to_vec();
+        assert_eq!(super::kernel_flags(&mut args), Ok((Some("alt".to_owned()), Some("fillet=probe".to_owned()))));
+        assert_eq!(args, ["kernel-cases", "--kernel", "x"]);
+        let mut none: Vec<String> = vec!["run".to_owned()];
+        assert_eq!(super::kernel_flags(&mut none), Ok((None, None)));
+        assert!(super::kernel_flags(&mut vec!["--kernel".to_owned()]).is_err());
+    }
+
     /// A file removed when the test ends, failed or not.
     struct Temp(std::path::PathBuf);
 
@@ -2414,6 +2462,8 @@ mod tests {
     /// does, instead of evaluating its timeline again; the design is the one saved.
     #[test]
     fn a_design_saved_with_its_model_is_opened_without_evaluating() {
+        // The profiler is process-wide and kernel-case tests switch it on: hold it for this test.
+        let _profiler = super::kernel_cases::profiler_lock();
         let path = Temp(std::env::temp_dir().join(format!("solidcraft-read-session-{}.solidcraft", std::process::id())));
         let mut built = Session::default();
         built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
@@ -2428,15 +2478,11 @@ mod tests {
             |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).sum::<f64>();
         assert_eq!(volume(&s).to_bits(), volume(&built).to_bits());
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
-        // `--profile` records the evaluation, so the timeline is evaluated as before.
-        struct Profiling;
-        impl Drop for Profiling {
-            fn drop(&mut self) {
-                solidcraft_engine::profile::set_enabled(false);
-            }
-        }
-        let _profiling = Profiling;
-        solidcraft_engine::profile::set_enabled(true);
+        // `--profile` records the evaluation, so the timeline is evaluated as before. Asked of
+        // the command, not read off the process-wide profiler: the kernel cases these tests run
+        // beside switch it on to count their own work, and a design opened meanwhile was
+        // evaluated (this test failed only with the whole library running).
+        let _asked = super::profiling::asked_for_test();
         let s = read_session(&path.0.to_string_lossy(), solidcraft_engine::schema::ParamCheck::Off, solidcraft_engine::kernel::Validation::default())
             .unwrap();
         assert!(s.model.last_recomputed > 0, "evaluated while profiling");
@@ -2465,6 +2511,38 @@ mod tests {
         drop(open);
         assert_eq!(rx.recv().ok(), Some(false), "loaded with the check ended");
         loading.join().unwrap();
+    }
+
+    /// A design saved after a STEP insert keeps its model cache, which `file.save_as` leaves out
+    /// while the import's check of its parts still runs (#20133): `run` and `exec` wait for the
+    /// check before they save, as `load` waits for the checks of the design it opens (#5727), so
+    /// the design they save does not rebuild in full every time it opens.
+    #[test]
+    fn a_design_saved_after_a_step_insert_waits_for_its_check_and_keeps_its_model() {
+        let step = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.step", std::process::id())));
+        let design = Temp(std::env::temp_dir().join(format!("solidcraft-save-checked-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT)));
+        // A cached import would come back checked: this insert must make its own check.
+        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
+        let mut built = Session::default();
+        built.execute("solid.box", &json!({"length": 11, "width": 21, "height": 31})).unwrap();
+        built.execute("file.export", &json!({"path": step.0.to_string_lossy()})).unwrap();
+        // The check is held open while the insert and the save run on another thread.
+        let open = solidcraft_engine::kernel::ImportChecks::hold_open_for_tests();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (file, out) = (step.0.to_string_lossy().into_owned(), design.0.to_string_lossy().into_owned());
+        let saving = std::thread::spawn(move || {
+            let mut s = Session::default();
+            s.execute("file.insert_step", &json!({"path": file})).unwrap();
+            super::settle_import_checks(&mut s);
+            tx.send(s.execute("file.save_as", &json!({"path": out})).unwrap()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_err(), "the save waits for the import's check");
+        drop(open);
+        let reply = rx.recv().unwrap();
+        saving.join().unwrap();
+        assert!(!reply.to_string().contains("Model cache not saved"), "{reply}");
+        let bytes = std::fs::read(&design.0).unwrap();
+        assert!(solidcraft_engine::io::read_design_geometry(&bytes).is_some(), "saved with its model cache");
     }
 
     /// A body left out of an export is named on its own line, with why, and the line is the same

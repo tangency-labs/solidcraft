@@ -113,7 +113,7 @@ fn stl_volume(bytes: &[u8]) -> Option<f64> {
         for (k, p) in t.iter().enumerate() {
             let n = mesh.positions.len() as u32;
             tri[k] = *index.entry(p.map(f32::to_bits)).or_insert_with(|| {
-                mesh.positions.push(solidcore_record::Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+                mesh.positions.push(cad_values::Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
                 n
             });
         }
@@ -470,7 +470,7 @@ fn urdf_inertial_is_mass_weighted() {
     }
     assert!(i.inertia[0][1].abs() < 1e-15);
     // The centre of mass is the cube's centre, in the link frame.
-    assert!(i.com.dist(solidcraft_doc::apply_point(&l.mesh_origin, solidcore_record::Vec3::new(105.0, 5.0, 5.0))) < 1e-9, "{:?}", i.com);
+    assert!(i.com.dist(solidcraft_doc::apply_point(&l.mesh_origin, cad_values::Vec3::new(105.0, 5.0, 5.0))) < 1e-9, "{:?}", i.com);
 }
 
 #[test]
@@ -1196,13 +1196,13 @@ fn a_full_override_replaces_all_three() {
     run(&mut s, "component.physical_override", json!({"component": "B", "mass": 3.0, "com": [21, 2, 3], "inertia": [1.0, 2.0, 3.0, 0.1, 0.2, 0.3]}));
     let i = inertial_of(&package(&s), "B");
     assert_eq!(i.mass, 3.0);
-    let off = i.com - solidcore_record::Vec3::new(21.0, 2.0, 3.0);
+    let off = i.com - cad_values::Vec3::new(21.0, 2.0, 3.0);
     assert!(off.dot(off) < 1e-18, "{:?}", i.com);
     assert_eq!(i.inertia, [[1.0, 0.1, 0.2], [0.1, 2.0, 0.3], [0.2, 0.3, 3.0]]);
 }
 
 /// A link's centre of mass (mm) and inertia, in world axes.
-fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (solidcore_record::Vec3, [[f64; 3]; 3]) {
+fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (cad_values::Vec3, [[f64; 3]; 3]) {
     let i = inertial_of(p, link);
     let f = frame_of(p, s, link);
     let com = solidcraft_doc::apply_point(&f, i.com);
@@ -1222,7 +1222,7 @@ fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (solidcore_record
 
 fn assert_world_inertial(p: &UrdfPackage, s: &Session, link: &str, com: [f64; 3], diagonal: [f64; 3]) {
     let (c, i) = world_inertial(p, s, link);
-    let off = c - solidcore_record::Vec3::new(com[0], com[1], com[2]);
+    let off = c - cad_values::Vec3::new(com[0], com[1], com[2]);
     assert!(off.dot(off) < 1e-16, "{link}: centre {c:?}, expected {com:?}");
     for k in 0..3 {
         assert!((i[k][k] - diagonal[k]).abs() < 1e-9, "{link}: {i:?}, expected {diagonal:?}");

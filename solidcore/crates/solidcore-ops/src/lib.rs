@@ -179,6 +179,7 @@ pub use blend::fillet_variable_with;
 pub use blend::plane_face_survives;
 pub use blend::rolled_off_other_face;
 pub use blend::tangent_chain;
+pub use blend::tangent_chain_with;
 pub use blend::BandRoom;
 pub use blend::Blend;
 pub use blend::BlendOptions;
@@ -200,6 +201,7 @@ pub use body::make_cone;
 pub use body::make_cylinder;
 pub use body::make_sphere;
 pub use body::make_torus;
+pub use body::make_wedge;
 pub use body::Body;
 pub use body::Contract;
 pub use body::TurnedOver;
@@ -261,6 +263,7 @@ pub use order::Order;
 pub use solidcore::mesh_reduce::ReducedMesh;
 pub use step_assembly::placed_bodies;
 pub use step_assembly::PlacedBody;
+pub use tangent::ChainAngles;
 
 /// Reduce a mesh under the current cooperative cancellation context.
 pub fn reduce_mesh(
