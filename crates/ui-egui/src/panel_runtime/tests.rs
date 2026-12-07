@@ -14926,6 +14926,82 @@ fn plugin_panels_open_in_the_bottom_dock_at_their_declared_height_until_the_user
 }
 
 #[test]
+fn plugin_panels_docked_alone_follow_a_drag_of_their_edge() {
+    // #27762: a docked plugin panel showed the resize cursor on its edge, but a drag of the edge
+    // left its height as it was. A table before other controls has the panel ask for the frame
+    // again at each step of the drag, and the host dropped the drag in the frame it discarded.
+    use solidcraft_engine::plugin::ui::*;
+    for zone in [DockZone::Right, DockZone::Bottom] {
+        let mut h = plugin_panel_harness();
+        h.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+        h.frames(2);
+        // The report's panel: a toolbar, a table of 15 rows, a text and a form.
+        let mut panel = plugin_table_snapshot();
+        panel.panel.zones = vec![zone];
+        panel.data = PanelData::default();
+        let updates: Vec<_> = (0..15)
+            .flat_map(|row| {
+                [
+                    Datum { path: format!("/tools/{row}/id"), value: UiValue::Text(format!("tool-{row}")) },
+                    Datum { path: format!("/tools/{row}/name"), value: UiValue::Text(format!("Cutter {row}")) },
+                ]
+            })
+            .collect();
+        panel.data.set_data(&updates).unwrap();
+        panel.data.merge_frame();
+        panel.panel.layout = Layout {
+            root: 0,
+            nodes: vec![
+                Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
+                Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into() }]) },
+                Node {
+                    widget: Widget::Table(TableSpec {
+                        bind: "/tools".into(),
+                        row_id: "id".into(),
+                        columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+                        select: SelectionMode::Single,
+                        on_select: None,
+                        on_edit: None,
+                    }),
+                },
+                Node { widget: Widget::Text("15 tools".into()) },
+                Node {
+                    widget: Widget::Form(FormSpec {
+                        bind: "/settings".into(),
+                        fields: vec![Field { key: "name".into(), label: "Name".into(), kind: FieldKind::Text, choices: Vec::new(), on_change: None }],
+                    }),
+                },
+            ],
+        };
+        let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+        install_plugin_panel(&mut h.app, panel);
+        h.frames(4);
+        let card = |h: &crate::scenario::Harness| {
+            let frame = h.app.universal_panel_frame().unwrap();
+            frame.layout.sections.iter().find(|card| card.instance == instance).expect("the plugin panel is presented").clone()
+        };
+        let before = card(&h);
+        let edge = if zone == DockZone::Bottom { HostResizeEdge::Top } else { HostResizeEdge::Bottom };
+        let target = HostControlTarget::Pointer(HostPointerTarget::Resize { section: before.section.clone(), edge });
+        let frame = h.app.universal_panel_frame().unwrap();
+        let handle = frame.controls.iter().find(|control| control.target == target).expect("the lone docked panel has a handle on its edge");
+        let base = egui_rect(handle.bounds).center();
+        // Taller: down for a side panel's bottom edge, up for the bottom dock's top edge.
+        let by = if zone == DockZone::Bottom { -100.0 } else { 100.0 };
+        let result = h.call("ui.drag", serde_json::json!({"x0":base.x,"y0":base.y,"x1":base.x,"y1":base.y+by,"steps":8}));
+        assert_eq!(result["ok"], true);
+        h.frames(3);
+        let after = card(&h);
+        assert!(
+            (after.outer.size.height - before.outer.size.height - 100.0).abs() < 1.0,
+            "{zone:?}: a drag of 100 makes the panel 100 taller: {} -> {}",
+            before.outer.size.height,
+            after.outer.size.height
+        );
+    }
+}
+
+#[test]
 fn plugin_panels_failed_open_does_not_starve_a_later_close() {
     let mut h = plugin_panel_harness();
     let closing = plugin_table_snapshot();

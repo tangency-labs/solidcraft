@@ -1584,7 +1584,9 @@ impl WorkspacePanelHost {
                     frame.events.push(HostEvent::Focus { target: control.target.clone() });
                 }
             }
-        } else if !ui.is_enabled() || !ui.is_visible() || !ui.input(|input| input.focused) {
+        } else if !ui.is_enabled() || (!ui.is_visible() && !ui.ctx().will_discard()) || !ui.input(|input| input.focused) {
+            // A pass that content asked to discard also reads as not visible. That pass runs
+            // again with the same input, so a drag in progress stays (#27762).
             self.interaction.cancel();
             frame.preview = None;
         }
