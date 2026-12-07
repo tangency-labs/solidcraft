@@ -3526,7 +3526,7 @@ fn a_kernel_sharing_a_recertify_memo_certifies_nothing_the_parent_did() {
     let mut copy = Kernel {
         fixes: solidcore::kernel::UpstreamFixes::all(),
         memoize_curve_caches: true,
-        recertify_memo: std::sync::Arc::clone(&parent.recertify_memo),
+        certificates: std::sync::Arc::clone(&parent.certificates),
         ..Kernel::default()
     };
     let (second, twice) = certified(&mut copy);
@@ -3673,8 +3673,7 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
             "memo {memo}: the first read certifies each blend"
         );
         // what the read kept is let go: only the write below can keep a certificate
-        *k.recertify_memo.lock().unwrap() =
-            solidcore::surface::procedural_blend::convert::RecertifyMemo::default();
+        *k.certificates.lock().unwrap() = solidcore::geom::certificates::Certificates::default();
         let (written, _) = solidcore_convert::brep::to_record(&mut k, &mut made).unwrap();
         let (certified, mut again) = read(&mut k, &written);
         assert_eq!(

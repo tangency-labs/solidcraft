@@ -97,11 +97,19 @@ impl ImportCache {
 
     /// Exact source bytes, file name (which affects component names and format detection),
     /// and import options, plus the saved-design cache's producer and kernel identity.
+    /// The bytes are hashed with the header's volatile timestamp pinned (see
+    /// [`solidcraft_geom::step_text`]), so re-exporting unchanged geometry with only the
+    /// FILE_NAME timestamp different hits the same entry.
     pub fn key(bytes: &[u8], file: &str, options: &Value) -> String {
         digest(
-            json!([digest(bytes), Path::new(file).file_name().map(|f| f.to_string_lossy()), options, native_cache::identity()])
-                .to_string()
-                .as_bytes(),
+            json!([
+                digest(solidcraft_geom::step_text::normalize_header_timestamps(bytes).as_ref()),
+                Path::new(file).file_name().map(|f| f.to_string_lossy()),
+                options,
+                native_cache::identity()
+            ])
+            .to_string()
+            .as_bytes(),
         )
     }
 
@@ -380,5 +388,43 @@ impl solidcraft_kernel::ImportStore for StepStore {
         if let Err(e) = self.cache.write_stored(key, bytes) {
             log::info!("a STEP import was not kept: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PREFIX: &[u8] = b"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('demo'),'2;1');\nFILE_NAME('part.step','";
+    const SUFFIX: &[u8] = b"',('author'),('org'),'pre','sys','none');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('P',(0.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n";
+
+    fn step_with_timestamp(ts: &str) -> Vec<u8> {
+        [PREFIX, ts.as_bytes(), SUFFIX].concat()
+    }
+
+    #[test]
+    fn key_ignores_the_file_name_timestamp() {
+        let a = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({}));
+        let b = ImportCache::key(&step_with_timestamp("1999-01-02T03:04:05"), "part.step", &json!({}));
+        assert_eq!(a, b, "a rebuild with only the FILE_NAME timestamp changed must hit the same import cache entry");
+    }
+
+    #[test]
+    fn key_reacts_to_geometry_bytes() {
+        let mut other = step_with_timestamp("2026-12-06T14:12:52");
+        let i = other.iter().position(|b| *b == b'(').unwrap();
+        other[i + 1] = b'#';
+        let a = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({}));
+        let b = ImportCache::key(&other, "part.step", &json!({}));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn key_still_reacts_to_file_name_and_options() {
+        let a = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({}));
+        let renamed = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "other.step", &json!({}));
+        assert_ne!(a, renamed);
+        let with_option = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({"y_up": true}));
+        assert_ne!(a, with_option);
     }
 }

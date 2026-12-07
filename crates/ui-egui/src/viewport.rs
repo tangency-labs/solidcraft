@@ -4594,8 +4594,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         });
         for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
             let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
-            let (mode, phase) =
-                owners.get(k).map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern(&ss.sketch, curve, &ss.plane, &pts));
+            let (mode, phase) = owners
+                .get(k)
+                .map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern_drawn(app, sid, &ss.sketch, curve, &ss.plane, &pts));
             let segs = sketch_segments(&pts, mode, unit, phase);
             let haloed = (app.preferences.sketch_halo && !active && !faded && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
                 || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED);
@@ -9862,7 +9863,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && let Some(ci) = ss.sketch.curve_index(id)
                 {
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
-                        let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, pts);
+                        let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, pts);
                         for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
@@ -9888,7 +9889,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         }
                     } else {
                         for pts in &crate::sketch_display::curve_sample(app, ss.feature, ci, &ss.plane, &display_proj(app)).parts {
-                            let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, pts);
+                            let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, ci, &ss.plane, pts);
                             for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
                                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                             }
@@ -9939,8 +9940,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             parts
         });
         for (k, (pts, _, cons)) in lines.into_iter().enumerate() {
-            let (mode, phase) =
-                owners.get(k).map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern(&ss.sketch, curve, &ss.plane, &pts));
+            let (mode, phase) = owners.get(k).map_or((u8::from(cons), 0.0), |&curve| {
+                crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
+            });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
             }
@@ -9957,8 +9959,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             parts
         });
         for (k, (pts, _, cons)) in lines.into_iter().enumerate() {
-            let (mode, phase) =
-                owners.get(k).map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern(&ss.sketch, curve, &ss.plane, &pts));
+            let (mode, phase) = owners.get(k).map_or((u8::from(cons), 0.0), |&curve| {
+                crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
+            });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
                 feedback.line(a.to_f32(), b.to_f32(), hover_edge_col, 3.0, true);
             }
@@ -11531,7 +11534,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let finger_hold = crate::select_other::holding(app);
         if resp.secondary_clicked() && !crate::mouse_gesture::took_press(app) && !chord && !finger_hold {
             if crate::dim_view::placing_radial(app).is_some() {
-                crate::context_menu::open_for(app, p, crate::context_menu::Target::DimensionPlacement);
+                // Placing a dimension on a circle or arc: the view's own menu, with Switch to
+                // Radius / Diameter at its top (`context_menu::viewport_items`).
+                crate::context_menu::open(app, p, held_mods);
             } else if app.tool.is_some() {
                 if !crate::sketch_tools::keep_on_right_click(app) {
                     crate::tools::finish(app);
@@ -11782,6 +11787,32 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::sketch3d::drag_end();
         }
     }
+    // Dragging an annotation plane dimension's value moves its text on its plane, as in a sketch
+    // (RFC 0025): `sketch.dimension_text`, one undo step for the whole drag.
+    if app.tool.is_none()
+        && app.dialog.is_none()
+        && !ink_drag
+        && primary_nav.is_none()
+        && mode.is_none()
+        && crate::sketch_view::active_sketch(app).is_none()
+        && !held
+    {
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        {
+            crate::dim_view::plane_drag_start(app, &proj, a);
+        }
+        if let Some(plane) = crate::dim_view::dragged_plane() {
+            if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
+                && let Some(q) = drag_at.and_then(|p| crate::dim_view::on_plane(&proj, &plane, p))
+            {
+                crate::dim_view::drag_to(app, q);
+            }
+            if resp.drag_stopped() {
+                crate::dim_view::drag_end();
+            }
+        }
+    }
     // A sketch drag whose release never came (focus lost, a tool or dialog took over) ends here,
     // so the model does not stay behind its sketch until the next command. Not while CAD input
     // is held back (an issue report's capture): a release then belongs to the report, and the
@@ -11810,6 +11841,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must
             // still keep a modified drag from moving a part.
             && !(mods.shift || mods.command || mods.ctrl || mods.alt)
+            // An annotation plane dimension's text took the drag (above).
+            && !crate::dim_view::dragging()
             && let Some(a) = ui.input(|i| i.pointer.press_origin())
             && rect.contains(a)
             && !crate::shell::covered(app, a)
@@ -13519,7 +13552,7 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                     crate::tools::paint_sketch_path(&part, mode, phase, painter, proj, Stroke::new(3.0, col));
                 } else {
                     for part in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, proj).parts {
-                        let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, part);
+                        let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, part);
                         crate::tools::paint_sketch_path(part, mode, phase, painter, proj, Stroke::new(3.0, col));
                     }
                 }
