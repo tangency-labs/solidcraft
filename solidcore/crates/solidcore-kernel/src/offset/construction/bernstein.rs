@@ -462,8 +462,11 @@ impl Bernstein2 {
     /// [`Bernstein2::eval`] with its buffers on the heap, for a degree past the stack's.
     fn eval_on_heap(&self, u: f64, v: f64) -> f64 {
         let mut column: Vec<f64> = Vec::new();
+        // One scratch row for every row: refilled, not reallocated.
+        let mut cur: Vec<f64> = Vec::new();
         for r in self.rows() {
-            let mut cur = r.to_vec();
+            cur.clear();
+            cur.extend_from_slice(r);
             column.push(de_casteljau(&mut cur, v));
         }
         de_casteljau(&mut column, u)

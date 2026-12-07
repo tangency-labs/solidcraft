@@ -641,6 +641,15 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
 
     // ---- interior curves -------------------------------------------------------------------
 
+    /// Not upstream (#27461): whether the interior solve's start points may go unsolved, every
+    /// leaf pair its tree met having been proved apart. Only for two surfaces: a self
+    /// intersection rejects the pairs whose domains overlap, touch or neighbour across the
+    /// closure before that test (`local_solve`), so its pairs proved apart do not cover the
+    /// surface, and a start of one of them may lead Newton to a crossing in the others.
+    fn skips_start_points(&self) -> bool {
+        self.all_pairs_apart && !self.base.doing_self_intersection
+    }
+
     /// `FindInteriorCurves`: runs the global solve over the surface trees
     /// ([`AdvSurfaceIntersector::set_surface_caches`]) for one candidate start point
     /// per intersecting leaf pair, and traces a curve from each candidate whose
@@ -676,8 +685,8 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
         // start points are not solved. Where any pair is not proved apart, every start point
         // is solved as before, in its order: a start point of a pair proved apart can still
         // lead Newton to a curve elsewhere, and dropping it alone would trace that curve from
-        // another start.
-        if self.all_pairs_apart && !solutions.is_empty() {
+        // another start. Only for two surfaces ([`Self::skips_start_points`]).
+        if self.skips_start_points() && !solutions.is_empty() {
             k.work_counters
                 .add_ssi_starts_skipped(u64::try_from(solutions.len()).unwrap_or(u64::MAX));
             solutions = SolutionArray::default();
@@ -2296,6 +2305,36 @@ mod tests {
                 "{q:?} is off the line"
             );
         }
+    }
+
+    /// #27461 (CodeRabbit on #27932): the start points go unsolved only for two surfaces whose
+    /// met leaf pairs are all proved apart, never in a self intersection. There the pairs
+    /// whose domains overlap, touch or neighbour across the closure are rejected before the
+    /// hull test, so "every tested pair apart" does not cover the surface, and a start may
+    /// still lead Newton to a crossing among the rejected pairs. Before, a self intersection
+    /// skipped its starts on the same flag.
+    #[test]
+    fn only_two_surfaces_proved_apart_skip_their_start_points() {
+        let k = &Kernel::default();
+        let s = plane();
+        let other = plane();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut itself: AdvSurfaceIntersector<'_, '_, H> =
+            AdvSurfaceIntersector::new(k, &s, &d, &s, &d, false).unwrap();
+        let mut two: AdvSurfaceIntersector<'_, '_, H> =
+            AdvSurfaceIntersector::new(k, &s, &d, &other, &d, false).unwrap();
+        assert!(itself.base.doing_self_intersection && !two.base.doing_self_intersection);
+        for si in [&mut itself, &mut two] {
+            si.all_pairs_apart = false;
+            assert!(!si.skips_start_points());
+        }
+        itself.all_pairs_apart = true;
+        two.all_pairs_apart = true;
+        assert!(
+            !itself.skips_start_points(),
+            "a self intersection skipped its start points"
+        );
+        assert!(two.skips_start_points());
     }
 
     #[test]
