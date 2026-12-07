@@ -1870,8 +1870,10 @@ impl FilletSolver {
 /// on the tangent at its foot, and so does this: a foot inside the curve's interval stands, one
 /// on or past an end moves along the tangent at the foot (the end's, where the solve stopped
 /// there) to the point's foot on it. A curve that cannot be evaluated there (a composite) is
-/// the evaluation's error, as in `LoadInitialValues`.
-fn law_station(k: &Kernel, curve: &Curve, t: f64, pnt: Point3) -> Result<f64> {
+/// the evaluation's error, as in `LoadInitialValues`. `VariableRadiusFs::load_initial_values`
+/// (unit `blend.fillet_standard_solver_p2`) calls this for that step, so the two read the law
+/// the same way.
+pub(crate) fn law_station(k: &Kernel, curve: &Curve, t: f64, pnt: Point3) -> Result<f64> {
     // Negative tolerance: a foot on an end is past it too.
     if curve.natural_interval().contains_value(t, -EFF_ZERO) {
         return Ok(t);

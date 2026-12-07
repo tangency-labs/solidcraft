@@ -119,7 +119,7 @@ use crate::blend::fillet_solver::p1::{
     seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps, FilletSphereSolveEnfo,
     OffsetSurfaceSlot, SeamDomain,
 };
-use crate::blend::fillet_solver::p3::StepSolveOutcome;
+use crate::blend::fillet_solver::p3::{law_station, StepSolveOutcome};
 use crate::blend::fillet_solver::p4::IntersectorSolver;
 use crate::blend::fillet_standard_solver::p1::SolverRails;
 use crate::blend::fillet_standard_solver::p1::{
@@ -136,7 +136,6 @@ use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure, TraceFailure
 use crate::error::{ignored, Failure, Result, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentNd};
 use crate::geom::extent2d::Extent2d;
-use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::local_solve_nd::{BoundaryHandler, EvalNFunctions, LocalSolveNd, NdSolution};
 use crate::geom::matrix::Matrix;
@@ -2294,15 +2293,10 @@ impl VariableRadiusFs {
                 SolverFailure::NoSingleCurveFoot { count: sols.len() },
             ));
         };
+        // A foot on or past the curve's end moves along the tangent there (upstream's
+        // `!ivl.contains_value(fillet_edge_t, -EFF_ZERO)` block, shared with `StepSolve`).
         let drop_t = sol.start.param(0)?;
-        let mut fillet_edge_t = drop_t;
-
-        if !ivl.contains_value(fillet_edge_t, -EFF_ZERO) {
-            // Neg tol: return False for on boundary
-            let pv = curve.evaluate(k, fillet_edge_t, 1, true, true)?;
-            let param_extension = line_closest_point(at3(&pv, 0, OP)?, at3(&pv, 1, OP)?, pnt);
-            fillet_edge_t += param_extension;
-        }
+        let fillet_edge_t = law_station(k, &curve, drop_t, pnt)?;
 
         let mut tsect = TsectPnt::new();
         if let Some(slot) = tsect.user_doubles.first_mut() {
