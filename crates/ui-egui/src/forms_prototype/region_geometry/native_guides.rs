@@ -287,15 +287,13 @@ fn source_curve(source: &Curve, range: [f64; 2], remaining: &mut usize) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_engine::geom::Vec3Geom as _;
-    use solidcraft_engine::{
-        doc::{
-            forms::NativeGuide,
-            kernel::{self, DisplayGuide},
-        },
-        geom::brep::eval::CurveEval,
+    use solidcraft_engine::doc::{
+        forms::NativeGuide,
+        kernel::{self, DisplayGuide},
     };
+    use solidcraft_engine::geom::Vec3Geom as _;
     use solidcraft_kernel::api::record::brep::Frame;
+    use solidcraft_kernel::services::brep::eval::CurveEval;
 
     fn frame() -> Frame {
         Frame { origin: [3.0, -2.0, 1.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }

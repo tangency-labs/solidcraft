@@ -2,15 +2,15 @@
 //! `solidcraft_kernel::points`: distances and centroids of points, a polyline's closest point,
 //! stored picks checked against their face or edge, and flush contacts between bodies.
 
-use solidcore_record::brep::Brep;
-use solidcore_record::{Plane, Vec3};
+use solidcraft_kernel_api::record::brep::Brep;
+use solidcraft_kernel_api::record::{Plane, Vec3};
 use solidcraft_kernel_api::{OpKind, Points};
 
 pub use solidcraft_kernel_api::points::{ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
-use crate::body::Body;
+use crate::Body;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The distance from `a` to `b`, with its proved rounding bound.
 pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefused> {
@@ -144,7 +144,6 @@ pub fn same_direction(a: [f64; 3], b: [f64; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_ops::measure;
 
     /// Two directions are the same when they point one way, whatever their length: [0, 0, 5] and
     /// [0, 0, 1] are, [0, 0, 1] and [0.3, 0, 1] (16.7 degrees apart) or [0, 0, -1] are not.
@@ -154,27 +153,5 @@ mod tests {
         assert!(!same_direction([0.0, 0.0, 1.0], [0.3, 0.0, 1.0]));
         assert!(!same_direction([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]));
         assert!(!same_direction([0.0; 3], [0.0; 3]));
-    }
-
-    #[test]
-    fn routed_points_are_solidcores() {
-        let d = point_distance([0.0; 3], [3.0, 4.0, 0.0]).unwrap();
-        let k = measure::point_distance([0.0; 3], [3.0, 4.0, 0.0]).unwrap();
-        assert_eq!((d.value, d.bound), (k.value, k.bound));
-        assert_eq!(
-            points_meet([0.0; 3], [0.0, 0.0, 1e-12], 1e-9),
-            measure::points_meet([0.0; 3], [0.0, 0.0, 1e-12], 1e-9).map_err(|e| PointsRefused(e.to_string()))
-        );
-        let pts = [[0.0, 0.0], [2.0, 0.0], [1.0, 3.0]];
-        let s = centroid_and_mean_radius(&pts).unwrap();
-        let k = measure::centroid_and_mean_radius(&pts).unwrap();
-        assert_eq!((s.centroid, s.mean_distance), (k.centroid, k.mean_distance));
-        assert_eq!(polyline_2d_closest_point([1.0, 1.0], &pts).unwrap(), measure::polyline_2d_closest_point([1.0, 1.0], &pts).unwrap());
-        for v in [[3.0, 4.0, 0.0], [1e-300, 0.0, 0.0], [0.0; 3], [f64::NAN, 1.0, 0.0]] {
-            assert_eq!(unit_direction(v), measure::unit_direction(v));
-        }
-        // a refusal carries solidcore's words whole
-        let words = measure::point_distance([f64::NAN, 0.0, 0.0], [0.0; 3]).unwrap_err().to_string();
-        assert_eq!(point_distance([f64::NAN, 0.0, 0.0], [0.0; 3]), Err(PointsRefused(words)));
     }
 }

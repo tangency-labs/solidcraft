@@ -934,6 +934,12 @@ pub struct SurfaceLoftParams {
     /// surface's normal, as surface lofts saved before it build.
     #[serde(default)]
     pub faced: Option<bool>,
+    /// Ends above g0 through planar sketch sections leave towards the next section's centre,
+    /// sampled, as surface lofts saved before #20545 build them. Default: false, each such end
+    /// square to its section's plane, meeting the straight extrusion of the section with the
+    /// continuity asked, exactly, as `solid.loft`'s.
+    #[serde(default)]
+    pub sampled_ends: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]

@@ -631,10 +631,11 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 }
 
 /// Crates kept in the solidcore subtree that belong to no kernel (docs/design/kernel-layer.md §3,
-/// "The neutral crate"): plain values and the display mesh a kernel and the app both name. They live there only so
+/// "The neutral crate"): plain values and the display mesh a kernel and the app both name, and the
+/// B-spline basis both run (`cad-nurbs`). They live there only so
 /// solidcore's mirror builds on its own; any crate may depend on them, and they are not solidcore
 /// dependencies for the seam, adapter or coupling rules.
-pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh"];
+pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs"];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
