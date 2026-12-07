@@ -70,6 +70,8 @@ pub enum AxisRefusal {
     ZeroAxis,
     /// The placement flattens space.
     FlatMap,
+    /// The build has no kernel to answer (the stub build, `docs/design/kernel-layer.md` §3).
+    NoKernel,
 }
 
 /// A planar face square to a direction ([`crate::OpKind::Affine`]): its level and tolerance.

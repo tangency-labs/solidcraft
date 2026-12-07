@@ -24,7 +24,6 @@
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
 
-#[cfg(feature = "solidcore")]
 pub mod affine;
 pub mod curves;
 pub mod developables;
