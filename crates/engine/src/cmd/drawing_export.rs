@@ -284,7 +284,9 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
             // Each stroke is read against its own view's line group, or its sheet's.
             let sheet_group = d.sheets.iter().find(|s| s.id == sheet).and_then(|s| s.line_group).unwrap_or(d.line_group);
             let wide = |object: u64| {
-                let group = d.resolve_view(object).map_or(sheet_group, |view| view.line_group.value);
+                // A placed symbol's lines are in the line group of the view it is anchored to, else the sheet's.
+                let view = d.placed_symbols.by_id(object).and_then(|placed| placed.anchor.view()).unwrap_or(object);
+                let group = d.resolve_view(view).map_or(sheet_group, |view| view.line_group.value);
                 LineKind::Visible.width_mm(group)
             };
             let (dxf, report) = solidcraft_io::paper::paper_dxf(prepared, &wide).map_err(|e| bad(CMD, e.to_string()))?;

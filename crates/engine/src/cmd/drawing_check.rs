@@ -241,6 +241,8 @@ fn checked_kind(kind: ObjectKind) -> Option<CheckedKind> {
         ObjectKind::CentreMark => Some(CheckedKind::CentreMark),
         ObjectKind::Sketch => Some(CheckedKind::Sketch),
         ObjectKind::Fill => Some(CheckedKind::Fill),
+        // A placed symbol is checked by its own rules, which name it by its id.
+        ObjectKind::PlacedSymbol => None,
         ObjectKind::Note => Some(CheckedKind::Note),
         ObjectKind::ViewLabel => Some(CheckedKind::ViewLabel),
         ObjectKind::Balloon => Some(CheckedKind::Balloon),

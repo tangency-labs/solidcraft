@@ -465,3 +465,101 @@ fn random_placements_are_kept_or_refused() {
     }
     assert!(kept > 10 && refusals > 10, "{kept} kept, {refusals} refused");
 }
+
+// Placements on paper: what `drawing.scene` and the files written from it draw for each.
+
+/// An L of two visible lines, 10 mm each way from its insertion point.
+fn corner() -> Value {
+    json!([{"stroke": {"line": "visible", "path": [line([0.0, 0.0], [10.0, 0.0]), line([10.0, 0.0], [10.0, 10.0])]}}])
+}
+
+/// The straight lines the placed symbols of `drawing.scene` for `sheet` draw, in order, each as its two ends.
+fn drawn_lines(s: &mut Session, sheet: &str) -> Vec<[[f64; 2]; 2]> {
+    let reply = run(s, "drawing.scene", json!({"sheet": sheet}));
+    let mut lines = Vec::new();
+    for group in reply["scene"]["groups"].as_array().unwrap().iter().filter(|group| group["kind"] == "placed_symbol") {
+        for item in group["items"].as_array().unwrap() {
+            let path: Vec<cad_values::Seg2> = serde_json::from_value(item["path"].clone()).unwrap();
+            for seg in path {
+                let cad_values::Seg2::Line { a, b } = seg else { panic!("a line expected: {seg:?}") };
+                lines.push([[a.x, a.y], [b.x, b.y]]);
+            }
+        }
+    }
+    lines
+}
+
+fn near(got: &[[[f64; 2]; 2]], want: &[[[f64; 2]; 2]]) {
+    assert_eq!(got.len(), want.len(), "{got:?} against {want:?}");
+    for (got, want) in got.iter().flatten().flatten().zip(want.iter().flatten().flatten()) {
+        assert!((got - want).abs() < 1e-9, "{got:?} against {want:?}");
+    }
+}
+
+/// A symbol placed on a sheet draws its pieces at the placement's place: the L of the report, at
+/// (60, 250), is two lines from (60, 250) to (70, 250) and on to (70, 260), the line the piece names.
+#[test]
+fn a_placed_symbol_is_drawn_where_it_is_placed() {
+    let mut s = drawing();
+    let symbol = run(&mut s, DEFINE, json!({"name": "corner", "pieces": corner()}))["symbol"].clone();
+    place_one(&mut s, json!({"symbol": symbol, "anchor": {"sheet": "Sheet 1"}, "at": [60, 250]}));
+    near(&drawn_lines(&mut s, "Sheet 1"), &[[[60.0, 250.0], [70.0, 250.0]], [[70.0, 250.0], [70.0, 260.0]]]);
+
+    // Its line is the visible line of the sheet's group, and the drawing's other objects are still there.
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let groups = scene["scene"]["groups"].as_array().unwrap();
+    let group = groups.iter().find(|group| group["kind"] == "placed_symbol").unwrap();
+    assert_eq!(group["items"][0]["width_mm"], json!(0.5), "{group}");
+    assert!(group["items"][0].get("pattern").is_none(), "{group}");
+    assert!(groups.iter().any(|group| group["kind"] == "drawing_border"));
+
+    // A changed definition changes the placement, and deleting the placement takes it off the sheet.
+    let hidden = json!([{"stroke": {"line": "hidden", "path": [line([0.0, 0.0], [10.0, 0.0])]}}]);
+    run(&mut s, EDIT, json!({"symbol": symbol, "set": {"pieces": hidden}}));
+    near(&drawn_lines(&mut s, "Sheet 1"), &[[[60.0, 250.0], [70.0, 250.0]]]);
+    let placement = s.drawing("test").unwrap().placed_symbols.iter().next().unwrap().id;
+    run(&mut s, PLACED_DELETE, json!({"placement": ids::encode(placement)}));
+    near(&drawn_lines(&mut s, "Sheet 1"), &[]);
+}
+
+/// A turn is about the insertion point, counter-clockwise, and a scale is about it too. With a scale
+/// of 2 the L's ends are (0, 0), (20, 0), (20, 20) from its insertion point. Turned 90 degrees,
+/// (x, y) becomes (-y, x): (0, 0), (0, 20), (-20, 20). Placed at (60, 250) they are (60, 250),
+/// (60, 270), (40, 270). A line keeps its width however it is scaled.
+#[test]
+fn a_placed_symbol_is_turned_and_scaled_about_its_insertion_point() {
+    let mut s = drawing();
+    let symbol = run(&mut s, DEFINE, json!({"name": "corner", "pieces": corner()}))["symbol"].clone();
+    place_one(&mut s, json!({"symbol": symbol, "anchor": {"sheet": "Sheet 1"}, "at": [60, 250], "angle": 90, "scale": 2}));
+    near(&drawn_lines(&mut s, "Sheet 1"), &[[[60.0, 250.0], [60.0, 270.0]], [[60.0, 270.0], [40.0, 270.0]]]);
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["kind"] == "placed_symbol").unwrap().clone();
+    assert_eq!(group["items"][0]["width_mm"], json!(0.5), "{group}");
+}
+
+/// A symbol on a view is placed from the view's centre, so it is drawn where the view's centre is
+/// and moves with the view.
+#[test]
+fn a_symbol_placed_on_a_view_is_drawn_from_the_views_centre() {
+    let (mut s, view, _, _) = viewed();
+    let corner = run(&mut s, DEFINE, json!({"name": "corner", "pieces": corner()}))["symbol"].clone();
+    place_one(&mut s, json!({"symbol": corner, "anchor": {"view": ids::encode(view)}, "at": [10, 5]}));
+    let centre = s.drawing("test").unwrap().view_centre(view).unwrap();
+    let (x, y) = (centre.x + 10.0, centre.y + 5.0);
+    near(&drawn_lines(&mut s, "Sheet 1"), &[[[x, y], [x + 10.0, y]], [[x + 10.0, y], [x + 10.0, y + 10.0]]]);
+}
+
+/// What the files hold is the sheet's scene: a symbol placed changes what an svg and a dxf say.
+#[test]
+fn a_placed_symbol_is_in_the_files_written_from_the_sheet() {
+    let mut s = drawing();
+    let symbol = run(&mut s, DEFINE, json!({"name": "corner", "pieces": corner()}))["symbol"].clone();
+    let export = |s: &mut Session, format: &str| {
+        let reply = s.execute("drawing.export", &json!({"sheet": "Sheet 1", "format": format})).unwrap();
+        reply[format].as_str().unwrap().to_string()
+    };
+    let (svg, dxf) = (export(&mut s, "svg"), export(&mut s, "dxf"));
+    place_one(&mut s, json!({"symbol": symbol, "anchor": {"sheet": "Sheet 1"}, "at": [60, 250]}));
+    assert_ne!(export(&mut s, "svg"), svg, "the svg holds the symbol");
+    assert_ne!(export(&mut s, "dxf"), dxf, "the dxf holds the symbol");
+}
