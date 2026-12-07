@@ -7,8 +7,8 @@ use solidcraft_kernel_api::runtime::Runtime;
 
 pub use solidcraft_kernel_api::runtime::{ErrorClass, FailureCode};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use crate::{Which, which};
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The kernel whose runtime this is.
 fn kernel() -> Solidcore {

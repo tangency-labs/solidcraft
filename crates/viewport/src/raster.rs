@@ -575,7 +575,7 @@ mod tests {
     use super::*;
     use crate::StandardView;
     use crate::scene::{MAX_SECTION_PLANES, SECTION_HATCH_ANGLES, SceneLine, SceneMesh};
-    use solidcore_tess::Mesh;
+    use cad_mesh::Mesh;
     use std::sync::Arc;
 
     /// Lines are cut by the section in 3D: the kept piece ends on the plane.

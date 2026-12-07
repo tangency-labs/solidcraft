@@ -34,7 +34,7 @@
 use solidcraft_kernel::api::Vec3;
 pub use solidcraft_kernel::bead::End;
 use solidcraft_kernel::bead::{self, Meet, Placed, Run, Size};
-use solidcraft_kernel::{Body, KernelError, PointClass, profiles};
+use solidcraft_kernel::{Body, KernelError, profiles};
 
 use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
 
@@ -56,10 +56,6 @@ pub const T_PREPARATION: &str = "ISO 9692-1 Table 3: recommended preparation ang
 /// How far past a band an angle may read and still be within it (degrees): an angle read exactly
 /// at a band's end is within.
 const ANGLE_SLACK: f64 = 1e-9;
-
-/// How far (mm) the T check's probe points stand off the joint's faces, at least ten times the
-/// parts' modelling tolerance: well inside any plate a weld joins.
-const PROBE: f64 = 0.01;
 
 /// How a joint of a fillet weld is picked.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -441,103 +437,42 @@ fn angle_notices(weld: &FilletWeld, size: Size, sagitta: f64, angles: &[JointAng
     }
 }
 
-/// Whether the bead `run` of `part` lies in a T joint ([`is_tee`]), read at the middle of its edge.
+/// Whether the bead `run` of `part` lies in a T joint ([`is_tee`]), read at the middle of its edge
+/// on its exact curve ([`solidcraft_kernel::edge_middle`]).
 fn run_is_tee(part: &Body, run: &Run) -> bool {
-    let Some([f, g]) = run.faces else { return false };
-    let lines = part.edge_faces_and_points();
-    let Some(p) = lines.get(run.edge).and_then(|(_, points)| middle(points)) else { return false };
-    is_tee(part, f, part, g, p)
+    let Some(faces) = run.faces else { return false };
+    let Ok(Some(p)) = solidcraft_kernel::edge_middle(part, run.edge) else { return false };
+    is_tee(&[part], [0, 0], faces, p)
 }
 
 /// Whether the joint `meet` between two of `parts` is a T ([`is_tee`]), read at the middle of an
-/// edge of one face that lies on the other.
+/// edge of one face that lies on the other, on the edge's exact curve.
 fn meet_is_tee(parts: &[&Body], meet: &Meet) -> bool {
     let (Some(&a), Some(&b)) = (parts.get(meet.parts[0]), parts.get(meet.parts[1])) else { return false };
     let [f, g] = meet.faces;
     let Ok(reach) = profiles::zone_tolerance() else { return false };
     for (on, face, other, other_face) in [(a, f, b, g), (b, g, a, f)] {
-        for (faces, points) in on.edge_faces_and_points() {
+        for (edge, (faces, _)) in on.edge_faces_and_points().into_iter().enumerate() {
             if !faces.contains(&(face as u32)) {
                 continue;
             }
-            let Some(p) = middle(&points) else { continue };
-            if matches!(other.point_lies_on_face(other_face, p.into(), reach), Ok(Some(_))) {
-                return is_tee(a, f, b, g, p);
+            let Ok(Some(p)) = solidcraft_kernel::edge_middle(on, edge) else { continue };
+            if matches!(other.point_lies_on_face(other_face, p, reach), Ok(Some(_))) {
+                return is_tee(parts, meet.parts, meet.faces, p);
             }
         }
     }
     false
 }
 
-/// A point of an edge drawn as `points` near its middle: the middle point, or between the two
-/// ends of a straight edge.
-fn middle(points: &[Vec3]) -> Option<[f64; 3]> {
-    match points {
-        [] => None,
-        [a, b] => Some([(a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0]),
-        _ => points.get(points.len() / 2).map(|p| [p.x, p.y, p.z]),
-    }
-}
-
-/// Whether the joint between face `f` of `a` and face `g` of `b` at `p`, a point of both, is a T
-/// joint (T207): the web's foot ends inside the base's face, either face being the base's. Past
-/// the web's far side, just under the base's face, is the base's material; at a corner joint the
-/// base ends there. Read exactly on the parts' faces and material, no mesh. A joint the reads
-/// cannot settle counts as no T: it is told only the fusion faces' band.
-fn is_tee(a: &Body, f: usize, b: &Body, g: usize, p: [f64; 3]) -> bool {
-    tee_reads(a, f, b, g, p).unwrap_or(false)
-}
-
-fn tee_reads(a: &Body, f: usize, b: &Body, g: usize, p: [f64; 3]) -> Result<bool> {
-    let reach = profiles::zone_tolerance()?;
-    let (Some(on_f), Some(on_g)) = (a.point_lies_on_face(f, p.into(), reach)?, b.point_lies_on_face(g, p.into(), reach)?) else {
-        return Ok(false);
-    };
-    let (Some(nf), Some(ng)) = (a.face_normal_at(f, on_f)?, b.face_normal_at(g, on_g)?) else {
-        return Ok(false);
-    };
-    let (nf, ng, p) = ([nf.x, nf.y, nf.z], [ng.x, ng.y, ng.z], [on_g.x, on_g.y, on_g.z]);
-    let probe = (10.0 * a.tolerance().max(b.tolerance())).max(PROBE);
-    Ok(base_past_web(a, nf, b, ng, p, probe)? || base_past_web(b, ng, a, nf, p, probe)?)
-}
-
-/// Whether `base`'s material lies past the far side of `web`, `probe` under the base's face: from
-/// a point in the web's foot `probe` off both faces (`nw`, `nb` their outward normals at `p`),
-/// across the web along the base's face away from the bead, `probe` past the web's far face.
-fn base_past_web(web: &Body, nw: [f64; 3], base: &Body, nb: [f64; 3], p: [f64; 3], probe: f64) -> Result<bool> {
-    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-    let cross = |u: [f64; 3], v: [f64; 3]| [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-    let at = |o: [f64; 3], d: [f64; 3], s: f64| [o[0] + d[0] * s, o[1] + d[1] * s, o[2] + d[2] * s];
-    let along = cross(nw, nb);
-    let length = dot(along, along).sqrt();
-    // into the web's foot: between the base's outward normal and the web face's inward one; its
-    // length 2 cos(θ / 2) for the angle θ between the faces, nothing where they are flat
-    let foot = [nb[0] - nw[0], nb[1] - nw[1], nb[2] - nw[2]];
-    let spread = dot(foot, foot);
-    if length < 1e-9 || spread < 1e-12 {
-        return Ok(false);
-    }
-    // along the base's face across the joint, away from the bead (the bead lies where `nw` points)
-    let away = cross(along, nb);
-    let sense = if dot(away, nw) > 0.0 { -1.0 / length } else { 1.0 / length };
-    let away = [away[0] * sense, away[1] * sense, away[2] * sense];
-    let inside = at(p, foot, 2.0 * probe / spread);
-    if !matches!(web.classify_point(inside.into())?, PointClass::Inside) {
-        return Ok(false);
-    }
-    let Some((across, far)) = web.raycast_face(inside.into(), away.into()) else { return Ok(false) };
-    let exit = at(inside, away, across);
-    // down the web's far face (normal `n`) to the base's face, `probe` under it: a far face that
-    // leans over the base meets it further on than where the probe left the web
-    let Some(n) = web.face_normal_at(far, exit.into())? else { return Ok(false) };
-    let n = [n.x, n.y, n.z];
-    let run = dot(n, away);
-    if run.abs() < 1e-9 {
-        return Ok(false);
-    }
-    let far_foot = at(at(exit, nb, -probe), away, probe * dot(n, nb) / run);
-    let past = at(at(far_foot, away, probe), nb, -probe);
-    Ok(matches!(base.classify_point(past.into())?, PointClass::Inside))
+/// Whether face `faces[0]` of `parts[bodies[0]]` and face `faces[1]` of `parts[bodies[1]]` meet at
+/// `p` as a T joint (T207): the web's foot ends inside the base's face, either face being the
+/// base's; at a corner joint the base ends there. The kernel reads it on the parts' exact faces
+/// and material ([`bead::is_tee`]). A joint the reads cannot settle counts as no T: it is told
+/// only the fusion faces' band.
+fn is_tee(parts: &[&Body], bodies: [usize; 2], faces: [usize; 2], p: Vec3) -> bool {
+    let Ok(reach) = profiles::zone_tolerance() else { return false };
+    bead::is_tee(parts, bodies, faces, [p.x, p.y, p.z], reach).unwrap_or(false)
 }
 
 /// The notice for a convex face of `height` past the standard on joint `joint`, its faces at

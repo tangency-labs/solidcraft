@@ -492,6 +492,10 @@ pub struct WeldRecord {
     pub label: Option<String>,
     pub settings: WeldSettings,
     pub symbol: Option<Weld>,
+    /// Where its symbol sits in the 3D view when the user moved it (T309,
+    /// [`crate::weld_symbol_place`]); none: the default place. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_place: Option<crate::weld_symbol_place::Placement>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -503,6 +507,8 @@ struct WrittenRecord {
     settings: WeldSettings,
     #[serde(default)]
     symbol: Option<Weld>,
+    #[serde(default)]
+    symbol_place: Option<crate::weld_symbol_place::Placement>,
 }
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
@@ -515,7 +521,10 @@ impl TryFrom<WrittenRecord> for WeldRecord {
         if let Some(symbol) = &r.symbol {
             symbol.validate().map_err(|e| e.to_string())?;
         }
-        Ok(Self { id: r.id, number: r.number, label: r.label, settings: r.settings, symbol: r.symbol })
+        if let Some(place) = &r.symbol_place {
+            place.validate()?;
+        }
+        Ok(Self { id: r.id, number: r.number, label: r.label, settings: r.settings, symbol: r.symbol, symbol_place: r.symbol_place })
     }
 }
 impl WeldRecord {
