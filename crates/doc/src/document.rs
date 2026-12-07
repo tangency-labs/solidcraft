@@ -5877,7 +5877,7 @@ define_default_feature_kinds!(
     Midsurface => ("Midsurface", "feature_name.Midsurface", Some("cmd.surface_midsurface")),
     BoundingSolid => ("BoundingSolid", "feature_name.BoundingSolid", Some("cmd.solid_bounding_solid")),
     Pipe => ("Pipe", "feature_name.Pipe", Some("ui.pipe")),
-    CableBody => ("Cable", "feature_name.CableBody", Some("ui.cable_body")),
+    CableBody => ("Cable", "feature_name.Cable", Some("ui.cable_body")),
     EndCap => ("EndCap", "feature_name.EndCap", Some("cmd.frame_end_cap")),
     EndPlate => ("EndPlate", "feature_name.EndPlate", Some("cmd.frame.end_plate")),
     Rotate => ("Rotate", "feature_name.Rotate", Some("cmd.frame_rotate_member")),
