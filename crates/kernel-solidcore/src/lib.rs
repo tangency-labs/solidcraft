@@ -558,7 +558,6 @@ pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
 pub use route::offset_faces;
-pub use route::query;
 pub use route::revolve;
 pub use route::revolve_joining_arcs;
 pub use route::revolve_whole;
