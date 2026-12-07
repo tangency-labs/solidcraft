@@ -48,10 +48,24 @@ pub enum UnitKind {
 /// A unit's kind and size: millimetres for lengths, radians for plane angles (1 for anything
 /// else, or a unit that cannot be read).
 pub fn unit_factor(ex: &Exchange, id: u64) -> Option<(UnitKind, f64)> {
-    factor(ex, id, 0)
+    factor(ex, id, 0, false)
 }
 
-fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
+/// The millimetres in length unit `#id`, when its size can be read: an `SI_UNIT` of the metre with
+/// its prefix, or a `CONVERSION_BASED_UNIT` of such a length. `None` for a unit that is not a
+/// length, or one whose size is not stated (a `CONTEXT_DEPENDENT_UNIT`, an `SI_UNIT` that is not
+/// the metre, a conversion to either), which [`unit_factor`] takes as 1 mm so that geometry still
+/// reads. A quantity that is not geometry, such as a density, must not guess its size.
+pub fn length_mm(ex: &Exchange, id: u64) -> Option<f64> {
+    match factor(ex, id, 0, true)? {
+        (UnitKind::Length, mm) => Some(mm),
+        _ => None,
+    }
+}
+
+/// [`unit_factor`]; `strict`: `None`, rather than 1, for a unit whose size is not stated, and for
+/// a conversion to a unit of another kind.
+fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKind, f64)> {
     if depth > 4 {
         return None;
     }
@@ -67,19 +81,24 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
         let base = match si.get(1).and_then(Param::as_enum) {
             Some("METRE") => 1000.0,
             Some("RADIAN") => 1.0,
-            _ => return Some((kind, 1.0)),
+            _ => return (!strict).then_some((kind, 1.0)),
         };
         return Some((kind, si_prefix(si.first()) * base));
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
         let m = ex.get(cb.get(1)?.as_ref_id()?)?;
-        let mp = m.params();
+        // The factor's value and unit are its measure record's, as for a mass ([`grams`]), whichever
+        // record a complex factor lists first.
+        let mp = m.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2).map_or(m.params(), |r| &r.params[..]);
         let v = mp.first()?.as_f64()?;
-        let (_, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
+        let (of, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1, strict)?;
+        if strict && of != kind {
+            return None;
+        }
         let x = v * f;
         return (x.is_finite() && x > 0.0).then_some((kind, x));
     }
-    Some((kind, 1.0))
+    (!strict).then_some((kind, 1.0))
 }
 
 /// The grams in mass unit `#id` (ISO 10303-41 `mass_unit`): an `SI_UNIT` of the gram with its

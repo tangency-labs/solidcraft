@@ -238,7 +238,8 @@ pub enum AppearanceTarget<'a> {
 
 /// The four override steps, in descending precedence. Imported paint is a display
 /// fallback, not an override or physical material, and is not a fifth step. A body's own
-/// file colour does hide its material's look, though: see [`Document::appearance_chain`].
+/// file colour does hide the look of a material from the same file, though: see
+/// [`Document::appearance_chain`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppearanceChain {
     pub face: Option<Look>,
@@ -259,6 +260,26 @@ impl AppearanceChain {
     pub fn resolved(&self) -> Option<&Look> {
         self.steps().into_iter().find_map(|(_, look)| look)
     }
+}
+
+/// Where a look a body shows comes from, when no one assigned it in this design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookSource {
+    /// The body's physical material.
+    Material,
+    /// The file the body was imported from.
+    Imported,
+}
+
+/// A look shown on a body, or on one face of it (`face`, a B-rep face index), that no one
+/// assigned in this design: [`Document::shown_unassigned_looks`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownLook {
+    pub look: Look,
+    pub source: LookSource,
+    /// The body's definition name (the name appearances are assigned by).
+    pub body: String,
+    pub face: Option<usize>,
 }
 
 /// The built-in appearance library: (name, colour, opacity).
@@ -302,8 +323,9 @@ impl Document {
     /// have no material assignment of their own: the material step is present only
     /// when their directly owned bodies all have the same material look. Empty or
     /// mixed components have no material step. Root is not an assignable component.
-    /// A body (or face) target whose body has a colour of its own from its file has no
-    /// material step either, as [`Self::model_body_look`] shows it (#25169).
+    /// A body (or face) target whose body has a colour of its own from its file, and still the
+    /// material that file gave it, has no material step either, as [`Self::model_body_look`]
+    /// shows it (#25169).
     pub fn appearance_chain(&self, state: &crate::ModelState, target: AppearanceTarget<'_>) -> crate::Result<AppearanceChain> {
         self.appearances.check_budget()?;
         match target {
@@ -349,17 +371,19 @@ impl Document {
     }
 
     /// A body's chain. `file_colour`: the body has a colour of its own from its file (see
-    /// [`has_file_colour`]). That colour is an appearance the file states, which a physical
-    /// material does not replace (as in other CAD tools: a material's look is only the default
-    /// for a body that has none), so the material step is left out and the body shows the file
-    /// colour through [`Self::display_look_with_look`]. Assigned face, body and component looks
-    /// still rank above it (#25169).
+    /// [`has_file_colour`]). While its material is still the one that same file gave it
+    /// ([`Self::material_from_file`]), the file states both, and its colour is what the part looks
+    /// like there: the material step is left out and the body shows the file colour through
+    /// [`Self::display_look_with_look`], as it did before imports brought materials. A material
+    /// assigned since the import shows its look over the file colour, as it always has. Assigned
+    /// face, body and component looks rank above both (#25169).
     fn body_appearance_chain(&self, name: &str, component: u64, file_colour: bool) -> AppearanceChain {
+        let file_wins = file_colour && self.material_from_file(name);
         AppearanceChain {
             face: None,
             body: self.appearances.bodies.get(name).cloned(),
             component: (component != 0).then(|| self.appearances.components.get(&component).cloned()).flatten(),
-            material: if file_colour { None } else { self.resolved_body_material(name).and_then(|material| self.material_look(material)) },
+            material: if file_wins { None } else { self.resolved_body_material(name).and_then(|material| self.material_look(material)) },
         }
     }
 
@@ -400,6 +424,52 @@ impl Document {
             }
         }
         looks
+    }
+
+    /// The looks bodies show that no one assigned in this design (#14856): imported face colours
+    /// that no face look of the design covers, and on a body with no body or component look, its
+    /// physical material's look, else the colour it was imported with. A body look counts only
+    /// where some face has no look of its own. A body is listed by its definition name, once
+    /// however often it is placed; a body with no colour of its own gives nothing.
+    pub fn shown_unassigned_looks(&self, state: &crate::ModelState) -> Vec<ShownLook> {
+        let owners = self.model_body_components(state);
+        let overrides = self.face_overrides_by_body();
+        let mut faces_done = std::collections::HashSet::new();
+        let mut body_done = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (b, owner) in state.bodies.iter().zip(owners) {
+            let name = b.definition_name();
+            if body_done.contains(name) {
+                continue;
+            }
+            // Face looks belong to the definition; a placement's component can only change
+            // whether the body look shows.
+            let mut covered = BTreeSet::new();
+            let mut authored = Vec::new();
+            if let Some(list) = overrides.get(name) {
+                self.apply_face_overrides_from(b, list.iter().copied(), &mut authored);
+            }
+            covered.extend(authored.iter().map(|(face, _)| *face));
+            for (face, look) in self.imported_face_colors(b) {
+                if covered.insert(face) && !faces_done.contains(name) {
+                    out.push(ShownLook { look, source: LookSource::Imported, body: name.to_string(), face: Some(face) });
+                }
+            }
+            faces_done.insert(name.to_string());
+            let chain = self.body_appearance_chain(name, owner, has_file_colour(b));
+            if chain.body.is_some() || chain.component.is_some() || covered.range(..b.body.face_count()).count() >= b.body.face_count().max(1) {
+                continue;
+            }
+            body_done.insert(name.to_string());
+            let shown = match chain.material {
+                Some(look) => Some((look, LookSource::Material)),
+                None => Self::display_look_with_look(b, None).map(|look| (look, LookSource::Imported)),
+            };
+            if let Some((look, source)) = shown {
+                out.push(ShownLook { look, source, body: name.to_string(), face: None });
+            }
+        }
+        out
     }
 
     /// Shared definition appearance for a computed occurrence body whose owning component is already known.
@@ -987,12 +1057,14 @@ mod tests {
         assert!(doc.appearance_chain(&state, AppearanceTarget::Component(99)).is_err());
     }
 
-    /// A colour the file gives a body shows over its physical material's look; assigned looks
-    /// still rank above both; a body with no colour of its own shows its material's look (#25169).
+    /// A colour the file gives a body shows over the look of the physical material the same file
+    /// gave it; assigned looks still rank above both; a body with no colour of its own shows its
+    /// material's look (#25169).
     #[test]
     fn a_bodys_file_colour_shows_over_its_materials_look() {
         let (mut doc, mut state) = chain_fixture();
         doc.materials.insert("B".into(), "Brass".into());
+        doc.file_materials.insert("B".into(), "Brass".into());
         let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
         // No colour of its own: the material's look.
         assert_eq!(doc.model_body_look(&state.bodies[0]), Some(brass.clone()));
@@ -1027,6 +1099,36 @@ mod tests {
         assert_eq!(doc.model_display_look(&state.bodies[0]), library("ABS - Red"));
         assert_eq!(doc.body_color(&state.bodies[0]), Some([196. / 255., 40. / 255., 40. / 255.]));
         assert_eq!(doc.appearance_chain(&state, AppearanceTarget::Body("B")).unwrap().active(), Some("body"));
+    }
+
+    /// The file colour shows over a material only while that material is the one the same file
+    /// gave the body (#25169 review, raised by CodeRabbit). A material assigned since the import,
+    /// or one a design gave a coloured body before imports brought materials (no `file_materials`
+    /// entry), shows its look, as on `main`. A rename keeps where the material came from.
+    #[test]
+    fn a_material_assigned_after_import_shows_over_the_file_colour() {
+        let (mut doc, mut state) = chain_fixture();
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        let carried = Look::imported([51, 102, 153], 1.0, None);
+        state.bodies[0].imported = Some(std::sync::Arc::new(ImportedLook { color: Some([0.2, 0.4, 0.6]), ..Default::default() }));
+        let shown = |doc: &Document, state: &crate::ModelState| doc.model_display_look(&state.bodies[0]);
+        // A design from before imports brought materials: the user's Brass shows.
+        doc.materials.insert("B".into(), "Brass".into());
+        assert_eq!(shown(&doc, &state), Some(brass.clone()));
+        assert_eq!(doc.appearance_chain(&state, AppearanceTarget::Body("B")).unwrap().active(), Some("material"));
+        // The import gave it Brass: the file's colour shows.
+        doc.file_materials.insert("B".into(), "brass".into());
+        assert!(doc.material_from_file("B"));
+        assert_eq!(shown(&doc, &state), Some(carried.clone()));
+        // The user picks Steel since: Steel's look shows.
+        doc.materials.insert("B".into(), "Steel".into());
+        assert!(!doc.material_from_file("B"));
+        assert_eq!(shown(&doc, &state), crate::appearance::material_look("Steel"));
+        assert_eq!(doc.appearance_chain(&state, AppearanceTarget::Body("B")).unwrap().active(), Some("material"));
+        // Renamed, it keeps where its material came from.
+        doc.materials.insert("B".into(), "Brass".into());
+        doc.rename_body_keys("B", "B2");
+        assert!(doc.material_from_file("B2") && !doc.material_from_file("B"));
     }
 
     #[test]

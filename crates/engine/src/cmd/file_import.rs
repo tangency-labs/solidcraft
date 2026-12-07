@@ -788,14 +788,23 @@ pub(crate) fn add_into_component(
 
 /// Give each of the feature's bodies named in `stated` the physical material its file states
 /// (#25169), as [`file_material`] finds or makes it in the design. A body whose material is the
-/// default, or for which none can be found or made, is left with the default.
+/// default, or for which none can be found or made, is left with the default. Each material is
+/// noted as the file's (`file_materials`), so that the body's file colour shows over its look
+/// until another material is assigned; a body of the feature the file gives none has no such note.
 fn assign_materials(s: &mut Session, feature: u64, stated: &[(&str, &solidcraft_kernel::FileMaterial)]) {
+    let built: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+    for name in &built {
+        if s.doc.file_materials.contains_key(name) {
+            s.doc_mut().file_materials.remove(name);
+        }
+    }
     for (name, m) in stated {
-        if !s.model.state().bodies.iter().any(|b| b.feature == feature && b.name == *name) {
+        if !built.iter().any(|b| b == name) {
             continue;
         }
         if let Some(material) = file_material(s.doc_mut(), m).filter(|m| m != solidcraft_doc::DEFAULT_MATERIAL) {
-            s.doc_mut().materials.insert((*name).to_string(), material);
+            s.doc_mut().materials.insert((*name).to_string(), material.clone());
+            s.doc_mut().file_materials.insert((*name).to_string(), material);
         }
     }
 }
@@ -809,9 +818,11 @@ fn assign_materials(s: &mut Session, feature: u64, stated: &[(&str, &solidcraft_
 /// - with a name alone: the built-in or design material of that name, if there is one;
 /// - with a density alone, or a density no material may have: none (nothing names it).
 ///
-/// Names are compared without regard to ASCII case; a name is cut to 128 characters.
+/// Names are compared without regard to ASCII case; a name is cut to 128 characters, and trimmed
+/// again after the cut, as the design trims a name it looks up ([`solidcraft_doc::Document::user_material`]).
 fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::FileMaterial) -> Option<String> {
-    let name: String = m.name.as_deref()?.trim().chars().take(128).collect();
+    let cut: String = m.name.as_deref()?.trim().chars().take(128).collect();
+    let name = cut.trim_end().to_string();
     if name.is_empty() {
         return None;
     }

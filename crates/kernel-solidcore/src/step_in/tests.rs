@@ -5121,7 +5121,7 @@ fn a_swept_tube_wall_with_its_seam_on_the_knots_start_reads_whole() {
         .faces
         .iter()
         .filter_map(|face| {
-            let domain = solidcraft_geom::brep::eval::SurfaceEval::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+            let domain = solidcraft_kernel_services::brep::eval::SurfaceEval::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
             domain.period[0].map(|period| (domain.range[0], period))
         })
         .collect();
@@ -5152,7 +5152,7 @@ fn assert_periodic_trim_domains_and_seams(body: &Body) {
     let record = body.record();
     let mut seams = 0;
     for (fi, face) in record.faces.iter().enumerate() {
-        let domain = solidcraft_geom::brep::eval::SurfaceEval::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+        let domain = solidcraft_kernel_services::brep::eval::SurfaceEval::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
@@ -6345,6 +6345,40 @@ fn parts_sharing_a_solid_each_give_it_their_own_material() {
         + &material_property(700, "#50", "Steel", "7850.")
         + &material_property(720, "#70", "Aluminium", "2700.");
     assert_eq!(cube_with(&shared), vec![(101, file("Steel", 7.85)), (101, file("Aluminium", 2.7))]);
+}
+
+/// A representation two parts both own keeps, where one of them maps it, that part's material,
+/// not the other part's for having the lower id (#25169 review, raised by CodeRabbit): the
+/// Aluminium part's shape #60 maps #63, which holds the cube and which a relationship links to
+/// #60, so that both parts own both. Every body of each part has its own part's material.
+#[test]
+fn a_mapped_representation_two_parts_own_keeps_the_mapping_parts_material() {
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += MATERIAL_UNITS;
+    t += &(product(50, "Steel part")
+        + &product(70, "Aluminium part")
+        + "#63=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);
+#64=SHAPE_DEFINITION_REPRESENTATION(#54,#63);
+           #60=SHAPE_REPRESENTATION('',(#61,#65),#20);
+#61=MAPPED_ITEM('',#62,#65);
+#62=REPRESENTATION_MAP(#65,#63);
+           #81=SHAPE_DEFINITION_REPRESENTATION(#74,#60);
+#82=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#63);
+           #65=AXIS2_PLACEMENT_3D('',#66,$,$);
+#66=CARTESIAN_POINT('',(0.,0.,0.));
+" + &material_property(700, "#50", "Steel", "7850.")
+        + &material_property(720, "#70", "Aluminium", "2700."));
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    let got: Vec<(String, Option<FileMaterial>)> =
+        imp.bodies.iter().map(|b| (b.path.last().cloned().unwrap_or_default(), b.material.clone())).collect();
+    assert!(got.iter().any(|(part, _)| part == "Aluminium part") && got.iter().any(|(part, _)| part == "Steel part"), "{got:?}");
+    for (part, material) in &got {
+        let want = if part == "Steel part" { file_material("Steel", 7.85) } else { file_material("Aluminium", 2.7) };
+        assert_eq!(material, &want, "{part}: {got:?}");
+    }
 }
 
 /// A surface model of the cube's closed shell beside a unit square sheet at z = 5: the shell comes

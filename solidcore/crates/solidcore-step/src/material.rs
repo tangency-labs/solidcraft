@@ -23,7 +23,7 @@ use solidcore::math::det;
 
 use crate::p21::{Exchange, Param};
 use crate::topology;
-use crate::units::{self, UnitKind};
+use crate::units;
 
 /// The name every material property carries.
 const NAME: &str = "material property";
@@ -183,7 +183,7 @@ fn grams_per_cm3(ex: &Exchange, id: u64) -> Option<(f64, f64)> {
             masses += 1;
             above *= grams;
         } else {
-            let (UnitKind::Length, mm) = units::unit_factor(ex, unit)? else { return None };
+            let mm = units::length_mm(ex, unit)?;
             length += exponent;
             // The unit in centimetres (10 mm), to the power's size.
             let power = det::powi(mm / 10.0, i32::try_from(exponent.abs()).ok()?);

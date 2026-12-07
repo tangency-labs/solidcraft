@@ -563,10 +563,10 @@ struct Reader {
     /// (Product definition, item) → the material a shape aspect of that part states for the item:
     /// it wins over the part's, where that part holds the item.
     aspect_materials: HashMap<(u64, u64), FileMaterial>,
-    /// Representation → the product definition whose own shape it is (one of its shape
-    /// representations, or one linked to them), the first by id; filled only when the file
-    /// states a material.
-    rep_owner: HashMap<u64, u64>,
+    /// Representation → the product definitions whose own shape it is (one of their shape
+    /// representations, or one linked to them), in id order; filled only when the file states a
+    /// material.
+    rep_owner: HashMap<u64, Vec<u64>>,
     /// The product definition whose shape the walk is reading: set by [`Reader::node`], and by a
     /// mapped item whose representation is another part's own shape (a mapped-item assembly)
     /// while that is read; `None` outside every product.
@@ -1140,7 +1140,10 @@ impl Reader {
         owned.sort();
         for (pd, reps) in owned {
             for r in self.rep_closure(&reps) {
-                self.rep_owner.entry(r).or_insert(pd);
+                let owners = self.rep_owner.entry(r).or_default();
+                if !owners.contains(&pd) {
+                    owners.push(pd);
+                }
             }
         }
     }
@@ -1386,10 +1389,14 @@ impl Reader {
                     let Some(map) = self.mapped_item(item) else { continue };
                     match self.mapped_placement(&map, u, m) {
                         Ok(mm) => {
-                            // Another part's own shape, mapped here, is read as that part's.
+                            // Another part's own shape, mapped here, is read as that part's (the
+                            // first by id, of several); one this part owns too stays this part's,
+                            // whichever has the lower id (#25169 review, raised by CodeRabbit).
                             let outer = self.walk_owner;
-                            if let Some(&pd) = self.rep_owner.get(&map.rep) {
-                                self.walk_owner = Some(pd);
+                            if let Some(owners) = self.rep_owner.get(&map.rep)
+                                && !outer.is_some_and(|pd| owners.contains(&pd))
+                            {
+                                self.walk_owner = owners.first().copied();
                             }
                             for r in self.rep_closure(&[map.rep]) {
                                 self.rep_bodies(r, &mm, path, product, instance, out, depth + 1);
