@@ -820,6 +820,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.named_views.clear();
     part.home_view = None;
     part.saved_sections.clear();
+    part.saved_motion_envelopes.clear();
     part.configs = Default::default();
     part.assembly = Default::default();
     // Routes belong to the host root, even when all their anchors are inside the extracted component.

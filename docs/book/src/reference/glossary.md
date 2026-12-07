@@ -748,6 +748,14 @@ them. The *first moments* are the mass times the centre of mass.
 - **Elsewhere:** moment of inertia, inertia tensor, mass moment of inertia.
 - **For translators:** not the second moment of area of a cross-section, a different quantity.
 
+### motion envelope
+
+The space a solid body occupies at any point as it moves through a given range.
+
+- **In SolidCraft:** Motion Envelope compares the swept space of a body on a slider joint
+  with selected fixed bodies. A saved analysis retains the inputs to compute the shape again.
+- **Elsewhere:** swept volume, motion envelope.
+
 ### motion model
 
 What a 3D mouse's cap moves: the model, or a camera that looks at the point the view turns about.

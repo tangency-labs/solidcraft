@@ -1166,7 +1166,9 @@ fn display_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::D
 /// a dialog with a live preview, several modelled threads at once, and a Section Stack, which
 /// fits a sketch for every plane of the stack (seconds on a large scan) and has no preview.
 fn computes_on_ok(d: &Dialog) -> bool {
-    d.previews() || (matches!(d.kind, Kind::Thread { .. }) && sels(d, 0).len() > 1) || matches!(d.kind, Kind::MeshSectionStack { .. })
+    d.previews()
+        || (matches!(d.kind, Kind::Thread { .. }) && sels(d, 0).len() > 1)
+        || matches!(d.kind, Kind::MeshSectionStack { .. } | Kind::Assembly(crate::dialogs_assembly::Asm::MotionEnvelope(_)))
 }
 
 /// Desktop feature dialogs evaluate the entire command and its dependent suffix once; so does
@@ -6470,6 +6472,7 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         // changed by Save or left as it was by Cancel.
         Kind::Section { add: true, .. } => ("Save", "Done"),
         Kind::Section { .. } => ("Save", "Cancel"),
+        Kind::Assembly(crate::dialogs_assembly::Asm::MotionEnvelope(_)) => ("ui.save", "ui.close"),
         _ => ("OK", "Cancel"),
     }
 }
@@ -6600,6 +6603,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(_) => crate::dialogs_save_mesh::ready(&d.inputs),
+        Kind::Assembly(crate::dialogs_assembly::Asm::MotionEnvelope(_)) => crate::dialogs_assembly::motion_envelope_can_save(app, &d),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A drawing whose Resolution was just changed is being measured again, and the Simplify

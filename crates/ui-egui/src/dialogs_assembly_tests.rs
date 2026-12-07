@@ -3865,6 +3865,63 @@ fn drive_reports_all_constrained_and_suppressed_joints() {
     assert!(crate::scenario::handle_at("drive:edit_joint").is_none());
 }
 
+#[test]
+fn motion_envelope_dialog_checks_saves_and_reopens_a_slider_travel() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    for (name, body, x) in [("Base", "Base solid", 0), ("Carriage", "Carriage solid", 20)] {
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.app.run("component.create", json!({"name":name})).unwrap();
+        h.app.run("solid.box", json!({"length":10, "width":10, "height":10, "corner":[x,0,0], "body_name":body})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    let base = occ(&h.app, "Base");
+    h.app.run("occurrence.ground", json!({"occurrence":base, "grounded":true})).unwrap();
+    h.app.run("joint.create", json!({"type":"slider", "a":{"face":[10,5,5]}, "b":{"face":[20,5,5]}, "name":"Travel axis"})).unwrap();
+    h.app.run("joint.limits", json!({"joint":"Travel axis", "min":0, "max":30})).unwrap();
+    h.app.run("solid.box", json!({"length":1, "width":1, "height":1, "corner":[28,2,2], "body_name":"Mid-stroke stop"})).unwrap();
+    let bodies_before = h.app.session.world_state().unwrap().bodies.len();
+
+    h.step(&json!({"start":"inspect.motion_envelope"})).unwrap();
+    let mut dialog = h.app.dialog.take().expect("the shared design tool panel opened");
+    assert_eq!(dialog.inputs.len(), 2);
+    dialog.pick(&h.app.session, Sel::Body { name: "Carriage solid".into() });
+    dialog.active = 1;
+    dialog.pick(&h.app.session, Sel::Body { name: "Mid-stroke stop".into() });
+    h.app.dialog = Some(dialog);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"motion_envelope:compute"}})).unwrap();
+    h.frames(2);
+    let labels = harness_text(&h);
+    assert!(crate::scenario::handle_at("motion_envelope:result").is_some(), "the tool published a successful report: {labels:?}");
+    assert!(labels.iter().any(|text| text.contains("Intersects: Mid-stroke stop")), "the obstacle is inside the swept space: {labels:?}");
+    assert!(h.app.session.doc.saved_motion_envelopes.is_empty(), "Compute is read-only");
+
+    h.step(&json!({"click":{"handle":"motion_envelope:name"}})).unwrap();
+    h.step(&json!({"text":"Travel envelope"})).unwrap();
+    h.frames(2);
+    let save = apply_commands(&h.app, h.app.dialog.as_ref().expect("the named analysis is ready to save"))
+        .unwrap_or_else(|error| panic!("the Save fields are valid: {error}; {:?}", harness_text(&h)));
+    assert_eq!((save[0].0.as_str(), &save[0].1["name"]), ("inspect.motion_envelope.save", &json!("Travel envelope")));
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.saved_motion_envelopes.first().map(|saved| saved.name.as_str()), Some("Travel envelope"));
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), bodies_before, "saving creates no part");
+
+    open_motion_envelope(&mut h.app, "Travel envelope");
+    h.frames(2);
+    assert!(
+        crate::scenario::handle_at("motion_envelope:result").is_some(),
+        "opening a saved analysis recomputes and displays it: {:?}",
+        harness_text(&h)
+    );
+    // Give the extra saved-analysis management rows room below the report.
+    h.call("ui.resize", json!({"width":1280,"height":1000}));
+    h.step(&json!({"click":{"handle":"motion_envelope:delete"}})).unwrap();
+    assert!(h.app.session.doc.saved_motion_envelopes.is_empty());
+}
+
 /// Motion Trace on the four-bar: a pick on the coupler and the first joint (the crank) driven a
 /// turn give the trace's parameters, and OK keeps the path as a 3D sketch spline. A pick on the
 /// coupler where an exploded view shows it traces from where the coupler is placed.

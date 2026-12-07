@@ -6775,6 +6775,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         named_selections,
         home_view,
         saved_sections,
+        saved_motion_envelopes,
         notes,
         annotations,
         welds,
@@ -6833,6 +6834,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *named_selections == b.named_selections
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
+        && *saved_motion_envelopes == b.saved_motion_envelopes
         && *notes == b.notes
         && *annotations == b.annotations
         && *welds == b.welds
