@@ -25,6 +25,9 @@ use solidcore_record::brep::history::History;
 /// The display plan a GPU viewport evaluates, as a kernel hands it (`cad-mesh`, which belongs to no
 /// kernel; [`held::HeldBody::display_plan`]).
 pub use cad_mesh::DisplayPlan;
+/// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
+/// with no kernel crate has them.
+pub use cad_mesh::{Mesh, MeshTolerance};
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
 pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};

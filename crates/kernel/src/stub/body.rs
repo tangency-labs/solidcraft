@@ -14,6 +14,7 @@ use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlaneD
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{BodyDistance, FaceLabel, MaterialSides, Members, PointClass};
+pub use solidcraft_kernel_api::{Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
@@ -139,6 +140,14 @@ impl Body {
     pub fn size(&self) -> f64 {
         let d = self.held.bounds().map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt());
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
+    }
+
+    /// A mesh of the body within `tolerance`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it meshes no body.
+    pub fn mesh(&self, _tolerance: &MeshTolerance) -> Result<Mesh> {
+        refused("a mesh of the body")
     }
 
     /// The body's modelling tolerance, as its kernel gives it; counted, and NaN, where it gives
@@ -579,6 +588,7 @@ mod tests {
         assert!(body.tolerance().is_nan());
         assert_eq!(body.validity(), vec![NO_KERNEL.to_owned()]);
         assert!(body.try_record().is_err());
+        assert!(body.mesh(&MeshTolerance::chord(0.1)).is_err());
         assert_eq!(body.require_brep("a lip"), Err(KernelError::Failed(format!("a lip: {NO_KERNEL}"))));
         assert!(brep_record(&body).is_err() && shared_brep_record(&body).is_err());
         assert_eq!(guard("lip", || Ok(3)), Ok(3));
