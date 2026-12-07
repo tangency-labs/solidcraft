@@ -319,7 +319,7 @@ mod imp {
         // corner where they meet blends them again with it (crate::blend_corner).
         let fillet_turn = turn;
         let turn = smlib_turn(fillet_turn);
-        let out = match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn)? {
+        match crate::blend_corner::later_corners(body, &picked.edges, sizes, fillet_turn)? {
             Some((later, new)) => reblend(body, what, &later, turn).map(|(b, dropped_new)| {
                 // A picked seam has no round of its own: only the new edges can be removed.
                 let dropped = picked
@@ -336,8 +336,7 @@ mod imp {
             .map(|(out, dropped, _)| {
                 (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), fillet_turn), dropped)
             }),
-        };
-        out
+        }
     }
 
     /// Where two picked edges end at a vertex where both their creases close up

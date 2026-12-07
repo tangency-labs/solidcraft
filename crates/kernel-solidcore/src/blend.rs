@@ -3261,10 +3261,8 @@ mod tests {
             );
             // The words stay the wrapper's error's own, byte for byte (KernelError into kernel-api, A3).
             assert_eq!(made.to_string(), format!("the operation failed: {CALL}: {e}"));
-            for err in [&made] {
-                assert_eq!(err.wrapper_status() == Some(1001), err.to_string().contains("(status 1001)"), "{err:?}");
-                assert_eq!(err.failed_words().map(|w| format!("the operation failed: {w}")), Some(err.to_string()));
-            }
+            assert_eq!(made.wrapper_status() == Some(1001), made.to_string().contains("(status 1001)"), "{made:?}");
+            assert_eq!(made.failed_words().map(|w| format!("the operation failed: {w}")), Some(made.to_string()));
         }
         assert_eq!(KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_status(), None);
     }
