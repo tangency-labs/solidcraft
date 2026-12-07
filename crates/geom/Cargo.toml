@@ -12,6 +12,7 @@ workspace = true
 solidcraft-math = { workspace = true }
 solidcraft-kernel-services = { workspace = true }
 cad-values = { workspace = true }
+cad-nurbs = { workspace = true }
 serde = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-tess = { workspace = true }

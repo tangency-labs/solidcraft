@@ -49,10 +49,12 @@ pub mod subdivision;
 pub mod surface_texture;
 pub mod table;
 /// The plan evaluator and the display plan, solidcore-tess's (RFC 0003, items 1.1 and 1.8;
-/// `solidcore_tess::eval`), under their old path.
+/// `solidcore_tess::eval`), under their old path. The B-spline basis and its limits are the
+/// neutral `cad-nurbs` (the same functions the plan evaluator runs).
 pub mod tess {
+    pub use cad_nurbs::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_SPLINE_DEGREE, basis, basis_ders, span_of};
     use solidcore_tess::SurfaceJet as PlanSurfaceJet;
-    pub use solidcore_tess::eval::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_SPLINE_DEGREE, basis, basis_ders, span_of, uv};
+    pub use solidcore_tess::eval::uv;
     pub use solidcore_tess::nurbs_derivs;
     pub use solidcore_tess::{EvalCurve, EvalSurface, FacePlan, TessPlan};
 

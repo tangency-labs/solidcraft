@@ -6665,6 +6665,7 @@ dependencies = [
 name = "solidcraft-geom"
 version = "0.57.0"
 dependencies = [
+ "cad-nurbs",
  "cad-values",
  "serde",
  "serde_json",
