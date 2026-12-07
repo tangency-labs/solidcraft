@@ -139,9 +139,8 @@ fn spline_backspace_removes_pending_points_and_keeps_the_tool_ready() {
 
 #[test]
 fn sketch_keys_outside_a_sketch_sketch_on_the_selected_plane_and_start_their_tool() {
-    for (key, cmd) in
-        [("C", "sketch.circle.center"), ("L", "sketch.line"), ("R", "sketch.rectangle.two_point"), ("D", "sketch.dimension"), ("P", "sketch.project")]
-    {
+    // D is not among them: outside a sketch it dimensions on an annotation plane (RFC 0025), below.
+    for (key, cmd) in [("C", "sketch.circle.center"), ("L", "sketch.line"), ("R", "sketch.rectangle.two_point"), ("P", "sketch.project")] {
         let mut h = Harness::new();
         h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
         press(&mut h, key);
@@ -157,6 +156,11 @@ fn sketch_keys_outside_a_sketch_sketch_on_the_selected_plane_and_start_their_too
             assert!(h.app.dialog.is_none(), "{key}: dialog left open");
         }
     }
+    let mut h = Harness::new();
+    h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+    press(&mut h, "D");
+    assert!(h.app.session.active_sketch.is_none(), "D: no sketch opened");
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::ModelGdt(_))), "D: the plane Dimension tool");
 }
 
 #[test]
@@ -660,7 +664,10 @@ fn the_kept_sketch_tab_sits_after_model_and_its_tools_start_a_sketch() {
     assert_eq!(crate::workspace::visible_tabs(&h.app)[..2], ["MODEL", "SKETCH"]);
     let info = |h: &Harness, id: &str| crate::render_workspace::interactive_command_info(&h.app, solidcraft_engine::find_command(id).unwrap());
     assert!(info(&h, "sketch.line").enabled && info(&h, "sketch.project").enabled);
-    assert!(!info(&h, "sketch.dimension").enabled && !info(&h, "sketch.trim").enabled && !info(&h, "sketch.finish").enabled);
+    assert!(!info(&h, "sketch.trim").enabled && !info(&h, "sketch.finish").enabled);
+    // Dimension works outside a sketch too, on an annotation plane (RFC 0025), except on the
+    // kept Sketch tab, whose tools start a sketch first.
+    assert!(info(&h, "sketch.dimension").enabled);
 
     // A plane selected first: the sketch opens on it and the tool is out.
     h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
