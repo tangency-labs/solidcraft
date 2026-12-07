@@ -322,9 +322,10 @@ impl Seeded {
             4 => (self.next() >> 11) as f64 / (1u64 << 53) as f64 * 2e-12 - 1e-12,
             _ => {
                 let mantissa = (self.next() >> 11) as f64 / (1u64 << 53) as f64 + 1.0;
-                let exponent = (self.next() % 1200) as i32 - 600;
+                // 2^-600 ..= 2^599, built from its biased exponent (600 below to 599 above 1023).
+                let power = f64::from_bits((self.next() % 1200 + 423) << 52);
                 let sign = if self.next() & 1 == 0 { 1.0 } else { -1.0 };
-                sign * mantissa * 2f64.powi(exponent)
+                sign * mantissa * power
             }
         }
     }
