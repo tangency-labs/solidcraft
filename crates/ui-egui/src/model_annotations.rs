@@ -381,6 +381,7 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
         (DATUMS, tr!("ui.annotations_show_datums"), tr!("ui.annotations_hide_datums")),
         (NOTES, tr!("ui.annotations_show_notes"), tr!("ui.annotations_hide_notes")),
         (crate::model_weld_symbols::WELDS, tr!("ui.annotations_show_welds"), tr!("ui.annotations_hide_welds")),
+        (crate::model_bend_notes::BENDS, tr!("ui.annotations_show_bends"), tr!("ui.annotations_hide_bends")),
     ]
     .into_iter()
     .map(|(kind, show, hide)| {
@@ -413,7 +414,13 @@ pub(crate) fn browser_rows(
     // Weld symbols are the root's: welds belong to the design.
     let welds: Vec<(u64, String)> =
         if component == 0 { crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone())).collect() } else { Vec::new() };
-    if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
+    // Bend notes are the root's too: they are saved with the design.
+    let bends: Vec<(u64, String, bool)> = if component == 0 {
+        crate::model_bend_notes::worked(app).iter().map(|b| (b.id, b.text.clone().unwrap_or_default(), b.lost)).collect()
+    } else {
+        Vec::new()
+    };
+    if (planes.is_empty() && notes.is_empty() && welds.is_empty() && bends.is_empty()) || app.tree.search.on() {
         return None;
     }
     let key = folder_key(component);
@@ -511,7 +518,51 @@ pub(crate) fn browser_rows(
     }
     notes_rows(app, rows, component, &notes, depth + 1, folder_shown);
     weld_rows(app, rows, &welds, depth + 1, folder_shown);
+    bend_rows(app, rows, &bends, depth + 1, folder_shown);
     menu
+}
+
+/// The Bend Notes group after Weld Symbols (RFC 0025, §4.6): a row per bend note, its bend's text,
+/// marked when its bend is lost; the group's eye shows or hides them all, as the folder menu's Bend
+/// Notes item does.
+fn bend_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, bends: &[(u64, String, bool)], depth: usize, folder_shown: bool) {
+    use crate::browser::{Row, Spec, is_open, node_row, toggle};
+    if bends.is_empty() {
+        return;
+    }
+    let key = kind_key(0, crate::model_bend_notes::BENDS);
+    let open = is_open(app, &key, true);
+    let shown = !app.session.folder_hidden(&key);
+    let r = node_row(
+        rows,
+        Spec { key: &key, ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            eye: Some(shown),
+            icon: "folder",
+            label: tr!("ui.annotations_bends"),
+            dim: !shown || !folder_shown,
+            ..Default::default()
+        },
+    );
+    if r.eye {
+        let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [key], "visible": !shown}));
+    } else if r.fold || r.clicked {
+        toggle(app, &key, true);
+    }
+    if !open {
+        return;
+    }
+    for (id, label, lost) in bends {
+        let row_key = format!("bend_note:{id}");
+        let status = lost.then_some(crate::ui_kit::Status::Warning);
+        node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row { depth: depth + 1, icon: "drawing_note", label, name: true, status, dim: !shown || !folder_shown, ..Default::default() },
+        );
+    }
 }
 
 /// The Weld Symbols group after Notes (RFC 0025, §5.2): a row per weld with a symbol; the group's

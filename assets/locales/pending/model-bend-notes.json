@@ -1,0 +1,37 @@
+{
+  "en": {
+    "ui.annotations_bends": "Bend Notes",
+    "ui.annotations_hide_bends": "Hide Bend Notes",
+    "ui.annotations_show_bends": "Show Bend Notes"
+  },
+  "ar": {
+    "ui.annotations_bends": "ملاحظات الثني",
+    "ui.annotations_hide_bends": "إخفاء ملاحظات الثني",
+    "ui.annotations_show_bends": "إظهار ملاحظات الثني"
+  },
+  "de": {
+    "ui.annotations_bends": "Biegehinweise",
+    "ui.annotations_hide_bends": "Biegehinweise ausblenden",
+    "ui.annotations_show_bends": "Biegehinweise einblenden"
+  },
+  "he": {
+    "ui.annotations_bends": "הערות כיפוף",
+    "ui.annotations_hide_bends": "הסתרת הערות כיפוף",
+    "ui.annotations_show_bends": "הצגת הערות כיפוף"
+  },
+  "ja": {
+    "ui.annotations_bends": "曲げ注記",
+    "ui.annotations_hide_bends": "曲げ注記を非表示",
+    "ui.annotations_show_bends": "曲げ注記を表示"
+  },
+  "vi": {
+    "ui.annotations_bends": "Ghi chú uốn",
+    "ui.annotations_hide_bends": "Ẩn ghi chú uốn",
+    "ui.annotations_show_bends": "Hiện ghi chú uốn"
+  },
+  "zh": {
+    "ui.annotations_bends": "折弯注释",
+    "ui.annotations_hide_bends": "隐藏折弯注释",
+    "ui.annotations_show_bends": "显示折弯注释"
+  }
+}
