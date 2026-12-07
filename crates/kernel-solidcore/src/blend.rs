@@ -728,7 +728,6 @@ pub const SETBACK_AT_LEAST: &str = "the smallest setback that builds is ";
 pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_setback");
     body.require_brep("fillet")?;
-    setbacks_reach(body, edges, radius, setbacks)?;
     crate::blend_smlib::fillet_setback(body, edges, radius, setbacks).and_then(|b| closed(body, b))
 }
 
@@ -787,46 +786,28 @@ fn over_body_alone(joined: Body, body: &Body, edge: usize) -> Body {
     }
 }
 
-/// Refuses a setback that does not reach past where its corner's rounds meet without one
-/// ([`setback_minimum`]), naming the least it must exceed, at a corner where every edge is one
-/// of `edges` (the others are SMLib's to refuse). SMLib fails there with its own status
-/// (smlib_blend_setback): its patch does not join contact lines that already cross.
-fn setbacks_reach(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<()> {
-    let faces = Faces::of(body)?;
-    let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
-    let picked: BTreeSet<usize> = picked.into_iter().collect();
-    for (at, distance) in setbacks {
-        let Some(v) = corner_vertex(body, &faces, *at) else { continue };
-        let all_rounded = (0..faces.rec.edges.len())
-            .filter(|e| faces.rec.edges.get(*e).is_some_and(|x| !x.uses.is_empty() && x.vertices.contains(&v)))
-            .all(|e| picked.contains(&e));
-        if !all_rounded {
-            continue;
-        }
-        let Some(least) = setback_minimum(&faces, v, radius) else { continue };
-        if *distance <= least * (1.0 + 1e-9) {
-            let p = faces.point(v).unwrap_or(*at);
-            let shown = format!("{:.4}", least).trim_end_matches('0').trim_end_matches('.').to_string();
-            let why =
-                if (least - radius).abs() <= radius * 1e-9 { format!("more than the radius ({shown} mm)") } else { format!("more than {shown} mm") };
-            return Err(KernelError::Invalid(format!(
-                "the setback must be {why} at the corner ({:.3}, {:.3}, {:.3}): the rounds' contact lines meet {shown} mm from it along its edges, \
-                 and the corner's patch starts past that",
-                p.x, p.y, p.z
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The least setback the corner at the vertex nearest `at` takes with rounds of `radius`
-/// ([`setback_minimum`]): a setback there must be more than this, or [`fillet_setback`] and
-/// [`fillet_g2_corners`] refuse it. `None` where no vertex is near `at`, or at a corner whose
-/// least SMLib decides (one with a curved face or edge).
+/// The least setback the corner at the vertex nearest `at` takes with rounds of `radius` on
+/// every edge there: where the rounds' contact lines meet along its edges, the farthest from
+/// it, as solidcore names it refusing a setback short of that. A setback must be more than
+/// this, or [`fillet_setback`] and [`fillet_g2_corners`] refuse it (a longer one may still be
+/// too short for the corner's fill, which their refusal names). `None` where no vertex is near
+/// `at`, at a vertex with fewer than three edges, and where solidcore names none.
 pub fn fillet_least_setback(body: &Body, at: Vec3, radius: f64) -> Result<Option<f64>> {
     body.require_brep("fillet")?;
     let faces = Faces::of(body)?;
-    Ok(corner_vertex(body, &faces, at).and_then(|v| setback_minimum(&faces, v, radius)))
+    let Some(v) = corner_vertex(body, &faces, at) else { return Ok(None) };
+    let Some(corner) = faces.point(v) else { return Ok(None) };
+    let at_corner: Vec<usize> =
+        (0..faces.rec.edges.len()).filter(|e| faces.rec.edges.get(*e).is_some_and(|x| !x.uses.is_empty() && x.vertices.contains(&v))).collect();
+    if at_corner.len() < 3 {
+        return Ok(None);
+    }
+    let mut picks = Vec::with_capacity(at_corner.len());
+    for e in at_corner {
+        let Some(p) = crate::curvature_comb::edge_middle(body, e)? else { return Ok(None) };
+        picks.push(p);
+    }
+    crate::blend_smlib::least_setback(body, &picks, radius, corner)
 }
 
 /// The vertex a setback at `at` names: the nearest, within the reach the setbacks take.
@@ -838,50 +819,6 @@ fn corner_vertex(body: &Body, faces: &Faces, at: Vec3) -> Option<u32> {
         .filter(|(d, _)| *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, v)| v)
-}
-
-/// The least setback a corner of rounds of `radius` at `vertex` takes: on each face at the
-/// corner, the contact lines (rails) of the two rounded edges beside it cross, and a setback
-/// must reach past that crossing along both edges (smlib_blend_setback). A rail lies
-/// r tan(psi / 2) from its edge, psi the angle between the outward normals of the edge's two
-/// faces (r on faces square to each other); the rails of edges at angle alpha on a face, d1 and
-/// d2 from them, cross (d2 + d1 cos alpha) / sin alpha along the first edge from the vertex.
-/// Exact for planar faces and straight edges; `None` for a corner with any other (left to SMLib)
-/// or one it cannot read.
-fn setback_minimum(faces: &Faces, vertex: u32, radius: f64) -> Option<f64> {
-    let at: Vec<usize> =
-        (0..faces.rec.edges.len()).filter(|e| faces.rec.edges.get(*e).is_some_and(|x| !x.uses.is_empty() && x.vertices.contains(&vertex))).collect();
-    if at.len() < 3 {
-        return None;
-    }
-    // Each edge's direction away from the vertex and its rail's distance from it.
-    let mut away = Vec::with_capacity(at.len());
-    let mut rail = Vec::with_capacity(at.len());
-    for e in &at {
-        let [a, b] = faces.rec.edges.get(*e)?.vertices;
-        if a == b || !faces.straight(*e) {
-            return None;
-        }
-        let (pa, pb) = faces.ends(*e)?;
-        away.push(if a == vertex { (pb - pa).normalized()? } else { (pa - pb).normalized()? });
-        let [f, g]: [u32; 2] = faces.faces_of(*e).into_iter().collect::<Vec<_>>().try_into().ok()?;
-        let cos = faces.plane_normal(f as usize)?.dot(faces.plane_normal(g as usize)?).clamp(-1.0, 1.0);
-        rail.push(radius * (cos.acos() / 2.0).tan());
-    }
-    let mut least: f64 = 0.0;
-    let around: BTreeSet<u32> = at.iter().flat_map(|e| faces.faces_of(*e)).collect();
-    for f in around {
-        let beside: Vec<usize> = (0..at.len()).filter(|i| at.get(*i).is_some_and(|e| faces.faces_of(*e).contains(&f))).collect();
-        let [i, j] = beside[..] else { return None };
-        let cos = away.get(i)?.dot(*away.get(j)?).clamp(-1.0, 1.0);
-        let sin = (1.0 - cos * cos).sqrt();
-        if sin <= 1e-9 {
-            return None;
-        }
-        let (di, dj) = (*rail.get(i)?, *rail.get(j)?);
-        least = least.max((dj + di * cos) / sin).max((di + dj * cos) / sin);
-    }
-    (least.is_finite() && least > 0.0).then_some(least)
 }
 
 /// [`fillet`] whose corners where three or more rounded edges meet are G2 patches
@@ -981,7 +918,6 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
         }
     }
     let set_back: Vec<(Vec3, f64)> = corners.iter().copied().zip(distance).collect();
-    setbacks_reach(body, edges, radius, &set_back)?;
     let open = crate::blend_smlib::fillet_setback_open(body, edges, radius, &set_back, curvature)?;
     let mut patches = Vec::with_capacity(open.holes.len());
     for hole in &open.holes {
@@ -3283,7 +3219,7 @@ mod tests {
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
             E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false },
-            E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
+            E::SetbackTooShort { least: 1.5, at: Some(at), builds: true, rails_cross: None },
             E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
             E::DraftCutsThrough { at, depth: 0.5 },

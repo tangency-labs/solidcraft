@@ -3579,7 +3579,7 @@ mod tests {
         assert!(flagged(), "1.5 mm is not past the least, the 2 mm radius");
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
-        assert!(refused.contains("setback must be more than the radius (2 mm)"), "the kernel refuses what the field flags: {refused}");
+        assert!(refused.contains("setback must be more than 2 mm"), "the kernel refuses what the field flags: {refused}");
         assert_eq!(
             crate::dialogs::fillet_plain_error(&refused, true),
             Some(crate::dialogs::FilletRefusal::InField),
