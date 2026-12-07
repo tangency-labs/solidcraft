@@ -423,6 +423,8 @@ pub(crate) fn browser_rows(
                 icon: "plane",
                 label: &plane.name,
                 name: true,
+                // Annotate mode's plane, the one its tools put annotations on.
+                selected: app.session.annotation_plane_active() == Some(plane.id),
                 dim: plane.hidden || !folder_shown,
                 status: plane_lost(plane.id).then_some(crate::ui_kit::Status::Warning),
                 ..Default::default()
@@ -430,6 +432,13 @@ pub(crate) fn browser_rows(
         );
         if r.eye {
             let _ = app.run("annotation.plane.edit", serde_json::json!({"plane": plane.id, "set": {"hidden": !plane.hidden}}));
+        } else if r.double {
+            // A double-click annotates on the plane, as a double-click on a sketch edits it. Its
+            // first click folded the plane: it opens again as it was.
+            crate::model_gdt::annotate_on(app, plane.id);
+            if has_children {
+                toggle(app, &plane_key, true);
+            }
         } else if r.fold || (r.clicked && has_children) {
             toggle(app, &plane_key, true);
         }
@@ -446,7 +455,7 @@ pub(crate) fn browser_rows(
             let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
             let child_key = format!("annotation:{id}");
             let warn = lost(id);
-            node_row(
+            let r = node_row(
                 rows,
                 Spec { key: &child_key, ..Default::default() },
                 Row {
@@ -459,6 +468,10 @@ pub(crate) fn browser_rows(
                     ..Default::default()
                 },
             );
+            // A double-click opens it in its tool, in Annotate mode.
+            if r.double {
+                crate::model_gdt::edit(app, id);
+            }
         }
     }
     notes_rows(app, rows, &notes, depth + 1, folder_shown);

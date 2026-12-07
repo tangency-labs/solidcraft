@@ -174,6 +174,10 @@ fn mode_plane(app: &SolveApp) -> Option<On> {
 /// The Annotate tab's tools, which enter Annotate mode: its GD&T tools wherever they are started
 /// from, and any other tool when it is started from the tab.
 pub(crate) fn enters_mode(app: &SolveApp, id: &str) -> bool {
+    // The 3D Brush draws in its own ink sketch, with its own Finish.
+    if id == crate::brush_3d::COMMAND {
+        return false;
+    }
     matches!(id, DATUM | FRAME)
         || (app.ui.tab == "ANNOTATE"
             && crate::workspace::SECTIONS.iter().any(|s| s.tab == "ANNOTATE" && s.panel != "FINISH ANNOTATE" && s.ids.contains(&id)))
@@ -223,6 +227,16 @@ pub(crate) fn start_dimension(app: &mut SolveApp) {
     // Edges or vertices selected before it started are what it measures.
     measure.items = app.session.selection.iter().filter(|s| matches!(s, Sel::Edge { .. } | Sel::Vertex { .. })).take(2).cloned().collect();
     app.dialog = Some(Dialog::new(DialogKind::ModelGdt(Box::new(tool)), vec![measure]));
+}
+
+/// Annotate on plane `plane`: Annotate mode, entered on it or with it the active plane now, and
+/// the Annotate tab shown.
+pub(crate) fn annotate_on(app: &mut SolveApp, plane: u64) {
+    match app.run("annotation.begin", json!({ "plane": plane })) {
+        Ok(_) if crate::workspace::visible_tabs(app).contains(&"ANNOTATE") => app.ui.tab = "ANNOTATE".into(),
+        Ok(_) => {}
+        Err(why) => app.set_status(why, true),
+    }
 }
 
 /// The datum letters the component's datum features have.
