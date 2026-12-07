@@ -1125,6 +1125,34 @@ impl Expect {
         }
     }
 
+    /// [`Expect::of`] under `contract`, for an input that holds no proof (one made from a
+    /// record). [`Contract::Proved`]: [`Expect::of`]'s. [`Contract::Closed`]: a solid's when
+    /// `input` is a closed manifold solid, by the topology test alone; a solid input still gets
+    /// its missing trims, as [`Expect::of`] gives them before its proof, so the B-rep an edit
+    /// then works on is the one it would be under [`Contract::Proved`].
+    ///
+    /// # Errors
+    /// As [`Expect::of`].
+    pub(crate) fn of_under(
+        k: &mut Kernel,
+        input: &mut Brep,
+        contract: Contract,
+    ) -> solidcore::Result<Expect> {
+        match contract {
+            Contract::Proved => Expect::of(k, input),
+            Contract::Closed => {
+                let solid = is_manifold_solid(input)?;
+                if solid {
+                    give_missing_trims(k, input)?;
+                }
+                Ok(Expect {
+                    solid,
+                    touching: false,
+                })
+            }
+        }
+    }
+
     /// As [`Expect::of`], a solid's result allowed to be solids touching along edges or at
     /// vertices (closed, `brep_is_closed_touching_solids`), as a boolean's may be.
     pub(crate) fn touching(self) -> Expect {
