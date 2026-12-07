@@ -316,10 +316,10 @@ pub use vrml_in::VrmlMesh;
 pub use vrml_in::is_vrml_path;
 pub use vrml_in::read_vrml;
 
+use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::api::record::Vec3;
 
 /// Source commit of the checkout at build time, or `"unknown"` without Git.
 /// Identifies committed source; uncommitted changes are not marked.
@@ -2563,8 +2563,8 @@ mod test_unmeshable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
-    use solidcraft_kernel::api::record::Vec3;
 
     #[test]
     fn blend_editable_cages_preserve_units_faces_creases_and_multiple_objects() {
