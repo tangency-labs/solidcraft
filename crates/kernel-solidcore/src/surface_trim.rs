@@ -4,8 +4,8 @@
 //! keeping its picked side, extended to meet first when one stops short of the other.
 
 use solidcore_record::{Plane, Seg2, Vec3};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::splitface::{SplitTool, ToolSide};
