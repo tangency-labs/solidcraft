@@ -32,10 +32,10 @@
 //!
 //! Input is hostile: orders are capped at [`MAX_CONTINUITY`], and every evaluation is checked.
 
-use crate::brep::eval::SurfaceEval;
 #[cfg(test)]
 use crate::prelude::*;
 use cad_values::Vec3;
+use solidcraft_kernel_services::brep::eval::SurfaceEval;
 pub use solidcraft_kernel_services::form_fill::linkage::{Jet, MAX_CONTINUITY, Target};
 
 /// Read the exact source partials; the kernel constructs its directed height jet.

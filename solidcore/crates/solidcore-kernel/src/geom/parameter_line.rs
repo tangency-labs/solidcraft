@@ -4,9 +4,9 @@
 //! Knot cuts, endpoint normalization and local-frame accumulation retain the
 //! authoring operator's arithmetic and shared work accounting.
 use crate::eval::pcurve::find_span;
-use crate::eval::plan::basis::{binomial, local_basis, Side};
 use crate::eval::vec::VecExt as _;
 use crate::Vec3;
+use cad_nurbs::basis::{binomial, local_basis, Side};
 
 const MAX_SPLINE_DEGREE: usize = crate::eval::plan::MAX_SPLINE_DEGREE;
 const MAX_KNOTS: usize = 1 << 14;

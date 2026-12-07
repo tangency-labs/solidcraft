@@ -970,8 +970,8 @@ fn held_face(surface: &b::Surface, opts: &FairOptions) -> Result<Option<FairRepo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_geom::brep::eval::CurveEval;
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel_services::brep::eval::CurveEval;
 
     /// A clamped uniform knot vector over `[0, spans]` of degree `degree`: `spans + degree`
     /// control points.
