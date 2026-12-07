@@ -337,4 +337,3 @@ pub fn body_with_history(finished: Finished, assembly: &Assembly, from: &Body, f
     let body = Body::from_record(finished.record)?;
     Ok(crate::record::attach(body, &crate::record::counts(&[from]), faces, &edges))
 }
-
