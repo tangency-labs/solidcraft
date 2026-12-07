@@ -137,7 +137,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<StudyPlayed>)
         .params(
             "study: id|name; step (0…steps) — sets the joints to the study's values there (contact sets stop them); quiet?: bool \
-         (positions of only the occurrences that moved) → values: [{joint, values: [{name, value, unit}]}], positions, moved: whether \
+         (positions of only the occurrences that moved); preview?: bool (only show the step, as a joint drag shows its frames: no \
+         undo step, no autosave, no positions; for playing a study live; a play without it applies its step and ends the preview) \
+         → values: [{joint, values: [{name, value, unit}]}], positions, moved: whether \
          any occurrence moved, unmoved: [{joint, name, reason}] (keyed joints that can move nothing, such as a chain joined to \
          nothing grounded)",
         ),
@@ -1425,6 +1427,11 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let raw = s.doc.assembly.studies.get(i).cloned().ok_or_else(|| bad(cmd, "study"))?;
     let step = p.get("step").and_then(Value::as_f64).filter(|x| x.is_finite()).ok_or_else(|| bad(cmd, "`step` must be a number"))?;
     let clamped = step.clamp(0.0, f64::from(raw.steps));
+    if bool_(p, "preview").unwrap_or(false) {
+        return play_preview(s, &raw, clamped, cmd);
+    }
+    // Applying a step ends a preview: the design it was shown over is the one this play changes.
+    end_play_preview(s);
     let before = positions(s);
     let model_keyed = raw.has_model_keys();
     let prev_state = if model_keyed {
@@ -1560,6 +1567,90 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     typed_reply(cmd, StudyPlayed { drive, moved: any_moved, positions, unmoved, param_warnings: Vec::new() })
+}
+
+/// `motion.play` with `preview`: the study's step is solved on a copy of the design and only
+/// shown, as a joint drag's frame is ([`crate::DragPreview`] over [`crate::PlayPreview`]). The
+/// design, its history and its saved file are left as they are, so a step adds no undo step,
+/// places and redraws nothing but the moved parts, and is not autosaved. Playing a study live
+/// from a script applied each step to the design before, which on a large assembly took a third
+/// of a second a step. `positions` is empty: the reply stays small at every step.
+fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Result<Value> {
+    if raw.has_model_keys() {
+        return Err(bad(cmd, "`preview` shows a study's joint keys only; this one keys configurations or parameters: play it without `preview`"));
+    }
+    // The world the steps are shown over: placed once, without any shown frame's moves or poses.
+    let current = s.play_preview.as_ref().is_some_and(|b| std::sync::Arc::ptr_eq(&b.design, &s.doc) && b.pending == s.pending_moves);
+    if !current {
+        end_play_preview(s);
+        let shown = s.drag_preview.take();
+        let world = s.world_state();
+        s.drag_preview = shown;
+        s.play_preview = Some(crate::PlayPreview { design: s.doc.clone(), world: world?, pending: s.pending_moves.clone(), poses: false });
+    }
+    // A copy solves from the design's own poses, not the ones the last step showed.
+    let mut sc = s.scratch();
+    let m = resolve_study(&sc, raw, cmd)?;
+    let want = values_at(&sc, &m, step, cmd)?;
+    let given = keyed(&m);
+    // As `play` does: a driven value follows the study, not an expression the joint had.
+    let driven: Vec<(u64, usize)> = given.iter().copied().filter(|(id, idx)| want.iter().any(|(w, q)| *w == *id && *idx < q.len())).collect();
+    if sc.doc.assembly.joints.iter().any(|j| driven.iter().any(|&(id, idx)| id == j.id && j.exprs.value(idx).is_some())) {
+        let doc = sc.doc_mut();
+        for (id, idx) in driven {
+            if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+                j.exprs.set_value(idx, None);
+            }
+        }
+    }
+    let (out, sol) = drive_with_contact(&mut sc, &want, &given)?;
+    // Where each occurrence is shown: its move not captured, else the design's placement. A part an
+    // exploded view shows apart keeps the view's shift when the joints move it (the solve carries
+    // it in the copy's moves), so the frame shows it where an applied step would.
+    let shown_at = |pending: &BTreeMap<u64, Mat>, o: &solidcraft_doc::Occurrence| pending.get(&o.id).copied().unwrap_or(o.transform);
+    let design: std::collections::HashMap<u64, Mat> = s.doc.occurrences.iter().map(|o| (o.id, shown_at(&s.pending_moves, o))).collect();
+    let moves: BTreeMap<u64, Mat> = sc
+        .doc
+        .occurrences
+        .iter()
+        .map(|o| (o.id, shown_at(&sc.pending_moves, o)))
+        .filter(|(id, at)| design.get(id).is_some_and(|t| t != at))
+        .collect();
+    // A flexible occurrence of a linked subassembly turns its parts by its poses, not by moving an
+    // occurrence: those are shown in place of the design's (`Session::pending_poses`), as the
+    // Motion Study dialog shows them.
+    let poses = (sc.doc.assembly.poses != s.doc.assembly.poses).then(|| sc.doc.assembly.poses.clone());
+    let moved = !moves.is_empty() || poses.is_some();
+    let joints: BTreeSet<u64> = m.keys.iter().map(|k| k.joint).collect();
+    let unmoved = joints
+        .iter()
+        .filter_map(|id| {
+            let (reason, _) = cannot_move(&sc, &sol, *id)?;
+            let name = sc.doc.assembly.joints.iter().find(|j| j.id == *id).map(|j| j.name.clone());
+            Some(UnmovedJoint { joint: *id, name, reason })
+        })
+        .collect();
+    s.drag_preview = Some(crate::DragPreview { design: s.doc.clone(), moves });
+    if let Some(preview) = s.play_preview.as_mut() {
+        // Shown poses only replace ones this preview showed, never ones a dialog shows.
+        if poses.is_some() || preview.poses {
+            preview.poses = poses.is_some();
+            s.pending_poses = poses;
+        }
+    }
+    let drive = drive_report(cmd, out)?;
+    typed_reply(cmd, StudyPlayed { drive, moved, positions: Vec::new(), unmoved, param_warnings: Vec::new() })
+}
+
+/// End the steps `motion.play` previews: its frame, and the poses it showed, go away.
+fn end_play_preview(s: &mut Session) {
+    let Some(shown) = s.play_preview.take() else { return };
+    if s.drag_preview.as_ref().is_some_and(|d| std::sync::Arc::ptr_eq(&d.design, &shown.design)) {
+        s.drag_preview = None;
+    }
+    if shown.poses {
+        s.pending_poses = None;
+    }
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
