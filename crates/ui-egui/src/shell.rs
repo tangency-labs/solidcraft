@@ -40,8 +40,9 @@ pub(crate) fn panel_bounds(app: &SolveApp, mut available: Rect) -> Rect {
         available.min.y = within(card.bottom(), available.top(), available.bottom());
     }
     if crate::render_workspace::active(app) {
-        let bottom = app.shell.cards.iter().map(|r| r.bottom()).fold(available.top() - Tokens::get().space_8, f32::max);
-        available.min.y = (bottom + Tokens::get().space_8).min(available.bottom());
+        let gap = crate::ui_kit::StageBar::gap(app.ui.layout);
+        let bottom = app.shell.cards.iter().map(|r| r.bottom()).fold(available.top() - gap, f32::max);
+        available.min.y = (bottom + gap).min(available.bottom());
     }
     available
 }
@@ -125,6 +126,7 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     // receives transient warnings, so include it only when checking input shields.
     if !fitting {
         rects.extend(app.viewport.dialog_rect);
+        rects.extend(crate::end_plate_canvas::window_rect(app));
     }
     if include_confirm {
         rects.extend(crate::view_confirm::rect(app));
@@ -136,6 +138,17 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
 
 pub(crate) fn covered(app: &SolveApp, p: egui::Pos2) -> bool {
     occluding_rects(app, false, true, true).iter().any(|r| r.contains(p))
+}
+
+/// Whether `p` is over a workspace panel (the Browser, the Bill of Materials, History) with no
+/// card, ribbon, top bar overlay, dialog, floating window or status bar in front of it there.
+pub(crate) fn over_panel(app: &SolveApp, p: egui::Pos2) -> bool {
+    let regions = app.universal_panel_frame().map(|f| f.layout.input.iter().copied().map(crate::panel_runtime::egui_rect).collect::<Vec<_>>());
+    let panel = regions.unwrap_or_default().iter().chain(app.shell.workspace_panels.values()).any(|r| r.contains(p));
+    let fronts = [app.shell.ribbon_overlay, app.viewport.dialog_rect, app.shell.status_bar.filter(|_| crate::status_bar::shown(app))];
+    let windows = app.viewport.host_windows.iter().flatten();
+    let in_front = app.shell.cards.iter().chain(fronts.iter().flatten()).chain(app.shell.top_bar_overlays.iter().flatten()).chain(windows);
+    panel && !in_front.into_iter().any(|r| r.contains(p))
 }
 
 /// The full workspace remains the anchor for independent controls.

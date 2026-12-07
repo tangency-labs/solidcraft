@@ -2,7 +2,7 @@
 //! built in the panel's frame and sewn with its faces in the folded solid, which the model names
 //! after the bead feature and its centreline (#7990).
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_derive::json;
 
 use super::*;

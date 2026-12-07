@@ -7,7 +7,7 @@
 use solidcraft_derive::json;
 use std::f64::consts::{PI, SQRT_2};
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 use super::*;
 
@@ -235,6 +235,57 @@ fn a_round_in_an_inside_corner_of_a_cut_out_is_an_arc_of_the_cut_out() {
         assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "flat {flat}: {} vs {want}", exact_volume(&s));
         assert_eq!(dxf_entities(&mut s), (8, 1, 0), "flat {flat}");
     }
+}
+
+/// Through-thickness rounds in a cutout ending on the bend's tangent line stay in the flat
+/// panel. Each round puts back the part of a square outside a quarter circle (#27298).
+#[test]
+fn rounds_in_a_cutout_ending_at_a_bend_line_stay_in_the_panel() {
+    let mut s = session();
+    rule(&mut s, "R2", T, 0.44, 2.0, T);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [{"point": [0, 30, T]}], "height": 20, "angle": 90}));
+    let before_cut = exact_volume(&s);
+    engrave(&mut s, "Cutout", T, [-10.0, 16.0], [10.0, 26.0], T, true);
+    let radius = 3.0;
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 16, 1], [-10, 16, 1]], "radius": radius, "name": "RoundsAway"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 26, 1], [-10, 26, 1]], "radius": radius, "name": "RoundsAtBend"}));
+
+    let want = before_cut - 20.0 * 10.0 * T + 4.0 * radius * radius * (1.0 - PI / 4.0) * T;
+    let check = |s: &mut Session| {
+        let got = exact_volume(s);
+        assert!((got - want).abs() < 1e-5, "volume {got}, expected {want}");
+        let pattern = flat(s);
+        let cutouts = pattern["cutout_shapes"].as_array().unwrap();
+        assert_eq!(cutouts.len(), 1);
+        let arcs: Vec<_> = cutouts[0]["segments"].as_array().unwrap().iter().filter_map(|segment| segment.get("arc")).collect();
+        assert_eq!(arcs.len(), 4, "{arcs:?}");
+        let zone = pattern["bend_zones"].as_array().unwrap();
+        assert_eq!(zone.len(), 1);
+        let at = |i: usize| zone[0][i].as_f64().unwrap();
+        // The narrow axis of the rectangular bend zone is perpendicular to its tangent lines.
+        let axis = usize::from(at(1) - at(0) > at(3) - at(2));
+        let mut distances = Vec::new();
+        for arc in arcs {
+            assert!((arc["sweep_deg"].as_f64().unwrap().abs() - 90.0).abs() < 1e-6, "{arc}");
+            assert!((arc["radius"].as_f64().unwrap() - radius).abs() < 1e-6, "{arc}");
+            let center = arc["center"][axis].as_f64().unwrap();
+            distances.push((center - at(2 * axis)).abs().min((center - at(2 * axis + 1)).abs()));
+        }
+        distances.sort_by(f64::total_cmp);
+        // At the tangent line the centers are R away. At the opposite end of the cutout the
+        // centers are its 10 mm depth less R away.
+        for (got, want) in distances.into_iter().zip([radius, radius, 10.0 - radius, 10.0 - radius]) {
+            assert!((got - want).abs() < 1e-6, "arc center is {got} mm from the bend, expected {want}");
+        }
+    };
+    check(&mut s);
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    check(&mut s);
 }
 
 /// A round in an inside corner of a cut-out that widens through the sheet (a variable radius)

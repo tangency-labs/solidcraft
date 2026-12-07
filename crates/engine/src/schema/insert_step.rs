@@ -101,6 +101,18 @@ fn overwrite_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Err
     value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole("`overwrite` must be a boolean")))
 }
 
+/// What `structure` says when it is neither true nor false.
+pub(crate) const STRUCTURE_MESSAGE: &str = "`structure` must be a boolean";
+
+/// `structure` with split: true or false, `null` as left out.
+fn structure_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(STRUCTURE_MESSAGE)))
+}
+
 /// `matrix`: as given, `null` as left out, which is how the handler has it.
 fn matrix_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ExprMatrixParam>, D::Error> {
     let value = Value::deserialize(d)?;
@@ -139,7 +151,7 @@ pub struct InsertStepKeys {
     // Optional in the type and required in the schema (`insert_step_schema`): left out, the
     // handler refuses the call with its own message.
     /// The file to insert: `.step`, `.stp`, `.igs`, `.iges`, `.fcstd` or `.3dm` (any case), not
-    /// blank and fewer than 4096 UTF-8 bytes. Any other kind of file is refused.
+    /// blank and fewer than 4096 UTF-8 bytes; also accepts files an installed importer reads.
     #[serde(default, deserialize_with = "path_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
@@ -147,6 +159,27 @@ pub struct InsertStepKeys {
     /// product's name in the file, else the file's.
     #[serde(default)]
     pub name: Option<String>,
+    /// Importer id; applies only to files outside the built-in STEP family.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Options passed to the importer.
+    #[serde(default)]
+    pub options: Option<serde_json::Map<String, Value>>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub parent: Option<super::component_link::ComponentRef>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub translate: Option<super::component_link::Translation>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub axis: Option<super::types::Direction3>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub angle: Option<super::component::MoveAngle>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub origin: Option<super::types::Point3>,
     /// Which way is up in the file: `z` (its axes are kept, the default) or `y` (the file has Y
     /// up, so the import's component is turned a quarter turn about X and its Y becomes Z).
     #[serde(default)]
@@ -221,6 +254,12 @@ pub struct InsertStepKeys {
     #[serde(default, deserialize_with = "overwrite_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub overwrite: Option<bool>,
+    /// With `split_to_files`: true (the default when splitting) keeps each linked assembly's
+    /// components, as `component.insert_design` with `structure: true`. False puts every body of
+    /// a linked assembly into that one component. Refused without `split_to_files`.
+    #[serde(default, deserialize_with = "structure_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub structure: Option<bool>,
 }
 
 /// Leaves out the keys the handler does not read for this call, in the order it looks at them.
@@ -247,6 +286,7 @@ fn leave_unread(value: &mut Value) {
             "split_to_files",
             "split_folder",
             "overwrite",
+            "structure",
         ] {
             keys.remove(key);
         }
@@ -314,7 +354,15 @@ fn insert_step_schema(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"properties": {"matrix": {"type": "null"}}}, {"properties": {"tolerance": shape}}]));
 }
 
-/// What `file.insert_step` returns.
+/// Built-in files return the STEP reply; importer files return Insert Design's reply.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum InsertPartResult {
+    Step(Box<StepInserted>),
+    Importer(Box<super::component_link::InsertDesignResult>),
+}
+
+/// What `file.insert_step` returns for built-in files.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StepInserted {
     /// The file, as given.
@@ -393,6 +441,24 @@ pub struct StepInserted {
     /// why. Only when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_bodies: Vec<SurfaceBody>,
+    /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
+    /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_import: Option<StepImportHeader>,
+}
+
+/// The STEP header fields a split writes into the top-level `.sc` as `step.import`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StepImportHeader {
+    pub file_name: String,
+    pub time_stamp: String,
+    pub authors: Vec<String>,
+    pub organizations: Vec<String>,
+    pub authorization: String,
+    pub schema: String,
+    pub originating_system: String,
+    pub preprocessor_version: String,
+    pub description: String,
 }
 
 /// A body of a STEP file that came in as open surfaces instead of a closed solid.

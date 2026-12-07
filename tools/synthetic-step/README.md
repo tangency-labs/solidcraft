@@ -5,6 +5,7 @@ closed-form values. Plain Python 3.11+, standard library only.
 
 ```sh
 python3 tools/synthetic-step/generate.py OUT                      # the whole sweep (135 files, ~46 MB)
+python3 tools/synthetic-step/generate.py OUT --count 200 --seed 1 # larger deterministic sweep
 python3 tools/synthetic-step/generate.py OUT --tier tools/synthetic-step/l1.toml   # one tier, checked
 ```
 
@@ -26,6 +27,7 @@ file matches the sha256 the tier pins.
 - `l1.toml`: 93 files that together cover every surface kind, kind mix, body and face count level
   and import outcome of the sweep, plus the heaviest single plate (600 holes, for drawing
   annotation and export limits). `l2.toml`: the smallest file for each import outcome.
+  `drawing-l0.toml`: 20 files across every family and surface kind for `cargo xtask drawing-corpus`.
 
 [`tests/synthetic-step`](../../tests/synthetic-step/README.md) holds ten of these files, read by a
 kernel test against their truth.

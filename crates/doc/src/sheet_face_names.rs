@@ -3,10 +3,10 @@
 //! (`FaceNamer::part`, a [`SheetPart`]), and the model names the face from that, as it names
 //! every feature's faces (#7990, see `lineage::sheet_lineage`).
 
-use solidcore_record::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
-use solidcore_record::Region2;
+use cad_values::Region2;
 use solidcraft_feature_sheet_metal::{CornerRelief, Development, JointKind, Sheet, Surface};
 
 use crate::sheet_surface::Piece;
@@ -378,8 +378,8 @@ pub(crate) fn carried_from<T: Clone>(before: &[Option<T>], tool: &[Option<T>], b
     h.faces
         .iter()
         .map(|p| match p.origins.as_slice() {
-            [solidcore_record::brep::history::FaceOrigin::Face { operand: 0, face }] => before.get(*face).cloned().flatten(),
-            [solidcore_record::brep::history::FaceOrigin::Face { operand: 1, face }] => tool.get(*face).cloned().flatten(),
+            [solidcraft_kernel::api::record::brep::history::FaceOrigin::Face { operand: 0, face }] => before.get(*face).cloned().flatten(),
+            [solidcraft_kernel::api::record::brep::history::FaceOrigin::Face { operand: 1, face }] => tool.get(*face).cloned().flatten(),
             _ => None,
         })
         .collect()

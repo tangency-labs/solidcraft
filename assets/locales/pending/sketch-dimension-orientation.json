@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "sketch.dimension_orientation": "الاتجاه",
+    "sketch.dimension_orientation_aligned": "محاذي",
+    "sketch.dimension_orientation_auto": "تلقائي",
+    "sketch.dimension_orientation_horizontal": "أفقي",
+    "sketch.dimension_orientation_tip": "اتجاه البُعد قبل الوضع: يتبع «تلقائي» المؤشر، أو ثبّت محاذيًا أو أفقيًا أو رأسيًا",
+    "sketch.dimension_orientation_vertical": "رأسي"
+  },
+  "de": {
+    "sketch.dimension_orientation": "Ausrichtung",
+    "sketch.dimension_orientation_aligned": "Ausgerichtet",
+    "sketch.dimension_orientation_auto": "Automatisch",
+    "sketch.dimension_orientation_horizontal": "Horizontal",
+    "sketch.dimension_orientation_tip": "Bemaßungsausrichtung vor dem Platzieren: Automatisch folgt dem Zeiger, oder Ausgerichtet, Horizontal oder Vertikal festlegen",
+    "sketch.dimension_orientation_vertical": "Vertikal"
+  },
+  "en": {
+    "sketch.dimension_orientation": "Orientation",
+    "sketch.dimension_orientation_aligned": "Aligned",
+    "sketch.dimension_orientation_auto": "Auto",
+    "sketch.dimension_orientation_horizontal": "Horizontal",
+    "sketch.dimension_orientation_tip": "Dimension orientation before placing: Auto follows the cursor, or lock Aligned, Horizontal, or Vertical",
+    "sketch.dimension_orientation_vertical": "Vertical"
+  },
+  "fr": {
+    "sketch.dimension_orientation": "Orientation",
+    "sketch.dimension_orientation_aligned": "Alignée",
+    "sketch.dimension_orientation_auto": "Auto",
+    "sketch.dimension_orientation_horizontal": "Horizontale",
+    "sketch.dimension_orientation_tip": "Orientation de la cote avant placement : Auto suit le curseur, ou verrouillez Alignée, Horizontale ou Verticale",
+    "sketch.dimension_orientation_vertical": "Verticale"
+  },
+  "he": {
+    "sketch.dimension_orientation": "כיוון",
+    "sketch.dimension_orientation_aligned": "מיושר",
+    "sketch.dimension_orientation_auto": "אוטומטי",
+    "sketch.dimension_orientation_horizontal": "אופקי",
+    "sketch.dimension_orientation_tip": "כיוון המידה לפני הצבה: אוטומטי עוקב אחר הסמן, או נעל מיושר, אופקי או אנכי",
+    "sketch.dimension_orientation_vertical": "אנכי"
+  },
+  "ja": {
+    "sketch.dimension_orientation": "向き",
+    "sketch.dimension_orientation_aligned": "平行",
+    "sketch.dimension_orientation_auto": "自動",
+    "sketch.dimension_orientation_horizontal": "水平",
+    "sketch.dimension_orientation_tip": "配置前の寸法の向き: 自動はカーソルに追従、または平行・水平・垂直に固定",
+    "sketch.dimension_orientation_vertical": "垂直"
+  },
+  "ko": {
+    "sketch.dimension_orientation": "방향",
+    "sketch.dimension_orientation_aligned": "정렬",
+    "sketch.dimension_orientation_auto": "자동",
+    "sketch.dimension_orientation_horizontal": "수평",
+    "sketch.dimension_orientation_tip": "배치 전 치수 방향: 자동은 커서를 따르며 정렬, 수평 또는 수직으로 고정할 수 있습니다",
+    "sketch.dimension_orientation_vertical": "수직"
+  },
+  "vi": {
+    "sketch.dimension_orientation": "Hướng",
+    "sketch.dimension_orientation_aligned": "Thẳng hàng",
+    "sketch.dimension_orientation_auto": "Tự động",
+    "sketch.dimension_orientation_horizontal": "Ngang",
+    "sketch.dimension_orientation_tip": "Hướng kích thước trước khi đặt: Tự động theo con trỏ, hoặc khóa Thẳng hàng, Ngang hay Dọc",
+    "sketch.dimension_orientation_vertical": "Dọc"
+  },
+  "zh": {
+    "sketch.dimension_orientation": "方向",
+    "sketch.dimension_orientation_aligned": "对齐",
+    "sketch.dimension_orientation_auto": "自动",
+    "sketch.dimension_orientation_horizontal": "水平",
+    "sketch.dimension_orientation_tip": "放置前的尺寸方向：自动跟随光标，或锁定为对齐、水平或垂直",
+    "sketch.dimension_orientation_vertical": "垂直"
+  }
+}

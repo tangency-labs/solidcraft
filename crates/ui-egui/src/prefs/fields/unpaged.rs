@@ -10,6 +10,8 @@ macro_rules! unpaged_preferences {
         $next! { $($rest),* ; $($fields)*
             /// "Always allow" answers: per agent, the tools it may use without asking.
             agent_always_allow: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            /// Discovered non-model harness configuration options cached per agent id so Preferences displays them even offline.
+            agent_config_cache: std::collections::BTreeMap<String, Vec<crate::agent_chat::acp::ConfigOption>> = Default::default();
             /// The agent a new conversation starts with (an agent's id; empty: the first one available).
             agent_default: String = String::new();
             /// Custom instructions (#8220): text the agent chat adds to its system note when a session
@@ -17,6 +19,8 @@ macro_rules! unpaged_preferences {
             agent_instructions: String = String::new();
             /// The agent the chat last started (an agent's id; empty: none yet).
             agent_last: String = String::new();
+            /// Discovered models cached per harness/agent id so Preferences lists them across restarts.
+            agent_model_cache: std::collections::BTreeMap<String, Vec<crate::agent_chat::agents::CachedAgentModel>> = Default::default();
             /// The model last chosen in the chat, per agent: put back when the agent offers it again.
             agent_models: std::collections::BTreeMap<String, String> = Default::default();
             /// Agents the user added (the installed ones are found by themselves). API keys are never
@@ -90,6 +94,10 @@ macro_rules! unpaged_preferences {
             render_library_recent: std::collections::VecDeque<(String, String)> = Default::default();
             /// Render shell preference, independent of the document and Design history.
             render_shots_strip: bool = true;
+            /// A problem report attaches the model (.sc file): ticked or not on the last report, kept for
+            /// the next, across restarts too. Set by the report's own check box; no Preferences page shows
+            /// or resets it. Off until the person first ticks it.
+            report_include_design: bool = false;
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
@@ -158,6 +166,8 @@ macro_rules! unpaged_preferences {
             /// so fingers move the view on a device with a pen; once they have, their choice stays.
             /// Settings loaded from another tab or an older build are not a change made here.
             touchscreen_navigation_set_by_user: bool = false;
+            /// Remember the opt-in from the Trace Region card. Off keeps Alt-wheel for camera zoom.
+            trace_tolerance_wheel: bool = false;
             /// When the last update check ran, and the versions skipped or put off (`update::Memo`).
             update: crate::update::Memo = crate::update::Memo::default();
             /// URDF export writes motion links as `<mimic>`. Default false: each joint is free, as
