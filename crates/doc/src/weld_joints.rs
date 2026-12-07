@@ -29,19 +29,21 @@
 //! [`welds_on_joints`] makes one weld of the current settings on each joint the user left ticked
 //! (T265: weld all found joints), its picks the joint's two faces and its stretch the one kept.
 //!
-//! The search is the kernel's (`solidcore-ops`' `edge_contacts`, through [`Body::contacts_with`]
-//! and [`open_stretches_among`], which also cuts an inside corner's run set off its corner), and
-//! where a kept stretch lies along its run, and the run set off its corner, is the weld feature
-//! crate's ([`run::fractions`], [`run::off_corner`]): this module only names what they find, as
-//! apps compute no geometry.
+//! The search is the kernel's (`solidcore-ops`' `edge_contacts`, through [`Body::contacts_with`],
+//! [`open_stretches_among`] and [`Body::open_stretches`], which also cuts an inside corner's run
+//! set off its corner), and where a kept stretch lies along its run, and how far and where the run
+//! is set off its corner, is the weld feature crate's ([`run::fractions`],
+//! [`run::corner_standoff`], [`run::off_corner`]): this module only names what they find, as apps
+//! compute no geometry.
 //!
 //! # Not covered
 //!
 //! Curved faces and curved edges are not searched yet (tubes, pipes, bent sheet), and a mesh part
 //! has no joints.
 
+use cad_values::Vec3;
 use solidcraft_feature_weld::run;
-use solidcraft_kernel::{Body, Contact, ContactKind, Result, api::record::Vec3, open_stretches_among};
+use solidcraft_kernel::{Body, Contact, ContactKind, Result, open_stretches_among};
 
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_tab_slot::tab_in_slot;
@@ -301,7 +303,9 @@ pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
             found.push(joint);
             continue;
         }
-        for (path, gap) in open_corner(parts, joint.path, joint.gap, joint.air, reach, tol)? {
+        // The contact's faces of an inside corner: the face the edge lies on, then the rising one.
+        let on = joint.faces.map(|f| (f.part, f.face));
+        for (path, gap) in open_corner(parts, on, joint.path, joint.gap, joint.air, reach, tol)? {
             found.push(FoundJoint { path, gap, ..joint.clone() });
         }
     }
@@ -350,24 +354,40 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
 }
 
 /// The stretches of an inside corner's run `corner` whose space the two parts leave open: the run
-/// moved into the corner ([`run::off_corner`]) and cut where either part takes it
-/// ([`open_stretches_among`]), then moved back. A corner the parts close within `reach` of its
-/// faces, such as a tab's edge in the clearance of the slot it goes through, is no place for a
-/// weld. All of the run when `reach` is no more than `tol` (nothing to look past).
+/// moved into the corner, `reach` off both faces whatever the corner's angle, the run's `gap` off
+/// the face it lies over and the way `air` leans: `on` is that face and the rising face the run
+/// lies on, each `(part, face)` ([`run::corner_standoff`]; a rising face that is not flat is not
+/// read), cut where
+/// either part takes it ([`Body::open_stretches`]), then moved back as far. A corner the parts
+/// close within `reach` of its faces, such as a tab's edge in the clearance of the slot it goes
+/// through, is no place for a weld. All of the run when `reach` is no more than `tol` (nothing to
+/// look past), or the corner has no angle to look into. An overlap is kept: the weld judges it.
 fn open_corner(
     parts: [&Body; 2],
+    on: [(usize, usize); 2],
     corner: [[f64; 3]; 2],
     gap: [f64; 2],
     air: [f64; 3],
     reach: f64,
     tol: f64,
 ) -> Result<Vec<([[f64; 3]; 2], [f64; 2])>> {
-    if reach <= tol {
+    let plane =
+        |(part, face): (usize, usize)| parts.get(part).and_then(|b| b.planar_face(face)).map(|p| -> [[f64; 3]; 2] { [p.x.into(), p.y.into()] });
+    let by = plane(on[0]).and_then(|base| run::corner_standoff(air, base, plane(on[1]), gap, reach));
+    let Some(by) = by.filter(|_| reach > tol) else {
         return Ok(vec![(corner, gap)]);
+    };
+    let mut pieces = vec![(run::off_corner(corner, air, by, false), gap)];
+    for part in parts {
+        let mut kept = Vec::new();
+        for (path, gap) in pieces {
+            for open in part.open_stretches(path, gap, air, tol)? {
+                kept.push((open.run, open.gap));
+            }
+        }
+        pieces = kept;
     }
-    let set_off = run::off_corner(corner, air, reach, false);
-    let open = open_stretches_among(&parts, set_off, gap, air, tol)?;
-    Ok(open.into_iter().map(|o| (run::off_corner(o.run, air, reach, true), o.gap)).collect())
+    Ok(pieces.into_iter().map(|(path, gap)| (run::off_corner(path, air, by, true), gap)).collect())
 }
 
 /// The tolerance points are tested at: the coarsest of the parts' own.
