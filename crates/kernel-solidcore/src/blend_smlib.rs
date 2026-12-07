@@ -306,10 +306,6 @@ mod imp {
         if let Some(done) = turns {
             return Ok(done);
         }
-        let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
-        if matches!(kind, Kind::Round(_)) {
-            crate::blend::rounds_too_small(body, edges, &picked.edges, sizes)?;
-        }
         let tol = pick_tolerance(body);
         let Kind::Round(turn) = kind else {
             let kind = blend_kind(kind);
@@ -317,8 +313,7 @@ mod imp {
                 Some(edge_ids) => b.blend_dropping_edges(kind, Turn::Mitre, edge_ids, sizes),
                 None => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
             })
-            .map(|(out, dropped, _)| (out, dropped))
-            .map_err(|e| crate::blend::with_continuation(e, next));
+            .map(|(out, dropped, _)| (out, dropped));
         };
         // Constant-radius rounds: the body keeps what they were made on, and a later round at a
         // corner where they meet blends them again with it (crate::blend_corner).
@@ -342,7 +337,7 @@ mod imp {
                 (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), fillet_turn), dropped)
             }),
         };
-        out.map_err(|e| crate::blend::with_continuation(e, next))
+        out
     }
 
     /// Where two picked edges end at a vertex where both their creases close up
@@ -447,8 +442,6 @@ mod imp {
             return Err(KernelError::Invalid(format!("{what}: each corner is a finite point with a positive, finite setback")));
         }
         let picked = resolve(body, edges)?;
-        let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
-        crate::blend::rounds_too_small(body, edges, &picked.edges, sizes)?;
         let corners = corner_vertices(body, setbacks.iter().map(|(p, _)| *p))?;
         let distances: Vec<f64> = setbacks.iter().map(|(_, d)| *d).collect();
         let tol = pick_tolerance(body);
@@ -461,7 +454,6 @@ mod imp {
             .map(|r| (r, ()))
         })
         .map(|(out, (), _)| out)
-        .map_err(|e| crate::blend::with_continuation(e, next))
     }
 
     /// [`blend_setback`] with the set-back corners left open (`super::OpenCorners`).
@@ -476,7 +468,6 @@ mod imp {
             return Err(KernelError::Invalid(format!("{what}: each corner is a finite point with a positive, finite setback")));
         }
         let picked = resolve(body, edges)?;
-        let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
         let corners = corner_vertices(body, setbacks.iter().map(|(p, _)| *p))?;
         let distances: Vec<f64> = setbacks.iter().map(|(_, d)| *d).collect();
         let at: Vec<Vec3> = setbacks.iter().map(|(p, _)| *p).collect();
@@ -484,8 +475,7 @@ mod imp {
         let (sheet, holes, order) = run_with(body, what, &picked.edges, &at, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_setback_open_edges(blend_kind(kind), edge_ids, sizes, &corners, &distances, tol),
             None => b.blend_setback_open(blend_kind(kind), &picked.points, sizes, &corners, &distances, tol),
-        })
-        .map_err(|e| crate::blend::with_continuation(e, next))?;
+        })?;
         // SMLib's indices in the sheet's own orders.
         let place = |list: &[usize], i: usize| if list.is_empty() { Some(i) } else { list.get(i).copied() };
         let renumber = |hole: &solidcraft_smlib::Hole| -> Result<Vec<(usize, bool)>> {
@@ -534,7 +524,6 @@ mod imp {
         if let Some((done, _)) = in_turns(body, &picked, |b, _, at| sides_along(b, at, d1, side, first).map(|b| (b, Vec::new())))? {
             return Ok(done);
         }
-        let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
         let second = match side {
             crate::ChamferSide::Distance(d) => ChamferSecond::Distance(d),
             crate::ChamferSide::Angle(a) => ChamferSecond::Angle(a),
@@ -544,7 +533,6 @@ mod imp {
             Some(edge_ids) => b.chamfer_sides_edges(edge_ids, d1, second, [first.x, first.y, first.z]),
             None => b.chamfer_sides(&picked.points, tol, d1, second, [first.x, first.y, first.z]),
         })
-        .map_err(|e| crate::blend::with_continuation(e, next))
     }
 
     pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
@@ -562,14 +550,12 @@ mod imp {
             return Err(KernelError::Invalid("the start point must be finite".into()));
         }
         let picked = resolve(body, &[edge_at])?;
-        let next = crate::blend::unfinished_chain(body, &[edge_at], &picked.edges, &picked.hidden)?;
         let [at] = picked.points[..] else { return Err(KernelError::Invalid("one edge".into())) };
         let tol = pick_tolerance(body);
         run(body, "variable fillet", &picked.edges, |b, edge_ids| match edge_ids {
             Some([edge]) => b.fillet_variable_edge(*edge, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
             _ => b.fillet_variable(at, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
         })
-        .map_err(|e| crate::blend::with_continuation(e, next))
     }
 
     pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -600,6 +586,21 @@ mod imp {
             .collect()
     }
 
+    /// `(x, y, z)`, the middle of the record edge of `body` that SMLib's edge `edge` is (`order`
+    /// maps SMLib's edges to the record's), or `edge N` where it is none.
+    fn edge_at(body: &Body, order: Option<&solidcraft_smlib::history::Order>, edge: usize) -> String {
+        let record = match order {
+            Some(o) if !(o.edges.is_empty() && o.pieces.is_empty()) => {
+                o.pieces.iter().find(|p| p.edge == edge).map(|p| p.canonical).or_else(|| o.edges.get(edge).copied())
+            }
+            _ => Some(edge),
+        };
+        match record.and_then(|e| crate::blend::edge_point(body, e)) {
+            Some(p) => format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z),
+            None => format!("edge {edge}"),
+        }
+    }
+
     /// `op` on `body` in SMLib, tagged as operand 0, checked, decoded, with its history.
     fn run(body: &Body, what: &str, edges: &[usize], op: impl FnOnce(&Brep, Option<&[usize]>) -> solidcraft_smlib::Result<Brep>) -> Result<Body> {
         run_with(body, what, edges, &[], |b, edge_ids| op(b, edge_ids).map(|r| (r, ()))).map(|(out, (), _)| out)
@@ -625,6 +626,24 @@ mod imp {
                 SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { reason: solidcore_ops::Unblendable::NotTwoFaces, .. }) => {
                     KernelError::Invalid("This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first.".into())
                 }
+                // solidcore's refusals of an edge, named by a point on it (its record edge, by `order`).
+                SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { edge, reason: solidcore_ops::Unblendable::Smooth }) => KernelError::Invalid(format!(
+                    "the edge at {} is smooth: its faces meet tangentially, so there is nothing to round",
+                    edge_at(body, order.as_ref(), edge)
+                )),
+                SmError::Refused(solidcore_ops::Error::ContinuesInto { edge, continues_into }) => KernelError::Invalid(format!(
+                    "the {what} cannot end on the edge at {}: it continues tangentially into the edge at {}, which is not blended with it (with \
+                     tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",
+                    edge_at(body, order.as_ref(), edge),
+                    edge_at(body, order.as_ref(), continues_into)
+                )),
+                SmError::Refused(solidcore_ops::Error::RoundTooSmall { edge, turn, tolerance, smallest }) => KernelError::Invalid(format!(
+                    "the round on the edge at {} is too small: its faces turn only {:.2}° across the edge, so the round stays within the \
+                     model's tolerance ({tolerance} mm) of it and changes nothing; the smallest radius that rounds this edge is {:.3} mm",
+                    edge_at(body, order.as_ref(), edge),
+                    turn.to_degrees(),
+                    (smallest * 1e3).ceil() / 1e3
+                )),
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
                     Some(p) => KernelError::Invalid(format!(

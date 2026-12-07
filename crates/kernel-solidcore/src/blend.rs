@@ -1756,6 +1756,11 @@ fn edge_middle(rec: &Faces, e: usize) -> Option<Vec3> {
     CurveEval::new(edge.parameters()).ok().and_then(|c| c.point(0.5 * (edge.interval[0] + edge.interval[1])))
 }
 
+/// The point halfway along record edge `e` of `body`, if it has one.
+pub(crate) fn edge_point(body: &Body, e: usize) -> Option<Vec3> {
+    edge_middle(&Faces::of(body).ok()?, e)
+}
+
 /// How far from a face's surface a point may lie for its normal there.
 fn normal_reach(rec: &Faces) -> f64 {
     rec.rec.tolerance.max(1e-7) * 10.0
@@ -2046,102 +2051,6 @@ fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
     let natural_b = rec.normal_at(ub.face as usize, p, accept)? * rec.side(ub.face as usize)?;
     let into_b = natural_b.cross(if forward_b { along } else { along * -1.0 });
     Some(into_b.dot(rec.normal_at(ua.face as usize, p, accept)?) < 0.0)
-}
-
-/// Before blending exactly `edges` (the record's edges `picks` took, in order): refuses an edge
-/// whose faces meet tangentially (a smooth edge, nothing to round), and names the first edge a
-/// picked one runs on into tangentially without being blended with it, if any (tangent
-/// propagation off). SMLib blends the picked edges alone where it can end a blend there (a round
-/// ending on the round it runs into); where it can't, [`with_continuation`] says why.
-pub(crate) fn unfinished_chain(body: &Body, picks: &[Vec3], edges: &[usize], hidden: &[bool]) -> Result<Option<Vec3>> {
-    let rec = Faces::of(body)?;
-    let at = |i: usize| picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-    if let Some(i) = smooth_joins(body, edges)?.iter().position(|smooth| *smooth) {
-        return Err(KernelError::Invalid(format!("the edge at {} is smooth: its faces meet tangentially, so there is nothing to round", at(i))));
-    }
-    let mut seeds: Vec<usize> = Vec::new();
-    for &e in edges {
-        if !seeds.contains(&e) {
-            seeds.push(e);
-        }
-    }
-    Ok(chain_of(&rec, &seeds, hidden)?.get(seeds.len()).and_then(|&next| edge_middle(&rec, next)))
-}
-
-/// Before rounding exactly `edges` (the record's edges `picks` took, in order), edge i at radius
-/// `radii[i]`: refuses a round too small to change the part. Across a crease whose faces' normals
-/// turn by δ, a round of radius r lies r·(sec(δ/2) − 1) (≈ r·δ²/8) inside the sharp edge at its
-/// middle, the farthest it moves the part; below the edge's tolerance the round is the edge
-/// itself to the model's accuracy (SMLib refuses to build it). That is so all along the edge
-/// exactly when its faces meet within δ_r = 2·arccos(1 / (1 + tolerance / r)) all along it,
-/// solidcore's exact test at that angle ([`edges_within`]); only then is the round refused (an
-/// edge solidcore leaves undecided is not). The message names the faces' turn δ at the edge's
-/// middle (solidcore's outward normals there, [`solidcore_ops::Body::face_normal_at_edge`]) and
-/// the smallest radius that rounds it there, tolerance / (sec(δ/2) − 1), rounded up to the
-/// micrometre: at that radius δ_r is under δ, so the edge is not within it all along and this
-/// check passes it.
-pub(crate) fn rounds_too_small(body: &Body, picks: &[Vec3], edges: &[usize], radii: &[f64]) -> Result<()> {
-    let rec = Faces::of(body)?;
-    let mut form = None;
-    for (i, (&e, &r)) in edges.iter().zip(radii).enumerate() {
-        let Some(edge) = rec.rec.edges.get(e) else { continue };
-        let [ua, ub] = edge.uses.as_slice() else { continue };
-        if ua.face == ub.face {
-            continue;
-        }
-        let tolerance = edge.tolerance.max(rec.rec.tolerance);
-        // The turn under which a round of radius r stays within the tolerance of its edge.
-        let within = 2.0 * (1.0 / (1.0 + tolerance / r)).acos();
-        if !(within > TANGENT && within < std::f64::consts::FRAC_PI_2) {
-            continue;
-        }
-        // The turn at the edge's middle first, which rules out every edge but a near-smooth one.
-        let form = match &form {
-            Some(form) => form,
-            None => match body.ops_body_result("a round's size", || KernelError::Invalid("a mesh body has no rounds".into())) {
-                Ok(f) => form.insert(f),
-                Err(_) => return Ok(()),
-            },
-        };
-        let (ops, order) = &**form;
-        let normal = |f: u32| ops.face_normal_at_edge(order, e, f as usize).ok().map(|n| n.value);
-        let (Some(na), Some(nb)) = (normal(ua.face), normal(ub.face)) else { continue };
-        let turn = crate::angle_between_deg(na, nb).to_radians();
-        let reach = 1.0 / (0.5 * turn).cos() - 1.0;
-        if !(turn > TANGENT && turn < within && reach.is_finite() && reach > 0.0) {
-            continue;
-        }
-        if edges_within(body, &[e], within)?.first() != Some(&Some(true)) {
-            continue;
-        }
-        let at = picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-        let smallest = (tolerance / reach * 1e3).ceil() / 1e3;
-        return Err(KernelError::Invalid(format!(
-            "a round of radius {r} mm on the edge at {at} is too small: its faces turn only {:.2}° across the edge, so the round stays within the model's tolerance ({tolerance} mm) of it and changes nothing; the smallest radius that rounds this edge is {smallest:.3} mm",
-            turn.to_degrees()
-        )));
-    }
-    Ok(())
-}
-
-/// A blend's failure where a picked edge continues tangentially into `next`, an edge left out
-/// ([`unfinished_chain`]): SMLib rounds a tangent chain as one sequence and could not end the
-/// blend there, so the reason and the way out are named.
-pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelError {
-    let Some(p) = next else { return e };
-    let code = crate::failure::code_for(&e);
-    let why = format!(
-        " (a picked edge continues tangentially into the edge at ({:.3}, {:.3}, {:.3}), which is not blended with it, and the blend \
-         cannot end there: with tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",
-        p.x, p.y, p.z
-    );
-    let error = match e {
-        KernelError::Invalid(m) => KernelError::Invalid(m + &why),
-        e @ (KernelError::Failed(_) | KernelError::Wrapper { .. }) => e.failed_and(&why),
-        KernelError::TooLarge(m) => KernelError::TooLarge(m + &why),
-        e => e,
-    };
-    crate::failure::remember(error, code)
 }
 
 #[cfg(test)]
@@ -3317,7 +3226,6 @@ mod tests {
     #[test]
     fn a_failed_wrapper_call_reads_as_the_call_then_the_wrappers_words() {
         const CALL: &str = "SMLib chamfer: operation";
-        let next = Some(Vec3::new(1.0, 2.0, 3.0));
         let errors = wrapper_errors();
         assert!(errors[1].to_string().starts_with("the blend failed (status 1001): "), "{}", errors[1]);
         for e in errors {
@@ -3327,7 +3235,6 @@ mod tests {
                 e => KernelError::Failed(format!("{CALL}: {e}")),
             };
             assert_eq!(made.to_string(), text.to_string(), "{e:?}");
-            assert_eq!(with_continuation(made, next).to_string(), with_continuation(text, next).to_string(), "{e:?}");
         }
     }
 
@@ -3354,12 +3261,7 @@ mod tests {
             );
             // The words stay the wrapper's error's own, byte for byte (KernelError into kernel-api, A3).
             assert_eq!(made.to_string(), format!("the operation failed: {CALL}: {e}"));
-            let continued = with_continuation(made.clone(), Some(Vec3::new(1.0, 2.0, 3.0)));
-            assert!(
-                matches!(&continued, KernelError::Wrapper { error, note, .. } if *error == crate::call_error(&e) && !note.is_empty()),
-                "{continued:?}"
-            );
-            for err in [&made, &continued] {
+            for err in [&made] {
                 assert_eq!(err.wrapper_status() == Some(1001), err.to_string().contains("(status 1001)"), "{err:?}");
                 assert_eq!(err.failed_words().map(|w| format!("the operation failed: {w}")), Some(err.to_string()));
             }
@@ -3384,10 +3286,6 @@ mod tests {
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
         assert_eq!(failed.to_string(), said(&why));
         assert_eq!(failed.wrapper_status(), Some(1001));
-        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
-        let why = noted.failed_words().unwrap();
-        let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
-        assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
         let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
         let step = KernelError::smlib("SMLib fillet: operation", fit);
         let why = without_fit_note(&step.failed_words().unwrap());
