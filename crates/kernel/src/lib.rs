@@ -28,10 +28,16 @@
 pub use solidcraft_kernel_api::error::{KernelError, Result};
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
+/// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::assemble;
 /// The stub build's bodies and the operations on them, under the names the solidcore build
 /// re-exports from its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::body::*;
+/// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::offset;
 /// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::query;
