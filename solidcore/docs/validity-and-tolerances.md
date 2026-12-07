@@ -242,7 +242,11 @@ sphere or cone has poles where a whole parameter line is one point. The B-rep ma
   Vertexuse 5 a vertex sector that contains an unmarked seam. These run through
   `has_seam_problem_in_brep_mut`, reported at level 2;
 - **a pole is a vertex.** A pole inside a face must be marked by a vertex (Face 24), and a trim must
-  not turn along the collapsed boundary near it (Edgeuse 20, `has_dog_leg_near_pole`);
+  not turn along the collapsed boundary near it (Edgeuse 20, `has_dog_leg_near_pole`). Every point
+  of the collapsed boundary is the pole, so a vertex there is on the face where its trims meet it:
+  the face check (Face 12) classifies such a vertex at its edge use's trim end, not at its foot on
+  the surface, which a vertex a hair off the pole puts at the parameter of the direction it is off
+  and so outside the face's range (`topology::vertexuse::uv_on_singular_side`);
 - **a trim never jumps** across a periodic boundary (Edgeuse 7, `assert_no_periodic_jump_of`).
 
 A vertex at a shared classification boundary ends a coincident seam interval when that

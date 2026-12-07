@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_geom::drawing_sheet::{self, Orientation, PaperSize};
 use solidcraft_geom::drawing_view::NamedView;
 
@@ -925,7 +925,7 @@ fn cone_solid(radius: f64, top: f64, height: f64) -> solidcraft_kernel::Body {
     if top > 0.0 {
         section.push(Vec2::new(0.0, height));
     }
-    let region = solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&section), holes: vec![] };
+    let region = cad_values::Region2 { outer: cad_values::Loop2::polygon(&section), holes: vec![] };
     let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
     solidcraft_kernel::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, TAU).unwrap().pop().unwrap()
 }

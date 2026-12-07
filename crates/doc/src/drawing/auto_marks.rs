@@ -4,8 +4,8 @@
 use std::f64::consts::TAU;
 
 use crate::kernel::PlanarPiece;
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Plane, Seg2, Vec2, Vec3};
 
 use super::dimension::{Lookup, ModelEdge, Status, check_edge, edge_candidates};
 use super::view::MAX_MARK_EXCLUSIONS;
@@ -117,21 +117,7 @@ pub struct CircularEdge {
 /// finds candidate arcs only: it does not infer complete rims, features, or exclusions.
 /// Mesh bodies and a body beyond the work limit are reported instead of silently guessed.
 pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<Vec<CircularEdge>> {
-    if path.len() > MAX_PLACEMENT_DEPTH || path.contains(&0) {
-        return Err(DocError::Invalid(format!("an occurrence path is at most {MAX_PLACEMENT_DEPTH} occurrences, none of them 0")));
-    }
-    if body.body.is_mesh() {
-        return Err(DocError::Invalid("automatic centre marks cannot read a mesh body's circles".into()));
-    }
-    if !basis.origin.is_finite()
-        || !basis.x.is_finite()
-        || !basis.y.is_finite()
-        || (basis.x.len2() - 1.0).abs() > 1e-9
-        || (basis.y.len2() - 1.0).abs() > 1e-9
-        || solidcraft_kernel::affine::distance_along([0.0; 3], basis.y.into(), basis.x.into()).abs() > 1e-9
-    {
-        return Err(DocError::Invalid("the view basis is not finite and orthonormal".into()));
-    }
+    check_scan(body, path, basis)?;
     let named = BodyEdges::new(body);
     let count = named.mesh.edges.len();
     if count > MAX_SCANNED_EDGES {
@@ -190,6 +176,68 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
         check_edge(&edge)?;
         let faces = named.mesh.edge_faces.get(index).cloned().unwrap_or_default();
         out.push(CircularEdge { edge, index, faces, center, radius, depth, spans, exact: named.verified(index), bore: bore_of.get(&index).copied() });
+    }
+    Ok(out)
+}
+
+/// What an automatic scan of `body` (placed through `path`) on a view through `basis` refuses: a
+/// hostile path, a mesh body, a basis that isn't finite and orthonormal.
+fn check_scan(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<()> {
+    if path.len() > MAX_PLACEMENT_DEPTH || path.contains(&0) {
+        return Err(DocError::Invalid(format!("an occurrence path is at most {MAX_PLACEMENT_DEPTH} occurrences, none of them 0")));
+    }
+    if body.body.is_mesh() {
+        return Err(DocError::Invalid("automatic centre marks cannot read a mesh body's circles".into()));
+    }
+    if !basis.origin.is_finite()
+        || !basis.x.is_finite()
+        || !basis.y.is_finite()
+        || (basis.x.len2() - 1.0).abs() > 1e-9
+        || (basis.y.len2() - 1.0).abs() > 1e-9
+        || solidcraft_kernel::affine::distance_along([0.0; 3], basis.y.into(), basis.x.into()).abs() > 1e-9
+    {
+        return Err(DocError::Invalid("the view basis is not finite and orthonormal".into()));
+    }
+    Ok(())
+}
+
+/// A candidate automatic centre line, derived for this evaluation and never saved: the axis of a
+/// round feature the view sees from the side, from end to end in the world frame, and the rims
+/// that name it, by their edge index in this evaluation and their persistent names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineCandidate {
+    pub ends: [Vec3; 2],
+    pub indices: Vec<usize>,
+    pub sources: Vec<ModelEdge>,
+    pub exact: bool,
+}
+
+/// The centre lines of one placed body's round features (its cylinder and cone faces on one axis,
+/// more than half a turn round it) that the view through `basis` sees from the side, read from the
+/// body's record ([`solidcraft_feature_drawing::round_axes`]); arguments as [`circular_edges`]'s.
+/// A line whose rims have no name is still drawn and cannot be excluded.
+pub fn axis_lines(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<Vec<LineCandidate>> {
+    check_scan(body, path, basis)?;
+    let axes =
+        solidcraft_feature_drawing::round_axes::side_on_axes(body.body.record(), basis.normal()).map_err(|e| DocError::Invalid(e.to_string()))?;
+    if axes.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The record's edge indices are the mesh's, as `circular_edges` reads them.
+    let named = BodyEdges::new(body);
+    let mut out = Vec::with_capacity(axes.len());
+    for axis in axes {
+        let (mut indices, mut sources, mut exact) = (Vec::new(), Vec::new(), true);
+        for index in axis.rims {
+            let Some(name) = named.name(index) else { continue };
+            let edge =
+                ModelEdge { body: body.definition_name().to_string(), origin_feature: body.feature, name: name.to_string(), path: path.to_vec() };
+            check_edge(&edge)?;
+            exact &= named.verified(index);
+            indices.push(index);
+            sources.push(edge);
+        }
+        out.push(LineCandidate { ends: axis.ends, indices, sources, exact });
     }
     Ok(out)
 }

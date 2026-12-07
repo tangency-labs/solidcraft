@@ -751,6 +751,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "cad-geom"
+version = "0.1.0"
+dependencies = [
+ "cad-nurbs",
+ "cad-values",
+]
+
+[[package]]
+name = "cad-mesh"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
+name = "cad-nurbs"
+version = "0.1.0"
+
+[[package]]
 name = "cad-values"
 version = "0.1.0"
 dependencies = [
@@ -1866,6 +1886,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
 dependencies = [
  "cipher",
+]
+
+[[package]]
+name = "dhat"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98cd11d84628e233de0ce467de10b8633f4ddaecafadefc86e13b84b8739b827"
+dependencies = [
+ "backtrace",
+ "lazy_static",
+ "mintex",
+ "parking_lot",
+ "rustc-hash 1.1.0",
+ "serde",
+ "serde_json",
+ "thousands",
 ]
 
 [[package]]
@@ -3694,6 +3730,12 @@ dependencies = [
  "adler2",
  "simd-adler32",
 ]
+
+[[package]]
+name = "mintex"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c505b3e17ed6b70a7ed2e67fbb2c560ee327353556120d6e72f5232b6880d536"
 
 [[package]]
 name = "moxcms"
@@ -5732,9 +5774,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -6126,6 +6168,8 @@ version = "0.1.0"
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
+ "cad-nurbs",
  "serde",
  "solidcore-failure",
  "spade",
@@ -6145,6 +6189,8 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-nurbs",
  "serde",
  "solidcore",
  "solidcore-convert",
@@ -6182,6 +6228,7 @@ dependencies = [
 name = "solidcore-tess"
 version = "0.1.0"
 dependencies = [
+ "cad-mesh",
  "rayon",
  "serde",
  "solidcore",
@@ -6260,6 +6307,7 @@ dependencies = [
 name = "solidcraft-cadmpeg"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "cadmpeg-core",
  "cadmpeg-ir",
  "cadmpeg-registry",
@@ -6278,6 +6326,7 @@ dependencies = [
 name = "solidcraft-cli"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "image",
  "log",
  "serde",
@@ -6343,6 +6392,7 @@ version = "0.57.0"
 name = "solidcraft-doc"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "log",
  "serde",
  "serde_json",
@@ -6388,6 +6438,7 @@ name = "solidcraft-engine"
 version = "0.57.0"
 dependencies = [
  "backtrace",
+ "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
  "craft-script",
@@ -6406,7 +6457,6 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
- "solidcore-record",
  "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
@@ -6415,6 +6465,7 @@ dependencies = [
  "solidcraft-dynamics",
  "solidcraft-feature-cam",
  "solidcraft-feature-cell-grid",
+ "solidcraft-feature-contact",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
  "solidcraft-feature-frames",
@@ -6451,6 +6502,7 @@ dependencies = [
 name = "solidcraft-exchange"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "solidcraft-doc",
@@ -6483,11 +6535,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-feature-contact"
+version = "0.57.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-kernel",
+ "solidcraft-math",
+]
+
+[[package]]
 name = "solidcraft-feature-drawing"
 version = "0.57.0"
 dependencies = [
  "cad-values",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]
@@ -6626,10 +6688,13 @@ dependencies = [
 name = "solidcraft-geom"
 version = "0.57.0"
 dependencies = [
+ "cad-geom",
+ "cad-mesh",
+ "cad-nurbs",
+ "cad-values",
  "serde",
  "serde_json",
  "solidcore-record",
- "solidcore-tess",
  "solidcraft-kernel-services",
  "solidcraft-math",
  "thiserror 2.0.21",
@@ -6673,6 +6738,7 @@ dependencies = [
 name = "solidcraft-io"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "cavalier_contours",
  "chardetng",
  "ciborium",
@@ -6721,6 +6787,46 @@ name = "solidcraft-kernel"
 version = "0.57.0"
 dependencies = [
  "log",
+ "solidcraft-kernel-api",
+ "solidcraft-kernel-solidcore",
+]
+
+[[package]]
+name = "solidcraft-kernel-api"
+version = "0.57.0"
+dependencies = [
+ "cad-mesh",
+ "cad-values",
+ "serde",
+ "serde_json",
+ "solidcore-record",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-kernel-probe"
+version = "0.57.0"
+dependencies = [
+ "solidcraft-kernel-api",
+]
+
+[[package]]
+name = "solidcraft-kernel-services"
+version = "0.57.0"
+dependencies = [
+ "cad-values",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcore-tess",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-kernel-solidcore"
+version = "0.57.0"
+dependencies = [
+ "log",
  "occt-capi",
  "proptest",
  "rayon",
@@ -6741,31 +6847,6 @@ dependencies = [
  "sysinfo",
  "thiserror 2.0.21",
  "web-time",
-]
-
-[[package]]
-name = "solidcraft-kernel-api"
-version = "0.57.0"
-dependencies = [
- "cad-values",
- "serde",
- "serde_json",
- "solidcore-record",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "solidcraft-kernel-probe"
-version = "0.57.0"
-dependencies = [
- "solidcraft-kernel-api",
-]
-
-[[package]]
-name = "solidcraft-kernel-services"
-version = "0.57.0"
-dependencies = [
- "solidcore-ops",
 ]
 
 [[package]]
@@ -6851,6 +6932,7 @@ dependencies = [
 name = "solidcraft-render"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "flate2",
  "image",
  "moxcms",
@@ -6873,6 +6955,7 @@ dependencies = [
 name = "solidcraft-sketch"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "harfrust",
  "serde",
  "serde_json",
@@ -6897,6 +6980,7 @@ dependencies = [
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-services",
  "solidcraft-profile",
 ]
 
@@ -6929,8 +7013,10 @@ name = "solidcraft-ui-egui"
 version = "0.57.0"
 dependencies = [
  "arboard",
+ "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
+ "dhat",
  "ed25519-dalek",
  "eframe",
  "egui",
@@ -6966,6 +7052,7 @@ dependencies = [
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-kit",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
@@ -6985,6 +7072,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-ui-intent"
+version = "0.57.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-ui-kit"
 version = "0.57.0"
 dependencies = [
@@ -7001,6 +7098,7 @@ dependencies = [
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-registry",
  "solidcraft-ui-text",
  "solidcraft-viewport-egui",
@@ -7043,11 +7141,11 @@ dependencies = [
 name = "solidcraft-viewport"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "image",
  "serde",
  "serde_json",
- "solidcore-tess",
  "solidcraft-color",
 ]
 
@@ -7066,13 +7164,13 @@ dependencies = [
 name = "solidcraft-viewport-gpu"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "log",
  "naga",
  "pollster 0.4.0",
  "serde",
  "serde_json",
- "solidcore-tess",
  "solidcraft-color",
  "solidcraft-viewport",
  "thiserror 2.0.21",
@@ -7381,6 +7479,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "thousands"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bf63baf9f5039dadc247375c29eb13706706cfde997d0330d05aa63a77d8820"
+
+[[package]]
 name = "tiff"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7660,6 +7764,7 @@ dependencies = [
  "serde_json",
  "solidcraft-look",
  "solidcraft-theme",
+ "solidcraft-ui-intent",
  "solidcraft-ui-kit",
  "solidcraft-ui-text",
  "wasm-bindgen",
