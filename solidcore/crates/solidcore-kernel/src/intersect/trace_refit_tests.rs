@@ -718,3 +718,72 @@ fn an_offsets_trace_beside_a_crease_of_its_base_is_refitted_on_its_side() {
         assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
     }
 }
+
+/// A family whose spans under the floor lie between joints held `p` times (a trace's own
+/// Hermite pieces, its first steps `1e-7` to `5e-5` long) is respaced with no span under the
+/// floor, its domain and control points as they were, and each member at a span's mapped
+/// parameters where it was at the old ones; a family of one piece is left to the caller.
+#[test]
+fn a_family_with_spans_under_the_floor_between_joints_is_respaced_point_for_point() {
+    let (_, c3, c2) = trace();
+    let refit = TraceRefit {
+        curves: vec![c3.clone(), c2.clone()],
+        bounds: vec![1e-5, 2e-5],
+        before: 0,
+        after: 0,
+    };
+    let floor = 1e-3;
+    let moved = respace(&refit, floor).expect("respaced");
+    assert_eq!(moved.bounds, refit.bounds);
+    for (old, new) in [(&c3, &moved.curves[0]), (&c2, &moved.curves[1])] {
+        let (o, n) = (nl(old), nl(new));
+        assert_eq!(o.cpts(), n.cpts());
+        let (ok, nk) = (o.knots(), n.knots());
+        assert_eq!(ok.len(), nk.len());
+        assert_eq!((ok[0], ok[ok.len() - 1]), (nk[0], nk[nk.len() - 1]));
+        let mut breaks = nk.to_vec();
+        breaks.dedup();
+        assert!(
+            breaks.windows(2).all(|w| w[1] - w[0] >= floor),
+            "{breaks:?}"
+        );
+        // each span's mapped points are its old points (affine within a piece)
+        for i in 0..ok.len() - 1 {
+            let (a, b, x, y) = (ok[i], ok[i + 1], nk[i], nk[i + 1]);
+            if a >= b {
+                continue;
+            }
+            for j in 0..=8 {
+                let s = f64::from(j) / 8.0;
+                let (p, q) = (at(&o, a + (b - a) * s), at(&n, x + (y - x) * s));
+                assert!(
+                    (p - q).length() <= 1e-10,
+                    "span [{a}, {b}] at {s}: {p:?} {q:?}"
+                );
+            }
+        }
+    }
+    // one piece (no inner joint): nothing to map
+    let one = TraceRefit {
+        curves: vec![Curve::from(BSplineCurve::from_nurb(
+            NlCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(1.0, 1.0, 0.0, NOW),
+                    CPoint::new(2.0, 0.0, 0.0, NOW),
+                    CPoint::new(3.0, 1.0, 0.0, NOW),
+                    CPoint::new(4.0, 0.0, 0.0, NOW),
+                ],
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1e-6, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ))],
+        bounds: vec![0.0],
+        before: 0,
+        after: 0,
+    };
+    assert!(respace(&one, floor).is_none());
+}

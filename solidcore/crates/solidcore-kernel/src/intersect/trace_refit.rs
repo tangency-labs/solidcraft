@@ -12,6 +12,7 @@
 //! | [`TraceRefit`]    | none     |
 //! | [`TraceSkip`]     | none     |
 //! | [`refit_trace_or_skip`] | none |
+//! | [`respace`]       | none     |
 //!
 //! **What for.** The intersector's trace writes one cubic Hermite piece per trace step
 //! (`SurfaceIntersector::flush_curve`): knots at the trace parameters, each inner knot held
@@ -335,6 +336,130 @@ pub fn refit_trace_or_skip(
         before: first.cpts().len(),
         after,
     }))
+}
+
+/// The family `refit` (its curves on one clamped knot vector) with no span shorter than
+/// `min_span` in parameter, where its spans under it lie in pieces between joints: knots every
+/// member holds `p` times (a C0 joint: a corner held, the end of a kept run) or the ends. Each
+/// piece is moved onto new parameters by its own affine map, a piece holding a span under
+/// `min_span` stretched until that span is `min_span`, the others shrunk by one factor so the
+/// family keeps its domain; the control points are not touched. Within a piece the B-spline
+/// basis on the mapped knots at the mapped parameter is the basis at the old one (the basis is
+/// invariant under an affine map of all its knots and its parameter), and no basis function
+/// reaches across a joint held `p` times, so each piece's image is its old image point for
+/// point: every member at a new parameter is where it was at the old one, the members still
+/// meet where they met, and each bound holds as the distance to the source at the old
+/// parameter. `None` where nothing is under `min_span` or no such map keeps every span at
+/// `min_span` or more (a single piece, or too little room in the other pieces): the caller
+/// keeps the refit as it is.
+#[must_use]
+pub fn respace(refit: &TraceRefit, min_span: f64) -> Option<TraceRefit> {
+    if !(min_span.is_finite() && min_span > 0.0) {
+        return None;
+    }
+    let mut members: Vec<(&BSplineCurve, NlCurve)> = Vec::new();
+    for c in &refit.curves {
+        let CurveKind::BSpline(b) = c.kind() else {
+            return None;
+        };
+        members.push((b, b.nurb_ref().ok()?.clone()));
+    }
+    let (_, first) = members.first()?;
+    let (p, knots) = (first.degree(), first.knots().to_vec());
+    if members
+        .iter()
+        .any(|(_, c)| c.degree() != p || c.knots() != knots.as_slice())
+    {
+        return None;
+    }
+    let (&lo, &hi) = (knots.first()?, knots.last()?);
+    // the distinct knots and how often each is held
+    let mut breaks: Vec<(f64, usize)> = Vec::new();
+    for &q in &knots {
+        match breaks.last_mut() {
+            Some((v, m)) if *v == q => *m += 1,
+            _ => breaks.push((q, 1)),
+        }
+    }
+    let wide = |w: &[(f64, usize)]| matches!(w, [a, b] if b.0 - a.0 >= min_span);
+    if breaks.windows(2).all(wide) {
+        return None;
+    }
+    // the pieces between joints: (from, to, shortest span)
+    let mut pieces: Vec<(f64, f64, f64)> = Vec::new();
+    let mut from = lo;
+    let mut shortest = f64::INFINITY;
+    for w in breaks.windows(2) {
+        let [(a, _), (b, held)] = *w else {
+            return None;
+        };
+        shortest = shortest.min(b - a);
+        if b == hi || held >= p {
+            pieces.push((from, b, shortest));
+            from = b;
+            shortest = f64::INFINITY;
+        }
+    }
+    // the stretched pieces' lengths, and the factor the others shrink by
+    let stretched: f64 = pieces
+        .iter()
+        .filter(|x| x.2 < min_span)
+        .map(|x| (x.1 - x.0) * (min_span / x.2))
+        .sum();
+    let rest: f64 = pieces
+        .iter()
+        .filter(|x| x.2 >= min_span)
+        .map(|x| x.1 - x.0)
+        .sum();
+    let shrink = (hi - lo - stretched) / rest;
+    let room = pieces
+        .iter()
+        .filter(|x| x.2 >= min_span)
+        .all(|x| x.2 * shrink >= min_span);
+    if !(shrink.is_finite() && shrink > 0.0 && shrink <= 1.0 && room) {
+        return None;
+    }
+    // each knot through its piece's map (a joint is its piece's end, the next one's start)
+    let mut mapped = Vec::new();
+    let mut at = lo;
+    let mut starts = Vec::new();
+    for x in &pieces {
+        let scale = if x.2 < min_span {
+            min_span / x.2
+        } else {
+            shrink
+        };
+        starts.push((x.0, x.1, at, scale));
+        at += (x.1 - x.0) * scale;
+    }
+    for &q in &knots {
+        let new = if q == hi {
+            hi
+        } else {
+            let (a, _, start, scale) = *starts.iter().rfind(|x| x.0 <= q)?;
+            start + (q - a) * scale
+        };
+        mapped.push(new);
+    }
+    let mut breaks_new = mapped.clone();
+    breaks_new.dedup();
+    if !breaks_new
+        .windows(2)
+        .all(|w| matches!(w, [a, b] if b - a >= min_span))
+    {
+        return None;
+    }
+    let mut curves = Vec::new();
+    for (b, c) in &members {
+        let moved = NlCurve::new(c.cpts().to_vec(), p, mapped.clone()).ok()?;
+        curves.push(Curve::from(BSplineCurve::from_nurb(moved, b.dim(), false)));
+    }
+    Some(TraceRefit {
+        curves,
+        bounds: refit.bounds.clone(),
+        before: refit.before,
+        after: refit.after,
+    })
 }
 
 /// The family fitted round spans kept as they are ([`UvBudget::kept_spans`]: a UV member's
