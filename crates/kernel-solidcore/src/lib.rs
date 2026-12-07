@@ -886,6 +886,11 @@ pub enum KernelError {
     /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
     #[error("invalid input: {0}")]
     Datum(solidcore_ops::datum::DatumRefusal),
+    /// An operation the route sends to another kernel (`kernel`) that it did not make (`why`:
+    /// it does not take it, failed, or an operand is not its body), refused because the run
+    /// asks for no fallback to solidcore (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`, a measurement).
+    #[error("the operation failed: {op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore")]
+    Refused { op: String, kernel: String, why: String },
 }
 
 /// The words of [`KernelError::WallFolds`] after "invalid input: ". A largest wall that rounds

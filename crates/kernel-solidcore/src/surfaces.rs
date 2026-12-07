@@ -314,7 +314,8 @@ pub fn morph_surface(
     if crate::watch::cancelled() {
         return Err(crate::watch::cancelled_error("morph"));
     }
-    if [target, base, control].iter().all(|b| crate::route::held_by_active(b)) {
+    if let Some(asked) = crate::route::asked_holds(&[target, base, control], "morph") {
+        asked?;
         use solidcore_ops::morph::{MorphMapMode, MorphProjection};
         // The faces by the kernel's ids: a face it gives no id for leaves the morph to solidcore.
         let faces = match &options.faces {
@@ -534,7 +535,8 @@ pub(crate) type Chain = Vec<(usize, bool)>;
 /// `[body]`: the face is new, its edges the body's own.
 pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
     let checked = || if at.is_empty() || at.len() > 10_000 { Err(invalid("pick the edges of a closed loop")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "patch") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "patch", |k, h| k.patch_edges(h, at)) {
             return made;
@@ -679,7 +681,8 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
         }
         Ok(())
     };
-    if crate::route::held_by_active(body) && crate::route::held_by_active(support) {
+    if let Some(asked) = crate::route::asked_holds(&[body, support], "supported cap") {
+        asked?;
         checked()?;
         let ids = support.held_face_ids(&[face]);
         let made = crate::route::held_of_many(&[body, support], "supported cap", |k, held| match (held, ids.as_deref()?) {
@@ -784,7 +787,8 @@ fn picked_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
 /// over `[body]`: the faces and their edges are the body's.
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     let checked = || if at.is_empty() { Err(invalid("pick the faces to copy")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "copy faces") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "copy faces", |k, h| k.copy_faces(h, at)) {
             return made;
@@ -878,7 +882,8 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 /// is over `[body]`: each face is the body's, turned over or not.
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     let checked = || if !body.is_surface() { Err(invalid("a solid's faces face out: unstitch it into surfaces first")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "reverse normal") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "reverse normal", |k, h| k.reverse_faces(h, at)) {
             return made;
@@ -896,7 +901,8 @@ pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// each face left is the body's.
 pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let checked = || if faces.is_empty() { Err(invalid("no faces given")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "delete face") {
+        asked?;
         checked()?;
         let ids = body.held_face_ids(faces);
         if let Some(made) = crate::route::held_one_named(body, "delete face", |k, h| k.remove_faces(h, ids.as_deref()?)) {
@@ -1178,7 +1184,8 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
 /// is over `[body]`: the face is the body's face rebuilt, each edge the one it was moved from.
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     let checked = || if !(distance.is_finite() && distance > 0.0) { Err(invalid("the extension distance must be positive")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "extend") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "extend", |k, h| k.extend_edges(h, at, distance)) {
             return made;
