@@ -30,7 +30,9 @@ solidcraft-feature-holes = { path = "crates/feature-holes" }
 solidcraft-feature-frames = { path = "crates/feature-frames" }
 solidcraft-feature-route = { path = "crates/feature-route" }
 solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid" }
-solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit" }
+# Without its default `mesh-convert` (Convert Mesh's Standard method, which still needs
+# solidcore): solidcraft-doc's `mesh-convert` turns it on, and the app roots turn that on.
+solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-features = false, features = ["parallel"] }
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication" }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline" }
 solidcraft-feature-weld = { path = "crates/feature-weld" }
@@ -39,6 +41,8 @@ solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-contact = { path = "crates/feature-contact" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
+# solidcore's adapter behind the router (docs/design/kernel-layer.md §1, §12 step 10): only crates/kernel names it
+solidcraft-kernel-solidcore = { path = "crates/kernel-solidcore" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
@@ -47,7 +51,9 @@ solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
 solidcraft-gpu = { path = "crates/gpu" }
-solidcraft-doc = { path = "crates/doc" }
+# Without its default `mesh-convert`: only the app roots (and tests) turn it on, so the kernel stub
+# build (`cargo xtask kernel-stub`) can leave it out.
+solidcraft-doc = { path = "crates/doc", default-features = false }
 # Versioned file formats: the format tag, the version registry and its upgrade, a newer file told
 solidcraft-format = { path = "crates/format" }
 solidcraft-io = { path = "crates/io" }
@@ -61,6 +67,7 @@ solidcraft-engine = { path = "crates/engine" }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
+solidcraft-ui-intent = { path = "crates/ui-intent" }
 solidcraft-ui-kit = { path = "crates/ui-kit" }
 # The app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values
 solidcraft-panel-layout = { path = "crates/panel-layout" }
@@ -316,6 +323,8 @@ opt-level = 3
 [profile.web-release.package.solidcore-tess]
 opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
+opt-level = 3
+[profile.web-release.package.solidcraft-kernel-solidcore]
 opt-level = 3
 # The feature crates that hold geometry maths.
 [profile.web-release.package.solidcraft-feature-sheet-metal]

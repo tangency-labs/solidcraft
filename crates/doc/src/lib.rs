@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod annotations;
 pub mod appearance;
 pub mod appearance_pack;
 mod assembly;
@@ -79,6 +80,7 @@ mod lineage;
 mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;
+pub mod model_ref;
 pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
@@ -202,6 +204,7 @@ pub use assembly::MAX_PLACEMENTS;
 pub use assembly::Mat;
 pub use assembly::MoveSpace;
 pub use assembly::Occurrence;
+pub use assembly::SharedMat;
 pub use assembly::WorldNames;
 pub use assembly::apply_point;
 pub use assembly::apply_vector;

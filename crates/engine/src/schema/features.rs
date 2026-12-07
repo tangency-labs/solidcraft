@@ -701,6 +701,13 @@ pub struct SweepParams {
     /// How the sweep combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on; given, they win over `participants`.
     /// Default: `participants`, else for a join from a sketch on a body's face that body, else
     /// every body in the active component (an intersect removes those the sweep doesn't meet),
@@ -1529,7 +1536,7 @@ pub enum MoveResult {
 /// A pattern direction, as `features::pattern_rect` reads `dir1` and `dir2` (`params::vec3`):
 /// `[x, y, z]` or `{x, y, z}` of finite numbers, with the handler's message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PatternDir(pub solidcore_record::Vec3);
+pub struct PatternDir(pub cad_values::Vec3);
 
 impl<'de> Deserialize<'de> for PatternDir {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -2083,14 +2090,14 @@ pub struct DraftParams {
 const MAX_THREAD_FACES: usize = 1024;
 
 /// The handler's reading of one Thread face pick: a point, or an object with a `point`.
-fn thread_point(v: &Value) -> Option<solidcore_record::Vec3> {
+fn thread_point(v: &Value) -> Option<cad_values::Vec3> {
     crate::params::vec3(v).or_else(|| v.get("point").and_then(crate::params::vec3))
 }
 
 /// Thread's `face`: a point on a cylindrical face, `[x, y, z]`, `{x, y, z}` or `{point}`, read as
 /// the handler reads it, with its message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ThreadFacePoint(pub solidcore_record::Vec3);
+pub struct ThreadFacePoint(pub cad_values::Vec3);
 
 impl<'de> Deserialize<'de> for ThreadFacePoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
