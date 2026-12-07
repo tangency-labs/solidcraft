@@ -11831,6 +11831,10 @@ fn fingerprint_before_hole_thread_note(
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
         ("tolerance heal", "off").hash(&mut h);
     }
+    // Without `mesh-convert`, a Convert Mesh result is the "not available in this build" refusal.
+    if !cfg!(feature = "mesh-convert") && matches!(f.kind, FeatureKind::MeshConvert { .. }) {
+        ("mesh-convert", "off").hash(&mut h);
+    }
     // An import whose checks healed its parts is the healed import.
     if let Some(digest) = steps.heal_digest(f.id) {
         digest.hash(&mut h);
