@@ -60,7 +60,7 @@ fn catalog_label(source: &str, resolved: &str) -> Option<Text> {
 }
 
 /// Source labels without an English entry are themselves the final lookup key in Locale::label.
-fn label(source: &str, resolved: &str) -> Text {
+pub(super) fn label(source: &str, resolved: &str) -> Text {
     catalog_label(source, resolved).unwrap_or_else(|| msg(source))
 }
 

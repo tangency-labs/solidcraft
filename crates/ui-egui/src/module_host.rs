@@ -5,7 +5,10 @@ use crate::SolveApp;
 use crate::ui_intent::{
     ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
 };
-use crate::ui_kit::{PresentationState, present::status_line};
+use crate::ui_kit::{
+    PresentationState,
+    present::{selection_filter, status_line},
+};
 pub(crate) use agent::Describe;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +17,7 @@ use std::sync::mpsc::Sender;
 #[derive(Default)]
 pub(super) struct DesktopState {
     presentation: PresentationState,
+    selection_filter: std::cell::RefCell<Option<crate::ui_intent::Described>>,
     unplaced: BTreeSet<Role>,
     agent: agent::AgentView,
     frame: u64,
@@ -80,6 +84,15 @@ impl Host for DesktopHost<'_> {
 }
 
 impl SolveApp {
+    /// These two Classic menus are placed by their surrounding ribbon or navigation bar.
+    pub(crate) fn selection_filter_rows(&self, placement: selection_filter::Placement) -> Vec<crate::ui_kit::Item> {
+        let frame = self.ui_runtime.describe_matching(self, |id| id.as_str() == "selection_filter");
+        let Some(module) = frame.modules.into_iter().next() else { return Vec::new() };
+        let rows = selection_filter::items(&module, placement);
+        self.module_presentation.selection_filter.replace(Some(module));
+        rows
+    }
+
     pub(crate) fn describe_modules(&self, ctx: &egui::Context, query: Describe) -> Result<Value, String> {
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         let state = &self.module_presentation;
@@ -90,14 +103,20 @@ impl SolveApp {
         let selected = |id: &ModuleId| query.module.as_ref().is_none_or(|filter| filter == id);
         // A preference can hide a module before the next paint: the cached tree is
         // only reported as visible while the app still wants it shown.
-        let shown = |id: &ModuleId| painted && self.ui_runtime.visible.contains(id) && self.module_wanted(std::borrow::Borrow::<str>::borrow(id));
+        let filter_shown = painted && !self.home.open && !solidcraft_ui_registry::handles("intent:selection_filter/").is_empty();
+        let shown = |id: &ModuleId| match id.as_str() {
+            "selection_filter" => filter_shown,
+            id => painted && self.ui_runtime.visible.contains(id) && self.module_wanted(id),
+        };
         let hidden = if query.all || query.module.is_some() {
             self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id))
         } else {
             Frame::default()
         };
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| shown(&m.module) && selected(&m.module)).map(|m| (m, true));
-        let modules = visible.chain(hidden.modules.iter().map(|m| (m, false)));
+        let filter = state.selection_filter.borrow();
+        let visible_filter = filter.iter().filter(|m| filter_shown && selected(&m.module)).map(|m| (m, true));
+        let modules = visible.chain(visible_filter).chain(hidden.modules.iter().map(|m| (m, false)));
         agent::AgentView::describe(state.frame, modules)
     }
 

@@ -1,4 +1,5 @@
 mod command_catalog;
+mod selection_filter;
 mod status_line;
 
 use crate::SolveApp;
@@ -11,6 +12,12 @@ pub(super) fn runtime() -> Runtime<SolveApp> {
             runtime.register(Box::new(catalog));
         }
         Err(error) => log::error!("Invalid catalog module ID: {error}"),
+    }
+    match selection_filter::SelectionFilter::new() {
+        Ok(filter) => {
+            runtime.register(Box::new(filter));
+        }
+        Err(error) => log::error!("Invalid selection filter module ID: {error}"),
     }
     match status_line::StatusLine::new() {
         Ok(status) => {
