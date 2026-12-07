@@ -439,9 +439,15 @@ fn add_pins(app: &mut SolveApp) {
 /// The Constrain dialog with the two pins' side faces picked.
 fn pins_picked(app: &mut SolveApp) {
     app.start("assembly.constraint.create");
+    pick_again(app, [Vec3::new(80.0, 20.0, 15.0), Vec3::new(80.0, 20.0, 45.0)]);
+}
+
+/// Replace both references of the open dialog with the faces at `points`.
+fn pick_again(app: &mut SolveApp, points: [Vec3; 2]) {
     let mut d = app.dialog.take().unwrap();
-    for (i, p) in [Vec3::new(80.0, 20.0, 15.0), Vec3::new(80.0, 20.0, 45.0)].into_iter().enumerate() {
+    for (i, p) in points.into_iter().enumerate() {
         d.active = i;
+        d.inputs[i].items.clear();
         let pick = face(app, p);
         d.pick(&app.session, pick);
     }
@@ -487,7 +493,8 @@ fn a_new_constrain_offers_the_last_rule_applied_when_remembering_values() {
 
 /// A Distance applied with OK is remembered too, but two pins do not fit it: the next Constrain
 /// on them offers the round rule it always offers first, Concentric, with no distance (#27345).
-/// Back on two faces, the window offers Distance again.
+/// Concentric was only the likeliest rule, so when two faces replace the picks in the same window,
+/// it offers Distance again. A rule chosen in the Type row stays when the picks change.
 #[test]
 fn a_remembered_rule_that_does_not_fit_the_picks_leaves_the_usual_rule() {
     let mut h = crate::scenario::Harness::new();
@@ -513,9 +520,15 @@ fn a_remembered_rule_that_does_not_fit_the_picks_leaves_the_usual_rule() {
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["type"].as_str(), Some("concentric"), "{}", c[0].1);
 
-    h.app.dialog = None;
-    picked(&mut h.app);
+    let faces = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(31.0, 41.0, 50.0)];
+    pick_again(&mut h.app, faces);
     shown(&mut h.app);
     let f = form(&mut h.app);
     assert_eq!((f.rule, f.offset.as_str()), (Some(Constraint::Distance), "15 mm"));
+    // Flush chosen in the Type row, then other faces picked: Flush stays.
+    form(&mut h.app).rule = Some(Constraint::Flush);
+    shown(&mut h.app);
+    pick_again(&mut h.app, [Vec3::new(95.0, 95.0, 10.0), Vec3::new(49.0, 59.0, 50.0)]);
+    shown(&mut h.app);
+    assert_eq!(form(&mut h.app).rule, Some(Constraint::Flush));
 }

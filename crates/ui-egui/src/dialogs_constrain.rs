@@ -51,6 +51,9 @@ pub struct ConstrainForm {
     /// The last rule applied, offered first when it fits the next picks (Remember command dialog
     /// values).
     recalled: Option<Recalled>,
+    /// The rule shown is only the likeliest for the picks (none chosen, loaded or recalled fitted
+    /// them): new picks may still take the recalled rule.
+    fallback: bool,
 }
 
 /// What a later Constrain reuses of an applied rule (#27345): the rule, and the gap or distance
@@ -86,13 +89,16 @@ pub(crate) fn remember(app: &mut SolveApp, f: &ConstrainForm, inputs: &[SelInput
 }
 
 /// Before a rule is chosen for new picks, take the recalled one if it fits them; otherwise the
-/// Type row starts on the likeliest rule, as it does with nothing recalled.
+/// Type row starts on the likeliest rule, as it does with nothing recalled. A rule the Type row
+/// only fell back to gives way when new picks fit the recalled one; a rule chosen in the Type row
+/// stays.
 fn offer_recalled(app: &SolveApp, f: &mut ConstrainForm, fit: &[Constraint]) {
-    if f.rule.is_some() || !app.preferences.remember_dialog_values {
+    if (f.rule.is_some() && !f.fallback) || !app.preferences.remember_dialog_values {
         return;
     }
     let Some(r) = f.recalled.as_ref().filter(|r| fit.contains(&r.rule)) else { return };
     f.rule = Some(r.rule);
+    f.fallback = false;
     if let Some(offset) = &r.offset {
         f.offset.clone_from(offset);
     }
@@ -316,6 +322,7 @@ fn switch_inputs(app: &SolveApp, form: &mut ConstrainForm, inputs: &mut Vec<SelI
 fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize, id: u64) {
     let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return };
     f.rule = j.constraint;
+    f.fallback = false;
     f.mode_inputs = Default::default();
     f.center = j.constraint == Some(Constraint::Center);
     f.center_pair = false;
@@ -359,9 +366,17 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
     let fit = now.as_ref().map(|r| Constraint::fitting(r.shapes[0], r.shapes[1])).unwrap_or_default();
     if !fit.is_empty() {
         offer_recalled(app, f, &fit);
-        let mut pos = f.rule.and_then(|r| fit.iter().position(|c| *c == r)).unwrap_or(0);
+        let kept = f.rule.and_then(|r| fit.iter().position(|c| *c == r));
+        let mut pos = kept.unwrap_or(0);
         let labels: Vec<&str> = fit.iter().map(|c| label(*c)).collect();
         host.show([Field::choice("constrain_type", tr!("constrain.type"), &mut pos, &labels)]);
+        // A rule chosen in the Type row stays; one the row fell back to may give way to the
+        // recalled rule when the picks change.
+        if pos != kept.unwrap_or(0) {
+            f.fallback = false;
+        } else if kept.is_none() {
+            f.fallback = true;
+        }
         f.rule = fit.get(pos).copied();
         match f.rule {
             Some(Constraint::Angle) => enter |= host.show([Field::expr("f_angle", tr!("constrain.angle"), &mut f.angle, "")]),
