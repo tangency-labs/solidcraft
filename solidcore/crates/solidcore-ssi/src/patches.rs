@@ -44,7 +44,9 @@ mod taylor;
 mod trace2d;
 
 pub use densify::densify;
+pub(crate) use densify::densify_with_pieces;
 pub use intersect::intersect_bodies;
+pub(crate) use intersect::intersect_bodies_exact;
 pub use intersect::Curve;
 pub use intersect::CurveKind;
 pub use intersect::CurvePoint;

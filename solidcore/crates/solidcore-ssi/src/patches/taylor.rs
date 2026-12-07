@@ -13,7 +13,7 @@
 //! its field jump where neighbors met, `docs/FREP_GLUING.md` there).
 
 use crate::patches::field::{casteljau_level, Bern};
-use crate::patches::piece::{cross, dot, norm, scale, sub, unit, Piece, V3};
+use crate::patches::piece::{add_up, cross, dot, norm, scale, sub, sub_up, unit, Piece, V3};
 use solidcore::math::det;
 
 /// A power series in (x, y) truncated at total order n: the coefficient of
@@ -569,6 +569,17 @@ fn derivative_spread(
         let off = Bern::sum(&[(1.0, &num), (-atk, &w2)]);
         *o = off.max_abs() / floor;
     }
+    if !piece.is_exact_from_patch() {
+        let (ds, dt) = piece.deriv_bounds_on(u0, u1, v0, v1)?;
+        let bnd = if dir == 0 { ds } else { dt };
+        for ((o, &(lo, hi)), &atk) in out.iter_mut().zip(&bnd).zip(&at) {
+            let sp = sub_up(atk, lo).max(sub_up(hi, atk));
+            if !sp.is_finite() {
+                return None;
+            }
+            *o = o.max(sp);
+        }
+    }
     Some(out)
 }
 
@@ -638,9 +649,20 @@ pub(crate) fn local_field(
         scale(cross(cols[2], cols[0]), 1.0 / det),
         scale(cross(cols[0], cols[1]), 1.0 / det),
     ];
+    let a_hom_err = if a.is_exact_from_patch() {
+        0.0
+    } else {
+        a.restrict(s0, s1, t0, t1).hom_cartesian_err()?
+    };
+    let b_hom_base = if b.is_exact_from_patch() {
+        0.0
+    } else {
+        b.hom_cartesian_err()?
+    };
+    let res_init = residual.map(|r| add_up(r, add_up(a_hom_err, b_hom_base)));
     let yg: [f64; 3] = y.map(|row| {
         row.iter()
-            .zip(&residual)
+            .zip(&res_init)
             .map(|(yk, rk)| yk.abs() * rk)
             .sum()
     });
@@ -656,6 +678,16 @@ pub(crate) fn local_field(
     let mut radius = 2.0 * push + 1e-300;
     for _ in 0..8 {
         let reach = (ul - radius, uh + radius, vl - radius, vh + radius);
+        let b_hom_reach = if b.is_exact_from_patch() {
+            0.0
+        } else {
+            b.restrict(reach.0, reach.1, reach.2, reach.3)
+                .hom_cartesian_err()?
+        };
+        let res_eff = residual.map(|r| add_up(r, add_up(a_hom_err, b_hom_reach)));
+        let yg_eff: [f64; 3] =
+            y.map(|row| row.iter().zip(&res_eff).map(|(yk, rk)| yk.abs() * rk).sum());
+        let push_eff = yg_eff.iter().fold(0.0_f64, |m, &x| m.max(x));
         let spread = [
             derivative_spread(b, reach, 0, e.ds)?,
             derivative_spread(b, reach, 1, e.dt)?,
@@ -671,10 +703,10 @@ pub(crate) fn local_field(
         if !(worst < 1.0) {
             return None;
         }
-        let proved = push / (1.0 - worst);
+        let proved = push_eff / (1.0 - worst);
         if proved <= radius {
             // λ's own bound: its row of the contraction, at the radius proved.
-            let band = yg[2] + kappa[2] * proved;
+            let band = yg_eff[2] + kappa[2] * proved;
             let rounding = 4.0 * f64::EPSILON * (2 * order) as f64 * l.max_abs();
             let (gradient, hessian) = derivative_bands(
                 b,

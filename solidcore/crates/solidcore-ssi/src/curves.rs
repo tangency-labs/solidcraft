@@ -1276,7 +1276,7 @@ fn build_run(
     }
     out.curve_types.push(match kind {
         CurveKind::Crossing => TsectCurveType::Crossing,
-        CurveKind::Tangent => TsectCurveType::Tangent,
+        CurveKind::Tangent | CurveKind::ToleranceContact => TsectCurveType::Tangent,
         CurveKind::RegionBoundary => TsectCurveType::RegionBoundary,
     });
     out.deviations.push(deviation);

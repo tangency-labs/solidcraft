@@ -150,6 +150,19 @@ pub fn densify(
     Ok(())
 }
 
+/// `densify` using precomputed exact rational Bézier pieces (avoiding `c / w` roundtrip).
+pub(crate) fn densify_with_pieces(
+    result: &mut Intersection,
+    pieces_a: Vec<Vec<Piece>>,
+    pieces_b: Vec<Vec<Piece>>,
+    max_turn: f64,
+) {
+    let (a, b) = (Pieces(pieces_a), Pieces(pieces_b));
+    for curve in &mut result.curves {
+        *curve = densify_curve(curve, &a, &b, max_turn);
+    }
+}
+
 fn densify_curve(curve: &Curve, a: &Pieces, b: &Pieces, max_turn: f64) -> Curve {
     let n = curve.points.len();
     let segments = if curve.closed { n } else { n.saturating_sub(1) };

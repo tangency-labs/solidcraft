@@ -16,7 +16,7 @@ use crate::patches::geom3::{Frame, V3};
 use crate::patches::surface3::Surf;
 
 use crate::patches::algebraic::Algebraic;
-use crate::patches::piece::Piece;
+use crate::patches::piece::{add_up, mul_up, Piece};
 use solidcore::math::det;
 
 /// A tensor Bernstein polynomial of degree (du, dv), coefficient (i, j) at i * (dv + 1) + j.
@@ -298,11 +298,22 @@ impl Bern {
         let mut b = self.clone();
         for (dir, lo, hi) in [(0, s0, s1), (1, t0, t1)] {
             // Bounds past [0, 1] extrapolate: g's polynomial runs on past its square.
-            if hi != 1.0 {
-                b = b.split(dir, hi).0;
-            }
-            if lo != 0.0 {
-                b = b.split(dir, lo / hi).1;
+            // Split at whichever endpoint leaves the larger denominator (>= 0.5 for lo <= hi)
+            // so straddling boxes around 0.0 or 1.0 never divide by a tiny `hi` or `1 - lo`.
+            if (1.0 - lo).abs() >= hi.abs() {
+                if lo != 0.0 {
+                    b = b.split(dir, lo).1;
+                }
+                if hi != 1.0 {
+                    b = b.split(dir, (hi - lo) / (1.0 - lo)).0;
+                }
+            } else {
+                if hi != 1.0 {
+                    b = b.split(dir, hi).0;
+                }
+                if lo != 0.0 {
+                    b = b.split(dir, lo / hi).1;
+                }
             }
         }
         b
@@ -797,6 +808,24 @@ impl Field<'_> {
             Field::Local(..) => 0,
         }
     }
+
+    /// Rigorous upper bound on `|W_true^d F(P_true) - W_piece^d F(P_piece)|` over
+    /// `[0, 1]^2` caused by `piece.hom_err` (homogenization / Boehm knot-insertion
+    /// preprocessing rounding relative to the authoritative `Patch`).
+    /// Returns `Some(0.0)` when `piece.is_exact_from_patch()`.
+    pub(crate) fn hom_compose_err(&self, piece: &Piece) -> Option<f64> {
+        if piece.is_exact_from_patch() {
+            return Some(0.0);
+        }
+        if !piece.hom_err.iter().all(|e| e.is_finite() && *e >= 0.0) {
+            return None;
+        }
+        match self {
+            Field::Algebraic(form) => form.hom_compose_err(piece),
+            Field::Analytic(surf) => analytic_hom_compose_err(piece, surf),
+            Field::Local(..) => Some(0.0),
+        }
+    }
 }
 
 /// How a piece stands to an analytic surface: on it, apart from it, or unknown.
@@ -820,4 +849,72 @@ pub fn relate_field(piece: &Piece, field: &Field) -> Relation {
         return Relation::Apart;
     }
     Relation::Unknown
+}
+
+fn analytic_hom_compose_err(piece: &Piece, surf: &Surf) -> Option<f64> {
+    let f = surf.frame()?;
+    let eh = piece.hom_err;
+    let [lx, ly, lz, w] = local(piece, f);
+    let y_ax = f.y();
+    let axis_err = |ax: V3| -> f64 {
+        let dot_o = add_up(
+            add_up(
+                mul_up(ax.x.abs(), f.o.x.abs()),
+                mul_up(ax.y.abs(), f.o.y.abs()),
+            ),
+            mul_up(ax.z.abs(), f.o.z.abs()),
+        );
+        add_up(
+            add_up(
+                add_up(mul_up(ax.x.abs(), eh[0]), mul_up(ax.y.abs(), eh[1])),
+                mul_up(ax.z.abs(), eh[2]),
+            ),
+            mul_up(dot_o, eh[3]),
+        )
+    };
+    let (ex, ey, ez, ew) = (axis_err(f.x), axis_err(y_ax), axis_err(f.z), eh[3]);
+    let (mx, my, mz, mw) = (lx.max_abs(), ly.max_abs(), lz.max_abs(), w.max_abs());
+    let sq_err = |m: f64, e: f64| mul_up(e, add_up(mul_up(2.0, m), e));
+    let out = match surf {
+        Surf::Plane { .. } => ez,
+        Surf::Sphere { r, .. } => add_up(
+            add_up(sq_err(mx, ex), sq_err(my, ey)),
+            add_up(
+                sq_err(mz, ez),
+                mul_up(mul_up(r.abs(), r.abs()), sq_err(mw, ew)),
+            ),
+        ),
+        Surf::Cylinder { r, .. } => add_up(
+            add_up(sq_err(mx, ex), sq_err(my, ey)),
+            mul_up(mul_up(r.abs(), r.abs()), sq_err(mw, ew)),
+        ),
+        Surf::Cone { r, a, .. } => {
+            let ta = det::tan(*a).abs();
+            let m_rim = add_up(mul_up(r.abs(), mw), mul_up(ta, mz));
+            let e_rim = add_up(mul_up(r.abs(), ew), mul_up(ta, ez));
+            add_up(add_up(sq_err(mx, ex), sq_err(my, ey)), sq_err(m_rim, e_rim))
+        }
+        Surf::Torus { major, minor, .. } => {
+            let e_rad = add_up(sq_err(mx, ex), sq_err(my, ey));
+            let m_rad = add_up(mul_up(mx, mx), mul_up(my, my));
+            let e_w2 = sq_err(mw, ew);
+            let m_w2 = mul_up(mw, mw);
+            let c_rr = add_up(
+                mul_up(major.abs(), major.abs()),
+                mul_up(minor.abs(), minor.abs()),
+            );
+            let m_s = add_up(add_up(m_rad, mul_up(mz, mz)), mul_up(c_rr, m_w2));
+            let e_s = add_up(add_up(e_rad, sq_err(mz, ez)), mul_up(c_rr, e_w2));
+            let e_w2_rad = add_up(
+                add_up(mul_up(m_w2, e_rad), mul_up(e_w2, m_rad)),
+                mul_up(e_w2, e_rad),
+            );
+            add_up(
+                sq_err(m_s, e_s),
+                mul_up(mul_up(4.0, mul_up(major.abs(), major.abs())), e_w2_rad),
+            )
+        }
+        Surf::Nurbs(_) => return None,
+    };
+    out.is_finite().then_some(out)
 }

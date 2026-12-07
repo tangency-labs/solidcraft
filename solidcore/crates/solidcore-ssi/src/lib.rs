@@ -26,7 +26,7 @@ pub mod patches;
 
 use std::fmt;
 
-use crate::patches::{densify, intersect_bodies, shapes, Options, Patch};
+use crate::patches::{densify_with_pieces, intersect_bodies_exact, shapes, Options, Patch};
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::Kernel;
@@ -144,18 +144,36 @@ pub fn global_surface_intersect(
     approx_tol_3d: Option<f64>,
     ang_tol_rad: Option<f64>,
 ) -> Result<Intersection, Error> {
-    let a = patch::patch(k, surface1, domain1)?;
-    let b = patch::patch(k, surface2, domain2)?;
-    let options = approx_tol_3d.map_or_else(Options::default, |t| shapes::resolving(t, &[&a, &b]));
-    let (body_a, body_b) = (std::slice::from_ref(&a), std::slice::from_ref(&b));
-    let mut found = intersect_bodies(body_a, body_b, &options)?;
+    let a = patch::exact_patch(k, surface1, domain1)?;
+    let b = patch::exact_patch(k, surface2, domain2)?;
+    let pieces_a = vec![a.bezier_pieces(0)?];
+    let pieces_b = vec![b.bezier_pieces(0)?];
+    let options = approx_tol_3d.map_or_else(Options::default, |t| {
+        shapes::resolving(t, &[&a.patch, &b.patch])
+    });
+    let (body_a, body_b) = (
+        std::slice::from_ref(&a.patch),
+        std::slice::from_ref(&b.patch),
+    );
+    let homs_a = [Some((a.hom_poles.as_slice(), a.hom_ivls.as_slice()))];
+    let homs_b = [Some((b.hom_poles.as_slice(), b.hom_ivls.as_slice()))];
+    let mut found = intersect_bodies_exact(
+        body_a, body_b, &pieces_a, &pieces_b, &homs_a, &homs_b, &options,
+    )?;
     let turn = ang_tol_rad.map_or(DENSIFY_TURN, |t| t.min(DENSIFY_TURN));
-    densify(&mut found, body_a, body_b, turn)?;
-    let link = link(&options, [&a, &b]);
+    densify_with_pieces(&mut found, pieces_a, pieces_b, turn);
+    let link = link(&options, [&a.patch, &b.patch]);
     // the curves are refined to the caller's tolerance, else to ten times the link
     let tol = approx_tol_3d.unwrap_or(10.0 * link);
     Ok(Intersection {
-        curves: curves::build(k, [surface1, surface2], [&a, &b], &found, link, tol)?,
+        curves: curves::build(
+            k,
+            [surface1, surface2],
+            [&a.patch, &b.patch],
+            &found,
+            link,
+            tol,
+        )?,
         vertices: found
             .vertices
             .iter()
@@ -226,6 +244,7 @@ pub fn intersect(
 
 #[cfg(test)]
 mod tests {
+    use crate::patches::intersect_bodies;
     use solidcore::curve::curve::Curve;
     use solidcore::geom::vector2d::{Point2, Vec2};
     use solidcore::geom::vector3d::Vec3;
@@ -928,5 +947,229 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Round 7d regression: exact boundary clipping across (1) Viviani figure-8
+    /// where `Sphere::make_nurb` has `1 ulp` (`5e-32`) pole noise that must not be
+    /// promoted to an infinite coordinate plane, (2) `y23_fig1c` deg-6 vs deg-2
+    /// shared curved boundary + `7.8e-16` triangular pole, and (3) `y23_t6_ex6`
+    /// folded quadratic straight edges meeting curved and collinear boundaries.
+    #[test]
+    fn doot_r7d_viviani_fig1c_ex6_exact_clip_regression() {
+        // 1. c4_viviani_figure8 via global_surface_intersect
+        let k = Kernel::default();
+        let mut sp = Sphere::new(
+            &k,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+            2.0,
+            SphereOptions::default(),
+        )
+        .unwrap();
+        sp.make_nurb(&k).unwrap();
+        let mut cy = Cone::new_cylinder_bounded(
+            Vec3::new(1.0, 0.0, -3.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            1.0,
+            0.0,
+            360.0,
+            6.0,
+            false,
+            false,
+            false,
+        );
+        cy.make_nurb(&k).unwrap();
+        let (s1, s2) = (Surface::from(sp), Surface::from(cy));
+        let (d1, d2) = (
+            s1.natural_uv_domain_if_built(),
+            s2.natural_uv_domain_if_built(),
+        );
+        let viviani = global_surface_intersect(&k, &s1, &d1, &s2, &d2, Some(1e-6), None).unwrap();
+        assert_eq!(viviani.curves.curves_3d.len(), 4);
+
+        // 2. y23_fig1c_boundary_triangle
+        let p_fig1c_a = Patch {
+            u_degree: 6,
+            v_degree: 2,
+            u_count: 7,
+            v_count: 3,
+            poles: vec![
+                [-1.0, -0.84477, -0.26908],
+                [-0.79872, 0.0, -0.26827],
+                [-1.0, 0.84477, 0.1673],
+                [-0.6666666666666667, -0.7880915648, -0.08996333333333334],
+                [
+                    -0.5458010458666667,
+                    -0.05590828655000001,
+                    -0.41193694048333335,
+                ],
+                [-0.6400245749333334, 0.6762749917, 0.1433031695666666],
+                [-0.33333333333333337, -0.75408450368, 0.04659866666666664],
+                [-0.29031550336, -0.13676868254657282, -0.44692996249333333],
+                [-0.2894140498958891, 0.4805471385868544, 0.28961156655407694],
+                [0.0, -0.74274881664, 0.140606],
+                [
+                    -0.020127999999999972,
+                    -0.23908152132985921,
+                    -0.34465767274000003,
+                ],
+                [0.024270744959999938, 0.2645857739802815, 0.4572596491361154],
+                [0.33333333333333326, -0.7540845036800001, 0.1920586666666666],
+                [0.2768968366933333, -0.3730159343865728, -0.1368196779333335],
+                [
+                    0.28941404989588887,
+                    0.008052634906854289,
+                    0.3785858219252623,
+                ],
+                [0.6666666666666667, -0.7880915648, 0.20095666666666678],
+                [0.6128943792000001, -0.5624098513500001, 0.0845934152166663],
+                [
+                    0.5591220917333333,
+                    -0.3367281379000002,
+                    -0.03176983623333379,
+                ],
+                [1.0, -0.84477, 0.1673],
+                [1.0000000000000002, -0.84477, 0.16729999999999956],
+                [0.9999999999999998, -0.8447700000000002, 0.16729999999999923],
+            ],
+            weights: Some(vec![1.0; 21]),
+            u_knots: vec![
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+            ],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            analytic: None,
+        };
+        let p_fig1c_b = Patch {
+            u_degree: 2,
+            v_degree: 2,
+            u_count: 3,
+            v_count: 3,
+            poles: vec![
+                [-1.0, -0.84477, -0.26908],
+                [-0.79872, 0.0, -0.26827],
+                [-1.0, 0.84477, 0.1673],
+                [0.0, -0.6747346944, 0.26827],
+                [2.7755575615628914e-17, 0.0, 0.05088999999999999],
+                [0.0, 0.6747346943999999, 0.26827],
+                [1.0, -0.84477, 0.1673],
+                [0.7987200000000001, 0.0, -0.26827],
+                [1.0, 0.84477, -0.26908],
+            ],
+            weights: Some(vec![1.0; 9]),
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            analytic: None,
+        };
+        let r_fig1c = intersect_bodies(&[p_fig1c_a], &[p_fig1c_b], &Options::default()).unwrap();
+        assert_eq!(r_fig1c.curves.len(), 3);
+
+        // 3. y23_t6_ex6_four_boundary_curves
+        let p_ex6_a = Patch {
+            u_degree: 2,
+            v_degree: 2,
+            u_count: 3,
+            v_count: 3,
+            poles: vec![
+                [-1.0, 0.0, 0.352239],
+                [-0.967, -2.227752, 0.13274100000000003],
+                [-1.0, 0.0, 0.352239],
+                [0.0, 0.0, -0.383485],
+                [0.04672450200000003, -3.1542606902880004, 3.5393490987880005],
+                [0.021693045, -1.4644461934800002, -0.5277753027699994],
+                [1.0, 0.0, 0.41473099999999996],
+                [1.033, -2.2277519999999997, 0.195233],
+                [0.9999999999999998, 0.0, 0.41473099999999974],
+            ],
+            weights: Some(vec![1.0; 9]),
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            analytic: None,
+        };
+        let p_ex6_b = Patch {
+            u_degree: 2,
+            v_degree: 2,
+            u_count: 3,
+            v_count: 3,
+            poles: vec![
+                [-1.0, 0.0, 0.352239],
+                [-0.99175, -0.556938, 0.29736450000000003],
+                [-0.9835, -1.113876, 0.24249000000000004],
+                [0.0, 0.0, -0.383485],
+                [0.013294924499999979, -0.897508928628, -0.471915585997],
+                [0.026589848999999957, -1.795017857256, -0.560346171994],
+                [1.0, 0.0, 0.41473099999999996],
+                [1.0082499999999999, -0.556938, 0.3598565],
+                [1.0165, -1.113876, 0.3049820000000001],
+            ],
+            weights: Some(vec![1.0; 9]),
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            analytic: None,
+        };
+        let r_ex6 = intersect_bodies(&[p_ex6_a], &[p_ex6_b], &Options::default()).unwrap();
+        assert_eq!(r_ex6.curves.len(), 4);
+    }
+
+    /// Doot Round 7k #3a end-to-end through `global_surface_intersect`:
+    /// `A(u, v) = (u, v, 0)` on requested `u ∈ [2^-42, 1]` vs
+    /// `B(s, t) = (2^-43, s, t - 1/2)` are strictly disjoint -> MUST return 0 curves
+    /// (never restoring `u = 0` via a `1e-12` trim-skip tolerance).
+    #[test]
+    fn doot_r7k_global_surface_intersect_honors_narrow_domain_trim() {
+        use solidcore::math::det;
+        use solidcore::nurbs::b_spline_surface::BSplineSurface;
+        use solidcore::nurbs::math::{CPoint, NOW};
+        use solidcore::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let delta = det::powi(2.0, -42);
+        let net_a = NurbSurface::new(
+            vec![
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(0.0, 1.0, 0.0, NOW),
+                ],
+                vec![
+                    CPoint::new(1.0, 0.0, 0.0, NOW),
+                    CPoint::new(1.0, 1.0, 0.0, NOW),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let net_b = NurbSurface::new(
+            vec![
+                vec![
+                    CPoint::new(0.5 * delta, 0.0, -0.5, NOW),
+                    CPoint::new(0.5 * delta, 0.0, 0.5, NOW),
+                ],
+                vec![
+                    CPoint::new(0.5 * delta, 1.0, -0.5, NOW),
+                    CPoint::new(0.5 * delta, 1.0, 0.5, NOW),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surf_a = Surface::from(BSplineSurface::from_nurb(net_a, false));
+        let surf_b = Surface::from(BSplineSurface::from_nurb(net_b, false));
+        let dom_a = Extent2d::from_bounds(delta, 0.0, 1.0, 1.0);
+        let dom_b = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let res = global_surface_intersect(&k, &surf_a, &dom_a, &surf_b, &dom_b, None, None)
+            .expect("disjoint trimmed planes must succeed cleanly");
+        assert!(
+            res.curves.curves_3d.is_empty(),
+            "disjoint trimmed plane u ∈ [2^-42, 1] vs x = 2^-43 must return 0 curves, got {}",
+            res.curves.curves_3d.len()
+        );
     }
 }
