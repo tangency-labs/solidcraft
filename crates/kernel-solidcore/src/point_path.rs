@@ -52,8 +52,7 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
         let l = a.dist(w[1]);
         if l > 0.0 {
             // How far along the segment the pick's foot is, by solidcore's projection.
-            let s =
-                (solidcraft_kernel_api::Affine::distance_along(&crate::backend::Solidcore, a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
+            let s = (solidcore_ops::affine::distance_along(a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
             let gap = (a + d * s).dist(at);
             if best.is_none_or(|(g, _)| gap < g) {
                 best = Some((gap, (acc + s * l) / total));

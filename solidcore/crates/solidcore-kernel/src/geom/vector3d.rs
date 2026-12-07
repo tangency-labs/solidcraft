@@ -100,11 +100,7 @@ use crate::nurbs::math::{NOW, NOZ};
 /// (upstream also flags an error below `-SM_EFF_ZERO_SQ`).
 #[must_use]
 pub fn sqrt(x: f64) -> f64 {
-    if x <= 0.0 {
-        0.0
-    } else {
-        x.sqrt()
-    }
+    cad_geom::vector::non_negative_sqrt(x)
 }
 
 /// `sm_cbrt` (`smos_CubeRoot`): cube root.
@@ -288,7 +284,7 @@ impl Vec3 {
     /// Squared Euclidean length, `(x*x) + (y*y) + (z*z)` (`LengthSquared`).
     #[must_use]
     pub fn length_squared(self) -> f64 {
-        (self.x * self.x) + (self.y * self.y) + (self.z * self.z)
+        cad_geom::vector::length_squared(self.to_array())
     }
 
     /// Euclidean length (`Length`).
@@ -308,17 +304,14 @@ impl Vec3 {
     /// Negative behind `origin`.
     #[must_use]
     pub fn distance_along(self, origin: Self, direction: Self) -> f64 {
-        (self - origin).dot(direction)
+        cad_geom::vector::distance_along(self.to_array(), origin.to_array(), direction.to_array())
     }
 
     /// Cross product `self × o` (upstream `operator*` on two vectors).
     #[must_use]
     pub fn cross(self, o: Self) -> Self {
-        Self::new(
-            (self.y * o.z) - (self.z * o.y),
-            (self.z * o.x) - (self.x * o.z),
-            (self.x * o.y) - (self.y * o.x),
-        )
+        let [x, y, z] = cad_geom::vector::cross(self.to_array(), o.to_array());
+        Self::new(x, y, z)
     }
 
     /// Unit vector in the same direction (`Unitize`).
@@ -327,26 +320,19 @@ impl Vec3 {
     /// unchanged; one with squared length below [`EFF_ZERO_SQ`] is an error
     /// (upstream then stores `(0, 0, 1)`, see [`Vec3::unitize_or_z`]).
     pub fn unitize(self) -> Result<Self> {
-        let len_sq = self.length_squared();
-        if len_sq < EFF_ZERO_SQ {
-            return Err(SolidError::InvalidInput {
+        cad_geom::vector::unit(self.to_array())
+            .map(Self::from_array)
+            .ok_or(SolidError::InvalidInput {
                 operation: "geom::vector3d::Vec3::unitize",
                 reason: "zero-length vector",
-            });
-        }
-        Ok(self.unitize_nonzero(len_sq))
+            })
     }
 
     /// Upstream's in-place `Unitize` result with the status ignored: the unit vector,
     /// or `(0, 0, 1)` for a zero-length vector.
     #[must_use]
     pub fn unitize_or_z(self) -> Self {
-        let len_sq = self.length_squared();
-        if len_sq < EFF_ZERO_SQ {
-            Self::Z
-        } else {
-            self.unitize_nonzero(len_sq)
-        }
+        cad_geom::vector::unit(self.to_array()).map_or(Self::Z, Self::from_array)
     }
 
     /// The length and the unit direction of a vector of any finite length (not upstream). The
@@ -358,14 +344,8 @@ impl Vec3 {
     /// `None` for a coordinate that is not finite, or the zero vector.
     #[must_use]
     pub fn length_and_unit(self) -> Option<(f64, Self)> {
-        let finite = self.x.is_finite() && self.y.is_finite() && self.z.is_finite();
-        let scale = self.max_dimension();
-        if !(finite && scale > 0.0) {
-            return None;
-        }
-        let scaled = self / scale;
-        let len_sq = scaled.length_squared();
-        Some((scale * sqrt(len_sq), scaled.unitize_nonzero(len_sq)))
+        cad_geom::vector::length_and_unit(self.to_array())
+            .map(|(length, [x, y, z])| (length, Self::new(x, y, z)))
     }
 
     /// Cosine between two directions, with a caller-supplied minimum length.
@@ -385,21 +365,10 @@ impl Vec3 {
         cosine.is_finite().then_some(cosine)
     }
 
-    fn unitize_nonzero(self, len_sq: f64) -> Self {
-        if (len_sq - 1.0).abs() > EFF_ZERO_SQ {
-            let len = sqrt(len_sq);
-            Self::new(self.x / len, self.y / len, self.z / len)
-        } else {
-            self
-        }
-    }
-
     /// Triple product `self · (b × c)` (`TripleProduct`).
     #[must_use]
     pub fn triple_product(self, b: Self, c: Self) -> f64 {
-        self.x * ((b.y * c.z) - (b.z * c.y))
-            + self.y * ((b.z * c.x) - (b.x * c.z))
-            + self.z * ((b.x * c.y) - (b.y * c.x))
+        cad_geom::vector::triple_product(self.to_array(), b.to_array(), c.to_array())
     }
 
     /// `(self × v) × self`: a vector normal to `self` in the plane of `self` and `v`
@@ -417,15 +386,7 @@ impl Vec3 {
     /// Largest absolute coordinate (`GetMaxDimension`).
     #[must_use]
     pub fn max_dimension(self) -> f64 {
-        let mut d = if self.x.abs() > self.y.abs() {
-            self.x.abs()
-        } else {
-            self.y.abs()
-        };
-        if self.z.abs() > d {
-            d = self.z.abs();
-        }
-        d
+        cad_geom::vector::max_dimension(self.to_array())
     }
 
     /// Smallest absolute coordinate (`GetMinDimension`).

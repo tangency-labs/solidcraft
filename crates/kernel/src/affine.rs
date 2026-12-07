@@ -1,6 +1,10 @@
 //! The router's placement maths ([`solidcraft_kernel_api::Affine`]), as `solidcraft_kernel::affine`:
 //! affine maps as row-vector matrices, points, axes and lines through them, reaches along a
 //! direction, parallelograms on a plane, and the planar angle and curve helpers placement reads.
+//!
+//! The plain-value maths every build needs, kernel or none (compose and apply maps, translations,
+//! reaches along a direction), comes from the neutral `cad-geom` directly: the same code solidcore
+//! runs, so the answers are the same, and the stub build (no kernel) has it too.
 
 use solidcraft_kernel_api::record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel_api::{Affine, OpKind, Probes};
@@ -12,23 +16,17 @@ use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// Signed volume scale of the linear part.
 pub fn linear_determinant(matrix: &Matrix) -> f64 {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.linear_determinant(matrix),
-    }
+    cad_geom::affine::linear_determinant(matrix)
 }
 
 /// Unit direction with the input's sense.
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.directed_unit(axis),
-    }
+    cad_geom::affine::directed_unit(axis)
 }
 
 /// Point carried by a displacement in the same frame.
 pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.translated_point(point, by),
-    }
+    cad_geom::affine::translated_point(point, by)
 }
 
 /// Apply the first turn and then the world-space turn.
@@ -40,17 +38,13 @@ pub fn compose_turn(first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -
 
 /// The move by `by`.
 pub fn translation(by: [f64; 3]) -> Result<Matrix, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.translation(by),
-    }
+    cad_geom::affine::translation(by).map_err(|r| AffineRefused(r.to_string()))
 }
 
 /// The turn by `angle` radians, right-handed about `axis` (any length but none), about the
 /// line through `point` along it.
 pub fn rotation(point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rotation(point, axis, angle),
-    }
+    cad_geom::affine::rotation(point, axis, angle).map_err(|_| AffineRefused(cad_geom::Refused.to_string()))
 }
 
 /// The uniform scale by `factor`, keeping `center` in place.
@@ -62,9 +56,7 @@ pub fn scaling(center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused> {
 
 /// `first`, then `second`: steps stacked into one map.
 pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.then(first, second),
-    }
+    cad_geom::affine::then(first, second).map_err(|r| AffineRefused(r.to_string()))
 }
 
 /// The map that undoes `matrix`.
@@ -96,16 +88,12 @@ pub fn solve_banded(size: usize, band: usize, rows: &[f64], right: &[f64], least
 
 /// `point` under `matrix`.
 pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.apply_point(matrix, point),
-    }
+    cad_geom::affine::apply_point(matrix, point)
 }
 
 /// The translation that brings `from` to `to`.
 pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.translation_between(from, to),
-    }
+    cad_geom::affine::translation_between(from, to).map_err(|r| AffineRefused(r.to_string()))
 }
 
 /// Whether `matrix` is a rotation or reflection and a translation, with the axis and
@@ -137,9 +125,7 @@ pub fn orthonormal_axes(x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2], Affin
 /// `d` and `x = y × unit(d)`, both unit. Refused for numbers not finite, no length, or a `v` whose part
 /// square to `d` is within its own rounding.
 pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2], AffineRefused> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.frame_axes(d, v),
-    }
+    cad_geom::affine::frame_axes(d, v).ok_or_else(|| AffineRefused(cad_geom::Refused.to_string()))
 }
 
 /// A plane's axes with the coordinates smaller than `noise` dropped, each unit again. `None`
@@ -196,9 +182,7 @@ pub fn placed_axis(
 /// The dot product of `point - origin` with `direction`: the distance from `origin` along a
 /// unit `direction` (a longer one scales it by its length); negative behind `origin`.
 pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64 {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.distance_along(origin, direction, point),
-    }
+    cad_geom::affine::distance_along(origin, direction, point)
 }
 
 /// The kernel's zone tolerance, in mm, for a model of size `size`: the distance below which two
@@ -238,9 +222,10 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
 /// its bottom edge from `bl` to `br`, its top-left corner `top_left` when it may stretch, else
 /// `aspect` (height over width) times as high as wide. `None` for no area.
 pub fn rect_of_aspect(bl: [f64; 2], br: [f64; 2], top_left: Option<[f64; 2]>, aspect: f64) -> Option<[[f64; 2]; 4]> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rect_of_aspect(bl, br, top_left, aspect),
-    }
+    // The picture's plane is the sketch's, z = 0 with its normal along z.
+    let on = |[x, y]: [f64; 2]| [x, y, 0.0];
+    let corners = cad_geom::affine::rect_of_aspect(on(bl), on(br), top_left.map(on), [0.0, 0.0, 1.0], aspect)?;
+    Some(corners.map(|[x, y, _]| [x, y]))
 }
 
 /// The plane through `origin` with the unit, square axes `x` and `y` brought onto the line
@@ -249,9 +234,7 @@ pub fn rect_of_aspect(bl: [f64; 2], br: [f64; 2], top_left: Option<[f64; 2]>, as
 /// it comes back unchanged. The new origin and axes; `None` for a number not finite or a line
 /// square to the plane.
 pub fn plane_onto_line(origin: [f64; 3], x: [f64; 3], y: [f64; 3], at: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], [[f64; 3]; 2])> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.plane_onto_line(origin, x, y, at, dir),
-    }
+    cad_geom::affine::plane_onto_line(origin, x, y, at, dir).map(|(o, x, y)| (o, [x, y]))
 }
 
 /// The opposite corner of an axis-aligned rectangle from its anchor `a` and cursor `h`.
@@ -260,49 +243,37 @@ pub fn plane_onto_line(origin: [f64; 3], x: [f64; 3], y: [f64; 3], at: [f64; 3],
 /// non-finite or overflowing numbers, or a collapsed square. A normal rectangle may have
 /// a collapsed extent during placement.
 pub fn rectangle_corner(a: [f64; 2], h: [f64; 2], centered: bool, square: bool, width: Option<f64>, height: Option<f64>) -> Option<[f64; 2]> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rectangle_corner(a, h, centered, square, width, height),
-    }
+    cad_geom::planar::rectangle_corner(a, h, centered, square, width, height)
 }
 
 /// A rectangle's base length and signed perpendicular cursor height. A zero height is valid;
 /// a zero base, non-finite input or overflowing arithmetic returns `None`.
 pub fn rectangle_three_point_dimensions(a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<(f64, f64)> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rectangle_three_point_dimensions(a, b, h),
-    }
+    cad_geom::planar::rectangle_three_point_dimensions(a, b, h)
 }
 
 /// The corners `[a, b, far_from_b, far_from_a]` on an edge and the cursor's side. A square keeps
 /// the first edge's length; otherwise the cursor sets the perpendicular height. A cursor on
 /// the edge chooses its left for a square. `None` for collapsed or bad geometry.
 pub fn rectangle_three_point(a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool) -> Option<[[f64; 2]; 4]> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rectangle_three_point(a, b, h, square),
-    }
+    cad_geom::planar::rectangle_three_point(a, b, h, square)
 }
 
 /// How a rectangle `aspect` times as high as wide fits a frame pinned at `bl`, `br` and `tl`:
 /// its width, and whether the frame stretches it. `None` for no area.
 pub fn fit_aspect(bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.fit_aspect(bl, br, tl, aspect),
-    }
+    cad_geom::affine::fit_aspect(bl, br, tl, aspect)
 }
 
 /// The quad `corners` offset `lift` from its own plane on both sides. `None` for numbers not
 /// finite or no area.
 pub fn offset_quad(corners: [[f64; 3]; 4], lift: f64) -> Option<OffsetQuad> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.offset_quad(corners, lift),
-    }
+    cad_geom::affine::offset_quad(corners, lift)
 }
 
 /// The point `s` along edge `u` and `t` along edge `v` of the parallelogram at `corner`.
 pub fn parallelogram_point(corner: [f64; 3], u: [f64; 3], v: [f64; 3], s: f64, t: f64) -> [f64; 3] {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.parallelogram_point(corner, u, v, s, t),
-    }
+    cad_geom::affine::parallelogram_point(corner, u, v, s, t)
 }
 
 /// A planar point in units of the axis-aligned chord from `leading_x` to `trailing_x`, its
@@ -462,5 +433,21 @@ pub fn along_own_axes(placement: &Matrix, axis: [f64; 3]) -> Result<bool, AxisRe
 pub fn square_plane_offset(placement: &Matrix, origin: [f64; 3], normal: [f64; 3], axis: [f64; 3]) -> Result<Option<f64>, AxisRefusal> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.square_plane_offset(placement, origin, normal, axis),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The maths from cad-geom refuses in the words the kernel interface always used.
+    #[test]
+    fn cad_geom_refusals_read_as_before() {
+        let words = AffineRefused("invalid argument".into());
+        assert_eq!(rotation([0.0; 3], [0.0; 3], 1.0), Err(words.clone()));
+        assert_eq!(rotation([f64::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0), Err(words.clone()));
+        assert_eq!(frame_axes([0.0, 0.0, 1.0], [0.0, 0.0, 3.0]), Err(words.clone()));
+        assert_eq!(translation([f64::INFINITY, 0.0, 0.0]), Err(words));
+        assert_eq!(frame_axes([0.0, 0.0, 2.0], [0.0, 3.0, 5.0]), Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
     }
 }

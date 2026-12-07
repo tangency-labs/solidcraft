@@ -759,6 +759,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-geom"
+version = "0.1.0"
+
+[[package]]
 name = "cad-nurbs"
 version = "0.1.0"
 
@@ -6160,6 +6164,7 @@ version = "0.1.0"
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
  "cad-nurbs",
  "serde",
  "solidcore-failure",
@@ -6180,6 +6185,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
  "serde",
  "solidcore",
  "solidcore-convert",
@@ -6774,6 +6780,7 @@ dependencies = [
 name = "solidcraft-kernel"
 version = "0.57.0"
 dependencies = [
+ "cad-geom",
  "log",
  "solidcraft-kernel-api",
  "solidcraft-kernel-solidcore",
