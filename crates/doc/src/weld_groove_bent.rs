@@ -339,8 +339,8 @@ fn toe_edges(pick: &BentPick<'_>, part: JointPart) -> Result<Vec<(usize, usize)>
 /// end vertex of lowest index), each as its one line or arc ([`line_or_arc`]) running that way.
 fn toe_run(pick: &BentPick<'_>, tol: f64) -> Result<Vec<Toe>> {
     let edges = toe_edges(pick, JointPart::Left)?;
-    let record = pick.part.record();
-    let vertices = |e: usize| record.edges.get(e).map(|edge| edge.vertices).ok_or(GrooveRefusal::Invalid("an edge the kernel does not have"));
+    let topology = pick.part.topology();
+    let vertices = |e: usize| topology.edge_vertices(e).ok_or(GrooveRefusal::Invalid("an edge the kernel does not have"));
     let mut count: BTreeMap<u32, usize> = BTreeMap::new();
     for &(e, _) in &edges {
         let [a, b] = vertices(e)?;

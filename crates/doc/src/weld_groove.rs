@@ -1808,17 +1808,17 @@ fn face_read(pick: &GroovePick<'_>, part: JointPart, face: usize, frame: &Plane,
     let tol = zone * ALLOWANCE;
     let o = point(frame.origin);
     let edges = pick.part.rim_edges(&[face])?;
-    let record = pick.part.record();
-    if !through && record.faces.get(face).is_some_and(|f| f.loops.len() > 1) {
+    let topology = pick.part.topology();
+    if !through && topology.face_loops(face).is_some_and(|loops| loops.len() > 1) {
         return Err(GrooveRefusal::GrooveFaceInterrupted { part, face });
     }
     let at = |p: [f64; 3]| Vec2::new(affine::distance_along(o, point(frame.x), p), affine::distance_along(o, point(frame.y), p));
     // each edge's two ends, in order along d
     let mut lines: Vec<(usize, [End; 2])> = Vec::new();
     for &e in &edges {
-        let Some(&[a, b]) = record.edges.get(e).map(|edge| &edge.vertices) else { continue };
-        let (Some(p), Some(q)) = (record.vertices.get(a as usize), record.vertices.get(b as usize)) else { continue };
-        let (p, q) = (p.point, q.point);
+        let Some([a, b]) = topology.edge_vertices(e) else { continue };
+        let (Some(p), Some(q)) = (pick.part.vertex_point(a as usize), pick.part.vertex_point(b as usize)) else { continue };
+        let (p, q) = (point(p), point(q));
         let (p, q) = ((affine::distance_along(o, d, p), at(p)), (affine::distance_along(o, d, q), at(q)));
         lines.push((e, if p.0 <= q.0 { [p, q] } else { [q, p] }));
     }
@@ -1901,14 +1901,11 @@ fn wall_of(reads: &[FaceRead], chain: &Chain, toe: Vec2, along: f64, zone: f64) 
 /// through its two vertices there (a toe drifting across the joint, T203). `None` for an edge
 /// with no two vertices.
 fn edge_at(part: &Body, edge: usize, piece: &Piece<'_>, along: f64) -> Result<Option<Vec2>> {
-    let record = part.record();
-    let Some(&[a, b]) = record.edges.get(edge).map(|e| &e.vertices) else { return Ok(None) };
-    let (Some(p), Some(q)) = (record.vertices.get(a as usize), record.vertices.get(b as usize)) else { return Ok(None) };
+    let Some([a, b]) = part.topology().edge_vertices(edge) else { return Ok(None) };
+    let (Some(p), Some(q)) = (part.vertex_point(a as usize), part.vertex_point(b as usize)) else { return Ok(None) };
+    let (p, q) = (point(p), point(q));
     let o = point(piece.frame.origin);
-    let (p, q) = (
-        (affine::distance_along(o, piece.d, p.point), piece.in_frame(p.point)),
-        (affine::distance_along(o, piece.d, q.point), piece.in_frame(q.point)),
-    );
+    let (p, q) = ((affine::distance_along(o, piece.d, p), piece.in_frame(p)), (affine::distance_along(o, piece.d, q), piece.in_frame(q)));
     if near(p.1, q.1, piece.zone * ALLOWANCE) || (q.0 - p.0).abs() <= piece.zone * ALLOWANCE {
         return Ok(Some(piece.in_frame(edge_middle(part, edge)?)));
     }
