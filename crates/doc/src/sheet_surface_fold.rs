@@ -120,6 +120,101 @@ impl Cell {
     }
 }
 
+/// How near (mm) the ends of two twin edges lie, and their middles where the fold puts them (see
+/// [`Twins::shared`]).
+const TWIN_TOL: f64 = 1e-6;
+/// The side (mm) of the squares [`Twins`] files the lines' starts by: 2^-10, about a thousand
+/// times [`TWIN_TOL`], and a power of two, so dividing by it is exact.
+const TWIN_SQUARE: f64 = 1.0 / 1024.0;
+/// How far (mm) from the origin [`Twins`] files a point. Past it, or not finite, the lines are
+/// gone through one by one.
+const TWIN_REACH: f64 = 1e12;
+
+#[cfg(test)]
+thread_local! {
+    /// How many pairs of edges [`Twins::shared`] has tested on this thread.
+    static TWIN_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The square of side [`TWIN_SQUARE`] that `p` lies in, by its place along x and y; `None` past
+/// [`TWIN_REACH`] or not finite.
+fn twin_square(p: Vec2) -> Option<(i64, i64)> {
+    let within = |v: f64| v.abs() <= TWIN_REACH;
+    // Exact: a division by a power of two, under 2^50 in size, so a whole number once floored.
+    (within(p.x) && within(p.y)).then(|| ((p.x / TWIN_SQUARE).floor() as i64, (p.y / TWIN_SQUARE).floor() as i64))
+}
+
+/// The cells' straight edges, each filed by the square its start lies in, so that
+/// [`Twins::shared`] goes through the few that start where an edge ends, not through every edge
+/// of every cell.
+struct Twins<'a> {
+    /// Each straight edge with its cell's place and piece, in the order of the cells and their
+    /// loops.
+    lines: Vec<(usize, Piece, &'a Seg2)>,
+    /// The places in `lines` by the square of their start (see [`twin_square`]), each square's in
+    /// order; `None` where a start lies past [`TWIN_REACH`] or is not finite.
+    starts: Option<std::collections::HashMap<(i64, i64), Vec<usize>>>,
+}
+
+impl<'a> Twins<'a> {
+    fn new(cells: &'a [Cell]) -> Self {
+        let lines: Vec<(usize, Piece, &Seg2)> = cells
+            .iter()
+            .enumerate()
+            .flat_map(|(cj, c)| c.loops().flatten().filter(|g| matches!(g, Seg2::Line { .. })).map(move |g| (cj, c.piece, g)))
+            .collect();
+        let starts = lines.iter().enumerate().try_fold(std::collections::HashMap::<(i64, i64), Vec<usize>>::new(), |mut starts, (k, (_, _, g))| {
+            starts.entry(twin_square(g.start())?).or_default().push(k);
+            Some(starts)
+        });
+        Self { lines, starts }
+    }
+
+    /// Whether the edge `e` of the cell `ci` (`me`) is shared with a neighbor: the same flat line
+    /// the other way, landing in the same place where `at` puts each piece's points (flat
+    /// neighbors from two pieces laid side by side do not).
+    ///
+    /// It answers as going through every edge of every other cell in their order did, bit for
+    /// bit: the same answer, the same calls of `at` in the same order, the same error. Only two
+    /// straight edges are twins, so no other edge is gone through. A twin starts nearer `e`'s end
+    /// than [`TWIN_TOL`]: the `hypot` of the two rounded differences of their coordinates is under
+    /// 1e-6, so each rounded difference is too. Each exact difference is then under
+    /// [`TWIN_SQUARE`]: were it that or more, its rounding would be too (rounding keeps order,
+    /// and [`TWIN_SQUARE`] is a double), and the `hypot` about that, a thousand times 1e-6.
+    /// Divided by [`TWIN_SQUARE`] (exactly), the two differ by less than 1 along each axis, so
+    /// their squares are the same or side by side: the nine squares round the one of `e`'s end
+    /// hold every twin. Their lines go through the same test as before, in the order of `lines`.
+    fn shared(&self, at: impl Fn(Piece, Vec2) -> Result<Vec3>, ci: usize, me: &Cell, e: &Seg2) -> Result<bool> {
+        let here = at(me.piece, e.point_at(0.5))?;
+        if !matches!(e, Seg2::Line { .. }) {
+            return Ok(false);
+        }
+        let near = |p: Vec2, q: Vec2| p.dist(q) < TWIN_TOL;
+        let candidates: Vec<usize> = match (&self.starts, twin_square(e.end())) {
+            (Some(starts), Some((x, y))) => {
+                let mut found: Vec<usize> =
+                    (x - 1..=x + 1).flat_map(|i| (y - 1..=y + 1).map(move |j| (i, j))).filter_map(|s| starts.get(&s)).flatten().copied().collect();
+                found.sort_unstable();
+                found
+            }
+            // A start or this end past the squares' reach, or not finite: every line, in order.
+            _ => (0..self.lines.len()).collect(),
+        };
+        for k in candidates {
+            let Some(&(cj, piece, g)) = self.lines.get(k) else { continue };
+            if cj == ci {
+                continue;
+            }
+            #[cfg(test)]
+            TWIN_PAIRS.set(TWIN_PAIRS.get() + 1);
+            if near(g.start(), e.end()) && near(g.end(), e.start()) && at(piece, g.point_at(0.5))?.dist(here) < TWIN_TOL {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// A development `t` thick, folded by `fold`, or laid flat in the plane of the frame `flat` (the
 /// flat's: each piece at its own flat coordinates).
 struct Folded<'a> {
@@ -201,24 +296,7 @@ fn solid_of(
             *o = f.split_wide_roll_segs(c.piece, o, &[], work).0;
         }
     }
-    let near = |p: Vec2, q: Vec2| p.dist(q) < 1e-6;
-    // Shared with a neighbor: the same flat line the other way, landing in the same place
-    // (flat neighbors from two pieces laid side by side do not).
-    let shared = |ci: usize, me: &Cell, e: &Seg2| -> Result<bool> {
-        let here = f.at(me.piece, e.point_at(0.5), 0.0)?;
-        for (cj, c) in cells.iter().enumerate() {
-            if cj == ci {
-                continue;
-            }
-            for g in c.loops().flatten() {
-                let twin = near(g.start(), e.end()) && near(g.end(), e.start()) && matches!((g, e), (Seg2::Line { .. }, Seg2::Line { .. }));
-                if twin && f.at(c.piece, g.point_at(0.5), 0.0)?.dist(here) < 1e-6 {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    };
+    let twins = Twins::new(&cells);
     let mut faces = Vec::new();
     let mut names = Vec::new();
     for (ci, c) in cells.iter().enumerate() {
@@ -255,7 +333,7 @@ fn solid_of(
         let walled = 1 + c.holes.len();
         for ((run, source), [bottom, top]) in runs.iter().take(walled).flatten().zip(edges.iter().take(walled).flatten()) {
             if let [e] = run.as_slice()
-                && shared(ci, c, e)?
+                && twins.shared(|piece, p| f.at(piece, p, 0.0), ci, c, e)?
             {
                 continue;
             }
@@ -911,3 +989,7 @@ mod tests {
         assert_eq!(e, "an edge of the folded sheet bends too much to follow");
     }
 }
+
+#[cfg(test)]
+#[path = "sheet_surface_fold_twins_tests.rs"]
+mod twins_tests;
