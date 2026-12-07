@@ -832,6 +832,89 @@ fn several_features_from_one_used_sketch_with_apply() {
     h.settle();
 }
 
+/// #27727: Extrude opened with nothing selected takes its first profile by a click. The sketch of
+/// that profile stays shown until the window closes, as the sketch an Extrude started from does
+/// (#6940): after Apply the extrusion uses the sketch, and its other profiles can still be
+/// clicked for the next one. Closing the window hides the used sketch again.
+#[test]
+fn extrude_opened_with_nothing_selected_keeps_the_sketch_of_its_first_profile_shown() {
+    use crate::dialogs::Kind;
+    use serde_json::json;
+    use solidcraft_engine::Sel;
+    let shown = |h: &crate::scenario::Harness, sketch| solidcraft_engine::view::sketch_shown(&h.app.session, sketch);
+    let profile_at = |h: &crate::scenario::Harness, sketch, x: f64, y: f64| {
+        crate::open_meshing::session_world(&h.app.session)
+            .sketch(sketch)
+            .and_then(|ss| ss.profiles.iter().position(|p| p.contains(cad_values::Vec2::new(x, y))))
+            .unwrap()
+    };
+    let picked = |h: &crate::scenario::Harness| h.app.dialog.as_ref().and_then(|d| d.inputs.first()).map(|i| i.items.clone()).unwrap_or_default();
+    // The preview and the extrusion compute off the window thread: wait, as a person does.
+    let wait = |h: &mut crate::scenario::Harness, features: usize| {
+        for _ in 0..3000 {
+            if !h.app.preview.busy && h.app.applying.is_none() && h.app.session.doc.features.len() >= features {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        h.frames(2);
+    };
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.set", json!({"items": []})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    let features = h.app.session.doc.features.len();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Extrude { .. })), "Extrude is open");
+    assert!(picked(&h).is_empty(), "nothing is picked when Extrude opens: {:?}", picked(&h));
+    assert!(shown(&h, sketch), "the unused sketch is shown");
+    h.step(&json!({"click": {"world": [5, 5, 0]}})).unwrap();
+    h.settle();
+    assert_eq!(picked(&h), vec![Sel::Profile { sketch, index: profile_at(&h, sketch, 5.0, 5.0) }], "the click picks the first rectangle");
+    wait(&mut h, features);
+    assert!(shown(&h, sketch), "the sketch is shown after its first profile is picked");
+    for attempt in 0..4 {
+        h.step(&json!({"click": {"handle": "dialog:apply"}})).unwrap();
+        wait(&mut h, features + 1);
+        if h.app.session.doc.features.len() > features {
+            break;
+        }
+        assert!(attempt < 3, "Apply made no extrusion");
+        h.settle();
+    }
+    h.settle();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Extrude { .. })), "Apply keeps Extrude open");
+    assert!(solidcraft_engine::view::sketch_consumed(&h.app.session, sketch), "the applied extrusion uses the sketch");
+    assert!(shown(&h, sketch), "the sketch stays shown for the next profile");
+    h.step(&json!({"click": {"world": [25, 5, 0]}})).unwrap();
+    h.settle();
+    assert_eq!(picked(&h), vec![Sel::Profile { sketch, index: profile_at(&h, sketch, 25.0, 5.0) }], "the click picks the second rectangle");
+    // The eye shows the used sketch as on while the window draws it, so one click hides it.
+    // Without the eye's hiding (taken away here without the Show that keeps a used sketch
+    // shown), the window shows it again.
+    assert!(crate::browser::sketch_visible(&h.app, sketch), "the eye is on for the sketch the window shows");
+    crate::browser::set_sketch_visible(&mut h.app, sketch, false);
+    h.settle();
+    assert!(!shown(&h, sketch), "the eye hides the sketch while Extrude is open");
+    h.app.session.visibility.hidden_sketches.retain(|id| *id != sketch);
+    h.settle();
+    assert!(shown(&h, sketch), "no longer hidden by the eye, the sketch is shown again");
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.features.len(), features + 1, "Cancel keeps what Apply made and adds nothing");
+    assert!(!shown(&h, sketch), "the used sketch is hidden again once the window closes");
+    assert!(!h.app.session.visibility.shown_sketches.contains(&sketch), "nothing keeps the used sketch shown afterwards");
+}
+
 /// #6940: Apply in a fillet window starts the next fillet with no edges, and forgets the edges it
 /// applied, so a Tangent Chain toggle cannot bring them back into the next one.
 #[test]
