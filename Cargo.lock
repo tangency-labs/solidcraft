@@ -771,6 +771,13 @@ name = "cad-nurbs"
 version = "0.1.0"
 
 [[package]]
+name = "cad-refusals"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cad-values"
 version = "0.1.0"
 dependencies = [
@@ -6170,6 +6177,7 @@ version = "1.0.1"
 dependencies = [
  "cad-geom",
  "cad-nurbs",
+ "cad-refusals",
  "serde",
  "solidcore-failure",
  "spade",
@@ -6191,6 +6199,7 @@ version = "0.1.0"
 dependencies = [
  "cad-geom",
  "cad-nurbs",
+ "cad-refusals",
  "serde",
  "solidcore",
  "solidcore-convert",

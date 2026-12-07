@@ -1604,6 +1604,19 @@ impl Surface {
         self.cache_slot.with(|s| s.trim = TrimCacheSlot::CheckedOut);
     }
 
+    /// Whether this surface's cache slot holds a stored trimmed surface cache (not in use)
+    /// for which `keep` holds; the slot is only read (not upstream: lets a lookup that
+    /// would reuse that cache as it is tell so before it takes it).
+    pub fn stored_trim_cache_is(
+        &self,
+        keep: impl FnOnce(&TrimSrfCache<EntityRef>) -> bool,
+    ) -> bool {
+        self.cache_slot.with(|s| match &s.trim {
+            TrimCacheSlot::Stored(cache) => keep(cache),
+            TrimCacheSlot::Empty | TrimCacheSlot::CheckedOut => false,
+        })
+    }
+
     /// Deletes this surface's trimmed surface cache (`SmCacheMgr::DeleteObjectsCache(
     /// SM_OC_TRIMSRF, ..)`), or ends a checkout without returning a cache (a build that
     /// failed).
