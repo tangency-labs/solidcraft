@@ -353,16 +353,15 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
     let mut joints: Vec<Joint> = Vec::new();
     let mut ends: Vec<RoundEnd> = Vec::new();
     let tol = (body.size() * 1e-6).max(1e-6);
-    for e in 0..body.record().edges.len() {
-        let on = q.edge_faces(e);
-        let [fa, fb] = on.as_slice() else { continue };
-        let middle = q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|(m, _)| m);
-        for (flat_face, round_face) in [(*fa, *fb), (*fb, *fa)] {
+    for &Between { faces: [fa, fb], middle, smooth } in &edges_between(body, q, pairs) {
+        // The kernel decides whether the two faces meet tangentially along the edge: asked
+        // already for every edge a joint is read on (`edges_between`), else for this one alone.
+        let is_tangent = || middle.is_some_and(|m| smooth.unwrap_or_else(|| smooth_all(body, &[m]).is_some_and(|s| s.first() == Some(&true))));
+        for (flat_face, round_face) in [(fa, fb), (fb, fa)] {
             for (fi, pf) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.faces.contains(&flat_face)) {
                 for (ri, pr) in pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(&round_face)) {
                     let (Some(round), Wall::Round { axis_point, axis, inner, outer }) = (&pr.round, pr.wall) else { continue };
-                    // The kernel decides whether the two faces meet tangentially along the edge.
-                    let tangent = middle.is_some_and(|m| smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true)));
+                    let tangent = is_tangent();
                     let radius = 0.5 * (inner + outer);
                     let met = plane_meets_cylinder(&pf.mid, axis_point, axis, radius);
                     let kind = match (&met, tangent) {
@@ -414,14 +413,12 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
         if fa == fb {
             continue;
         }
-        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fa)) {
-            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fb)) {
+        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(&fa)) {
+            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(&fb)) {
                 if ia == ib || pa.faces.iter().any(|f| pb.faces.contains(f)) {
                     continue;
                 }
-                // The kernel decides whether the two faces meet tangentially along the edge.
-                let tangent = middle.is_some_and(|m| smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true)));
-                let kind = if tangent {
+                let kind = if is_tangent() {
                     JointKind::Tangent
                 } else {
                     JointKind::Open("two round walls meet (the joint is a curve on both round sheets): not joined yet".to_string())
@@ -431,6 +428,84 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
         }
     }
     (joints, ends)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`smooth_all`] has asked the kernel on this thread.
+    static SMOOTH_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An edge of the body between two faces, as [`round_joints`] reads a joint on it: its faces,
+/// the point halfway along it and, where it was asked, whether its faces meet tangentially there.
+#[derive(Clone, Copy)]
+struct Between {
+    faces: [usize; 2],
+    middle: Option<Vec3>,
+    smooth: Option<bool>,
+}
+
+/// The edges of `body` between two faces, in the body's order, with whether the faces meet
+/// tangentially at the middle of each edge a joint of `pairs` is read on ([`asks_tangent`]).
+/// [`smooth_picks`] takes the body's whole mesh and kernel form on every call, so those middles
+/// are asked in one call rather than one call each.
+///
+/// The answers are those of a call for each middle alone, bit for bit. The kernel resolves each
+/// pick to its edge on its own, against the same mesh and edge flags, and decides each edge's
+/// smoothness on its own, on its own budget of points: a pick's answer does not depend on the
+/// others. A call that fails fails for all its picks (a pick that is not finite or finds no
+/// edge, a mesh body, a cancel): then nothing is filled in, and [`round_joints`] asks each middle
+/// alone, as before. Only finite middles are asked together (one that is not is refused alone).
+fn edges_between(body: &Body, q: &Query, pairs: &[Pair]) -> Vec<Between> {
+    let mut between: Vec<Between> = (0..body.record().edges.len())
+        .filter_map(|e| {
+            let on = q.edge_faces(e);
+            let [fa, fb] = on.as_slice() else { return None };
+            let middle = q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|(m, _)| m);
+            Some(Between { faces: [*fa, *fb], middle, smooth: None })
+        })
+        .collect();
+    let asked: Vec<(usize, Vec3)> =
+        between.iter().enumerate().filter_map(|(i, b)| b.middle.filter(|m| m.is_finite() && asks_tangent(pairs, b.faces)).map(|m| (i, m))).collect();
+    if asked.is_empty() {
+        return between;
+    }
+    let picks: Vec<Vec3> = asked.iter().map(|&(_, m)| m).collect();
+    if let Some(smooth) = smooth_all(body, &picks).filter(|s| s.len() == asked.len()) {
+        for (&(i, _), s) in asked.iter().zip(smooth) {
+            if let Some(b) = between.get_mut(i) {
+                b.smooth = Some(s);
+            }
+        }
+    }
+    between
+}
+
+/// Whether [`round_joints`] asks if the faces meet tangentially on an edge between `faces`: a
+/// flat pair holds one face and a round pair with a round wall the other, or two round pairs
+/// sharing no face hold one each.
+fn asks_tangent(pairs: &[Pair], [fa, fb]: [usize; 2]) -> bool {
+    let flat = |f: usize| pairs.iter().any(|p| p.round.is_none() && p.faces.contains(&f));
+    let round = |f: usize| pairs.iter().any(|p| p.round.is_some() && matches!(p.wall, Wall::Round { .. }) && p.faces.contains(&f));
+    let rounds = || {
+        fa != fb
+            && pairs.iter().enumerate().any(|(ia, pa)| {
+                pa.round.is_some()
+                    && pa.faces.contains(&fa)
+                    && pairs
+                        .iter()
+                        .enumerate()
+                        .any(|(ib, pb)| ia != ib && pb.round.is_some() && pb.faces.contains(&fb) && !pa.faces.iter().any(|f| pb.faces.contains(f)))
+            })
+    };
+    (flat(fa) && round(fb)) || (flat(fb) && round(fa)) || rounds()
+}
+
+/// [`smooth_picks`] for `picks`, `None` where the kernel refuses them.
+fn smooth_all(body: &Body, picks: &[Vec3]) -> Option<Vec<bool>> {
+    #[cfg(test)]
+    SMOOTH_ASKS.set(SMOOTH_ASKS.get() + 1);
+    smooth_picks(body, picks).ok()
 }
 
 /// Records the joint of `pairs` read on one edge. A joint read on several edges keeps the first
@@ -3207,6 +3282,10 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "midsurface_round_joints_tests.rs"]
+mod round_joints_tests;
 
 #[cfg(test)]
 mod tests {
