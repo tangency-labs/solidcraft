@@ -170,8 +170,8 @@ fn shape(source: &Curve, interval: [f64; 2]) -> Result<(EvalCurve, [f64; 2])> {
             if let Curve::SurfaceIntersection { leader, .. } = source {
                 return shape(leader, interval);
             }
-            let (form, shape_range) =
-                solidcraft_geom::brep::form::curve(source, interval).ok_or_else(|| invalid("edge has no exact rational shape representation"))?;
+            let (form, shape_range) = solidcraft_kernel_services::brep::form::curve(source, interval)
+                .ok_or_else(|| invalid("edge has no exact rational shape representation"))?;
             let CurveEval::Spline(curve) = CurveEval::new(&form).map_err(invalid)? else {
                 return Err(invalid("invalid rational edge form"));
             };
@@ -248,7 +248,8 @@ pub fn face_parameter_span(body: &Body, face: usize) -> Result<[[f64; 2]; 2]> {
             Ok((edge.parameters(), edge.interval, use_.forward))
         })
         .collect::<Result<Vec<_>>>()?;
-    let span = solidcraft_geom::brep::form::extent(source.parameters(), &[curves]).ok_or_else(|| invalid("face has no bounded parameter span"))?;
+    let span = solidcraft_kernel_services::brep::form::extent(source.parameters(), &[curves])
+        .ok_or_else(|| invalid("face has no bounded parameter span"))?;
     let (_, map) = solidcore_ops::face_surface::eval_surface(source.parameters(), source.domain).map_err(invalid)?;
     let corners = [
         map.to_eval([span[0][0], span[1][0]]),

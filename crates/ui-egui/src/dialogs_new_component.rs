@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind, OP_LABELS};
+use crate::dialogs_surface::Surf;
 use crate::tool_form::Field;
 
 /// New Component's place in [`LABELS`]: the one operation only those features offer. It has no entry
@@ -26,7 +27,13 @@ pub(crate) fn primitive_offers(cmd: &str) -> bool {
 /// Whether the window is of a feature that offers New Component.
 fn offers(d: &Dialog) -> bool {
     match &d.kind {
-        Kind::Extrude { .. } | Kind::Revolve { .. } | Kind::Sweep { .. } | Kind::Loft { .. } => true,
+        Kind::Extrude { .. }
+        | Kind::Revolve { .. }
+        | Kind::Sweep { .. }
+        | Kind::Loft { .. }
+        | Kind::Pipe { .. }
+        | Kind::BoundaryFill { .. }
+        | Kind::Surface(Surf::Thicken { .. }) => true,
         Kind::Primitive { cmd, .. } => primitive_offers(cmd),
         _ => false,
     }
@@ -41,6 +48,9 @@ fn chosen(d: &Dialog) -> bool {
                 | Kind::Sweep { operation: NEW_COMPONENT, .. }
                 | Kind::Loft { operation: NEW_COMPONENT, .. }
                 | Kind::Primitive { operation: NEW_COMPONENT, .. }
+                | Kind::Pipe { operation: NEW_COMPONENT, .. }
+                | Kind::BoundaryFill { operation: NEW_COMPONENT, .. }
+                | Kind::Surface(Surf::Thicken { operation: NEW_COMPONENT, .. })
         )
 }
 
@@ -57,7 +67,10 @@ pub(crate) fn seed_edit(app: &SolveApp, d: &mut Dialog, feature: u64) {
     | Kind::Revolve { operation, .. }
     | Kind::Sweep { operation, .. }
     | Kind::Loft { operation, .. }
-    | Kind::Primitive { operation, .. }) = &mut d.kind
+    | Kind::Primitive { operation, .. }
+    | Kind::Pipe { operation, .. }
+    | Kind::BoundaryFill { operation, .. }
+    | Kind::Surface(Surf::Thicken { operation, .. })) = &mut d.kind
     else {
         return;
     };

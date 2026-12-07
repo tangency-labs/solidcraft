@@ -17,3 +17,9 @@ solidcraft-kernel-api = { workspace = true }
 solidcraft-math = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
