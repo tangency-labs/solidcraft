@@ -1155,7 +1155,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("render.preflight", "Check"),
     ("annotation.cancel", "Cancel"),
     ("annotation.datum.add", "Datum"),
-    ("annotation.finish", "Finish Annotate"),
+    ("annotation.finish", "Finish"),
     ("annotation.frame.add", "GD&T"),
     ("appearance.assign", "Appearance"),
     ("component.activate.parent", "Parent"),
@@ -2814,7 +2814,7 @@ mod tests {
         let rows: Vec<_> = crate::toolbar_custom::toolbar_items(&h.app).into_iter().filter(|i| i.id == "ui.toolbarTab").collect();
         assert_eq!(
             rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Manage", "View", "Sheet Metal", "Weldments"]
+            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manage", "View", "Sheet Metal", "Weldments"]
         );
         assert!(rows.iter().all(|i| i.shortcut == "current"), "all existing tabs stay on by default");
         h.step(&json!({"click":{"handle":"ribbon:add_tab"}})).unwrap();

@@ -1,42 +1,36 @@
 {
   "en": {
     "FINISH ANNOTATE": "FINISH ANNOTATE",
-    "Finish Annotate": "Finish Annotate",
     "cmd.annotation.begin": "Annotate",
     "cmd.annotation.cancel": "Cancel Annotate",
     "cmd.annotation.finish": "Finish Annotate"
   },
   "ar": {
     "FINISH ANNOTATE": "إنهاء التعليقات التوضيحية",
-    "Finish Annotate": "إنهاء التعليقات التوضيحية",
     "cmd.annotation.begin": "إضافة تعليقات توضيحية",
     "cmd.annotation.cancel": "إلغاء التعليقات التوضيحية",
     "cmd.annotation.finish": "إنهاء التعليقات التوضيحية"
   },
   "he": {
     "FINISH ANNOTATE": "סיום הוספת הערות",
-    "Finish Annotate": "סיום הוספת הערות",
     "cmd.annotation.begin": "הוספת הערות",
     "cmd.annotation.cancel": "ביטול הוספת הערות",
     "cmd.annotation.finish": "סיום הוספת הערות"
   },
   "ja": {
     "FINISH ANNOTATE": "注記を終了",
-    "Finish Annotate": "注記を終了",
     "cmd.annotation.begin": "注記",
     "cmd.annotation.cancel": "注記をキャンセル",
     "cmd.annotation.finish": "注記を終了"
   },
   "vi": {
     "FINISH ANNOTATE": "HOÀN TẤT CHÚ THÍCH",
-    "Finish Annotate": "Hoàn tất chú thích",
     "cmd.annotation.begin": "Chú thích",
     "cmd.annotation.cancel": "Hủy chú thích",
     "cmd.annotation.finish": "Hoàn tất chú thích"
   },
   "zh": {
     "FINISH ANNOTATE": "完成标注",
-    "Finish Annotate": "完成标注",
     "cmd.annotation.begin": "标注",
     "cmd.annotation.cancel": "取消标注",
     "cmd.annotation.finish": "完成标注"
