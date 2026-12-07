@@ -9,14 +9,17 @@
 //! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`]. Fillets and chamfers:
 //! [`fillet`], [`fillet_removing`], [`fillet_each`], [`fillet_setback`], [`chamfer`],
 //! [`chamfer_sides`], [`chamfer_carrying_face`], [`chamfer_sides_carrying_face`]. Shells and
-//! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`].
+//! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]. Splits
+//! and trims: [`split_faces_with_map`], [`split_faces_where_crossed`], [`split_faces`],
+//! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`].
 
 use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, HeldBody, HeldKernel, Modelling, OpKind, Primitive, RevolveSides, Taper,
+    TrimKeep,
 };
 
-use crate::{Body, Result, Which, which};
+use crate::{Body, Result, SplitTool, Which, which};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
@@ -517,6 +520,146 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
     }
 }
 
+/// `op` on `body` made by the registered kernel the route asks first for it, when that kernel
+/// holds the body, and adopted by `adopt` (`M`: what the kernel gives back). `None` when no kernel
+/// is asked, it does not hold the body (counted), or it does not take the operation: solidcore
+/// runs it then.
+fn held_as<M, T>(
+    body: &Body,
+    op: OpKind,
+    ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<M, solidcraft_kernel_api::BackendError>>,
+    adopt: impl FnOnce(M) -> Result<T>,
+) -> Option<Result<T>> {
+    let held = match crate::held_kernel::holds(body, op.name())? {
+        Ok(held) => held,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(adopt))
+}
+
+/// Split the given faces (indices in `body`'s face order) where the tool meets them, with the
+/// body face each face of the result came from (in face order). The solid is unchanged; the
+/// result's history is over `[body]`.
+///
+/// # Errors
+/// The kernel's refusal (a listed face the tool misses, a tool that ends inside the faces).
+pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>)> {
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.split_faces(h, &adopt::face_ids(body, faces)?, &adopt::split_tool(tool, h)?);
+    if let Some(made) = held_as(body, OpKind::Split, ask, |made| adopt::split_faces(made, body)) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => Solidcore.split_faces(body, faces, tool),
+    }
+}
+
+/// [`split_faces_with_map`], except that a listed face the tool misses is left whole and named
+/// in the third value instead of refusing the split; a tool that misses them all is refused. A
+/// body a held kernel keeps is split by that kernel the same way; a kernel that does not leave
+/// missed faces whole splits every listed face or refuses.
+///
+/// # Errors
+/// As [`split_faces_with_map`], or a tool that misses every face.
+pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    let ids = adopt::face_ids(body, faces);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
+        let (ids, tool) = (ids.as_deref()?, adopt::split_tool(tool, h)?);
+        k.split_faces_where_crossed(h, ids, &tool).or_else(|| k.split_faces(h, ids, &tool).map(|r| r.map(|b| (b, Vec::new()))))
+    };
+    let adopt = |(made, missed): (std::sync::Arc<dyn HeldBody>, Vec<u64>)| {
+        adopt::split_faces_where_crossed(made, &missed, body, faces, ids.as_deref().unwrap_or_default())
+    };
+    if let Some(made) = held_as(body, OpKind::Split, ask, adopt) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => solidcraft_kernel_solidcore::split_faces_where_crossed(body, faces, tool),
+    }
+}
+
+/// [`split_faces_with_map`] without the map.
+///
+/// # Errors
+/// As [`split_faces_with_map`].
+pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Body> {
+    split_faces_with_map(body, faces, tool).map(|(b, _)| b)
+}
+
+/// Split a body into the closed parts on either side of a tool, those on its back first; a body
+/// the tool misses or only nicks comes back whole. Each part's history is over `[body]`.
+///
+/// # Errors
+/// The kernel's refusal (a tool it cannot split by).
+pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.split_body(h, &adopt::split_tool(tool, h)?);
+    if let Some(made) = held_as(body, OpKind::Split, ask, |made| adopt::pieces(made, body)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::split_body(body, tool) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => Solidcore.split_body(body, tool),
+    }
+}
+
+/// Split a body with faces of another body exactly as they are, never extended: `faces` (in
+/// `sheet`'s face order) and `face` are the tool, `face` gives the sides. Refused unless they cut
+/// it into closed solids.
+///
+/// # Errors
+/// The kernel's refusal (faces that do not cut it into closed solids).
+pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Result<Vec<Body>> {
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
+        let ids = adopt::face_ids(sheet, faces)?;
+        k.split_body_by_faces(h, adopt::held_sheet(sheet, h)?, adopt::face_ids(sheet, &[face])?.first().copied()?, &ids)
+    };
+    if let Some(made) = held_as(body, OpKind::Split, ask, |made| adopt::pieces(made, body)) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => Solidcore.split_body_by_faces(body, sheet, face, faces),
+    }
+}
+
+/// Split a body with every face of the surface body `sheet` as it is, where that cuts it into
+/// closed solids (`None` where it doesn't); `face` gives the sides.
+///
+/// # Errors
+/// The kernel's refusal.
+pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
+        k.split_body_by_sheet_where_it_cuts(h, adopt::held_sheet(sheet, h)?, adopt::face_ids(sheet, &[face])?.first().copied()?)
+    };
+    let adopt = |made: Option<Vec<std::sync::Arc<dyn HeldBody>>>| made.map(|parts| adopt::pieces(parts, body)).transpose();
+    if let Some(made) = held_as(body, OpKind::Split, ask, adopt) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face),
+    }
+}
+
+/// A surface body trimmed by a tool, keeping what `keep` says. Each kept face is the face it is
+/// a piece of (its history is over `[body]`).
+///
+/// # Errors
+/// The kernel's refusal (a tool that misses the sheet).
+pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.trim_keep(h, &adopt::split_tool(tool, h)?, keep);
+    if let Some(made) = held_as(body, OpKind::Split, ask, |made| adopt::made_from(made, body)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = solidcraft_kernel_solidcore::foreign::trim_keep(body, tool, keep) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => Solidcore.trim_keep(body, tool, keep),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -963,6 +1106,102 @@ mod tests {
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
         }
         assert_eq!(got[0].1.face_sources(), want[0].1.face_sources(), "shell: solidcore's wall roles");
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With no kernel registered, the routed splits are solidcore's own.
+    #[test]
+    fn routed_splits_are_solidcores() {
+        let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
+        let tool = SplitTool::Plane(Plane { origin: Vec3::new(7.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) });
+        let routed: Vec<_> = split_body(&b, &tool).unwrap();
+        let direct: Vec<_> = Solidcore.split_body(&b, &tool).unwrap();
+        assert_eq!(routed.len(), 2);
+        assert_eq!(routed.iter().map(|p| p.record()).collect::<Vec<_>>(), direct.iter().map(|p| p.record()).collect::<Vec<_>>());
+        let top = b.face_at(Vec3::new(10.0, 5.0, 10.0), 1e-6).unwrap();
+        let (r, rm) = split_faces_with_map(&b, &[top], &tool).unwrap();
+        let (d, dm) = Solidcore.split_faces(&b, &[top], &tool).unwrap();
+        assert_eq!((r.record(), rm), (d.record(), dm));
+    }
+    /// A registered kernel splits a body it holds by a plane (the probe: a box by a plane square
+    /// to an axis, into two boxes, the plane's back first), asking no record; its history,
+    /// renumbered, keeps the far face, splits the four around and makes the one on the cut.
+    #[test]
+    fn a_registered_kernel_splits_the_boxes_it_holds() {
+        use crate::history::Change;
+        use solidcraft_kernel_api::record::Plane;
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            let a = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+            let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
+            for (normal_up, want) in [(true, [(0.0, 4.0), (4.0, 10.0)]), (false, [(4.0, 10.0), (0.0, 4.0)])] {
+                let at = Plane { origin: Vec3::new(0.0, 0.0, 4.0), ..Plane::XY };
+                let at = if normal_up { at } else { Plane { y: Vec3::new(0.0, -1.0, 0.0), ..at } };
+                let parts = split_body(&a, &crate::SplitTool::Plane(at)).unwrap();
+                assert_eq!(parts.iter().map(probe).collect::<Vec<_>>(), [Some(0), Some(0)], "{:?}", crate::record_reads().sites);
+                let heights: Vec<_> = parts.iter().map(|p| p.outline_bounds()).map(|b| (b.min.z, b.max.z)).collect();
+                assert_eq!(heights, want, "the plane's back first");
+                for part in &parts {
+                    let history = part.history().expect("the kernel's history, renumbered");
+                    let count = |c: Change| history.faces.iter().filter(|f| f.change == c).count();
+                    assert_eq!((count(Change::Kept), count(Change::Split), count(Change::Generated)), (1, 4, 1));
+                }
+            }
+            assert_eq!(probe(&a), Some(0), "{:?}", crate::record_reads().sites);
+        });
+    }
+
+    /// With the loopback registered, splits of a body it holds (its faces, the body into parts,
+    /// by a plane or by a face of another body it holds, its faces where the plane crosses them) are made by it, held by it, with
+    /// solidcore's faces, parts and history renumbered, and the face map read from that history.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_splits_the_bodies_it_holds() {
+        use solidcraft_kernel_api::record::Plane;
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let solid = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = hold(solid.clone());
+        let at = Plane { origin: Vec3::new(0.0, 0.0, 12.0), ..Plane::XY };
+        let plane = crate::SplitTool::Plane(at);
+        // The faces the plane crosses: the four sides.
+        let sides: Vec<usize> = (0..solid.face_count()).filter(|&f| split_faces(&solid, &[f], &plane).is_ok()).collect();
+        assert_eq!(sides.len(), 4);
+        let cutter = box_solid(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(15.0, 25.0, 12.0)).unwrap();
+        let top = (0..cutter.face_count())
+            .find(|&f| split_body(&solid, &crate::SplitTool::Face { body: &cutter, face: f }).is_ok_and(|p| p.len() == 2))
+            .expect("a face of the cutter cuts the box");
+        let held_cutter = hold(cutter.clone());
+        let want_faces = split_faces_with_map(&solid, &sides, &plane).unwrap();
+        let want_parts = split_body(&solid, &plane).unwrap();
+        let want_by_face = split_body(&solid, &crate::SplitTool::Face { body: &cutter, face: top }).unwrap();
+        let (got_faces, got_parts, got_by_face) = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || {
+            (
+                split_faces_with_map(&held, &sides, &plane).unwrap(),
+                split_body(&held, &plane).unwrap(),
+                split_body(&held, &crate::SplitTool::Face { body: &held_cutter, face: top }).unwrap(),
+            )
+        });
+        let ours = |b: &Body| b.held_body().is_some_and(|b| b.backend().0 == NAME);
+        assert!(ours(&got_faces.0), "split_faces: the loopback holds the result");
+        assert_eq!(got_faces.0.face_count(), want_faces.0.face_count());
+        assert_eq!(got_faces.0.history(), want_faces.0.history(), "split_faces: solidcore's history, renumbered");
+        assert_eq!(got_faces.1, want_faces.1, "split_faces: the face map, read from the history");
+        for (what, got, want) in [("split_body by a plane", &got_parts, &want_parts), ("split_body by a face", &got_by_face, &want_by_face)] {
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (g, w) in got.iter().zip(want) {
+                assert!(ours(g), "{what}: the loopback holds each part");
+                assert_eq!((g.face_count(), g.edge_count()), (w.face_count(), w.edge_count()), "{what}");
+                assert_eq!(g.history(), w.history(), "{what}: solidcore's history, renumbered");
+            }
+        }
+        let every: Vec<usize> = (0..solid.face_count()).collect();
+        let want_split = split_faces_where_crossed(&solid, &every, &plane).unwrap();
+        let got_split = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || split_faces_where_crossed(&held, &every, &plane).unwrap());
+        assert!(ours(&got_split.0), "split where crossed: the loopback holds the result");
+        assert_eq!(got_split.0.face_count(), want_split.0.face_count());
+        assert_eq!(got_split.0.history(), want_split.0.history(), "split where crossed: solidcore's history, renumbered");
+        assert_eq!((&got_split.1, &got_split.2), (&want_split.1, &want_split.2), "split where crossed: the face map and the faces missed");
+        assert_eq!(want_split.2.len(), 2, "the plane misses the top and the bottom");
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 }

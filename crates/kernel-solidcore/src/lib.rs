@@ -51,6 +51,12 @@ pub use offset_backend::transform_face;
 pub use ops::boolean;
 pub use polyhedron::{draft, offset_faces, shell};
 pub use prism::extrude_planar_regions;
+/// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
+/// registered kernel first.
+pub use splitface::{
+    split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
+};
+pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
@@ -614,13 +620,6 @@ pub use solidcraft_smlib::trace as smlib_trace;
 pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use rigor::with_rigor;
-pub use route::split_body;
-pub use route::split_body_by_faces;
-pub use route::split_body_by_sheet_where_it_cuts;
-pub use route::split_faces;
-pub use route::split_faces_where_crossed;
-pub use route::split_faces_with_map;
-pub use route::trim_keep;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]

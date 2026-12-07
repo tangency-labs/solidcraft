@@ -225,6 +225,53 @@ pub fn draft(
     on_one(OpKind::Draft, body, |k, f| k.draft(f, faces, neutral, pull, angle))
 }
 
+/// A body split by a plane by Open CASCADE, the pieces in solidcore's order ([`back_then_front`]):
+/// `None` when it stays on solidcore (another kernel chosen, a tool that is not a plane, or pieces
+/// Open CASCADE cannot give in that order, logged).
+pub fn split_body(body: &Body, tool: &crate::SplitTool) -> Option<Result<Vec<Body>>> {
+    use solidcraft_kernel_api::Modelling;
+    let crate::SplitTool::Plane(plane) = tool else { return None };
+    run_parts(
+        &crate::backend::Occt,
+        OpKind::Split,
+        &[body],
+        |k, f| match f {
+            [fb] => k.split_body(fb, &solidcraft_kernel_api::SplitTool::Plane(*plane)),
+            _ => Err(BackendError::Invalid("a split takes one body".into())),
+        },
+        |parts| back_then_front(plane, parts),
+    )
+}
+
+/// Another kernel's pieces of a body split by `plane` in solidcore's order, the one on the
+/// plane's back first: refused unless there is one piece on each side (solidcore's whole body
+/// where the plane misses or nicks it, and its order of several pieces a side, are its own).
+fn back_then_front(plane: &solidcore_record::Plane, parts: Vec<Body>) -> std::result::Result<Vec<Body>, BackendError> {
+    use solidcraft_geom::PlaneGeom as _;
+    let mut sided = Vec::with_capacity(parts.len());
+    for part in parts {
+        let at = crate::measure(&part).map_err(|e| BackendError::Exchange(format!("a piece can't be measured ({e})")))?.centroid;
+        sided.push((plane.height(at), part));
+    }
+    match <[_; 2]>::try_from(sided) {
+        Ok([(a, back), (b, front)]) if a < 0.0 && b > 0.0 => Ok(vec![back, front]),
+        Ok([(a, front), (b, back)]) if a > 0.0 && b < 0.0 => Ok(vec![back, front]),
+        Ok(_) => Err(BackendError::Unsupported("a split that leaves both pieces on one side".into())),
+        Err(sided) => Err(BackendError::Unsupported(format!("a split into {} pieces", sided.len()))),
+    }
+}
+
+/// A surface body trimmed by a plane by Open CASCADE ([`on_one`]); `None` for another tool or a
+/// solid.
+pub fn trim_keep(body: &Body, tool: &crate::SplitTool, keep: solidcraft_kernel_api::TrimKeep) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    let crate::SplitTool::Plane(plane) = tool else { return None };
+    if !body.is_surface() {
+        return None;
+    }
+    on_one(OpKind::Split, body, |k, f| k.trim_keep(f, &solidcraft_kernel_api::SplitTool::Plane(*plane), keep))
+}
+
 /// The boolean of `a` and `b` made by Open CASCADE, the operands taken there as their records
 /// and the result brought back: `None` when it stays on solidcore (another kernel chosen, or an
 /// operand Open CASCADE doesn't take, logged).

@@ -6,7 +6,9 @@
 use std::sync::Arc;
 
 use solidcore_record::{Plane, Region2, Vec3};
-use solidcraft_kernel_api::{BoolOp, ExtrudeSides, HeldBody, Primitive};
+use solidcraft_kernel_api::{BoolOp, ExtrudeSides, HeldBody, HeldSplitTool, Primitive};
+
+use crate::SplitTool;
 
 use crate::Result;
 use crate::body::Body;
@@ -45,6 +47,94 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
 /// The history the kernel gives does not check, or the walls' roles do not read.
 pub fn shell(body: &Body, open: &[Vec3], thickness: f64, made: Arc<dyn HeldBody>) -> Result<Body> {
     made_from(made, body)?.inherit_split_lines(&[body]).with_shell_planar_sources(body, thickness, open)
+}
+
+/// The pieces another kernel made of `body` (a split's parts), each adopted as [`made_from`].
+///
+/// # Errors
+/// A piece's history does not check.
+pub fn pieces(made: Vec<Arc<dyn HeldBody>>, body: &Body) -> Result<Vec<Body>> {
+    made.into_iter().map(|m| made_from(m, body)).collect()
+}
+
+/// The ids the kernel holding `body` gives its faces `faces` (in `body`'s face order): `None`
+/// when no kernel holds it or its topology does not give them (that kernel cannot take the
+/// operation then).
+pub fn face_ids(body: &Body, faces: &[usize]) -> Option<Vec<u64>> {
+    body.held_face_ids(faces)
+}
+
+/// `tool` as the kernel holding `held` names it ([`HeldSplitTool`]): `None` when it is a face of
+/// a body that kernel does not hold, or whose topology does not give the face's id (the kernel
+/// cannot take it then: solidcore splits, counted).
+pub fn split_tool<'a>(tool: &'a SplitTool, held: &dyn HeldBody) -> Option<HeldSplitTool<'a>> {
+    Some(match tool {
+        SplitTool::Plane(p) => HeldSplitTool::Plane(*p),
+        SplitTool::Face { body, face } => {
+            let sheet = held_sheet(body, held)?;
+            HeldSplitTool::Face { body: sheet, face: body.held_face_ids(&[*face])?.first().copied()? }
+        }
+        SplitTool::Curves { plane, curves, along } => HeldSplitTool::Curves { plane: *plane, curves, along: *along },
+        SplitTool::Curves3d { wires } => HeldSplitTool::Curves3d { wires },
+    })
+}
+
+/// `sheet` as the kernel holding `held` holds it; `None` when another kernel (or solidcore)
+/// holds it.
+pub fn held_sheet<'a>(sheet: &'a Body, held: &dyn HeldBody) -> Option<&'a dyn HeldBody> {
+    sheet.held_body().filter(|s| s.backend() == held.backend())
+}
+
+/// Another kernel's split of `body`'s faces, adopted as [`made_from`], with the face of `body`
+/// each face of it came from, read from the history the router renumbered.
+///
+/// # Errors
+/// The history does not check, or does not map each face to one face of the body.
+pub fn split_faces(made: Arc<dyn HeldBody>, body: &Body) -> Result<(Body, Vec<usize>)> {
+    let split = made_from(made, body)?;
+    let map = split_map(&split)?;
+    Ok((split, map))
+}
+
+/// [`split_faces`] of a split that left whole the faces the tool missed, which the kernel names
+/// by its ids (`missed`, each one of `ids`, the ids of `faces`), given back in `body`'s face
+/// order.
+///
+/// # Errors
+/// As [`split_faces`], or a face left whole that was not given.
+pub fn split_faces_where_crossed(
+    made: Arc<dyn HeldBody>,
+    missed: &[u64],
+    body: &Body,
+    faces: &[usize],
+    ids: &[u64],
+) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    let (split, map) = split_faces(made, body)?;
+    let missed = missed
+        .iter()
+        .map(|m| {
+            ids.iter()
+                .position(|id| id == m)
+                .and_then(|i| faces.get(i).copied())
+                .ok_or_else(|| crate::KernelError::Failed("a held split leaves whole a face it was not given".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((split, map, missed))
+}
+
+/// Which face of `body` each face of `split` (a split of its faces) came from, read from the
+/// history the router renumbered: a piece of a face is Split from it, any other face Kept.
+fn split_map(split: &Body) -> Result<Vec<usize>> {
+    use crate::history::FaceOrigin;
+    let history = split.history().ok_or_else(|| crate::KernelError::Failed("a held split gives no history to map its faces by".into()))?;
+    history
+        .faces
+        .iter()
+        .map(|f| match f.origins[..] {
+            [FaceOrigin::Face { operand: 0, face }] => Ok(face),
+            _ => Err(crate::KernelError::Failed("a held split gives a face that is not one face of the body".into())),
+        })
+        .collect()
 }
 
 /// Several bodies the registered kernel made from no operands (the bodies of a revolution, one

@@ -19,23 +19,6 @@ mod tests {
     use super::*;
     use solidcore_record::Vec3;
 
-    /// The split entry points are the adapter's calls: the same records as calling
-    /// solidcore's directly.
-    #[test]
-    fn routed_splits_are_the_adapters() {
-        use solidcore_record::Plane;
-        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
-        let tool = crate::SplitTool::Plane(Plane { origin: Vec3::new(7.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z });
-        let routed: Vec<_> = split_body(&b, &tool).unwrap();
-        let direct: Vec<_> = crate::splitface::split_body(&b, &tool).unwrap();
-        assert_eq!(routed.len(), 2);
-        assert_eq!(routed.iter().map(|p| p.record()).collect::<Vec<_>>(), direct.iter().map(|p| p.record()).collect::<Vec<_>>());
-        let top = b.face_at(Vec3::new(10.0, 5.0, 10.0), 1e-6).unwrap();
-        let (r, rm) = split_faces_with_map(&b, &[top], &tool).unwrap();
-        let (d, dm) = crate::splitface::split_faces_with_map(&b, &[top], &tool).unwrap();
-        assert_eq!((r.record(), rm), (d.record(), dm));
-    }
-
     /// Every sweep and loft entry point is the adapter's call, its path and options copied to the
     /// interface's plain data and back: the same records as calling solidcore's builders directly.
     #[test]

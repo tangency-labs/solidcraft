@@ -893,7 +893,7 @@ mod tests {
         use solidcraft_geom::PlaneGeom as _;
         let cube = || crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
         let at = |o: Vec3, n: Vec3| Plane::from_normal(o, n).unwrap();
-        let split = |plane: Plane| move || crate::route::split_body(&cube()?, &crate::SplitTool::Plane(plane));
+        let split = |plane: Plane| move || routed!(split_body, &cube()?, &crate::SplitTool::Plane(plane));
         // The back (below the plane) first: 3 of the 10 high, then 7.
         same_pieces("a box cut across", &[300.0, 700.0], split(at(v(0.0, 0.0, 3.0), v(0.0, 0.0, 1.0))));
         // The plane turned over: its back is now above.
@@ -903,7 +903,8 @@ mod tests {
         // A cylinder cut along its axis: two half cylinders of r 2, 5 long.
         let half = std::f64::consts::PI * 4.0 * 5.0 / 2.0;
         same_pieces("a cylinder halved along its axis", &[half, half], || {
-            crate::route::split_body(
+            routed!(
+                split_body,
                 &crate::cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 5.0)?,
                 &crate::SplitTool::Plane(at(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0))),
             )
@@ -955,9 +956,8 @@ mod tests {
         ];
         let _chosen = crate::route::foreign::choosing();
         for (what, region, plane, keep, area) in cases {
-            let trim = || {
-                crate::route::trim_keep(&crate::surfaces::patch_region(&Plane::XY, region)?, &crate::SplitTool::Plane(plane), TrimKeep::Side(keep))
-            };
+            let trim =
+                || routed!(trim_keep, &crate::surfaces::patch_region(&Plane::XY, region)?, &crate::SplitTool::Plane(plane), TrimKeep::Side(keep));
             set_kernel(Kernel::Solidcore);
             let ours = grade(&trim().unwrap());
             set_kernel(Kernel::Occt);

@@ -784,6 +784,11 @@ pub(crate) fn tagged(name: &str, body: &Body) -> Result<(solidcraft_smlib::Brep,
     Ok((sb.tagged(0).map_err(|e| failed(name, e))?, ob))
 }
 
+/// [`split_faces_with_map`] without the map.
+pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Body> {
+    split_faces_with_map(body, faces, tool).map(|(b, _)| b)
+}
+
 /// Split the given faces (indices in `body`'s face order) where the tool meets them, with the
 /// body face each face of the result came from (in face order). The solid is unchanged. A listed
 /// face the tool misses is an error naming it; a tool that runs into the faces and ends inside

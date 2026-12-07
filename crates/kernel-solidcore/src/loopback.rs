@@ -1309,61 +1309,15 @@ mod tests {
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
-    /// With the loopback registered, splits of a body it holds (its faces, the body into parts,
-    /// by a plane or by a face of another body it holds) are made by it, held by it, with
-    /// solidcore's faces, parts and history renumbered, and the face map read from that history.
+    /// With the loopback registered, a blend between edge chains of two bodies it holds, a cap
+    /// closing a rim on a face of another body it holds and a morph from one sheet it holds onto
+    /// another are made by it, held by it, with solidcore's faces, history and boundary gap. (A
+    /// split that leaves faces the tool misses whole: the router's `modelling` tests.)
     #[test]
-    fn a_registered_kernel_splits_the_bodies_it_holds() {
+    fn a_registered_kernel_blends_caps_on_a_face_and_morphs() {
         use solidcore_record::Plane;
         let solid = boxed();
         let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
-        let at = Plane { origin: Vec3::new(0.0, 0.0, 12.0), ..Plane::XY };
-        let plane = crate::SplitTool::Plane(at);
-        // The faces the plane crosses: the four sides.
-        let sides: Vec<usize> = (0..solid.face_count()).filter(|&f| crate::split_faces(&solid, &[f], &plane).is_ok()).collect();
-        assert_eq!(sides.len(), 4);
-        let cutter = crate::box_solid(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(15.0, 25.0, 12.0)).unwrap();
-        let top = (0..cutter.face_count())
-            .find(|&f| crate::split_body(&solid, &crate::SplitTool::Face { body: &cutter, face: f }).is_ok_and(|p| p.len() == 2))
-            .expect("a face of the cutter cuts the box");
-        let held_cutter = hold(Body::from_record_unheld(cutter.record().clone()).unwrap());
-        let want_faces = crate::split_faces_with_map(&solid, &sides, &plane).unwrap();
-        let want_parts = crate::split_body(&solid, &plane).unwrap();
-        let want_by_face = crate::split_body(&solid, &crate::SplitTool::Face { body: &cutter, face: top }).unwrap();
-        let (got_faces, got_parts, got_by_face) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            (
-                crate::split_faces_with_map(&held, &sides, &plane).unwrap(),
-                crate::split_body(&held, &plane).unwrap(),
-                crate::split_body(&held, &crate::SplitTool::Face { body: &held_cutter, face: top }).unwrap(),
-            )
-        });
-        let ours = |b: &Body| b.held_body().is_some_and(|b| b.as_any().is::<Loopback>());
-        assert!(ours(&got_faces.0), "split_faces: the loopback holds the result");
-        assert_eq!(got_faces.0.face_count(), want_faces.0.face_count());
-        assert_eq!(got_faces.0.history(), want_faces.0.history(), "split_faces: solidcore's history, renumbered");
-        assert_eq!(got_faces.1, want_faces.1, "split_faces: the face map, read from the history");
-        for (what, got, want) in [("split_body by a plane", &got_parts, &want_parts), ("split_body by a face", &got_by_face, &want_by_face)] {
-            assert_eq!(got.len(), want.len(), "{what}");
-            for (g, w) in got.iter().zip(want) {
-                assert!(ours(g), "{what}: the loopback holds each part");
-                assert_eq!((g.face_count(), g.edge_count()), (w.face_count(), w.edge_count()), "{what}");
-                assert_eq!(g.history(), w.history(), "{what}: solidcore's history, renumbered");
-            }
-        }
-        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
-    }
-
-    /// With the loopback registered, a split that leaves faces the tool misses whole, a blend
-    /// between edge chains of two bodies it holds, a cap closing a rim on a face of another body
-    /// it holds and a morph from one sheet it holds onto another are made by it, held by it, with
-    /// solidcore's faces, history, missed faces and boundary gap.
-    #[test]
-    fn a_registered_kernel_splits_where_crossed_blends_caps_on_a_face_and_morphs() {
-        use solidcore_record::Plane;
-        let solid = boxed();
-        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
-        let plane = crate::SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 12.0), ..Plane::XY });
-        let every: Vec<usize> = (0..solid.face_count()).collect();
         // Two 40-long boxes 10 apart in y, the second 5 higher: the blend from the first's top
         // rim to the second's.
         let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 10.0, 10.0)).unwrap();
@@ -1403,24 +1357,13 @@ mod tests {
         let morph = |block: &Body, low: &Body, high: &Body| crate::morph_surface(block, low, 0, high, 0, &morph_options).unwrap();
         let want_morph = morph(&block, &low, &high);
         let (held_block, held_low, held_high) = (held_of(&block), held_of(&low), held_of(&high));
-        let want_split = crate::split_faces_where_crossed(&solid, &every, &plane).unwrap();
         let want_blend = [blend(&a, &b, false), blend(&a, &b, true)];
         let want_cap = cap(&opened, &solid);
-        let (got_split, got_blend, got_cap, got_morph) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+        let (got_blend, got_cap, got_morph) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             let opened = crate::remove_faces(&held, &[top]).unwrap();
-            (
-                crate::split_faces_where_crossed(&held, &every, &plane).unwrap(),
-                [blend(&held_a, &held_b, false), blend(&held_a, &held_b, true)],
-                cap(&opened, &held),
-                morph(&held_block, &held_low, &held_high),
-            )
+            ([blend(&held_a, &held_b, false), blend(&held_a, &held_b, true)], cap(&opened, &held), morph(&held_block, &held_low, &held_high))
         });
         let ours = |b: &Body| b.held_body().is_some_and(|b| b.as_any().is::<Loopback>());
-        assert!(ours(&got_split.0), "split where crossed: the loopback holds the result");
-        assert_eq!(got_split.0.face_count(), want_split.0.face_count());
-        assert_eq!(got_split.0.history(), want_split.0.history(), "split where crossed: solidcore's history, renumbered");
-        assert_eq!((&got_split.1, &got_split.2), (&want_split.1, &want_split.2), "split where crossed: the face map and the faces missed");
-        assert_eq!(want_split.2.len(), 2, "the plane misses the top and the bottom");
         for (what, (got, got_gap), (want, want_gap)) in [("blend", &got_blend[0], &want_blend[0]), ("blend stitched", &got_blend[1], &want_blend[1])]
         {
             assert!(ours(got), "{what}: the loopback holds the result");
