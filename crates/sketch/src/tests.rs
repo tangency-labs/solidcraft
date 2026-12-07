@@ -5376,6 +5376,22 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
 }
 
 #[test]
+fn unchanged_sketch_clones_share_point_and_curve_storage() {
+    let mut sketch = Sketch::new();
+    sketch.add_line(Vec2::ZERO, Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let mut copy = sketch.clone();
+    // One unchanged sketch in history must retain one allocation per array,
+    // independent of the number of document snapshots.
+    assert_eq!(sketch.points.as_ptr(), copy.points.as_ptr());
+    assert_eq!(sketch.curves.as_ptr(), copy.curves.as_ptr());
+    copy.points[1].pos.x = 20.0;
+    assert_ne!(sketch.points[1].pos.x, copy.points[1].pos.x);
+    copy.curves[0].construction = true;
+    assert!(!sketch.curves[0].construction);
+    assert_eq!(serde_json::to_value(&sketch).unwrap(), serde_json::to_value(sketch.clone()).unwrap());
+}
+
+#[test]
 fn a_dimension_keeps_its_tolerance_role_and_count_and_an_older_one_reads_with_none() {
     // RFC 0025: one tolerance record for sketch, model and drawing dimensions, saved as drawings
     // always saved it.
