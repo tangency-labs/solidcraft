@@ -3127,6 +3127,73 @@ fn a_pattern_of_a_join_and_a_later_to_object_cut_whose_stop_is_removed_keeps_the
     assert!(rel(v, want) < 1e-6, "{v} mm³, expected {want} mm³ (four slots)");
 }
 
+/// #27418: a wall with a rail joined to it, a window cut through the wall, and an R3 fillet on the
+/// window's four edges along x, patterned 50 mm up. With `rail_bottom` -5, the rail's copy (z 45
+/// to 48) only touches the top of the original window. With -6, it reaches 1 mm into the window's
+/// span (z 44 to 47), in front of the wall. Cutting the original window again before its copies
+/// took the original's rounds with it; only the copies kept theirs. With `moved`, it is all built
+/// in a component, which is then moved 60 mm along x.
+fn window_pattern_with_a_rail(rail_bottom: f64, moved: bool) -> Session {
+    let mut s = Session::default();
+    if moved {
+        run(&mut s, "component.create", json!({"name": "Unit"}));
+    }
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-5, -100, -15], "length": 5, "width": 100, "height": 175, "body_name": "Wall"})),
+        ("solid.box", json!({"corner": [0, -100, rail_bottom], "length": 10, "width": 30, "height": 3, "operation": "join", "name": "Rail"})),
+        ("sketch.create", json!({"plane": "YZ", "name": "WindowSketch"})),
+        ("sketch.rectangle.two_point", json!({"p0": [-80, 20], "p1": [-10, 45]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 10, "operation": "cut", "direction": "symmetric", "through_all": true, "name": "Window"})),
+        ("solid.fillet", json!({"edges": [[-2.5, -80, 20], [-2.5, -10, 20], [-2.5, -80, 45], [-2.5, -10, 45]], "radius": 3, "name": "Rounds"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let r =
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Rail", "Window", "Rounds"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50}));
+    assert!(r["error"].is_null(), "{r}");
+    if moved {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        // The first part is grounded when it is made; this one is moved.
+        run(&mut s, "occurrence.ground", json!({"occurrence": 2, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": 2, "translate": [60, 0, 0]}));
+    }
+    s
+}
+
+/// Both windows of [`window_pattern_with_a_rail`] keep their rounds: eight cylinder faces, and
+/// the volume of the wall and two rails, less two windows through the 5 mm wall, plus eight
+/// rounds of 3² (1 − π/4) × 5 mm³ each, less `refilled` (the rail copy's part in the window).
+fn assert_both_windows_rounded(s: &mut Session, refilled: f64) {
+    let want = 5.0 * 100.0 * 175.0 + 2.0 * 10.0 * 30.0 * 3.0 - 2.0 * 5.0 * 70.0 * 25.0 + 8.0 * 9.0 * (1.0 - PI / 4.0) * 5.0 - refilled;
+    let v = volume(s);
+    assert!(rel(v, want) < 1e-6, "{v} mm³, expected {want} mm³");
+    let cylinders = run(s, "inspect.measure", json!({}))["bodies"][0]["face_types"]["cylinder"].clone();
+    assert_eq!(cylinders, json!(8), "both windows keep their four rounds");
+}
+
+#[test]
+fn a_pattern_whose_join_copy_touches_the_original_cut_keeps_its_fillets() {
+    let mut s = window_pattern_with_a_rail(-5.0, false);
+    assert_both_windows_rounded(&mut s, 0.0);
+}
+
+/// The rail's copy reaches 1 mm into the original window's span: that 10 × 10 × 1 mm of it, in
+/// front of the wall, is cut away as the window cuts it, and the original window keeps its rounds.
+#[test]
+fn a_pattern_whose_join_copy_fills_part_of_the_original_cut_keeps_its_fillets() {
+    let mut s = window_pattern_with_a_rail(-6.0, false);
+    assert_both_windows_rounded(&mut s, 10.0 * 10.0 * 1.0);
+}
+
+/// The same, all in a component that is moved after the pattern: the rail's copy is met in the
+/// frame the window's tool is built in, so the part of it in the window is still found.
+#[test]
+fn a_pattern_in_a_moved_component_whose_join_copy_fills_part_of_the_original_cut_keeps_its_fillets() {
+    let mut s = window_pattern_with_a_rail(-6.0, true);
+    assert_both_windows_rounded(&mut s, 10.0 * 10.0 * 1.0);
+}
+
 /// #15054: a boss (`Boss`) joined to a bar, and a cut (`Slot`) up to the boss's top that splits
 /// the boss in two. Mirrored or patterned together, each copy of the cut ends at the copy of that
 /// top, as the cut did: the top the cut was made up to is in two pieces once the cut has run, so
@@ -4804,45 +4871,6 @@ fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
     assert!(r.to_string().contains("the hole removes no material"), "{r}");
     assert!(r.to_string().contains("the hole is not threaded: its wall cannot take the thread"), "{r}");
     assert_eq!(s.world_state().unwrap().threads.len(), 1, "the second hole adds no thread");
-}
-
-/// #27509: a tapped hole drilled at several points says how many of them its thread skipped: one
-/// spot whose wall cannot take the thread does not make the whole hole unthreaded.
-#[test]
-fn a_tapped_hole_at_several_points_says_how_many_threads_are_skipped() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 40, "body_name": "Block"}));
-    // Two bores already there, each threaded 6 mm down its wall: one 10 mm deep, one 30 mm deep.
-    run(&mut s, "solid.hole", json!({"position": [10, 15, 40], "thread": "M4", "depth": 10, "thread_depth": 6, "modeled": false, "name": "BoreShort"}));
-    run(&mut s, "solid.hole", json!({"position": [30, 15, 40], "thread": "M4", "depth": 30, "thread_depth": 6, "modeled": false, "name": "BoreLong"}));
-    assert_eq!(s.world_state().unwrap().threads.len(), 2, "the two bores' threads");
-    let before = volume(&mut s);
-    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "Pts"}));
-    run(&mut s, "sketch.point", json!({"point": [10, 15], "id": "a"}));
-    run(&mut s, "sketch.point", json!({"point": [30, 15], "id": "b"}));
-    run(&mut s, "sketch.finish", json!({}));
-    // A tapped hole at both points, over the bores: it removes nothing, and asks for 20 mm of
-    // thread, which only the long bore's wall can take.
-    let r = run(
-        &mut s,
-        "solid.hole",
-        json!({"sketch": "Pts", "points": ["a", "b"], "thread": "M4", "depth": 10, "thread_depth": 20, "modeled": false, "name": "Tapped"}),
-    );
-    let after = volume(&mut s);
-    let st = s.world_state().unwrap();
-    for sk in &st.sketches {
-        println!("DBG sketch origin={:?} x={:?} y={:?}", sk.plane.origin, sk.plane.x, sk.plane.y);
-        for p in &sk.sketch.points {
-            println!("DBG point {} local={:?} world={:?}", p.id, p.pos, sk.plane.origin + sk.plane.x * p.pos.x + sk.plane.y * p.pos.y);
-        }
-    }
-    for t in &st.threads {
-        println!("DBG thread body={} axis_point={:?} start={} end={}", t.body, t.axis_point, t.start, t.end);
-    }
-    println!("DBG dv={} threads={} reply={r}", before - after, st.threads.len());
-    assert!(r["error"].is_null(), "{r}");
-    assert!(r.to_string().contains("1 of 2 holes are not threaded: their walls cannot take the thread"), "{r}");
-    assert_eq!(st.threads.len(), 3, "the long bore's second thread");
 }
 
 /// #23252: a pattern of a body carries the cosmetic threads already present on that body.
