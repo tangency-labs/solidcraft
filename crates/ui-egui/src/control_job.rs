@@ -314,6 +314,15 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
     Some((id, params))
 }
 
+fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
+    let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
+    if matches!(id, "model.edges" | "model.faces") {
+        copy.pending_poses.clone_from(&session.pending_poses);
+        copy.drag_preview.clone_from(&session.drag_preview);
+    }
+    copy
+}
+
 fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: ControlRequest) {
     req.ticket.computing(false);
     if req.ticket.wait_again() {
@@ -1159,7 +1168,7 @@ impl SolveApp {
     /// Whether `req` should run on a copy off-thread, and `target`'s concurrent answering slots
     /// are all busy, so it must wait in `held` instead of falling back onto the window thread.
     pub(crate) fn copy_read_answering_full(&self, req: &ControlRequest, target: JobTarget) -> bool {
-        if self.apply_off_thread.is_none() || self.file_load_holds() || self.file_picker.is_some() {
+        if self.apply_off_thread.is_none() {
             return false;
         }
         let answering_len = match target {
@@ -1324,7 +1333,7 @@ impl SolveApp {
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-        let mut copy = if id == "drawing.scene" { self.session.scratch_as_shown() } else { self.session.scratch() };
+        let mut copy = copy_session_for_read(&self.session, id);
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -2230,7 +2239,7 @@ fn answer_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
-    let mut copy = if id == "drawing.scene" { slot.session.scratch_as_shown() } else { slot.session.scratch() };
+    let mut copy = copy_session_for_read(&slot.session, id);
     if let Some(level) = level {
         copy.param_check = level;
     }
@@ -2542,6 +2551,15 @@ mod tests {
         assert_eq!(h.app.control_held.len(), 1, "5th copy-read waits in held instead of running on window thread");
         assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
 
+        // Opening a file picker while answering slots are full still keeps the saturated read held.
+        h.app.services.pick_open = Some(Box::new(|_| Box::pin(std::future::pending())));
+        h.app.pick_open(|_, _| {});
+        assert!(h.app.file_picker_busy());
+        h.frames(2);
+        assert_eq!(h.app.control_held.len(), 1, "saturated copy-read stays held even while a file picker is open");
+        assert!(matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        h.app.file_picker = None;
+
         let _ = holders.remove(0).send(Some(json!({"ok": true, "result": {}})));
         let mut got = None;
         for _ in 0..100 {
@@ -2559,5 +2577,105 @@ mod tests {
             let _ = w.send(Some(json!({"ok": true, "result": {}})));
         }
         h.frames(1);
+    }
+
+    #[test]
+    fn held_copy_reads_keep_their_document_across_tab_switches() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"})).unwrap();
+        let doc_a = h.app.session.document_id.clone();
+
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.sphere", json!({"diameter": 6})).unwrap();
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+
+        let mut holders = Vec::new();
+        for _ in 0..MAX_ANSWERING {
+            let (dummy_req, _dummy_reply) = ControlRequest::new("engine.execute", json!({"command": "inspect.measure", "params": {}}));
+            let (worker, done) = std::sync::mpsc::channel();
+            holders.push(worker);
+            h.app.control_answering.push(ControlJob {
+                label: String::new(),
+                req: dummy_req,
+                work: Work::Answer { inspection: None },
+                done,
+                started: 0.0,
+                steps: None,
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"document": doc_a, "command": "model.faces", "params": {"body": "Body1"}}));
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.control_held.len(), 1);
+
+        // Switch to Tab B (1-face sphere) before an answering slot frees; held request must still read Tab A (6-face box).
+        crate::documents::switch(&mut h.app, 1);
+        assert_ne!(h.app.session.document_id, doc_a);
+        let _ = holders.remove(0).send(Some(json!({"ok": true, "result": {}})));
+        let mut got = None;
+        for _ in 0..100 {
+            if let Ok(r) = reply.try_recv() {
+                got = Some(r);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        let got = got.expect("held copy-read resolves after tab switch");
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["result"]["faces"].as_array().map(Vec::len), Some(6), "must read Tab A's box faces, not Tab B's sphere: {got}");
+        for w in holders {
+            let _ = w.send(Some(json!({"ok": true, "result": {}})));
+        }
+        h.frames(1);
+    }
+
+    #[test]
+    fn model_edges_and_model_faces_copy_reads_reflect_drag_preview() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("component.create", json!({"name": "Slider"})).unwrap();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"})).unwrap();
+        let occ = h.app.session.doc.occurrences[0].clone();
+        let mut moved = occ.transform;
+        moved[3][0] += 25.0;
+        h.app.session.drag_preview = Some(solidcraft_engine::DragPreview {
+            design: std::sync::Arc::clone(&h.app.session.doc),
+            moves: [(occ.id, moved)].into_iter().collect(),
+        });
+        let expected_edges = h.app.run("model.edges", json!({"body": "Body1"})).unwrap();
+        let expected_faces = h.app.run("model.faces", json!({"body": "Body1"})).unwrap();
+        assert!(expected_faces["faces"][0]["centroid"][0].as_f64().unwrap() >= 25.0, "preview shift applied: {expected_faces}");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req_edges, reply_edges) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        let (req_faces, reply_faces) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+        tx.send(req_edges).unwrap();
+        tx.send(req_faces).unwrap();
+        h.frames(1);
+        let mut got_edges = None;
+        let mut got_faces = None;
+        for _ in 0..100 {
+            if got_edges.is_none() {
+                got_edges = reply_edges.try_recv().ok();
+            }
+            if got_faces.is_none() {
+                got_faces = reply_faces.try_recv().ok();
+            }
+            if got_edges.is_some() && got_faces.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        assert_eq!(got_edges.expect("edges")["result"], expected_edges);
+        assert_eq!(got_faces.expect("faces")["result"], expected_faces);
     }
 }
