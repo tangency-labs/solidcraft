@@ -229,6 +229,16 @@ pub(crate) fn start_dimension(app: &mut SolveApp) {
     app.dialog = Some(Dialog::new(DialogKind::ModelGdt(Box::new(tool)), vec![measure]));
 }
 
+/// Annotate on plane `plane`: Annotate mode, entered on it or with it the active plane now, and
+/// the Annotate tab shown.
+pub(crate) fn annotate_on(app: &mut SolveApp, plane: u64) {
+    match app.run("annotation.begin", json!({ "plane": plane })) {
+        Ok(_) if crate::workspace::visible_tabs(app).contains(&"ANNOTATE") => app.ui.tab = "ANNOTATE".into(),
+        Ok(_) => {}
+        Err(why) => app.set_status(why, true),
+    }
+}
+
 /// The datum letters the component's datum features have.
 fn letters(app: &SolveApp) -> Vec<String> {
     app.session.doc.annotations.planes.iter().filter(|p| p.component == COMPONENT).flat_map(|p| p.datums.iter().map(|d| d.letters.clone())).collect()
