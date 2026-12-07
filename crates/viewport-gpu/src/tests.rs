@@ -199,7 +199,7 @@ fn check_empty_tessellation(gpu: &TessGpu, plan: &Plan) {
 #[test]
 fn tessellation_without_vertices_does_not_dispatch() {
     let Some(gpu) = gpu() else { return };
-    let plan = Plan { surfaces: vec![Surface::xy()], faces: vec![FacePlan { surface: Some(0), ..Default::default() }], ..Default::default() };
+    let plan = Plan { surfaces: vec![Surface::xy()], faces: vec![FacePlan { surface: Some(0), ..Default::default() }] };
     check_empty_tessellation(&gpu, &plan);
 }
 
@@ -253,8 +253,7 @@ fn a_regular_boundary_normal_survives_large_inward_spacing() {
 
 #[test]
 fn plan_validation_matches_the_packing_refusals() {
-    let plan =
-        Plan { surfaces: vec![Surface::xy()], faces: vec![FacePlan { face: 7, surface: Some(0), ..Default::default() }], ..Default::default() };
+    let plan = Plan { surfaces: vec![Surface::xy()], faces: vec![FacePlan { face: 7, surface: Some(0), ..Default::default() }] };
     assert!(validate_plan(&plan).is_ok());
     assert!(PackedPlans::of(&[&plan]).is_ok());
     for reason in ["pole", "fixed", "missing surface"] {
