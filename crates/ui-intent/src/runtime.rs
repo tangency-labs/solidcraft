@@ -128,9 +128,28 @@ impl<Cx> Runtime<Cx> {
     pub fn frame(&mut self, cx: &mut Cx, host: &mut dyn Host) -> FrameReport {
         let mut report = FrameReport::default();
         let sink = self.post();
-        self.last_frame = self.describe(cx, |id| self.visible.contains(id), &mut report.invalid);
-        host.present(&self.last_frame, &sink);
+        let frame = self.describe(cx, |id| self.visible.contains(id), &mut report.invalid);
+        host.present(&frame, &sink);
+        let effects = self.dispatch(cx, &frame, &mut report);
+        self.last_frame = frame;
+        if report.handled > 0 {
+            self.last_frame = self.describe(cx, |id| self.visible.contains(id), &mut report.invalid);
+            host.present(&self.last_frame, &sink);
+        }
+        host.apply_effects(&effects);
+        report
+    }
 
+    /// A separately placed surface already painted this snapshot. Dispatch its
+    /// input now and let the next paint refresh it without allocating the band twice.
+    pub fn dispatch_presented(&mut self, cx: &mut Cx, frame: &Frame, host: &mut dyn Host) -> FrameReport {
+        let mut report = FrameReport::default();
+        let effects = self.dispatch(cx, frame, &mut report);
+        host.apply_effects(&effects);
+        report
+    }
+
+    fn dispatch(&mut self, cx: &mut Cx, frame: &Frame, report: &mut FrameReport) -> Vec<(ModuleId, Effect)> {
         let mut effects = Vec::new();
         let mut batch = self.queue.drain().into_iter().peekable();
         let mut targets = BTreeMap::new();
@@ -150,8 +169,12 @@ impl<Cx> Runtime<Cx> {
             let fetched = self.fetched.get_mut().get(id).is_some_and(|(epoch, ids)| epoch == &intent.instance && ids.contains(&intent.node));
             if !fetched {
                 let nodes = targets.entry(id.clone()).or_insert_with(|| {
-                    if report.handled == 0 && self.visible.contains(id) {
-                        self.last_frame.modules.iter().find(|m| &m.module == id).map(|m| node_ids(&m.root))
+                    if report.handled == 0 && report.invalid.iter().any(|(invalid, _)| invalid == id) {
+                        None
+                    } else if report.handled == 0
+                        && let Some(m) = frame.modules.iter().find(|m| &m.module == id && m.instance == intent.instance)
+                    {
+                        Some(node_ids(&m.root))
                     } else {
                         let root = module.describe(cx);
                         (&root.id == id.as_node_id() && validate_tree(&root, Some(id)).is_ok()).then(|| node_ids(&root))
@@ -194,12 +217,7 @@ impl<Cx> Runtime<Cx> {
             report.outcomes.insert(post.sequence, IntentOutcome::Handled(outcome.effects));
         }
 
-        if report.handled > 0 {
-            self.last_frame = self.describe(cx, |id| self.visible.contains(id), &mut report.invalid);
-            host.present(&self.last_frame, &sink);
-        }
-        host.apply_effects(&effects);
-        report
+        effects
     }
 }
 

@@ -9,6 +9,7 @@ use crate::ui_kit::{PresentationState, present::status_line};
 pub(crate) use agent::Describe;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 #[derive(Default)]
@@ -22,6 +23,25 @@ pub(super) struct DesktopState {
     waiting: Option<(egui::Context, bool)>,
     /// The instance each module last described, which a focus request belongs to.
     instances: BTreeMap<ModuleId, InstanceEpoch>,
+    catalog: Option<CatalogPaint>,
+    catalog_menu: Option<(crate::ui_intent::NodeId, Vec<crate::ui_intent::Node>)>,
+    catalog_opener: Option<(crate::ui_intent::NodeId, egui::Rect)>,
+}
+
+struct CatalogPaint {
+    viewport: egui::ViewportId,
+    frame: u64,
+    document: u64,
+    description: Arc<Frame>,
+}
+
+impl DesktopState {
+    fn catalog_for(&self, ctx: &egui::Context, document: u64) -> Option<&Arc<Frame>> {
+        self.catalog
+            .as_ref()
+            .filter(|p| p.viewport == ctx.viewport_id() && p.frame == ctx.cumulative_frame_nr() && p.document == document)
+            .map(|p| &p.description)
+    }
 }
 
 struct DesktopHost<'a> {
@@ -73,6 +93,16 @@ impl Host for DesktopHost<'_> {
     }
 
     fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
+        for (module, effect) in effects {
+            if module.as_str() == "catalog"
+                && let Effect::OpenMenu { target, context } = effect
+                && let Some(children) = context.get("children")
+                && let Ok(choices) = serde::Deserialize::deserialize(children)
+            {
+                self.state.catalog_menu = Some((target.clone(), choices));
+                self.ctx.request_repaint();
+            }
+        }
         let effects: Vec<_> =
             effects.iter().filter_map(|(module, effect)| Some((self.state.instances.get(module)?.clone(), effect.clone()))).collect();
         self.state.presentation.apply_effects(self.ctx, &effects);
@@ -80,6 +110,49 @@ impl Host for DesktopHost<'_> {
 }
 
 impl SolveApp {
+    /// The ribbon lives in several hosts (including an animated overlay). All
+    /// presentations in this frame borrow the same validated module description.
+    pub(crate) fn ribbon_catalog(&mut self, ctx: &egui::Context) -> Arc<Frame> {
+        if let Some(catalog) = self.module_presentation.catalog_for(ctx, self.session.uid) {
+            return catalog.clone();
+        }
+        let catalog = Arc::new(self.ui_runtime.describe_matching(self, |id| id.as_str() == "catalog"));
+        self.module_presentation.catalog = Some(CatalogPaint {
+            viewport: ctx.viewport_id(),
+            frame: ctx.cumulative_frame_nr(),
+            document: self.session.uid,
+            description: catalog.clone(),
+        });
+        catalog
+    }
+
+    pub(crate) fn activate_ribbon_node(&mut self, ctx: &egui::Context, node: &crate::ui_intent::NodeId, rect: Option<egui::Rect>) {
+        use crate::ui_intent::{Act, Intent, Phase};
+        let catalog = self.ribbon_catalog(ctx);
+        let Some(module) = catalog.modules.first() else { return };
+        let intent = Intent { node: node.clone(), instance: module.instance.clone(), act: Act::Activate, phase: Phase::Commit };
+        if let Err(error) = self.ui_runtime.post().post(intent) {
+            log::warn!("Ribbon input for {node}: {error}");
+            return;
+        }
+        let mut rt = std::mem::take(&mut self.ui_runtime);
+        let mut host = DesktopHost { ui: None, ctx, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
+        self.module_presentation.catalog_opener = rect.map(|r| (node.clone(), r));
+        let mut report = rt.dispatch_presented(self, &catalog, &mut host);
+        self.ui_runtime = rt;
+        self.module_presentation = host.state;
+        self.module_presentation.agent.applied(self.module_presentation.frame, &mut report);
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn take_ribbon_menu(&mut self, target: &crate::ui_intent::NodeId) -> Option<Vec<crate::ui_intent::Node>> {
+        self.module_presentation.catalog_menu.take_if(|(id, _)| id == target).map(|(_, choices)| choices)
+    }
+
+    pub(crate) fn ribbon_opener(&self, node: &crate::ui_intent::NodeId) -> Option<egui::Rect> {
+        self.module_presentation.catalog_opener.as_ref().filter(|(id, _)| id == node).map(|(_, rect)| *rect)
+    }
+
     pub(crate) fn describe_modules(&self, ctx: &egui::Context, query: Describe) -> Result<Value, String> {
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         let state = &self.module_presentation;
@@ -91,13 +164,19 @@ impl SolveApp {
         // A preference can hide a module before the next paint: the cached tree is
         // only reported as visible while the app still wants it shown.
         let shown = |id: &ModuleId| painted && self.ui_runtime.visible.contains(id) && self.module_wanted(std::borrow::Borrow::<str>::borrow(id));
+        // The toolbar still owns its surface. Keep the control channel's visibility
+        // contract for separately placed content, reusing a snapshot from this paint.
+        let catalog = state
+            .catalog_for(ctx, self.session.uid)
+            .and_then(|frame| frame.modules.first())
+            .filter(|m| (query.all || query.module.is_some()) && selected(&m.module));
         let hidden = if query.all || query.module.is_some() {
-            self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id))
+            self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id) && catalog.is_none_or(|m| m.module != *id))
         } else {
             Frame::default()
         };
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| shown(&m.module) && selected(&m.module)).map(|m| (m, true));
-        let modules = visible.chain(hidden.modules.iter().map(|m| (m, false)));
+        let modules = visible.chain(catalog.into_iter().chain(&hidden.modules).map(|m| (m, false)));
         agent::AgentView::describe(state.frame, modules)
     }
 

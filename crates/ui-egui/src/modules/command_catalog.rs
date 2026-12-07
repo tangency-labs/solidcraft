@@ -48,7 +48,7 @@ fn catalog_label(source: &str, resolved: &str) -> Option<Text> {
         ids
     });
     let locale = solidcraft_ui_text::locale();
-    if solidcraft_ui_text::Msg::of(source).is_some() && std::ptr::eq(locale.text(source), resolved) {
+    if solidcraft_ui_text::Msg::of(source).is_some() && locale.text(source) == resolved {
         return Some(msg(source));
     }
     let candidates = IDS.get(source).into_iter().flatten().rev();
@@ -59,15 +59,16 @@ fn catalog_label(source: &str, resolved: &str) -> Option<Text> {
         .map(|id| msg(id))
 }
 
-/// Source labels without an English entry are themselves the final lookup key in Locale::label.
+/// A computed caption may have no message ID (for example after word-casing a translation).
+/// Preserve the displayed text when no catalog entry produces it.
 fn label(source: &str, resolved: &str) -> Text {
-    catalog_label(source, resolved).unwrap_or_else(|| msg(source))
+    catalog_label(source, resolved).unwrap_or_else(|| Text::User(resolved.into()))
 }
 
 fn heading(app: &SolveApp, name: &str) -> Text {
     let raw = workspace::tab_label(name);
-    let cased = workspace::word_cased(raw);
-    catalog_label(&cased, &toolbar::ribbon_label(app, name)).or_else(|| catalog_label(raw, app.tr_label(raw))).unwrap_or_else(|| msg(&cased))
+    let caption = toolbar::ribbon_label(app, name);
+    catalog_label(&workspace::word_cased(raw), &caption).unwrap_or_else(|| label(raw, &caption))
 }
 
 fn group(id: NodeId, purpose: GroupPurpose, label: Option<Text>, children: Vec<Node>) -> Node {
@@ -106,7 +107,7 @@ impl<'a> Section<'a> {
             Availability::Enabled
         } else {
             let why = toolbar::ribbon_disabled_reason(self.app, command, info.disabled_reason.as_deref()).unwrap_or_default();
-            Availability::Disabled(catalog_label(why, self.app.tr_label(why)).unwrap_or_else(|| Text::User(why.into())))
+            Availability::Disabled(label(why, self.app.tr_label(why)))
         };
         let priority = if place == RibbonPlace::Menu { Priority::Overflow } else { Priority::Essential };
         let id = self.id.child(&key)?;
@@ -123,8 +124,14 @@ impl<'a> Section<'a> {
                 checked: command_state(&self.app.session, self.overlay, command.id).checked,
                 pressed: ribbon_pressed(&self.app.session, self.overlay, command.id, self.app.preferences.viewport_section_status),
                 busy: false,
-                help: None,
-                shortcut: crate::keymap::display_starting(self.app, command.id),
+                // The compact button face can omit part of the command name. Its
+                // tooltip and accessible name still identify the complete command.
+                help: (source != info.label).then(|| label(info.label, self.app.tr_command(command.id, info.label))),
+                shortcut: if place == RibbonPlace::Menu {
+                    crate::keymap::display_starting(self.app, command.id)
+                } else {
+                    crate::keymap::display_for(self.app, command.id)
+                },
             }),
             hints: Hints { priority: Some(priority), ..Hints::default() },
         })
@@ -141,12 +148,11 @@ impl<'a> Section<'a> {
         Ok(())
     }
 
-    fn split(&mut self, key: &str, title: &str, children: Vec<Node>, primary: bool) -> Result<(), IdError> {
+    fn split(&mut self, key: &str, name: Text, children: Vec<Node>, primary: bool) -> Result<(), IdError> {
         let Some(first) = children.first() else { return Ok(()) };
         let default = first.id.clone();
         let target = self.id.child(key)?;
         let mut children = children;
-        let name = label(title, self.app.tr_label(title));
         let priority = if primary { Priority::Essential } else { Priority::Overflow };
         let dropdown = target.child("dropdown")?;
         if self.target == Some(&dropdown) {
@@ -198,7 +204,8 @@ impl<'a> Section<'a> {
                 for variant in family.commands.iter().filter_map(|id| solidcraft_engine::find_command(id)) {
                     choices.push(self.command(variant, RibbonPlace::Menu, Some(&owner))?);
                 }
-                self.split(&owner, workspace::ribbon_family_label(family), choices, true)?;
+                let title = workspace::ribbon_family_label(family);
+                self.split(&owner, label(title, self.app.tr_label(title)), choices, true)?;
             } else {
                 buttons.push(self.command(selected, RibbonPlace::Button, None)?);
             }
@@ -206,31 +213,50 @@ impl<'a> Section<'a> {
         self.flush("buttons", plain.clone(), None, &mut buttons)?;
         self.set("gallery", ActionSetPurpose::Gallery, None, gallery)?;
 
-        let mut overflow = Vec::new();
-        let mut title = None;
         let menu = toolbar::panel_menu_commands(self.app, &commands, &shown, &visible, false);
-        for part in toolbar::menu_parts(self.app, tab, panel, &menu) {
+        self.menu(tab, panel, &menu, &plain)?;
+        // A narrow host can move any pin (including pins from another section)
+        // into a menu. Those placements use menu labels and remember variants.
+        let all = toolbar::menu_commands(&commands, &shown);
+        if !menu.iter().map(|c| c.id).eq(all.iter().map(|c| c.id)) {
+            let mut expanded = Section::new(self.id.child("overflow")?, self.app, self.overlay, self.target);
+            expanded.menu(tab, panel, &all, &plain)?;
+            self.activation = self.activation.or(expanded.activation);
+            self.sets.push(Node {
+                id: expanded.id,
+                kind: NodeKind::Menu { label: heading(self.app, panel), icon: None, children: expanded.sets },
+                hints: Hints::default(),
+            });
+        }
+        let name = if exit { msg("ui.ribbon_exit") } else { heading(self.app, panel) };
+        Ok((group(self.id, GroupPurpose::Section, Some(name), self.sets), self.activation))
+    }
+
+    fn menu(&mut self, tab: &str, panel: &str, commands: &[&'static CommandSpec], plain: &ActionSetPurpose) -> Result<(), IdError> {
+        let mut overflow = Vec::new();
+        for part in toolbar::menu_parts(self.app, tab, panel, commands) {
             match part {
                 MenuPart::Command(c) => overflow.push(self.command(c, RibbonPlace::Menu, Some("menu"))?),
                 MenuPart::Heading(_) | MenuPart::Separator => {
-                    self.flush("menu", plain.clone(), title.take(), &mut overflow)?;
-                    if let MenuPart::Heading(name) = part {
-                        title = Some(label(name, self.app.tr_label(name)));
-                    }
+                    self.flush("menu", plain.clone(), None, &mut overflow)?;
+                    let kind = if let MenuPart::Heading(name) = part {
+                        NodeKind::Text { role: TextRole::Heading, text: label(name, toolbar::group_heading_text(name)) }
+                    } else {
+                        NodeKind::Separator
+                    };
+                    self.sets.push(Node { id: self.id.child(&format!("menu-group:{}", self.sets.len()))?, kind, hints: Hints::default() });
                 }
-                MenuPart::Family { key, label, variants, .. } => {
+                MenuPart::Family { key, label: title, variants, .. } => {
                     if !variants.is_empty() {
-                        self.flush("menu", plain.clone(), title.take(), &mut overflow)?;
+                        self.flush("menu", plain.clone(), None, &mut overflow)?;
                         let owner = format!("menu-split:{}", segment(key));
                         let choices = variants.into_iter().map(|c| self.command(c, RibbonPlace::Menu, Some(&owner))).collect::<Result<_, _>>()?;
-                        self.split(&owner, label, choices, false)?;
+                        self.split(&owner, label(title, toolbar::group_heading_text(title)), choices, false)?;
                     }
                 }
             }
         }
-        self.flush("menu", plain.clone(), title.take(), &mut overflow)?;
-        let name = if exit { msg("ui.ribbon_exit") } else { heading(self.app, panel) };
-        Ok((group(self.id, GroupPurpose::Section, Some(name), self.sets), self.activation))
+        self.flush("menu", plain.clone(), None, &mut overflow)
     }
 }
 
@@ -348,10 +374,106 @@ impl Module<SolveApp> for CommandCatalog {
         let overlay = toolbar::state_overlay(app);
         let section = Section::new(id, app, &overlay, Some(&intent.node));
         match section.build(tab, list) {
-            Ok((_, Some(Activation::Command(id, place)))) => place.activate(app, id),
+            Ok((_, Some(Activation::Command(id, place)))) => place.activate(app, id, &intent.node),
             Ok((_, Some(Activation::Menu(effect)))) => return Outcome { effects: vec![effect], ..Outcome::default() },
             _ => {}
         }
         Outcome::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::Harness;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct Observed {
+        descriptions: Cell<usize>,
+        intents: RefCell<Vec<Intent>>,
+    }
+
+    struct Probe(CommandCatalog, Rc<Observed>);
+
+    impl Module<SolveApp> for Probe {
+        fn id(&self) -> &ModuleId {
+            self.0.id()
+        }
+        fn role(&self) -> Role {
+            self.0.role()
+        }
+        fn instance(&self) -> InstanceEpoch {
+            self.0.instance()
+        }
+        fn describe(&self, app: &SolveApp) -> Node {
+            self.1.descriptions.set(self.1.descriptions.get() + 1);
+            self.0.describe(app)
+        }
+        fn handle(&mut self, app: &mut SolveApp, intent: Intent) -> Outcome {
+            self.1.intents.borrow_mut().push(intent.clone());
+            self.0.handle(app, intent)
+        }
+    }
+
+    fn observed() -> (Harness, Rc<Observed>) {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let observed = Rc::new(Observed::default());
+        h.app.ui_runtime.register(Box::new(Probe(CommandCatalog::new().unwrap(), observed.clone())));
+        (h, observed)
+    }
+
+    #[test]
+    fn desktop_ribbon_describes_catalog_once_per_frame_including_activation() {
+        let (mut h, observed) = observed();
+        h.frames(3);
+        assert_eq!(observed.descriptions.get(), 3);
+        let before = h.ctx.cumulative_frame_nr();
+        h.step(&serde_json::json!({"click":{"handle":"button:solid.extrude"}})).unwrap();
+        assert_eq!(observed.descriptions.get() - 3, (h.ctx.cumulative_frame_nr() - before) as usize);
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("solid.extrude"));
+        let intent = &observed.intents.borrow()[0];
+        assert_eq!(intent.node.as_str(), "catalog/model/create/solid.extrude");
+        assert_eq!((&intent.act, intent.phase), (&Act::Activate, Phase::Commit));
+        assert_eq!(observed.intents.borrow().len(), 1);
+    }
+
+    #[test]
+    fn desktop_ribbon_split_opens_variant_menu_through_catalog() {
+        let (mut h, observed) = observed();
+        h.app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"click":{"handle":"family:Rectangle"}})).unwrap();
+        assert_eq!(observed.intents.borrow().len(), 1);
+        let arrow = &observed.intents.borrow()[0];
+        assert_eq!(arrow.node.as_str(), "catalog/sketch/create/split:sketch.rectangle.two_point/dropdown");
+        assert_eq!((&arrow.act, arrow.phase), (&Act::Activate, Phase::Commit));
+        assert!(crate::scenario::rect_of("menu:sketch.rectangle.center").is_some());
+    }
+
+    #[test]
+    fn disabled_render_ribbon_button_posts_no_catalog_intent() {
+        let (mut h, observed) = observed();
+        workspace::enter(&mut h.app, "render").unwrap();
+        assert!(crate::render_workspace::job_ready(&h.app, "render.cancel").is_err());
+        h.frames(3);
+        let render = crate::scenario::rect_of("render:stage:render.start").unwrap();
+        let cancel = crate::scenario::rect_of("render:stage:render.cancel").unwrap();
+        assert!(render.right() <= cancel.left());
+        // Sequence numbers also catch a post to an invalid ID that never
+        // reaches the catalog's handle method.
+        let sink = h.app.ui_runtime.post();
+        let marker = Intent {
+            node: NodeId::new("status/units").unwrap(),
+            instance: InstanceEpoch { module: "status".into(), instance: 0 },
+            act: Act::Activate,
+            phase: Phase::Cancel,
+        };
+        let before = sink.post_tracked(marker.clone()).unwrap();
+        h.step(&serde_json::json!({"click":{"handle":"render:stage:render.cancel"}})).unwrap();
+        assert_eq!(sink.post_tracked(marker).unwrap(), before + 1);
+        assert!(observed.intents.borrow().is_empty());
     }
 }
