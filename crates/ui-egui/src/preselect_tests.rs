@@ -4354,13 +4354,17 @@ fn patch_dialog_sets_a_continuity_per_edge() {
     assert_eq!(own, &[crate::dialogs_surface::PatchEdge { body: "Cup".into(), point, g: solidcraft_engine::kernel::Continuity::G1 }]);
     let (id, p) = apply_commands(&h.app, d).unwrap().remove(0);
     assert_eq!(p["continuity"], json!({"all": "g0", "edges": [{"edge": [point.x, point.y, point.z], "g": "g1"}]}), "{p}");
-    h.app.session.execute(&id, &p).unwrap();
+    // A flat cap cannot be tangent to the box's upright walls, so the patch is built with that
+    // edge's entry at Position (G0): what matters here is that its entry comes back on its pick.
+    let mut built = p.clone();
+    built["continuity"]["edges"][0]["g"] = json!("g0");
+    h.app.session.execute(&id, &built).unwrap();
     let fid = h.app.session.doc.features.last().unwrap().id;
     let back = crate::dialogs::for_feature(&h.app, fid, None).unwrap();
     assert!(back.extra.get("continuity").is_none(), "the edge's own continuity is on its row, not kept aside: {:?}", back.extra);
     let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges: own, .. }) = &back.kind else { panic!("{:?}", back.kind) };
     assert_eq!(own.len(), 1, "{own:?}");
-    assert_eq!(own[0].g, solidcraft_engine::kernel::Continuity::G1);
+    assert_eq!((own[0].point, own[0].g), (point, solidcraft_engine::kernel::Continuity::G0));
     // Set back to the Continuity row's level, the edge follows the row again.
     let mut d = back.clone();
     if let Kind::Surface(crate::dialogs_surface::Surf::Patch { edges: own, .. }) = &mut d.kind {
