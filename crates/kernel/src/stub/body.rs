@@ -177,6 +177,14 @@ impl Body {
         refused("the faces within reach of a point")
     }
 
+    /// The surface and trims of face `face`, read once for `measure`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn with_trimmed_face<R>(&self, _face: usize, _measure: impl FnOnce(&mut dyn solidcraft_kernel_api::TrimmedFace) -> R) -> Result<Option<R>> {
+        refused("a face's surface and trims")
+    }
+
     /// The area of face `face_index`.
     ///
     /// # Errors
