@@ -495,10 +495,26 @@ fn bare_room(
     open: &[FaceId],
     wall: f64,
 ) -> solidcore::Result<Result<()>> {
-    Ok(room(k, b, open, wall)?.map_err(|e| match e {
+    Ok(bare(room(k, b, open, wall)?))
+}
+
+/// [`bare_room`] of a body proved a valid solid facing out just before, unchanged since
+/// ([`room_of_proved`]).
+fn bare_room_of_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> solidcore::Result<Result<()>> {
+    Ok(bare(room_of_proved(k, b, open, wall)?))
+}
+
+/// A room refusal as the bare [`Error::NoRoom`].
+fn bare(room: Result<()>) -> Result<()> {
+    room.map_err(|e| match e {
         Error::WallLeavesNoRoom { .. } => Error::NoRoom,
         e => e,
-    }))
+    })
 }
 
 /// [`room`] for a body the caller has just proved a valid solid facing out (an [`Expect`]
@@ -680,7 +696,8 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
                 reason = "the asked distance's size: a sign, not geometry"
             )]
             let inward = -distance;
-            if let Err(e) = bare_room(k, b, &others, inward)? {
+            // (the expect above proved the body, or read its proof: not proved again)
+            if let Err(e) = bare_room_of_proved(k, b, &others, inward)? {
                 return Ok(Err(e));
             }
         }
