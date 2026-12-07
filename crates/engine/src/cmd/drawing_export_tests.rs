@@ -2522,7 +2522,12 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
                 }
                 rest = left;
             }
-            for word in rest.split_whitespace().filter(|word| !symbol(word)) {
+            // The Language cell's code, clipped by the fit rule where its cell is too narrow for it (the
+            // pseudo-language's long one on the A2 assembly template).
+            let clipped = |word: &str| {
+                word.strip_suffix(crate::title_block_text::ELLIPSIS).is_some_and(|kept| !kept.is_empty() && LANGUAGE_CELL.starts_with(kept))
+            };
+            for word in rest.split_whitespace().filter(|word| !symbol(word) && !clipped(word)) {
                 stray.entry(format!("{}: {word}", group.kind.layer())).or_insert_with(|| at.to_string());
             }
         }
