@@ -126,7 +126,8 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
             match w.status {
                 WeldStatus::Built => {}
                 WeldStatus::NoLongerFits { why, size, fits } => {
-                    (entry.status, entry.why, entry.size, entry.fits_mm) = (WeldStatusKind::NoLongerFits, Some(why), Some(size.to_owned()), Some(fits));
+                    (entry.status, entry.why, entry.size, entry.fits_mm) =
+                        (WeldStatusKind::NoLongerFits, Some(why), Some(size.to_owned()), Some(fits));
                 }
                 WeldStatus::Lost(why) => (entry.status, entry.why) = (WeldStatusKind::Lost, Some(why)),
                 WeldStatus::Ambiguous { why, part, faces } => {
