@@ -662,7 +662,7 @@ fn exact_rib_outline(
         Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: a + d, apex: apex + d, b: b + d, w },
         Seg2::Bezier { n: degree, mut p } => {
             for q in p.iter_mut().take(usize::from(degree) + 1) {
-                *q = *q + d;
+                *q += d;
             }
             Seg2::Bezier { n: degree, p }
         }
