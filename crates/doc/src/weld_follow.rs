@@ -84,8 +84,11 @@ fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Optio
         Err((status, pick)) => return (FollowedWeld { settings: settings.clone(), status, built: None }, Some(pick)),
     };
     let named: Vec<_> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    // a start its intermittent lengths chose afresh is saved with the picks (T345)
-    let followed = match build_saving_start(&mut now, &named) {
+    // a start its intermittent lengths chose afresh is saved with the picks (T345), named against
+    // the parts as they are now, so it follows them when they next move
+    let result = build_saving_start(&mut now, &named);
+    name_new_picks(&mut now, parts);
+    let followed = match result {
         Ok(built) => FollowedWeld { settings: now, status: WeldStatus::Built, built: Some(built) },
         Err(refusal) => {
             let status = match size_that_fits(&refusal) {
@@ -204,6 +207,22 @@ fn follow_picks_from(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<We
         }
     }
     Ok(now)
+}
+
+/// The picks of `settings` the builder added without a name (a start its intermittent lengths
+/// chose afresh, T345) named from `parts` as they are now, as [`follow_pick`] names a pick saved
+/// before names. A pick it cannot name stays as the builder saved it.
+fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
+    let seam = settings.weld_type == "seam";
+    for (kind, picks) in &mut settings.picks {
+        let places = kind == "point" || (seam && kind == "line");
+        for pick in picks.iter_mut().filter(|p| p.name.is_none()) {
+            let mut named = pick.clone();
+            if follow_pick(&mut named, places, parts).is_ok() {
+                *pick = named;
+            }
+        }
+    }
 }
 
 /// One pick found again (see [`follow_picks`]). A place (`place`: a spot's, a seam corner's) kept

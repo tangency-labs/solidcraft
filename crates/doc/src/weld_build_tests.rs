@@ -521,6 +521,48 @@ fn an_intermittent_fillet_along_two_edges_is_refused_for_now() {
     assert!(matches!(got, Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::RowOnSeveralEdges { edges: 2 }))), "{got:?}");
 }
 
+/// The settings of a fillet with legs of 5 between the left face of `web` (x = -4) and the top of
+/// `base` (z = 8), picked at y = `y`, with `spans`.
+fn web_and_base_at(web: &Body, base: &Body, y: f64, spans: WeldSpans) -> WeldSettings {
+    let (w, b) = ([-4.0, y, 20.0], [-15.0, y, 8.0]);
+    let line = vec![face("web", face_at(web, [1.0, 0.0, 0.0], w), w), face("base", face_at(base, UP, b), b)];
+    saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        (s.face, s.size_by_leg, s.spans) = ("flat".into(), true, Some(spans));
+    })
+}
+
+/// T345 (#27563 review): a web longer than the base under it (y from -100 to 40 on a base from 0
+/// to 40) lays its lengths along the joint the parts meet along, 40 long, not along the web's
+/// whole foot: 2 lengths of 10 at a pitch of 25 are 20 of its triangle of 12.5 (legs 5).
+#[test]
+fn an_intermittent_fillet_on_a_web_longer_than_its_base_lies_along_the_joint() {
+    let (web, base) = (block([-4.0, -100.0, 8.0], [4.0, 40.0, 40.0]), block([-30.0, 0.0, 0.0], [30.0, 40.0, 8.0]));
+    let s = web_and_base_at(&web, &base, 20.0, WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 });
+    let built = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    let volume: f64 = built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    assert!((volume - 12.5 * 20.0).abs() < 1e-6, "{volume}");
+    let reach = built
+        .bodies
+        .iter()
+        .map(|b| b.exact_bounds().unwrap())
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], b| [lo.min(b.min.y), hi.max(b.max.y)]);
+    assert!(reach[0] >= -1e-6 && reach[1] <= 40.0 + 1e-6, "on the base: {reach:?}");
+}
+
+/// T345 (#27563 review): a web standing over an opening in its base (y from 65 to 85 under a foot
+/// from 0 to 100) meets it along two stretches; intermittent lengths there are refused for now,
+/// not laid out on both by the first stretch's length.
+#[test]
+fn an_intermittent_fillet_over_an_opening_in_its_base_is_refused_for_now() {
+    let web = block([-4.0, 0.0, 8.0], [4.0, 100.0, 40.0]);
+    let base = solidcraft_kernel::boolean(&block([-30.0, 0.0, 0.0], [30.0, 100.0, 8.0]), &block([-10.0, 65.0, -1.0], [10.0, 85.0, 9.0]), BoolOp::Cut)
+        .unwrap()
+        .unwrap();
+    let s = web_and_base_at(&web, &base, 30.0, WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 });
+    let got = build_weld(&s, &[("web", &web), ("base", &base)]).map(|_| ());
+    assert!(matches!(got, Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::RowOnSeveralJoints { joints: 2 }))), "{got:?}");
+}
+
 /// T345: a weld type that builds no intermittent lengths yet builds whole from a record that saves
 /// them, with a notice: a butt weld (built apart) and surfacing (built by the shared path).
 #[test]

@@ -180,6 +180,13 @@ pub enum FilletRefusal {
     /// weld runs along `edges`.
     #[error("intermittent lengths are built on a weld along one edge for now; this weld runs along {edges} edges: weld each edge on its own")]
     RowOnSeveralEdges { edges: usize },
+    /// Intermittent lengths ([`Row`]) are built on two parts' faces that meet along one joint for
+    /// now (T345); these meet along `joints` (an opening in one part under the other, or several
+    /// edges).
+    #[error(
+        "intermittent lengths are built where two faces meet along one stretch for now; these faces meet along {joints} stretches: weld each stretch on its own"
+    )]
+    RowOnSeveralJoints { joints: usize },
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),
     #[error(transparent)]
@@ -360,29 +367,6 @@ fn edge_length(part: &Body, edge: usize) -> Result<f64> {
         .ok()
         .filter(|l| positive(*l))
         .ok_or(FilletRefusal::Invalid("the joint's edge has no length to lay intermittent lengths along"))
-}
-
-/// The record edges along which the faces of `meet` meet: each edge of one face whose middle (on
-/// its exact curve, [`solidcraft_kernel::edge_middle`]) lies on the other face, as `(part's place
-/// in parts, edge)`.
-fn meet_edges(parts: &[&Body], meet: &Meet, reach: f64) -> Result<Vec<(usize, usize)>> {
-    let mut found = Vec::new();
-    for (side, other) in [(0, 1), (1, 0)] {
-        let (Some(&part), Some(&on)) = (parts.get(meet.parts[side]), parts.get(meet.parts[other])) else {
-            return Ok(Vec::new());
-        };
-        let (face, on_face) = (meet.faces[side] as u32, meet.faces[other]);
-        for (edge, (faces, _)) in part.edge_faces_and_points().into_iter().enumerate() {
-            if !faces.contains(&face) {
-                continue;
-            }
-            let Some(p) = solidcraft_kernel::edge_middle(part, edge)? else { continue };
-            if on.point_lies_on_face(on_face, p, reach)?.is_some() {
-                found.push((meet.parts[side], edge));
-            }
-        }
-    }
-    Ok(found)
 }
 
 /// The two ends of record edge `edge` of `part` on its exact curve, start first.
@@ -573,12 +557,11 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     // each joint, its pick, and the faces' angle where the pick's resolution read it
     let mut placed: Vec<(Placed, usize, Option<f64>)> = Vec::new();
     let mut notices = Vec::new();
-    // the ends a part cuts on each meet's joints, told where the bead reaches them; the length of
-    // the last meet's joint cut short, which its spans are fractions of
+    // the ends a part cuts on each meet's joints, told where the bead reaches them
     let mut cut_ends: Vec<([bool; 2], FilletNotice)> = Vec::new();
-    let mut cut_length = None;
-    // the last meet's joint's ends, which its spans count from
-    let mut meet_ends = None;
+    // the last meet's first joint as the kernel reads it (its count of joints, its length and
+    // its ends), which a row's spans are laid along
+    let mut meet_joint = None;
     for (i, pick) in weld.picks.iter().enumerate() {
         let joint = i + 1;
         match *pick {
@@ -632,8 +615,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                 for cut in &read.cut_short {
                     cut_ends.push((cut.ends, FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length }));
                 }
-                cut_length = read.cut_short.first().map(|cut| cut.length);
-                meet_ends = Some(read.ends.map(Vec3::from));
+                meet_joint = Some((read.joints, read.length, read.ends.map(Vec3::from)));
                 placed.push((Placed::Meet(meet), joint, Some(read.angle)));
             }
         }
@@ -660,17 +642,14 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
             let no_ends = FilletRefusal::Invalid("the joint has no ends to start intermittent lengths from");
             let (length, ends) = match only {
                 Placed::Run { part, run } => (edge_length(parts[*part], run.edge)?, edge_ends(parts[*part], run.edge).ok_or(no_ends)?),
-                Placed::Meet(meet) => {
-                    let edges = meet_edges(&parts, meet, reach)?;
-                    let [(part, edge)] = edges[..] else {
-                        return Err(FilletRefusal::RowOnSeveralEdges { edges: edges.len() });
-                    };
-                    let length = match cut_length {
-                        Some(length) => length,
-                        None => edge_length(parts[part], edge)?,
-                    };
-                    (length, meet_ends.ok_or(no_ends)?)
-                }
+                // the joint the kernel found, its length where a part ends first only the stretch
+                // the faces meet along; faces meeting along several stretches or edges are refused,
+                // not laid out by one stretch's length
+                Placed::Meet(_) => match meet_joint {
+                    Some((1, length, ends)) => (length, ends),
+                    Some((joints, ..)) => return Err(FilletRefusal::RowOnSeveralJoints { joints }),
+                    None => return Err(no_ends),
+                },
                 _ => return Err(FilletRefusal::Invalid("intermittent lengths on a joint of this kind")),
             };
             let spans = row_spans(row, length, *joint, &mut notices)?;
