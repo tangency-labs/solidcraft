@@ -175,7 +175,6 @@ const ANSWERING: &[&str] = &[
     "fillet",
     "chamfer",
     "blend",
-    "tangent_chain_with",
     "blend_dropping",
     "blend_dropping_turns",
     "blend_dropping_turns_edges",
@@ -339,8 +338,6 @@ fn every_entry_point_answers() {
     says("fillet", a.fillet(&edge, 0.1, 1.0));
     says("chamfer", a.chamfer(&edge, 0.1, 1.0));
     says("blend", a.blend(Blend::Round, &edge, &[1.0], 0.1));
-    let angles = solidcore_ops::ChainAngles { join: 2f64.to_radians(), smooth: 0.5f64.to_radians(), stop_where_creases_close: true };
-    says("tangent_chain_with", a.tangent_chain_with(&[0], &[], angles));
     says("blend_dropping", a.blend_dropping(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
     says(
         "blend_dropping_turns",

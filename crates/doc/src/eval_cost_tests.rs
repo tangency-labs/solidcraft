@@ -3335,6 +3335,48 @@ fn a_hole_at_sketch_points_reads_the_bodies_of_other_parts_about_its_axes() {
     assert_eq!(read_names(&model, &doc), ["Plate", "Block"], "the other part's block on an axis is read");
 }
 
+/// A blind hole at points of a sketch inside a body starts at the sketch's plane when the plane is
+/// a derived one, and at the body's surface when the plane is given outright
+/// ([`super::hole_from_inside`]). The sketch's key holds its solved plane and geometry, not which
+/// kind of plane it lies on: the hole's own key says so ([`super::hole_start_digest`]), and a
+/// sketch set on another kind of plane in the same place drills the hole again, whether the hole
+/// knows what it reads or not.
+#[test]
+fn a_hole_at_sketch_points_is_drilled_again_when_its_sketch_takes_another_kind_of_plane() {
+    // Naming the body it cuts (it knows what it reads), and cutting every body (it does not).
+    for cut in ["Plate", "*"] {
+        let mut doc = Document::new("Hole start");
+        block(&mut doc, "Plate", Vec3::new(-20.0, -20.0, 0.0), [40.0, 40.0, 10.0]);
+        let mut sk = Sketch::new();
+        let point = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+        let ids = vec![sk.points[point].id.clone()];
+        let inside = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "6 mm".into() };
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: inside, sketch: sk }, Some("Points")).unwrap();
+        let hole_kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "hole", "position": [0, 0, 0], "direction": [0, 0, -1], "diameter": "5", "depth": "2",
+            "points": {"sketch": sketch, "ids": ids},
+        }))
+        .unwrap();
+        let hole = doc.add_feature(hole_kind, Some("Hole")).unwrap();
+        doc.feature_mut(hole).unwrap().participants = vec![cut.into()];
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{cut}: {:?}", model.results);
+        let reads = doc.feature(hole).unwrap().reads(&doc, &BTreeMap::new(), &model.state_before(hole));
+        assert_eq!(reads.is_some(), cut == "Plate", "{cut}: whether the hole knows what it reads");
+        let key = model.state().sketch_keys.get(&sketch).copied();
+
+        // The same plane, given outright: the sketch solves as it did, and the hole starts elsewhere.
+        let solved = model.state().sketch(sketch).unwrap().plane;
+        if let FeatureKind::Sketch { plane, .. } = &mut doc.feature_mut(sketch).unwrap().kind {
+            *plane = PlaneRef::Custom { plane: solved };
+        }
+        model.evaluate(&doc);
+        assert_eq!(model.state().sketch_keys.get(&sketch).copied(), key, "{cut}: the sketch's key does not tell the two planes apart");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "{cut}");
+    }
+}
+
 /// A cylinder body named `name` standing on `base` along Z.
 fn shaft(doc: &mut Document, name: &str, base: Vec3, radius: f64, height: f64) {
     let id = doc
@@ -9885,6 +9927,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                 symmetric: false,
                 faced: true,
                 stays_surface: true,
+                whole_curves: false,
             },
             Some("SurfRevRoot"),
         )
@@ -11195,6 +11238,7 @@ fn planar_sweep_path_sketch_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11237,6 +11281,7 @@ fn planar_sweep_of_sketch_path_entry_in_moved_component_recomputes_and_matches_f
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11279,6 +11324,7 @@ fn planar_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11370,6 +11416,7 @@ fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rail_fit: RailFit::Scale,
                 spline_as_samples: false,
                 stays_surface: true,
+                whole_curves: false,
             },
             None,
         )
@@ -11503,6 +11550,7 @@ fn moving_unrelated_component_preserves_planar_sweep_cache() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11544,6 +11592,7 @@ fn moving_parent_assembly_containing_both_components_preserves_cache() {
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11581,6 +11630,7 @@ fn same_component_planar_path_sketch_has_zero_placement_digest_and_preserves_cac
                 rail_fit: RailFit::Scale,
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                whole_curves: false,
             },
             None,
         )
@@ -11814,6 +11864,125 @@ fn saved_body_copies_without_thread_marker_rebuild() {
         let rebuilt = built(&doc);
         assert_eq!(rebuilt.state().threads, expected);
     }
+}
+
+// Reproduce the previous hash without the tapped hole's thread marker.
+fn fingerprint_before_hole_thread_note(
+    doc: &Document,
+    prev: u64,
+    f: &Feature,
+    vals: &BTreeMap<String, Value>,
+    rolled_back: bool,
+    steps: &ImportDigests,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prev.hash(&mut h);
+    rolled_back.hash(&mut h);
+    vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
+    let cached = hash_feature_json(f, steps, &mut h);
+    // An import read, and a Repair evaluated, with the tolerance heal off are other results.
+    if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
+        ("tolerance heal", "off").hash(&mut h);
+    }
+    // Without `mesh-convert`, a Convert Mesh result is the "not available in this build" refusal.
+    if !cfg!(feature = "mesh-convert") && matches!(f.kind, FeatureKind::MeshConvert { .. }) {
+        ("mesh-convert", "off").hash(&mut h);
+    }
+    // An import whose checks healed its parts is the healed import.
+    if let Some(digest) = steps.heal_digest(f.id) {
+        digest.hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::FrameMember { .. }) {
+        // Older cached member bodies do not have line provenance; rebuild them once.
+        "frame-member-line".hash(&mut h);
+    }
+    if matches!(&f.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty()) {
+        // Saved body copies predating cosmetic thread propagation must rebuild once.
+        "body-copy-threads".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
+        "loft-joined-sections".hash(&mut h);
+        "loft-pairing-16528".hash(&mut h);
+    }
+    if let FeatureKind::Loft { sections, .. } = &f.kind
+        && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
+    {
+        "loft-section-frame-26197".hash(&mut h);
+    }
+    let owned;
+    let names: &[String] = match &cached {
+        Some(entry) => &entry.2,
+        None => {
+            owned = param_names(f);
+            &owned
+        }
+    };
+    for n in names {
+        n.hash(&mut h);
+        match (vals.get(n), doc.text_param(n)) {
+            (Some(v), _) => {
+                v.v.to_bits().hash(&mut h);
+                v.len.hash(&mut h);
+                v.ang.hash(&mut h);
+                if v.mass != 0 {
+                    v.mass.hash(&mut h);
+                }
+            }
+            (None, Some(p)) if p.built => doc.text_value(n, vals).map_err(|e| e.to_string()).hash(&mut h),
+            (None, Some(p)) => p.text.hash(&mut h),
+            (None, None) => 0u8.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+/// #27509: a design saved before the skipped-thread note kept its tapped hole's result, which
+/// has no note. The hole's fingerprint now carries a marker, as saved body copies do, so the
+/// saved result is refused and the hole is evaluated again once, with its note.
+#[test]
+fn saved_tapped_holes_without_thread_marker_rebuild() {
+    let mut doc = Document::new("tapped hole over a bore");
+    block(&mut doc, "Block", Vec3::ZERO, [40.0, 30.0, 12.0]);
+    let at = Vec3::new(10.0, 15.0, 12.0);
+    // The bore: 8 mm deep, threaded 6 mm down its wall.
+    let mut bore = m8_hole(at, false);
+    if let FeatureKind::Hole { thread, thread_depth, .. } = &mut bore {
+        *thread = Some("M8".into());
+        *thread_depth = Some("6".into());
+    }
+    doc.add_feature(bore, None).unwrap();
+    // A tapped hole over the same bore: it removes nothing, and asks for 20 mm of thread on a
+    // wall 8 mm long, so its thread is skipped and the hole says so.
+    let mut tapped = m8_hole(at, false);
+    if let FeatureKind::Hole { thread, thread_depth, .. } = &mut tapped {
+        *thread = Some("M8".into());
+        *thread_depth = Some("20".into());
+    }
+    let id = doc.add_feature(tapped, None).unwrap();
+    let model = built(&doc);
+    let note = "the hole is not threaded: its wall cannot take the thread";
+    let warning = model.result(id).unwrap().warning.clone().unwrap_or_default();
+    assert!(warning.contains(note), "{warning}");
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a model this build saved is adopted as it is");
+    // A design saved before the note: its cached hole result has no note, and its fingerprint is
+    // the one this build computes without the marker.
+    let vals = super::evaluation_values(&doc).0;
+    let f = doc.feature(id).unwrap();
+    let prev = model.results[model.results.len() - 2].fingerprint;
+    let steps = ImportDigests::default();
+    let current = fingerprint(&doc, prev, f, &vals, false, &steps);
+    let legacy = fingerprint_before_hole_thread_note(&doc, prev, f, &vals, false, &steps);
+    assert_ne!(current, legacy);
+    let old_chain = model.result(id).unwrap().fingerprint ^ current ^ legacy;
+    let features = saved.records["features"].as_array_mut().unwrap();
+    let record = features.last_mut().unwrap();
+    record["fingerprint"] = serde_json::json!(format!("{old_chain:016x}"));
+    record.as_object_mut().unwrap().remove("warning");
+    assert!(Model::adopt(&doc, &saved).is_err(), "a hole result saved before the note must be evaluated again");
+    let rebuilt = built(&doc);
+    let warning = rebuilt.result(id).unwrap().warning.clone().unwrap_or_default();
+    assert!(warning.contains(note), "{warning}");
 }
 
 #[test]

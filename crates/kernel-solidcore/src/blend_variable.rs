@@ -231,7 +231,8 @@ pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &
         }
         Ok(())
     };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one(body, OpKind::Fillet, |k, h| k.fillet_variable(h, edge_at, start, &spline.into())) {
             return made;
@@ -256,7 +257,8 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
         }
         Ok(())
     };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one(body, OpKind::Fillet, |k, h| k.fillet_variable_chain(h, edges, start, &spline.into())) {
             return made;
@@ -552,7 +554,8 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
         }
         Ok(())
     };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], solidcraft_kernel_api::OpKind::Fillet.name()) {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one(body, OpKind::Fillet, |k, h| k.fillet_chord(h, edges, chord)) {
             return made;
