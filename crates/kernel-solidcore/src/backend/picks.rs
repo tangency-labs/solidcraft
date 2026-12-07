@@ -1,5 +1,5 @@
-//! solidcore's face and edge picks ([`FacePicks`]): the calls of this crate's topology and
-//! surface-kind modules, unchanged.
+//! solidcore's face and edge picks ([`FacePicks`]): the calls of this crate's topology,
+//! surface-kind and curvature-comb modules, unchanged.
 
 use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
@@ -40,5 +40,25 @@ impl FacePicks for Solidcore {
 
     fn material_in_ring(&self, body: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along: (f64, f64)) -> Result<bool> {
         crate::topo::material_in_ring(body, c, r_in, r_out, along)
+    }
+
+    fn comb_edge_near(&self, body: &Body, at: Vec3) -> Result<Option<(f64, usize)>> {
+        crate::curvature_comb::comb_edge_near(body, at)
+    }
+
+    fn edge_closest_point(&self, body: &Body, edge: usize, at: Vec3) -> Result<Option<Vec3>> {
+        crate::curvature_comb::edge_closest_point(body, edge, at)
+    }
+
+    fn edge_distance(&self, body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
+        crate::curvature_comb::edge_distance(body, edge, at)
+    }
+
+    fn edge_middle(&self, body: &Body, edge: usize) -> Result<Option<Vec3>> {
+        crate::curvature_comb::edge_middle(body, edge)
+    }
+
+    fn edge_middle_offset(&self, body: &Body, edge: usize, other: &Body) -> Result<Option<f64>> {
+        crate::curvature_comb::edge_middle_offset(body, edge, other)
     }
 }

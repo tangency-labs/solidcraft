@@ -1,6 +1,7 @@
 //! Faces and edges picked out of a body by their shape ([`FacePicks`]): the edges round a face,
 //! the circle an edge lies on, the cylinder or cone a face lies on and how far it runs, and
-//! whether material fills a ring about a face's axis.
+//! whether material fills a ring about a face's axis; the edge nearest a point, an edge's
+//! closest point, distance and middle.
 
 use cad_geom::UnitVec3;
 use cad_mesh::Mesh;
@@ -67,4 +68,16 @@ pub trait FacePicks: Backend {
     /// Whether any of `body`'s material lies in the ring between radii `r_in` and `r_out` about
     /// `c`'s axis, over `along` (an interval of the axis coordinate).
     fn material_in_ring(&self, body: &Self::Form, c: &CylinderFace, r_in: f64, r_out: f64, along: (f64, f64)) -> Result<bool, Self::Error>;
+    /// The edge of `body` nearest `at` and its exact distance, a periodic face's own seam and a
+    /// pole left out. `None` when the body has no such edge.
+    fn comb_edge_near(&self, body: &Self::Form, at: Vec3) -> Result<Option<(f64, usize)>, Self::Error>;
+    /// The point of edge `edge` closest to `at`, exactly.
+    fn edge_closest_point(&self, body: &Self::Form, edge: usize, at: Vec3) -> Result<Option<Vec3>, Self::Error>;
+    /// The exact distance from `at` to edge `edge`'s own curve over its interval. `None` for a
+    /// periodic face's own seam, a pole, or an edge that is not there.
+    fn edge_distance(&self, body: &Self::Form, edge: usize, at: Vec3) -> Result<Option<f64>, Self::Error>;
+    /// The point of edge `edge` at the middle of its parameter interval, on its own curve.
+    fn edge_middle(&self, body: &Self::Form, edge: usize) -> Result<Option<Vec3>, Self::Error>;
+    /// How far the middle of edge `edge` of `body` lies from `other`'s nearest face.
+    fn edge_middle_offset(&self, body: &Self::Form, edge: usize, other: &Self::Form) -> Result<Option<f64>, Self::Error>;
 }

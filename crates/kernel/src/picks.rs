@@ -1,6 +1,7 @@
 //! The router's face and edge picks ([`solidcraft_kernel_api::FacePicks`]): the edges round a
 //! face, the circle an edge lies on, the cylinder or cone a face lies on, and whether material
-//! fills a ring about a face's axis. The build without solidcore picks nothing.
+//! fills a ring about a face's axis; the edge nearest a point, an edge's closest point, distance
+//! and middle. The build without solidcore picks nothing.
 // The stub build answers without reading the arguments.
 #![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
@@ -111,5 +112,75 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
         Which::Solidcore => Solidcore.material_in_ring(b, c, r_in, r_out, along),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("material_in_ring: {NO_KERNEL}"))),
+    }
+}
+
+/// The edge of `b` nearest `at` and its exact distance, to the edge's own curve over its
+/// interval; a periodic face's own seam and a pole are left out. `None` when `b` has no such edge.
+///
+/// # Errors
+/// The kernel's refusal: a body it cannot read exactly, a point not finite.
+pub fn comb_edge_near(b: &Body, at: Vec3) -> Result<Option<(f64, usize)>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.comb_edge_near(b, at),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("comb_edge_near: {NO_KERNEL}"))),
+    }
+}
+
+/// The point of edge `edge` of `b` closest to `at`, exactly; `None` when the edge cannot be
+/// measured.
+///
+/// # Errors
+/// The kernel's refusal: a body it cannot read exactly, a point not finite.
+pub fn edge_closest_point(b: &Body, edge: usize, at: Vec3) -> Result<Option<Vec3>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.edge_closest_point(b, edge, at),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("edge_closest_point: {NO_KERNEL}"))),
+    }
+}
+
+/// The exact distance from `at` to edge `edge` of `b`: to the edge's own curve over its interval,
+/// ends included. `None` for a periodic face's own seam, a pole, or an edge that is not there.
+///
+/// # Errors
+/// The kernel's refusal: a body it cannot read exactly, a point not finite.
+pub fn edge_distance(b: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.edge_distance(b, edge, at),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("edge_distance: {NO_KERNEL}"))),
+    }
+}
+
+/// The point of edge `edge` of `b` at the middle of its parameter interval, on its own curve.
+/// `None` for an edge that is not there or whose curve does not evaluate.
+///
+/// # Errors
+/// The kernel's refusal: a body it cannot read exactly, a point not finite.
+pub fn edge_middle(b: &Body, edge: usize) -> Result<Option<Vec3>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.edge_middle(b, edge),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("edge_middle: {NO_KERNEL}"))),
+    }
+}
+
+/// How far the middle of edge `edge` of `b` lies from `other`: the exact distance to `other`'s
+/// nearest face. `None` for an edge that is not there, or a mesh body on either side.
+///
+/// # Errors
+/// The kernel's refusal: a body it cannot read exactly, a point not finite.
+pub fn edge_middle_offset(b: &Body, edge: usize, other: &Body) -> Result<Option<f64>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.edge_middle_offset(b, edge, other),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("edge_middle_offset: {NO_KERNEL}"))),
     }
 }
