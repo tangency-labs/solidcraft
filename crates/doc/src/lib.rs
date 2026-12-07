@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod annotations;
 pub mod appearance;
 pub mod appearance_pack;
 mod assembly;
@@ -75,10 +76,12 @@ pub use inline_params::Defined;
 pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
+pub mod kernel_stamp;
 mod lineage;
 mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;
+pub mod model_ref;
 pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
@@ -173,6 +176,7 @@ pub mod weld_build;
 pub mod weld_edge;
 pub mod weld_fillet;
 pub mod weld_fillet_apart;
+pub mod weld_flare;
 pub mod weld_float;
 pub mod weld_follow;
 pub mod weld_fusion;
@@ -187,6 +191,8 @@ pub use solidcraft_feature_weld::{weld_projection, weld_seam, weld_spot};
 pub mod weld_stake;
 pub mod weld_stud;
 pub mod weld_surfacing;
+pub mod weld_symbol_place;
+pub mod weld_tab_slot;
 pub mod weld_tack;
 pub mod weld_tolerance;
 
@@ -201,6 +207,7 @@ pub use assembly::MAX_PLACEMENTS;
 pub use assembly::Mat;
 pub use assembly::MoveSpace;
 pub use assembly::Occurrence;
+pub use assembly::SharedMat;
 pub use assembly::WorldNames;
 pub use assembly::apply_point;
 pub use assembly::apply_vector;
@@ -277,6 +284,7 @@ pub use eval::loft_shape::{
 };
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
+pub use eval::mesh_content_digest;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
@@ -316,6 +324,7 @@ pub use eval::world_body_paths;
 pub use eval::world_state;
 pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
+pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;

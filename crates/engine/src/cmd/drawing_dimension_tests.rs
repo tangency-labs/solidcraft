@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -1634,6 +1634,75 @@ fn a_spheres_size_is_its_diameter_when_whole_and_its_radius_when_part() {
 /// 90.00°, with the 2 decimals every dimension starts with, saved by its face's name. Chamfered 1 across and 3 down it reads 2·atan(1/3), 36.87°;
 /// 3 across and 1 down, 2·atan(3), 143.13°. It takes no settings. A flat face is refused, and a
 /// cone named as a cylinder keeps the cylinder's own words, with the drawing unchanged.
+/// The outline a view draws of a curved face, read for the Dimension tool (#27328): on the Sample
+/// Plate's front view, a rounded corner (a fillet's quarter round) shows only its outer
+/// silhouette, the boss both of its. Between the two corners both silhouettes are far; from a
+/// corner to the boss's left side, the corner's far and the boss's near. Picks that name nothing,
+/// or a point that isn't a number, read nothing and never panic.
+#[test]
+fn an_outline_on_the_sheet_reads_its_cylinder_and_side() {
+    let mut s = Session::default();
+    s.run_script(&crate::sample::script()).unwrap();
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(view["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    // At 1:1 the part's box (x 0..80, z 0..22) is centred on (200, 150).
+    let mut outline_at = |at: Vec2| {
+        let hit = crate::drawing_scene::line_at(&mut s, sheet, at, 1.0).unwrap().unwrap_or_else(|| panic!("nothing at {at:?}"));
+        let solidcraft_kernel::hlr::Source::Silhouette { face } = hit.source else { panic!("not an outline at {at:?}: {:?}", hit.source) };
+        (face, outline(&s, view, &hit.body.body, face, &hit.body.path, at).unwrap_or_else(|| panic!("no outline at {at:?}")))
+    };
+    let ((left_face, left), (_, right), (_, boss)) =
+        (outline_at(Vec2::new(160.0, 143.0)), outline_at(Vec2::new(240.0, 143.0)), outline_at(Vec2::new(188.0, 155.0)));
+    assert!(!left.whole() && !right.whole() && boss.whole(), "{left:?} {right:?} {boss:?}");
+    use SilhouetteSide::{Far, Near};
+    assert_eq!(left.sides(&right), Some([Far, Far]));
+    assert_eq!(right.sides(&left), Some([Far, Far]));
+    assert_eq!(left.sides(&boss), Some([Far, Near]));
+    assert_eq!(left.sides(&left), None, "one cylinder's axis is one line with itself");
+
+    let at = Vec2::new(160.0, 143.0);
+    for (body, face, path, at) in [
+        ("Plate", 100_000, &[][..], at),
+        ("Nothing", left_face, &[][..], at),
+        ("Plate", left_face, &[7u64][..], at),
+        ("Plate", left_face, &[][..], Vec2::new(f64::NAN, f64::INFINITY)),
+    ] {
+        let read = outline(&s, view, body, face, path, at);
+        assert!(read.is_none() || at.x.is_nan(), "{body} {face} {path:?}: {read:?}");
+    }
+    assert_eq!(outline(&s, view + 1, "Plate", left_face, &[], at), None, "no such view");
+}
+
+/// The side a picked outline is on is told however close a cylinder's two outlines are on paper:
+/// two pins of 1 mm radius, 1 m apart, at 1:100, each drawn as two lines 0.02 mm apart.
+#[test]
+fn an_outline_of_a_tiny_cylinder_is_the_side_picked() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0), ("Right", 1000)] {
+        run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 500, "base": [x, 0, 0], "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:100", "position_mm": [200, 150]}));
+    let view = ids::decode(view["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    // The box's middle (500, 250) is at (200, 150), so the pins' axes are at x = 195 and 205.
+    let mut face_at = |x: f64| {
+        let hit = crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(x, 150.0), 0.5).unwrap().unwrap();
+        let solidcraft_kernel::hlr::Source::Silhouette { face } = hit.source else { panic!("not an outline: {:?}", hit.source) };
+        (hit.body.body, face)
+    };
+    let pins = [face_at(195.0), face_at(205.0)];
+    let at = |pin: usize, x: f64| outline(&s, view, &pins[pin].0, pins[pin].1, &[], Vec2::new(x, 150.0)).unwrap();
+    use SilhouetteSide::{Far, Near};
+    for (a, side_a) in [(194.99, Far), (195.01, Near)] {
+        for (b, side_b) in [(204.99, Near), (205.01, Far)] {
+            assert_eq!(at(0, a).sides(&at(1, b)), Some([side_a, side_b]), "{a} {b}");
+        }
+    }
+}
+
 #[test]
 fn a_cones_angle_is_read_between_its_silhouettes() {
     let (mut s, view) = front_view();
@@ -3144,7 +3213,7 @@ fn state_of<'a>(sheet: &'a crate::drawing_scene::SheetScene, added: &Value) -> &
 fn tips_apart(sheet: &crate::drawing_scene::SheetScene, added: &Value) -> f64 {
     let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
     let group = sheet.scene.groups.iter().find(|g| g.object == id).unwrap();
-    let tips: Vec<solidcore_record::Vec2> = group
+    let tips: Vec<cad_values::Vec2> = group
         .items
         .iter()
         .filter_map(|item| match item {
@@ -4165,6 +4234,37 @@ fn a_dimension_is_refused_on_a_body_its_view_leaves_out() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert!(run(&mut s, INSPECT, json!({"dimension": added["dimension"]}))["warnings"].is_null());
+}
+
+/// A corner two of the design's own bodies share can be dimensioned when the view hides one of
+/// them (#25952). The shared corner is the top front corner of a 20 × 30 × 10 box and the bottom
+/// front corner of a 20 × 30 × 15 box stacked on it. While both are drawn, that point is refused
+/// as a corner of more than one body. After the upper box is hidden, an ordinate from the lower
+/// box's origin to that corner reads 10 mm, the height of the lower box, and the corner is saved
+/// on the lower box. A corner only the hidden box has is still refused because the view does not
+/// draw that box.
+#[test]
+fn a_shared_corner_is_dimensioned_when_the_other_body_is_hidden() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Lower", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 15, "corner": [0, 0, 10], "body_name": "Upper", "operation": "new"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let kind = json!({"ordinate": {"origin": [0, 0, 0], "targets": [[20, 0, 10]], "direction": "vertical"}});
+    let shared = json!({"view": v, "kind": kind});
+    let e = refused(&mut s, shared.clone());
+    assert!(e.contains("[20, 0, 10] is a corner of more than one body"), "{e}");
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide_bodies": [{"path": [], "body": "Upper"}]}}));
+    let added = run(&mut s, ADD, shared);
+    assert_eq!(added["record"]["kind"]["ordinate"]["targets"][0]["body"], json!("Lower"), "{added}");
+    assert_eq!((added["status"].as_str(), added.get("text")), (Some("ok"), None), "{added}");
+    assert!((added["value"].as_f64().unwrap() - 10.0).abs() < 1e-9, "{added}");
+    // Members are the targets. The origin is not one of them; a target in line with it would read 0.
+    let members: Vec<String> = added["members"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(members, ["10.00"], "{added}");
+    let only_upper = json!({"view": v, "kind": {"linear": {"a": [0, 0, 25], "b": [20, 0, 25], "direction": "horizontal"}}});
+    let e = refused(&mut s, only_upper);
+    assert!(e.contains("doesn't draw that part") && e.contains("Upper"), "{e}");
 }
 
 /// A view that shows only what the design shows (#22107) leaves out a body hidden in the browser: a

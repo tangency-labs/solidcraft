@@ -51,7 +51,7 @@ fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
 
 /// `s` saved as a weld and read back.
 fn saved(s: WeldSettings) -> WeldSettings {
-    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None };
+    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
 
@@ -104,6 +104,24 @@ fn a_fillet_follows_its_named_faces_when_its_parts_change() {
     let web = moved.picks["line"][0].face.unwrap();
     assert!((web[0] - 6.0).abs() < 1e-6, "{web:?}");
     assert_eq!(moved.picks["line"][1].face, Some([-15.0, 0.0, 8.0]));
+}
+
+/// T345: the start an intermittent fillet chooses on its first follow is saved named, like its
+/// other picks: moved with the web straight after, it is found by its name and the weld builds,
+/// not lost at the start's old place.
+#[test]
+fn an_intermittent_fillet_s_new_start_is_named_and_follows_the_parts() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let mut s = fillet(&before, -4.0);
+    s.spans = Some(crate::weld::WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 });
+    let (named, _) = built(&saved(s), &before);
+    let start = named.picks.get("start").unwrap_or_else(|| panic!("no start saved: {:?}", named.picks));
+    assert!(!start.is_empty() && start.iter().all(|p| p.name.as_deref().is_some_and(|n| !n.is_empty())), "{start:?}");
+
+    // the web moves 10 mm along the plate straight after: the start follows it by its name
+    let after = evaluated(tee(6.0, 80.0)).state();
+    let f = follow_weld(&saved(named), &parts(&after));
+    assert_eq!(f.status, WeldStatus::Built);
 }
 
 #[test]
@@ -363,11 +381,40 @@ fn a_seam_refused_at_a_joint_names_the_width_that_fits() {
     assert_eq!(size_that_fits(&WeldBuildRefusal::Seam(none)), None);
 }
 
+#[test]
+fn a_face_or_layer_refused_names_the_height_or_thickness_that_fits() {
+    use crate::weld_fillet_apart::FilletRefusal as ApartRefusal;
+    use crate::weld_groove::GrooveRefusal;
+    use crate::weld_groove_bent::BentRefusal;
+    use crate::weld_groove_revolved::RevolvedRefusal;
+    use crate::weld_surfacing::SurfacingRefusal;
+    use solidcraft_kernel::{FillFailure, FillSide};
+
+    // a groove's or a fillet's convex face too high to build: the height that builds is `h`'s
+    let high = FillFailure::ConvexFaceTooHigh { side: FillSide::Face, height: 9.0 };
+    let groove = |fit| GrooveRefusal::Fill { why: high, fit };
+    for refusal in [
+        WeldBuildRefusal::Groove(groove(Some(4.0))),
+        WeldBuildRefusal::Bent(BentRefusal::Groove(groove(Some(4.0)))),
+        WeldBuildRefusal::Revolved(RevolvedRefusal::Groove(groove(Some(4.0)))),
+        WeldBuildRefusal::FilletApart(ApartRefusal::Fill { why: high, fit: Some(4.0) }),
+    ] {
+        assert_eq!(size_that_fits(&refusal), Some(("h", 4.0)), "{refusal:?}");
+    }
+    // a fill refused with no size that builds
+    assert_eq!(size_that_fits(&WeldBuildRefusal::Groove(groove(None))), None);
+    // surfacing laid as one layer: the thickness of all the layers is the weld's `t`
+    assert_eq!(size_that_fits(&WeldBuildRefusal::Surfacing(SurfacingRefusal::TooThick { fits: 2.5 })), Some(("t", 2.5)));
+}
+
 /// A design of `features`, rolled back at `marker`, with a weld of each of `welds` (ids 1, 2, …),
 /// read as saved, and its model at the end of its timeline.
 fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>) -> (crate::Document, std::sync::Arc<ModelState>) {
-    let welds =
-        welds.into_iter().zip(1u32..).map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None }).collect();
+    let welds = welds
+        .into_iter()
+        .zip(1u32..)
+        .map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None, symbol_place: None })
+        .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
     let doc = crate::format::read(&doc.to_json()).unwrap();
     let mut model = Model::new();
@@ -565,4 +612,48 @@ fn a_spot_whose_edge_is_cut_away_stays_on_its_face_and_takes_the_next_edge() {
     let now = spot.from_edges.clone().unwrap();
     assert_ne!(now.edges, from.edges);
     assert!(now.edges.iter().any(|n| n.contains("F3")) && (now.inward[0] - 3.0).abs() < 1e-9, "{now:?}");
+}
+
+#[test]
+fn a_butt_weld_round_two_tubes_whose_face_is_too_high_names_the_height_that_fits() {
+    // two tubes (40 to 48 round the x axis) end to end, 2 mm apart: the groove is turned about
+    // their axis (CodeRabbit on #27394: its fill's refusal reached follow_weld)
+    let tube = |id: u64, from: f64| {
+        let outer = json!({"id": id, "name": format!("Tube{id}"), "type": "cylinder", "base": [from, 0, 0], "axis": [1, 0, 0], "radius": "48", "height": "29"});
+        let mut bore = json!({"id": id + 10, "name": format!("Bore{id}"), "type": "cylinder", "base": [from - 1.0, 0, 0], "axis": [1, 0, 0], "radius": "40", "height": "31"});
+        bore["operation"] = json!("cut");
+        (outer, bore)
+    };
+    let ((left, mut left_bore), (right, mut right_bore)) = (tube(1, -30.0), tube(2, 1.0));
+    let names = evaluated(vec![left.clone(), right.clone()]).state();
+    left_bore["participants"] = json!([part(&names, 1).name]);
+    right_bore["participants"] = json!([part(&names, 2).name]);
+    let st = evaluated(vec![left, right, left_bore, right_bore]).state();
+    let (l, r) = (part(&st, 1), part(&st, 2));
+    let (lw, rw) = ([-1.0, 44.0, 0.0], [1.0, 44.0, 0.0]);
+    let lo = l.body.face_hits_by_ray([-15.0, 0.0, 100.0], [0.0, 0.0, -1.0]).unwrap()[0];
+    let ro = r.body.face_hits_by_ray([15.0, 0.0, 100.0], [0.0, 0.0, -1.0]).unwrap()[0];
+    let butt = |h: f64| {
+        saved(WeldSettings {
+            weld_type: "butt".into(),
+            size: [("h".to_owned(), h)].into_iter().collect(),
+            picks: [
+                ("groove".to_owned(), vec![face(l, face_at(&l.body, [1.0, 0.0, 0.0], lw), lw), face(r, face_at(&r.body, [1.0, 0.0, 0.0], rw), rw)]),
+                ("area".to_owned(), vec![face(l, lo.face, lo.point), face(r, ro.face, ro.point)]),
+            ]
+            .into_iter()
+            .collect(),
+            face: "convex".into(),
+            ..WeldSettings::default()
+        })
+    };
+    // a convex face 5 high over a 2 mm groove rises past half a circle: the height that fits
+    let f = follow_weld(&butt(5.0), &parts(&st));
+    let WeldStatus::NoLongerFits { size: "h", fits, .. } = f.status else {
+        panic!("{:?}", f.status);
+    };
+    assert!(fits > 0.0 && fits < 5.0, "{fits}");
+    // and that height builds
+    let (_, bodies) = built(&butt(fits), &st);
+    assert!(!bodies.is_empty());
 }

@@ -663,6 +663,8 @@ jobs:
         run: |
           cargo xtask ui-containers
           cargo test -p xtask ui_containers --locked
+          cargo xtask ui-modules
+          cargo test -p xtask ui_modules --locked
       - name: Sorted lists
         run: cargo xtask lists
       # New UI text must reach every complete catalog; report it here, before review (#8542).
@@ -1045,7 +1047,7 @@ jobs:
           if [ "$EVENT_NAME" != pull_request ]; then
             # The boolean property tests draw new random inputs every run; they run only in the
             # nightly property-tests job, so a known kernel bug cannot turn main red at random.
-            base='not (package(solidcraft-kernel) & binary(boolean_props))'
+            base='not (package(solidcraft-kernel-solidcore) & binary(boolean_props))'
           fi
           junit=${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml
           rm -f "$junit"
@@ -1654,8 +1656,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       - name: Build the app and the web app without the feature
         run: |
-          cargo build -p solidcraft --no-default-features --profile ci --locked
-          cargo check -p solidcraft-web --target wasm32-unknown-unknown --no-default-features --locked
+          cargo build -p solidcraft --no-default-features --features solidcore --profile ci --locked
+          cargo check -p solidcraft-web --target wasm32-unknown-unknown --no-default-features --features solidcore --locked
       - name: The binary has no usage statistics endpoint
         run: |
           endpoint=$(sed -n 's/^pub const ENDPOINT: &str = "\(.*\)";$/\1/p' crates/ui-egui/src/usage_stats.rs)

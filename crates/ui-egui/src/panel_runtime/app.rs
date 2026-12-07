@@ -2000,7 +2000,9 @@ impl AppPanelRuntime {
                     column_index,
                     column_width: column.as_ref().map(|_| size.width),
                     weight: 1.0,
-                    preferred_extent,
+                    // A panel declared hidden claims its height when the plugin opens it; a remembered
+                    // extent here would block that claim.
+                    preferred_extent: preferred_extent.filter(|_| shown),
                     extent_priority: 0,
                 },
             });

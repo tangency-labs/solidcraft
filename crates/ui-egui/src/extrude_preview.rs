@@ -3,8 +3,8 @@ use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cad_values::{Seg2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec3};
 use solidcraft_engine::{Sel, doc::Document, geom::Aabb3};
 
 use crate::{
@@ -176,6 +176,7 @@ impl StraightPreview {
             grown: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
+            plates: Vec::new(),
             replaced: Vec::new(),
             outlines: Vec::new(),
             error: crate::preview::extrusion_target_error(&app.session, commands, &app.session.model.state()),

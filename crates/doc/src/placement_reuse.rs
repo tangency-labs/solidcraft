@@ -497,6 +497,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             rail_fit: _,
             operation,
             targets,
+            whole_curves: _,
         } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, before, &body.0, f.component),
@@ -511,7 +512,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _ } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _, continuity: _ } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
@@ -679,7 +680,20 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
         }
-        FeatureKind::Split { body, plane, tool, tool_plane: _, tool_sheet: _, tool_faces: _, tool_bodies, sketch, line: _, curves: _, extend: _ } => {
+        FeatureKind::Split {
+            body,
+            plane,
+            tool,
+            tool_plane: _,
+            tool_sheet: _,
+            tool_faces: _,
+            tool_bodies,
+            sketch,
+            line: _,
+            curves: _,
+            extend: _,
+            whole_curves: _,
+        } => {
             let tool_ok = if let Some(sk) = sketch {
                 own_sketch(doc, components, sk.0, f.component)
             } else if let Some(t) = tool {
@@ -1043,12 +1057,16 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: the design's own view frame shapes nothing.
         view_frame: _,
         notes: _,
+        // Annotations read the model after its timeline; no feature reads them.
+        annotations: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
         // Display only: where a plugin's canvas is drawn shapes nothing.
         plugin_screens: _,
         // Container provenance is informational and cannot affect geometry.
         container_generator: _,
+        // The route a design was saved on is a record; the process's route builds it.
+        kernel: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
     } = a;
@@ -1133,6 +1151,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         kernel_piece_order,
         least_face_piece_order,
         section_face_order,
+        plate_face_history,
         pattern_names_in_order,
         inserted,
         link_faces,
@@ -1158,6 +1177,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
         && *section_face_order == b.section_face_order
+        && *plate_face_history == b.plate_face_history
         && *pattern_names_in_order == b.pattern_names_in_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces

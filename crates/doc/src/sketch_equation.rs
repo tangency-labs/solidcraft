@@ -12,9 +12,9 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
+use cad_values::Vec3;
 use solidcraft_geom::catmull_rom;
-use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::{
     EquationCurve, MAX_COORD, MAX_EQUATION_TEXT, MAX_SPLINE_POINTS, Sketch, VariableUnit, bezier_distance, bezier_distance3, fit_beziers_mode,
 };
@@ -210,14 +210,19 @@ fn check_samples(points: &[Vec2], closed: bool) -> Result<()> {
 
 /// Distance from `q` to the cubic Bézier `b`, sampled finely.
 /// How far the spline through `points` strays from the formulas: the largest distance from the
-/// formulas' points a quarter, a half and three quarters of the way between two samples to the
-/// spline's piece between them.
+/// formulas' points to the spline's piece between two samples, a quarter, a half and three
+/// quarters of the way along, and at one more place that moves by the golden ratio from span to
+/// span. A wave in step with the samples is zero at the first three in every span, so the spline
+/// through its zeros was taken for a flat line 1 mm off it (#10404); the fourth falls on a
+/// different part of the wave in each span.
 fn deviation(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f64), points: &[Vec2], closed: bool, d: Defaults) -> Result<f64> {
+    const GOLDEN: f64 = 0.618_033_988_749_895;
     let pieces = fit_beziers_mode(points, closed).map_err(|e| DocError::Invalid(e.to_string()))?;
     let step = (b - a) / points.len().saturating_sub(1).max(1) as f64;
     let mut worst: f64 = 0.0;
     for (i, piece) in pieces.iter().enumerate() {
-        for k in [0.25, 0.5, 0.75] {
+        let moving = ((i + 1) as f64 * GOLDEN).fract();
+        for k in [0.25, 0.5, 0.75, moving] {
             let q = point_at(vals, eq, a + step * (i as f64 + k), d)?;
             worst = worst.max(bezier_distance(piece, q));
         }
@@ -610,6 +615,52 @@ mod tests {
         let tight = fit(&vals, &e).unwrap();
         assert!(tight.points.len() > loose.points.len(), "{} vs {}", tight.points.len(), loose.points.len());
         assert!(tight.deviation <= 0.005 && loose.deviation <= 0.1);
+    }
+
+    /// A wave in step with the samples is zero at a quarter, a half and three quarters of every
+    /// span, and was drawn as a flat line through its zeros at 9 points, its whole height off it
+    /// (#10404). Now each is drawn following its wave, measured densely within twice its
+    /// tolerance, or refused as too fine for it; the coarser three are drawn. Angles are in
+    /// degrees (#19630): `64 * 180 * x` is the issue's `64 * pi * x` in radians. Near-miss
+    /// frequencies keep the moving spot from being tuned to the issue's.
+    #[test]
+    fn a_wave_in_step_with_the_samples_is_not_drawn_flat() {
+        let vals = BTreeMap::new();
+        let mut drawn = 0;
+        for (y, tol) in [
+            ("sin(64 * 180 * x)", 0.0001),
+            ("sin(64 * 180 * x)", 0.01),
+            ("sin(64 * 180 * x)", 0.1),
+            ("sin(32 * 180 * x)", 0.1),
+            ("0.01 * sin(64 * 180 * x)", 0.001),
+            ("sin(800 * 180 * x)", 0.01),
+            ("sin(2048 * 180 * x)", 0.0001),
+            ("sin(63 * 180 * x)", 0.01),
+            ("sin(96 * 180 * x)", 0.01),
+            ("sin(799 * 180 * x)", 0.01),
+        ] {
+            let mut e = eq(None, y, "0", "1");
+            e.tolerance = tol;
+            let Ok(f) = fit(&vals, &e) else { continue };
+            drawn += 1;
+            // The distance to the spline is the least over its pieces; the piece under the place
+            // and its two neighbours can only give that or more, so the bound holds for the spline.
+            let pieces = fit_beziers_mode(&f.points, f.closed).unwrap();
+            let d = defaults(&vals, e.radians_trig);
+            let far = (0..=5_000)
+                .map(|k| {
+                    let at = k as f64 / 5_000.0;
+                    let q = point_at(&vals, &e, at, d).unwrap();
+                    let under = ((at * pieces.len() as f64) as usize).min(pieces.len() - 1);
+                    pieces[under.saturating_sub(1)..(under + 2).min(pieces.len())]
+                        .iter()
+                        .map(|piece| bezier_distance(piece, q))
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .fold(0.0, f64::max);
+            assert!(far <= 2.0 * tol, "{y} at {tol} mm: {} points, {far} mm off at worst", f.points.len());
+        }
+        assert_eq!(drawn, 3, "the three coarser waves are drawn, the finer ones refused");
     }
 
     #[test]

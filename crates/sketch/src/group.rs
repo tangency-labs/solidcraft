@@ -238,6 +238,7 @@ fn ties_outside(k: &ConstraintKind) -> bool {
         ConstraintKind::Fix { .. }
             | ConstraintKind::Pierce { .. }
             | ConstraintKind::OffsetDistance { .. }
+            | ConstraintKind::PatternSpacing { .. }
             | ConstraintKind::PatternPoint { .. }
             | ConstraintKind::PatternRadius { .. }
     )
@@ -624,7 +625,17 @@ impl Sketch {
 
     /// Would a new driving constraint `k` lie wholly inside a closed group that does not hold it?
     pub fn locks_a_closed_group(&self, k: &ConstraintKind) -> bool {
-        let c = Constraint { id: String::new(), kind: k.clone(), param: None, driven: false, driven_param: None, text: None };
+        let c = Constraint {
+            id: String::new(),
+            kind: k.clone(),
+            param: None,
+            driven: false,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
+        };
         self.loose_inside_closed([&c]).is_some()
     }
 
