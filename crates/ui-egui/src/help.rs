@@ -171,46 +171,15 @@ fn connect(app: &mut SolveApp, ctx: &egui::Context) {
 /// The Help menu under the ? button, and the About window.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
     if app.help.menu {
-        use crate::ui_kit::{Item, Menu, MenuAnchor};
-        let mut items = Vec::new();
-        for (id, label, icon) in [
-            ("docs", "Documentation", "library"),
-            ("about", "About SolidCraft", "help"),
-            ("updates", tr!("update.check_for_updates"), "update"),
-            ("shortcuts", "Keyboard Shortcuts", "list"),
-            ("messages", "Messages…", "list"),
-            ("report", "Report an Issue…", "bug_report"),
-            ("crashes", "Crash Reports…", "status_error"),
-            ("connect", "Connect AI assistants…", "settings"),
-            ("install_cli", "Install solidcraft-cli command", "settings"),
-        ]
-        .into_iter()
-        .filter(|(id, ..)| listed(id))
-        {
-            items.push(Item::action(id, label, icon).on_if(available(app, id)));
-            if id == "about" && app.header.version == crate::toolbar::VersionPlace::HelpMenu {
-                let label = tr!("help.version", version = crate::update::current_version());
-                items.push(Item::action("version", &label, "update"));
-            }
-        }
-        items.push(Item::sep());
-        items.extend(crate::links::LINKS.iter().map(|link| Item::action(link.id, solidcraft_ui_text::tr_by_id(link.menu), link.icon)));
-        let plugins = crate::plugin_slots::items(app, crate::plugin_slots::Slot::Menu("Help"));
-        if !plugins.is_empty() {
-            items.push(Item::sep());
-        }
-        items.extend(plugins.iter().map(|entry| Item::action(&entry.command, &entry.label, &entry.icon)));
+        use crate::ui_kit::{Menu, MenuAnchor};
+        let items = app.app_menu_rows("help");
         let just_opened = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_help_opened")).unwrap_or(false));
         let out = Menu::popup(ctx, egui::Id::unique("sc_help_menu"), MenuAnchor::Point(anchor), &items, just_opened);
         if out.close {
             app.help.menu = false;
         }
         if let Some(picked) = out.picked {
-            if plugins.iter().any(|entry| entry.command == picked.id) {
-                crate::plugin_slots::begin(app, &picked.id);
-            } else {
-                run(app, ctx, &picked.id);
-            }
+            app.activate_menu_item(ctx, &picked);
         }
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_help_opened"), false));
     }

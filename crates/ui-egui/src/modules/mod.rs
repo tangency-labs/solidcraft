@@ -1,3 +1,4 @@
+pub(crate) mod app_menu;
 mod command_catalog;
 pub(crate) mod command_search;
 mod status_line;
@@ -7,6 +8,12 @@ use crate::ui_intent::Runtime;
 
 pub(super) fn runtime() -> Runtime<SolveApp> {
     let mut runtime = Runtime::default();
+    match app_menu::AppMenu::new() {
+        Ok(menu) => {
+            runtime.register(Box::new(menu));
+        }
+        Err(error) => log::error!("Invalid app menu module ID: {error}"),
+    }
     match command_catalog::CommandCatalog::new() {
         Ok(catalog) => {
             runtime.register(Box::new(catalog));

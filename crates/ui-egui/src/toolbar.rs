@@ -666,6 +666,7 @@ impl FileAction {
             Self::Revert => app.session.path.is_some(),
             Self::AgentChat => crate::agent_chat::app_bar_button_shown(app),
             Self::Command("document.metadata") => app.session.forms_prototype.is_none(),
+            Self::Command("file.send_to_slicer") => crate::dialogs_save_mesh::available(app),
             _ => true,
         };
         !app.file_picker_busy() && !app.file_load_holds() && !behind_report && (!needs_design || design_shown(app)) && available
@@ -752,179 +753,21 @@ fn file_menu(app: &mut SolveApp, ctx: &egui::Context) {
         .map_or(crate::ui_kit::MenuAnchor::Point(at), crate::ui_kit::MenuAnchor::Rect);
     let out = crate::ui_kit::Menu::popup(ctx, egui::Id::unique("sc_file_area"), anchor, &rows, just_opened);
     if let Some(chosen) = out.picked {
-        run_file_row(app, &chosen.id);
+        app.activate_menu_item(ctx, &chosen);
     }
     if out.close {
         ctx.data_mut(|d| d.insert_temp(id, false));
     }
 }
 
-/// The File menu's rows, each named by what it runs ([`run_file_row`]).
+/// The Classic popup projection of the AppMenu description.
 pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
-    use crate::ui_kit::Item;
-    let row = |id: &str, label: &str, key: &str, icon: &str, enabled: bool| Item::action(id, label, icon).key(key).on_if(enabled);
-    let button = |id: &str, label: &str, icon: &str, tip: Option<&str>| {
-        let mut item = Item::action(id, label, icon);
-        item.tip = tip.map(str::to_string);
-        item
-    };
-    // Home hides the document. Actions that need it are disabled there.
-    let shown = design_shown(app);
-    let open_drawing = crate::drawing_workspace::active(app) && app.session.open_drawing.is_some();
-    // The rows name their keys as the platform names them (Cmd on macOS), like every other menu.
-    let (new_key, open_key, save_key) =
-        (crate::ui_kit::chord_label("Ctrl+N"), crate::ui_kit::chord_label("Ctrl+O"), crate::ui_kit::chord_label("Ctrl+S"));
-    let mut rows = vec![row("new", tr!(app, "ui.new_design"), &new_key, "new", true)];
-    // The icon `drawing.create` itself uses.
-    rows.push(row("new_drawing", tr!(app, "ui.new_drawing"), "", "new", FileAction::NewDrawing.enabled(app)));
-    // Linked design: parts, assemblies and drawings in files of their own.
-    rows.push(row("new_part", tr!(app, "ui.new_part"), "", "new", FileAction::NewPart.enabled(app)));
-    rows.push(row("new_assembly", tr!(app, "ui.new_assembly"), "", "new", FileAction::NewAssembly.enabled(app)));
-    rows.push(row("new_drawing_file", &format!("{}…", tr!(app, "ui.new_drawing_file")), "", "new", FileAction::NewDrawingFile.enabled(app)));
-    rows.push(row("open", &format!("{}…", tr!(app, "ui.open")), &open_key, "open", true));
-    let mut recent: Vec<Item> = app
-        .home
-        .recent
-        .iter()
-        .enumerate()
-        .map(|(i, path)| {
-            let missing = if crate::home::available(app, path) { "" } else { " (missing)" };
-            let (label, full) = recent_row_text(path, missing);
-            button(&format!("recent:{i}"), &label, "open", Some(&full))
-        })
-        .collect();
-    recent.push(Item::sep());
-    recent.push(button("clear_recent", tr!(app, "ui.clear_recent"), "delete", None));
-    rows.push(Item::submenu("file.open_recent", tr!(app, "ui.open_recent"), "open", recent));
-    if app.services.browser_files.is_some() {
-        rows.push(row("browser_files", tr!(app, "file_menu.browser_files"), "", "open", true));
-    }
-    rows.push(Item::sep());
-    rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
-    let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
-    rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
-    rows.push(row("save_all", tr!(app, "cmd.file.save_all"), &key("file.save_all"), "save", shown));
-    rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
-    // Package writes a new file on disk; the browser build has no folder to write it in.
-    if !cfg!(target_arch = "wasm32") {
-        rows.push(row("package", &format!("{}…", tr!(app, "cmd.file.package")), "", "save", shown));
-    }
-    if app.services.download_design.is_some() {
-        rows.push(row("download", app.tr_label("Download design"), "", "export", shown));
-    }
-    rows.push(Item::sep());
-    let sub = |id: &str, label: &str, icon: &str, rows| Item::submenu(id, label, icon, rows);
-    rows.push(sub(
-        "file.menu.insert",
-        tr!(app, "file_menu.insert"),
-        "import",
-        vec![
-            row("component.insert_design", tr!(app, "file_menu.design"), "", "component", shown),
-            row("file.insert_step", tr!(app, "file_menu.step"), &key("file.insert_step"), "import", shown),
-            row("file.insert_mesh", tr!(app, "file_menu.mesh_file"), &key("file.insert_mesh"), "mesh_import", shown),
-            row("pointcloud.insert", tr!(app, "file_menu.point_cloud"), &key("pointcloud.insert"), "import", shown),
-        ],
-    ));
-    let mut exports = vec![
-        sub(
-            "file.menu.cad_2d",
-            tr!(app, "file_menu.cad_2d"),
-            "export",
-            vec![
-                row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown),
-                row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown),
-            ],
-        ),
-        sub(
-            "file.menu.mesh",
-            tr!(app, "file_menu.mesh"),
-            "mesh_export",
-            vec![
-                row("file.export_3mf", tr!(app, "file_menu.3mf"), &key("file.export_3mf"), "mesh_export", shown),
-                row("file.export_stl", tr!(app, "file_menu.stl"), &key("file.export_stl"), "mesh_export", shown),
-                row("file.export_obj", tr!(app, "file_menu.obj"), &key("file.export_obj"), "mesh_export", shown),
-            ],
-        ),
-        sub(
-            "file.menu.scene",
-            tr!(app, "file_menu.scene"),
-            "export",
-            vec![
-                row("export_glb", tr!(app, "file_menu.glb"), "", "export", shown),
-                row("export_usd", tr!(app, "file_menu.openusd"), "", "export", shown),
-            ],
-        ),
-        sub(
-            "file.menu.simulation",
-            tr!(app, "file_menu.simulation"),
-            "export",
-            vec![
-                row("file.export_urdf", tr!(app, "file_menu.urdf"), &key("file.export_urdf"), "export", shown),
-                row("file.export_mjcf", tr!(app, "file_menu.mjcf"), &key("file.export_mjcf"), "export", shown),
-                row("file.export_sdf", tr!(app, "file_menu.sdf"), &key("file.export_sdf"), "export", shown),
-            ],
-        ),
-        Item::sep(),
-        row("export_json", tr!(app, "file_menu.design_json"), "", "export", shown),
-    ];
-    let plugin_exports = crate::plugin_slots::export_slots(app)
-        .into_iter()
-        .map(|(format, label)| row(&format!("{PLUGIN_EXPORT}{format}"), &label, "", "export", shown))
-        .collect::<Vec<_>>();
-    if !plugin_exports.is_empty() {
-        exports.push(sub("file.menu.additional_formats", tr!(app, "file_menu.additional_formats"), "export", plugin_exports));
-    }
-    if open_drawing {
-        rows.push(row("drawing.export", &format!("{}…", tr!(app, "ui.drawing_export.title")), &key("drawing.export"), "export", shown));
-    }
-    rows.push(sub("file.menu.export", tr!(app, "file_menu.export"), "export", exports));
-    rows.push(row(
-        "file.send_to_slicer",
-        tr!(app, "cmd.file_send_to_slicer"),
-        &key("file.send_to_slicer"),
-        "mesh_export",
-        shown && crate::dialogs_save_mesh::available(app),
-    ));
-    // Print stays directly accessible when a drawing is open.
-    if open_drawing {
-        rows.push(row("drawing.print", &format!("{}…", tr!(app, "ui.drawing_print.menu")), &key("drawing.print"), "export", true));
-    }
-    rows.push(Item::sep());
-    rows.push(row("document.metadata", &format!("{}…", app.tr_label("Design Properties")), "", "settings", shown));
-    // The open drawing's own settings, beside the design's: only while a drawing is open in Drawing.
-    if crate::drawing_workspace::drawing_settings::available(app) {
-        let id = crate::drawing_workspace::drawing_settings::COMMAND;
-        rows.push(row(id, &format!("{}…", tr!(app, "cmd.drawing_set")), "", "settings", shown));
-    }
-    rows.push(row("file.verify", tr!(app, "cmd.file.verify"), &key("file.verify"), "shield", shown && app.session.path.is_some()));
-    rows.push(Item::sep());
-    let mut settings = vec![
-        row("settings", &format!("{}…", tr!(app, "ui.preferences")), "", "settings", true),
-        row("shortcuts", &format!("{}…", tr!(app, "ui.keyboard_shortcuts")), "", "list", true),
-        row("ui.appBarCustomize", app.tr_by_id("cmd.ui.appBarCustomize"), "", "settings", true),
-    ];
-    if !cfg!(target_arch = "wasm32") {
-        settings.push(row("plugins.preferences", &format!("{}…", tr!(app, "ui.plugins")), "", "prefs_plugins", true));
-    }
-    rows.push(sub("file.menu.settings", tr!(app, "file_menu.settings"), "settings", settings));
-    let entries = crate::plugin_slots::items(app, crate::plugin_slots::Slot::Menu("File"));
-    if !entries.is_empty() {
-        rows.push(Item::sep());
-    }
-    for item in entries {
-        rows.push(row(&item.command, &item.label, "", &item.icon, shown || item.importer));
-    }
-    rows.push(Item::sep());
-    if crate::install::offered(app).is_some() {
-        rows.push(button("install", tr!("install.menu"), "new", Some(tr!("install.button_tip"))));
-    }
-    rows.push(row("quit", tr!(app, "ui.quit"), "", "close", true));
-    rows
+    app.app_menu_rows("file")
 }
 
 /// An Open Recent row's label and hover text: the file name first, so a long folder can't cut it
 /// off, then its folder; the hover says the whole path.
-fn recent_row_text(path: &str, note: &str) -> (String, String) {
+pub(crate) fn recent_row_text(path: &str, note: &str) -> (String, String) {
     let full = crate::display_user_path(path);
     let file = std::path::Path::new(full);
     let label = match (file.file_name(), file.parent().filter(|folder| !folder.as_os_str().is_empty())) {
@@ -953,79 +796,10 @@ pub(crate) fn file_menu_row(id: &str) -> Option<&'static str> {
     })
 }
 
-/// The File menu row of an export slot: this, then its `plugin_id.entry`.
-const PLUGIN_EXPORT: &str = "plugin_export:";
-
-/// Runs the File menu's row `id` ([`file_rows`]).
+/// Command search also starts file pickers through their menu binding.
 pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
-    if id == "plugins.preferences" {
-        crate::prefs::open_at(app, crate::prefs::PAGE_PLUGINS);
-        return;
-    }
-    if crate::plugin_slots::items(app, crate::plugin_slots::Slot::Menu("File")).iter().any(|item| item.command == id) {
-        crate::plugin_slots::begin(app, id);
-        return;
-    }
-    // An export slot opens its dialog: the options, then where to save.
-    if let Some(format) = id.strip_prefix(PLUGIN_EXPORT) {
-        crate::plugin_slots::begin(app, format);
-        return;
-    }
-    if let Some(i) = id.strip_prefix("recent:").and_then(|i| i.parse::<usize>().ok()) {
-        if let Some(path) = app.home.recent.get(i).cloned() {
-            FileAction::OpenRecent(path).run(app);
-        }
-        return;
-    }
-    match id {
-        "ui.appBarCustomize" => app.start(id),
-        "new" => FileAction::New.run(app),
-        "new_drawing" => FileAction::NewDrawing.run(app),
-        "new_part" => FileAction::NewPart.run(app),
-        "new_assembly" => FileAction::NewAssembly.run(app),
-        "new_drawing_file" => FileAction::NewDrawingFile.run(app),
-        "open" => FileAction::Open.run(app),
-        "clear_recent" => FileAction::ClearRecent.run(app),
-        "file.insert_step" => FileAction::Command("file.insert_step").run(app),
-        "file.insert_mesh" => FileAction::Command("file.insert_mesh").run(app),
-        "component.insert_design" => FileAction::Command("component.insert_design").run(app),
-        "file.export_stl" => FileAction::Command("file.export_stl").run(app),
-        "file.export_3mf" => FileAction::Command("file.export_3mf").run(app),
-        "file.export_step" => FileAction::Command("file.export_step").run(app),
-        "file.export_view_dxf" => FileAction::Command("file.export_view_dxf").run(app),
-        "file.export_obj" => FileAction::Command("file.export_obj").run(app),
-        "file.export_urdf" => FileAction::Command("file.export_urdf").run(app),
-        "file.export_mjcf" => FileAction::Command("file.export_mjcf").run(app),
-        "file.export_sdf" => FileAction::Command("file.export_sdf").run(app),
-        "document.metadata" => FileAction::Command("document.metadata").run(app),
-        "drawing.export" | "drawing.print" => app.start(id),
-        "drawing.set" => FileAction::Command("drawing.set").run(app),
-        "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
-        "save" => FileAction::Save.run(app),
-        "save_as" => FileAction::SaveAs.run(app),
-        "package" => crate::dialogs_package::open(app),
-        "save_all" => FileAction::SaveAll.run(app),
-        "revert" => FileAction::Revert.run(app),
-        "save_json" => FileAction::SaveJson.run(app),
-        "file.verify" => FileAction::VerifySignature.run(app),
-        "download" => download_design(app),
-        "browser_files" => {
-            if let Some(show) = &app.services.browser_files {
-                show();
-            }
-        }
-        "export_glb" => FileAction::Export("glb").run(app),
-        "export_usd" => FileAction::Export("usd").run(app),
-        "export_json" => FileAction::Export("json").run(app),
-        "install" => {
-            if let Some(offer) = crate::install::offered(app) {
-                crate::install::start(app, offer);
-            }
-        }
-        "settings" => FileAction::Settings.run(app),
-        "shortcuts" => FileAction::Shortcuts.run(app),
-        "quit" => FileAction::Quit.run(app),
-        _ => {}
+    if let Ok(menu) = crate::modules::app_menu::AppMenu::new() {
+        menu.run_file_row(app, id);
     }
 }
 
@@ -4374,6 +4148,58 @@ mod header_report_tests {
         for (id, chord) in want {
             let row = file_rows(&h.app).into_iter().find(|item| item.id == id).expect("the File menu has the row");
             assert_eq!(row.shortcut, crate::ui_kit::chord_label(chord), "the {id} row names its key for the platform");
+        }
+    }
+
+    #[test]
+    fn toolbar_app_menu_file_projection_matches_the_described_actions() {
+        use crate::ui_intent::{Availability, Node, NodeKind};
+        fn visit(node: &Node, rows: &[crate::ui_kit::Item], count: &mut usize) {
+            let NodeKind::Menu { children, .. } = &node.kind else { return };
+            for child in children {
+                let key = child.id.as_str().rsplit('/').next().unwrap();
+                if matches!(key, "ui.file.clear_recent" | "ui.file.save_json" | "ui.file.export" | "ui.file.export_mesh") {
+                    continue;
+                }
+                if matches!(child.kind, NodeKind::Separator) {
+                    continue;
+                }
+                let row = rows.iter().find(|r| r.aliases.contains(&format!("intent:{}", child.id))).expect("described row is placed");
+                *count += 1;
+                match &child.kind {
+                    NodeKind::Action(a) => {
+                        assert_eq!(row.id, if key == "ui.appbarcustomize" { "ui.appBarCustomize" } else { key });
+                        assert_eq!(row.label, crate::ui_kit::present::resolve(&a.label));
+                        assert_eq!(row.enabled, a.availability == Availability::Enabled, "{}", child.id);
+                    }
+                    NodeKind::Menu { label, .. } => {
+                        assert_eq!(row.label, crate::ui_kit::present::resolve(label));
+                        visit(child, &row.children, count);
+                    }
+                    _ => panic!("unexpected menu row"),
+                }
+            }
+        }
+        fn placed(rows: &[crate::ui_kit::Item]) -> usize {
+            rows.iter().filter(|r| !r.is_sep()).map(|r| 1 + placed(&r.children)).sum()
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        for state in ["home", "design", "drawing"] {
+            h.app.home.open = state == "home";
+            if state == "drawing" {
+                FileAction::NewDrawing.run(&mut h.app);
+                assert!(crate::drawing_workspace::active(&h.app));
+            }
+            for recent in [vec![], vec!["/work/example.sc".into()]] {
+                h.app.home.recent = recent;
+                let rows = file_rows(&h.app);
+                let view = h.app.ui_runtime.describe_matching(&h.app, |id| id.as_str() == "app_menu").modules.pop().unwrap();
+                let file = crate::ui_kit::present::app_menu::menu(&view.root, "file").unwrap();
+                let mut count = 0;
+                visit(file, &rows, &mut count);
+                assert_eq!(count, placed(&rows));
+            }
         }
     }
 
