@@ -100,6 +100,17 @@ pub(crate) struct Lineage {
 }
 
 impl Lineage {
+    /// Whether every face this history made in place of an edge has an operand that names that
+    /// edge ([`crate::history_names`] names edges of bodies, historical bodies and stages only).
+    fn names_its_blended_edges(&self) -> bool {
+        self.history.faces.iter().flat_map(|f| &f.origins).all(|o| match *o {
+            FaceOrigin::Edge { operand, .. } => {
+                self.operands.get(operand).is_some_and(|op| matches!(op.as_ref(), Operand::Body(_) | Operand::Historical(_) | Operand::Stage(_)))
+            }
+            _ => true,
+        })
+    }
+
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
         Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None }
@@ -375,14 +386,17 @@ impl Traced {
 
     /// `result`, made by one kernel operation from this body alone. Where that operation's
     /// history can't be composed with this body's (it blends an edge the same feature made: a
-    /// boss's root fillet), this body is a stage of the feature, its faces and edges named as a
-    /// whole first.
+    /// boss's root fillet), or it blends an edge whose name the composed history has no way to
+    /// give (an edge of a tool the feature copied: a pattern's copy of a hole's round, #27889),
+    /// this body is a stage of the feature, its faces and edges named as a whole first. Its blends
+    /// are then named after the edges they round, as any blend is, not by their place in the
+    /// body's face order, which the order of the blends changes.
     pub fn then(&self, result: Body) -> Traced {
         let step = Traced::step(result.clone(), &[self]);
-        if step.lineage.is_some() {
+        if step.lineage.as_ref().is_some_and(Lineage::names_its_blended_edges) {
             return step;
         }
-        let lineage = self.lineage.as_ref().and_then(|l| {
+        let staged = self.lineage.as_ref().and_then(|l| {
             let history = result.history()?.clone();
             if history.operands != 1 {
                 return None;
@@ -391,7 +405,7 @@ impl Traced {
             let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new() })));
             Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
         });
-        Traced { body: result, lineage, recipe: None }
+        Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
     }
 }
 

@@ -14785,3 +14785,102 @@ fn counted_states_are_states_the_cache_already_holds_weakly() {
     assert!(!model.is_stale());
     all_noted(&model, "after live frames and a Move");
 }
+
+/// A plate with a hole whose floor is rounded, the hole and its round in a rectangular pattern
+/// of `count` copies along X (#27889's plate, smaller).
+fn plate_of_rounded_holes(count: usize) -> Document {
+    let mut doc = Document::new("rounded holes");
+    block(&mut doc, "Plate", Vec3::new(0.0, 0.0, 0.0), [12.0 * count as f64 + 8.0, 20.0, 10.0]);
+    let hole: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [10, 10, 10], "direction": [0, 0, -1], "diameter": "6", "depth": "7",
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole, Some("Hole")).unwrap();
+    let round = FeatureKind::Fillet {
+        faces: Vec::new(),
+        edges: vec![Position(Vec3::new(13.0, 10.0, 3.0))],
+        radius: "2".into(),
+        body: None,
+        style: Default::default(),
+        fit: Default::default(),
+        corner: Default::default(),
+        setbacks: Vec::new(),
+        turn: Default::default(),
+        tangent_chain: false,
+        edge_radii: Vec::new(),
+    };
+    let round = doc.add_feature(round, Some("HoleFloor")).unwrap();
+    let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pattern", "features": [hole, round],
+        "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": count.to_string(), "spacing1": "12"},
+    }))
+    .unwrap();
+    doc.add_feature(pattern, Some("Holes")).unwrap();
+    doc
+}
+
+/// #27889: a pattern's copies of a round that cannot meet are blended in one call after the
+/// first, not one after the other, and the body is the one the copy-by-copy blends make: the
+/// same faces, face names, volume and warnings. Each blend rebuilds the whole body, so one per
+/// copy grew with the copies (96 copies of a hole's round took 85 s). Blending one copy at a time
+/// (the together path switched off) is the reference; the count of copies blended together tells
+/// the two paths apart, as the shape alone would not.
+#[test]
+fn a_patterns_copies_of_a_round_are_blended_together_as_one_by_one_would() {
+    type Shape = (Vec<(String, usize, i64, Vec<String>)>, Vec<(Option<String>, Option<String>)>);
+    let shape = |m: &Model| -> Shape {
+        let bodies = m
+            .state()
+            .bodies
+            .iter()
+            .map(|b| {
+                let v = (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64;
+                (b.name.clone(), b.body.face_count(), v, (*crate::naming::face_names(b)).clone())
+            })
+            .collect();
+        (bodies, m.results.iter().map(|r| (r.error.clone(), r.warning.clone())).collect())
+    };
+    let run = |doc: &Document, min: usize| {
+        super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(min));
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(doc);
+        super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(super::FILLET_COPIES_TOGETHER));
+        (shape(&m), super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get))
+    };
+    let doc = plate_of_rounded_holes(5);
+    let (one_by_one, none) = run(&doc, usize::MAX);
+    let (together, blended) = run(&doc, super::FILLET_COPIES_TOGETHER);
+    assert!(one_by_one.1.iter().all(|(e, _)| e.is_none()), "{:?}", one_by_one.1);
+    assert_eq!(none, 0);
+    // Five holes, the original and four copies: the first copy on its own, the other three together.
+    assert_eq!(blended, 3);
+    // The same faces under the same names; the joint blend lists them in another order.
+    let sorted = |s: &Shape| -> Shape {
+        let mut s = s.clone();
+        for b in &mut s.0 {
+            b.3.sort();
+        }
+        s
+    };
+    assert_eq!(sorted(&together), sorted(&one_by_one));
+    // Each copy rounded its hole's floor: one face per round more than the holes alone make.
+    let holes_only = {
+        let mut d = doc.clone();
+        let round = d.features.iter().find(|f| matches!(f.kind, FeatureKind::Fillet { .. })).unwrap().id;
+        d.feature_mut(round).unwrap().suppressed = true;
+        let mut m = Model::new();
+        m.evaluate(&d);
+        m.state().bodies[0].body.face_count()
+    };
+    assert_eq!(together.0[0].1, holes_only + 5, "{together:?}");
+    // Each copy's round is named after the edge it rounds, as the original's is, not by its place
+    // in the face order (`F4:face:12`), which the order of the blends changes.
+    let pattern = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().id;
+    let hole = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Hole { .. })).unwrap().id;
+    for k in 1..=4 {
+        let want = format!("F{pattern}:blend(F{hole}:bore:base@F{pattern}.{k}|F{hole}:bore:side:0@F{pattern}.{k})");
+        assert!(together.0[0].3.contains(&want), "no `{want}` in {:?}", together.0[0].3);
+    }
+    assert!(!together.0[0].3.iter().any(|n| n.contains(":face:")), "{:?}", together.0[0].3);
+}
