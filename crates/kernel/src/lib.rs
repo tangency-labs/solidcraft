@@ -30,7 +30,6 @@
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
 
-#[cfg(feature = "solidcore")]
 pub mod affine;
 #[cfg(feature = "solidcore")]
 mod blends;

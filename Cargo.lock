@@ -756,6 +756,7 @@ version = "0.1.0"
 dependencies = [
  "cad-nurbs",
  "cad-values",
+ "serde",
 ]
 
 [[package]]
@@ -6795,6 +6796,7 @@ dependencies = [
 name = "solidcraft-kernel"
 version = "0.58.0"
 dependencies = [
+ "cad-geom",
  "log",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
@@ -6805,6 +6807,7 @@ dependencies = [
 name = "solidcraft-kernel-api"
 version = "0.58.0"
 dependencies = [
+ "cad-geom",
  "cad-mesh",
  "cad-values",
  "serde",
@@ -6876,6 +6879,7 @@ dependencies = [
 name = "solidcraft-math"
 version = "0.58.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
 ]
@@ -6965,6 +6969,7 @@ dependencies = [
 name = "solidcraft-sketch"
 version = "0.58.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "harfrust",
  "serde",
