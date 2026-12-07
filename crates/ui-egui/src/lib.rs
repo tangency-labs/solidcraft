@@ -2981,17 +2981,19 @@ impl SolveApp {
         true
     }
 
-    /// Why Repeat can't start the last command here: it is a tool that works only in a sketch,
-    /// none is being edited, and starting it would not open one first.
+    /// Why Repeat can't start the last command here: it is refused because no sketch is being
+    /// edited, and starting it would not open one first.
     pub(crate) fn repeat_refusal(&self) -> Option<String> {
         let (id, label) = self.last_command.as_ref()?;
         let spec = solidcraft_engine::find_command(id)?;
-        if !std::ptr::fn_addr_eq(spec.enabled, solidcraft_engine::cmd::in_sketch as solidcraft_engine::cmd::Enabled)
-            || workspace::starts_a_sketch(self, id)
-        {
+        if workspace::starts_a_sketch(self, id) {
             return None;
         }
-        let why = solidcraft_engine::cmd::in_sketch(&self.session).err()?;
+        // The refusal is compared, not the predicate: the 3D sketch tools give the same one.
+        let why = (spec.enabled)(&self.session).err()?;
+        if solidcraft_engine::cmd::in_sketch(&self.session).err().as_ref() != Some(&why) {
+            return None;
+        }
         Some(format!("{}: {}", self.tr_command(id, label), self.tr_label(&why)))
     }
 

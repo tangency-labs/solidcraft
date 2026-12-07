@@ -2646,6 +2646,13 @@ mod tests {
         let (message, _, error) = h.app.status.clone().expect("Repeat says why");
         assert!(!error && message.contains("no sketch is being edited"), "{message} {error}");
         assert!(h.app.tool.is_none() && h.app.dialog.is_none());
+        // A 3D sketch tool is refused the same way, and a face's menu keeps Repeat, greyed.
+        h.app.last_command = Some(("sketch.line3d".into(), "3D Line".into()));
+        assert!(h.app.repeat_refusal().is_some());
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("select.set", json!({"items": [{"type": "face", "body": "Body1", "index": 0, "point": [0, 0, 0]}]})).unwrap();
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        assert!(menu.iter().any(|i| i.id == "ui.repeat" && !i.enabled), "{:?}", menu.iter().map(|i| &i.label).collect::<Vec<_>>());
     }
 
     #[test]
