@@ -242,7 +242,9 @@ mod tests {
         let solved = state.surface_sketches.first().expect("a solved surface sketch");
         assert!(solved.report.solved(), "{:?}", solved.report.status);
         let line = solved.lines.first().expect("a lifted line");
-        assert!(line.len() >= 2, "{line:?}");
+        // A chart-straight segment is not a straight surface curve: the lift must be split along
+        // the face, or the drawn line is a chord through the body (two points, both on the wall).
+        assert!(line.len() > 2, "a chord, not a curve on the face: {line:?}");
         for point in line {
             let radius = (point[0] * point[0] + point[1] * point[1]).sqrt();
             assert!((radius - 5.0).abs() < 1e-6, "not on the wall: {point:?}");
