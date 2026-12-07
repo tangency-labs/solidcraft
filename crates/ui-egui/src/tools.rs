@@ -1484,7 +1484,7 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
 /// edge is taken rather than its vertex (#12092). Tangent also takes a curve's end point: that
 /// end then lies on the other curve. A body's vertex ends no sketch curve, so Tangent takes the
 /// edge there too.
-fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
+pub(crate) fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
     let points = match cmd {
         "sketch.constraint.collinear" | "sketch.constraint.equal" | "sketch.constraint.parallel" | "sketch.constraint.perpendicular" => false,
         "sketch.constraint.tangent" => true,
