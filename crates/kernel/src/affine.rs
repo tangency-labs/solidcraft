@@ -222,9 +222,10 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
 /// its bottom edge from `bl` to `br`, its top-left corner `top_left` when it may stretch, else
 /// `aspect` (height over width) times as high as wide. `None` for no area.
 pub fn rect_of_aspect(bl: [f64; 2], br: [f64; 2], top_left: Option<[f64; 2]>, aspect: f64) -> Option<[[f64; 2]; 4]> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rect_of_aspect(bl, br, top_left, aspect),
-    }
+    // The picture's plane is the sketch's, z = 0 with its normal along z.
+    let on = |[x, y]: [f64; 2]| [x, y, 0.0];
+    let corners = cad_geom::affine::rect_of_aspect(on(bl), on(br), top_left.map(on), [0.0, 0.0, 1.0], aspect)?;
+    Some(corners.map(|[x, y, _]| [x, y]))
 }
 
 /// The plane through `origin` with the unit, square axes `x` and `y` brought onto the line
@@ -233,9 +234,7 @@ pub fn rect_of_aspect(bl: [f64; 2], br: [f64; 2], top_left: Option<[f64; 2]>, as
 /// it comes back unchanged. The new origin and axes; `None` for a number not finite or a line
 /// square to the plane.
 pub fn plane_onto_line(origin: [f64; 3], x: [f64; 3], y: [f64; 3], at: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], [[f64; 3]; 2])> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.plane_onto_line(origin, x, y, at, dir),
-    }
+    cad_geom::affine::plane_onto_line(origin, x, y, at, dir).map(|(o, x, y)| (o, [x, y]))
 }
 
 /// The opposite corner of an axis-aligned rectangle from its anchor `a` and cursor `h`.
@@ -244,49 +243,37 @@ pub fn plane_onto_line(origin: [f64; 3], x: [f64; 3], y: [f64; 3], at: [f64; 3],
 /// non-finite or overflowing numbers, or a collapsed square. A normal rectangle may have
 /// a collapsed extent during placement.
 pub fn rectangle_corner(a: [f64; 2], h: [f64; 2], centered: bool, square: bool, width: Option<f64>, height: Option<f64>) -> Option<[f64; 2]> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rectangle_corner(a, h, centered, square, width, height),
-    }
+    cad_geom::planar::rectangle_corner(a, h, centered, square, width, height)
 }
 
 /// A rectangle's base length and signed perpendicular cursor height. A zero height is valid;
 /// a zero base, non-finite input or overflowing arithmetic returns `None`.
 pub fn rectangle_three_point_dimensions(a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<(f64, f64)> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rectangle_three_point_dimensions(a, b, h),
-    }
+    cad_geom::planar::rectangle_three_point_dimensions(a, b, h)
 }
 
 /// The corners `[a, b, far_from_b, far_from_a]` on an edge and the cursor's side. A square keeps
 /// the first edge's length; otherwise the cursor sets the perpendicular height. A cursor on
 /// the edge chooses its left for a square. `None` for collapsed or bad geometry.
 pub fn rectangle_three_point(a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool) -> Option<[[f64; 2]; 4]> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.rectangle_three_point(a, b, h, square),
-    }
+    cad_geom::planar::rectangle_three_point(a, b, h, square)
 }
 
 /// How a rectangle `aspect` times as high as wide fits a frame pinned at `bl`, `br` and `tl`:
 /// its width, and whether the frame stretches it. `None` for no area.
 pub fn fit_aspect(bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.fit_aspect(bl, br, tl, aspect),
-    }
+    cad_geom::affine::fit_aspect(bl, br, tl, aspect)
 }
 
 /// The quad `corners` offset `lift` from its own plane on both sides. `None` for numbers not
 /// finite or no area.
 pub fn offset_quad(corners: [[f64; 3]; 4], lift: f64) -> Option<OffsetQuad> {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.offset_quad(corners, lift),
-    }
+    cad_geom::affine::offset_quad(corners, lift)
 }
 
 /// The point `s` along edge `u` and `t` along edge `v` of the parallelogram at `corner`.
 pub fn parallelogram_point(corner: [f64; 3], u: [f64; 3], v: [f64; 3], s: f64, t: f64) -> [f64; 3] {
-    match which(OpKind::Affine) {
-        Which::Solidcore => Solidcore.parallelogram_point(corner, u, v, s, t),
-    }
+    cad_geom::affine::parallelogram_point(corner, u, v, s, t)
 }
 
 /// A planar point in units of the axis-aligned chord from `leading_x` to `trailing_x`, its
