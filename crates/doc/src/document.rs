@@ -3454,6 +3454,10 @@ pub enum FeatureKind {
         /// is. Designs saved before To Next carry none.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         to_next: bool,
+        /// Sweep each run of spans of one spline or ellipse as one wall, as Extrude's solid walls
+        /// are. Designs saved before keep a wall per span, so their stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.
@@ -3589,6 +3593,14 @@ pub enum FeatureKind {
         /// loft's; only where both ends are g0.
         #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
         leave: [Option<LoftEndLeave>; 2],
+        /// Ends above g0 through planar sketch sections leave towards the next section's centre,
+        /// sampled at stations (or, for one g1 end between two closed sections, along the centre
+        /// connector), as designs saved before #20545's square ends built them, so their result
+        /// stays as it was (`format/pending/surface-loft-square-ends.rs`). Off for a new surface
+        /// loft, and for a redefine that changes the continuity: its ends are square to their
+        /// sections' planes, exactly, as a solid loft's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sampled_ends: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -6525,6 +6537,12 @@ pub struct Document {
     /// (`format/pending/certify-geometry.rs`); written only when on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub certify_geometry: bool,
+    /// The kernel route the design was last saved on, when it was not all solidcore
+    /// ([`crate::kernel_stamp`], `format/pending/design-kernel-route.rs`): left out otherwise, so
+    /// the designs built on solidcore keep their bytes. Opening it on another route says what
+    /// differs; nothing reads it to build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<crate::kernel_stamp::DesignKernel>,
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
@@ -7033,6 +7051,7 @@ impl Document {
             name: name.into(),
             units: default_units(),
             certify_geometry: false,
+            kernel: None,
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),
