@@ -126,3 +126,4 @@ pub mod smooth_interior_plan;
 pub mod station;
 pub mod tay;
 pub mod taylor_model;
+pub mod wall_plane;

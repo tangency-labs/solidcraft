@@ -10,9 +10,9 @@
 //! canvases must call `navigation::handle` rather than reading drags or the wheel themselves;
 //! `hand_rolled_camera_input_is_rejected` fails when they do.
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::points::{centroid_and_mean_radius, point_displacement, point_distance};
 use solidcraft_viewport::Camera;
@@ -849,6 +849,50 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
     app.viewport.spin = spin;
 }
 
+/// The drag under way in a camera view drawn in the same frame as the model view (the Endplate
+/// Connector's sketch), swapped in round its navigation: neither view takes up the other's drag,
+/// nor ends it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ViewDrag {
+    button_nav: Option<crate::viewport::ButtonNav>,
+    primary_nav: Option<NavMode>,
+    modifier_nav: Option<(NavMode, Pos2)>,
+    right_drag: bool,
+    zoom_shortcut_drag: bool,
+    form_shift_press: bool,
+    orbit_from: Option<OrbitFrom>,
+    orbit_flip: Option<bool>,
+    orbit_roll: Option<bool>,
+    orbit_pivot: Option<Vec3>,
+    orbit_pivot_at: Option<Pos2>,
+    orbit_mark: Option<Vec3>,
+    cursor_wrap: Option<egui::Vec2>,
+}
+
+impl ViewDrag {
+    /// A drag of this view's is under way: its button still down, or let go this frame.
+    pub(crate) fn active(&self) -> bool {
+        self.button_nav.is_some() || self.primary_nav.is_some() || self.right_drag || self.zoom_shortcut_drag || self.orbit_from.is_some()
+    }
+
+    pub(crate) fn swap(&mut self, app: &mut SolveApp) {
+        let v = &mut app.viewport;
+        std::mem::swap(&mut self.button_nav, &mut v.button_nav);
+        std::mem::swap(&mut self.primary_nav, &mut v.primary_nav);
+        std::mem::swap(&mut self.modifier_nav, &mut v.modifier_nav);
+        std::mem::swap(&mut self.right_drag, &mut v.right_drag);
+        std::mem::swap(&mut self.zoom_shortcut_drag, &mut v.zoom_shortcut_drag);
+        std::mem::swap(&mut self.form_shift_press, &mut v.form_shift_press);
+        std::mem::swap(&mut self.orbit_from, &mut v.orbit_from);
+        std::mem::swap(&mut self.orbit_flip, &mut v.orbit_flip);
+        std::mem::swap(&mut self.orbit_roll, &mut v.orbit_roll);
+        std::mem::swap(&mut self.orbit_pivot, &mut v.orbit_pivot);
+        std::mem::swap(&mut self.orbit_pivot_at, &mut v.orbit_pivot_at);
+        std::mem::swap(&mut self.orbit_mark, &mut v.orbit_mark);
+        std::mem::swap(&mut self.cursor_wrap, &mut v.cursor_wrap);
+    }
+}
+
 /// Navigation runs before tool dialogs. Keep a middle press's clipboard side effects out of
 /// their focused editors, including on release after the pointer has crossed a field.
 fn consume_middle_paste(app: &SolveApp, ui: &egui::Ui, rect: Rect, resp: &egui::Response) {
@@ -980,8 +1024,17 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 input_rect.contains(p) && !on_control(p) && ui.ctx().layer_id_at(p).is_some_and(crate::ui_kit::container::is_canvas)
             }));
     app.viewport.mouse = hover.filter(|_| inside);
+    // Arcball needs the live pointer even when the drag leaves the view: `mouse` is cleared
+    // outside, and falling back to the press origin would project the wrong sphere points.
+    let drag_pointer = ui.input(|i| {
+        let dragging = i.pointer.button_down(egui::PointerButton::Middle)
+            || i.pointer.button_down(egui::PointerButton::Secondary)
+            || i.pointer.button_down(egui::PointerButton::Primary);
+        dragging.then(|| i.pointer.latest_pos()).flatten()
+    });
+    app.viewport.nav_pointer = drag_pointer;
     // Sketch snap suppression is set once in `viewport::show` from preferences.
-    let middle_double = middle_double_click(app, ui, inside);
+    let middle_double = middle_double_click(app, ui, rect, inside, hover);
     // CATIA's middle click: the point under the pointer comes to the middle of the view, which is
     // also what the next orbit turns about. A double-click (Home or Fit) keeps its own meaning.
     middle_click_recentre(app, ui, inside, rect, middle_double);
@@ -1360,6 +1413,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             None
         }
     };
+    // FreeCAD's Blender style pans when the left and right buttons are dragged together. The
+    // Blender preset binds neither button to pan, so add the chord only in arcball mode.
+    let left_right_pan = app.preferences.arcball_orbit && app.preferences.nav == "blender" && right_drag && primary_down && !middle && dragging;
+    let button_mode = if left_right_pan { Some(NavMode::Pan) } else { button_mode };
     // Without orbit (a flat page), bindings that orbit do nothing.
     let allowed = |m: NavMode| caps.orbit || m != NavMode::Orbit;
     let motion = match toggled_hover {
@@ -1444,11 +1501,22 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), at);
                 (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
                 app.viewport.orbit_mark = orbit_mark(app, pivot);
-                if let Some(pivot) = pivot {
-                    params["pivot"] = json!(pivot);
+                if app.preferences.arcball_orbit {
+                    // Pointer-motion orbits (a navigation-bar mode or a modifier without a
+                    // captured button) must use the same arcball projection as a drag; the
+                    // view.navigate command below only knows the two axis-based styles.
+                    app.cancel_view_animation();
+                    let current = app.viewport.nav_pointer.or(hover).unwrap_or(rect.center());
+                    arcball_camera_styled(app, rect, f64::from(delta.x), f64::from(delta.y), current, pivot);
+                } else {
+                    if let Some(pivot) = pivot {
+                        params["pivot"] = json!(pivot);
+                    }
+                    camera_motion(app, rect, params);
                 }
+            } else {
+                camera_motion(app, rect, params);
             }
-            camera_motion(app, rect, params);
         }
     } else if mode == Some(NavMode::Orbit) {
         let press = ui.input(|i| i.pointer.press_origin());
@@ -1916,6 +1984,9 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     }
     if around_cursor {
         orbit_styled(app, rect, dx, dy, press, free_style);
+    } else if app.preferences.arcball_orbit {
+        let current = app.viewport.nav_pointer.or(app.viewport.mouse).or(press).unwrap_or(rect.center());
+        arcball_camera_styled(app, rect, dx, dy, current, None);
     } else {
         orbit_camera_styled(app, dx, dy, free_style);
     }
@@ -1931,7 +2002,7 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     snap_orbit_with_pivot(app, displayed, previous_free, snap, free_style, pivot);
 }
 
-/// Orbit drag for the custom Navigation Cube: rotates about `Origin` when configured, otherwise
+/// Orbit drag for the custom Navigator: rotates about `Origin` when configured, otherwise
 /// about the model's visible center (`kept_view_middle`) so the object turns in place (#26176).
 pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, snap: bool) {
     let free_style = app.preferences.free_orbit;
@@ -2057,7 +2128,7 @@ pub(crate) fn centred_pivot(app: &SolveApp) -> Option<Vec3> {
 /// clicks count: a press that moves (a pan or orbit drag) or is held is not one, and the two
 /// clicks must both be the middle button's, close together in time and place. Returns whether
 /// this frame's middle click was such a double-click's second.
-pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, inside: bool) -> bool {
+pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, rect: Rect, inside: bool, hover: Option<Pos2>) -> bool {
     use egui::PointerButton::Middle;
     let (double, releases, middle, other, dragging) = ui.input(|i| {
         (
@@ -2068,6 +2139,16 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, inside: boo
             i.pointer.is_decidedly_dragging(),
         )
     });
+    // FreeCAD's Blender style re-centres the view on a quick middle click. SolidCraft's
+    // double-click preference stays in charge of Home/Fit, so only the opt-in arcball mode adds it.
+    // A preset whose middle click already centres (CATIA, `middle_click_recentre`) keeps its own.
+    let single = app.preferences.arcball_orbit && !crate::prefs::middle_click_centres(app) && middle && inside && !other && !dragging && !double;
+    if single {
+        let at = hover.unwrap_or(rect.center());
+        let point = crate::prefs::pivot_under(app, &crate::viewport::projection(app, rect), at);
+        app.cancel_view_animation();
+        app.cam.target = point;
+    }
     // egui pairs clicks of any buttons; the first click must have been the middle one too (or
     // both arrive in this frame).
     let go = double && inside && !other && (app.viewport.middle_clicked || releases >= 2);
@@ -2100,6 +2181,11 @@ fn orbit_styled(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: O
     let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
     (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
     app.viewport.orbit_mark = orbit_mark(app, pivot);
+    if app.preferences.arcball_orbit {
+        let current = app.viewport.nav_pointer.or(app.viewport.mouse).or(press).unwrap_or(rect.center());
+        arcball_camera_styled(app, rect, dx, dy, current, pivot);
+        return;
+    }
     apply_orbit_with_pivot(app, rect, dx, dy, pivot, free_style);
 }
 
@@ -2159,7 +2245,7 @@ const UNROLL_TRAVEL: f64 = 240.0;
 /// cannot see (the origin, the model point under the cursor; the view's centre is what the eye
 /// already holds still) and Mark the orbit point is on (#17474).
 fn orbit_mark(app: &SolveApp, pivot: Option<Vec3>) -> Option<Vec3> {
-    pivot.filter(|_| app.preferences.mark_orbit_point && app.preferences.orbit_around != OrbitAround::ViewCentre)
+    pivot.filter(|_| app.preferences.mark_orbit_point && (app.preferences.arcball_orbit || app.preferences.orbit_around != OrbitAround::ViewCentre))
 }
 
 /// The point an orbit turns about, by Orbit around: the view's centre ([`view_middle`]), the world origin, or the
@@ -2781,6 +2867,47 @@ fn roll_drag(app: &mut SolveApp, rect: Rect, press: Option<Pos2>, now: Option<Po
         let coords = app.cam.frame_coords(about);
         app.cam.roll_by(turn);
         app.cam.place(about, coords);
+    }
+}
+
+/// The sheet's centre in NDC and its sensitivity scale. `NavigationStyle::spinInternal` moves the
+/// sphere to the rotation centre and multiplies sensitivity by `1 + |centre|`; Coin's sphere
+/// radius is `0.8 * that`, which the sheet's NDC formula already carries.
+///
+/// The projection uses the camera the picture is actually drawn with: `view_fov()` differs from
+/// `app.cam.fov` when the perspective switch is on, and a projection at the wrong fov puts the
+/// centre and its scale at the wrong screen position.
+fn arcball_centre(app: &SolveApp, rect: Rect, pivot: Option<Vec3>) -> ((f64, f64), f64) {
+    let w = rect.width().max(1.0) as f64;
+    let h = rect.height().max(1.0) as f64;
+    let Some(p) = pivot else { return ((0.0, 0.0), 1.0) };
+    let Some((x, y, _)) = crate::viewport::drawn_camera(app).to_screen(p, w, h, 0.0) else {
+        return ((0.0, 0.0), 1.0);
+    };
+    let centre = (2.0 * x / w - 1.0, 1.0 - 2.0 * y / h);
+    (centre, solidcraft_viewport::arcball::sphere_scale(centre))
+}
+
+/// A pointer position in the viewport's normalised device coordinates, the sheet's own space.
+fn arcball_ndc(rect: Rect, at: Pos2) -> (f64, f64) {
+    let w = rect.width().max(1.0) as f64;
+    let h = rect.height().max(1.0) as f64;
+    (2.0 * f64::from(at.x - rect.left()) / w - 1.0, 1.0 - 2.0 * f64::from(at.y - rect.top()) / h)
+}
+
+/// Rotate the camera by the sheet's rotation from the previous pointer position to the current
+/// one. The maths is [`solidcraft_viewport::arcball`]; FreeCAD's `r.invert()` is the negative sign
+/// below, which also matches SolidCraft's view-axis orbit: dragging right turns the model right.
+fn arcball_camera_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, current: Pos2, pivot: Option<Vec3>) {
+    let (centre, scale) = arcball_centre(app, rect, pivot);
+    let previous = current - vec2(dx as f32, dy as f32);
+    let turn = solidcraft_viewport::arcball::rotation(arcball_ndc(rect, previous), arcball_ndc(rect, current), centre);
+    let Some((axis, angle)) = turn else { return };
+    let keep = pivot.map(|p| app.cam.frame_coords(p));
+    let turns = -angle * f64::from(app.preferences.arcball_sensitivity) * scale;
+    app.cam.rotate_in_view(axis * turns);
+    if let (Some(p), Some(coords)) = (pivot, keep) {
+        app.cam.place(p, coords);
     }
 }
 
@@ -4085,6 +4212,8 @@ mod tests {
         // Shift+middle is Fusion's orbit: Shift is needed, and Alt on top of it is spare.
         assert_eq!(flip("fusion", "alt", Some(NavButton::Middle), Modifiers::SHIFT), Some(false));
         assert_eq!(flip("fusion", "alt", Some(NavButton::Middle), Modifiers::SHIFT | Modifiers::ALT), Some(true));
+        // Ctrl+Shift+middle is Fusion's zoom (#26242), not an orbit with Ctrl to spare.
+        assert_eq!(flip("fusion", "ctrl", Some(NavButton::Middle), Modifiers::SHIFT | Modifiers::CTRL), Some(false));
         // Ctrl+middle pans in Solidworks: no orbit, so nothing to switch.
         assert_eq!(flip("solidworks", "ctrl", Some(NavButton::Middle), Modifiers::CTRL), Some(false));
         assert_eq!(flip("solidworks", "alt", Some(NavButton::Middle), Modifiers::ALT), Some(true));
@@ -7600,7 +7729,7 @@ mod view_key_tests {
     /// sketch's own normal (X × Z, along -Y here), its +X points to the screen's right.
     #[test]
     fn a_sketch_look_at_under_a_frame_keeps_its_x_to_the_right() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_viewport::{Camera, ViewFrame};
         let f = ViewFrame::new(Vec3::Z, -Vec3::Y).unwrap();
         let cam = Camera { frame: Some(f), ..Default::default() }.looking_from(-Vec3::Y);

@@ -18,8 +18,8 @@ use solidcraft_geom::prelude::*;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::Aabb3;
 
 use solidcraft_sketch::linalg;
@@ -3820,9 +3820,12 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
 /// not have is a copy `expand` gave a place of its own.
 fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, analysis: Analysis, start: Start) -> Solution {
     let mut sol = Solution::default();
-    let mut vals = joint_values(asm);
     // The rigid groups' joints, after the design's own.
     let held_contents = doc.rigid_group_joints();
+    // Two occurrences that several joints lock together solve as one rigid joint ([`rigid_pairs`]).
+    let collapsed = rigid_pairs::collapse(doc, asm, st, held, &held_contents);
+    let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
+    let mut vals = joint_values(asm);
     let Built { mut tree, mut placed, closing, mut dof, afloat, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
@@ -3948,6 +3951,9 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     sol.world = placed;
     sol.dof = dof;
     sol.ungrounded = afloat;
+    if let Some(collapsed) = &collapsed {
+        collapsed.fold(&mut sol, analysis);
+    }
     sol
 }
 
@@ -4533,6 +4539,8 @@ pub use relations::relation_values;
 #[path = "joints_rigid_groups.rs"]
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;
+#[path = "joints_rigid_pairs.rs"]
+mod rigid_pairs;
 
 /// The rest angle that turns B least as joint `j` is made, as B sits now: `j`'s own angle within
 /// a half turn, or that half turn more, about the joint's z. Origins whose x is chosen for them
@@ -4561,6 +4569,51 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
         (Some(none), Some(half)) if half + 1e-9 < none => base + pi,
         _ => base,
     }
+}
+
+/// The values of joint `j` that come nearest to holding both its parts where the design places
+/// them now, with its origins where the model `st` has them now (#26624). A Move/Copy that moves
+/// the body an origin is on moves the origin inside its part; with the values the joint has, the
+/// solve would put the part back by that move. With these it keeps the part where it was moved
+/// in the directions the joint leaves free, and undoes only what the joint does not allow. Values
+/// that follow an expression keep theirs, the others stay within their limits. None when a side
+/// can't be placed, or for a joint that has no values.
+pub fn values_holding_poses(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec<f64>> {
+    let n = j.kind.dofs().len();
+    if n == 0 {
+        return None;
+    }
+    let fa = j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?);
+    let fb = resolve_origin(doc, st, &j.b).ok()?;
+    let world = |occ: u64| if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) };
+    let (ta, tb) = (world(j.a.occurrence), world(j.b.occurrence));
+    let mut x = j.values.clone();
+    x.resize(n, 0.0);
+    clamp(j, &mut x);
+    let bounds: Vec<(f64, f64)> = x
+        .iter()
+        .enumerate()
+        .map(|(i, v)| match j.limits.get(i) {
+            _ if j.exprs.value(i).is_some() => (*v, *v),
+            Some(Some((lo, hi))) => (lo.min(*hi), hi.max(*lo)),
+            _ => (f64::NEG_INFINITY, f64::INFINITY),
+        })
+        .collect();
+    // Where B's frame is for the values against where it is: its origin, and its axes at 10 mm
+    // so that a turn weighs about as much as a move across a small part.
+    let mut gaps = |q: &[f64]| -> Option<Vec<f64>> {
+        let m = through(j, &(fa, fb), q, true, &ta)?;
+        let mut out = Vec::with_capacity(12);
+        for (row, weight) in [(3, 1.0), (0, 10.0), (1, 10.0), (2, 10.0)] {
+            for c in 0..3 {
+                out.push((m[row][c] - tb[row][c]) * weight);
+            }
+        }
+        out.iter().all(|v| v.is_finite()).then_some(out)
+    };
+    // The fit need not close: what is left over is what the joint does not allow.
+    least_squares(&mut gaps, &mut x, &bounds, 1e-9);
+    x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
 /// The frame matrix for an explicit origin / z / x (public for commands).
