@@ -1617,32 +1617,6 @@ mod tests {
         }
     }
 
-    /// With the loopback registered, its primitives carry the history and construction sources
-    /// solidcore gives its own: a box whose far corner is a sum that does not come out exact
-    /// (`2.4 + 4.0`, whose top face the kernel puts at 6.3999999999999995), a cylinder and a
-    /// sphere. A box cut from a lid flush with its top then names its faces as solidcore's does.
-    #[test]
-    fn a_registered_kernels_primitives_carry_construction_sources() {
-        let v = Vec3::new;
-        let make = || {
-            let lid = crate::box_solid(v(100.0, 0.0, 0.0), v(176.8, 89.3, 2.4)).unwrap();
-            let window = crate::box_solid(v(127.4, 84.0, 2.4), v(127.4 + 22.0, 84.0 + 6.0, 2.4 + 4.0)).unwrap();
-            let cut = crate::boolean(&lid, &window, crate::BoolOp::Cut).unwrap().unwrap();
-            let rod = crate::cylinder(v(1.0, 2.0, 0.3), v(0.0, 0.6, 0.8), 1.7, 9.1).unwrap();
-            let ball = crate::sphere(v(0.1, 0.2, 0.3), 2.9).unwrap();
-            [window, cut, rod, ball]
-        };
-        let want = make();
-        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
-        for (what, got, want) in ["box", "cut flush", "cylinder", "sphere"].into_iter().zip(&got).zip(&want).map(|((w, g), x)| (w, g, x)) {
-            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
-            assert_eq!(got.face_sources(), want.face_sources(), "{what}: solidcore's construction sources");
-            assert_eq!(got.history(), want.history(), "{what}: solidcore's history");
-        }
-        assert!(got[0].held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "the loopback holds the box");
-        assert!(want[0].face_sources().is_some_and(|s| s.iter().all(Option::is_some)), "solidcore names every face of its box");
-    }
-
     /// With the loopback registered, its booleans carry what solidcore's carry beside the shape,
     /// from the operands as the model holds them (the loopback runs them on its own forms, which
     /// know nothing the model set after): the planar roles of certified boxes through a join and
@@ -1652,11 +1626,13 @@ mod tests {
     #[test]
     fn a_registered_kernels_booleans_carry_the_operands_roles() {
         let v = Vec3::new;
-        let make = || {
-            let a = crate::box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap().with_box_certificate(1).unwrap();
-            let b = crate::box_solid(v(10.0, 5.0, 0.0), v(30.0, 15.0, 15.0)).unwrap().with_box_certificate(2).unwrap();
-            let far = crate::box_solid(v(50.0, 0.0, 0.0), v(60.0, 10.0, 10.0)).unwrap();
-            let flush = crate::box_solid(v(5.0, 5.0, 10.0), v(5.0 + 2.2, 5.0 + 0.6, 10.0 + 0.4)).unwrap().with_box_certificate(3).unwrap();
+        // The boxes as the router makes them: solidcore's own, and with the loopback registered
+        // the loopback's, adopted (crates/kernel's modelling.rs).
+        let make = |box_solid: &dyn Fn(Vec3, Vec3) -> Body| {
+            let a = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).with_box_certificate(1).unwrap();
+            let b = box_solid(v(10.0, 5.0, 0.0), v(30.0, 15.0, 15.0)).with_box_certificate(2).unwrap();
+            let far = box_solid(v(50.0, 0.0, 0.0), v(60.0, 10.0, 10.0));
+            let flush = box_solid(v(5.0, 5.0, 10.0), v(5.0 + 2.2, 5.0 + 0.6, 10.0 + 0.4)).with_box_certificate(3).unwrap();
             let joined = crate::boolean(&a, &b, crate::BoolOp::Union).unwrap().unwrap();
             let cut = crate::boolean(&a, &b, crate::BoolOp::Cut).unwrap().unwrap();
             let apart = crate::boolean(&a, &far, crate::BoolOp::Cut).unwrap().unwrap();
@@ -1666,8 +1642,13 @@ mod tests {
             let again = crate::boolean(&cut, &b, crate::BoolOp::Cut).unwrap().unwrap();
             [joined, cut, apart, ribbed, again]
         };
-        let want = make();
-        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
+        let want = make(&|a, b| crate::box_solid(a, b).unwrap());
+        let adopted = |a, b| {
+            use solidcraft_kernel_api::HeldKernel;
+            let p = solidcraft_kernel_api::Primitive::Box { a, b };
+            crate::adopt::primitive(&p, LoopbackKernel.primitive(&p).unwrap().unwrap()).unwrap()
+        };
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || make(&adopted));
         for (what, got, want) in ["join", "cut", "cut apart", "join flush", "cut again"].into_iter().zip(&got).zip(&want).map(|((w, g), x)| (w, g, x))
         {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");

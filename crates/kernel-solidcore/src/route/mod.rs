@@ -19,14 +19,6 @@ mod tests {
     use super::*;
     use solidcore_record::Vec3;
 
-    #[test]
-    fn a_routed_box_is_the_adapters_box() {
-        let (a, b) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 3.0, 4.0));
-        let routed = box_solid(a, b).unwrap();
-        let direct = crate::build::box_solid(a, b).unwrap();
-        assert_eq!(routed.record(), direct.record());
-    }
-
     fn records(bodies: &[crate::body::Body]) -> Vec<&solidcore_record::brep::Brep> {
         bodies.iter().map(|b| b.record()).collect()
     }
@@ -83,7 +75,7 @@ mod tests {
     #[test]
     fn routed_fillets_and_chamfers_are_the_adapters() {
         use crate::{ChamferSide, FilletTurn};
-        let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
         let edges = [Vec3::new(30.0, 40.0, 20.0), Vec3::new(60.0, 20.0, 20.0), Vec3::new(60.0, 40.0, 10.0)];
         let (routed, gone) = fillet_removing(&b, &edges, 3.0, FilletTurn::Mitre).unwrap();
         let (direct, gone_direct) = crate::blend::fillet_removing(&b, &edges, 3.0, FilletTurn::Mitre).unwrap();
@@ -114,7 +106,7 @@ mod tests {
     #[test]
     fn routed_drafts_and_splits_are_the_adapters() {
         use solidcore_record::Plane;
-        let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
         let side = [Vec3::new(20.0, 5.0, 5.0)];
         assert_eq!(
             draft(&b, &side, &Plane::XY, Vec3::Z, 0.1).unwrap().record(),
