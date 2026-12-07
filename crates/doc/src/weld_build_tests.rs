@@ -93,6 +93,97 @@ fn a_weld_that_runs_closed_round_its_joint_gets_the_all_around_mark() {
     assert!(!marked(along_foot, &[("web", &web), ("base", &base)]), "along a web's straight foot");
 }
 
+/// T350 (Q277): a butt weld with groove `flare_bevel` and a face pick on a round bar lying on a
+/// plate and one on the plate builds the flush flare-bevel on the side the bar was picked (Q275):
+/// r² (1 − π/4) along the bar's 60, here and on the parts moved and read back.
+#[test]
+fn a_flare_bevel_groove_weld_builds_from_its_record() {
+    let build = |there: bool| {
+        let rod = solidcraft_kernel::cylinder([0.0, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+        let [rod, plate] = placed([rod, block([-30.0, -40.0, 0.0], [30.0, 40.0, 8.0])], there);
+        let side = rod.face_hits_by_ray(at([30.0, 0.0, 13.0], there), dir([-1.0, 0.0, 0.0], there)).unwrap()[0];
+        let top = at([20.0, 0.0, 8.0], there);
+        let groove = vec![face("plate", face_at(&plate, dir(UP, there), top), top), face("rod", side.face, side.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            s.groove = "flare_bevel".into();
+            s.face = "flat".into();
+        });
+        let weld = build_weld(&s, &[("rod", &rod), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(weld.notices.is_empty(), "{:?}", weld.notices);
+        weld.bodies
+    };
+    let here = build(false);
+    let want = 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 60.0;
+    let got = here[0].volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
+    assert!(here[0].exact_bounds().unwrap().min.x > -1e-6, "the side picked, +x");
+    same_moved(&here, &build(true), "flare-bevel");
+}
+
+/// CodeRabbit on #27469: a flare groove does not drop what it cannot build. With an added fillet,
+/// or with a backing strip (its root and its pick), it is refused; without them it builds.
+#[test]
+fn a_flare_groove_weld_with_an_added_fillet_or_a_backing_strip_is_refused() {
+    let rod = solidcraft_kernel::cylinder([0.0, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+    let plate = block([-30.0, -40.0, 0.0], [30.0, 40.0, 8.0]);
+    let side = rod.face_hits_by_ray([30.0, 0.0, 13.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [20.0, 0.0, 8.0];
+    let bottom = [0.0, 0.0, 0.0];
+    let weld = |edit: &dyn Fn(&mut WeldSettings)| {
+        let groove = vec![face("plate", face_at(&plate, UP, top), top), face("rod", side.face, side.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            s.groove = "flare_bevel".into();
+            s.face = "flat".into();
+            edit(s);
+        });
+        build_weld(&s, &[("rod", &rod), ("plate", &plate)])
+    };
+    assert!(weld(&|_| {}).is_ok(), "no fillet, no backing");
+    assert!(weld(&|s| s.add_fillet = false).is_ok(), "the fillet left off");
+    let fillet = weld(&|s| s.add_fillet = true).err();
+    assert!(matches!(fillet, Some(WeldBuildRefusal::NotBuiltYet(_))), "{fillet:?}");
+    let backing = weld(&|s| {
+        s.root = "backing_permanent".into();
+        s.picks.insert("backing".into(), vec![face("plate", face_at(&plate, [0.0, 0.0, -1.0], bottom), bottom)]);
+    })
+    .err();
+    assert!(matches!(backing, Some(WeldBuildRefusal::NotBuiltYet(_))), "{backing:?}");
+}
+
+/// T350 (Q277, Q276): a butt weld with groove `flare_v` and a face pick on each of two round bars
+/// 1 mm apart builds the flare-V on the side picked, filled to where they come nearest and closed
+/// flat across the gap: 11 × 5 between their axes and their tops less two quarter discs, along
+/// 60. Within the gap band it builds silent; with the user's gap band at 0.5 mm it says so.
+#[test]
+fn a_flare_v_groove_weld_builds_from_its_record() {
+    let build = |there: bool, band: Option<f64>| {
+        let rod = |x: f64| solidcraft_kernel::cylinder([x, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+        let [a, b] = placed([rod(-5.5), rod(5.5)], there);
+        let hit = |r: &Body, x: f64| r.face_hits_by_ray(at([x, 0.0, 40.0], there), dir([0.0, 0.0, -1.0], there)).unwrap()[0];
+        let (ha, hb) = (hit(&a, -5.5), hit(&b, 5.5));
+        let groove = vec![face("a", ha.face, ha.point), face("b", hb.face, hb.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            s.groove = "flare_v".into();
+            s.face = "flat".into();
+            if let Some(g) = band {
+                s.tolerances.insert("gap".into(), g);
+            }
+        });
+        let weld = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{e}"));
+        (weld.bodies, weld.notices)
+    };
+    let (here, notices) = build(false, None);
+    assert!(notices.is_empty(), "{notices:?}");
+    let want = (55.0 - 2.0 * 25.0 * std::f64::consts::FRAC_PI_4) * 60.0;
+    let got = here[0].volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
+    let b = here[0].exact_bounds().unwrap();
+    assert!((b.min.z - 13.0).abs() < 1e-6 && (b.max.z - 18.0).abs() < 1e-6, "the side picked, above: {b:?}");
+    same_moved(&here, &build(true, None).0, "flare-V");
+    let (_, notices) = build(false, Some(0.5));
+    assert!(matches!(notices.as_slice(), [WeldNotice::Groove(n)] if n.text.contains("1.00 mm apart") && !n.warning), "{notices:?}");
+}
+
 #[test]
 fn a_fillet_between_two_parts_builds_from_its_record() {
     let build = |there: bool| {
