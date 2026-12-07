@@ -763,8 +763,12 @@ pub fn set_uv_trim_curve(
         }
         return Ok(None);
     }
-    for member in [Some(eu), mate_eu].into_iter().flatten() {
-        invalidate_face_tree(b, member)?;
+    // Installing a missing trim does not replace geometry a completed tree
+    // read. It can also happen on a validation copy sharing the cache slot.
+    if old_present {
+        for member in [Some(eu), mate_eu].into_iter().flatten() {
+            invalidate_face_tree(b, member)?;
+        }
     }
     let new_curve = match curve {
         UvTrimCurveArg::New(c) => Some(*c),
@@ -873,8 +877,8 @@ pub type ReplacedUvTrimCurve = (Option<Curve>, Option<Box<DropCurveFail<ObjectHa
 
 /// `SetMemberUVTrimCurve`: places `curve` (and `drop_curve_fail` when given) on the
 /// [`OrientType::Same`] member of the mated pair (this edge use when it is the `SAME`
-/// one, else its mate), makes that member the curve's owner and invalidates the
-/// face tree. Returns what the slots held.
+/// one, else its mate) and makes that member the curve's owner. Replacing a
+/// trim invalidates the face tree. Returns what the slots held.
 ///
 /// # Errors
 ///
@@ -891,7 +895,9 @@ pub fn set_member_uv_trim_curve(
     } else {
         mate(b, eu)?.ok_or_else(|| null("SetMemberUVTrimCurve: edge use without mate"))?
     };
-    invalidate_face_tree(b, owner)?;
+    if b.edgeuse(owner)?.uv_trim_curve.is_some() {
+        invalidate_face_tree(b, owner)?;
+    }
     // pUVTrimCurve->SetOwner(pOwner), under the B-rep's naming (a UV trim curve notifies
     // nothing), as `set_uv_trim_curve`
     let _ = curve.set_owner(Some(owner_ref_in(b, owner)), None);

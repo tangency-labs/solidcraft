@@ -5995,6 +5995,7 @@ mod tests {
     #[test]
     fn face_tree_is_reused_until_the_face_changes() {
         use crate::query::face::p2::{face_cache_tree, face_surface_cache};
+        use crate::topology::edgeuse::p1::{self as eu, UvTrimCurveArg};
 
         let mut k = Kernel::default();
         let mut brep =
@@ -6045,7 +6046,6 @@ mod tests {
         assert!(!prepare(&mut brep).have_t_surface_cache);
         brep.set_editing_enabled(false);
 
-        use crate::topology::edgeuse::p1::{self as eu, UvTrimCurveArg};
         let edgeuse = brep
             .edgeuses()
             .ids()
