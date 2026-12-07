@@ -5569,6 +5569,7 @@ impl Session {
             save_extension: None,
             model_focus: false,
             sketch_entry: None,
+            annotating: None,
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
