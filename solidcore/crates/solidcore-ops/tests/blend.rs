@@ -14463,6 +14463,182 @@ fn distance_angle_chamfer_on_rounded_pocket_in_cylinder_keeps_coherent_chain_sid
     }
 }
 
+/// #24512: a round along an arm's top edge ends on a taller cylinder that the arm's wall runs
+/// into, where the cylinder's wall is held as two faces: cut at the level of the arm's top, as
+/// a part built in layers holds it.
+///
+/// The body: a cylinder of radius 30 about the z axis, 7 tall, with an arm 3 tall along +x
+/// (to x = 55) whose side walls join the cylinder on concave arcs of radius 8. The arcs pass
+/// through the points where arcs tangent to the cylinder would touch it, turned about them by
+/// 2e-6 rad, as arcs drawn through three points are; the round's end curve then stays within
+/// the blend's tolerance of the tangent end's (it stands off it by theta / (1/8 + 1/30) =
+/// 1.3e-5), and the same body with the wall in one face builds. The cylinder's wall is then cut
+/// by the plane z = 3, so four edges meet at the touch point: the arm's top edge, the vertical
+/// seam between the arm's wall and the lower wall face, the foot of the upper wall face on the
+/// arm's top, and the cut between the two wall faces. The seam's face (the lower one) is not
+/// the face of the foot (the upper one), and the end was built as a plain end on the upper
+/// face by intersecting into the touch point, which failed.
+///
+/// A round of radius 0.8 on the arm's upper top edge (the arc and the straight wall) ends on
+/// the cylinder's wall carried down. With d the distance in from the edge, the round takes
+/// off the height h(d) = r - sqrt(2 r d - d^2) over the band 0 <= d <= r of the top face, and
+/// nothing under the cylinder: over the arc, about its centre A with rho = 8 + d, the band
+/// outside the cylinder ends at d*(phi) = min(r, -A.e - sqrt((A.e)^2 - |A|^2 + 30^2) - 8) along
+/// e = (cos phi, sin phi), and the volume is the integral over phi of H(d*) with
+/// H(d) the integral of h(x) (8 + x) from 0 to d, in closed form; along the straight wall it is
+/// (1 - pi/4) r^2 per unit length (the contact line is clear of the cylinder there: it comes
+/// out from under it 21.7 degrees round the arc, which spans 46.8).
+#[test]
+fn a_round_ends_on_a_taller_wall_held_as_two_faces() {
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use solidcore_record::brep::Surface as RecordSurface;
+
+    all_fixes();
+    let (r_big, rc, half, len, top, tall, r) =
+        (30.0_f64, 8.0_f64, 18.0_f64, 55.0, 3.0, 7.0, 0.8_f64);
+    let theta = 2e-6_f64;
+    // the arc's centre for an arc tangent to the cylinder, the touch point, and the centre
+    // turned about it by theta (away from the cylinder: the arc leaves it at that angle)
+    let ax = ((r_big + rc).powi(2) - (half + rc).powi(2)).sqrt();
+    let touch = [
+        ax * r_big / (r_big + rc),
+        (half + rc) * r_big / (r_big + rc),
+    ];
+    let out = [(ax - touch[0]) / rc, (half + rc - touch[1]) / rc];
+    let centre = [
+        touch[0] + rc * (out[0] * theta.cos() - out[1] * theta.sin()),
+        touch[1] + rc * (out[0] * theta.sin() + out[1] * theta.cos()),
+    ];
+    let wall_y = centre[1] - rc;
+    let at = |c: [f64; 2], p: [f64; 2]| (p[1] - c[1]).atan2(p[0] - c[0]);
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    // clockwise about `c` from angle `from` down to `to`
+    let clockwise = |c: [f64; 2], from: f64, to: f64| Curve::Arc {
+        center: [c[0], c[1], 0.0],
+        axis: [0.0, 0.0, -1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: rc,
+        start: -from,
+        end: -to,
+    };
+    let (low_touch, low_centre) = ([touch[0], -touch[1]], [centre[0], -centre[1]]);
+    let profile = vec![
+        clockwise(low_centre, at(low_centre, low_touch), PI / 2.0),
+        line([centre[0], -wall_y], [len, -wall_y]),
+        line([len, -wall_y], [len, wall_y]),
+        line([len, wall_y], [centre[0], wall_y]),
+        clockwise(centre, -PI / 2.0, at(centre, touch)),
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r_big,
+            start: at([0.0; 2], touch),
+            end: at([0.0; 2], low_touch) + 2.0 * PI,
+        },
+    ];
+    let arm = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        top,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let cylinder = make_cylinder([0.0; 3], r_big, tall).unwrap();
+    let whole = boolean(arm, cylinder, BooleanOp::Union).unwrap().unwrap();
+    // bottom, arm's top, cylinder's top, its wall, two arcs, two side walls, the arm's end
+    assert_eq!(whole.counts().unwrap()[0], 9);
+    let (_, order) = whole.to_record().unwrap();
+    let wall = whole
+        .face_at(&order, [-r_big, 0.0, 1.0], 1e-6)
+        .unwrap()
+        .unwrap();
+    let cut = Tool {
+        surface: RecordSurface::Plane {
+            origin: [0.0, 0.0, top],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-100.0, 100.0], [-100.0, 100.0]],
+    };
+    let (body, _) = split_faces(&whole, &order, &[wall], &[cut])
+        .unwrap()
+        .unwrap();
+    // the wall is two faces
+    assert_eq!(body.counts().unwrap()[0], 10);
+
+    // int of (r - sqrt(r^2 - y^2)) (rc + r - y) dy: H(d) = f(r) - f(r - d), with y = r - x
+    let f = |y: f64| {
+        let q = (r * r - y * y).max(0.0).sqrt();
+        let i_sqrt = 0.5 * (y * q + r * r * (y / r).clamp(-1.0, 1.0).asin());
+        r * ((rc + r) * y - y * y / 2.0) - ((rc + r) * i_sqrt + q * q * q / 3.0)
+    };
+    let depth = |phi: f64| {
+        let along = centre[0] * phi.cos() + centre[1] * phi.sin();
+        let disc = along * along - (centre[0] * centre[0] + centre[1] * centre[1] - r_big * r_big);
+        if disc <= 0.0 {
+            r
+        } else {
+            (-along - disc.sqrt() - rc).clamp(0.0, r)
+        }
+    };
+    // Simpson over the arc's angle, from the straight wall to the touch point
+    let (from, to, steps) = (-PI / 2.0, at(centre, touch), 4000_u32);
+    let mut sum = 0.0;
+    for i in 0..=steps {
+        let phi = from + (to - from) * f64::from(i) / f64::from(steps);
+        let weight = if i == 0 || i == steps {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += weight * (f(r) - f(r - depth(phi)));
+    }
+    let over_arc = (to - from).abs() / f64::from(steps) / 3.0 * sum;
+    let along_wall = (1.0 - PI / 4.0) * r * r * (len - centre[0]);
+
+    let before = volume(&body);
+    let on_arc = 0.5 * (-PI / 2.0 + at(centre, touch));
+    let arc = edge_at(
+        &body,
+        [
+            centre[0] + rc * on_arc.cos(),
+            centre[1] + rc * on_arc.sin(),
+            top,
+        ],
+    );
+    let chain = tangent_chain(&body, None, &[arc], &[], PI / 360.0).unwrap();
+    assert_eq!(chain.members.len(), 2, "{:?}", chain.members);
+    let made = blend(
+        &body,
+        Blend::Round,
+        &chain.members,
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(made.dropped, [false, false]);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // the two rounds; the wall carried down is the lower wall face's
+    assert_eq!(body.counts().unwrap()[0], 12);
+    let removed = before - volume(&body);
+    assert!(
+        (removed - (over_arc + along_wall)).abs() < 1e-6,
+        "{removed} against {}",
+        over_arc + along_wall
+    );
+}
+
 fn assert_no_crossed_planar_face_loops(body: &Body) {
     let (rec, _) = body.to_record().unwrap();
     let tol = 1e-5;
@@ -17387,6 +17563,137 @@ fn mixed_valence3_saddle_torus_exact_volume() {
             );
         }
     }
+}
+
+/// T-4956 (<https://tickets.solidcraft.io/t/4956>, the reporter's design, shared as a test
+/// case): a housing 174 x 110 with R20 upright corners and its bottom edges rounded R20, so each
+/// bottom corner is a ball of R20 about (±67, ±35, 20) meeting the rounds of the long and short
+/// sides tangentially, shelled, with a flange at each corner whose top is z = 12. At the corner
+/// about (67, -35) the flange's top is rounded into the housing R5: that concave round touches
+/// the ball along the circle z = 17.6 (its ball's centre is at z = 17, 25 from the corner's
+/// centre, so it touches at 20 + (17 - 20) * 20 / 25), and the flange's side y = -35 is the
+/// plane where the ball meets the short side's round. The record is the body SolidCraft's trace
+/// gives the round (`tests/data/ticket_4956_housing.bodies.json.gz`).
+fn ticket_4956_housing() -> Body {
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/ticket_4956_housing.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b1"].clone()).unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// T-4956: an R5 round on that flange's top outline (the reporter's 9 picks, from its side
+/// x = 42 round to its side y = -35, each run on up its side over the concave round's end).
+/// At y = -35 it ends at the vertex where that plane cuts the circle z = 17.6, where the
+/// concave round, the ball and the short side's round meet: the rail on the concave round
+/// ends on the circle (a tangent end, the concave round touching the ball there), the rail on
+/// the side on the ball's section circle in y = -35. The face across the circle is the ball,
+/// and the short side's round lies between it and that section circle, but the ball's sphere
+/// holds the section circle too (the two meet tangentially along it): the round ends on the
+/// ball, its end edge on the sphere and the piece of the ball it uncovers the ball's own
+/// surface.
+///
+/// It was ended on a plane through the vertex and both rail ends instead, with a free patch
+/// between that plane's cut and the vertex, 0.63 mm inside the ball, whose trims needed a
+/// 7 mm tolerance: SolidCraft refused the result (a vertex tolerance over 1 mm).
+#[test]
+fn a_round_ending_where_a_ball_runs_on_smoothly_past_its_side_edge_ends_on_the_ball() {
+    rig_fixes();
+    let b = ticket_4956_housing();
+    let widest = |b: &Body| {
+        let (r, _) = b.to_record().unwrap();
+        r.vertices
+            .iter()
+            .map(|v| v.tolerance)
+            .chain(r.edges.iter().map(|e| e.tolerance))
+            .fold(0.0, f64::max)
+    };
+    let (before_tolerance, before) = (widest(&b), volume(&b));
+    let picks = [
+        [102.0, -65.0, 12.0],
+        [100.535_533_905_932_74, -36.464_466_094_067_26, 12.0],
+        [
+            100.535_533_905_932_72,
+            -93.535_533_905_932_72,
+            11.999_999_999_999_998,
+        ],
+        [94.409_673_645_990_84, -35.0, 12.0],
+        [72.0, -95.0, 12.0],
+        [
+            88.077_689_905_207_7,
+            -34.999_999_999_999_986,
+            13.683_375_209_644_6,
+        ],
+        [43.464_466_094_067_26, -93.535_533_905_932_74, 12.0],
+        [42.0, -74.909_673_645_990_86, 12.0],
+        [42.0, -56.077_689_905_207_77, 13.683_375_209_644_6],
+    ];
+    let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+    blend_with(
+        &b,
+        Blend::Round,
+        &edges,
+        &[5.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::MitreFirst,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("the flange's top round does not build: {e:?}"));
+    assert!(b.is_manifold_solid().unwrap());
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    // every picked edge is convex: the rounds take material off
+    assert!(volume(&b) < before, "{} {before}", volume(&b));
+    // the ends are exact: nothing needs a tolerance wider than the input's
+    let after_tolerance = widest(&b);
+    assert!(
+        after_tolerance <= before_tolerance,
+        "{after_tolerance} {before_tolerance}"
+    );
+    // the round's end edge: the one edge from the ball's section circle (y = -35) to the
+    // circle z = 17.6, with both ends on the ball and its middle past both; all of it on the
+    // ball's sphere
+    let centre = Vec3::new(67.0, -35.0, 20.0);
+    let (k, brep) = kernel_copy(&b);
+    let mut ends = 0;
+    for &e in brep.edge_list() {
+        let c = edge::curve(&brep, e).unwrap().unwrap();
+        let ivl = edge::interval(&brep, e).unwrap();
+        let points: Vec<Vec3> = (0..=16_u32)
+            .map(|i| {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 16.0;
+                c.evaluate_point(&k, t).unwrap()
+            })
+            .collect();
+        let off_ball = |p: &Vec3| (p.distance(centre) - 20.0).abs();
+        let mid = points[8];
+        if off_ball(&points[0]) > 1e-6
+            || off_ball(&points[16]) > 1e-6
+            || mid.x < 80.0
+            || mid.y > -35.0 - 1e-3
+            || mid.z > 17.6 - 1e-3
+        {
+            continue;
+        }
+        ends += 1;
+        for p in &points {
+            assert!(
+                off_ball(p) < 1e-6,
+                "the round's end edge leaves the ball at {p:?}: {}",
+                off_ball(p)
+            );
+        }
+    }
+    assert_eq!(ends, 1, "the round's end edge on the ball");
 }
 
 /// Same-convexity valence-3 corners between planes with an equal-radius pair `r` on a shared

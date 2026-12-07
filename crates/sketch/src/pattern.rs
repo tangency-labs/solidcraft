@@ -1,8 +1,8 @@
 //! Stored parameters and stable entity ids for editing an existing sketch pattern.
 
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::{ConstraintKind, Curve, CurveKind, Sketch, SketchError};
 
@@ -480,6 +480,17 @@ impl Sketch {
             }
         }
         self.refresh_pattern_shapes();
+    }
+    /// A trim or break that opens circle `ci` into arcs leaves it no radius of its own for a
+    /// pattern radius relation to follow, so the relations naming it go, and with them their
+    /// patterns' association, as a trimmed line copy's removed end breaks it (#27474). The
+    /// seed and every copy stay where they are as ordinary geometry.
+    pub fn release_pattern_radius(&mut self, ci: usize) {
+        let before = self.constraints.len();
+        self.constraints.retain(|c| !matches!(c.kind, ConstraintKind::PatternRadius { a, b } if a == ci || b == ci));
+        if self.constraints.len() != before {
+            self.prune_patterns();
+        }
     }
     /// Deleting a seed, instance or relation breaks that pattern's association. Remaining
     /// geometry stays in the sketch, without stale metadata that could resurrect a deletion.

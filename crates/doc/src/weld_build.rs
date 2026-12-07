@@ -35,7 +35,7 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 
 use crate::weld::{WeldRecord, WeldSettings};
-use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
+use crate::weld_edge::{EdgeAsked, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
 use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
@@ -419,7 +419,10 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
             let joints = find_joints(pair, DEFAULT_REACH_MM)?;
             let mut chosen: Vec<FoundJoint> = Vec::new();
             for g in &groups {
-                let Some(joint) = nearest(&joints, Some(JointKind::InsideCorner), &line[g.clone()], order[0]) else {
+                // the faces picked must be the joint's own two: two picks on one face name no corner
+                let group = &line[g.clone()];
+                let found = nearest(&joints, Some(JointKind::InsideCorner), group, order[0]).filter(|j| names_joint(j, group, order[0]));
+                let Some(joint) = found else {
                     return Err(e.into());
                 };
                 if !chosen.contains(joint) {
@@ -451,6 +454,14 @@ fn nearest<'j>(joints: &'j [FoundJoint], kind: Option<JointKind>, picks: &[Picke
         let (hb, fb) = score(b);
         ha.cmp(&hb).then(fa.total_cmp(&fb))
     })
+}
+
+/// Whether every face picked in `picks` is one of `joint`'s two faces, and two face picks its two
+/// different faces. `first` is the part found as part 0.
+fn names_joint(joint: &FoundJoint, picks: &[Picked], first: usize) -> bool {
+    let of = |p: &Picked| joint.faces.iter().position(|f| (f.part == 0) == (p.part == first) && f.face == p.index);
+    let at: Vec<Option<usize>> = picks.iter().filter(|p| !p.edge).map(of).collect();
+    at.iter().all(Option::is_some) && !matches!(at[..], [a, b] if a == b)
 }
 
 fn to_segment(q: [f64; 3], [a, b]: [[f64; 3]; 2]) -> f64 {
@@ -946,9 +957,30 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
         return Ok(BuiltWeld { bodies: vec![body], notices: Vec::new() });
     }
     let (pair, joint) = joint_between(s, parts, Some(JointKind::Flush), what)?;
-    let face = if s.face == "flat" { Some(EdgeFace::Flush) } else { None };
-    let e = edge_weld_found(pair, &joint, face, s, level)?;
-    Ok(BuiltWeld { bodies: vec![e.body], notices: e.notices.into_iter().map(WeldNotice::Edge).collect() })
+    // convex: the height `h` given, else a quarter of the stack (Q169); concave: the depth `h`
+    let h = s.size.get("h").copied();
+    let face = match s.face.as_str() {
+        "flat" => Some(EdgeFace::Flush),
+        "concave" => Some(EdgeFace::Concave { depth: h.unwrap_or(FACE_HEIGHT) }),
+        _ => h.map(|height| EdgeFace::Convex { height }),
+    };
+    let end = match s.ends.as_str() {
+        "tapered" => EdgeEnd::Taper,
+        "rounded" => EdgeEnd::Round,
+        _ => EdgeEnd::Square,
+    };
+    let side = match (s.both_sides, s.side.as_str()) {
+        (true, _) => EdgeSide::Both,
+        (false, "other") => EdgeSide::Other,
+        _ => EdgeSide::Arrow,
+    };
+    let welds = edge_weld_found_as(pair, &joint, &EdgeAsked { face, ends: [end; 2], side }, s, level)?;
+    let (mut bodies, mut notices) = (Vec::new(), Vec::new());
+    for e in welds {
+        bodies.push(e.body);
+        notices.extend(e.notices.into_iter().map(WeldNotice::Edge));
+    }
+    Ok(BuiltWeld { bodies, notices })
 }
 
 fn surfaced(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {

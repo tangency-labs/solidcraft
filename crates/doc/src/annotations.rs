@@ -29,9 +29,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standard, Zone};
-use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_sketch::Sketch;
 
 use crate::drawing::dimension::{check_edge, check_face};
@@ -375,6 +376,10 @@ impl Document {
     /// longer found as one face, or a plane that no longer resolves, is lost (the plane stays where
     /// it was last found, with its annotations).
     pub fn annotation_plane_status(&self, model: &Model, plane: &AnnotationPlane) -> Status {
+        // A plane whose component was deleted is kept for recovery, and reads lost.
+        if plane.component != 0 && !self.components.iter().any(|c| c.id == plane.component) {
+            return Status::lost(format!("component {} is gone", plane.component));
+        }
         match &plane.on {
             PlaneSource::Face { face, .. } => {
                 if self.finds_one(model, Reference::Face(face)) {
@@ -390,6 +395,21 @@ impl Document {
                     Err(e) => Status::lost(e.to_string()),
                 }
             }
+        }
+    }
+
+    /// Annotation plane `plane`'s plane now, in the design's frame: what it lies on, resolved
+    /// against `st` (the model after the timeline), and a face plane at its last found place
+    /// moved `offset_mm` along its normal.
+    pub fn annotation_plane_frame(
+        &self,
+        vals: &BTreeMap<String, crate::expr::Value>,
+        st: &crate::ModelState,
+        plane: &AnnotationPlane,
+    ) -> Result<Plane> {
+        match &plane.on {
+            PlaneSource::Plane { plane: at } => self.resolve_plane_in(vals, at, 0, plane.component, Some(st)),
+            PlaneSource::Face { plane: at, offset_mm, .. } => Ok(at.offset(*offset_mm)),
         }
     }
 
