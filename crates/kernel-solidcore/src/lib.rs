@@ -564,7 +564,7 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-#[cfg(any(test, feature = "backend-loopback"))]
+#[cfg(feature = "backend-loopback")]
 pub(crate) use route::held_kernel;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;

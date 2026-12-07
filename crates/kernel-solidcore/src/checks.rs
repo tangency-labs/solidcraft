@@ -3,6 +3,7 @@
 //! before it builds. Each refuses what it checks with [`KernelError::Invalid`].
 
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
 
 use crate::{KernelError, Result};
 
