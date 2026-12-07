@@ -32,11 +32,6 @@ pub(crate) fn active_continuity_levels(by: solidcraft_kernel_api::Construction) 
     solidcraft_kernel_api::asked::active().map(|k| k.continuity_levels(by))
 }
 
-/// [`active_continuity_levels`] with the kernel's name, for a refusal that names it.
-pub(crate) fn active_kernel_levels(by: solidcraft_kernel_api::Construction) -> Option<(String, solidcraft_kernel_api::ContinuityLevels)> {
-    solidcraft_kernel_api::asked::active().map(|k| (k.backend().to_string(), k.continuity_levels(by)))
-}
-
 /// The active kernel's answer to `ask`, `what` naming the operation, asked only where the
 /// operation is the kernel's to make (its own bodies, or none). `None` when no kernel is active;
 /// when it does not take the operation, or fails or panics (logged), solidcore runs it and the
@@ -88,7 +83,7 @@ mod tests {
     /// naming the kernel and the order. With no kernel active it is solidcore's table.
     #[test]
     fn continuity_levels_come_from_the_active_kernel() {
-        use crate::{Builds, BuiltBy, Construction, Continuity};
+        use crate::{Builds, Construction, Continuity};
         assert_eq!(Construction::Bridge.offered().last(), Some(&Continuity::G3), "solidcore's table");
         with(Arc::new(Named("probe")), || {
             assert_eq!(Construction::Bridge.offered(), [Continuity::G0, Continuity::G1]);

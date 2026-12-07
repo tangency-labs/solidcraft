@@ -21,7 +21,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
-use crate::continuity_order::{BuiltBy, Construction, Continuity};
+use crate::continuity_order::{Construction, Continuity};
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
 use crate::text::point_text;
 use crate::{KernelError, PathSeg, PointPath, Result};
@@ -50,7 +50,7 @@ fn net_order(c: &BoundaryCurve) -> Result<ops_net::Continuity> {
         KernelError::Invalid(why) => KernelError::Invalid(format!("{}: {why}", c.label)),
         other => other,
     };
-    match c.continuity.built_by(Construction::Network).map_err(named)? {
+    match c.continuity.built_by(Construction::Network).map_err(|e| named(e.into()))? {
         Continuity::G0 => Ok(ops_net::Continuity::G0),
         Continuity::G1 => Ok(ops_net::Continuity::G1),
         Continuity::G2 => Ok(ops_net::Continuity::G2),

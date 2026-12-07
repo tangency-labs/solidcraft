@@ -60,7 +60,7 @@ pub mod threads;
 pub mod topology;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
-pub use continuity::{Construction, Continuity, ContinuityLevels};
+pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt};
 pub use curves::{CurveRefused, CurveSample, Curves};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
