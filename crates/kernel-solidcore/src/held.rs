@@ -151,11 +151,12 @@ impl Exchanged {
     }
 }
 
-/// The bodies solidcore's records were imported as ([`Exchanged`]), by record and kernel: a body
-/// (with every clone of it, which shares its record) is imported into a kernel once, whatever
-/// number of operations then ask that kernel for it. Kept by the record's identity, never its
-/// contents, and only while the record lives: a body whose record was replaced imports its own.
-/// Builds that register no kernel never come here.
+/// The bodies records were imported as ([`Exchanged`]), by record and kernel: solidcore's
+/// records, and the held cells of bodies another kernel holds. A body (with every clone of it,
+/// which shares its record) is imported into a kernel once, whatever number of operations then
+/// ask that kernel for it. Kept by the record's identity, never its contents, and only while the
+/// record lives: a body whose record was replaced imports its own. Builds that register no
+/// kernel never come here.
 pub(crate) mod imports {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -171,14 +172,15 @@ pub(crate) mod imports {
     enum Record {
         Ready(Weak<solidcore_record::brep::Brep>),
         Moved(Weak<LazyMove>),
+        Held(Weak<super::HeldCell>),
     }
 
     impl Record {
-        fn of(record: &RecordCell) -> Option<(usize, Record)> {
+        fn of(record: &RecordCell) -> (usize, Record) {
             match record {
-                RecordCell::Ready(r) => Some((Arc::as_ptr(r) as usize, Record::Ready(Arc::downgrade(r)))),
-                RecordCell::Moved(m) => Some((Arc::as_ptr(m) as usize, Record::Moved(Arc::downgrade(m)))),
-                RecordCell::Held(_) => None,
+                RecordCell::Ready(r) => (Arc::as_ptr(r) as usize, Record::Ready(Arc::downgrade(r))),
+                RecordCell::Moved(m) => (Arc::as_ptr(m) as usize, Record::Moved(Arc::downgrade(m))),
+                RecordCell::Held(h) => (Arc::as_ptr(h) as usize, Record::Held(Arc::downgrade(h))),
             }
         }
 
@@ -187,6 +189,7 @@ pub(crate) mod imports {
             match (self, record) {
                 (Record::Ready(w), RecordCell::Ready(r)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, r)),
                 (Record::Moved(w), RecordCell::Moved(m)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, m)),
+                (Record::Held(w), RecordCell::Held(h)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, h)),
                 _ => false,
             }
         }
@@ -195,6 +198,7 @@ pub(crate) mod imports {
             match self {
                 Record::Ready(w) => w.strong_count() > 0,
                 Record::Moved(w) => w.strong_count() > 0,
+                Record::Held(w) => w.strong_count() > 0,
             }
         }
     }
@@ -206,9 +210,9 @@ pub(crate) mod imports {
 
     /// What `kernel` made of `record`, made by `import` the first time it is asked (once, even
     /// when two threads ask at once: the second waits for the first's), and whether this call
-    /// made it. `None` for a body another kernel holds (it is not imported).
-    pub(crate) fn imported(kernel: &'static str, record: &RecordCell, import: impl FnOnce() -> Imported) -> Option<(Imported, bool)> {
-        let (at, weak) = Record::of(record)?;
+    /// made it.
+    pub(crate) fn imported(kernel: &'static str, record: &RecordCell, import: impl FnOnce() -> Imported) -> (Imported, bool) {
+        let (at, weak) = Record::of(record);
         let cell = {
             let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
             let store = kept.get_or_insert_with(HashMap::new);
@@ -237,26 +241,19 @@ pub(crate) mod imports {
                 import()
             })
             .clone();
-        Some((got, made))
+        (got, made)
     }
 
-    /// What `kernel` made of `record` before, if it was asked (for the loopback's tests).
-    #[cfg(all(test, feature = "backend-loopback"))]
+    /// What `kernel` made of `record` before, if it was asked.
     pub(crate) fn get(kernel: &str, record: &RecordCell) -> Option<Imported> {
-        let (at, _) = Record::of(record)?;
+        let (at, _) = Record::of(record);
         let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
         kept.as_ref()?.get(&at)?.iter().find(|(r, k, _)| *k == kernel && r.is(record)).and_then(|(_, _, got)| got.get().cloned())
     }
 
-    /// The one body `record` was imported as, when one kernel imported it; `None` when none did,
-    /// or several did (then an operation names its kernel: [`get`]).
-    pub(crate) fn only(record: &RecordCell) -> Option<Arc<Exchanged>> {
-        let (at, _) = Record::of(record)?;
-        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut made =
-            kept.as_ref()?.get(&at)?.iter().filter(|(r, _, _)| r.is(record)).filter_map(|(_, _, got)| got.get()?.as_ref().ok().cloned().flatten());
-        let one = made.next()?;
-        made.next().is_none().then_some(one)
+    /// The body `kernel` imported `record` as, when it did.
+    pub(crate) fn of(kernel: &str, record: &RecordCell) -> Option<Arc<Exchanged>> {
+        get(kernel, record)?.ok().flatten()
     }
 }
 

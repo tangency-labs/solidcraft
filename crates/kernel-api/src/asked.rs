@@ -201,6 +201,9 @@ pub struct Counts {
     pub made: u64,
     pub declined: u64,
     pub failed: u64,
+    /// Of those failed, the ones solidcore's rerun refused too ([`refused_too`]): a refusal
+    /// both kernels make, so no fallback.
+    pub refused_too: u64,
     /// Routed to the kernel, but an operand was not its body.
     pub not_held: u64,
     /// Operands the kernel imported to be asked for the operation ([`Outcome::Imported`]).
@@ -222,6 +225,24 @@ pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
         Outcome::NotHeld => c.not_held += 1,
         Outcome::Imported => c.imported += 1,
     }
+}
+
+/// An operation `op` the kernel `kernel` failed whose rerun on solidcore was refused as well:
+/// both refuse it, so it is a refusal, not a fallback. The fallback counted when the kernel
+/// failed (`fallback`, [`fell_back`]) is taken back, and the failure counted as refused by
+/// solidcore too ([`Counts::refused_too`]).
+pub fn refused_too(op: &str, kernel: &str, fallback: &str) {
+    {
+        let mut all = FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = all.get_mut(fallback) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                all.remove(fallback);
+            }
+        }
+    }
+    let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    all.entry((op.to_owned(), kernel.to_owned())).or_default().refused_too += 1;
 }
 
 /// Adds the time one import of an operand of `op` into `kernel` took ([`Counts::import_nanos`]):

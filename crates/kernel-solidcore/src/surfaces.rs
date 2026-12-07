@@ -318,12 +318,13 @@ pub fn morph_surface(
         asked?;
         use solidcore_ops::morph::{MorphMapMode, MorphProjection};
         // The faces by the kernel's ids: a face it gives no id for leaves the morph to solidcore.
-        let faces = match &options.faces {
-            Some(f) if !f.is_empty() => target.held_face_ids(f),
-            _ => Some(Vec::new()),
-        };
-        let (base_id, control_id) = (base.held_face_ids(&[base_face]), control.held_face_ids(&[control_face]));
         let made = crate::route::held_of_many(&[target, base, control], "morph", |k, held| {
+            let kernel = k.backend().0;
+            let faces = match &options.faces {
+                Some(f) if !f.is_empty() => target.held_face_ids(kernel, f),
+                _ => Some(Vec::new()),
+            };
+            let (base_id, control_id) = (base.held_face_ids(kernel, &[base_face]), control.held_face_ids(kernel, &[control_face]));
             let held_options = solidcraft_kernel_api::HeldMorph {
                 along: match options.projection {
                     MorphProjection::Normal => None,
@@ -684,10 +685,11 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
     if let Some(asked) = crate::route::asked_holds(&[body, support], "supported cap") {
         asked?;
         checked()?;
-        let ids = support.held_face_ids(&[face]);
-        let made = crate::route::held_of_many(&[body, support], "supported cap", |k, held| match (held, ids.as_deref()?) {
-            ([hb, hs], [id]) => k.patch_edges_on_face(*hb, at, *hs, *id, tolerance),
-            _ => None,
+        let made = crate::route::held_of_many(&[body, support], "supported cap", |k, held| {
+            match (held, support.held_face_ids(k.backend().0, &[face])?.as_slice()) {
+                ([hb, hs], [id]) => k.patch_edges_on_face(*hb, at, *hs, *id, tolerance),
+                _ => None,
+            }
         });
         if let Some(made) = made {
             return made;
@@ -904,8 +906,7 @@ pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     if let Some(asked) = crate::route::asked_holds(&[body], "delete face") {
         asked?;
         checked()?;
-        let ids = body.held_face_ids(faces);
-        if let Some(made) = crate::route::held_one_named(body, "delete face", |k, h| k.remove_faces(h, ids.as_deref()?)) {
+        if let Some(made) = crate::route::held_one_named(body, "delete face", |k, h| k.remove_faces(h, &body.held_face_ids(k.backend().0, faces)?)) {
             return made;
         }
     }

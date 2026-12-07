@@ -1348,16 +1348,16 @@ impl Body {
         }
     }
 
-    /// The ids its kernel gives faces `faces` (canonical indices) by, when another kernel holds
-    /// the body and gives a topology to find them by; `None` otherwise, or for a face past the
-    /// body's faces.
-    pub(crate) fn held_face_ids(&self, faces: &[usize]) -> Option<Vec<u64>> {
+    /// The ids kernel `kernel` gives faces `faces` (canonical indices) by: when it holds the body
+    /// and gives a topology to find them by, or imported the body for an operation on it
+    /// ([`crate::held::imports`]); `None` otherwise, or for a face past the body's faces.
+    pub(crate) fn held_face_ids(&self, kernel: &str, faces: &[usize]) -> Option<Vec<u64>> {
         let numbering = match &self.record {
-            RecordCell::Held(cell) => cell.numbering()?,
-            // A solidcore body imported into the one kernel asked for an operation on it: that
-            // kernel's ids of its record's faces (none when no kernel, or two, imported it).
-            RecordCell::Ready(_) | RecordCell::Moved(_) => {
-                return crate::held::imports::only(&self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect());
+            RecordCell::Held(cell) if cell.body.backend().0 == kernel => cell.numbering()?,
+            // A body `kernel` imported for an operation on it (solidcore's, or another kernel's):
+            // that kernel's ids of its record's faces; none when it did not import it.
+            RecordCell::Held(_) | RecordCell::Ready(_) | RecordCell::Moved(_) => {
+                return crate::held::imports::of(kernel, &self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect());
             }
         };
         faces.iter().map(|&f| numbering.face_id(f)).collect()
@@ -2647,7 +2647,7 @@ impl Body {
     }
 
     /// Why a held body's record could not be made, when it was made and failed.
-    fn record_failed(&self, what: &str) -> Result<()> {
+    pub(crate) fn record_failed(&self, what: &str) -> Result<()> {
         match &self.record {
             RecordCell::Held(h) => match h.failure() {
                 Some(why) => Err(KernelError::Failed(format!("{what}: {why}"))),

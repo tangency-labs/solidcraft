@@ -1323,6 +1323,88 @@ mod tests {
         }
     }
 
+    /// A body another kernel holds, standing in for one: solidcore's body behind another name,
+    /// giving only what any kernel gives (its record in canonical order, its topology).
+    #[derive(Debug)]
+    struct Elsewhere(Body);
+
+    impl HeldBody for Elsewhere {
+        fn backend(&self) -> BackendId {
+            BackendId("elsewhere")
+        }
+        fn export(&self) -> Result<Exported, BackendError> {
+            Ok(Exported { record: self.0.record().clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+            Some(Ok(crate::topology::of_record(self.0.record.topology())))
+        }
+    }
+
+    /// A body another kernel holds, sent to the loopback for a fillet, as a route of two kernels
+    /// does: imported once from the record its kernel exports (in canonical order), and the
+    /// result held by the loopback with the history solidcore gives the same fillet.
+    #[test]
+    fn a_routed_kernel_imports_a_body_another_kernel_holds_and_its_results_name_as_solidcore() {
+        let edge = [Vec3::new(5.0, 0.0, 0.0)];
+        let solid = boxed();
+        let elsewhere = Body::held(Arc::new(Elsewhere(solid.clone())));
+        let want = crate::fillet(&solid, &edge, 2.0).unwrap();
+        let (got, again) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            let got = crate::fillet(&elsewhere, &edge, 2.0).unwrap();
+            let kept = crate::held::imports::of(NAME, &elsewhere.record).expect("imported");
+            let again = crate::chamfer(&elsewhere.clone(), &edge, 2.0).unwrap();
+            assert!(Arc::ptr_eq(&kept, &crate::held::imports::of(NAME, &elsewhere.record).expect("kept")), "imported once");
+            (got, again)
+        });
+        assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "the loopback holds the result");
+        assert!(again.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "and the chamfer's");
+        assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()));
+        assert_eq!(got.history(), want.history(), "solidcore's history, renumbered through the import");
+        assert_eq!(elsewhere.held_record_reads().map(|(made, _)| made), Some(true), "its record was exported for the import");
+    }
+
+    /// A split by a face of a sheet the loopback does not hold (solidcore's) imports the sheet
+    /// too, so the loopback makes the split: the same parts, with the same history, as
+    /// solidcore's split.
+    #[test]
+    fn a_routed_split_imports_the_sheet_of_its_face_tool() {
+        let solid = crate::box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 30.0)).unwrap();
+        let tube = crate::cylinder(Vec3::new(0.0, 0.0, -5.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 40.0).unwrap();
+        let side = tube.record().faces.iter().position(|f| matches!(f.surface, solidcore_record::brep::Surface::Cylinder { .. })).expect("a side");
+        let tool = crate::SplitTool::Face { body: &tube, face: side };
+        let want = crate::split_body(&solid, &tool).unwrap();
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            let got = crate::split_body(&solid, &tool).unwrap();
+            assert!(crate::held::imports::of(NAME, &tube.record).is_some(), "the tool's body was imported");
+            got
+        });
+        assert_eq!(got.len(), want.len());
+        for (got, want) in got.iter().zip(&want) {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "the loopback made the split");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()));
+            assert_eq!(got.history(), want.history());
+        }
+    }
+
+    /// A fillet the loopback fails and solidcore's rerun refuses too (a radius past the body) is
+    /// counted as a refusal both make, not as a fallback to solidcore.
+    #[test]
+    fn a_failure_solidcore_refuses_too_is_a_refusal_not_a_fallback() {
+        use solidcraft_kernel_api::asked::{counts, fallbacks};
+        let refused = || counts().into_iter().find(|((op, by), _)| op == "fillet" && by == NAME).map_or(0, |(_, c)| c.refused_too);
+        let fell = || fallbacks().into_iter().find(|(what, _)| what == "fillet: loopback failed").map_or(0, |(_, n)| n);
+        let solid = hold(boxed());
+        let (refused_before, fell_before) = (refused(), fell());
+        crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            assert!(crate::fillet(&solid, &[Vec3::new(5.0, 0.0, 0.0)], 50.0).is_err(), "neither makes it");
+        });
+        assert!(refused() > refused_before, "counted as refused by solidcore too");
+        assert_eq!(fell(), fell_before, "and not as a fallback");
+    }
+
     /// With the loopback registered, face operations on a body it holds (offset, move, draft)
     /// are made by it, held by it, with solidcore's faces and history renumbered.
     #[test]

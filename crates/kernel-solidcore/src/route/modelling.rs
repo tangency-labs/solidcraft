@@ -60,7 +60,7 @@ fn primitive(p: &Primitive) -> Result<Body> {
         }
     }
     match which(OpKind::of_primitive(p)) {
-        Which::Solidcore => Solidcore.primitive(p),
+        Which::Solidcore => super::held_kernel::reran(OpKind::of_primitive(p).name(), || Solidcore.primitive(p)),
     }
 }
 
@@ -153,7 +153,7 @@ fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: Ext
         return made;
     }
     match which(OpKind::Extrude) {
-        Which::Solidcore => Solidcore.extrude(plane, regions, start, end, sides),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Extrude.name(), || Solidcore.extrude(plane, regions, start, end, sides)),
     }
 }
 
@@ -200,7 +200,7 @@ pub fn extrude_planar_regions(plane: &Plane, regions: &[Region2], start: f64, en
         return made;
     }
     match which(OpKind::Extrude) {
-        Which::Solidcore => Solidcore.extrude_material(plane, regions, start, end),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Extrude.name(), || Solidcore.extrude_material(plane, regions, start, end)),
     }
 }
 
@@ -228,7 +228,7 @@ pub fn extrude_tapered_between(
         return made;
     }
     match which(OpKind::Extrude) {
-        Which::Solidcore => Solidcore.extrude_tapered(plane, region, &taper),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Extrude.name(), || Solidcore.extrude_tapered(plane, region, &taper)),
     }
 }
 
@@ -293,7 +293,9 @@ fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: 
         return made;
     }
     match which(OpKind::Revolve) {
-        Which::Solidcore => Solidcore.revolve(plane, regions, Axis2 { origin, dir }, angle, whole, sides),
+        Which::Solidcore => {
+            super::held_kernel::reran(OpKind::Revolve.name(), || Solidcore.revolve(plane, regions, Axis2 { origin, dir }, angle, whole, sides))
+        }
     }
 }
 
@@ -312,7 +314,7 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         return made;
     }
     match which(OpKind::Boolean) {
-        Which::Solidcore => Solidcore.boolean(a, b, op),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Boolean.name(), || Solidcore.boolean(a, b, op)),
     }
 }
 
@@ -528,26 +530,40 @@ fn held_parts(
     )
 }
 
-/// `tool` as the kernel holding `held` names it ([`solidcraft_kernel_api::HeldSplitTool`]):
-/// `None` when it is a face of a body that kernel does not hold, or whose topology does not
-/// give the face's id (the kernel cannot take it then: solidcore splits, counted).
-fn held_tool<'a>(tool: &'a SplitTool, held: &dyn solidcraft_kernel_api::HeldBody) -> Option<solidcraft_kernel_api::HeldSplitTool<'a>> {
+/// The body of a face tool as kernel `k` holds it for a split ([`held_sheet`]); `None` for
+/// any other tool, or a sheet it does not hold and does not import.
+fn tool_sheet<'a>(tool: &'a SplitTool, k: &dyn solidcraft_kernel_api::HeldKernel) -> Option<super::held_kernel::Operand<'a>> {
+    match tool {
+        SplitTool::Face { body, .. } => held_sheet(body, k),
+        _ => None,
+    }
+}
+
+/// `tool` as kernel `k` names it ([`solidcraft_kernel_api::HeldSplitTool`]), a face tool's body
+/// as `sheet` ([`tool_sheet`]): `None` when it is a face of a body that kernel neither holds nor
+/// imported, or whose ids do not give the face (the kernel cannot take it then: solidcore
+/// splits, counted).
+fn held_tool<'a>(
+    tool: &'a SplitTool,
+    sheet: Option<&'a super::held_kernel::Operand<'_>>,
+    k: &dyn solidcraft_kernel_api::HeldKernel,
+) -> Option<solidcraft_kernel_api::HeldSplitTool<'a>> {
     use solidcraft_kernel_api::HeldSplitTool;
     Some(match tool {
         SplitTool::Plane(p) => HeldSplitTool::Plane(*p),
         SplitTool::Face { body, face } => {
-            let sheet = held_sheet(body, held)?;
-            HeldSplitTool::Face { body: sheet, face: body.held_face_ids(&[*face])?.first().copied()? }
+            HeldSplitTool::Face { body: sheet?.held(), face: body.held_face_ids(k.backend().0, &[*face])?.first().copied()? }
         }
         SplitTool::Curves { plane, curves, along } => HeldSplitTool::Curves { plane: *plane, curves, along: *along },
         SplitTool::Curves3d { wires } => HeldSplitTool::Curves3d { wires },
     })
 }
 
-/// `sheet` as the kernel holding `held` holds it; `None` when another kernel (or solidcore)
-/// holds it.
-fn held_sheet<'a>(sheet: &'a Body, held: &dyn solidcraft_kernel_api::HeldBody) -> Option<&'a dyn solidcraft_kernel_api::HeldBody> {
-    sheet.held_body().filter(|s| s.backend() == held.backend())
+/// `sheet` as kernel `k` holds it for a split: its own body, or imported (solidcore's, or
+/// another kernel's) as an operand is ([`super::held_kernel::operand`]); `None` when it imports
+/// nothing or failed to (logged): the kernel is not asked then, and solidcore splits, counted.
+fn held_sheet<'a>(sheet: &'a Body, k: &dyn solidcraft_kernel_api::HeldKernel) -> Option<super::held_kernel::Operand<'a>> {
+    super::held_kernel::operand(sheet, k, OpKind::Split.name()).ok().flatten()
 }
 
 /// Which face of `body` each face of `split` (a split of its faces) came from, read from the
@@ -604,7 +620,7 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into())));
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet(body, edges, radius, FilletTurn::Mitre),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet(body, edges, radius, FilletTurn::Mitre)),
     }
 }
 
@@ -630,7 +646,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         }
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_removing(body, edges, radius, turn),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet_removing(body, edges, radius, turn)),
     }
 }
 
@@ -647,7 +663,7 @@ pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn)
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the fillet is empty".into())));
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_each(body, edges, radii, turn),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet_each(body, edges, radii, turn)),
     }
 }
 
@@ -658,7 +674,7 @@ pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec
         return made;
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_setback(body, edges, radius, setbacks),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet_setback(body, edges, radius, setbacks)),
     }
 }
 
@@ -676,7 +692,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the chamfer is empty".into())));
     }
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_carrying_face(body, edges, distance),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_carrying_face(body, edges, distance)),
     }
 }
 
@@ -686,7 +702,7 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
         return made;
     }
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip)),
     }
 }
 
@@ -703,7 +719,7 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer(body, edges, distance),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer(body, edges, distance)),
     }
 }
 
@@ -714,7 +730,7 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
         return made;
     }
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_sides(body, edges, d1, side, flip),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides(body, edges, d1, side, flip)),
     }
 }
 
@@ -734,7 +750,7 @@ pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
     match which(OpKind::Shell) {
-        Which::Solidcore => Solidcore.shell(b, open, thickness),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell(b, open, thickness)),
     }
 }
 
@@ -751,7 +767,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
     match which(OpKind::Thicken) {
-        Which::Solidcore => Solidcore.thicken(body, thickness, symmetric),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Thicken.name(), || Solidcore.thicken(body, thickness, symmetric)),
     }
 }
 
@@ -768,7 +784,7 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
     match which(OpKind::OffsetFaces) {
-        Which::Solidcore => Solidcore.offset_faces(b, at, distance),
+        Which::Solidcore => super::held_kernel::reran(OpKind::OffsetFaces.name(), || Solidcore.offset_faces(b, at, distance)),
     }
 }
 
@@ -779,7 +795,9 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         return made;
     }
     match which(OpKind::TransformFace) {
-        Which::Solidcore => Solidcore.transform_face(b, at, translate, origin, axis, angle),
+        Which::Solidcore => {
+            super::held_kernel::reran(OpKind::TransformFace.name(), || Solidcore.transform_face(b, at, translate, origin, axis, angle))
+        }
     }
 }
 
@@ -797,7 +815,7 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the result is empty".into())));
     }
     match which(OpKind::Draft) {
-        Which::Solidcore => Solidcore.draft(b, faces, neutral, pull, angle),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Draft.name(), || Solidcore.draft(b, faces, neutral, pull, angle)),
     }
 }
 
@@ -805,11 +823,14 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
 /// body face each face of the result came from (in face order). The solid is unchanged; the
 /// result's history is over `[body]`.
 pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>)> {
-    if let Some(made) = held_one(body, OpKind::Split, |k, h| k.split_faces(h, &body.held_face_ids(faces)?, &held_tool(tool, h)?)) {
+    if let Some(made) = held_one(body, OpKind::Split, |k, h| {
+        let sheet = tool_sheet(tool, k);
+        k.split_faces(h, &body.held_face_ids(k.backend().0, faces)?, &held_tool(tool, sheet.as_ref(), k)?)
+    }) {
         return made.and_then(|b| split_map(&b).map(|map| (b, map)));
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_faces(body, faces, tool),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Split.name(), || Solidcore.split_faces(body, faces, tool)),
     }
 }
 
@@ -818,16 +839,17 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
 /// body a held kernel keeps is split by that kernel the same way; a kernel that does not leave
 /// missed faces whole splits every listed face or refuses.
 pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
-    let ids = body.held_face_ids(faces);
     let made = held_one_with(body, OpKind::Split, |k, h| {
-        let (ids, tool) = (ids.as_deref()?, held_tool(tool, h)?);
-        k.split_faces_where_crossed(h, ids, &tool).or_else(|| k.split_faces(h, ids, &tool).map(|r| r.map(|b| (b, Vec::new()))))
+        let ids = body.held_face_ids(k.backend().0, faces)?;
+        let sheet = tool_sheet(tool, k);
+        let tool = held_tool(tool, sheet.as_ref(), k)?;
+        let made = k.split_faces_where_crossed(h, &ids, &tool).or_else(|| k.split_faces(h, &ids, &tool).map(|r| r.map(|b| (b, Vec::new()))));
+        made.map(|r| r.map(|(b, missed)| (b, (missed, ids))))
     });
     if let Some(made) = made {
-        let (b, missed) = made?;
+        let (b, (missed, ids)) = made?;
         let map = split_map(&b)?;
         // The kernel names the faces it left whole by its ids, each one of `ids`.
-        let ids = ids.unwrap_or_default();
         let missed = missed
             .iter()
             .map(|m| {
@@ -840,7 +862,7 @@ pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool)
         return Ok((b, map, missed));
     }
     match which(OpKind::Split) {
-        Which::Solidcore => crate::splitface::split_faces_where_crossed(body, faces, tool),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Split.name(), || crate::splitface::split_faces_where_crossed(body, faces, tool)),
     }
 }
 
@@ -852,7 +874,10 @@ pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Bod
 /// Split a body into the closed parts on either side of a tool, those on its back first; a body
 /// the tool misses or only nicks comes back whole. Each part's history is over `[body]`.
 pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
-    if let Some(made) = held_parts(body, OpKind::Split, |k, h| k.split_body(h, &held_tool(tool, h)?)) {
+    if let Some(made) = held_parts(body, OpKind::Split, |k, h| {
+        let sheet = tool_sheet(tool, k);
+        k.split_body(h, &held_tool(tool, sheet.as_ref(), k)?)
+    }) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
@@ -871,7 +896,7 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
         return made;
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_body(body, tool),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Split.name(), || Solidcore.split_body(body, tool)),
     }
 }
 
@@ -900,13 +925,14 @@ fn back_then_front(plane: &Plane, parts: Vec<Body>) -> std::result::Result<Vec<B
 /// it into closed solids.
 pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Result<Vec<Body>> {
     if let Some(made) = held_parts(body, OpKind::Split, |k, h| {
-        let ids = sheet.held_face_ids(faces)?;
-        k.split_body_by_faces(h, held_sheet(sheet, h)?, sheet.held_face_ids(&[face])?.first().copied()?, &ids)
+        let held = held_sheet(sheet, k)?;
+        let ids = sheet.held_face_ids(k.backend().0, faces)?;
+        k.split_body_by_faces(h, held.held(), sheet.held_face_ids(k.backend().0, &[face])?.first().copied()?, &ids)
     }) {
         return made;
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_body_by_faces(body, sheet, face, faces),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Split.name(), || Solidcore.split_body_by_faces(body, sheet, face, faces)),
     }
 }
 
@@ -917,20 +943,24 @@ pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize)
         let operand = operand?;
         let held = operand.held();
         if let Some(made) = super::held_kernel::ask(OpKind::Split.name(), |k| {
-            k.split_body_by_sheet_where_it_cuts(held, held_sheet(sheet, held)?, sheet.held_face_ids(&[face])?.first().copied()?)
+            let tool = held_sheet(sheet, k)?;
+            k.split_body_by_sheet_where_it_cuts(held, tool.held(), sheet.held_face_ids(k.backend().0, &[face])?.first().copied()?)
         }) {
             return made?.map(|parts| parts.into_iter().map(|m| made_from(m, body, &operand)).collect()).transpose();
         }
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Split.name(), || Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face)),
     }
 }
 
 /// A surface body trimmed by a tool, keeping what `keep` says. Each kept face is the face it is
 /// a piece of (its history is over `[body]`).
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
-    if let Some(made) = held_one(body, OpKind::Split, |k, h| k.trim_keep(h, &held_tool(tool, h)?, keep)) {
+    if let Some(made) = held_one(body, OpKind::Split, |k, h| {
+        let sheet = tool_sheet(tool, k);
+        k.trim_keep(h, &held_tool(tool, sheet.as_ref(), k)?, keep)
+    }) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
@@ -944,7 +974,7 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
         return made.and_then(|b| b.ok_or_else(|| crate::KernelError::Failed("the trim is empty".into())));
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.trim_keep(body, tool, keep),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Split.name(), || Solidcore.trim_keep(body, tool, keep)),
     }
 }
 
@@ -981,7 +1011,7 @@ fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, 
         return made;
     }
     match which(OpKind::Sweep) {
-        Which::Solidcore => Solidcore.sweep(plane, region, &path, &options, sides),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.sweep(plane, region, &path, &options, sides)),
     }
 }
 
@@ -990,7 +1020,7 @@ fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, 
 pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
     let (path, options) = (crate::sweep_api::point_path(path), crate::sweep_api::options(ctl));
     match which(OpKind::Sweep) {
-        Which::Solidcore => Solidcore.sweep_points(plane, region, &path, &options),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.sweep_points(plane, region, &path, &options)),
     }
 }
 
@@ -1023,7 +1053,7 @@ fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
         return made;
     }
     match which(OpKind::Sweep) {
-        Which::Solidcore => Solidcore.sweep_helix(plane, region, helix),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.sweep_helix(plane, region, helix)),
     }
 }
 
@@ -1052,7 +1082,7 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
         return made.and_then(|mut b| b.pop().ok_or_else(|| crate::KernelError::Failed("the loft is empty".into())));
     }
     match which(OpKind::Loft) {
-        Which::Solidcore => Solidcore.loft(sections, rails, fit),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Loft.name(), || Solidcore.loft(sections, rails, fit)),
     }
 }
 
@@ -1063,7 +1093,7 @@ pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
         return made;
     }
     match which(OpKind::Loft) {
-        Which::Solidcore => Solidcore.loft_regions(sections),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Loft.name(), || Solidcore.loft_regions(sections)),
     }
 }
 
@@ -1147,7 +1177,7 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
         return made;
     }
     match which(OpKind::Loft) {
-        Which::Solidcore => Solidcore.loft_to_point_tangent(plane, lp, apex),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Loft.name(), || Solidcore.loft_to_point_tangent(plane, lp, apex)),
     }
 }
 
@@ -1172,7 +1202,7 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
         return made.and_then(|mut b| b.pop().ok_or_else(|| crate::KernelError::Failed("the loft is empty".into())));
     }
     match which(OpKind::Loft) {
-        Which::Solidcore => Solidcore.loft_to_point(plane, lp, apex, rails, fit),
+        Which::Solidcore => super::held_kernel::reran(OpKind::Loft.name(), || Solidcore.loft_to_point(plane, lp, apex, rails, fit)),
     }
 }
 

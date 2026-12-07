@@ -688,10 +688,11 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         // (a route of single operations) with the time that took.
         for ((op, by), c) in solidcraft_kernel::held_kernel::counts() {
             eprintln!(
-                "  {op} on {by}: {} made, {} declined, {} failed, {} on operands not its own, {} imported in {:.3} s",
+                "  {op} on {by}: {} made, {} declined, {} failed ({} refused by solidcore too), {} on operands not its own, {} imported in {:.3} s",
                 c.made,
                 c.declined,
                 c.failed,
+                c.refused_too,
                 c.not_held,
                 c.imported,
                 std::time::Duration::from_nanos(c.import_nanos).as_secs_f64()

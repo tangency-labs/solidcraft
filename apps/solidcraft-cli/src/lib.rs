@@ -293,10 +293,11 @@ fn report_kernel(kernel: &str) {
     }
     for ((op, by), c) in solidcraft_engine::kernel::held_kernel::counts() {
         solidcraft_engine::note!(
-            "  {op} on {by}: {} made, {} declined, {} failed, {} on operands not its own, {} operand(s) imported in {:.3} s",
+            "  {op} on {by}: {} made, {} declined, {} failed ({} refused by solidcore too), {} on operands not its own, {} operand(s) imported in {:.3} s",
             c.made,
             c.declined,
             c.failed,
+            c.refused_too,
             c.not_held,
             c.imported,
             std::time::Duration::from_nanos(c.import_nanos).as_secs_f64()
