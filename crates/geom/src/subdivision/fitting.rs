@@ -592,6 +592,91 @@ mod tests {
             assert!(count > 0);
         }
     }
+
+    /// #23996: measure the normal angle across every interior seam of a finished Form. A regular
+    /// face gets an exact tensor patch, so its seams are smooth; a face touching a star point (a
+    /// cage vertex whose valence is not 4) falls to the independent per-face fit, which ties
+    /// positions but not cross-boundary derivatives. This pins the current behaviour; the fix
+    /// lowers the star-point bound.
+    #[test]
+    fn star_point_seams_are_only_positional_today() {
+        use crate::tess::{SurfaceJet, nurbs_surface};
+        use solidcore_record::Vec3;
+        // Four spans a side: interior faces have all vertices valence 4 (regular), corners have
+        // valence 3 (star points) and the seams beside them are the issue's other kinds.
+        let cage = super::super::primitive("box", 2.0, 4).unwrap();
+        let fit = cage.fit_root_patches(0.05).unwrap();
+        let topo = cage.topology().unwrap();
+        let boundary = |face: &[usize], a: usize, b: usize| -> Option<(usize, bool)> {
+            (0..face.len()).find_map(|i| {
+                let (x, y) = (face[i], face[(i + 1) % face.len()]);
+                if x == a && y == b {
+                    Some((i, false))
+                } else if x == b && y == a {
+                    Some((i, true))
+                } else {
+                    None
+                }
+            })
+        };
+        // A whole-face patch maps the face's corners to (u, v) = (0,0), (1,0), (1,1), (0,1).
+        let sample = |patch: &super::NurbsSurface, corner: usize, reversed: bool, t: f64| -> (Vec3, Vec3) {
+            let s = if reversed { 1.0 - t } else { t };
+            let (u, v) = match corner {
+                0 => (s, 0.0),
+                1 => (1.0, s),
+                2 => (1.0 - s, 1.0),
+                _ => (0.0, 1.0 - s),
+            };
+            let jet = SurfaceJet::from_kernel(nurbs_surface(patch).jet(u, v).unwrap());
+            (jet.point, jet.normal().expect("a fitted patch is not singular"))
+        };
+        let regular_face = |f: usize| cage.faces[f].iter().all(|&v| topo.incident[v].len() == 4);
+        let (mut regular_worst, mut beside_worst, mut star_worst) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut regular, mut beside, mut star) = (0, 0, 0);
+        for edge in &topo.edges {
+            if edge.faces.len() != 2 {
+                continue;
+            }
+            let (fa, fb) = (edge.faces[0], edge.faces[1]);
+            let (Some((ca, ra)), Some((cb, rb))) =
+                (boundary(&cage.faces[fa], edge.a, edge.b), boundary(&cage.faces[fb], edge.a, edge.b))
+            else {
+                panic!("an interior edge is not on both of its faces");
+            };
+            let kind = if topo.incident[edge.a].len() != 4 || topo.incident[edge.b].len() != 4 {
+                2
+            } else if !regular_face(fa) || !regular_face(fb) {
+                1
+            } else {
+                0
+            };
+            for k in 0..=16 {
+                let t = k as f64 / 16.0;
+                let (pa, na) = sample(&fit.patches[fa], ca, ra, t);
+                let (pb, nb) = sample(&fit.patches[fb], cb, rb, t);
+                assert!(pa.dist(pb) < 1e-6, "the seam is closed: {pa:?} versus {pb:?}");
+                let angle = na.dot(nb).clamp(-1.0, 1.0).acos().to_degrees();
+                match kind {
+                    2 => star_worst = star_worst.max(angle),
+                    1 => beside_worst = beside_worst.max(angle),
+                    _ => regular_worst = regular_worst.max(angle),
+                }
+            }
+            match kind {
+                2 => star += 1,
+                1 => beside += 1,
+                _ => regular += 1,
+            }
+        }
+        crate::note!(
+            "{regular} regular, worst G1 {regular_worst} deg; {beside} beside a star-point face, worst G1 {beside_worst} deg; {star} ending at a star point, worst G1 {star_worst} deg"
+        );
+        assert!(regular > 0 && star > 0, "the case has both seam kinds");
+        assert!(regular_worst < 0.01, "regular seams are smooth: {regular_worst} deg");
+        assert!(star_worst > 1.0, "a star-point seam still kinks today: {star_worst} deg");
+    }
+
     #[test]
     fn fixed_root_basis_is_linear_and_rechecks_the_geometry_independently() {
         use cad_values::Vec3;
