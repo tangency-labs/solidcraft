@@ -786,7 +786,7 @@ pub(super) fn sync_doc(
             || d.assembly.origins.iter().any(|o| needs_through(&o.origin))
             || d.assembly.links.iter().filter_map(|l| l.coupling.as_ref()).any(|coupling| {
                 coupling.sizes().into_iter().any(|size| matches!(size, Size::Circle(o) if needs_through(o)))
-                    || matches!(coupling, Coupling::Cam(cam) if cam.tip.as_ref().is_some_and(|tip| needs_through(tip)))
+                    || matches!(coupling, Coupling::Cam(cam) if cam.tip.as_ref().is_some_and(&needs_through))
             });
         // Compute `through_subassembly` on the design as it was before the occurrences moved,
         // by temporarily restoring only the moved parents rather than cloning `Document`.
