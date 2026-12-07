@@ -497,6 +497,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             rail_fit: _,
             operation,
             targets,
+            whole_curves: _,
         } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, before, &body.0, f.component),
@@ -1060,6 +1061,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         annotations: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
+        // Review pictures: no feature reads them.
+        markup_images: _,
         // Display only: where a plugin's canvas is drawn shapes nothing.
         plugin_screens: _,
         // Container provenance is informational and cannot affect geometry.

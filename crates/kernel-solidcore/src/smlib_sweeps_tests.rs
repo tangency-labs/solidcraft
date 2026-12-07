@@ -1511,3 +1511,30 @@ fn a_cut_swept_back_onto_its_start_cuts_the_whole_curve() {
         close(crate::measure_mass(&cut).unwrap().volume, want, 1e-7, "the strip less the swept corner");
     }
 }
+
+/// A sweep of a profile whose top is one curve held as three Bézier spans (a line closing it)
+/// along a straight path: with whole sides one wall over the spans, named by all three, as the
+/// extrusion's (a wall per span without); the same volume either way.
+#[test]
+fn a_sweep_with_whole_sides_makes_one_wall_over_the_spans_of_one_curve() {
+    let cubic = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(8.0, 12.0), p2: Vec2::new(22.0, 12.0), p3: Vec2::new(30.0, 0.0) };
+    let (first, rest) = cubic.split_at(1.0 / 3.0);
+    let (second, third) = rest.split_at(0.5);
+    let r = region(Loop2 { segs: vec![first, second, third, Seg2::Line { a: Vec2::new(30.0, 0.0), b: Vec2::new(0.0, 0.0) }] });
+    let path = [crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(0.0, 0.0, 20.0) }];
+    let ctl = crate::SweepControl::default();
+    let apart = crate::build::sweep_with(&Plane::XY, &r, &path, &ctl).unwrap();
+    let whole = crate::build::sweep_whole_sides(&Plane::XY, &r, &path, &ctl, &|_, _| true).unwrap();
+    assert_eq!((apart.face_count(), whole.face_count()), (3 + 1 + 2, 1 + 1 + 2));
+    assert_eq!(whole.validity(), Vec::<String>::new());
+    close(volume(&whole), volume(&apart), 1e-6, "the same solid");
+    let walls: Vec<Vec<usize>> = whole
+        .history()
+        .unwrap()
+        .faces
+        .iter()
+        .map(|f| f.origins.iter().filter_map(|o| if let FaceOrigin::Profile { segment } = o { Some(*segment) } else { None }).collect::<Vec<_>>())
+        .filter(|w| !w.is_empty())
+        .collect();
+    assert!(walls.iter().any(|w| w.len() == 3), "one wall named by the three spans: {walls:?}");
+}

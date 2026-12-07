@@ -558,6 +558,9 @@ pub struct LineHit {
     /// The stroke as the view draws it, in paper millimetres from the sheet's lower-left corner: the
     /// edge projected, which a Dimension tool reads to tell a straight edge from a round one.
     pub path: Vec<Seg2>,
+    /// How far the view is turned on its sheet, as `path` is drawn: a dimension's direction is read on
+    /// the view's own axes, before the turn (#27445).
+    pub turn: crate::drawing_dimension_paper::Turn,
 }
 
 /// The line under `point_mm` on sheet `sheet` of the drawing open, within `band_mm`: in the view
@@ -596,8 +599,8 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
-    let drawn = s.drawing_scenes.views.get(&view).map(|e| &e.drawn);
-    let (Some(centre), Some(Drawn { group: Some(group), owners: Some(owners), .. })) = (centre, drawn) else { return Ok(None) };
+    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
+    let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(None) };
     // The group is centred on the view, as it was drawn.
     let Some((at, distance_mm)) = nearest_stroke(&group.items, point_mm - centre, band_mm) else { return Ok(None) };
     let Some((body, source)) = owners.items.get(at).copied().flatten().and_then(|(shown, source)| Some((owners.bodies.get(shown)?.clone(), source)))
@@ -609,7 +612,8 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
         Some(Item::Stroke { path, .. }) => shifted(path, centre),
         _ => Vec::new(),
     };
-    Ok(Some(LineHit { view, body, source, distance_mm, path }))
+    let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
+    Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
 }
 
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the
@@ -886,7 +890,7 @@ fn built_sheet(
     let lettering = Lettering::of(s, drawing);
     let (text, _) = block_text(record, &lettering, &cell_texts(s, drawing, sheet), true)?;
     let (texts, _) = sheet_texts(s, drawing, sheet, &lettering, true);
-    let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| v.sheet == sheet), &lettering, true);
+    let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| labels_on(drawing, v, sheet)), &lettering, true);
     let tables = sheet_tables(s, drawing, record, &lettering, true);
     let (images, logos) = (crate::drawing_pictures::groups(drawing, sheet), crate::drawing_pictures::logo_items(drawing, sheet));
     let mut assembly = assemble(
@@ -2149,6 +2153,18 @@ const MARK_GAP_MM: f64 = 2.0;
 /// The gap between a section's cutting line's arrows and their letters, past the arrows' tips, in
 /// paper millimetres.
 const CUT_GAP_MM: f64 = 2.0;
+
+/// Whether `view` contributes to sheet `sheet`'s labels: it stands on the sheet, or it is a detail
+/// or a section whose mark or cutting line draws on its parent there. A child moved to a sheet of
+/// its own keeps its label text there, but ISO 128 puts its mark and cut on the parent wherever
+/// that stands (#26730).
+fn labels_on(d: &Drawing, view: &View, sheet: u64) -> bool {
+    view.sheet == sheet
+        || match &view.kind {
+            ViewKind::Detail { parent, .. } | ViewKind::Section { parent, .. } => d.view(*parent).is_some_and(|p| p.sheet == sheet),
+            _ => false,
+        }
+}
 
 /// A cutting line through `points` on paper in line `group`, as ISO 128 draws a cutting plane
 /// (#26788): a narrow long-dash dotted line (type 04) along the whole path, and on top of it a wide
@@ -3816,7 +3832,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
             let record = sheet_of(&d, sheet)?;
             let (text, block_pending) = block_text(record, &lettering, &cells, false)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
-            let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| v.sheet == sheet), &lettering, false);
+            let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
             let tables = sheet_tables(s, &d, record, &lettering, false);
             let pending = block_pending || notes_pending || labels_pending || tables.pending;
             (cells, Arc::new(text), Arc::new(notes), Arc::new(labels), Arc::new(tables), pending)

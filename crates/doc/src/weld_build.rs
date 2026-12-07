@@ -41,7 +41,7 @@ use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, fi
 use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
-use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld, groove_weld_on_backing};
+use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld_on_backing, groove_weld_to_part_end};
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
 use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_weld};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, find_joints};
@@ -679,7 +679,8 @@ fn nearest<'j>(joints: &'j [FoundJoint], kind: Option<JointKind>, picks: &[Picke
         let far = point.map_or(0.0, |q| to_segment(q, j.path));
         (hits, -far)
     };
-    joints.iter().filter(|j| kind.is_none_or(|k| j.kind == k)).max_by(|a, b| {
+    // A run round a bend is not built from a saved weld yet: straight runs only.
+    joints.iter().filter(|j| j.arc.is_none() && kind.is_none_or(|k| j.kind == k)).max_by(|a, b| {
         let (ha, fa) = score(a);
         let (hb, fb) = score(b);
         ha.cmp(&hb).then(fa.total_cmp(&fb))
@@ -783,7 +784,8 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                 Err(e) => return Err(e.into()),
             }
         }
-        None => match groove_weld([&left, &right], &options) {
+        // a plate that ends before the other: welded up to its end, with a note (T208)
+        None => match groove_weld_to_part_end([&left, &right], &options) {
             Ok(g) => g,
             Err(GrooveRefusal::NoGroove(ng)) => return unmarked(ng),
             // round tubes end to end: the groove turned about their axis

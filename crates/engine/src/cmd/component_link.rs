@@ -59,6 +59,11 @@ mod relink_tests;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tree_tests;
 
+#[cfg(test)]
+#[path = "component_link_materials_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod materials_tests;
+
 const INSERT_DESIGN_CONTRACT: TypedContract<InsertDesignParams> = TypedContract::new();
 const UPDATE_LINKS_CONTRACT: TypedContract<UpdateLinksParams> = TypedContract::new();
 const RELINK_CONTRACT: TypedContract<RelinkParams> = TypedContract::new();
@@ -2962,6 +2967,17 @@ fn link_inherited_linked_copies(doc: &Document) -> std::collections::HashSet<Str
         .collect()
 }
 
+/// Whether `m` is an auto-generated `(linked N)` material the design no longer references and a
+/// link held before (`candidates`).
+fn unreferenced_linked_copy(
+    m: &UserMaterial,
+    candidates: &std::collections::HashSet<String>,
+    referenced: &std::collections::HashSet<String>,
+) -> bool {
+    let lower = m.name.to_ascii_lowercase();
+    is_linked_copy(&m.name) && candidates.contains(&lower) && !referenced.contains(&lower)
+}
+
 /// Remove unreferenced auto-generated `(linked N)` materials whose provenance is established via
 /// `candidates` (lowercased names previously held by a link's `inherited` snapshots). User-created
 /// materials — even if named with a `(linked N)` suffix — are never removed.
@@ -2971,28 +2987,16 @@ pub(super) fn prune_unused_linked_materials(doc: &mut Document, candidates: &std
     }
     let referenced = referenced_materials(doc);
     let before = doc.user_materials.len();
-    doc.user_materials.retain(|m| {
-        let lower = m.name.to_ascii_lowercase();
-        !(is_linked_copy(&m.name) && candidates.contains(&lower) && !referenced.contains(&lower))
-    });
+    doc.user_materials.retain(|m| !unreferenced_linked_copy(m, candidates, &referenced));
     doc.user_materials.len() != before
 }
 
-/// Merge identical link-proven `(linked N)` material copies sharing the exact same stem onto a
-/// single canonical `(linked N)` entry, remap body assignments / link snapshots / material
-/// configuration cells, and prune unreferenced link-proven `(linked N)` copies (#21651).
-///
-/// Only materials with established link provenance (referenced by `doc.links[*].inherited`, or
-/// unreferenced exact stem+property duplicates of such a link-proven copy) are touched; user-created
-/// materials — including authored names containing `(linked N)` — and ambiguous truncated stems are
-/// left intact.
-fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
-    // Every step below only picks, remaps or removes materials named like a `(linked N)` copy: a
-    // design without one has nothing to do, and the walk over every body's material that
-    // `referenced_materials` makes would run once per link for nothing.
-    if !has_linked_material_copy(doc) {
-        return Ok(false);
-    }
+/// Which of the design's `(linked N)` material copies [`consolidate_and_prune_linked_materials`]
+/// merges onto another (by position in `user_materials`), and where each one's name, and
+/// fingerprints, go (by lowercased name). Reads the design only.
+type LinkedCopyRemap = (Vec<bool>, std::collections::HashMap<String, (String, Option<String>, Option<String>)>);
+
+fn linked_copy_remap(doc: &Document) -> Result<LinkedCopyRemap> {
     let proven = link_inherited_linked_copies(doc);
     let referenced = referenced_materials(doc);
     // First pick one canonical link-proven `(linked N)` entry per (exact linked_stem, properties).
@@ -3034,6 +3038,77 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
         remap.insert(lower, (canon.name.clone(), Some(dup_fp), Some(canon_fp)));
         removed[i] = true;
     }
+    Ok((removed, remap))
+}
+
+/// Whether [`consolidate_and_prune_linked_materials`] would change `doc`: some copy to merge, or
+/// some copy to prune. Reads the design only, so a design it would not change is not written
+/// (and not copied, while an undo step holds it).
+fn linked_materials_need_consolidation(doc: &Document, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
+    #[cfg(test)]
+    materials_tests::count(|c| c.consolidation_reads += 1);
+    if !has_linked_material_copy(doc) {
+        return Ok(false);
+    }
+    if !linked_copy_remap(doc)?.1.is_empty() {
+        return Ok(true);
+    }
+    // Nothing merged, so the prune sees the design as it is.
+    if prune_candidates.is_empty() {
+        return Ok(false);
+    }
+    let referenced = referenced_materials(doc);
+    Ok(doc.user_materials.iter().any(|m| unreferenced_linked_copy(m, prune_candidates, &referenced)))
+}
+
+/// Whether this thread consolidates linked materials as an update did before #27260, for the tests
+/// that compare the two. Never outside tests.
+#[cfg(test)]
+fn old_consolidation() -> bool {
+    materials_tests::old_paths()
+}
+
+#[cfg(not(test))]
+fn old_consolidation() -> bool {
+    false
+}
+
+/// [`consolidate_and_prune_linked_materials`] on the session's design, which is written (and
+/// copied, when an undo step holds it) only when it changes: a link that took nothing new leaves
+/// the refresh it follows valid (`Session::doc_mut` forgets the session's caches).
+fn consolidate_session_linked_materials(s: &mut Session, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
+    if !has_linked_material_copy(&s.doc) {
+        return Ok(false);
+    }
+    if old_consolidation() {
+        #[cfg(test)]
+        materials_tests::count(|c| c.consolidation_writes += 1);
+        return consolidate_and_prune_linked_materials(s.doc_mut(), prune_candidates);
+    }
+    if !linked_materials_need_consolidation(&s.doc, prune_candidates)? {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    materials_tests::count(|c| c.consolidation_writes += 1);
+    consolidate_and_prune_linked_materials(s.doc_mut(), prune_candidates)
+}
+
+/// Merge identical link-proven `(linked N)` material copies sharing the exact same stem onto a
+/// single canonical `(linked N)` entry, remap body assignments / link snapshots / material
+/// configuration cells, and prune unreferenced link-proven `(linked N)` copies (#21651).
+///
+/// Only materials with established link provenance (referenced by `doc.links[*].inherited`, or
+/// unreferenced exact stem+property duplicates of such a link-proven copy) are touched; user-created
+/// materials — including authored names containing `(linked N)` — and ambiguous truncated stems are
+/// left intact.
+fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: &std::collections::HashSet<String>) -> Result<bool> {
+    // Every step below only picks, remaps or removes materials named like a `(linked N)` copy: a
+    // design without one has nothing to do, and the walk over every body's material that
+    // `referenced_materials` makes would run once per link for nothing.
+    if !has_linked_material_copy(doc) {
+        return Ok(false);
+    }
+    let (removed, remap) = linked_copy_remap(doc)?;
     if !remap.is_empty() {
         for mat in doc.materials.values_mut() {
             if let Some((canon, ..)) = remap.get(&mat.to_ascii_lowercase()) {
@@ -3279,13 +3354,31 @@ fn hide_hidden_sources(s: &mut Session, feature: u64, sources: &[SourcePropertie
 /// values are kept independently for material and appearance, so overriding one does not
 /// stop updates of the other. Session::execute makes this part of the command's undo step.
 fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperties]) -> Result<bool> {
+    inherit_properties_after(s, component, sources, &mut false)
+}
+
+/// [`inherit_properties`] for the links of one update, one after the other. `settled` tells
+/// whether the design is as the link before left it: that link ended by consolidating the linked
+/// materials, so the consolidation this one starts with has nothing left to do (it finds no copy
+/// to merge, and prunes only the copies the links hold, which are referenced by being held).
+/// It is set once this link has ended the same way.
+fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], settled: &mut bool) -> Result<bool> {
     if !s.doc.links.contains_key(&component) {
         return Ok(false);
     }
     let mut prune_candidates = link_inherited_linked_copies(&s.doc);
     // A write forgets the session's caches (`Session::doc_mut`), so the design is written only
     // where its content changes: a link that took nothing new leaves the refresh it follows valid.
-    let mut changed = if has_linked_material_copy(&s.doc) { consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)? } else { false };
+    let mut changed = if *settled && !old_consolidation() {
+        false
+    } else {
+        let start = consolidate_session_linked_materials(s, &prune_candidates)?;
+        #[cfg(test)]
+        if *settled && start {
+            materials_tests::count(|c| c.settled_start_changes += 1);
+        }
+        start
+    };
     prune_candidates.extend(link_inherited_linked_copies(&s.doc));
     let Some(link) = s.doc.links.get(&component).cloned() else { return Ok(false) };
     let body_slots = linked_body_slots(s, link.feature);
@@ -3355,9 +3448,8 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
     {
         link.inherited = inherited;
     }
-    if has_linked_material_copy(&s.doc) {
-        changed |= consolidate_and_prune_linked_materials(s.doc_mut(), &prune_candidates)?;
-    }
+    changed |= consolidate_session_linked_materials(s, &prune_candidates)?;
+    *settled = true;
     Ok(changed)
 }
 
@@ -4991,10 +5083,14 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rebind_modified_doc = false;
     if !rebind_queue.is_empty() {
         let mut doc = (*s.doc).clone();
-        for (slot, feature, before) in rebind_queue {
-            if let (Some(before), Some(after)) = (before, s.model.result(feature).map(|r| r.state.clone())) {
-                link_warnings[slot].extend(doc.rebind_linked_faces(feature, &before, &after));
-            }
+        let queued: Vec<(usize, u64, std::sync::Arc<solidcraft_doc::ModelState>, std::sync::Arc<solidcraft_doc::ModelState>)> = rebind_queue
+            .into_iter()
+            .filter_map(|(slot, feature, before)| Some((slot, feature, before?, s.model.result(feature).map(|r| r.state.clone())?)))
+            .collect();
+        let links: Vec<(u64, &solidcraft_doc::ModelState, &solidcraft_doc::ModelState)> =
+            queued.iter().map(|(_, feature, before, after)| (*feature, &**before, &**after)).collect();
+        for ((slot, ..), notes) in queued.iter().zip(doc.rebind_linked_faces_batch(&links)) {
+            link_warnings[*slot].extend(notes);
         }
         if doc != *s.doc {
             s.set_doc(doc);
@@ -5014,6 +5110,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
 
     let doc_after_rebind = s.doc.clone();
     let (mut updated, mut unchanged): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut settled = false;
     for entry in post_entries {
         match entry {
             PostRefreshEntry::Done { cname, updated: is_updated } => {
@@ -5024,7 +5121,8 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             PostRefreshEntry::Inherit { comp, cname, properties, changed } => {
-                let changed = inherit_properties(s, comp, &properties)? || changed || tree_changed.get(&comp).copied().unwrap_or(false);
+                let changed =
+                    inherit_properties_after(s, comp, &properties, &mut settled)? || changed || tree_changed.get(&comp).copied().unwrap_or(false);
                 if changed {
                     updated.push(cname);
                 } else {

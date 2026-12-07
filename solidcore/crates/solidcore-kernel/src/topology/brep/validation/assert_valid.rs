@@ -56,6 +56,8 @@ mod shell;
 mod tangent_sections;
 mod vertex;
 
+pub(crate) use edge::edge_ends;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -662,11 +664,11 @@ fn check_with_keys_counted(
     // not upstream: the incremental check ([`crate::geom::check_memo`]): the geometric
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
     // found valid with no report at all leaves its neighbourhoods clean
-    let salt = check_memo::salt(k, level.code(), scope == ValidityScope::Stitched);
+    let salt = check_memo::salt(k, scope == ValidityScope::Stitched);
     if let Some(salt) = salt {
         check_memo::begin(
             k,
-            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt),
+            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt, level.code()),
         );
     }
     let stamps = salt.map(|_| standing.as_ref().unwrap_or(b).write_stamps());
@@ -691,7 +693,10 @@ fn check_with_keys_counted(
         {
             // a check that wrote nothing left the digests it began with
             let written = stamps.as_ref() != Some(&b.write_stamps());
-            (true, written.then(|| check_memo::Stars::of(b, salt)))
+            (
+                true,
+                written.then(|| check_memo::Stars::of(b, salt, level.code())),
+            )
         }
         _ => (false, None),
     };
