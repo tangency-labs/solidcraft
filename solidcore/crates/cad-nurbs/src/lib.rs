@@ -34,6 +34,7 @@ mod span;
 
 pub use span::{basis_ders, basis_ders_into, basis_funs, span_of};
 
+pub mod parameter_line;
 pub mod rim_coincidence;
 
 /// The highest spline degree the evaluator takes.
