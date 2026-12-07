@@ -613,7 +613,7 @@ struct BaselineTolLog {
 impl BaselineTolLog {
     fn build(asm: &Assembly<'_>) -> Self {
         let mut copy = asm.clone();
-        let mut raises = Vec::with_capacity(copy.faces.len());
+        let mut raises = Vec::new();
         let mut failed = HashSet::new();
         for fi in 0..copy.faces.len() {
             let mut touched_edges = Vec::new();
