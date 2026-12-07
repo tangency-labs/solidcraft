@@ -243,6 +243,52 @@ fn a_numbered_material_copy_is_reused_for_its_own_name_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A body a STEP file gives a colour and a material shows the file's colour, as it did before
+/// imports brought materials; a material the user assigns after the import shows its look over
+/// that colour, as it always has (#25169 review, raised by CodeRabbit). Saved and opened again, a
+/// Paste New copy of its component, and the body after a cut still show the file's colour.
+#[test]
+fn a_material_assigned_after_import_shows_over_the_files_colour() {
+    let dir = temp_dir("material-after-import");
+    let mut one = Session::default();
+    run(&mut one, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut one, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+    run(&mut one, "appearance.assign", json!({"bodies": ["Plate"], "color": "#ff0000"}));
+    let path = dir.join("red-steel.step").to_string_lossy().to_string();
+    run(&mut one, "file.export_step", json!({"path": path}));
+    let mut n = Session::default();
+    let component = run(&mut n, "file.insert_step", json!({"path": path}))["component"].as_u64().unwrap();
+    let names = |n: &Session| n.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let shown = |n: &Session, name: &str| n.doc.body_color(n.model.state().body(name).unwrap());
+    let red = Some([1.0, 0.0, 0.0]);
+    let [body] = <[String; 1]>::try_from(names(&n)).unwrap();
+    assert_eq!(n.doc.body_material(&body), "Steel");
+    assert_eq!(shown(&n, &body), red, "the file's red, not Steel's look");
+    let back = solidcraft_doc::Document::from_json(&n.doc.to_json()).unwrap();
+    assert_eq!(back.body_color(n.model.state().body(&body).unwrap()), red);
+    // A Paste New copy of the component.
+    run(&mut n, "component.paste_new", json!({"component": component, "translate": [0, 50, 0]}));
+    let copies: Vec<String> = names(&n).into_iter().filter(|b| *b != body).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!((n.doc.body_material(&copies[0]), shown(&n, &copies[0])), ("Steel".to_string(), red));
+    // The piece of a cut that keeps the body's name keeps its colour and its material from the
+    // file, and shows the colour. (A piece split off it has no colour from the file, so it shows
+    // its inherited Steel's look, as it would without this.)
+    let before = names(&n);
+    run(&mut n, "solid.box", json!({"corner": [4, -1, -1], "length": 2, "width": 12, "height": 12, "body_name": "Gap"}));
+    run(&mut n, "solid.combine", json!({"target": body, "tools": ["Gap"], "operation": "cut"}));
+    let pieces: Vec<String> = names(&n).into_iter().filter(|b| *b == body || !before.contains(b)).collect();
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert!(pieces.iter().all(|p| n.doc.body_material(p) == "Steel"), "{pieces:?}");
+    assert_eq!(shown(&n, &body), red);
+    // The user's Brass, after the import, shows its look.
+    run(&mut n, "material.assign", json!({"bodies": [body.clone()], "material": "Brass"}));
+    let brass = solidcraft_doc::appearance::material_look("Brass").unwrap().rgb();
+    assert_eq!(shown(&n, &body), Some(brass), "the Brass the user picked");
+    assert_eq!(shown(&n, &copies[0]), red, "the copy keeps the file's");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A material name the 128-character cut leaves ending in a space is trimmed after the cut (#25169
 /// review, raised by CodeRabbit): 127 `a`s and ` b` come in as the 127 `a`s, a design material
 /// the design finds again by name, so the body weighs with the file's 7 g/cm³, not the default's.
