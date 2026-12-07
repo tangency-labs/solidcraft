@@ -4313,7 +4313,14 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
         let (top, bottom) = (sk.add_point(Vec2::new(0., 30.), None).unwrap(), sk.add_point(Vec2::new(0., 0.), None).unwrap());
         let curve = sk
             .add_curve(
-                solidcraft_sketch::CurveKind::Spline { pts: pts.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() },
+                solidcraft_sketch::CurveKind::Spline {
+                    pts: pts.clone(),
+                    control: false,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: None,
+                    handles: Vec::new(),
+                },
                 None,
             )
             .unwrap();
