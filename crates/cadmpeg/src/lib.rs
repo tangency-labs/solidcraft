@@ -458,7 +458,7 @@ pub fn needs(format: Format, options: &ExportOptions) -> ExportNeeds {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyMass {
     pub mass: f64,
-    pub centre: solidcraft_kernel::api::record::Vec3,
+    pub centre: cad_values::Vec3,
     pub inertia: [[f64; 3]; 3],
 }
 

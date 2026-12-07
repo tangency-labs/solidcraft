@@ -1,7 +1,11 @@
 //! The knot-vector half of an exact straight parameter-line restriction: one local basis split by
 //! a new knot ([`split_basis`]) and one local basis's Bernstein coefficients on a knot-free interval
-//! ([`basis_bezier`]), on plain knots. Moved unchanged from solidcore's `geom::parameter_line`,
-//! which re-exports them (and keeps the tensor restriction, which needs the kernel's vectors).
+//! ([`basis_bezier`]), on plain knots, and the restriction of a positive rational tensor to one
+//! straight UV segment ([`extract`]). Moved unchanged from solidcore's `geom::parameter_line`,
+//! which re-exports them; the restriction's points are plain `[x, y, z]` here, with its distance
+//! taken in the kernel vector's order.
+use crate::basis::{binomial, local_basis, Side};
+use crate::find_span;
 use crate::MAX_SPLINE_DEGREE;
 
 /// Most knots a parameter-line knot vector takes.
@@ -178,4 +182,386 @@ pub fn restrict_row(
             kind.words()
         ))
     })
+}
+
+const MAX_SURFACE_POINTS: usize = 1 << 20;
+
+struct Surface<'a, C, F> {
+    degree: [usize; 2],
+    knots: &'a [Vec<f64>; 2],
+    count: [usize; 2],
+    controls: &'a [C],
+    components: F,
+}
+impl<C, F: Fn(&C) -> [f64; 4]> Surface<'_, C, F> {
+    fn domain(&self) -> Result<[[f64; 2]; 2]> {
+        let mut domain = [[0.0; 2]; 2];
+        for (((out, knots), degree), count) in domain
+            .iter_mut()
+            .zip(self.knots)
+            .zip(self.degree)
+            .zip(self.count)
+        {
+            *out = [
+                *knots
+                    .get(degree)
+                    .ok_or_else(|| Error::Invalid("missing parameter-line domain".into()))?,
+                *knots
+                    .get(count)
+                    .ok_or_else(|| Error::Invalid("missing parameter-line domain".into()))?,
+            ];
+        }
+        Ok(domain)
+    }
+    fn point(&self, u: usize, v: usize) -> Result<[f64; 4]> {
+        if u >= self.count[0] || v >= self.count[1] {
+            return invalid("missing parameter-line control");
+        }
+        self.controls
+            .get(v * self.count[0] + u)
+            .map(&self.components)
+            .ok_or_else(|| Error::Invalid("missing parameter-line control".into()))
+    }
+    fn coefficients(
+        &self,
+        d: usize,
+        span: usize,
+        a: f64,
+        b: f64,
+        polynomial_degree: usize,
+    ) -> Result<Vec<Vec<f64>>> {
+        let degree = *self
+            .degree
+            .get(d)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+        let knots = self
+            .knots
+            .get(d)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+        let first = span
+            .checked_sub(degree)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line span".into()))?;
+        let domain = *self
+            .domain()?
+            .get(d)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+        (first..=span)
+            .map(|i| {
+                let local = knots
+                    .get(i..i + degree + 2)
+                    .ok_or_else(|| Error::Invalid("missing parameter-line basis".into()))?;
+                if a == b {
+                    let side = if a >= domain[1] {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    };
+                    return Ok(vec![
+                        *local_basis(local, a, side, 0).first().ok_or_else(
+                            || Error::Invalid("missing parameter-line basis".into())
+                        )?;
+                        polynomial_degree + 1
+                    ]);
+                }
+                let mut values = basis_bezier(local, a.min(b), a.max(b))?;
+                if b < a {
+                    values.reverse();
+                }
+                Ok(values)
+            })
+            .collect()
+    }
+}
+
+fn project([x, y, z, w]: [f64; 4]) -> Option<[f64; 3]> {
+    let point = [x / w, y / w, z / w];
+    (w.abs() > f64::MIN_POSITIVE && point.iter().all(|c| c.is_finite())).then_some(point)
+}
+/// The distance between two points, in the kernel vector's order: the difference, its dot
+/// product with itself summed x, y, z, then the square root.
+fn dist([x0, y0, z0]: [f64; 3], [x1, y1, z1]: [f64; 3]) -> f64 {
+    let (x, y, z) = (x0 - x1, y0 - y1, z0 - z1);
+    ((x * x) + (y * y) + (z * z)).sqrt()
+}
+fn charge(remaining: &mut usize, work: usize) -> Result<()> {
+    *remaining = remaining.checked_sub(work).ok_or_else(|| {
+        Error::TooLarge("parameter-line extraction exceeded its shared work budget".into())
+    })?;
+    Ok(())
+}
+
+/// Borrow an authoritative tensor and restrict it to one straight UV segment.
+/// The result is a packed piecewise-Bezier rational curve on [0,1].
+pub fn extract<C>(
+    degree: [usize; 2],
+    knots: &[Vec<f64>; 2],
+    count: [usize; 2],
+    controls: &[C],
+    a: [f64; 2],
+    b: [f64; 2],
+    remaining: &mut usize,
+    components: impl Fn(&C) -> [f64; 4],
+) -> Result<(Vec<f64>, Vec<[f64; 4]>)> {
+    if degree.iter().any(|&p| p == 0 || p > MAX_SPLINE_DEGREE)
+        || count.iter().zip(degree).any(|(&n, p)| n <= p)
+        || count[0].checked_mul(count[1]) != Some(controls.len())
+        || controls.len() > MAX_SURFACE_POINTS
+    {
+        return invalid("invalid parameter-line tensor dimensions");
+    }
+    for ((knots, p), n) in knots.iter().zip(degree).zip(count) {
+        if knots.len() != n + p + 1 {
+            return invalid("invalid parameter-line tensor dimensions");
+        }
+    }
+    let surface = Surface {
+        degree,
+        knots,
+        count,
+        controls,
+        components,
+    };
+    let domain = surface.domain()?;
+    if a == b
+        || a.iter().zip(b).zip(domain).any(|((&a, b), [lo, hi])| {
+            !a.is_finite() || !b.is_finite() || a < lo || a > hi || b < lo || b > hi
+        })
+    {
+        return invalid(
+            "a parameter line needs distinct finite endpoints inside the surface domain",
+        );
+    }
+    let delta = [b[0] - a[0], b[1] - a[1]];
+    let degrees = [
+        if delta[0] == 0.0 { 0 } else { degree[0] },
+        if delta[1] == 0.0 { 0 } else { degree[1] },
+    ];
+    let output_degree = degrees[0] + degrees[1];
+    if output_degree > MAX_SPLINE_DEGREE {
+        return Err(Error::Unsupported(
+            "parameter-line degree exceeds the curve evaluator".into(),
+        ));
+    }
+    charge(remaining, knots[0].len().saturating_add(knots[1].len()))?;
+    for axis in knots {
+        check_knots(axis)?;
+    }
+    let mut crossings = Vec::new();
+    for (d, axis) in knots.iter().enumerate() {
+        let dd = *delta
+            .get(d)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+        if dd == 0.0 {
+            continue;
+        }
+        let ad = *a
+            .get(d)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+        let bd = *b
+            .get(d)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+        let p = *degree
+            .get(d)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+        for group in axis.chunk_by(|a, b| a == b) {
+            let Some(&knot) = group.first() else { continue };
+            if knot > ad.min(bd) && knot < ad.max(bd) {
+                if group.len() > p {
+                    let other = 1 - d;
+                    let other_count = *count
+                        .get(other)
+                        .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+                    charge(remaining, other_count)?;
+                    let next = axis
+                        .partition_point(|&value| value <= knot)
+                        .checked_sub(p + 1)
+                        .ok_or_else(|| {
+                            Error::Invalid("missing discontinuous boundary row".into())
+                        })?;
+                    let previous = next.checked_sub(1).ok_or_else(|| {
+                        Error::Invalid("missing discontinuous boundary row".into())
+                    })?;
+                    for i in 0..other_count {
+                        let (u, v) = if d == 0 {
+                            ((previous, i), (next, i))
+                        } else {
+                            ((i, previous), (i, next))
+                        };
+                        if surface.point(u.0, u.1)? != surface.point(v.0, v.1)? {
+                            return Err(Error::Unsupported(
+                                "parameter line crosses a discontinuous surface".into(),
+                            ));
+                        }
+                    }
+                }
+                let t = (knot - ad) / dd;
+                if !(0.0 < t && t < 1.0) {
+                    return invalid("a knot crossing rounds to a parameter-line endpoint");
+                }
+                crossings.push((t, d, knot));
+            }
+        }
+    }
+    let n = crossings.len().saturating_add(2);
+    let log =
+        n.checked_ilog2()
+            .ok_or_else(|| Error::Invalid("missing parameter-line cuts".into()))? as usize;
+    charge(remaining, n.saturating_mul(2 * (1 + log)))?;
+    crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cuts = vec![(0.0, a)];
+    let mut axes = [false; 2];
+    for (t, d, knot) in crossings {
+        let last = cuts
+            .last_mut()
+            .ok_or_else(|| Error::Invalid("missing parameter-line endpoint".into()))?;
+        if last.0 != t {
+            cuts.push((t, [a[0] + delta[0] * t, a[1] + delta[1] * t]));
+            axes = [false; 2];
+        }
+        let (_, uv) = cuts
+            .last_mut()
+            .ok_or_else(|| Error::Invalid("missing parameter-line knot".into()))?;
+        let axis = axes
+            .get_mut(d)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+        let coordinate = uv
+            .get_mut(d)
+            .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+        if *axis && *coordinate != knot {
+            return invalid("distinct knot crossings round to the same parameter");
+        }
+        *coordinate = knot;
+        *axis = true;
+    }
+    cuts.push((1.0, b));
+    let work = cuts
+        .len()
+        .saturating_mul(degree[0] + 1)
+        .saturating_mul(degree[1] + 1)
+        .saturating_mul(degrees[0] + 1)
+        .saturating_mul(degrees[1] + 1);
+    if cuts.len() > 257 || work > 2_000_000 {
+        return Err(Error::TooLarge(
+            "parameter-line extraction budget exceeded".into(),
+        ));
+    }
+    charge(remaining, work)?;
+    let origin = crate::tensor::point(degree, knots, count, controls, a, &surface.components)
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "the surface cannot be evaluated at ({}, {})",
+                a[0], a[1]
+            ))
+        })?;
+    let mut output_knots = vec![0.0; output_degree + 1];
+    let mut output = Vec::<[f64; 4]>::new();
+    let mut previous_scale: f64 = 0.0;
+    for (piece, interval) in cuts.windows(2).enumerate() {
+        let [(_, from), (hi, to)] = interval else {
+            return invalid("missing parameter-line interval");
+        };
+        let mut spans = [0; 2];
+        let mut ends = [[0.0; 2]; 2];
+        for (d, axis) in knots.iter().enumerate() {
+            let end = ends
+                .get_mut(d)
+                .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+            let span = spans
+                .get_mut(d)
+                .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+            let p = *degree
+                .get(d)
+                .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+            let n = *count
+                .get(d)
+                .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?;
+            *end = [
+                *from
+                    .get(d)
+                    .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?,
+                *to.get(d)
+                    .ok_or_else(|| Error::Invalid("invalid parameter-line axis".into()))?,
+            ];
+            *span = find_span(axis, p, n, end[0].min(end[1])).ok_or_else(|| {
+                Error::Invalid("parameter-line span is outside the surface".into())
+            })?;
+            if axis
+                .get(*span + 1)
+                .is_none_or(|&last| last < end[0].max(end[1]))
+            {
+                return invalid("a knot crossing could not be resolved within the parameter line");
+            }
+        }
+        let u = surface.coefficients(0, spans[0], ends[0][0], ends[0][1], degrees[0])?;
+        let v = surface.coefficients(1, spans[1], ends[1][0], ends[1][1], degrees[1])?;
+        let mut points = vec![[0.0; 4]; output_degree + 1];
+        for (j, vc) in v.iter().enumerate() {
+            for (i, uc) in u.iter().enumerate() {
+                let [x, y, z, w] =
+                    surface.point(spans[0] - degree[0] + i, spans[1] - degree[1] + j)?;
+                let point = [x - origin[0] * w, y - origin[1] * w, z - origin[2] * w, w];
+                for (vj, &cv) in vc.iter().enumerate() {
+                    for (ui, &cu) in uc.iter().enumerate() {
+                        let factor = binomial(degrees[0], ui) * binomial(degrees[1], vj)
+                            / binomial(output_degree, ui + vj);
+                        let slot = points.get_mut(ui + vj).ok_or_else(|| {
+                            Error::Invalid("invalid parameter-line coefficient".into())
+                        })?;
+                        for (slot, point) in slot.iter_mut().zip(point) {
+                            *slot += point * (cu * cv * factor);
+                        }
+                    }
+                }
+            }
+        }
+        let start = points
+            .first()
+            .and_then(|p| project(*p))
+            .ok_or_else(|| Error::Invalid("parameter-line endpoint weights vanish".into()))?;
+        let scale = points
+            .iter()
+            .filter_map(|p| project(*p))
+            .map(|p| dist(p, start))
+            .fold(0.0, f64::max);
+        if let (Some(previous), Some(first)) = (output.last(), points.first()) {
+            let (Some(p), Some(q)) = (project(*previous), project(*first)) else {
+                return invalid("parameter-line endpoint weights vanish");
+            };
+            if dist(p, q) > 1e-9 * previous_scale.max(scale) {
+                return Err(Error::Unsupported(
+                    "parameter line crosses a discontinuous surface".into(),
+                ));
+            }
+            let scale = previous[3] / first[3];
+            for point in &mut points {
+                *point = point.map(|x| x * scale);
+            }
+        }
+        previous_scale = scale;
+        if points
+            .iter()
+            .any(|p| p.iter().any(|v| !v.is_finite()) || p[3] <= 0.0)
+        {
+            return invalid("parameter-line weights must remain positive and finite");
+        }
+        output.extend(points.into_iter().skip(usize::from(piece > 0)));
+        if piece + 2 == cuts.len() {
+            output_knots.extend(std::iter::repeat_n(1.0, output_degree + 1));
+        } else {
+            output_knots.extend(std::iter::repeat_n(*hi, output_degree));
+        }
+    }
+    for point in &mut output {
+        let [x, y, z, w] = *point;
+        *point = [
+            x + origin[0] * w,
+            y + origin[1] * w,
+            z + origin[2] * w,
+            w + 0.0,
+        ];
+        if point.iter().any(|v| !v.is_finite()) {
+            return invalid("parameter-line controls must be finite");
+        }
+    }
+    Ok((output_knots, output))
 }

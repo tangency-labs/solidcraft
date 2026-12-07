@@ -582,16 +582,8 @@ impl Transform {
     /// caller then keeps the axes it has.
     #[must_use]
     pub fn axis_squared_frame(x: Vec3, y: Vec3, noise: f64) -> Option<[Vec3; 2]> {
-        if !(finite3(x) && finite3(y) && noise.is_finite() && noise >= 0.0) {
-            return None;
-        }
-        let clean = |v: Vec3| {
-            let c = |a: f64| if a.abs() < noise { 0.0 } else { a };
-            Vec3::new(c(v.x), c(v.y), c(v.z)).unitize().ok()
-        };
-        let (x, y) = (clean(x)?, clean(y)?);
-        x.cross(y).unitize().ok()?;
-        Some([x, y])
+        let [x, y] = cad_geom::affine::axis_squared_axes(x.to_array(), y.to_array(), noise)?;
+        Some([Vec3::from_array(x), Vec3::from_array(y)])
     }
 
     /// Not upstream: the axes `x` and `y` of a frame whose normal runs along `d`: `x` is the unit
@@ -3720,6 +3712,401 @@ mod cad_geom_pins {
                 ))
             );
         }
+    }
+
+    /// Slice 4's kernel code from before it called cad-geom, verbatim.
+    mod before4 {
+        use crate::math::Vec3;
+
+        pub fn canonical_axis_direction(v: Vec3) -> Vec3 {
+            let s = v;
+            let coordinates = s.to_array();
+            let largest = coordinates
+                .iter()
+                .fold(0.0_f64, |size, coordinate| size.max(coordinate.abs()));
+            match coordinates
+                .iter()
+                .find(|coordinate| coordinate.abs() >= largest * (1.0 - 1e-9))
+            {
+                Some(coordinate) if *coordinate < 0.0 => -s,
+                _ => s,
+            }
+        }
+
+        pub fn unit_axis_direction(s: Vec3, min_length: f64) -> Option<Vec3> {
+            let length = s.length();
+            (length > min_length && length.is_finite())
+                .then(|| canonical_axis_direction(s / length))
+        }
+
+        pub fn axis_squared_frame(x: Vec3, y: Vec3, noise: f64) -> Option<[Vec3; 2]> {
+            if !(crate::math::finite3(x)
+                && crate::math::finite3(y)
+                && noise.is_finite()
+                && noise >= 0.0)
+            {
+                return None;
+            }
+            let clean = |v: Vec3| {
+                let c = |a: f64| if a.abs() < noise { 0.0 } else { a };
+                Vec3::new(c(v.x), c(v.y), c(v.z)).unitize().ok()
+            };
+            let (x, y) = (clean(x)?, clean(y)?);
+            x.cross(y).unitize().ok()?;
+            Some([x, y])
+        }
+    }
+
+    /// Slice 4: an axis's canonical sense, unit axis directions and axis-squared plane axes.
+    #[test]
+    fn cad_geom_axis_directions_are_bit_identical_to_the_kernels() {
+        let mut g = Gen(0x0004_CAD6);
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let b3 = |p: [f64; 3]| bits3(p);
+        for _ in 0..N {
+            let (a, b) = (g.v(), g.v());
+            // ties for the largest coordinate, and axes a hair off the world axes
+            let a = match g.next() % 4 {
+                0 => [a[0], -a[0], a[2]],
+                1 => [1.0, 1e-13 * a[1], -1e-14 * a[2]],
+                _ => a,
+            };
+            let (min, noise) = (g.f(), g.f().abs() * 1e-6);
+            assert_eq!(
+                b3(cad_geom::affine::canonical_axis_direction(a)),
+                b3(before4::canonical_axis_direction(v(a)).to_array())
+            );
+            assert_eq!(
+                b3(v(a).canonical_axis_direction().to_array()),
+                b3(before4::canonical_axis_direction(v(a)).to_array())
+            );
+            assert_eq!(
+                cad_geom::affine::unit_axis_direction(a, min).map(b3),
+                before4::unit_axis_direction(v(a), min).map(|p| b3(p.to_array()))
+            );
+            assert_eq!(
+                v(a).unit_axis_direction(min).map(|p| b3(p.to_array())),
+                before4::unit_axis_direction(v(a), min).map(|p| b3(p.to_array()))
+            );
+            let fa = |o: Option<[Vec3; 2]>| o.map(|[p, q]| [b3(p.to_array()), b3(q.to_array())]);
+            assert_eq!(
+                cad_geom::affine::axis_squared_axes(a, b, noise).map(|[p, q]| [b3(p), b3(q)]),
+                fa(before4::axis_squared_frame(v(a), v(b), noise))
+            );
+            assert_eq!(
+                fa(Transform::axis_squared_frame(v(a), v(b), noise)),
+                fa(before4::axis_squared_frame(v(a), v(b), noise))
+            );
+        }
+    }
+
+    /// Slice 5's kernel code from before it called cad-geom, verbatim on free functions.
+    mod before5 {
+        use crate::math::{det, Vec3, EFF_ZERO_SQ, PI};
+
+        /// `Err(true)` for no length, `Err(false)` for no perpendicular.
+        pub fn make_unit_ortho_vectors(
+            v: Vec3,
+            y_reference: Option<Vec3>,
+        ) -> Result<[Vec3; 3], bool> {
+            let x_axis = v.unitize().map_err(|_| true)?;
+            if let Some(y_ref) = y_reference {
+                let z_axis = x_axis.cross(y_ref);
+                let len_sq = z_axis.length_squared();
+                if len_sq > EFF_ZERO_SQ {
+                    let z_axis = z_axis.unitize_or_z();
+                    let y_axis = z_axis.cross(x_axis).unitize_or_z();
+                    return Ok([x_axis, y_axis, z_axis]);
+                }
+            }
+            let mut z_axis = x_axis.cross(Vec3::new(0.0, 1.0, 0.0));
+            let len_sq = z_axis.length_squared();
+            if len_sq < EFF_ZERO_SQ {
+                z_axis = x_axis.cross(Vec3::new(0.0, 0.0, 1.0));
+                if z_axis.length_squared() < EFF_ZERO_SQ {
+                    return Err(false);
+                }
+            }
+            let z_axis = z_axis.unitize_or_z();
+            let y_axis = z_axis.cross(x_axis).unitize_or_z();
+            Ok([x_axis, y_axis, z_axis])
+        }
+
+        pub fn signed_unit_angle(n: Vec3, start: Vec3, end: Vec3) -> Option<f64> {
+            if ![n, start, end]
+                .iter()
+                .all(|v| (v.length_squared() - 1.0).abs() <= 1e-9)
+                || n.dot(start).abs() > 1e-9
+                || n.dot(end).abs() > 1e-9
+            {
+                return None;
+            }
+            let sin = n.dot(start.cross(end));
+            let cos = start.dot(end).clamp(-1.0, 1.0);
+            Some(if cos < 0.0 && sin.abs() < 1e-12 {
+                PI
+            } else {
+                det::atan2(sin, cos)
+            })
+        }
+    }
+
+    /// Slice 5: orthonormal frames and signed angles between unit directions.
+    #[test]
+    fn cad_geom_frames_and_signed_angles_are_bit_identical_to_the_kernels() {
+        let mut g = Gen(0x0005_CAD6);
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let b3 = |p: [f64; 3]| bits3(p);
+        let fr = |r: Result<[Vec3; 3], bool>| r.map(|f| f.map(|p| b3(p.to_array())));
+        for _ in 0..N {
+            let (a, b) = (g.v(), g.v());
+            // references along the vector, and vectors along the y axis
+            let a = if g.next() % 5 == 0 {
+                [1e-9 * a[0], a[1], 0.0]
+            } else {
+                a
+            };
+            let y_ref = match g.next() % 3 {
+                0 => None,
+                1 => Some([a[0] * 2.0, a[1] * 2.0, a[2] * 2.0]),
+                _ => Some(b),
+            };
+            let new = cad_geom::vector::unit_ortho_vectors(a, y_ref)
+                .map(|f| f.map(b3))
+                .map_err(|e| e == cad_geom::vector::OrthoRefused::NoLength);
+            assert_eq!(
+                new,
+                fr(before5::make_unit_ortho_vectors(v(a), y_ref.map(v))),
+                "{a:?} {y_ref:?}"
+            );
+            assert_eq!(
+                v(a).make_unit_ortho_vectors(y_ref.map(v))
+                    .ok()
+                    .map(|f| f.map(|p| b3(p.to_array()))),
+                before5::make_unit_ortho_vectors(v(a), y_ref.map(v))
+                    .ok()
+                    .map(|f| f.map(|p| b3(p.to_array())))
+            );
+            // unit directions square to a unit normal, from random frames
+            if let Ok([n, s, _]) = cad_geom::vector::unit_ortho_vectors(a, Some(b)) {
+                let t = g.f();
+                let (sn, cs) = (det::sin(t), det::cos(t));
+                let e = cad_geom::vector::unit_or_z([s[0] * cs, s[1] * cs, s[2] * cs]);
+                for (start, end) in [
+                    (s, e),
+                    (s, [-s[0], -s[1], -s[2]]),
+                    (s, s),
+                    (n, s),
+                    (s, [s[0] * sn, s[1], s[2]]),
+                ] {
+                    assert_eq!(
+                        cad_geom::vector::signed_unit_angle(n, start, end).map(Canon::canon),
+                        before5::signed_unit_angle(v(n), v(start), v(end)).map(Canon::canon),
+                        "{n:?} {start:?} {end:?}"
+                    );
+                    assert_eq!(
+                        v(n).signed_unit_angle(v(start), v(end))
+                            .ok()
+                            .map(Canon::canon),
+                        before5::signed_unit_angle(v(n), v(start), v(end)).map(Canon::canon)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Slice 6's kernel code from before it called cad-geom, verbatim on free functions.
+    mod before6 {
+        use crate::geom::tol;
+        use crate::math::{det, Vec3, EFF_ZERO_SQ, PI};
+
+        fn sqrt(x: f64) -> f64 {
+            if x <= 0.0 {
+                0.0
+            } else {
+                det::sqrt(x)
+            }
+        }
+
+        pub fn acos(x: f64) -> f64 {
+            if x >= 1.0 {
+                return 0.0;
+            }
+            if x <= -1.0 {
+                return PI;
+            }
+            det::acos(x)
+        }
+
+        pub fn asin(x: f64) -> f64 {
+            if x >= 1.0 {
+                return PI / 2.0;
+            }
+            if x <= -1.0 {
+                return -PI / 2.0;
+            }
+            det::asin(x)
+        }
+
+        pub fn angle_between(a: Vec3, o: Vec3) -> Option<f64> {
+            let v1_len_sq = a.length_squared();
+            let v2_len_sq = o.length_squared();
+            if tol::is_zero_squared(v1_len_sq) || tol::is_zero_squared(v2_len_sq) {
+                return None;
+            }
+            let dot_prep = a.dot(o);
+            let dot_sign = if dot_prep < 0.0 { -1.0 } else { 1.0 };
+            let dot_squared = (dot_prep * dot_prep) / v1_len_sq / v2_len_sq;
+            let dot = dot_sign * sqrt(dot_squared);
+            if dot_squared < 0.81 {
+                Some(acos(dot))
+            } else {
+                let crs = a.cross(o);
+                let crs_norm = crs.length_squared();
+                let mag = sqrt(crs_norm / v1_len_sq / v2_len_sq);
+                Some(if dot < 0.0 { PI - asin(mag) } else { asin(mag) })
+            }
+        }
+
+        pub fn parallel_sense(a: Vec3, o: Vec3, ang_tol_deg: f64) -> (bool, Option<bool>) {
+            let mut parallel = false;
+            let mut anti = None;
+            if a.length_squared() > EFF_ZERO_SQ && o.length_squared() > EFF_ZERO_SQ {
+                let mut ang = angle_between(a, o).unwrap_or(0.0);
+                if ang > PI / 2.0 {
+                    ang = PI - ang;
+                    anti = Some(true);
+                } else {
+                    anti = Some(false);
+                }
+                if ang < ang_tol_deg * (PI / 180.0) {
+                    parallel = true;
+                }
+            }
+            (parallel, anti)
+        }
+
+        pub fn with_sense_of(v: Vec3, like: Vec3) -> Option<Vec3> {
+            let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+            if !finite(v) || !finite(like) {
+                return None;
+            }
+            if v.length_squared() <= EFF_ZERO_SQ || like.length_squared() <= EFF_ZERO_SQ {
+                return None;
+            }
+            let scaled = |v: Vec3| v * (1.0 / v.x.abs().max(v.y.abs()).max(v.z.abs()));
+            let anti = parallel_sense(scaled(v), scaled(like), 0.0).1?;
+            Some(if anti { -v } else { v })
+        }
+    }
+
+    /// Slice 6: angles between vectors and their sense, with the kernel's tolerance passed in.
+    #[test]
+    fn cad_geom_angles_and_senses_are_bit_identical_to_the_kernels() {
+        let mut g = Gen(0x0006_CAD6);
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let zero_sq = crate::geom::tol::scaled_zero_sq();
+        for _ in 0..N {
+            let (a, b) = (g.v(), g.v());
+            // near parallel and near antiparallel pairs, and tiny vectors
+            let b = match g.next() % 5 {
+                0 => [a[0] * (1.0 + 1e-12), a[1], -a[2] * 1e-13 + a[2]],
+                1 => [-a[0], -a[1] * (1.0 - 1e-12), -a[2]],
+                2 => [b[0] * 1e-13, b[1] * 1e-13, b[2] * 1e-13],
+                _ => b,
+            };
+            let x = g.f();
+            assert_eq!(
+                cad_geom::vector::clamped_acos(x).canon(),
+                before6::acos(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                cad_geom::vector::clamped_asin(x).canon(),
+                before6::asin(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                cad_geom::vector::angle_between(a, b, zero_sq).map(Canon::canon),
+                before6::angle_between(v(a), v(b)).map(Canon::canon),
+                "{a:?} {b:?}"
+            );
+            assert_eq!(
+                v(a).angle_between(v(b)).ok().map(Canon::canon),
+                before6::angle_between(v(a), v(b)).map(Canon::canon)
+            );
+            let tol_deg = g.f().abs() % 10.0;
+            assert_eq!(
+                cad_geom::vector::parallel_sense(a, b, tol_deg, zero_sq),
+                before6::parallel_sense(v(a), v(b), tol_deg),
+                "{a:?} {b:?} {tol_deg}"
+            );
+            assert_eq!(
+                v(a).parallel_sense(v(b), tol_deg),
+                before6::parallel_sense(v(a), v(b), tol_deg)
+            );
+            assert_eq!(
+                cad_geom::vector::with_sense_of(a, b, zero_sq).map(bits3),
+                before6::with_sense_of(v(a), v(b)).map(|p| bits3(p.to_array())),
+                "{a:?} {b:?}"
+            );
+            assert_eq!(
+                v(a).with_sense_of(v(b)).map(|p| bits3(p.to_array())),
+                before6::with_sense_of(v(a), v(b)).map(|p| bits3(p.to_array()))
+            );
+        }
+    }
+
+    /// The clamped arc functions at and one ulp either side of ±1, at ±0, and at NaN and the
+    /// infinities: the old clamps and NaN behaviour exactly.
+    #[test]
+    fn clamped_arc_functions_keep_their_edges() {
+        let up = |x: f64| f64::from_bits(x.to_bits() + 1);
+        let down = |x: f64| f64::from_bits(x.to_bits() - 1);
+        let edges = [
+            1.0,
+            up(1.0),
+            down(1.0),
+            -1.0,
+            up(-1.0),
+            down(-1.0),
+            0.0,
+            -0.0,
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for x in edges {
+            assert_eq!(
+                cad_geom::vector::clamped_acos(x).canon(),
+                before6::acos(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                cad_geom::vector::clamped_asin(x).canon(),
+                before6::asin(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                crate::geom::vector3d::acos(x).canon(),
+                before6::acos(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                crate::geom::vector3d::asin(x).canon(),
+                before6::asin(x).canon(),
+                "{x}"
+            );
+        }
+        // NaN stays NaN; past ±1 the clamps answer exactly (a negative's bits grow with its size,
+        // so `up(-1.0)` is one ulp below -1)
+        assert!(cad_geom::vector::clamped_acos(f64::NAN).is_nan());
+        assert!(cad_geom::vector::clamped_asin(f64::NAN).is_nan());
+        assert_eq!(cad_geom::vector::clamped_acos(up(1.0)), 0.0);
+        assert_eq!(cad_geom::vector::clamped_acos(up(-1.0)), PI);
+        assert_eq!(cad_geom::vector::clamped_asin(up(1.0)), PI / 2.0);
+        assert_eq!(cad_geom::vector::clamped_asin(up(-1.0)), -PI / 2.0);
     }
 
     /// cad-geom's refusal reads as the kernel interface's refusal of the same input did.

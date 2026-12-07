@@ -162,17 +162,8 @@ impl ToleranceHeal {
     }
 }
 
-/// Why [`heal_tolerance_defects`] gave no answer ([`KernelError::Heal`]). Either way the body
-/// stands as it was: a heal that did not finish says nothing about the body.
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
-pub enum HealFailure {
-    /// The token over this thread's work ([`solidcraft_smlib::stop`]) stopped it.
-    #[error("the heal was stopped")]
-    Stopped,
-    /// The heal, or the check it runs, failed, and this is why.
-    #[error("the heal could not run: {0}")]
-    CouldNotRun(String),
-}
+/// Why [`heal_tolerance_defects`] gave no answer ([`KernelError::Heal`]): the interface's.
+pub use solidcraft_kernel_api::HealFailure;
 
 /// `body` healed of its tolerance-scale defects (module docs) and what was done, or `None`
 /// when there is nothing the heal can prove or its result would not be better (the body as it
