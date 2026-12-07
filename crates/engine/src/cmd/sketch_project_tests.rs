@@ -1542,7 +1542,8 @@ fn intersection_curve_of_two_sketch_curves_is_one_curve_at_any_scale() {
 
 /// A solid whose top is one wall over a whole spline (Extrude's, #11687) and a sketch spline
 /// crossing it: the intersection curve runs the whole way across, where 0.57.0 refused it ("projects
-/// to nothing": the imprint of that wall of several spans by the curve's sheet placed no edge).
+/// to nothing": the curve's sheet stops inside that wall, so its imprint cut no face, and an
+/// imprint that cut no face was taken for one that met nothing).
 #[test]
 fn intersection_curve_of_a_solids_spline_wall_and_a_sketch_curve() {
     let mut s = Session::default();

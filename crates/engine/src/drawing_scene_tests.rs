@@ -9500,6 +9500,52 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
     assert!((b.x - a.x).abs() < 1e-9 && (b.y - a.y - 40.0).abs() < 1e-9, "the letters at the two ends: {a:?} {b:?}");
 }
 
+/// A detail or section moved to a sheet of its own keeps its mark on the parent (#26730): the
+/// parent's sheet still draws the detail's outline and the section's cut, and the child's sheet
+/// keeps its label text alone, as ISO 128 puts a mark on the parent wherever the child's label sits.
+#[test]
+fn a_moved_detail_and_section_keep_their_mark_on_the_parent() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    );
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let made = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}, "place": {"at": [300.0, 60.0]}}),
+    );
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.sheet.add", json!({"name": "Other"}));
+    let other = s.drawing("test").unwrap().sheets.iter().find(|x| x.id != sheet).unwrap().id;
+    run(&mut s, "drawing.view.move_to_sheet", json!({"view": ids::encode(detail), "sheet": "Other", "break_alignment": true}));
+    run(&mut s, "drawing.view.move_to_sheet", json!({"view": ids::encode(section), "sheet": "Other", "break_alignment": true}));
+    // The parent's sheet keeps both marks: the detail's closed outline and the section's arrows.
+    let scene = built(&s, sheet);
+    let marks = |scene: &SheetScene, view: u64, filled: bool| {
+        scene.scene.groups.iter().any(|g| {
+            g.object == view
+                && g.kind == ObjectKind::ViewLabel
+                && g.items.iter().any(|i| match i {
+                    Item::Stroke { closed: true, .. } => !filled,
+                    Item::Fill { .. } => filled,
+                    _ => false,
+                })
+        })
+    };
+    assert!(marks(&scene, detail, false), "the detail's mark stays on its parent's sheet");
+    assert!(marks(&scene, section, true), "the section's cut stays on its parent's sheet");
+    // The child's sheet keeps its label text and none of the marks: the parent isn't there to draw
+    // them on, and the letters read the child's label.
+    let on_other = built(&s, other);
+    assert!(!marks(&on_other, detail, false), "the detail's mark is not on the child's sheet");
+    assert!(!marks(&on_other, section, true), "the section's cut is not on the child's sheet");
+    let lettered = |view: u64| on_other.scene.groups.iter().any(|g| g.object == view && g.items.iter().any(|i| matches!(i, Item::Text(_))));
+    assert!(lettered(detail) && lettered(section), "each label text is on the child's sheet");
+}
+
 /// A section view's cutting line on its parent (#26788): the narrow chain line along its whole path,
 /// as the open stroke as wide as a thin line, and its pattern.
 fn chain_of(cut: &Group) -> (&Vec<Seg2>, &Dashes) {

@@ -91,7 +91,7 @@ solidcore-blend    -> solidcore-sweep, solidcore-kernel
 solidcore-sweep    -> solidcore-kernel
 solidcore-kernel   -> solidcore-failure, cad-geom, cad-nurbs, cad-refusals
 solidcore-convert  -> solidcore, solidcore-record
-solidcore-ops      -> solidcore, solidcore-record, solidcore-convert, cad-geom, cad-refusals
+solidcore-ops      -> solidcore, solidcore-record, solidcore-convert, cad-geom, cad-nurbs, cad-refusals
 solidcore-tess     -> solidcore, solidcore-record, solidcore-convert, cad-mesh
 apps               -> solidcore-ops, solidcore-record, solidcore-tess
 feature crates     -> cad-values only; a kernel through the application's kernel interface
