@@ -391,3 +391,41 @@ pub fn circle_points(c: V<f64>, x: V<f64>, y: V<f64>, radius: f64, from: f64) ->
         (c + x.scale(radius * det::cos(t)) + y.scale(radius * det::sin(t))).xyz()
     })
 }
+
+/// The normal of an orthonormal plane frame with axes `x_axis` and `y_axis`.
+pub fn frame_normal(x_axis: [f64; 3], y_axis: [f64; 3]) -> [f64; 3] {
+    V::<f64>::of(x_axis).cross(V::of(y_axis)).xyz()
+}
+
+/// A point expressed in the plane frame at `origin` with axes `x_axis` and `y_axis`, in the
+/// coordinates that frame is defined in.
+pub fn frame_point(
+    origin: [f64; 3],
+    x_axis: [f64; 3],
+    y_axis: [f64; 3],
+    [u, v]: [f64; 2],
+) -> [f64; 3] {
+    (V::of(origin) + V::of(x_axis).scale(u) + V::of(y_axis).scale(v)).xyz()
+}
+
+/// Three points on a planar arc's circle about `c`, starting at the arc's first point `start`,
+/// in the plane frame at `origin` with axes `x_axis` and `y_axis`.
+pub fn frame_arc_circle_points(
+    c: [f64; 2],
+    start: [f64; 2],
+    origin: [f64; 3],
+    x_axis: [f64; 3],
+    y_axis: [f64; 3],
+) -> [[f64; 3]; 3] {
+    let [cx, cy] = c;
+    let [ax, ay] = start;
+    let (dx, dy) = (ax - cx, ay - cy);
+    let radius = (dx * dx + dy * dy).sqrt();
+    circle_points(
+        V::of(frame_point(origin, x_axis, y_axis, c)),
+        V::of(x_axis),
+        V::of(y_axis),
+        radius,
+        det::atan2(dy, dx),
+    )
+}
