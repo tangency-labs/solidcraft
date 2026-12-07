@@ -2,8 +2,8 @@
 //! typed over its cells so each test knows its text. Places come from the cell text rule
 //! (`geom::cell`), widths from `paper_lines`, which measures what the runs are set from.
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::paper::text::TextRun;
 use solidcraft_geom::paper::{Item, ObjectKind};
@@ -108,7 +108,12 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
     let scene = build(&s, &d, sheet).unwrap().scene;
     let group = scene.groups.last().unwrap();
     let record = &d.sheets[0];
-    let lines = solidcraft_doc::drawing::projection_symbol::title_block_paper(&record.title_block_layout().unwrap().unwrap(), sheet, d.projection);
+    let lines = solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group(
+        &record.title_block_layout().unwrap().unwrap(),
+        sheet,
+        d.projection,
+        Some(d.line_group),
+    );
     assert_eq!(group.items[..lines.items.len()], lines.items[..]);
     assert!(group.items[lines.items.len()..].iter().all(|item| matches!(item, Item::Text(_))));
     // The drawing names no font: all of it in the built-in one, listed once.

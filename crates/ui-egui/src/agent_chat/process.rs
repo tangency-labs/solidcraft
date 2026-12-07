@@ -25,6 +25,23 @@ const STDERR_LINES: usize = 40;
 /// How long an agent gets to end by itself once its input is closed, and then once asked to stop.
 const GRACE: Duration = Duration::from_millis(1200);
 
+// Disconnected chats no longer own their backend, but their process groups still belong to
+// the app until cleanup finishes. Keep the cleanup threads joinable across that disconnect.
+static CLEANUPS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+/// The cleanups still running for chats that were already disconnected, for quit to wait on.
+pub(super) fn take_cleanups() -> Vec<std::thread::JoinHandle<()>> {
+    let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *cleanups)
+}
+
+/// Quitting must also finish cleanups started by chats that were already disconnected.
+pub(super) fn finish_cleanups() {
+    for cleanup in take_cleanups() {
+        let _ = cleanup.join();
+    }
+}
+
 pub enum FromAgent {
     Line(String),
     /// stdout closed: the agent ended. Its last stderr lines, for the panel.
@@ -54,7 +71,9 @@ impl ProcessHandle {
         if wait {
             end_tree(child);
         } else {
-            std::thread::spawn(move || end_tree(child));
+            let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            cleanups.retain(|cleanup| !cleanup.is_finished());
+            cleanups.push(std::thread::spawn(move || end_tree(child)));
         }
     }
     /// Begin ending the process tree on a worker thread and return its join handle when a child
@@ -307,6 +326,29 @@ mod tests {
         // A stubborn one: ignores end of input and TERM (so do its helpers).
         let stubborn = "trap '' TERM; (trap '' TERM; sleep 300) & echo $!; (trap '' TERM; sleep 300) & echo $!; while :; do sleep 1; done";
         assert_eq!(helpers_after_shutdown(stubborn), Vec::<u32>::new(), "stubborn agent");
+    }
+
+    /// A disconnected chat has already handed its child to asynchronous cleanup when quit
+    /// arrives. Quit must finish that cleanup before the app's threads disappear.
+    #[test]
+    fn quitting_waits_for_disconnected_agent_helpers() {
+        let argv =
+            vec!["sh".to_string(), "-c".to_string(), "trap '' TERM; (trap '' TERM; exec sleep 300) & echo $!; while :; do sleep 1; done".to_string()];
+        let mut p = AgentProcess::spawn(&argv, &std::env::temp_dir(), &[], || {}).unwrap();
+        let leader = p.pid().unwrap();
+        let FromAgent::Line(line) = p.from_agent.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("no helper id") };
+        let helper = line.trim().parse::<u32>().unwrap();
+        assert!(alive(leader) && alive(helper), "agent and helper must be running before disconnect");
+        p.shutdown(false);
+        drop(p);
+        finish_cleanups();
+        assert!(!alive(leader), "disconnected agent still running after quit");
+        // An orphan can briefly remain a zombie until the system reaps it.
+        let start = Instant::now();
+        while alive(helper) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(helper), "disconnected agent's helper still running after quit");
     }
 
     /// Dropping the process (closing the panel's connection any other way) ends it too.

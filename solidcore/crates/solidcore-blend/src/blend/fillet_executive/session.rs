@@ -5340,6 +5340,36 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                         FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
                     }),
                     at: f.at,
+                    smooth_bound: f.smooth_bound,
+                }
+            }),
+        )
+    }
+
+    fn creation_unseeded_wall_fit(
+        &mut self,
+        k: &Kernel,
+        solver: FilletObject,
+        margin: f64,
+    ) -> Result<Option<crate::blend::fillet_executive::p3::FaceFit<FilletObject>>> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        let current = self
+            .solvers
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        Ok(
+            fit_size::unseeded_wall_fit(k, self.target, current, margin)?.map(|f| {
+                crate::blend::fillet_executive::p3::FaceFit {
+                    size: f.size,
+                    kind: f.kind,
+                    face: f.face.map(|face| {
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
+                    }),
+                    at: f.at,
+                    smooth_bound: f.smooth_bound,
                 }
             }),
         )
@@ -7230,7 +7260,11 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let Some(corner) = self.corners.get(id.0 as usize) else {
             return Ok(None);
         };
-        if corner.corner_type() != FilletCornerType::NByTwo || !corner.is_mitre() {
+        // Couple two-edge mitred corners and TightCorner joins so `overflow_first` never splits
+        // a TightCorner bridge away from its flanking straight rounds on sharp acute noses.
+        let coupled = corner.tight_corner.is_some()
+            || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
+        if !coupled {
             return Ok(None);
         }
         let (first, second) = corner.filleted_edgeuses()?;
