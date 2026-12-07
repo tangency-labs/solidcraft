@@ -30,11 +30,7 @@ use solidcraft_math::prelude::*;
 /// sheet's `thickness`.
 #[must_use]
 pub fn anchor_past_outer_sharp(toward_material: bool, angle: f64, thickness: f64) -> f64 {
-    if toward_material {
-        0.0
-    } else {
-        thickness * (angle / 2.0).tan()
-    }
+    if toward_material { 0.0 } else { thickness * (angle / 2.0).tan() }
 }
 
 /// The frame a flange's profile sketch is drawn in, in the chart of the flange's panel
@@ -62,30 +58,13 @@ pub struct ProfileFrame {
 /// sheet is `thickness` thick, and `outline` is the panel's outline, which the flange's height is
 /// read from.
 #[must_use]
-pub fn profile_frame(
-    anchor: &Anchor,
-    toward_material: bool,
-    angle: f64,
-    thickness: f64,
-    outline: &Loop2,
-) -> ProfileFrame {
+pub fn profile_frame(anchor: &Anchor, toward_material: bool, angle: f64, thickness: f64, outline: &Loop2) -> ProfileFrame {
     let (o, d) = (anchor.origin, anchor.dir);
     // Out along the flange, away from the bend: the panel's material lies there.
     let out = Vec2::new(d.y, -d.x);
     let past = anchor_past_outer_sharp(toward_material, angle, thickness);
-    let height = outline
-        .segs
-        .iter()
-        .map(|s| (s.start() - o).dot(out))
-        .fold(0.0, f64::max)
-        + past;
-    ProfileFrame {
-        origin: o - out * past,
-        x: d,
-        y: out,
-        depth: if toward_material { 0.0 } else { thickness },
-        height,
-    }
+    let height = outline.segs.iter().map(|s| (s.start() - o).dot(out)).fold(0.0, f64::max) + past;
+    ProfileFrame { origin: o - out * past, x: d, y: out, depth: if toward_material { 0.0 } else { thickness }, height }
 }
 
 /// How far a sketch's plane, with unit normal `normal`, tilts from a panel whose unit normal is
@@ -119,21 +98,12 @@ mod tests {
     use super::*;
 
     fn x_axis() -> Anchor {
-        Anchor {
-            panel: 1,
-            origin: Vec2::ZERO,
-            dir: Vec2::new(1.0, 0.0),
-        }
+        Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::new(1.0, 0.0) }
     }
 
     /// A flange 30 along its anchor and 20 out from it: its chart's -y.
     fn outline() -> Loop2 {
-        Loop2::polygon(&[
-            Vec2::new(0.0, 0.0),
-            Vec2::new(30.0, 0.0),
-            Vec2::new(30.0, -20.0),
-            Vec2::new(0.0, -20.0),
-        ]).ccw()
+        Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, -20.0), Vec2::new(0.0, -20.0)]).ccw()
     }
 
     fn close(a: f64, b: f64) -> bool {
@@ -144,10 +114,7 @@ mod tests {
     fn the_anchor_lies_past_the_outer_sharp_by_the_thickness_share_away_from_the_material() {
         assert_eq!(anchor_past_outer_sharp(true, FRAC_PI_2, 2.0), 0.0);
         assert!(close(anchor_past_outer_sharp(false, FRAC_PI_2, 2.0), 2.0));
-        assert!(close(
-            anchor_past_outer_sharp(false, 2.0 * FRAC_PI_3, 1.5),
-            1.5 * 3f64.sqrt()
-        ));
+        assert!(close(anchor_past_outer_sharp(false, 2.0 * FRAC_PI_3, 1.5), 1.5 * 3f64.sqrt()));
         assert_eq!(anchor_past_outer_sharp(false, 0.0, 2.0), 0.0);
     }
 
@@ -167,17 +134,8 @@ mod tests {
         assert_eq!(f.depth, 2.0);
         assert!(close(f.height, 22.0), "{f:?}");
         // An anchor along -y, starting at (5, 5): out is -x.
-        let a = Anchor {
-            panel: 0,
-            origin: Vec2::new(5.0, 5.0),
-            dir: Vec2::new(0.0, -1.0),
-        };
-        let l = Loop2::polygon(&[
-            Vec2::new(5.0, 5.0),
-            Vec2::new(5.0, -5.0),
-            Vec2::new(-7.0, -5.0),
-            Vec2::new(-7.0, 5.0),
-        ]).ccw();
+        let a = Anchor { panel: 0, origin: Vec2::new(5.0, 5.0), dir: Vec2::new(0.0, -1.0) };
+        let l = Loop2::polygon(&[Vec2::new(5.0, 5.0), Vec2::new(5.0, -5.0), Vec2::new(-7.0, -5.0), Vec2::new(-7.0, 5.0)]).ccw();
         let f = profile_frame(&a, true, PI / 4.0, 1.0, &l);
         assert_eq!(f.y, Vec2::new(-1.0, 0.0));
         assert_eq!(f.height, 12.0);
@@ -185,16 +143,8 @@ mod tests {
 
     #[test]
     fn an_outline_behind_its_anchor_has_no_height_past_the_sharp() {
-        let behind = Loop2::polygon(&[
-            Vec2::new(0.0, 1.0),
-            Vec2::new(30.0, 1.0),
-            Vec2::new(30.0, 5.0),
-            Vec2::new(0.0, 5.0),
-        ]).ccw();
-        assert_eq!(
-            profile_frame(&x_axis(), true, FRAC_PI_2, 2.0, &behind).height,
-            0.0
-        );
+        let behind = Loop2::polygon(&[Vec2::new(0.0, 1.0), Vec2::new(30.0, 1.0), Vec2::new(30.0, 5.0), Vec2::new(0.0, 5.0)]).ccw();
+        assert_eq!(profile_frame(&x_axis(), true, FRAC_PI_2, 2.0, &behind).height, 0.0);
     }
 
     #[test]
@@ -210,11 +160,7 @@ mod tests {
     #[test]
     fn a_stretch_of_the_anchor_lands_on_the_edge_as_fractions_from_its_end_b() {
         // The edge runs from (0, 0) to (10, 0); the anchor from (1, 0) along it.
-        let a = Anchor {
-            panel: 1,
-            origin: Vec2::new(1.0, 0.0),
-            dir: Vec2::new(1.0, 0.0),
-        };
+        let a = Anchor { panel: 1, origin: Vec2::new(1.0, 0.0), dir: Vec2::new(1.0, 0.0) };
         let [f1, f0] = edge_fractions(Vec2::ZERO, Vec2::new(10.0, 0.0), &a, [7.0, 1.0]).unwrap();
         assert!(close(f1, 0.2) && close(f0, 0.8), "{f1} {f0}");
         // Past either end: clamped.
@@ -229,11 +175,7 @@ mod tests {
 
     #[test]
     fn a_shift_along_is_measured_on_the_first_anchors_line() {
-        let to = Anchor {
-            panel: 2,
-            origin: Vec2::new(4.0, 3.0),
-            dir: Vec2::new(1.0, 0.0),
-        };
+        let to = Anchor { panel: 2, origin: Vec2::new(4.0, 3.0), dir: Vec2::new(1.0, 0.0) };
         assert_eq!(shift_along(&x_axis(), &to), 4.0);
         assert_eq!(shift_along(&to, &x_axis()), -4.0);
     }
