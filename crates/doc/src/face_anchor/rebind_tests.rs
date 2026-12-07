@@ -197,8 +197,8 @@ impl Document {
                     if crate::config::same_oriented_plane(&new, &old, 0.) {
                         // Same plane: carry the point and axis through world space with the
                         // planes' own maps, so no geometry is computed here.
-                        let origin = old.to_world(solidcore_record::Vec2::new(anchor.coordinates[0], anchor.coordinates[1]));
-                        let x = old.dir_to_world(solidcore_record::Vec2::new(anchor.x_axis[0], anchor.x_axis[1]));
+                        let origin = old.to_world(cad_values::Vec2::new(anchor.coordinates[0], anchor.coordinates[1]));
+                        let x = old.dir_to_world(cad_values::Vec2::new(anchor.x_axis[0], anchor.x_axis[1]));
                         let at = new.to_local(origin);
                         let along = new.to_local(new.origin + x);
                         anchor.coordinates = [at.x, at.y];
@@ -243,7 +243,7 @@ impl Document {
 // The batch against the rebinding it replaces.
 
 use crate::{Feature, Model};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_kernel as kernel;
 use solidcraft_sketch::Sketch;
 use std::sync::Arc;
@@ -300,8 +300,8 @@ fn design(links: usize, anchored: &[usize], printed: Option<usize>) -> Design {
             assert!(matches!(anchor.target.certificate, Some(crate::config::FaceCertificate::Imported { .. })), "{:?}", anchor.target);
             let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) };
             let mut sketch = Sketch::new();
-            let a = sketch.add_point(solidcore_record::Vec2::ZERO, None).unwrap();
-            let b = sketch.add_point(solidcore_record::Vec2::new(3., 3.), None).unwrap();
+            let a = sketch.add_point(cad_values::Vec2::ZERO, None).unwrap();
+            let b = sketch.add_point(cad_values::Vec2::new(3., 3.), None).unwrap();
             sketch.add_line_pts(a, b, None).unwrap();
             doc.add_feature(FeatureKind::Sketch { plane, sketch }, Some(&format!("On {i}"))).unwrap();
         }
