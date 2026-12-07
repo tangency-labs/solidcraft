@@ -301,10 +301,15 @@ fn blend_orders() -> Vec<Continuity> {
     Construction::Bridge.offered()
 }
 
-/// A boundary's one row serves its loop patch (a bridge) and its curve network alike: the orders
-/// a network builds, the fewer of the two.
+/// What a boundary's Continuity row offers for its curve network.
 pub(crate) fn boundary_orders() -> Vec<Continuity> {
     Construction::Network.offered()
+}
+
+/// What a boundary's Continuity row offers: the loop patch is a bridge and builds up to
+/// Curvature change (G3), a curve network up to Curvature (G2).
+fn boundary_form_orders(looped: bool) -> Vec<Continuity> {
+    if looped { Construction::Bridge.offered() } else { boundary_orders() }
 }
 
 /// What Surface Fillet and Surface Chamfer leave of the two surfaces: both cut back and sewn,
@@ -688,7 +693,15 @@ pub(crate) fn rows(
             // Patch keeps an edge's own continuity beside its one for all. Choosing this row's
             // value for such a curve in the list makes it follow this row again
             // (`boundary_curves::chosen`).
-            continuity_row(host, "Continuity", "bo_cont", continuity, &boundary_orders());
+            // The row offers what the picks' form builds: a loop of sketch curves up to G3, a
+            // network up to G2. A level the form does not build comes down to its highest.
+            let orders = boundary_form_orders(boundary_loop_shape(*join, inputs));
+            if let Some(top) = orders.last()
+                && continuity.order() > top.order()
+            {
+                *continuity = *top;
+            }
+            continuity_row(host, "Continuity", "bo_cont", continuity, &orders);
             let mut op = usize::from(*join);
             render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
@@ -930,9 +943,14 @@ pub(crate) fn grouped(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<V
 /// The sketch of a boundary's loop patch: two to four sketch curves of one sketch in Curves and
 /// nothing across. None: the picks make a curve network.
 pub(crate) fn boundary_loop(s: &solidcraft_engine::Session, join: bool, inputs: &[SelInput]) -> Option<u64> {
+    boundary_loop_shape(join, inputs).then(|| crate::dialogs::picks_sketch_in(s, items(inputs, 0), None)).flatten()
+}
+
+/// Whether the picks have the loop patch's shape: two to four sketch curves, nothing across and
+/// no Join ([`boundary_loop`] also needs them in one sketch).
+fn boundary_loop_shape(join: bool, inputs: &[SelInput]) -> bool {
     let (picks, across) = (items(inputs, 0), items(inputs, 1));
-    let looped = across.is_empty() && !join && picks.curve_ids().len() == picks.len() && (2..=4).contains(&picks.len());
-    looped.then(|| crate::dialogs::picks_sketch_in(s, picks, None)).flatten()
+    across.is_empty() && !join && picks.curve_ids().len() == picks.len() && (2..=4).contains(&picks.len())
 }
 
 /// The command a surface dialog makes.
@@ -1517,9 +1535,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
         }
         FeatureKind::SurfaceBoundary { sketch, curves, orders, crown, samples, .. } => {
             let first = orders.first().copied().unwrap_or(Continuity::G1);
-            let offered = boundary_orders().contains(&first);
+            let offered = boundary_form_orders(true).contains(&first);
             // What the dialog does not show is kept as it was: a crown, the stations, and orders
-            // that differ from side to side or that the list does not offer (G3).
+            // that differ from side to side or that the loop patch does not build.
             let mut extra = Map::new();
             if *crown != 0.0 {
                 extra.insert("crown".into(), json!(crown));

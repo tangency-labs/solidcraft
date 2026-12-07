@@ -14,6 +14,10 @@ workspace = true
 
 [features]
 default = ["plugins"]
+# Convert Mesh's Standard method and its Repair option (solidcraft-doc's `mesh-convert`, which
+# still needs solidcore). Not a default: the app roots turn it on, so the kernel stub build can
+# leave it out; the engine's own tests turn it on through the dev-dependency below.
+mesh-convert = ["solidcraft-doc/mesh-convert"]
 plugins = ["dep:craft-plugin-wasm"]
 # Optional authored texture/HDR bytes; the command registry and metadata remain available.
 bundled-render-library = []
@@ -111,6 +115,8 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# Convert Mesh's tests run its Standard method (the `mesh-convert` feature above).
+solidcraft-doc = { workspace = true, features = ["mesh-convert"] }
 # The tests' `json!`: the value serde_json::json! gives, compiled to far less code (the tests
 # hold over 60,000 of them; crates/derive/src/json.rs).
 solidcraft-derive = { workspace = true }

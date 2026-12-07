@@ -4541,6 +4541,15 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     if components && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
+    // Placements that are not a component's first one are placed once, with no timeline feature.
+    if components
+        && ty == 2
+        && let Some(inp) = d.inputs.first()
+        && !inp.items.is_empty()
+        && !placements_are_first_of_their_components(s, &inp.items)
+    {
+        host.show([crate::tool_form::Field::hint("component_once_note", tr!("pattern.components_placed_once"))]);
+    }
 }
 
 fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
@@ -7236,14 +7245,24 @@ fn remember(app: &mut SolveApp, dialog: &Dialog) {
         return;
     }
     let kind = &dialog.kind;
+    // Constrain keeps its rule and that rule's value, never its picks (#27345).
+    if let Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)) = kind {
+        crate::dialogs_constrain::remember(app, f, &dialog.inputs);
+        return;
+    }
     if !rememberable(kind) {
         return;
     }
-    let Some(command) = dense::command(kind) else { return };
     let extra =
         remembered_extra_keys(kind).iter().filter_map(|key| dialog.extra.get(*key).map(|value| ((*key).to_string(), value.clone()))).collect();
+    keep_applied(app, kind.clone(), extra);
+}
+
+/// Keep `kind` as the last applied dialog of its command, in place of the one kept before.
+pub(crate) fn keep_applied(app: &mut SolveApp, kind: Kind, extra: serde_json::Map<String, Value>) {
+    let Some(command) = dense::command(&kind) else { return };
     app.remembered_commands.retain(|remembered| dense::command(&remembered.kind) != Some(command));
-    app.remembered_commands.push(RememberedCommand { kind: kind.clone(), extra });
+    app.remembered_commands.push(RememberedCommand { kind, extra });
 }
 
 /// A new dialog starts from what the last one of its command applied. Picks and context-dependent
@@ -10780,12 +10799,14 @@ fn set_thin(inputs: &mut [SelInput], thin: bool) {
 /// What a pattern or mirror copies: picked features are replayed; picked bodies are copied as
 /// they are now, with every feature that shaped them (a fillet after the extrude included).
 ///
-/// Placements picked for a new pattern are placed again once (`occurrences`). An edited pattern
-/// with placements is a pattern of components, as only that kind is kept in the timeline, so it
-/// names their components and stays one that follows its count and spacing (#21044).
-fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
+/// Placements picked for a new pattern that are each the first, root-level placement of their
+/// component make a pattern of components: a timeline feature that follows its count and spacing
+/// and can be previewed and edited (#22942). Any other picked placement is placed again once
+/// (`occurrences`), as the engine keeps no feature for those. An edited pattern with placements
+/// is always a pattern of components (#21044).
+pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
     let placements = objects.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
-    if placements && !editing {
+    if placements && !editing && !placements_are_first_of_their_components(s, objects) {
         let paths: Vec<&Vec<u64>> = objects.iter().filter_map(|x| if let Sel::Occurrence { path } = x { Some(path) } else { None }).collect();
         p["occurrences"] = json!(paths);
     } else if objects.iter().any(|x| matches!(x, Sel::Feature { .. })) {
@@ -10804,6 +10825,23 @@ fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
     } else {
         p["bodies"] = json!(objects.body_names());
     }
+}
+
+/// Whether every picked object is the first placement of its component, at the root, with no two
+/// picks of one component: then a pattern of those components places the same copies.
+fn placements_are_first_of_their_components(s: &Session, objects: &[Sel]) -> bool {
+    let mut seen: Vec<u64> = Vec::new();
+    for x in objects {
+        let Sel::Occurrence { path } = x else { return false };
+        let [id] = path.as_slice() else { return false };
+        let Some(o) = s.doc.occurrences.iter().find(|o| o.id == *id) else { return false };
+        let first = s.doc.occurrences.iter().find(|q| q.component == o.component).map(|q| q.id);
+        if o.parent != 0 || first != Some(*id) || seen.contains(&o.component) {
+            return false;
+        }
+        seen.push(o.component);
+    }
+    !seen.is_empty()
 }
 
 fn pattern_reference_params(app: &SolveApp, d: &Dialog, p: &mut Value, direction: usize, count: &str) -> Result<bool, String> {
