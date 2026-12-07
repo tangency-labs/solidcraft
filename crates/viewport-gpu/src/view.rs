@@ -22,6 +22,7 @@ mod ao;
 pub use ao::GroundAo;
 mod clouds;
 mod edges;
+mod gl_shader;
 mod gpu_cull;
 mod hiz;
 mod indirect;
@@ -566,7 +567,7 @@ pub struct SharedTris {
 impl SharedTris {
     /// `mesh`'s triangles with their vertices shared: by position and normal, or by position
     /// alone when every triangle is flat.
-    pub fn new(mesh: &solidcore_tess::Mesh) -> SharedTris {
+    pub fn new(mesh: &cad_mesh::Mesh) -> SharedTris {
         let corner = |i: u32| Some((mesh.positions.get(i as usize)?.to_f32(), mesh.normals.get(i as usize)?.to_f32()));
         let bits = |v: [f32; 3]| v.map(|x| (x + 0.0).to_bits());
         let flat = mesh.triangles.iter().all(|t| {
@@ -872,7 +873,7 @@ impl SharedEdges {
     /// The edges of `mesh` (`shown`: which of its `edges` are drawn), each polyline's segments
     /// with the B-rep edge they are on, and `levels` coarser copies: `(tolerance, simplified
     /// polylines)` from a caller that knows how it simplifies.
-    pub fn new(mesh: &solidcore_tess::Mesh, shown: impl Fn(usize) -> bool, levels: Vec<(f32, Vec<Vec<[f32; 3]>>)>) -> SharedEdges {
+    pub fn new(mesh: &cad_mesh::Mesh, shown: impl Fn(usize) -> bool, levels: Vec<(f32, Vec<Vec<[f32; 3]>>)>) -> SharedEdges {
         let mut full = Vec::new();
         for (i, polyline) in mesh.edges.iter().enumerate().filter(|(i, _)| shown(*i)) {
             for w in polyline.windows(2) {
@@ -1781,7 +1782,7 @@ pub const ACCESS_SIZE: u32 = 1024;
 impl AccessMap {
     /// The depth map of `meshes` seen along `dir` (`version`: what the GPU uploads it by):
     /// rasterise the triangles seen along `dir` (orthographic), keeping the highest point per pixel.
-    pub fn build(meshes: &[&solidcore_tess::Mesh], dir: Vec3, version: u64) -> Option<AccessMap> {
+    pub fn build(meshes: &[&cad_mesh::Mesh], dir: Vec3, version: u64) -> Option<AccessMap> {
         let d = dir.normalized()?;
         let u = d.cross(if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Y }).normalized()?;
         let v = d.cross(u);
@@ -4111,7 +4112,8 @@ impl Renderer {
     /// kind. When the two differ (a 1× window pass with no depth, say, and a multisampled scene
     /// target), the scene is always drawn offscreen and blitted into the window's pass.
     pub fn with_window_target(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>) -> Self {
-        let source = format!("{SHADER}\n{}", pbr::SOURCE);
+        let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
+        let source = format!("{viewport}\n{}", pbr::SOURCE);
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_viewport"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let studio_layout = Environment::layout_entries();
@@ -4743,7 +4745,7 @@ impl Renderer {
             // which read a storage buffer in the vertex stage), only where the device can.
             let edge_layout = edges::supported(device).then(|| edges::bind_layout(device));
             let edge_pipes = edge_layout.as_ref().map(|edge_bgl| {
-                let source = format!("{SHADER}\n{}\n{}", pbr::SOURCE, edges::SHADER);
+                let source = format!("{viewport}\n{}\n{}", pbr::SOURCE, edges::SHADER);
                 let module = device
                     .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_edges"), source: wgpu::ShaderSource::Wgsl(source.into()) });
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -7367,8 +7369,8 @@ mod tests {
     #[test]
     fn shared_tris_share_each_vertex_once() {
         use super::{SHARED_SIZE, SharedTris};
+        use cad_mesh::Mesh;
         use cad_values::Vec3;
-        use solidcore_tess::Mesh;
         let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
         // Two triangles of a square, each corner its own vertex (as an STL is read).
         let mut flat = Mesh::default();
@@ -7479,6 +7481,63 @@ mod tests {
     fn shader_is_valid() {
         let module = naga::front::wgsl::parse_str(super::SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::SHADER)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
+    }
+
+    /// Every render shader sent to OpenGL compiles to desktop GLSL without `invariant gl_FragCoord`
+    /// in its fragment shaders (rejected by GLSL < 4.20 and TeraScale OpenGL drivers, #11357),
+    /// while vertex outputs keep `invariant gl_Position`.
+    #[test]
+    fn opengl_fragment_shaders_omit_invariant_frag_coord() {
+        use naga::back::glsl;
+        let gl_viewport = super::gl_shader::viewport_shader(wgpu::Backend::Gl);
+        assert!(matches!(gl_viewport, std::borrow::Cow::Owned(_)), "OpenGL backend must apply the fragment-input rewrite");
+        let gl_viewport_pbr = format!("{gl_viewport}\n{}", crate::pbr::SOURCE);
+        let gl_combined = format!("{gl_viewport}\n{}\n{}", crate::pbr::SOURCE, super::edges::SHADER);
+        let depth_reset = super::DEPTH_RESET_SHADER.replace("FAR", "1.0");
+        let shadow_mask = super::ground_shadow::MASK_SHADER.replace("CLIP_PLANES", &super::MAX_SECTION_PLANES.to_string());
+        let shaders = [
+            ("viewport", gl_viewport.as_ref(), 330),
+            ("viewport+pbr", gl_viewport_pbr.as_str(), 330),
+            ("viewport+pbr+edges", gl_combined.as_str(), 410),
+            ("depth_reset", depth_reset.as_str(), 330),
+            ("ss_blit", super::SS_SHADER, 330),
+            ("oit_composite", super::oit::COMPOSITE, 330),
+            ("ground_shadow_mask", shadow_mask.as_str(), 330),
+            ("ground_shadow_blur", super::ground_shadow::BLUR_SHADER, 330),
+            ("product_highlights_depth", super::product_highlights::DEPTH_SHADER, 330),
+            ("capture_background", crate::capture::BACKGROUND_SHADER, 330),
+        ];
+        let mut saw_invariant_vertex = 0usize;
+        let mut saw_fragment = 0usize;
+        for (name, source, version) in shaders {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let options = glsl::Options { version: glsl::Version::Desktop(version), ..Default::default() };
+            let policies = naga::proc::BoundsCheckPolicies::default();
+            for ep in &module.entry_points {
+                if !matches!(ep.stage, naga::ShaderStage::Vertex | naga::ShaderStage::Fragment) {
+                    continue;
+                }
+                let (m, i) = naga::back::pipeline_constants::process_overrides(&module, &info, Some((ep.stage, &ep.name)), &Default::default())
+                    .unwrap_or_else(|e| panic!("{name}::{}: {e}", ep.name));
+                let pipeline = glsl::PipelineOptions { shader_stage: ep.stage, entry_point: ep.name.clone(), multiview: None };
+                let mut glsl_out = String::new();
+                let mut writer =
+                    glsl::Writer::new(&mut glsl_out, &m, &i, &options, &pipeline, policies).unwrap_or_else(|e| panic!("{name}::{}: {e}", ep.name));
+                writer.write().unwrap_or_else(|e| panic!("{name}::{}: {e}", ep.name));
+                if ep.stage == naga::ShaderStage::Fragment {
+                    assert!(!glsl_out.contains("invariant gl_FragCoord"), "{name}::{} emitted `invariant gl_FragCoord`:\n{glsl_out}", ep.name);
+                    saw_fragment += 1;
+                } else if name == "viewport" && matches!(ep.name.as_str(), "vs_tri" | "vs_tri_planned" | "vs_tri_inst" | "vs_tri_inst_flat") {
+                    assert!(glsl_out.contains("invariant gl_Position"), "{name}::{} lost `invariant gl_Position`:\n{glsl_out}", ep.name);
+                    saw_invariant_vertex += 1;
+                }
+            }
+        }
+        assert_eq!(saw_invariant_vertex, 4);
+        assert!(saw_fragment > 0);
     }
 
     /// The ambient occlusion sample count rides in the uniform's `ao.y`, beside the radius, kept
@@ -8841,7 +8900,7 @@ mod glass_tests {
         };
         let mut renderer = Renderer::new(&device, target, None);
         for flat in [false, true] {
-            let mesh = solidcore_tess::Mesh {
+            let mesh = cad_mesh::Mesh {
                 positions: vec![Vec3::new(-8.0, -8.0, 0.0), Vec3::new(8.0, -8.0, 0.0), Vec3::new(0.0, 8.0, 0.0)],
                 normals: if flat { vec![Vec3::Z; 3] } else { vec![Vec3::Z, Vec3::new(0.6, 0.0, 0.8), Vec3::new(-0.6, 0.0, 0.8)] },
                 triangles: vec![[0, 1, 2]],
@@ -8988,7 +9047,7 @@ mod glass_tests {
                         {
                             scene.tri(p, [0.0; 3], product_color);
                         }
-                        let mesh = solidcore_tess::Mesh {
+                        let mesh = cad_mesh::Mesh {
                             positions: vec![Vec3::new(-3.5, -4.0, 0.0), Vec3::new(3.5, -4.0, 0.0), Vec3::new(0.0, 4.0, 0.0)],
                             normals: if flat { vec![Vec3::Z; 3] } else { vec![Vec3::Z, Vec3::new(0.6, 0.0, 0.8), Vec3::new(-0.6, 0.0, 0.8)] },
                             triangles: vec![[0, 1, 2]],
@@ -9513,7 +9572,7 @@ mod glass_tests {
         let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false };
         let mut r = Renderer::new(&device, target, None);
         let scene = || {
-            let mesh = solidcore_tess::Mesh {
+            let mesh = cad_mesh::Mesh {
                 positions: vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)],
                 normals: vec![Vec3::Z; 4],
                 triangles: vec![[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]],
@@ -10036,7 +10095,7 @@ mod glass_tests {
     /// it is on, one record per segment of each edge drawn.
     #[test]
     fn an_edge_segment_records_its_ends_and_its_edge() {
-        let mesh = solidcore_tess::Mesh {
+        let mesh = cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 0.0, 3.0)],
             normals: vec![Vec3::Z; 4],
             triangles: vec![[0, 1, 2], [0, 3, 1]],
@@ -10065,7 +10124,7 @@ mod glass_tests {
         let mut b = BlockBuilder::default();
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-        let mesh = Arc::new(solidcore_tess::Mesh {
+        let mesh = Arc::new(cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
             normals: vec![Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],
@@ -10090,7 +10149,7 @@ mod glass_tests {
     /// A part with one edge segment (0,0,0)-(1,0,0), placed at x = 0 and x = 10 with edge and
     /// hidden edge indices `a` and `b`.
     fn two_placed_edges(a: u32, b: u32) -> InstancedMesh {
-        let mesh = solidcore_tess::Mesh {
+        let mesh = cad_mesh::Mesh {
             positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
             normals: vec![Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],

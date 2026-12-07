@@ -4046,7 +4046,8 @@ const TOUCH_GAP_RATIO: f64 = 0.125;
 /// parabola's), so a solution nearer the edge than [`TOUCH_GAP_RATIO`] of that product
 /// stays (the crossing: 5e-4 of it; the touches of #26813: 0.26 and 0.30). And an end at
 /// a vertex of the edge is that vertex's, by the vertex's own classification: only an end
-/// inside the edge, farther than `tol` from both its vertices, takes the solution. The
+/// inside the edge, farther than `tol` and the vertex's own tolerance together from each
+/// of its vertices, takes the solution. The
 /// solution moves
 /// only when all of this holds: the tangents at it are within upstream's tangency angle
 /// (five times the angle tolerance, as its `ignore_tangency` test below), it is farther
@@ -4150,7 +4151,9 @@ pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
         .into_iter()
         .flatten()
         {
-            clear = clear && topo_vertex::point(eb, v)?.distance(p_end) > tol;
+            // (a tolerant vertex reaches as far as its own tolerance beyond `tol`)
+            let reach = tol + topo_vertex::tolerance(eb, v)?;
+            clear = clear && topo_vertex::point(eb, v)?.distance(p_end) > reach;
         }
         let on_edge = d < tol;
         if !(clear && on_edge) || within(t0, other)?.is_none() {
@@ -5052,6 +5055,32 @@ mod tests {
         let mut sol = touch_at(&k, &geo, edge, t);
         snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
         assert_eq!(sol.start.param(0).expect("param"), t);
+    }
+
+    /// The same touch on a curve that ends 5e-4 before the edge's vertex (1, 0, 1): the end
+    /// takes the solution while the vertex is exact, and not once the vertex's tolerance
+    /// (1e-3) reaches the end, which is then the vertex's.
+    #[test]
+    fn a_tangent_touch_before_an_end_inside_a_tolerant_vertex_stays_where_it_is() {
+        let len = 0.2;
+        for (vertex_tol, moved) in [(0.0, true), (1e-3, false)] {
+            let (k, mut geo, mut cc, edge) =
+                along_top_edge_by(parabola_onto_top_edge(1.0 - 5e-4, len, 0.25));
+            let corner = geo.vertex_at(Point3::new(1.0, 0.0, 1.0));
+            topo_vertex::set_tolerance(&mut geo.brep, corner, vertex_tol, true, true)
+                .expect("tolerance");
+            cc.set_interval(&Extent1d::from_min_max(0.0, 1.0))
+                .expect("interval");
+            let t = 1.0 - 2.6e-4 / len;
+            let mut sol = touch_at(&k, &geo, edge, t);
+            snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
+            let at = sol.start.param(0).expect("param");
+            assert_eq!(
+                at,
+                if moved { 1.0 } else { t },
+                "vertex tolerance {vertex_tol}"
+            );
+        }
     }
 
     /// The same touch on a curve of nearly the edge's curvature (0.01: still 5e-10 off the

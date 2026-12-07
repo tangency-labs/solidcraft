@@ -157,7 +157,9 @@ impl ToolBody for DesktopToolBody<'_> {
 
     fn popup_visible(&mut self, id: &'static str) {
         let ctx = self.ui.ctx();
-        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(id), ctx.cumulative_frame_nr()));
+        // Read the frame before locking the data: the context's lock is not re-entrant (#26708).
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(id), frame));
     }
 
     fn start_drag<T: Send + Sync + 'static>(&mut self, value: T) {
@@ -242,5 +244,30 @@ impl ToolBody for egui::Ui {
 
     fn font_families(&self) -> Option<Arc<Vec<String>>> {
         crate::sketch_text::families(self.ctx())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ToolBody as _, desktop_fields};
+    use std::time::Duration;
+
+    /// #26708: a freeze fails the test instead of hanging it.
+    #[test]
+    fn noting_a_visible_popup_does_not_freeze_the_frame() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ctx = egui::Context::default();
+            let mut first = ctx.run_ui(egui::RawInput::default(), |_| {});
+            first.textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                desktop_fields(ui, |host| host.popup_visible("sc_test_popup"));
+            });
+            out.textures_delta.clear();
+            let noted = ctx.data(|data| data.get_temp::<u64>(egui::Id::unique("sc_test_popup")));
+            let _ = done.send(noted);
+        });
+        let noted = wait.recv_timeout(Duration::from_secs(30)).expect("popup_visible froze: it locked the egui context inside its own write lock");
+        assert_eq!(noted, Some(1));
     }
 }

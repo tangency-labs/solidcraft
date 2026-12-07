@@ -406,3 +406,33 @@ fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_i
     }
     assert!(s.doc.annotations.planes.is_empty());
 }
+
+#[test]
+fn sketch_project_names_an_annotation_plane_and_a_spacing_is_measured_between_centres() {
+    // RFC 0025: `sketch.project {sketch: <plane>}` brings model edges onto a plane that is never
+    // opened for editing; a dimension between the projected circles' centres is the hole spacing.
+    let mut s = model_fixture();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 4, "height": 42, "base": [15, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": "Hole 2"}),
+    );
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let curve = |reply: &Value| reply["links"][0]["curves"][0].as_str().unwrap().to_owned();
+    let a = curve(&run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"edge": [46, 0, 15], "body": "Box"}]})));
+    let b = curve(&run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"edge": [19, 0, 15], "body": "Box"}]})));
+    let spacing = run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [format!("{a}.center"), format!("{b}.center")], "type": "horizontal", "text_at": [27, 30]}),
+    );
+    assert!((spacing["measured"].as_f64().unwrap() - 25.0).abs() < 1e-6, "{spacing}");
+    assert_eq!(spacing["driven"], true);
+    // With a sketch open, its own line can still go onto the plane: the plane is the target, and
+    // planes come after the timeline. The open sketch still can't project its own line.
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"][0].as_str().unwrap_or_default().to_owned();
+    let onto_plane = run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"sketch": sketch, "curve": line}]}));
+    assert!(onto_plane["links"][0]["curves"].as_array().is_some_and(|c| !c.is_empty()), "{onto_plane}");
+    assert!(refused(&mut s, "sketch.project", json!({"refs": [{"sketch": sketch, "curve": line}]})).contains("its own geometry"));
+}
