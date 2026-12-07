@@ -868,9 +868,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         }
         Target::RestoreView => crate::browser::STANDARD_VIEWS
             .iter()
-            .map(|(label, _)| (*label, "home"))
-            .chain(app.session.doc.named_views.iter().map(|v| (v.name.as_str(), "camera")))
-            .map(|(name, icon)| act("ui.restoreView", name, icon).with(json!({"view": name})))
+            .map(|(label, _)| act("ui.restoreView", label, "home").with(json!({"view": label})))
+            .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
             .collect(),
         Target::VisualStyle => crate::navigation_slots::VISUAL_STYLES
             .iter()
@@ -4305,6 +4304,18 @@ mod tests {
         h.call("ui.menuPick", json!({"item":"Photo"}));
         assert!(!error(&h), "{:?}", h.app.status);
         assert!(h.app.viewport.context_menu.is_none());
+        // A view saved under a standard view's name restores its own camera, not the standard one.
+        let mut camera = h.app.cam;
+        camera.yaw = 0.7;
+        camera.pitch = 0.3;
+        h.app.run("view.save", json!({"name": "Top", "camera": camera})).unwrap();
+        let rows = items(&h.app, &Target::RestoreView);
+        let saved = rows.iter().filter(|i| i.label == "Top").nth(1).expect("the saved Top row");
+        run_item(&mut h.app, saved, egui::pos2(0.0, 0.0));
+        assert!(!error(&h), "{:?}", h.app.status);
+        // The view turns there: the end of the animation, or the camera itself without one.
+        let applied = h.app.cam_anim.map_or(h.app.cam, |a| a.to);
+        assert!((applied.yaw - 0.7).abs() < 1e-9 && (applied.pitch - 0.3).abs() < 1e-9, "{applied:?}");
     }
 
     #[test]

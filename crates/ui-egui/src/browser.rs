@@ -3032,6 +3032,17 @@ pub fn restore_view(app: &mut SolveApp, name: &str) {
     }
 }
 
+/// Turn the camera to the saved view called `name`, by its own camera: `view.apply` reads a
+/// name as a standard view first, so a view saved as `Top` would restore the standard one. The
+/// camera is set as `view.apply` sets it (it refuses a camera that carries its own `up`).
+pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
+    let frame = app.session.doc.view_frame;
+    let saved = app.session.doc.named_views.iter().find(|v| v.name == name);
+    let Some(camera) = saved.map(|v| solidcraft_engine::named_view_camera(v).in_frame(frame)) else { return };
+    app.session.camera = Some(camera);
+    app.follow_view_request(true);
+}
+
 /// Save the current camera as a named view.
 pub fn save_view(app: &mut SolveApp, name: Option<&str>) -> Option<String> {
     let cam = serde_json::to_value(app.cam).ok()?;
