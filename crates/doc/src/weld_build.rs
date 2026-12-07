@@ -396,9 +396,11 @@ pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, t
             let lying = 1 - rising;
             // and it reaches that face: one of its edges touches it, else the leg ends nowhere
             let (lp, lf) = faces[lying];
-            let touches = edges.iter().filter(|(on, _)| on.iter().any(|&f| f as usize == index)).flat_map(|(_, pts)| pts).any(|&q| {
-                parts[lp].1.point_lies_on_face(lf, q, TOUCH).ok().flatten().is_some()
-            });
+            let touches = edges
+                .iter()
+                .filter(|(on, _)| on.iter().any(|&f| f as usize == index))
+                .flat_map(|(_, pts)| pts)
+                .any(|&q| parts[lp].1.point_lies_on_face(lf, q, TOUCH).ok().flatten().is_some());
             if !touches {
                 return Err(Picks("the face the size goes up to does not reach the face the leg lies on"));
             }
