@@ -4,8 +4,9 @@
 //! radius. Both sides are then cut back to their tangent points exactly and in place. A conic
 //! stays the conic it was (the rest of the same rational quadratic, its apex moved). A control
 //! point spline keeps its degree, its knots and its weights past the cut: the cut parameter is
-//! inserted as a knot until the spline splits there, and the cut-away part goes. Each side keeps
-//! its id.
+//! inserted as a knot until the spline splits there, and the cut-away part goes. A fit point
+//! spline is first made the control point spline it is, exactly, and cut the same way. Each side
+//! keeps its id.
 
 use serde_json::Value;
 use solidcraft_geom::bspline::{self, HPoint};
@@ -88,6 +89,7 @@ pub(super) fn round_freeform_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &st
     }
     for c in [ca, cb] {
         if freeform(sk, c) {
+            as_control(sk, c, q, cmd)?;
             refuse_side(sk, c, q, cmd)?;
             refuse_curve_holds(sk, c, q, cmd)?;
         }
@@ -117,6 +119,55 @@ pub(super) fn round_freeform_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &st
     sk.remove_points(&gone);
     let arc = sk.curve_index(&arc_id).ok_or_else(|| bad(cmd, "the fillet arc is gone"))?;
     Ok(Some((arc, cons)))
+}
+
+/// A fit point spline side becomes the control point spline it is, exactly, so the cut can keep
+/// the rest of it: its cubic spans joined at knots of full multiplicity. The fit points stay, as
+/// the joints of the spans (they lie on the curve); each span's two inner control points are new
+/// points. A spline shaped by tangent handles is refused, as a fillet at a handle's line is.
+/// Anything else is left as it is.
+fn as_control(sk: &mut Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
+    let Some(CurveKind::Spline { pts, control: false, periodic: false, handles, .. }) = sk.curves.get(c).map(|x| x.kind.clone()) else {
+        return Ok(());
+    };
+    let id = id_of(sk, c);
+    if ends(sk, c).is_some_and(|(a, b)| a == q && b == q) {
+        return Ok(());
+    }
+    if !handles.is_empty() {
+        return Err(bad(cmd, format!("`{id}` has tangent handles: reset them first (sketch.spline.reset_handles)")));
+    }
+    let not_exact =
+        || bad(cmd, format!("not supported yet: a fillet on `{id}`, a fit point spline whose spans do not run from fit point to fit point"));
+    let segs = sk.exact_segs(c).ok_or_else(not_exact)?;
+    if segs.is_empty() || segs.len() + 1 != pts.len() {
+        return Err(not_exact());
+    }
+    let mut controls = Vec::with_capacity(3 * segs.len() + 1);
+    controls.extend(pts.first().copied());
+    for (seg, joint) in segs.iter().zip(pts.iter().skip(1)) {
+        let Seg2::Cubic { p1, p2, p3, .. } = *seg else { return Err(not_exact()) };
+        let at = sk.point(*joint).ok_or_else(not_exact)?;
+        if at.dist(p3) > 1e-9 * (1.0 + at.len()) {
+            return Err(not_exact());
+        }
+        controls.push(sk.add_point(p1, None)?);
+        controls.push(sk.add_point(p2, None)?);
+        controls.push(*joint);
+    }
+    let n = segs.len();
+    let mut knots = vec![0.0; 4];
+    for k in 1..n {
+        knots.extend([k as f64; 3]);
+    }
+    knots.extend([n as f64; 4]);
+    let nurbs = Nurbs { knots, weights: Vec::new() };
+    nurbs.check(controls.len(), 3).map_err(|e| bad(cmd, format!("`{id}`: {e}")))?;
+    if let Some(cu) = sk.curves.get_mut(c) {
+        cu.kind =
+            CurveKind::Spline { pts: controls, control: true, degree: 3, periodic: false, nurbs: (n > 1).then_some(nurbs), handles: Vec::new() };
+    }
+    Ok(())
 }
 
 /// What a free-form side of such a corner must be: a conic whose apex point nothing else holds

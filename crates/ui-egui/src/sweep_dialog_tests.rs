@@ -4,10 +4,10 @@ use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
 use crate::viewport::Hit;
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, PathEntry, SweepOrientation};
-use solidcraft_kernel::api::record::Vec3;
 
 /// A square `Q` on XY and a path `P` 40 up the Z axis; the square's sketch id.
 fn setup(h: &mut Harness) -> u64 {
@@ -564,4 +564,36 @@ fn sweep_join_joins_the_target_bodies_picked_in_the_dialog() {
             assert_eq!(bodies, 2, "the slab that was not picked stays apart");
         }
     }
+}
+
+#[test]
+fn a_sweep_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = Harness::new();
+    let sketch = setup(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.sweep"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
+    let Kind::Sweep { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = NEW_COMPONENT;
+    d.op_auto.manual = true;
+    d.extra.insert("component_name".into(), json!(" Rod "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let component = h.app.session.doc.find_component("Rod").unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(feature.kind, FeatureKind::Sweep { .. }));
+    assert_eq!(feature.component, component);
+    assert_eq!(h.app.session.active_component, 0);
+    let name = feature.name.clone();
+
+    // Edited again, the window opens on New Component with the component's name.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Sweep { operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
+    assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Rod"));
 }

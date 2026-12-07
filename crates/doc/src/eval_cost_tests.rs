@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_kernel as kernel;
 use solidcraft_sketch::Sketch;
 
@@ -531,6 +531,61 @@ fn placed_imports(parts: usize) -> Document {
         doc.feature_mut(id).unwrap().component = comp;
     }
     doc
+}
+
+/// Every placement of a part is measured from the part's one measure, moved (#27247: measuring
+/// 1,936 placements of one plate integrated it 1,936 times, 14 s): volume, area and counts the
+/// part's, the centre of mass moved by the placement, the box the placement's own. The figures
+/// are those of each placed copy integrated on its own.
+#[test]
+fn placements_of_a_part_are_measured_from_its_one_measure() {
+    let mut doc = placed_imports(1);
+    let comp = doc.occurrences[0].component;
+    for k in 1..6 {
+        let turn = rigid(Vec3::new(40.0 * k as f64, -15.0, 3.0), Vec3::ZERO, Vec3::new(0.3, 0.2, 1.0), 0.4 * k as f64);
+        doc.add_occurrence(comp, 0, turn).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    let world = world_state(&doc, &model.state()).unwrap();
+    assert_eq!(world.bodies.len(), 12, "two bodies, six placements");
+    let (measured, work) = measure(|| world.bodies.iter().map(|b| b.measure().unwrap()).collect::<Vec<_>>());
+    assert_eq!(work.measures, 2, "each of the part's two bodies is integrated once");
+    for (b, m) in world.bodies.iter().zip(&measured) {
+        let own = kernel::measure(&b.body).unwrap();
+        assert!((m.volume - own.volume).abs() <= 1e-9 * own.volume, "{}: {} vs {}", b.name, m.volume, own.volume);
+        assert!((m.area - own.area).abs() <= 1e-9 * own.area, "{}: {} vs {}", b.name, m.area, own.area);
+        assert!(m.centroid.dist(own.centroid) <= 1e-9, "{}: {:?} vs {:?}", b.name, m.centroid, own.centroid);
+        assert_eq!((m.bbox.min, m.bbox.max), (own.bbox.min, own.bbox.max), "{}", b.name);
+        assert_eq!((m.faces, m.edges, m.vertices, m.shells, &m.merged), (own.faces, own.edges, own.vertices, own.shells, &own.merged));
+    }
+}
+
+/// A placement whose matrix passes as the identity keeps its body as it is, so it measures as
+/// that body: its centre is not moved by the matrix's rounding-sized turn (9e-13 rad here, which
+/// would shift a centre 1e5 mm out by about 1e-7 mm).
+#[test]
+fn a_placement_kept_as_it_is_measures_as_its_unmoved_body() {
+    let far = Vec3::new(1e5, 0.0, 0.0);
+    let source = ModelBody::new("Far".into(), kernel::box_solid(far, far + Vec3::new(10.0, 20.0, 30.0)).unwrap(), 1);
+    let nearly = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 9e-13);
+    assert!(crate::is_identity(&nearly) && nearly != crate::IDENTITY);
+    let placed = PlacedBodies::default().placed(&source, &nearly, "Far (placed)".into()).unwrap();
+    assert!(placed.body.same(&source.body), "kept as it is");
+    assert_eq!(placed.measure().unwrap().centroid, source.measure().unwrap().centroid);
+}
+
+/// A mesh body's placements measure themselves: a rigid motion does not carry a mesh's measure
+/// (an open triangle's centre is its box's centre, and a position no triangle uses is in its
+/// box but not in its measure), so a placed open mesh is measured as it stands.
+#[test]
+fn placements_of_a_mesh_measure_themselves() {
+    let positions = [Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(5.0, 5.0, 5.0)];
+    let source = ModelBody::new("Open".into(), kernel::mesh_body(&positions, &[[0, 1, 2]]).unwrap(), 1);
+    let turn = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_4);
+    let placed = kernel::place_matrix(&source.body, turn).unwrap();
+    assert!(super::placed_mesh::PlacedMeasure::new(&source, &placed, &turn).is_none());
 }
 
 #[test]
@@ -3792,7 +3847,7 @@ fn grouped_thread_work(mode: kernel::Validation, refuse_trim: bool, continuous_f
 /// Separate tools share one target cut and one full native-result validity check.
 #[test]
 fn a_grouped_modelled_thread_cuts_and_checks_each_target_once() {
-    use solidcore_record::brep::Surface;
+    use solidcraft_kernel::api::record::brep::Surface;
     for continuous_flanks in [false, true] {
         let (work, model, _) = grouped_thread_work(kernel::Validation::EachFeature, false, continuous_flanks);
         assert_eq!(work.thread_cuts, 1);
@@ -8847,7 +8902,7 @@ fn world_state_moved_reusing_and_body_frames_match_nested_assembly() {
         assert_eq!(wname, &wb.name);
         assert_eq!(def, wb.definition_name());
         assert_eq!(*comp, wb.component);
-        assert_eq!(*mat, wb.source_transform);
+        assert_eq!(*mat, *wb.source_transform);
     }
 
     // Sketches and constructions belong only to each component's primary (first) placement.
@@ -11202,6 +11257,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 centerline: None,
                 connectors: Vec::new(),
                 leave: [None, None],
+                continuity: [kernel::Continuity::G0; 2],
             },
             None,
         )
@@ -11891,6 +11947,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 centerline: None,
                 connectors,
                 leave,
+                continuity: [kernel::Continuity::G0; 2],
             },
             None,
         )

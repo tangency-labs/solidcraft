@@ -2,9 +2,9 @@
 //! planar geometry — included 3D edges, curves projected onto surfaces, intersection curves.
 //! They are reference geometry: drawn and usable as paths, not part of profiles or the solver.
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::link::{Link, LinkGeom, LinkKind, LinkSource};
 use crate::model::{Result, Sketch, SketchError, in_range3, radius_in_range};
@@ -367,7 +367,7 @@ pub(crate) fn drawn_polyline(fit: &[Vec3]) -> Result<Vec<Vec3>> {
 
 /// Whether a 3D control point spline may have this degree.
 fn control_degree_ok(degree: u8) -> bool {
-    (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&usize::from(degree))
+    (1..=cad_values::MAX_BEZIER_DEGREE).contains(&usize::from(degree))
 }
 
 /// The samples of a 3D control point spline of `degree` over `ctrl`, the control points checked
@@ -377,7 +377,7 @@ pub(crate) fn drawn_control(ctrl: &[Vec3], degree: u8) -> Result<Vec<Vec3>> {
         return Err(SketchError::Invalid(format!("a 3D control point spline needs {MIN_CONTROL_POINTS} to {MAX_FIT_POINTS} control points")));
     }
     if !control_degree_ok(degree) {
-        return Err(SketchError::Invalid(format!("a 3D control point spline has degree 1 to {}", solidcraft_kernel::api::record::MAX_BEZIER_DEGREE)));
+        return Err(SketchError::Invalid(format!("a 3D control point spline has degree 1 to {}", cad_values::MAX_BEZIER_DEGREE)));
     }
     if ctrl.iter().any(|p| !in_range3(*p)) {
         return Err(SketchError::Invalid("3D point out of range".into()));
@@ -965,7 +965,7 @@ pub(crate) fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: 
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
 
     use super::*;
 

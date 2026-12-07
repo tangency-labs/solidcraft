@@ -1,8 +1,8 @@
 //! The Snap Fit handles: the marker drags the arm onto a sketch
 //! point (#3423), the grip points the catch and the Catch Direction combo follows.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;

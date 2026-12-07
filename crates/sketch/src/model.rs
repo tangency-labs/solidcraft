@@ -1,9 +1,9 @@
+/// The sketch's 2D point type, for the crate's other modules to take from here.
+pub(crate) use cad_values::Vec2;
+use cad_values::{Plane, Seg2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
-/// The sketch's 2D point type, for the crate's other modules to take from here.
-pub(crate) use solidcraft_kernel::api::record::Vec2;
-use solidcraft_kernel::api::record::{Plane, Seg2, Vec3};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::link::{LinkGeom, LinkKind, LinkSource, sketch_axis_geom};
@@ -591,6 +591,14 @@ pub enum ConstraintKind {
         #[serde(default)]
         reverse: bool,
     },
+    /// The spacing of rectangular pattern `pattern`'s first direction, or with `second` its
+    /// second. Driving, it sets the pattern's spacing; driven, the solve finds it.
+    PatternSpacing {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        second: bool,
+        value: f64,
+    },
 }
 
 impl ConstraintKind {
@@ -616,6 +624,7 @@ impl ConstraintKind {
             | ArcLength { value, .. }
             | LinearDiameter { value, .. }
             | OffsetDistance { value, .. }
+            | PatternSpacing { value, .. }
             | Angle { value, .. } => Some(value),
             _ => None,
         }
@@ -639,6 +648,7 @@ impl ConstraintKind {
             | ArcLength { value, .. }
             | LinearDiameter { value, .. }
             | OffsetDistance { value, .. }
+            | PatternSpacing { value, .. }
             | Angle { value, .. } => *value = v,
             _ => {}
         }
@@ -672,7 +682,8 @@ impl ConstraintKind {
             | LineCircleDistance { .. }
             | PointCircleDistance { .. }
             | CircleCircleDistance { .. }
-            | Length { .. } => "LinearDimension",
+            | Length { .. }
+            | PatternSpacing { .. } => "LinearDimension",
             Radius { .. } => "RadialDimension",
             Diameter { .. } => "DiameterDimension",
             Angle { .. } | LineAngle { .. } | ArcSweep { .. } => "AngularDimension",
@@ -716,7 +727,7 @@ impl ConstraintKind {
             Smooth { a, b } => (vec![], vec![a, b]),
             ArcLength { c, .. } => (vec![], vec![c]),
             LinearDiameter { p, l, .. } => (vec![p], vec![l]),
-            OffsetDistance { .. } => (vec![], vec![]),
+            OffsetDistance { .. } | PatternSpacing { .. } => (vec![], vec![]),
         }
     }
     /// Renumber the points and curves the constraint refers to; false when one has no new
@@ -809,7 +820,7 @@ impl ConstraintKind {
                 fp(p);
                 fc(l);
             }
-            OffsetDistance { .. } => {}
+            OffsetDistance { .. } | PatternSpacing { .. } => {}
         }
         ok && ok2
     }
@@ -833,6 +844,17 @@ pub struct Constraint {
     /// (see [`crate::dim_frame`]); None for the default place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Vec2>,
+    /// For dimensions: its tolerance (RFC 0025, §4.3), in internal units (mm, or radians for an
+    /// angle), the same record a drawing dimension keeps. Drawings that bring the dimension in
+    /// show it from RFC 0025's S2 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<crate::DimensionTolerance>,
+    /// For dimensions: normal, auxiliary (in parentheses) or exact (basic, in a box).
+    #[serde(default, skip_serializing_if = "crate::DimensionRole::is_normal")]
+    pub role: crate::DimensionRole,
+    /// For dimensions: how many like features it measures (`4×`); none for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
 }
 
 /// How a sketch is shown and drawn in (the Sketch Palette options kept with the sketch). Every
@@ -881,7 +903,7 @@ pub struct SketchView {
 /// Where a sketch's 2D geometry lies for its 3D curves ([`Sketch::frame`]): derived from the
 /// model each time the sketch's links are refreshed, so two sketches compare equal whatever it is.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SketchFrame(pub Option<solidcraft_kernel::api::record::Plane>);
+pub struct SketchFrame(pub Option<cad_values::Plane>);
 
 impl PartialEq for SketchFrame {
     fn eq(&self, _: &SketchFrame) -> bool {
@@ -1306,7 +1328,17 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.fresh("k")?;
-        self.constraints.push(Constraint { id: id.clone(), kind, param, driven: false, driven_param: None, text: None });
+        self.constraints.push(Constraint {
+            id: id.clone(),
+            kind,
+            param,
+            driven: false,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
+        });
         Ok(id)
     }
 
@@ -1540,7 +1572,7 @@ impl Sketch {
             _ => {}
         }
         if let Some(v) = k.value()
-            && (!v.is_finite() || v.abs() > MAX_COORD || (v < 0.0 && !k.is_angle() && !matches!(k, OffsetDistance { .. })))
+            && (!v.is_finite() || v.abs() > MAX_COORD || (v < 0.0 && !k.is_angle() && !matches!(k, OffsetDistance { .. } | PatternSpacing { .. })))
         {
             return Err(SketchError::Invalid(format!("dimension value {v}")));
         }
@@ -1548,6 +1580,11 @@ impl Sketch {
             && (value.abs() <= 1e-9 || output.len() > 512 || self.offset_distance(output).is_none())
         {
             return Err(SketchError::Invalid("offset dimension needs a nonzero distance and an existing association".into()));
+        }
+        if let PatternSpacing { pattern, .. } = k
+            && !self.patterns.iter().any(|p| p.id == *pattern && matches!(p.kind, crate::SketchPatternKind::Rectangular { .. }))
+        {
+            return Err(SketchError::Invalid("a pattern spacing dimension needs its rectangular pattern".into()));
         }
         if let ArcSweep { value, .. } = *k
             && !(value.abs() > 1e-9 && value.abs() < std::f64::consts::TAU - 1e-9)
@@ -2238,7 +2275,7 @@ impl Sketch {
         }
         match cu.kind {
             CurveKind::Circle { c, r } => match self.point(c) {
-                Some(c) => solidcraft_kernel::api::record::Loop2::circle(c, r).segs,
+                Some(c) => cad_values::Loop2::circle(c, r).segs,
                 None => Vec::new(),
             },
             _ => self.line_or_arc_seg(ci).into_iter().collect(),
@@ -2308,9 +2345,7 @@ impl Sketch {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 nurbs.segs(&p, *degree)
             }
-            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. }
-                if (*degree as usize) <= solidcraft_kernel::api::record::MAX_BEZIER_DEGREE =>
-            {
+            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. } if (*degree as usize) <= cad_values::MAX_BEZIER_DEGREE => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 let k = (*degree as usize).min(p.len().saturating_sub(1)).max(1);
                 Some(crate::curves::bspline_beziers(&p, k).iter().filter_map(|c| solidcraft_geom::bezier(c)).collect())
@@ -2322,7 +2357,7 @@ impl Sketch {
     /// The exact [`Seg2`] pieces of a curve of any kind, in the curve's own direction of travel:
     /// lines, circles and arcs from their analytic form, free-form curves through
     /// [`Sketch::exact_segs`]. Empty for a curve with no exact pieces (a spline above
-    /// `solidcraft_kernel::api::record::MAX_BEZIER_DEGREE`).
+    /// `cad_values::MAX_BEZIER_DEGREE`).
     pub fn exact_pieces(&self, ci: usize) -> Vec<Seg2> {
         match self.exact_segs(ci) {
             Some(segs) => segs,
@@ -2401,14 +2436,8 @@ impl Sketch {
                     }
                     nurbs.check(pts.len(), *degree)?;
                 }
-                if pts.len() < 2
-                    || pts.len() > crate::curves::MAX_SPLINE_POINTS
-                    || !(1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8).contains(degree)
-                {
-                    return Err(SketchError::Invalid(format!(
-                        "a spline needs 2 to 500 points and degree 1 to {}",
-                        solidcraft_kernel::api::record::MAX_BEZIER_DEGREE
-                    )));
+                if pts.len() < 2 || pts.len() > crate::curves::MAX_SPLINE_POINTS || !(1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(degree) {
+                    return Err(SketchError::Invalid(format!("a spline needs 2 to 500 points and degree 1 to {}", cad_values::MAX_BEZIER_DEGREE)));
                 }
                 if *periodic && *control {
                     crate::periodic::validate_closed_control(pts.len(), *degree)?;
