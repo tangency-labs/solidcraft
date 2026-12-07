@@ -26,7 +26,6 @@ pub use solidcraft_kernel_solidcore::*;
 
 #[cfg(feature = "solidcore")]
 pub mod affine;
-#[cfg(feature = "solidcore")]
 pub mod curves;
 #[cfg(feature = "solidcore")]
 pub mod developables;
@@ -52,16 +51,17 @@ pub mod probe;
 pub mod profiles;
 #[cfg(feature = "solidcore")]
 pub mod projection;
-#[cfg(feature = "solidcore")]
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub mod sections;
+/// The stub kernel: the router's answers in a build without solidcore (§3, "The acceptance test").
+#[cfg(not(feature = "solidcore"))]
+pub mod stub;
 #[cfg(feature = "solidcore")]
 pub mod tessellate;
 #[cfg(feature = "solidcore")]
 pub mod threads;
 
-#[cfg(feature = "solidcore")]
 pub use runtime::stop_token;
 
 use solidcraft_kernel_api::OpKind;
