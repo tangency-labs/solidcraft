@@ -15,7 +15,7 @@
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::Cut;
 use solidcraft_feature_sheet_metal::set_back_past;
 use solidcraft_feature_sheet_metal::{
@@ -1942,6 +1942,14 @@ impl SurfaceSheet {
         // The side that stays lies against `n`; the line's left, seen from the surface (against
         // the panel's material normal), lies against `across`.
         Ok(if n.dot(f.across) > 0.0 { FoldSide::Left } else { FoldSide::Right })
+    }
+
+    /// Where a fold along the line from `a` to `b` lies when the side `stays` stays (see
+    /// [`SurfaceSheet::add_fold`]): where the panel it folds lies in space, and the unit vector
+    /// across the line toward the side that moves, in that panel's chart.
+    pub(crate) fn fold_toward(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, flip: bool, stays: FoldSide) -> Result<(Rigid3, Vec2)> {
+        let f = self.fold_setup(a, b, angle, radius, flip)?;
+        Ok((f.place, if stays == FoldSide::Left { f.across } else { -f.across }))
     }
 
     /// What a fold works on, whichever side stays (see [`SurfaceSheet::add_fold`]).
@@ -4021,6 +4029,12 @@ pub(crate) fn close_corners_on(
         if !(mw.dot(on_w.dir.perp() * side_w) > 1e-9) {
             continue;
         }
+        // Flanges whose planes meet on a line that runs almost along a bend (a 90 degree flange
+        // beside one 3 degrees off the plane) would each be run out along it, `height / tan(angle)`
+        // past the panel: a wedge far longer than either flange. Such a corner stays open.
+        if [(mf, &on_f), (mw, &on_w)].into_iter().any(|(m, an)| m.normalized().is_none_or(|m| m.cross(an.dir).abs() < MITRE_MIN_SIN)) {
+            continue;
+        }
         // Across a bend, on its outside: the line leans back past the new flange's end, away from
         // its bend, so the flanges part as they rise. Closed, each would grow past its end into
         // the V over the bend; and each, running to the bend's sharp, already lies past the bend's
@@ -4217,6 +4231,10 @@ pub(crate) fn close_corners_on(
     }
     Ok((left_open, origins))
 }
+
+/// The least sine of the angle a mitre line may make with a flange's bend, 15 degrees: leaner, and
+/// the mitre would run the flange's end out `height / tan(angle)`, more than 3.7 times its height.
+const MITRE_MIN_SIN: f64 = 0.258_819_045_102_520_74;
 
 /// What a Flange says of a corner [`close_corners_on`] leaves open on the outside of a bend.
 pub const OUTSIDE_BEND_OPEN: &str = "are left open: closed, the flanges would overlap in the flat pattern";
@@ -5216,7 +5234,7 @@ fn crossed(l: &Loop2) -> bool {
 mod tests {
     use std::f64::consts::PI;
 
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+    use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_feature_sheet_metal::{
         Anchor, Bend, CornerRelief, Datum, Joint, JointKind, Panel, Relief, Rigid2, Rigid3, Sheet, Tail, ZoneEnds, develop, fold,
     };
@@ -6022,7 +6040,7 @@ mod tests {
                 ],
             };
             let (mut s, _) =
-                crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, Region2 { outer: outline, holes: vec![] }, &[], 1)
+                crate::SurfaceSheet::base("Body1", "R1", &rule, cad_values::Plane::XY, Region2 { outer: outline, holes: vec![] }, &[], 1)
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
             let t = rule.thickness;
             let (a, b, fixed) = (Vec3::new(0.0, 80.0, t), Vec3::new(200.0, 80.0, t), Vec3::new(100.0, 10.0, t));
@@ -6161,7 +6179,7 @@ mod tests {
         };
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 60.0), Vec2::new(0.0, 60.0)];
         let plate = Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() };
-        let made = crate::SurfaceSheet::base("Plate", "R", &rule, solidcore_record::Plane::XY, plate, &[], 1);
+        let made = crate::SurfaceSheet::base("Plate", "R", &rule, cad_values::Plane::XY, plate, &[], 1);
         let (mut sheet, _) = made.unwrap_or_else(|e| panic!("the plate: {e}"));
         let before = sheet.clone();
         let edge = super::FreeEdge { panel: 0, a: Vec2::new(0.0, 0.0), b: Vec2::new(100.0, 0.0), far_face: false };
@@ -6270,7 +6288,7 @@ mod tests {
         };
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 150.0), Vec2::new(0.0, 150.0)];
         let plate = Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() };
-        let (mut sheet, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, plate.clone(), &[], 1).unwrap();
+        let (mut sheet, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, cad_values::Plane::XY, plate.clone(), &[], 1).unwrap();
         let e1 = sheet.free_edge_at(Vec3::new(80.0, 0.0, 2.0)).unwrap().unwrap();
         let e2 = sheet.free_edge_at(Vec3::new(80.0, 150.0, 2.0)).unwrap().unwrap();
         let (j1, sq1) = sheet.flange_on(e1, 60.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", super::HeightFrom::Outer, false).unwrap();
@@ -6331,7 +6349,7 @@ mod tests {
         // extends the panel edge via `move_stretch`): the flange must still stop at y=4..146
         // without extending into or crossing the existing bends.
         for pos in ["material_outside", "outside"] {
-            let (mut s, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, plate.clone(), &[], 1).unwrap();
+            let (mut s, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, cad_values::Plane::XY, plate.clone(), &[], 1).unwrap();
             let e1 = s.free_edge_at(Vec3::new(80.0, 0.0, 2.0)).unwrap().unwrap();
             let e2 = s.free_edge_at(Vec3::new(80.0, 150.0, 2.0)).unwrap().unwrap();
             let (j1, sq1) = s.flange_on(e1, 60.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", super::HeightFrom::Outer, false).unwrap();
@@ -6370,7 +6388,7 @@ mod tests {
         // Reverse order: downward flange on x=100 added first (full 150 mm), then upward walls on
         // y=0 and y=150 added second; each upward wall must stop at x=96 (length 96), clear of
         // the downward bend zone.
-        let (mut rev, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, plate.clone(), &[], 1).unwrap();
+        let (mut rev, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, cad_values::Plane::XY, plate.clone(), &[], 1).unwrap();
         let e3 = rev.free_edge_at(Vec3::new(100.0, 75.0, 2.0)).unwrap().unwrap();
         let (j3, sq3) = rev.flange_on(e3, 45.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", super::HeightFrom::Outer, true).unwrap();
         rev.close_flange_corners(&[j3]).unwrap();
@@ -6395,7 +6413,7 @@ mod tests {
 
         // A partial opposite-side flange ending well clear of the corner (x=0..85 vs x=96..100)
         // must not trim the flange on x=100.
-        let (mut partial, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, plate.clone(), &[], 1).unwrap();
+        let (mut partial, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, cad_values::Plane::XY, plate.clone(), &[], 1).unwrap();
         let e1 = partial.free_edge_at(Vec3::new(50.0, 0.0, 2.0)).unwrap().unwrap();
         let (js, sqs) = partial
             .flanges_on(
@@ -6427,7 +6445,7 @@ mod tests {
             outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 6.0), Vec2::new(0.0, 6.0)]),
             holes: Vec::new(),
         };
-        let (mut narrow, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, narrow_plate, &[], 1).unwrap();
+        let (mut narrow, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, cad_values::Plane::XY, narrow_plate, &[], 1).unwrap();
         let ne1 = narrow.free_edge_at(Vec3::new(50.0, 0.0, 2.0)).unwrap().unwrap();
         let ne2 = narrow.free_edge_at(Vec3::new(50.0, 6.0, 2.0)).unwrap().unwrap();
         let (nj1, nsq1) = narrow.flange_on(ne1, 20.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", super::HeightFrom::Outer, false).unwrap();
@@ -6447,7 +6465,7 @@ mod tests {
         // Multi-run atomicity: if a later run on the same edge is completely consumed by an
         // existing opposite-side bend (0.98..1.0 is only 3 mm < 4 mm setback), the whole call
         // fails without applying the earlier run.
-        let (mut multi, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, solidcore_record::Plane::XY, plate, &[], 1).unwrap();
+        let (mut multi, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, cad_values::Plane::XY, plate, &[], 1).unwrap();
         let me1 = multi.free_edge_at(Vec3::new(80.0, 0.0, 2.0)).unwrap().unwrap();
         let me2 = multi.free_edge_at(Vec3::new(80.0, 150.0, 2.0)).unwrap().unwrap();
         let (mj1, msq1) = multi.flange_on(me1, 60.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", super::HeightFrom::Outer, false).unwrap();
@@ -6490,7 +6508,7 @@ mod tests {
         };
         let region =
             Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)]), holes: Vec::new() };
-        crate::SurfaceSheet::base("Plate", "Rule", &rule, solidcore_record::Plane::XY, region, &[], 1).unwrap().0
+        crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
     }
 
     #[test]
@@ -6602,6 +6620,67 @@ mod tests {
         let sum: f64 = parts.iter().map(|r| r.area().abs()).sum();
         let union = solidcraft_kernel::planar_regions_boolean(&parts[..1], &parts[1..], BoolOp::Union, 1e-7).unwrap();
         (union.iter().map(|r| r.area().abs()).sum(), sum)
+    }
+
+    #[test]
+    fn an_inside_corner_relief_follows_the_signed_bend_offset() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let outer = [v(0.0, 0.0), v(200.0, 0.0), v(200.0, 200.0), v(0.0, 200.0)];
+        let hole = [v(50.0, 50.0), v(150.0, 50.0), v(150.0, 150.0), v(50.0, 150.0)];
+        for offset in [0.0, 5.0, -3.0, 8.0] {
+            let (mut sheet, edges) = plate_with_edges(&outer, &[&hole], &[v(100.0, 50.0), v(50.0, 100.0)]);
+            let depth = solidcraft_feature_sheet_metal::flat::inside_corner_depth(1.0, 2.0, PI / 2.0, offset);
+            let spread = PI / 2.0 * (1.0 + 0.44 * 2.0) - 2.0;
+            let cut_edges = sheet.slit_inside_corners(&edges, depth, spread).unwrap();
+            // Exact line endpoints of the terminal wall, in the mirrored panel chart.
+            // depth/sin(45) + gap along the bisector: each coordinate retreats
+            // depth + gap/sqrt(2). The bend start retreats 3 - offset.
+            let tip = sheet.sheet.panels[0]
+                .region
+                .holes
+                .iter()
+                .flat_map(|h| &h.segs)
+                .filter_map(|s| match *s {
+                    Seg2::Line { a, b } if (a.x + a.y + b.x + b.y).abs() < 1e-8 => Some(a.lerp(b, 0.5)),
+                    _ => None,
+                })
+                .min_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap();
+            let expected = 50.0 - (5.0_f64 - offset).max(0.0) - 0.5 / 2f64.sqrt();
+            assert!((tip.x - expected).abs() < 1e-8, "offset {offset}: {tip:?}, expected {expected}");
+            if offset <= 5.0 {
+                let bend = 47.0 + offset;
+                assert!((bend - tip.x - (2.0 + 0.5 / 2f64.sqrt())).abs() < 1e-8);
+            }
+            let mut made = Vec::new();
+            let mut square = Vec::new();
+            for edge in cut_edges {
+                let run = [(WHOLE_EDGE.0, WHOLE_EDGE.1, 15.0, PI / 2.0, false)];
+                let (joints, sides) = sheet.flanges_on(edge, &run, 1.0, "inside", offset, FlangeEnds::default(), HeightFrom::Outer).unwrap();
+                for &j in &joints {
+                    let anchor = sheet.sheet.joints[j].a;
+                    // These bends turn away from the picked surface: the cylinder axis
+                    // is one inside radius toward material from the virtual sharp.
+                    let axis = anchor.origin + anchor.dir.perp();
+                    let transverse = if anchor.dir.x.abs() < 0.5 { axis.x } else { -axis.y };
+                    assert!((transverse - (47.0 + offset)).abs() < 1e-8);
+                    if offset <= 5.0 {
+                        assert!((transverse - tip.x - (2.0 + 0.5 / 2f64.sqrt())).abs() < 1e-8);
+                    }
+                }
+                made.push(joints);
+                square.push(sides);
+            }
+            for joints in made {
+                sheet.close_flange_corners(&joints).unwrap();
+            }
+            for sides in square {
+                sheet.slant_open_sides(&sides).unwrap();
+            }
+            sheet.build().unwrap();
+            let (union, sum) = flat_overlap(&sheet);
+            assert!((union - sum).abs() < 1e-6, "offset {offset}: flat overlap {}", sum - union);
+        }
     }
 
     /// Edge flanges on all four edges of a plain 100 x 80 hole, picked together (#11903): laid

@@ -40,8 +40,9 @@ pub(crate) fn panel_bounds(app: &SolveApp, mut available: Rect) -> Rect {
         available.min.y = within(card.bottom(), available.top(), available.bottom());
     }
     if crate::render_workspace::active(app) {
-        let bottom = app.shell.cards.iter().map(|r| r.bottom()).fold(available.top() - Tokens::get().space_8, f32::max);
-        available.min.y = (bottom + Tokens::get().space_8).min(available.bottom());
+        let gap = crate::ui_kit::StageBar::gap(app.ui.layout);
+        let bottom = app.shell.cards.iter().map(|r| r.bottom()).fold(available.top() - gap, f32::max);
+        available.min.y = (bottom + gap).min(available.bottom());
     }
     available
 }

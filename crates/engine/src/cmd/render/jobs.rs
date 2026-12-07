@@ -12,11 +12,364 @@ use solidcraft_render::{
     RenderOperation, RenderRequest,
     job::{ErrorCode, ImageRequest, Integrator, JobError, JobId, Phase, RaytraceOptions},
 };
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
+};
 
 const DENOISE_OUTLIER_POLICY: &str = "suppress isolated high radiance on locally matching guides in display output";
 const DENOISE_OPTICAL_POLICY: &str =
     "supported sharp reflections and smooth glass use separate reflected and transmitted endpoint geometry and material guides";
 const DENOISE_OPAQUE_ONLY_POLICY: &str = "legacy opaque-only filtering; mirror and glass radiance bypass display filtering";
+
+const MAX_BASE_SCENE_CACHE_ENTRIES: usize = 4;
+const MAX_PROGRESSIVE_CACHE_ENTRIES: usize = 4;
+const MAX_PROGRESSIVE_CACHE_TEXTURE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_HDR_FILE_CACHE_ENTRIES: usize = 4;
+const MAX_HDR_FILE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[cfg(test)]
+#[derive(Default)]
+struct CaptureCacheCounters {
+    base_hits: std::sync::atomic::AtomicU64,
+    base_misses: std::sync::atomic::AtomicU64,
+    progressive_hits: std::sync::atomic::AtomicU64,
+    progressive_misses: std::sync::atomic::AtomicU64,
+    hdr_file_hits: std::sync::atomic::AtomicU64,
+    hdr_file_misses: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+fn capture_cache_counters() -> &'static CaptureCacheCounters {
+    static COUNTERS: OnceLock<CaptureCacheCounters> = OnceLock::new();
+    COUNTERS.get_or_init(CaptureCacheCounters::default)
+}
+
+#[derive(Clone, PartialEq)]
+struct SceneSourceKey {
+    session_uid: u64,
+    revision: u64,
+    doc_ptr: usize,
+    doc_stamp: [u64; 6],
+    marker: Option<usize>,
+    next_component_color_index: u64,
+    appearances: solidcraft_doc::appearance::Appearances,
+    materials: std::collections::BTreeMap<String, String>,
+    user_materials: Vec<solidcraft_doc::UserMaterial>,
+    plugin_screens: std::collections::BTreeMap<String, solidcraft_doc::config::ConfigFaceTarget>,
+    body_components: std::collections::BTreeMap<String, u64>,
+    body_offsets: std::collections::BTreeMap<String, solidcraft_doc::Mat>,
+    model_ptr: usize,
+    model_bodies: usize,
+    world_ptr: usize,
+    world_bodies: usize,
+    pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    pending_poses: Option<Vec<solidcraft_doc::joints::PlacedPose>>,
+    drag_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    active_component: u64,
+    active_occurrence_path: Option<Vec<u64>>,
+    active_sketch: Option<u64>,
+    hidden_bodies: Vec<String>,
+    hidden_occurrences: Vec<Vec<u64>>,
+    hidden_folders: Vec<String>,
+    browser_groups: Option<Vec<solidcraft_doc::BrowserGroup>>,
+}
+
+impl SceneSourceKey {
+    fn capture(s: &Session) -> Result<Self> {
+        if s.model.is_stale() {
+            return Err(crate::EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
+        }
+        let model_state = s.model.state();
+        let world = s.world_state()?;
+        Ok(Self {
+            session_uid: s.uid,
+            revision: s.revision,
+            doc_ptr: Arc::as_ptr(&s.doc) as usize,
+            doc_stamp: s.doc.browser_stamp(),
+            marker: s.doc.marker,
+            next_component_color_index: s.doc.next_component_color_index,
+            appearances: s.doc.appearances.clone(),
+            materials: s.doc.materials.clone(),
+            user_materials: s.doc.user_materials.clone(),
+            plugin_screens: s.doc.plugin_screens.clone(),
+            body_components: s.doc.body_components.clone(),
+            body_offsets: s.doc.body_offsets.clone(),
+            model_ptr: Arc::as_ptr(&model_state) as usize,
+            model_bodies: model_state.bodies.len(),
+            world_ptr: Arc::as_ptr(&world) as usize,
+            world_bodies: world.bodies.len(),
+            pending_moves: s.pending_moves.clone(),
+            pending_poses: s.pending_poses.clone(),
+            drag_moves: s.drag_moves().clone(),
+            active_component: s.active_component,
+            active_occurrence_path: s.active_occurrence_path.clone(),
+            active_sketch: s.active_sketch,
+            hidden_bodies: s.visibility.hidden_bodies.clone(),
+            hidden_occurrences: s.visibility.hidden_occurrences.clone(),
+            hidden_folders: s.visibility.hidden_folders.clone(),
+            browser_groups: (!s.visibility.hidden_folders.is_empty()).then(|| s.doc.browser_groups.clone()),
+        })
+    }
+}
+
+struct BaseSceneEntry {
+    key: SceneSourceKey,
+    scene: solidcraft_render::ProductScene,
+}
+
+fn base_scene_cache() -> &'static Mutex<VecDeque<BaseSceneEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<BaseSceneEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn cached_base_scene(s: &Session) -> Result<solidcraft_render::ProductScene> {
+    let key = SceneSourceKey::capture(s)?;
+    if let Ok(mut cache) = base_scene_cache().lock()
+        && let Some(pos) = cache.iter().position(|entry| entry.key == key)
+        && let Some(entry) = cache.remove(pos)
+    {
+        let scene = entry.scene.clone();
+        cache.push_back(entry);
+        #[cfg(test)]
+        capture_cache_counters().base_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(scene);
+    }
+    #[cfg(test)]
+    capture_cache_counters().base_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Normalize owned Vec/String capacities via Clone so a cold miss matches cached hits in admission byte accounting.
+    let scene = crate::product_scene::extract(s)?.clone();
+    if let Ok(mut cache) = base_scene_cache().lock() {
+        if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+            cache.remove(pos);
+        }
+        while cache.len() >= MAX_BASE_SCENE_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back(BaseSceneEntry { key, scene: scene.clone() });
+    }
+    Ok(scene)
+}
+
+#[derive(Clone, PartialEq)]
+struct ProgressiveSceneKey {
+    base: SceneSourceKey,
+    progressive: bool,
+    texture_filtering: bool,
+    saved_surfaces: Option<solidcraft_doc::render_surface::SurfaceBindings>,
+    saved_optics: Option<solidcraft_doc::render_optics::OpticalBindings>,
+    coats: solidcraft_doc::render_coat::CoatBindings,
+    saved_aging: solidcraft_doc::render_aging::SavedAgingStack,
+    stage: solidcraft_render::stage::Stage,
+    raytrace_json: Option<Value>,
+    render_ptr: usize,
+    texture_resources: solidcraft_doc::render_texture_resources::TextureResources,
+    screen_pictures: Vec<crate::render_screens::ScreenPicture>,
+}
+
+impl ProgressiveSceneKey {
+    fn matches_excluding_render(&self, other: &Self) -> bool {
+        self.base == other.base
+            && self.progressive == other.progressive
+            && self.texture_filtering == other.texture_filtering
+            && self.saved_surfaces == other.saved_surfaces
+            && self.saved_optics == other.saved_optics
+            && self.coats == other.coats
+            && self.saved_aging == other.saved_aging
+            && self.stage == other.stage
+            && self.raytrace_json == other.raytrace_json
+            && self.screen_pictures == other.screen_pictures
+            && (self.render_ptr == other.render_ptr || self.texture_resources == other.texture_resources)
+    }
+}
+
+struct ProgressiveCaptureEntry {
+    key: ProgressiveSceneKey,
+    pre_stage_bounds: solidcraft_geom::Aabb3,
+    scene: solidcraft_render::ProductScene,
+    aging: solidcraft_render::job::aging::AgingStack,
+    textures: Option<Arc<solidcraft_render::job::textures::RuntimeTextures>>,
+    texture_bytes: u64,
+    external_texture_stamps: Vec<(String, SystemTime, u64)>,
+}
+
+#[derive(Default)]
+struct ProgressiveCaptureCache {
+    entries: VecDeque<ProgressiveCaptureEntry>,
+    total_texture_bytes: u64,
+}
+
+impl ProgressiveCaptureCache {
+    fn get(&mut self, key: &ProgressiveSceneKey, external_stamps: &[(String, SystemTime, u64)]) -> Option<ProgressiveHit> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.key.matches_excluding_render(key) && entry.external_texture_stamps.as_slice() == external_stamps)?;
+        let entry = self.entries.remove(pos)?;
+        let hit = ProgressiveHit {
+            pre_stage_bounds: entry.pre_stage_bounds,
+            scene: entry.scene.clone(),
+            aging: entry.aging,
+            textures: entry.textures.clone(),
+        };
+        self.entries.push_back(entry);
+        Some(hit)
+    }
+
+    fn insert(&mut self, entry: ProgressiveCaptureEntry) {
+        if entry.texture_bytes > MAX_PROGRESSIVE_CACHE_TEXTURE_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|existing| existing.key.matches_excluding_render(&entry.key))
+            && let Some(removed) = self.entries.remove(pos)
+        {
+            self.total_texture_bytes = self.total_texture_bytes.saturating_sub(removed.texture_bytes);
+        }
+        while self.entries.len() >= MAX_PROGRESSIVE_CACHE_ENTRIES
+            || self.total_texture_bytes.saturating_add(entry.texture_bytes) > MAX_PROGRESSIVE_CACHE_TEXTURE_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_texture_bytes = self.total_texture_bytes.saturating_sub(evicted.texture_bytes);
+        }
+        self.total_texture_bytes = self.total_texture_bytes.saturating_add(entry.texture_bytes);
+        self.entries.push_back(entry);
+    }
+}
+
+struct ProgressiveHit {
+    pre_stage_bounds: solidcraft_geom::Aabb3,
+    scene: solidcraft_render::ProductScene,
+    aging: solidcraft_render::job::aging::AgingStack,
+    textures: Option<Arc<solidcraft_render::job::textures::RuntimeTextures>>,
+}
+
+fn progressive_capture_cache() -> &'static Mutex<ProgressiveCaptureCache> {
+    static CACHE: OnceLock<Mutex<ProgressiveCaptureCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ProgressiveCaptureCache::default()))
+}
+
+fn external_texture_paths(raytrace: Option<&Value>) -> Vec<String> {
+    let mut paths = Vec::new();
+    let Some(textures) = raytrace.and_then(|value| value.get("textures")).and_then(Value::as_array) else {
+        return paths;
+    };
+    for entry in textures {
+        for key in ["base_color_srgb", "normal_opengl", "roughness_linear", "metallic_linear"] {
+            if let Some(path) = entry.get(key).and_then(Value::as_str)
+                && !path.starts_with("embedded://")
+                && !path.starts_with("builtin://")
+            {
+                paths.push(path.to_string());
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn stamp_external_paths(paths: &[String]) -> Option<Vec<(String, SystemTime, u64)>> {
+    let mut stamps = Vec::with_capacity(paths.len());
+    for path in paths {
+        let (mtime, len) = solidcraft_io::vfs::stamp(path)?;
+        stamps.push((path.clone(), mtime, len));
+    }
+    Some(stamps)
+}
+
+struct HdrFileEntry {
+    path: String,
+    mtime: SystemTime,
+    len: u64,
+    bytes: u64,
+    source: solidcraft_render::lighting::HdrSource,
+}
+
+#[derive(Default)]
+struct HdrFileCache {
+    entries: VecDeque<HdrFileEntry>,
+    total_bytes: u64,
+}
+
+impl HdrFileCache {
+    fn get(&mut self, path: &str, mtime: SystemTime, len: u64) -> Option<solidcraft_render::lighting::HdrSource> {
+        let pos = self.entries.iter().position(|entry| entry.path == path && entry.mtime == mtime && entry.len == len)?;
+        let entry = self.entries.remove(pos)?;
+        let source = entry.source.clone();
+        self.entries.push_back(entry);
+        Some(source)
+    }
+
+    fn insert(&mut self, path: String, mtime: SystemTime, len: u64, source: solidcraft_render::lighting::HdrSource) {
+        let bytes = source.retained_encoded_bytes();
+        if bytes > MAX_HDR_FILE_CACHE_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|entry| entry.path == path)
+            && let Some(removed) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+        while self.entries.len() >= MAX_HDR_FILE_CACHE_ENTRIES || self.total_bytes.saturating_add(bytes) > MAX_HDR_FILE_CACHE_BYTES {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back(HdrFileEntry { path, mtime, len, bytes, source });
+    }
+}
+
+fn hdr_file_cache() -> &'static Mutex<HdrFileCache> {
+    static CACHE: OnceLock<Mutex<HdrFileCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HdrFileCache::default()))
+}
+
+fn hdr_file_cache_get(path: &str, mtime: SystemTime, len: u64) -> Option<solidcraft_render::lighting::HdrSource> {
+    let Ok(mut cache) = hdr_file_cache().lock() else {
+        return None;
+    };
+    cache.get(path, mtime, len)
+}
+
+fn hdr_file_cache_insert(path: String, mtime: SystemTime, len: u64, source: solidcraft_render::lighting::HdrSource) {
+    if let Ok(mut cache) = hdr_file_cache().lock() {
+        cache.insert(path, mtime, len, source);
+    }
+}
+
+fn capture_environment_cached(
+    source: &super::environment::Input,
+    resources: &solidcraft_doc::render_resources::HdrResources,
+    command: &str,
+) -> Result<solidcraft_render::lighting::environment::EnvironmentResource> {
+    if let super::environment::Input::Hdr { path, expected_sha256: None, rotation_rad, intensity, assume_linear_srgb } = source
+        && !path.is_empty()
+        && path.len() <= 4096
+        && !path.chars().any(char::is_control)
+        && let Some((mtime, len)) = solidcraft_io::vfs::stamp(path)
+    {
+        if let Some(cached) = hdr_file_cache_get(path, mtime, len) {
+            #[cfg(test)]
+            capture_cache_counters().hdr_file_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let env = solidcraft_render::lighting::environment::EnvironmentSource::from_hdr(cached, *rotation_rad, *intensity, *assume_linear_srgb)
+                .map_err(|e| bad(command, e.to_string()))?;
+            return Ok(Arc::new(env));
+        }
+        #[cfg(test)]
+        capture_cache_counters().hdr_file_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let captured = source.capture(resources, command)?;
+        if let Some(hdr) = captured.hdr_source() {
+            hdr_file_cache_insert(path.clone(), mtime, len, hdr.clone());
+        }
+        return Ok(captured);
+    }
+    source.capture(resources, command)
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -468,12 +821,31 @@ pub(crate) fn prepare_with_metadata(
             {
                 return Err(bad(command, "environment requires a bounded HDR input path"));
             }
-            let bytes =
-                solidcraft_io::vfs::read(&environment.path, solidcraft_render::lighting::MAX_HDR_BYTES).map_err(|e| bad(command, e.to_string()))?;
-            if environment.expected_sha256.is_some_and(|id| id != solidcraft_doc::render_resources::HdrId::of(&bytes)) {
-                return Err(bad(command, "HDR file changed since selection; inspect and select it again"));
+            if environment.expected_sha256.is_none()
+                && let Some((mtime, len)) = solidcraft_io::vfs::stamp(&environment.path)
+                && let Some(cached) = hdr_file_cache_get(&environment.path, mtime, len)
+            {
+                #[cfg(test)]
+                capture_cache_counters().hdr_file_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                cached
+            } else {
+                #[cfg(test)]
+                if environment.expected_sha256.is_none() {
+                    capture_cache_counters().hdr_file_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let bytes = solidcraft_io::vfs::read(&environment.path, solidcraft_render::lighting::MAX_HDR_BYTES)
+                    .map_err(|e| bad(command, e.to_string()))?;
+                if environment.expected_sha256.is_some_and(|id| id != solidcraft_doc::render_resources::HdrId::of(&bytes)) {
+                    return Err(bad(command, "HDR file changed since selection; inspect and select it again"));
+                }
+                let hdr = solidcraft_render::lighting::HdrSource::new(bytes).map_err(|e| bad(command, e.to_string()))?;
+                if environment.expected_sha256.is_none()
+                    && let Some((mtime, len)) = solidcraft_io::vfs::stamp(&environment.path)
+                {
+                    hdr_file_cache_insert(environment.path.clone(), mtime, len, hdr.clone());
+                }
+                hdr
             }
-            solidcraft_render::lighting::HdrSource::new(bytes).map_err(|e| bad(command, e.to_string()))?
         };
         Some(
             solidcraft_render::lighting::environment_input::EnvironmentInput::new(
@@ -487,7 +859,7 @@ pub(crate) fn prepare_with_metadata(
     } else {
         None
     };
-    let mut scene = crate::product_scene::extract(s)?;
+    let mut scene = cached_base_scene(s)?;
     if let Some(bindings) = saved_optics {
         let options = input.raytrace.as_mut().ok_or_else(|| bad(command, "saved CPU optics require a CPU raytrace request"))?;
         if !options.dielectrics.is_empty() {
@@ -607,7 +979,7 @@ pub(crate) fn prepare_with_metadata(
     } else {
         None
     };
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     if input.integrator == Integrator::Raytrace
         && environment.is_none()
         && settings.stage.is_empty()
@@ -623,8 +995,9 @@ pub(crate) fn prepare_with_metadata(
         })
         && scene.has_fully_metallic_surface()
     {
-        warnings
-            .push("Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections.");
+        warnings.push(
+            "Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections.".into(),
+        );
     }
     // Live plugin screens show their pictures in a ray-traced image; the raster executor takes no maps.
     let textures = if input.integrator == Integrator::Raytrace { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
@@ -649,6 +1022,20 @@ pub(crate) fn prepare_with_metadata(
     submission.select_image_mode(settings.mode).map_err(job_error)?;
     let request = submission.request();
     let mut admission = submission.admission();
+    if input.integrator == Integrator::Raytrace {
+        let defaults = RaytraceOptions::default();
+        let raytrace = request.raytrace.as_ref().unwrap_or(&defaults);
+        let (trace_w, trace_h) = if raytrace.supersampling == 2 {
+            solidcraft_render::job::supersampled_dimensions(request.width, request.height, raytrace.supersampling).map_err(job_error)?
+        } else {
+            (request.width, request.height)
+        };
+        let hdr_samples = environment_info.as_ref().map_or(0, |info| info.samples);
+        let work = budget.estimate_work(trace_w, trace_h, admission.triangle_count(), raytrace, hdr_samples).map_err(job_error)?;
+        if let Some(warning) = work.warning(budget) {
+            warnings.push(warning);
+        }
+    }
     let retained_lights = request.raytrace.as_ref().map_or(Ok(0), |o| o.retained_bytes()).map_err(job_error)?;
     let retained_environment =
         if environment_info.is_some() { std::mem::size_of::<solidcraft_render::lighting::environment_input::EnvironmentInfo>() as u64 } else { 0 };
@@ -751,7 +1138,6 @@ fn prepare_progressive(
     if input.setup.is_some() && input.settings.is_some() {
         return Err(bad(command, "choose either setup or settings"));
     }
-    let mut scene = crate::product_scene::extract(s)?;
     if !input.progressive
         && (!input.raytrace.dielectrics.is_empty()
             || !input.raytrace.clear_coats.is_empty()
@@ -768,45 +1154,97 @@ fn prepare_progressive(
             "runtime transmission, clear-coat, texture, lens, environment, lighting, tone-map, denoise and clamp_indirect controls require progressive rendering",
         ));
     }
-    if let Some(bindings) = saved_surfaces.filter(|bindings| !bindings.is_empty()) {
-        if !input.raytrace.textures.is_empty() {
-            return Err(bad(command, "saved surfaces cannot be combined with runtime texture overrides"));
-        }
-        input.raytrace.textures = super::surface_bindings::resolve(s, &scene, bindings, command)?;
+    let has_saved_surfaces = saved_surfaces.is_some_and(|bindings| !bindings.is_empty());
+    if has_saved_surfaces && !input.raytrace.textures.is_empty() {
+        return Err(bad(command, "saved surfaces cannot be combined with runtime texture overrides"));
     }
-    if let Some(bindings) = saved_optics.filter(|b| !b.is_empty()) {
-        if !input.raytrace.dielectrics.is_empty() || !input.raytrace.clear_coats.is_empty() {
-            return Err(bad(command, "saved optical bindings cannot be mixed with transient optical overrides"));
-        }
-        input.raytrace.dielectrics = super::optical_bindings::resolve(s, &scene, bindings, command)?;
+    let has_saved_optics = saved_optics.is_some_and(|b| !b.is_empty());
+    if has_saved_optics && (!input.raytrace.dielectrics.is_empty() || !input.raytrace.clear_coats.is_empty()) {
+        return Err(bad(command, "saved optical bindings cannot be mixed with transient optical overrides"));
     }
     if !coats.is_empty() && !input.raytrace.clear_coats.is_empty() {
         return Err(bad(command, "stable clear coats cannot combine with runtime clear-coat overrides"));
     }
-    super::transmission::apply(&mut scene, &input.raytrace.dielectrics, command)?;
-    super::coat_bindings::apply(s, &mut scene, &coats, None, command)?;
-    super::clear_coat::apply(&mut scene, &input.raytrace.clear_coats, command)?;
-    let settings = if let Some(name) = &input.setup {
-        s.doc.render.setups.get(name).cloned().ok_or_else(|| bad(command, "no saved render setup with that name"))?
+    let (mut settings, needs_camera_fit) = if let Some(name) = &input.setup {
+        (s.doc.render.setups.get(name).cloned().ok_or_else(|| bad(command, "no saved render setup with that name"))?, false)
     } else if let Some(settings) = &input.settings {
-        settings.clone()
+        (settings.clone(), false)
     } else {
         let mut settings = RenderSetup::default();
-        if let Some(camera) = s.camera {
+        let needs_fit = if let Some(camera) = s.camera {
             settings.camera = camera;
+            false
         } else {
+            true
+        };
+        (settings, needs_fit)
+    };
+    let scene_source_key = SceneSourceKey::capture(s)?;
+    let raytrace_json = params.get("raytrace").cloned();
+    let external_paths = external_texture_paths(raytrace_json.as_ref());
+    let external_stamps = stamp_external_paths(&external_paths);
+    let progressive_key = ProgressiveSceneKey {
+        base: scene_source_key,
+        progressive: input.progressive,
+        texture_filtering: input.texture_filtering,
+        saved_surfaces: has_saved_surfaces.then(|| saved_surfaces.cloned()).flatten(),
+        saved_optics: has_saved_optics.then(|| saved_optics.cloned()).flatten(),
+        coats: coats.clone(),
+        saved_aging: input.aging.clone(),
+        stage: settings.stage.clone(),
+        raytrace_json,
+        render_ptr: Arc::as_ptr(&s.doc.render) as usize,
+        texture_resources: s.doc.render.texture_resources.clone(),
+        screen_pictures: if input.progressive { s.screen_pictures.as_ref().clone() } else { Vec::new() },
+    };
+    let cached_hit = if let Some(stamps) = external_stamps.as_deref()
+        && let Ok(mut cache) = progressive_capture_cache().lock()
+    {
+        cache.get(&progressive_key, stamps)
+    } else {
+        None
+    };
+    let (mut scene, cached_textures, aging) = if let Some(hit) = cached_hit {
+        #[cfg(test)]
+        capture_cache_counters().progressive_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if needs_camera_fit {
+            settings.camera.fit(&solidcraft_render::view_bounds(&hit.pre_stage_bounds));
+        }
+        settings.validate_for_gpu().map_err(|e| bad(command, e.to_string()))?;
+        if settings.environment_rotation != 0.0 || settings.environment_intensity != 1.0 {
+            return Err(bad(command, "environment controls are not supported by the installed image executors"));
+        }
+        if !input.progressive && (input.samples.is_some() || input.max_depth.is_some() || input.seed.is_some() || settings.exposure_ev != 0.0) {
+            return Err(bad(command, "sampling and exposure controls require progressive rendering"));
+        }
+        (hit.scene, Some(hit.textures), hit.aging)
+    } else {
+        #[cfg(test)]
+        capture_cache_counters().progressive_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut scene = cached_base_scene(s)?;
+        if let Some(bindings) = saved_surfaces.filter(|bindings| !bindings.is_empty()) {
+            input.raytrace.textures = super::surface_bindings::resolve(s, &scene, bindings, command)?;
+        }
+        if let Some(bindings) = saved_optics.filter(|b| !b.is_empty()) {
+            input.raytrace.dielectrics = super::optical_bindings::resolve(s, &scene, bindings, command)?;
+        }
+        super::transmission::apply(&mut scene, &input.raytrace.dielectrics, command)?;
+        super::coat_bindings::apply(s, &mut scene, &coats, None, command)?;
+        super::clear_coat::apply(&mut scene, &input.raytrace.clear_coats, command)?;
+        if needs_camera_fit {
             settings.camera.fit(&solidcraft_render::view_bounds(&scene.bounds));
         }
-        settings
+        settings.validate_for_gpu().map_err(|e| bad(command, e.to_string()))?;
+        if settings.environment_rotation != 0.0 || settings.environment_intensity != 1.0 {
+            return Err(bad(command, "environment controls are not supported by the installed image executors"));
+        }
+        if !input.progressive && (input.samples.is_some() || input.max_depth.is_some() || input.seed.is_some() || settings.exposure_ev != 0.0) {
+            return Err(bad(command, "sampling and exposure controls require progressive rendering"));
+        }
+        super::staging::apply(&mut scene, &settings, command)?;
+        let aging = super::effects::resolve_aging(s, &scene, &input.aging, command)?;
+        (scene, None, aging)
     };
-    settings.validate_for_gpu().map_err(|e| bad(command, e.to_string()))?;
-    if settings.environment_rotation != 0.0 || settings.environment_intensity != 1.0 {
-        return Err(bad(command, "environment controls are not supported by the installed image executors"));
-    }
-    if !input.progressive && (input.samples.is_some() || input.max_depth.is_some() || input.seed.is_some() || settings.exposure_ev != 0.0) {
-        return Err(bad(command, "sampling and exposure controls require progressive rendering"));
-    }
-    super::staging::apply(&mut scene, &settings, command)?;
     let mut options = solidcraft_render::job::JobOptions::default();
     if let Some(samples) = input.samples {
         options.samples = samples;
@@ -829,7 +1267,7 @@ fn prepare_progressive(
     options.finishing = input.finishing;
     options.backdrop = input.backdrop;
     options.linear_exr = input.linear_exr;
-    options.aging = super::effects::resolve_aging(s, &scene, &input.aging, command)?;
+    options.aging = aging;
     options.nested_media = input.nested_media;
     options.texture_filtering = input.texture_filtering;
     options.metal_energy_compensation = input.metal_energy_compensation;
@@ -860,7 +1298,7 @@ fn prepare_progressive(
             .map_err(|e| bad(command, e.to_string()))?,
         ))
     } else {
-        input.environment.as_ref().map(|source| source.capture(&s.doc.render.resources, command)).transpose()?
+        input.environment.as_ref().map(|source| capture_environment_cached(source, &s.doc.render.resources, command)).transpose()?
     };
     let mut features = scene.required_features();
     if environment.is_some() {
@@ -906,15 +1344,37 @@ fn prepare_progressive(
     if !host.is_available() {
         return Err(bad(command, "image host is unavailable"));
     }
-    let textures = super::textures::capture_with_resources_and_filtering(
-        &scene,
-        &input.raytrace.textures,
-        Some(&s.doc.render.texture_resources),
-        command,
-        input.texture_filtering,
-    )?;
-    // Live plugin screens show their pictures in a progressive (path traced) image.
-    let textures = if input.progressive { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
+    let textures = if let Some(cached) = cached_textures {
+        cached
+    } else {
+        let pre_stage_bounds = scene.bounds;
+        let textures = super::textures::capture_with_resources_and_filtering(
+            &scene,
+            &input.raytrace.textures,
+            Some(&s.doc.render.texture_resources),
+            command,
+            input.texture_filtering,
+        )?;
+        // Live plugin screens show their pictures in a progressive (path traced) image.
+        let textures = if input.progressive { crate::render_screens::apply(s, &mut scene, textures, command)? } else { textures };
+        // Normalize capacities after scene mutations (staging, screens) so misses match cached hits byte-for-byte.
+        scene = scene.clone();
+        if let Some(stamps) = external_stamps
+            && let Ok(mut cache) = progressive_capture_cache().lock()
+        {
+            let texture_bytes = textures.as_ref().and_then(|maps| maps.captured_bytes().ok()).unwrap_or(0);
+            cache.insert(ProgressiveCaptureEntry {
+                key: progressive_key,
+                pre_stage_bounds,
+                scene: scene.clone(),
+                aging: options.aging,
+                textures: textures.clone(),
+                texture_bytes,
+                external_texture_stamps: stamps,
+            });
+        }
+        textures
+    };
     let request = ImageRequest {
         studio_weights: validate_studio_weights(input.studio_weights, command)?,
         integrator: Default::default(),
@@ -1289,4 +1749,297 @@ fn validate_studio_weights(weights: Option<[f64; 3]>, command: &str) -> Result<O
 /// (`schema::render_start`) calls it, so it accepts what these readers accept.
 pub(crate) fn read_request(params: Value, progressive: bool) -> serde_json::Result<()> {
     if progressive { serde_json::from_value::<ProgressiveStart>(params).map(drop) } else { serde_json::from_value::<Start>(params).map(drop) }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod capture_cache_tests {
+    use super::*;
+    use solidcraft_render::job::{Admission, CancelToken, CpuHost, ImageExecutor, ImageHost, ImageWork};
+
+    #[derive(Clone)]
+    struct Observation {
+        textures_ptr: Option<usize>,
+        textures_digest: Option<[u8; 32]>,
+        hdr_ptr: Option<usize>,
+        env_sha: Option<String>,
+        body_colors: Vec<[u8; 3]>,
+        mesh_ptrs: Vec<usize>,
+        filtering: bool,
+        has_transmission: bool,
+    }
+
+    #[derive(Default)]
+    struct RecordingGpu {
+        last: Mutex<Option<Observation>>,
+    }
+
+    impl ImageExecutor for RecordingGpu {
+        fn descriptor(&self) -> solidcraft_render::job::Result<solidcraft_render::ExecutorDescriptor> {
+            let mut descriptor = CpuHost::cooperative().descriptor()?;
+            descriptor.id = solidcraft_render::ExecutorId::new("gpu-path").unwrap();
+            for feature in [
+                solidcraft_render::RenderFeature::Progressive,
+                solidcraft_render::RenderFeature::Hdri,
+                solidcraft_render::RenderFeature::Pbr,
+                solidcraft_render::RenderFeature::Refraction,
+            ] {
+                if !descriptor.profiles[0].features.contains(&feature) {
+                    descriptor.profiles[0].features.push(feature);
+                }
+            }
+            Ok(descriptor)
+        }
+
+        fn admit(
+            &self,
+            scene: &solidcraft_render::ProductScene,
+            request: &ImageRequest,
+            options: solidcraft_render::job::JobOptions,
+        ) -> solidcraft_render::job::Result<Admission> {
+            let obs = Observation {
+                textures_ptr: request.textures.as_ref().map(|t| Arc::as_ptr(t) as usize),
+                textures_digest: request.textures.as_ref().map(|t| t.content_digest()),
+                hdr_ptr: request.environment.as_ref().and_then(|e| e.hdr_source()).map(|h| h.encoded_bytes().as_ptr() as usize),
+                env_sha: request.environment.as_ref().map(|e| e.info().source_sha256.clone()),
+                body_colors: scene.meshes.iter().map(|m| m.color).collect(),
+                mesh_ptrs: scene.meshes.iter().map(|m| Arc::as_ptr(&m.mesh) as usize).collect(),
+                filtering: options.texture_filtering,
+                has_transmission: scene.has_transmission(),
+            };
+            *self.last.lock().unwrap() = Some(obs);
+            solidcraft_render::job::admit(scene, &ImageRequest { environment: None, textures: None, ..request.clone() })
+        }
+
+        fn begin(
+            &self,
+            _: solidcraft_render::ProductScene,
+            _: ImageRequest,
+            _: solidcraft_render::job::JobOptions,
+            _: CancelToken,
+        ) -> solidcraft_render::job::Result<Box<dyn ImageWork>> {
+            Err(JobError::new(ErrorCode::Internal, "recording executor only tests preflight capture"))
+        }
+    }
+
+    fn encode_rgb_png(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, w, h);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(rgb).unwrap();
+        }
+        out
+    }
+
+    fn make_hdr(w: u32, h: u32, pixel: [u8; 4]) -> Vec<u8> {
+        let mut bytes =
+            format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y {h} +X {w}\n").into_bytes();
+        for _ in 0..(w * h) {
+            bytes.extend_from_slice(&pixel);
+        }
+        bytes
+    }
+
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn camera_only_restart_hits_capture_cache_and_mutations_invalidate_cleanly() {
+        let recorder = Arc::new(RecordingGpu::default());
+        let host = ImageHost::with_executor(recorder.clone()).unwrap();
+        let mut s = Session::default();
+        s.register_render_job_host(host).unwrap();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Part"})).unwrap();
+
+        let nonce = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tex_path = TempFile(std::env::temp_dir().join(format!("solidcraft-cache-tex-{}-{nonce}.png", std::process::id())));
+        let hdr_path = TempFile(std::env::temp_dir().join(format!("solidcraft-cache-hdr-{}-{nonce}.hdr", std::process::id())));
+        std::fs::write(&tex_path.0, encode_rgb_png(1, 1, &[200, 50, 25])).unwrap();
+        std::fs::write(&hdr_path.0, make_hdr(4, 2, [128, 64, 32, 130])).unwrap();
+
+        let tex_str = tex_path.0.to_string_lossy().into_owned();
+        let hdr_str = hdr_path.0.to_string_lossy().into_owned();
+
+        let make_req = |yaw: f64, exposure: f64, filtering: bool, dielectrics: Value| {
+            json!({
+                "progressive": true,
+                "texture_filtering": filtering,
+                "settings": {
+                    "width": 16,
+                    "height": 16,
+                    "exposure_ev": exposure,
+                    "camera": solidcraft_viewport::Camera { yaw, pitch: 0.4, distance: 40.0, ..Default::default() }
+                },
+                "environment": {
+                    "kind": "hdr",
+                    "path": hdr_str,
+                    "rotation_rad": yaw,
+                    "intensity": 1.0 + exposure.abs()
+                },
+                "raytrace": {
+                    "dielectrics": dielectrics,
+                    "textures": [{
+                        "body_index": 0,
+                        "body_name": "Part",
+                        "frame": { "origin": [0, 0, 0], "u": [10, 0, 0], "v": [0, 10, 0] },
+                        "base_color_srgb": tex_str
+                    }]
+                }
+            })
+        };
+
+        // 1. Cold capture
+        s.scratch().execute("render.preflight", &make_req(0.2, 0.0, false, json!([]))).unwrap();
+        let first = recorder.last.lock().unwrap().clone().unwrap();
+        assert!(first.textures_ptr.is_some());
+        assert!(first.hdr_ptr.is_some());
+        assert!(!first.has_transmission);
+
+        // 2. Camera + exposure + HDR rotation/intensity restart hits ProgressiveCaptureCache & HdrFileCache
+        let hits_before = capture_cache_counters().progressive_hits.load(std::sync::atomic::Ordering::Relaxed);
+        let hdr_hits_before = capture_cache_counters().hdr_file_hits.load(std::sync::atomic::Ordering::Relaxed);
+        s.scratch().execute("render.preflight", &make_req(1.1, 1.5, false, json!([]))).unwrap();
+        let second = recorder.last.lock().unwrap().clone().unwrap();
+        assert_eq!(second.textures_ptr, first.textures_ptr, "RuntimeTextures Arc reused on camera-only restart");
+        assert_eq!(second.hdr_ptr, first.hdr_ptr, "HdrSource bytes reused on camera/rotation restart");
+        assert_eq!(second.env_sha, first.env_sha);
+        assert_eq!(second.mesh_ptrs, first.mesh_ptrs);
+        assert!(capture_cache_counters().progressive_hits.load(std::sync::atomic::Ordering::Relaxed) > hits_before);
+        assert!(capture_cache_counters().hdr_file_hits.load(std::sync::atomic::Ordering::Relaxed) > hdr_hits_before);
+
+        // 3. Changing texture_filtering invalidates cleanly
+        s.scratch().execute("render.preflight", &make_req(1.1, 1.5, true, json!([]))).unwrap();
+        let filtered = recorder.last.lock().unwrap().clone().unwrap();
+        assert_ne!(filtered.textures_ptr, first.textures_ptr);
+        assert_ne!(filtered.textures_digest, first.textures_digest);
+        assert!(filtered.filtering);
+
+        // 4. Overwriting external PNG file on disk (different length) invalidates texture capture
+        std::fs::write(&tex_path.0, encode_rgb_png(2, 2, &[10, 200, 30].repeat(4))).unwrap();
+        s.scratch().execute("render.preflight", &make_req(1.1, 1.5, false, json!([]))).unwrap();
+        let updated_tex = recorder.last.lock().unwrap().clone().unwrap();
+        assert_ne!(updated_tex.textures_ptr, first.textures_ptr);
+        assert_ne!(updated_tex.textures_digest, first.textures_digest);
+
+        // 5. Overwriting external HDR file on disk (different length) invalidates HDR cache
+        std::fs::write(&hdr_path.0, make_hdr(8, 4, [64, 128, 200, 130])).unwrap();
+        s.scratch().execute("render.preflight", &make_req(1.1, 1.5, false, json!([]))).unwrap();
+        let updated_hdr = recorder.last.lock().unwrap().clone().unwrap();
+        assert_ne!(updated_hdr.hdr_ptr, first.hdr_ptr);
+        assert_ne!(updated_hdr.env_sha, first.env_sha);
+        assert_eq!(updated_hdr.textures_ptr, updated_tex.textures_ptr, "HDR change does not invalidate texture capture");
+
+        // 6. Scene appearance mutation invalidates BaseSceneCache & ProgressiveCaptureCache
+        s.execute("appearance.assign", &json!({"bodies":["Part"],"color":"#0c2238"})).unwrap();
+        s.scratch().execute("render.preflight", &make_req(1.1, 1.5, false, json!([]))).unwrap();
+        let recolored = recorder.last.lock().unwrap().clone().unwrap();
+        assert_ne!(recolored.textures_ptr, updated_tex.textures_ptr);
+        assert_eq!(recolored.body_colors, vec![[12, 34, 56]]);
+
+        // 7. Direct visibility mutation invalidates cleanly
+        s.visibility.hidden_bodies.push("Part".into());
+        let hidden_req = json!({
+            "progressive": true,
+            "settings": { "width": 16, "height": 16 }
+        });
+        s.scratch().execute("render.preflight", &hidden_req).unwrap();
+        let hidden = recorder.last.lock().unwrap().clone().unwrap();
+        assert!(hidden.mesh_ptrs.is_empty());
+
+        // 8. Geometry mutation (adding a second body) invalidates cleanly
+        s.visibility.hidden_bodies.clear();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":4,"corner":[20,0,0],"body_name":"Extra"})).unwrap();
+        s.scratch().execute("render.preflight", &make_req(1.1, 1.5, false, json!([]))).unwrap();
+        let grown = recorder.last.lock().unwrap().clone().unwrap();
+        assert_eq!(grown.mesh_ptrs.len(), 2);
+
+        // 9. Dielectric override change invalidates cleanly
+        s.scratch()
+            .execute(
+                "render.preflight",
+                &json!({
+                    "progressive": true,
+                    "settings": { "width": 16, "height": 16 },
+                    "raytrace": {
+                        "dielectrics": [{
+                            "body_index": 1,
+                            "body_name": "Extra",
+                            "ior": 1.5,
+                            "absorption_per_mm": [0.0, 0.0, 0.0],
+                            "boundary": "closed_box",
+                            "thickness_mm": 0.0
+                        }]
+                    }
+                }),
+            )
+            .unwrap();
+        let dielectric = recorder.last.lock().unwrap().clone().unwrap();
+        assert!(dielectric.has_transmission);
+    }
+
+    #[test]
+    fn capture_caches_enforce_bounded_capacity() {
+        let mut hdr_cache = HdrFileCache::default();
+        let now = SystemTime::now();
+        for idx in 0..8usize {
+            let hdr = solidcraft_render::lighting::HdrSource::new(make_hdr(4, 2, [idx as u8, 64, 32, 130])).unwrap();
+            hdr_cache.insert(format!("env-{idx}.hdr"), now, 100 + idx as u64, hdr);
+        }
+        assert_eq!(hdr_cache.entries.len(), MAX_HDR_FILE_CACHE_ENTRIES);
+        assert!(hdr_cache.get("env-0.hdr", now, 100).is_none());
+        assert!(hdr_cache.get("env-7.hdr", now, 107).is_some());
+
+        let mut base_cache = VecDeque::new();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":2,"width":2,"height":2})).unwrap();
+        let scene = crate::product_scene::extract(&s).unwrap();
+        let base_key = SceneSourceKey::capture(&s).unwrap();
+        for idx in 0..8u64 {
+            let mut key = base_key.clone();
+            key.revision = idx;
+            while base_cache.len() >= MAX_BASE_SCENE_CACHE_ENTRIES {
+                base_cache.pop_front();
+            }
+            base_cache.push_back(BaseSceneEntry { key, scene: scene.clone() });
+        }
+        assert_eq!(base_cache.len(), MAX_BASE_SCENE_CACHE_ENTRIES);
+
+        let mut prog_cache = ProgressiveCaptureCache::default();
+        for idx in 0..8u64 {
+            let mut key = base_key.clone();
+            key.revision = idx;
+            let pkey = ProgressiveSceneKey {
+                base: key,
+                progressive: true,
+                texture_filtering: false,
+                saved_surfaces: None,
+                saved_optics: None,
+                coats: Default::default(),
+                saved_aging: Default::default(),
+                stage: Default::default(),
+                raytrace_json: None,
+                render_ptr: idx as usize,
+                texture_resources: Default::default(),
+                screen_pictures: Vec::new(),
+            };
+            prog_cache.insert(ProgressiveCaptureEntry {
+                key: pkey,
+                pre_stage_bounds: scene.bounds,
+                scene: scene.clone(),
+                aging: Default::default(),
+                textures: None,
+                texture_bytes: 1024,
+                external_texture_stamps: Vec::new(),
+            });
+        }
+        assert_eq!(prog_cache.entries.len(), MAX_PROGRESSIVE_CACHE_ENTRIES);
+        assert_eq!(prog_cache.total_texture_bytes, MAX_PROGRESSIVE_CACHE_ENTRIES as u64 * 1024);
+    }
 }

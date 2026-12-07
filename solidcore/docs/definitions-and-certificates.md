@@ -393,11 +393,27 @@ it by sampling the definition instead, and nothing they build is refused for wan
   its definition on a 33 × 33 grid was at most half the bound so stored.
 - **A Coons corner patch** (`face_sided_patch`): the seam check's readings at its stations stand
   for the proved lower bounds, and a candidate the readings take is not proved too.
+- **A variable round's skin between its stations** (`fillet_intersector.rs`, `skin_splits`, #15256):
+  a span its nine samples against the section's envelope pass is kept on them; the Bernstein bound
+  of the span against the interpolated ball family (`skin_bound::span_bound`, §7.6) is not proved.
+  Spans the samples fail are split as before.
 - **An offset sheet** keeps the bound its construction proved (`certified_offset`), not proved
   again on the sheet (`sheet_bound`).
-- **Reading a record:** a stated bound is taken as it is (`ProceduralBlend::recertify`,
-  `ExactRound::recertify`, an offset sheet's), and no proof is remembered
+- **A UV trim's raise of its edge's tolerance** (`trim_raise_distance`,
+  `sampled_trim_raise_distance`): the trim's distance from the edge curve is sampled instead of
+  enclosed (`sampled_trim_gap`: the ends of 32 even pieces of the edge's interval and of four
+  pieces of each knot span of the trim and of a B-spline edge curve, each projected onto the
+  curve by Newton steps), and the tolerance left covers twice the largest distance seen; a
+  lowering below the drop's raise also needs twice the sampled distance of the edge's other
+  trims, and of the curve to its untrimmed faces, within it. A trim whose samples fail is proved
+  as with the setting on.
+- **Reading a record:** a stated bound is taken as it is (`ProceduralBlend::recertify`, an exact
+  round's in `definition_surface`, an offset sheet's), and no proof is remembered
   (`Kernel::recertify_memo` holds only proofs).
+- **An exact round is proved where it is built, as with the setting on** (`ExactRound::recertify`):
+  it keeps its definition only where its net is on the class's surface, an identity on the
+  net's control points that costs little. Taken unproved, a net off that surface was kept with
+  a bound of 0 and no mark, and the first reader that certifies refused the body (T-4533).
 
 A marked blend is never refused, whatever the reader's setting: its bound is taken as stated until
 something asks for the proof (`ProceduralBlend::prove`): within its stated bound, else within

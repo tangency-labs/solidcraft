@@ -36,8 +36,8 @@ fn profile_refill_of_sided_twins_follows_a_change_of_the_regions() {
     h.app.run("sketch.line", json!({"points": [[0, 1.75], [0, 22.5]]})).unwrap();
     h.app.run("sketch.constraint.fix", json!({"entity": "l1", "fixed": true})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
-    let picks = [(-1.26, 19.7), (1.26, 19.7), (-0.5, 16.5), (0.5, 16.5)].map(|(x, y)| solidcore_record::Vec2::new(x, y));
-    let at = |h: &Harness, points: &[solidcore_record::Vec2]| {
+    let picks = [(-1.26, 19.7), (1.26, 19.7), (-0.5, 16.5), (0.5, 16.5)].map(|(x, y)| cad_values::Vec2::new(x, y));
+    let at = |h: &Harness, points: &[cad_values::Vec2]| {
         let state = h.app.session.world_state().unwrap();
         let ss = state.sketch(sketch).unwrap();
         let mut found: Vec<usize> = points.iter().map(|q| solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, *q).unwrap()).collect();
@@ -82,7 +82,7 @@ fn profile_refill_of_a_curve_pick_follows_its_sides_when_a_change_makes_a_twin()
     assert!(matches!(&profiles, ProfileSel::Curves { sides, .. } if !sides.is_empty()), "{profiles:?}");
     let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sketch).unwrap();
-    let here = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, solidcore_record::Vec2::new(5.0, 0.0)).unwrap();
+    let here = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(5.0, 0.0)).unwrap();
     assert_eq!(profile_indices(ss, &profiles), vec![here]);
 }
 
@@ -95,7 +95,7 @@ fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
         assert_eq!(ss.profiles.len(), 2);
         // Distinct saved places can name the same region after a divider disappears: two places
         // in the square at x 4..6, two in the square at x 0..2, alternating.
-        let points: Vec<_> = [(5.0, 1.0), (1.01, 1.0), (5.02, 1.0), (1.03, 1.0)].map(|(x, y)| solidcore_record::Vec2::new(x, y)).to_vec();
+        let points: Vec<_> = [(5.0, 1.0), (1.01, 1.0), (5.02, 1.0), (1.03, 1.0)].map(|(x, y)| cad_values::Vec2::new(x, y)).to_vec();
         let order: Vec<usize> = points.iter().map(|q| solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, *q).unwrap()).collect();
         let (right, left) = (order[0], order[1]);
         assert_ne!(right, left);
@@ -227,12 +227,12 @@ fn measure_input_fits_external_sketch_geometry() {
     assert_eq!(
         d.candidate(
             &h.app.session,
-            &Hit::SketchCurve { sketch: 17, id: "line1".into(), straight: true, point: solidcore_record::Vec3::ZERO, ink_frame: None }
+            &Hit::SketchCurve { sketch: 17, id: "line1".into(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None }
         ),
         Some(curve.clone())
     );
     assert_eq!(
-        d.candidate(&h.app.session, &Hit::SketchPoint { sketch: 17, id: "p1".into(), at: solidcore_record::Vec2::new(0.0, 0.0) }),
+        d.candidate(&h.app.session, &Hit::SketchPoint { sketch: 17, id: "p1".into(), at: cad_values::Vec2::new(0.0, 0.0) }),
         Some(point.clone())
     );
     d.take_box(&h.app.session, vec![curve.clone(), point.clone()], false);
@@ -653,7 +653,7 @@ fn representative(h: &Harness, command: &str) -> Dialog {
             vec![Sel::Plane { name: if index == 1 { "XZ" } else { "XY" }.into() }]
         } else if input.accept & crate::selection::SKETCH_LINES != 0 {
             vec![Sel::ExternalSketchCurve { sketch: crate::open_meshing::session_world(s).sketches.last().unwrap().feature, id: path.clone() }]
-        } else if input.accept & CURVES != 0 || command == "sheet.fold" && index == 0 {
+        } else if input.accept & CURVES != 0 || matches!(command, "sheet.fold" | "sheet.jog") && index == 0 {
             vec![Sel::SketchCurve { id: path.clone(), sketch: None }]
         } else if input.accept & AXES != 0 {
             // The Revolve fixture's profile is in XY; its preview needs an axis in that plane.
@@ -721,6 +721,138 @@ fn check_form(command: &str, labels: &[&str]) {
 }
 
 /// [`check_form`] on the representative dialog after `set` changed it; the `absent` rows are not drawn.
+/// Draw the dialog's form three times, as the card does, with its header and footer.
+fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
+    let spec = solidcraft_engine::find_command(command).unwrap();
+    for _ in 0..3 {
+        scenario::clear_handles();
+        let mut out = h.ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
+            |ui| {
+                ui.set_width(264.0);
+                ui_kit::scope(ui, |ui| {
+                    ui_kit::header(ui, spec.icon, tr(spec.label), || {});
+                    rows(&mut h.app, &h.ctx, d, ui);
+                    ui_kit::footer(ui, "OK", "Cancel", true, ui_kit::Footer::default());
+                });
+            },
+        );
+        out.textures_delta.clear();
+        h.output = out.platform_output;
+    }
+}
+
+/// A pick box a control shows opens right under that control (Extrude's To Object under its
+/// Extent Type), not in the pick list at the top of the form.
+#[test]
+fn pick_boxes_open_under_the_control_that_shows_them() {
+    use crate::dialogs_surface::Surf;
+    type Set = fn(&mut Dialog);
+    let to_object: Set = |d| set_to_object(&mut d.inputs, &mut d.active, true);
+    // A Join shows Target Bodies under Operation, in every window with one.
+    let join: Set = |d| {
+        if let Kind::Revolve { operation, .. } | Kind::Pipe { operation, .. } = &mut d.kind {
+            *operation = 1;
+        }
+        d.op_auto.manual = true;
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
+    };
+    let cases: [(&str, &str, &str, Set); 16] = [
+        ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
+        ("solid.extrude", "dialog:row:ui.extrude_extent_type_2", TO_OBJECT2, |d| {
+            if let Kind::Extrude { direction, .. } = &mut d.kind {
+                *direction = TWO_SIDES;
+            }
+            set_object(&mut d.inputs, &mut d.active, TO_OBJECT2, true);
+        }),
+        ("solid.extrude", "dialog:row:Start", FROM_OBJECT, |d| set_object(&mut d.inputs, &mut d.active, FROM_OBJECT, true)),
+        ("solid.extrude", "dialog:row:Operation", super::targets::TARGETS, |d| {
+            if let Kind::Extrude { operation, auto_op, .. } = &mut d.kind {
+                (*operation, *auto_op) = (1, false);
+            }
+        }),
+        ("solid.hole", "dialog:row:Extents", TO_OBJECT, to_object),
+        ("solid.revolve", "dialog:row:Type", TO_OBJECT, to_object),
+        ("solid.revolve", "dialog:row:Operation", super::targets::TARGETS, join),
+        ("solid.pipe", "dialog:row:Operation", super::targets::TARGETS, join),
+        ("surface.extend", "dialog:row:Extent Type", TO_OBJECT, |d| {
+            if let Kind::Surface(Surf::Extend { to_object, .. }) = &mut d.kind {
+                *to_object = true;
+            }
+        }),
+        ("surface.extrude", "dialog:row:Extent Type", TO_OBJECT, |d| {
+            if let Kind::Surface(Surf::Extrude { to_object, .. }) = &mut d.kind {
+                *to_object = true;
+            }
+        }),
+        ("construct.plane.at_angle", "dialog:plane_axis_relation", "Pivot", |d| {
+            if let Kind::AnglePlane { direction_only, through_axis, .. } = &mut d.kind {
+                (*direction_only, *through_axis) = (true, false);
+            }
+        }),
+        ("solid.combine", "dialog:row:ui.combine_offset_which", COMBINE_OFFSET_FACES, |d| {
+            if let Kind::Combine { operation, picked_faces, .. } = &mut d.kind {
+                (*operation, *picked_faces) = (2, true);
+            }
+        }),
+        ("solid.thread", "dialog:row:Extent", "Up to", |d| {
+            if let Kind::Thread { options, .. } = &mut d.kind {
+                options.extent = 2;
+            }
+        }),
+        ("solid.thread", "dialog:row:Offset", "Start side (optional)", |d| {
+            if let Kind::Thread { options, .. } = &mut d.kind {
+                options.extent = 2;
+            }
+        }),
+        ("solid.cell_grid", "dialog:row:Shape", "ui.cell_grid.cell_sketch", |d| {
+            if let Kind::CellGrid(c) = &mut d.kind {
+                c.shape = 5;
+            }
+        }),
+        ("solid.pattern.rectangular", "dialog:row:ui.pattern_distance_type", "ui.pattern_reference_1", |d| set_pattern_reference(d, 0, true)),
+    ];
+    for (command, control, pick, set) in cases {
+        let mut h = fixture();
+        let mut d = representative(&h, command);
+        set(&mut d);
+        draw_form(&mut h, &mut d, command);
+        assert_eq!(scenario::count_of("dialog:unplaced_picks"), Some(0.0), "{command}: a pick box no control drew");
+        let control_rect = scenario::rect_of(control).unwrap_or_else(|| panic!("{command}: {control} not drawn"));
+        let row = scenario::rect_of(&format!("dialog:row:{pick}")).unwrap_or_else(|| panic!("{command}: {pick} not drawn"));
+        let gap = row.top() - control_rect.bottom();
+        assert!(gap >= -0.5 && gap < Tokens::get().control_height, "{command}: {pick} {row:?} right under {control} {control_rect:?}");
+    }
+    // Joint Origin's Mode chooses all its picks: it stands above them.
+    let mut h = fixture();
+    let mut d = representative(&h, "joint.origin");
+    draw_form(&mut h, &mut d, "joint.origin");
+    let mode = scenario::rect_of(&format!("dialog:row:{}", tr!("joint_origin.mode"))).unwrap();
+    let first = scenario::rect_of(&format!("dialog:row:{}", d.inputs[0].label)).unwrap();
+    assert!(mode.bottom() <= first.top() + 0.5, "Mode {mode:?} above {first:?}");
+}
+
+/// A pick box that no longer shows (Cell Grid's cell sketch once the shape is not Sketch) stops
+/// being the active pick, so the next click in the view goes to a box the user can see.
+#[test]
+fn a_pick_box_that_stops_showing_hands_the_next_pick_on() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.cell_grid");
+    let cell = d.inputs.iter().position(|input| input.label == "ui.cell_grid.cell_sketch").unwrap();
+    if let Kind::CellGrid(c) = &mut d.kind {
+        c.shape = 5;
+    }
+    d.active = cell;
+    draw_form(&mut h, &mut d, "solid.cell_grid");
+    assert_eq!(d.active, cell, "the cell sketch shows with the Sketch shape and keeps the next pick");
+    if let Kind::CellGrid(c) = &mut d.kind {
+        c.shape = 0;
+    }
+    draw_form(&mut h, &mut d, "solid.cell_grid");
+    assert_ne!(d.active, cell, "a hidden cell sketch box takes no pick");
+    assert!(scenario::rect_of("dialog:field:ui.cell_grid.cell_sketch").is_none());
+}
+
 fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl FnOnce(&mut Dialog)) {
     let mut h = fixture();
     let mut d = representative(&h, command);
@@ -730,22 +862,8 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
     assert!(!spec.icon.is_empty());
     let expected = apply_commands(&h.app, &d).unwrap_or_else(|e| panic!("{command}: representative parameters: {e}"));
     // Rendering must never discard an optional/default value or add a new parameter.
-    for _ in 0..3 {
-        scenario::clear_handles();
-        let mut out = h.ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
-            |ui| {
-                ui.set_width(264.0);
-                ui_kit::scope(ui, |ui| {
-                    ui_kit::header(ui, spec.icon, tr(spec.label), || {});
-                    rows(&mut h.app, &h.ctx, &mut d, ui);
-                    ui_kit::footer(ui, "OK", "Cancel", true, ui_kit::Footer::default());
-                });
-            },
-        );
-        out.textures_delta.clear();
-        h.output = out.platform_output;
-    }
+    draw_form(&mut h, &mut d, command);
+    assert_eq!(scenario::count_of("dialog:unplaced_picks"), Some(0.0), "{command}: a pick box no control drew");
     let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
     for (i, input) in d.inputs.iter().enumerate() {
         // Cell Grid's cell profile shows with the Sketch shape only.
@@ -776,16 +894,17 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
     }
     let checks: &[&str] = match command {
         "solid.shell" => &["Tangent Chain"],
-        "solid.rib" | "solid.web" | "solid.align" | "sheet.flange" | "sheet.hem" | "sheet.fold" | "joint.create" => &["Flip"],
+        "solid.rib" | "solid.web" | "solid.align" | "sheet.flange" | "sheet.hem" | "sheet.fold" | "sheet.jog" | "joint.create" => &["Flip"],
         "inspect.section" => &["Hatch lines", "Show Planes"],
         "solid.move" => &["Create Copy"],
         "solid.combine" => &["Keep Tools", "New Component"],
         "sheet.convert" => &["Keep Original Body"],
         "solid.thread" => &["Modeled", "Automatic size"],
         "solid.boundary_fill" => &["Remove Tools"],
-        "surface.offset" => &["Tangent chain"],
+        "surface.offset" | "construct.point.along_path" | "construct.plane.along_path" => &["Tangent chain"],
         "surface.fair" => &["Keep edges"],
         "surface.trim" => &["Extend to meet", "Stitch the kept pieces"],
+        "surface.fillet" | "surface.chamfer" => &["Extend to meet"],
         "surface.ruled" => &["Flip"],
         "surface.untrim" => &["Restore outer boundary", "In place (surfaces)"],
         "component.create" => &["Activate"],
@@ -855,12 +974,13 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Target" if command == "mesh.reduce" => return None, // segmented target modes
         "ui.fair_strength" | "ui.fair_iterations" => return None,
         "Size" if matches!(command, "solid.cylinder" | "solid.sphere") => return None, // Diameter | Radius
-        "Continuity" | "Corners" | "Cells" | "Profile" => return None,
+        "Continuity" | "Start continuity" | "End continuity" | "Corners" | "Cells" | "Profile" => return None,
         "Operation" if command == "solid.mirror" => return None,
         "Operation" | "Type" | "Orientation" | "Move Type" | "Object Type" | "Rule" | "Rim Edge" | "Catch Direction" | "Shape" | "Holes" | "Size"
         | "Bend Line Position" | "From Snap" | "To Snap" | "Joint" | "Joint 1" | "Joint 2" | "Gear 1" | "Gear 2" | "Pinion" | "Rack" | "Screw"
         | "Nut" | "Cam" | "Follower" | "Anchor" | "Bolt Pattern" => Role::ComboBox,
         "Inset By" | "Extent Type" => Role::ComboBox,
+        "Measure" if command == "sheet.jog" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
@@ -874,6 +994,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Animate" => Role::Button,
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
         "Method" if command == "mesh.convert" => Role::ComboBox,
+        "Chamfer Type" | "ui.trim" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
         _ => Role::TextInput,
     })
 }
@@ -1032,7 +1153,7 @@ fn a_dialog_takes_features_from_the_browser_history_rows() {
     assert!(h.app.session.selection.is_empty(), "a dialog pick does not replace the ordinary selection");
 }
 
-form_case!(loft, "solid.loft", ["Operation"]);
+form_case!(loft, "solid.loft", ["Operation", "Start continuity", "End continuity"]);
 form_case!(sweep, "solid.sweep", ["Orientation"]);
 form_case!(offset_plane, "construct.plane.offset", ["Distance"]);
 form_case!(midplane, "construct.plane.midplane", []);
@@ -1757,7 +1878,7 @@ form_case!(combine, "solid.combine", ["Operation"]);
 form_case!(surface_extrude, "surface.extrude", ["Distance", "Direction"]);
 form_case!(surface_revolve, "surface.revolve", ["Angle", "Direction"]);
 form_case!(surface_sweep, "surface.sweep", ["Orientation"]);
-form_case!(surface_loft, "surface.loft", []);
+form_case!(surface_loft, "surface.loft", ["Start continuity", "End continuity"]);
 form_case!(surface_patch, "surface.patch", ["Continuity"]);
 form_case!(surface_unstitch, "surface.unstitch", []);
 form_case!(surface_reverse, "surface.reverse_normal", []);
@@ -1766,8 +1887,10 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
+form_case!(surface_fillet, "surface.fillet", ["Radius", "ui.trim"]);
+form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
-form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance"]);
+form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
 form_case!(surface_trim, "surface.trim", []);
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);
 form_case!(split_face, "solid.split_face", []);
@@ -1776,6 +1899,7 @@ form_case!(path_flange, "sheet.path_flange", ["Bend Radius"]);
 form_case!(tab, "sheet.tab", []);
 form_case!(hem, "sheet.hem", ["Type", "Length", "ui.sheet_gap"]);
 form_case!(fold, "sheet.fold", ["Bend Line Position", "Angle", "Bend Radius"]);
+form_case!(jog, "sheet.jog", ["Offset", "Measure", "Bend Line Position", "Angle", "Bend Radius"]);
 form_case!(unfold, "sheet.unfold", []);
 form_case!(refold, "sheet.refold", []);
 form_case!(sheet_convert, "sheet.convert", ["Rule"]);
@@ -2355,6 +2479,7 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -4277,7 +4402,7 @@ fn extrude_builds_the_one_region_clicked_where_the_face_outline_cuts_a_profile()
         let state = h.app.session.world_state().unwrap();
         let ss = state.sketch(sketch).unwrap();
         assert_eq!(ss.profiles.len(), 3, "the lens, the crescent past the face and the rest of the face");
-        let index = ss.profiles.iter().position(|p| p.region.contains(solidcore_record::Vec2::new(x, 0.0))).unwrap();
+        let index = ss.profiles.iter().position(|p| p.region.contains(cad_values::Vec2::new(x, 0.0))).unwrap();
         let area = ss.profiles[index].area;
         let mut d = Dialog::for_command(&h.app, "solid.extrude").unwrap();
         if let Kind::Extrude { distance, .. } = &mut d.kind {
@@ -4745,6 +4870,30 @@ fn a_pattern_of_whole_components_bodies_offers_and_places_the_components() {
     assert_eq!(h.app.session.model.state().bodies.len(), 2);
 }
 
+/// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens
+/// it in its Bodies mode (Remove); Faces turns it into Delete Face, which heals the gap, its pick
+/// taking faces; Bodies turns it back. Repeat repeats the mode the dialog is in.
+#[test]
+fn delete_switches_between_bodies_and_faces() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("timeline.delete");
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Remove)), "Bodies first");
+    h.step(&json!({"click": {"handle": "dialog:ui.delete_mode:Faces"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().expect("still open");
+    assert!(matches!(d.kind, Kind::DeleteFaces { .. }), "Faces is Delete Face");
+    assert!(d.inputs.first().is_some_and(|i| i.accept & crate::selection::FACES != 0), "it picks faces");
+    let repeats = |h: &Harness| h.app.last_command.as_ref().map(|(id, _)| id.clone());
+    assert_eq!(repeats(&h).as_deref(), Some("face.delete"), "Repeat repeats Delete Face");
+    h.step(&json!({"click": {"handle": "dialog:ui.delete_mode:Bodies"}})).unwrap();
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Remove)), "and back to Bodies");
+    assert_eq!(repeats(&h).as_deref(), Some("solid.remove"), "and Repeat repeats Remove");
+}
+
 /// Editing a pattern of components keeps it a pattern of components: the window lists the
 /// placements, and OK sends `components` so the timeline feature stays. Without this it sent
 /// `occurrences`, and the engine refused the edit: a pattern of picked placements is not kept
@@ -4770,6 +4919,34 @@ fn editing_a_pattern_of_components_sends_components_not_occurrences() {
     assert_eq!(params["components"], json!(["Pin"]), "{params}");
     assert!(params.get("occurrences").is_none(), "an edit must not send picked placements: {params}");
     h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+}
+
+/// A new pattern of a component's first placement sends `components`, so it is a timeline
+/// feature that can be reopened; a pattern of a later placement is placed once
+/// (`occurrences`), as the engine keeps no feature for that (#22942).
+#[test]
+fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let params_for = |h: &Harness, path: Vec<u64>| {
+        let mut p = json!({});
+        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], false, &mut p);
+        p
+    };
+    let p = params_for(&h, vec![first]);
+    assert_eq!(p["components"], json!(["Peg"]), "{p}");
+    assert!(p.get("occurrences").is_none(), "{p}");
+    h.app.run("solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"})).unwrap();
+    assert!(h.app.session.doc.features.iter().any(|f| f.name == "Row"), "the pattern is in the timeline");
+    // A second placement of the same component is placed once, as before.
+    let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let p = params_for(&h, vec![second]);
+    assert_eq!(p["occurrences"], json!([[second]]), "{p}");
+    assert!(p.get("components").is_none(), "{p}");
 }
 
 #[test]
@@ -5047,8 +5224,7 @@ fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
         let state = crate::open_meshing::session_world(&h.app.session);
         // The thread service's drill for M6 (ISO 2306).
         let drill = solidcraft_engine::doc::read_thread("M6").unwrap().tap_drill().unwrap();
-        let wall =
-            solidcraft_engine::kernel::cylinder_face_at(&state.bodies[0].body, solidcore_record::Vec3::new(10.0 + drill / 2.0, 10.0, 6.0)).unwrap();
+        let wall = solidcraft_engine::kernel::cylinder_face_at(&state.bodies[0].body, cad_values::Vec3::new(10.0 + drill / 2.0, 10.0, 6.0)).unwrap();
         assert!(wall.internal && (2.0 * wall.radius - drill).abs() < 1e-8);
         // The diagram derives the same drill, while the command retains the expression.
         let d = for_feature(&h.app, id, None).unwrap();

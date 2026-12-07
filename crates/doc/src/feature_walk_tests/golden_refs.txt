@@ -49,6 +49,7 @@ sphere
 torus
 cone
 cone_references
+wedge
 combine
   remap_bodies: target, tools[0]
 finger_joint
@@ -195,6 +196,10 @@ sheet_fold
   remap_bodies: body
 sheet_path
   sketches: [1]
+  remap_refs: sketch
+  remap_bodies: body
+sheet_jog
+  sketches: [7]
   remap_refs: sketch
   remap_bodies: body
 sheet_tab

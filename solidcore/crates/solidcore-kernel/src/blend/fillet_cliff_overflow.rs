@@ -222,6 +222,16 @@ pub struct PlaneFrame {
 /// # Errors
 /// A [`BlendFailure::Defect`] (`SM_ERR`) for a zero normal or axis; those of `IsPlanar`.
 pub fn plane_of(k: &Kernel, surface: &Surface) -> Result<Option<PlaneFrame>> {
+    plane_within(k, surface, EFF_ZERO)
+}
+
+/// [`plane_of`] with the flatness `tol_3d` given: a surface whose control net lies within `tol_3d`
+/// of a plane (`IsPlanar(tol_3d)`, its pseudo box's thinnest half interval) is taken as that
+/// plane, through the box's middle. `EFF_ZERO` is [`plane_of`]'s scaled zero of the box.
+///
+/// # Errors
+/// As [`plane_of`].
+pub fn plane_within(k: &Kernel, surface: &Surface, tol_3d: f64) -> Result<Option<PlaneFrame>> {
     if let SurfaceKind::Plane(plane) = surface.kind() {
         let frame = plane.position();
         return Ok(Some(PlaneFrame {
@@ -231,7 +241,7 @@ pub fn plane_of(k: &Kernel, surface: &Surface) -> Result<Option<PlaneFrame>> {
             z: frame.z_axis(),
         }));
     }
-    let planar = surface.is_planar(k, EFF_ZERO)?;
+    let planar = surface.is_planar(k, tol_3d)?;
     if !planar.is_planar {
         return Ok(None);
     }

@@ -75,9 +75,10 @@ pub const MAX_CELLS: usize = 400_000;
 const FITTED_GOAL: f64 = 1e-7;
 
 /// The same for a net built from its definition, which is that definition to rounding, so the
-/// enclosure is all that is left of the bound: the bound is about the goal, `1e-8 (1 + big)`,
-/// which is at most a tenth of the kernel's tolerance (`ZONE_TOL_3D = 1e-5`) for parts up to
-/// about a hundred mm across; a larger part gets a looser bound and, above the tolerance,
+/// enclosure is all that is left of the bound: the bound is about the goal, `1e-8 (1 + size)`
+/// with `size` the part's reach from the path's start (wherever the part sits), which is at
+/// most a tenth of the kernel's tolerance (`ZONE_TOL_3D = 1e-5`) for parts up to about a
+/// hundred mm across; a larger part gets a looser bound and, above the tolerance,
 /// keeps the fit ([`crate::primitive::primitive_creation`]'s `curve_sweep`).
 const EXACT_GOAL: f64 = 1e-8;
 
@@ -796,8 +797,8 @@ impl PathMotion {
     }
 
     /// The certified bound (module docs).
-    /// `goal_rel`: the remainder of a cell, relative to `1 + big` (the largest coordinate
-    /// met), below which the cell is not split.
+    /// `goal_rel`: the remainder of a cell, relative to `1 + size` (the part's reach from the
+    /// path's start, at most the largest coordinate met), below which the cell is not split.
     fn certify(&self, cols: &NetView, goal_rel: f64) -> Result<f64> {
         let bounds = PathBounds::new(&self.path)?;
         let (v0, v1) = cols.domain;
@@ -831,7 +832,27 @@ impl PathMotion {
             .flat_map(|c| c.pts.ctrl.iter())
             .fold(0.0_f64, |m, p| m.max(p.length()))
             .max(self.reach()? + reach);
-        let goal = goal_rel * (1.0 + big);
+        // the goal is relative to the part's size, which moving the part does not change: `big`
+        // measured from the path's start instead of the origin, never more than `big`. A sweep
+        // places its path's start at the origin (`prepare_curve_sweep`), so there it is `big`.
+        let path = self.path.canonical()?;
+        let size = match path.control_points.first() {
+            Some(s) => {
+                let from = |x: f64, y: f64, z: f64| Vec3::new(x - s.x, y - s.y, z - s.z).length();
+                let path_reach = path
+                    .control_points
+                    .iter()
+                    .fold(0.0_f64, |m, p| m.max(from(p.x, p.y, p.z)));
+                cols.columns
+                    .iter()
+                    .flat_map(|c| c.pts.ctrl.iter())
+                    .fold(0.0_f64, |m, p| m.max(from(p.x, p.y, p.z)))
+                    .max(path_reach + reach)
+            }
+            None => big,
+        };
+        let size = if size.is_finite() { size.min(big) } else { big };
+        let goal = goal_rel * (1.0 + size);
         let mut worst = 0.0_f64;
         let mut cells = 0_usize;
         for w in cuts.windows(2) {
@@ -905,7 +926,8 @@ impl PathMotion {
 /// `|T'| <= (|N'| + |T| |w'|) / w`, `|T''| <= (|N''| + 2 D1 |w'| + |T| |w''|) / w` and
 /// `|T'''| <= (|N'''| + 3 D2 |w'| + 3 D1 |w''| + |T| |w'''|) / w`, each of `N^(k)`, `w^(k)`
 /// at most the largest of its control points over the span (convex hull), `w` at least the
-/// smallest weight, `|T|` at most the largest `|P|`.
+/// smallest weight. Taken about a point `p0` of the span ([`PathBounds::derivative_bounds`]),
+/// `T` and `N` become `T - p0` and `N - p0 w`, so `|T|` is at most the largest `|P - p0|`.
 struct PathBounds {
     n: [Spline; 4],
     w: [Spline; 4],

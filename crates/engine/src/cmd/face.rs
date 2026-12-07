@@ -2,11 +2,12 @@
 //! with `face`, Press Pull). The face boundary is copied into a new sketch on the face: straight
 //! edges become lines, circular edges circles or arcs, anything else a chain of lines.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{EmbossFace, apply_point, mat_inverse, mat_mul};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::SketchPlane;
 
 use crate::params::{bad, str_, vec3};
 use crate::{Result, Session};
@@ -25,18 +26,41 @@ pub(super) fn face_normal(s: &Session, p: Vec3) -> Option<Vec3> {
     face_normal_in(s, p, None)
 }
 
-/// The outward normal of the planar face at `p` of `body` (any body when `None`).
+/// The outward normal of the planar face at `p` of `body` (any body when `None`); `None` for a
+/// curved face.
 pub(super) fn face_normal_in(s: &Session, p: Vec3, body: Option<&str>) -> Option<Vec3> {
-    let (m, f, d, _) = face_at_in(s, p, body).ok().flatten()?;
+    let (m, f, d, name) = face_at_in(s, p, body).ok().flatten()?;
     if !near_face(&m, d) {
         return None;
     }
+    if let Some(exact) = exact_plane_normal(&s.model.state(), &name, f) {
+        return exact;
+    }
+    // A mesh body has no exact faces: its facet's own triangles give the normal.
     m.triangles
         .iter()
         .zip(&m.tri_face)
         .filter(|(_, tf)| **tf == f)
         .filter_map(|(t, _)| m.tri(t))
         .find_map(|[a, b, c]| (b - a).cross(c - a).normalized())
+}
+
+/// The outward normal of face `f` of body `name` in `st` from the face's exact plane, as the
+/// kernel gives it: `Some(None)` for a curved face, which the display mesh's first triangle gave
+/// a normal too. A blend or a revolution the kernel finds flat (a disc a record keeps as a
+/// revolution) is a plane, as New Sketch's picker takes it (`Body::sketch_plane_of_face`).
+/// `None` for a mesh body, which has no exact faces, for no body of that name, and when the
+/// kernel stopped before it decided: the face's triangles answer then, as they did before.
+fn exact_plane_normal(st: &solidcraft_doc::ModelState, name: &str, f: u32) -> Option<Option<Vec3>> {
+    let b = st.body(name)?;
+    if b.body.is_mesh() {
+        return None;
+    }
+    match b.body.sketch_plane_of_face(f as usize) {
+        SketchPlane::Flat(plane) => Some(Some(plane.normal())),
+        SketchPlane::NotFlat => Some(None),
+        SketchPlane::Undecided => None,
+    }
 }
 
 /// Is a face `d` from a point near enough to hold it: within a thousandth of the body's
@@ -46,11 +70,16 @@ fn near_face(m: &Mesh, d: f64) -> bool {
     d <= tol * 10.0
 }
 
-/// Is the body face at `p` planar (`None`: no face there)?
-pub(super) fn face_is_planar(s: &Session, p: Vec3) -> Option<bool> {
-    let (m, f, d, _) = face_at(s, p)?;
+/// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)? A face
+/// is planar when its exact surface is a plane; a mesh body's facet when its triangles all face
+/// one way.
+pub(super) fn face_is_planar(s: &Session, p: Vec3, body: Option<&str>) -> Option<bool> {
+    let (m, f, d, name) = face_at_in(s, p, body).ok().flatten()?;
     if !near_face(&m, d) {
         return None;
+    }
+    if let Some(exact) = exact_plane_normal(&s.model.state(), &name, f) {
+        return Some(exact.is_some());
     }
     let ns: Vec<Vec3> = m
         .triangles
@@ -242,11 +271,6 @@ pub(crate) fn face_ref_form(v: &Value) -> std::result::Result<FaceRefForm<'_>, &
     vec3(v).or_else(|| v.get("point").and_then(vec3)).map(FaceRefForm::Point).ok_or("a face is a point [x, y, z] on it, or its name from model.faces")
 }
 
-/// The body face under a point: (mesh, face index, distance, body).
-fn face_at(s: &Session, p: Vec3) -> Option<(std::sync::Arc<Mesh>, u32, f64, String)> {
-    face_at_in(s, p, None).ok().flatten()
-}
-
 type FacePick = (std::sync::Arc<Mesh>, u32, f64, String);
 
 /// The face under a point of `only` (any body when `None`). Where faces of several bodies are
@@ -332,7 +356,7 @@ pub(super) fn face_groups(s: &Session, points: &[Vec3], cmd: &str, face_body: Op
         return Err(bad(cmd, "faces exceed the 1024-face limit"));
     }
     let state = s.model.state();
-    let mut groups: Vec<(String, solidcore_record::Plane, Vec<Vec3>)> = Vec::new();
+    let mut groups: Vec<(String, cad_values::Plane, Vec<Vec3>)> = Vec::new();
     for &point in points {
         if !point.is_finite() {
             return Err(bad(cmd, "faces must be finite points"));
@@ -366,7 +390,7 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
     }
     let state = s.model.state();
     let mut picked = Vec::new();
-    let mut common: Option<(String, solidcore_record::Plane)> = None;
+    let mut common: Option<(String, cad_values::Plane)> = None;
     for &point in points {
         if !point.is_finite() {
             return Err(bad(cmd, "faces must be finite points"));
