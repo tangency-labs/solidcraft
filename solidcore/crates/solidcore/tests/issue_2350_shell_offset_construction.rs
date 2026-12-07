@@ -288,7 +288,7 @@ fn two_parabola_sheet(k: &mut Kernel, heights: [f64; 2]) -> Brep {
 /// T-5017: a fold refusal names the first folding face's own least radius as the bound the wall
 /// must be under, a true bound however loose, without searching the other faces for a smaller
 /// one. Two strips fold at t11 towards their centres: the first found (apex radius 10, the
-/// parabola_fold test's) and the one after it (apex radius 50 / 20 = 2.5). The refusal names the
+/// `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5). The refusal names the
 /// first, 10: every wall at or past 2.5 folds on the second, so "thinner than 10" holds.
 #[test]
 fn a_fold_names_the_first_folding_faces_bound() {
