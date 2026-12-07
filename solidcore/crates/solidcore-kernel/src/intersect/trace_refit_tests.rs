@@ -718,3 +718,72 @@ fn an_offsets_trace_beside_a_crease_of_its_base_is_refitted_on_its_side() {
         assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
     }
 }
+
+/// A trace whose stations hold runs of spans under the floor (at its start, a span of `2e-8`
+/// in its middle between two stations held three times, and at its end), as a fit keeps them
+/// where they sit between held knots, has each run collapsed into one C0 joint: no span under
+/// the floor, the ends exact, fewer control points, and each member within its bound of its
+/// source at every parameter (the 3D curve in space, the UV curve's image). A budget under
+/// the runs' image sizes keeps the family as it is.
+#[test]
+fn a_run_of_spans_under_the_floor_is_collapsed_into_one_joint_within_its_bound() {
+    let k = Kernel::default();
+    let s = saddle();
+    let (c3, c2) = {
+        // the trace's stations with a 2e-8 span after 0.5
+        let (_, c3, c2) = trace();
+        let (s3, s2) = (nl(&c3), nl(&c2));
+        let mid = 0.5;
+        let ins = vec![mid + 2e-8; 3];
+        let r3 = s3.refine(&ins).unwrap();
+        let mut r2 = s2.refine(&ins).unwrap();
+        for q in r2.cpts_mut() {
+            q.z = NOZ;
+        }
+        (
+            Curve::from(BSplineCurve::from_nurb(r3, 3, false)),
+            Curve::from(BSplineCurve::from_nurb(r2, 2, false)),
+        )
+    };
+    let floor = 1e-3;
+    let (s3, s2) = (nl(&c3), nl(&c2));
+    let before = s3.cpts().len();
+    let refit = TraceRefit {
+        curves: vec![c3.clone(), c2.clone()],
+        bounds: vec![0.0, 0.0],
+        before: before + 1,
+        after: before,
+    };
+    let members = [TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)];
+    let budget = 1e-2;
+    let out = collapse_short_runs(&k, &members, refit.clone(), budget, floor);
+    let (f3, f2) = (nl(&out.curves[0]), nl(&out.curves[1]));
+    assert!(out.after < before, "{} -> {}", before, out.after);
+    assert_eq!(f3.knots(), f2.knots());
+    let mut breaks = f3.knots().to_vec();
+    breaks.dedup();
+    assert!(
+        breaks.windows(2).all(|w| w[1] - w[0] >= floor),
+        "{breaks:?}"
+    );
+    assert_eq!(breaks.first(), Some(&0.0));
+    assert_eq!(breaks.last(), Some(&1.0));
+    for (f, src) in [(&f3, &s3), (&f2, &s2)] {
+        assert_eq!(f.cpts().first(), src.cpts().first());
+        assert_eq!(f.cpts().last(), src.cpts().last());
+    }
+    assert!(out.bounds.iter().all(|b| *b <= budget), "{:?}", out.bounds);
+    let mut samples: Vec<f64> = (0..=4000).map(|i| f64::from(i) / 4000.0).collect();
+    samples.extend([1e-7, 3e-6, 5e-5, 1e-3, 0.5, 0.5 + 1e-8, 0.5 + 2e-8, 1.0 - 4e-5, 1.0 - 1e-6]);
+    for t in samples {
+        let gap = (at(&f3, t) - at(&s3, t)).length();
+        assert!(gap <= out.bounds[0], "3D at {t}: {gap:e} > {:e}", out.bounds[0]);
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
+        assert!(gap <= out.bounds[1], "UV image at {t}: {gap:e} > {:e}", out.bounds[1]);
+    }
+    // a budget under the runs' image sizes: nothing collapsed
+    let kept = collapse_short_runs(&k, &members, refit, 1e-9, floor);
+    assert_eq!(nl(&kept.curves[0]).knots(), s3.knots());
+    assert_eq!(kept.after, before);
+}

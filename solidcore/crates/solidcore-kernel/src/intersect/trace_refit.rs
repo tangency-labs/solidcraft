@@ -12,6 +12,7 @@
 //! | [`TraceRefit`]    | none     |
 //! | [`TraceSkip`]     | none     |
 //! | [`refit_trace_or_skip`] | none |
+//! | [`collapse_short_runs`] | none |
 //!
 //! **What for.** The intersector's trace writes one cubic Hermite piece per trace step
 //! (`SurfaceIntersector::flush_curve`): knots at the trace parameters, each inner knot held
@@ -72,6 +73,26 @@
 //! `B` grown by `g`; the source's and the fit's control points are all in the domain (checked;
 //! the domain is a rectangle, so each curve lies in it), so both points lie in the grown box cut
 //! to the domain, which is convex and holds the segment between them.
+//!
+//! **Runs under the floor.** A fit can still hold spans under `min_span`: between two corners
+//! it holds (the source's knots there), or in a kept span (the source's own). Each maximal run
+//! of such spans `[a, b]` is collapsed into one C0 joint where the family's bounds allow it
+//! ([`collapse_short_runs`]): every member holds `a` and `b` `p` times (knot insertion, exact),
+//! the run's points are dropped and the piece after it, up to the next knot held `p` times
+//! (`d`), is moved onto `[a, d]` by an affine map, its first point replaced by the member's
+//! point at `a` (at the curve's end the piece before it is moved instead, so the ends stay
+//! exact). Proof of the bound: one control point moved by `m` moves the curve by at most `m`
+//! (the basis is nonnegative and sums to one); the map moves a parameter by at most `b - a`;
+//! over `[a, b]` the source lies in the hull of the run's points. So at every parameter the
+//! collapsed member is within `D + L (b - a)` of the fit, `D` the largest distance from the
+//! point at `a` to a point of the run (the run's image size) and `L` a bound of the piece's
+//! first derivative (its derivative's control points, before and after the point is
+//! replaced). For a UV member that is turned into 3D through the surface's partials over the
+//! box of the run's and the piece's points (the joints of the old and new curve there lie in
+//! it), with the offset's proved jump across a C0 knot line in it; a box holding a crease (no
+//! jump proved) is not collapsed. A run is collapsed only where every member's bound plus
+//! its collapse bound is within the budget; the parameters move inside that bound, so every
+//! reader that pairs a member with another curve at one parameter stays within it too.
 //!
 //! **What the caller gets.** `None` (the source stays as it is) where the family is not one the
 //! fitter takes (a member that is not a polynomial B-spline, members on different knots or
@@ -221,6 +242,17 @@ pub enum TraceSkip {
 ///
 /// As [`refit_trace`].
 pub fn refit_trace_or_skip(
+    k: &Kernel,
+    members: &[TraceMember<'_>],
+    budget: f64,
+    min_span: f64,
+) -> Result<core::result::Result<TraceRefit, TraceSkip>> {
+    Ok(fit_family(k, members, budget, min_span)?
+        .map(|fit| collapse_short_runs(k, members, fit, budget, min_span)))
+}
+
+/// [`refit_trace_or_skip`] before its runs under the floor are collapsed.
+fn fit_family(
     k: &Kernel,
     members: &[TraceMember<'_>],
     budget: f64,
@@ -481,6 +513,263 @@ fn refit_round_spans(
     })
 }
 
+/// The bound of a UV member's surface's partials ([`MoveBound::of`]).
+fn surface_bound(k: &Kernel, s: &Surface) -> Option<MoveBound> {
+    MoveBound::of(k, s, 0.0)
+}
+
+/// `refit` with each maximal run of its spans under `min_span` collapsed into one C0 joint
+/// where every member's bound plus its collapse bound stays within `budget` (module docs, "Runs
+/// under the floor"); a run that cannot be collapsed so is kept as it is, and so is `refit`
+/// where nothing is collapsed or the result would not have fewer control points than its
+/// source.
+fn collapse_short_runs(
+    k: &Kernel,
+    members: &[TraceMember<'_>],
+    refit: TraceRefit,
+    budget: f64,
+    min_span: f64,
+) -> TraceRefit {
+    if !(min_span > 0.0 && min_span.is_finite()) || members.len() != refit.curves.len() {
+        return refit;
+    }
+    let mut curves: Vec<(NlCurve, u64)> = Vec::new();
+    for c in &refit.curves {
+        let Some(x) = polynomial_form(c) else {
+            return refit;
+        };
+        curves.push(x);
+    }
+    let mut bounds = refit.bounds.clone();
+    let mut changed = false;
+    let mut from = f64::NEG_INFINITY;
+    // (each pass collapses a run or moves past it: at most one pass per knot)
+    let passes = curves.first().map_or(0, |(c, _)| c.knots().len());
+    for _ in 0..passes {
+        let Some(run) = curves
+            .first()
+            .and_then(|(c, _)| short_run(c.knots(), min_span, from))
+        else {
+            break;
+        };
+        let collapsed = collapse_run(k, members, &curves, run).filter(|(_, extra)| {
+            bounds
+                .iter()
+                .zip(extra)
+                .all(|(&b, &e)| up(b + e) <= budget)
+        });
+        match collapsed {
+            Some((next, extra)) => {
+                for (b, e) in bounds.iter_mut().zip(extra) {
+                    *b = up(*b + e);
+                }
+                curves = next;
+                changed = true;
+                // (the span starting at `a` is the moved piece's first now, not under the
+                // floor: the next run starts past it)
+                from = run[0];
+            }
+            None => from = run[1],
+        }
+    }
+    let after = curves.first().map_or(0, |(c, _)| c.cpts().len());
+    if !changed || after >= refit.before {
+        return refit;
+    }
+    TraceRefit {
+        curves: curves
+            .into_iter()
+            .map(|(c, dim)| Curve::from(BSplineCurve::from_nurb(c, dim, false)))
+            .collect(),
+        bounds,
+        before: refit.before,
+        after,
+    }
+}
+
+/// The first maximal run `[a, b]` of spans under `min_span` of the clamped knot vector
+/// `knots` starting at `from` or later, but for one that is the whole domain.
+fn short_run(knots: &[f64], min_span: f64, from: f64) -> Option<[f64; 2]> {
+    let mut breaks = knots.to_vec();
+    breaks.dedup();
+    let (&lo, &hi) = (breaks.first()?, breaks.last()?);
+    let mut run: Option<[f64; 2]> = None;
+    for w in breaks.windows(2) {
+        let [a, b] = *w else {
+            continue;
+        };
+        if a < from {
+            continue;
+        }
+        if b - a < min_span {
+            run = Some(match run {
+                Some([x, _]) => [x, b],
+                None => [a, b],
+            });
+        } else if run.is_some() {
+            break;
+        }
+    }
+    run.filter(|r| !(r[0] == lo && r[1] == hi))
+}
+
+/// The family `curves` (one clamped knot vector and degree) with the run `[a, b]` collapsed
+/// into one C0 joint (module docs), and each member's collapse bound (in space; for a UV
+/// member its image's); `None` where it cannot be collapsed or bounded so.
+fn collapse_run(
+    k: &Kernel,
+    members: &[TraceMember<'_>],
+    curves: &[(NlCurve, u64)],
+    [a, b]: [f64; 2],
+) -> Option<(Vec<(NlCurve, u64)>, Vec<f64>)> {
+    let (first, _) = curves.first()?;
+    let p = first.degree();
+    let kv = first.knots();
+    let (&lo, &hi) = (kv.first()?, kv.last()?);
+    if !(lo <= a && a < b && b <= hi) || p == 0 {
+        return None;
+    }
+    // into the piece after the run, or at the curve's end the one before it
+    let right = b < hi;
+    if !right && a <= lo {
+        return None;
+    }
+    let held = |x: f64| kv.iter().filter(|&&q| q == x).count();
+    // the piece's far joint: the next knot held p times (or the end)
+    let far = if right {
+        kv.iter()
+            .copied()
+            .find(|&q| q > b && (q == hi || held(q) >= p))?
+    } else {
+        kv.iter()
+            .rev()
+            .copied()
+            .find(|&q| q < a && (q == lo || held(q) >= p))?
+    };
+    let mut insert = Vec::new();
+    for x in [a, b] {
+        if x > lo && x < hi {
+            insert.extend(core::iter::repeat_n(x, p.saturating_sub(held(x))));
+        }
+    }
+    let len = b - a;
+    let mut out = Vec::new();
+    let mut extra = Vec::new();
+    for (m, (c, dim)) in members.iter().zip(curves) {
+        let r = if insert.is_empty() {
+            c.clone()
+        } else {
+            c.refine(&insert).ok()?
+        };
+        let (rk, rp) = (r.knots(), r.cpts());
+        let last = rp.len().checked_sub(1)?;
+        // the point at a knot held p times (the one before its first copy) or at an end
+        let at = |x: f64| -> Option<usize> {
+            if x == lo {
+                Some(0)
+            } else if x == hi {
+                Some(last)
+            } else {
+                rk.iter().position(|&q| q == x)?.checked_sub(1)
+            }
+        };
+        let (ja, jb, jf) = (at(a)?, at(b)?, at(far)?);
+        let dist = |x: &CPoint, y: &CPoint| {
+            let dz = if *dim == 2 { 0.0 } else { x.z - y.z };
+            det::hypot(det::hypot(x.x - y.x, x.y - y.y), dz)
+        };
+        // the joint's point, the point it replaces, and the piece's points (old parameters)
+        let (keep, gone, piece) = if right {
+            (*rp.get(ja)?, jb, (jb, jf))
+        } else {
+            (*rp.get(jb)?, ja, (jf, ja))
+        };
+        // D: the run's image lies in the hull of its points
+        let run_size = rp
+            .get(ja..=jb)?
+            .iter()
+            .map(|q| dist(q, &keep))
+            .fold(0.0_f64, f64::max);
+        // L: the piece's derivative's control points, with the point replaced and without
+        #[allow(clippy::cast_precision_loss)]
+        let pf = p as f64;
+        let mut speed = 0.0_f64;
+        for j in piece.0..piece.1 {
+            let (q0, q1) = (rp.get(j)?, rp.get(j + 1)?);
+            let (s0, s1) = (
+                if j == gone { &keep } else { q0 },
+                if j + 1 == gone { &keep } else { q1 },
+            );
+            let h = rk.get(j + p + 1)? - rk.get(j + 1)?;
+            if !(h > 0.0 && h.is_finite()) {
+                return None;
+            }
+            speed = speed.max(up(pf * dist(q0, q1).max(dist(s0, s1)) / h));
+        }
+        // (the points' rounding in the refinement and the moved knots: a few units in the last
+        // place of the largest coordinate)
+        let scale = rp
+            .iter()
+            .map(|q| q.x.abs().max(q.y.abs()).max(if *dim == 2 { 0.0 } else { q.z.abs() }))
+            .fold(0.0_f64, f64::max);
+        let e = up(run_size + up(speed * len) + 64.0 * f64::EPSILON * scale);
+        // the collapsed member
+        let (pts, knots): (Vec<CPoint>, Vec<f64>) = if right {
+            let mut pts = rp.get(..=ja)?.to_vec();
+            pts.extend_from_slice(rp.get(jb + 1..)?);
+            let scale = (far - a) / (far - b);
+            let mut knots: Vec<f64> = rk.iter().copied().filter(|&q| q <= a).collect();
+            knots.extend(
+                rk.iter()
+                    .copied()
+                    .filter(|&q| q > b)
+                    .map(|q| if q >= far { q } else { a + (q - b) * scale }),
+            );
+            (pts, knots)
+        } else {
+            let mut pts = rp.get(..ja)?.to_vec();
+            pts.extend_from_slice(rp.get(jb..)?);
+            let scale = (b - far) / (a - far);
+            let mut knots: Vec<f64> = rk
+                .iter()
+                .copied()
+                .filter(|&q| q < a)
+                .map(|q| if q <= far { q } else { far + (q - far) * scale })
+                .collect();
+            knots.extend(rk.iter().copied().filter(|&q| q >= b));
+            (pts, knots)
+        };
+        if !knots.windows(2).all(|w| matches!(w, [x, y] if x <= y)) {
+            return None;
+        }
+        let collapsed = NlCurve::new(pts, p, knots).ok()?;
+        let bound = match m {
+            TraceMember::Space(_) => e,
+            TraceMember::OnSurface(_, s) => {
+                // the box of the run's and the piece's points: the old curve over [a, far]
+                // lies in their hull, the new one over it in the hull of a part of them
+                let span = rp.get(ja.min(jf)..=jb.max(jf))?;
+                let lo_hi = |f: fn(&CPoint) -> f64| {
+                    [
+                        span.iter().map(f).fold(f64::INFINITY, f64::min),
+                        span.iter().map(f).fold(f64::NEG_INFINITY, f64::max),
+                    ]
+                };
+                let (su, sv, jump) = surface_bound(k, s)?
+                    .speed_over_across_knots(lo_hi(|q| q.x), lo_hi(|q| q.y))
+                    .ok()?;
+                up(up(up(det::hypot(su, sv)) * e) + jump)
+            }
+        };
+        if !bound.is_finite() {
+            return None;
+        }
+        out.push((collapsed, *dim));
+        extra.push(bound);
+    }
+    Some((out, extra))
+}
+
 /// The part of the clamped curve `c` over `[x, y]`, each a knot it holds `p` times or an end
 /// of it: its own control points and knots there, the ends clamped (exact, no knot inserted);
 /// `None` for any other cut.
@@ -588,7 +877,7 @@ fn uv_budget(
     budget: f64,
     member: usize,
 ) -> Result<core::result::Result<UvBudget, TraceSkip>> {
-    let Some(speed) = MoveBound::of(k, s, 0.0) else {
+    let Some(speed) = surface_bound(k, s) else {
         return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     };
     // an offset that evaluates past its base's domain on the extension it holds: the
