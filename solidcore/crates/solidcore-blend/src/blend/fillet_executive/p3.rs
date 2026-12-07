@@ -696,6 +696,14 @@ pub struct FilletExecutive<O> {
     /// ([`crate::blend::blend_corner::rollover`]): its concave overflow across the cliff is
     /// accepted (`choose_cliff_overflow`) and built as a cliff overflow.
     pub roll_over_pass: bool,
+    /// Not upstream (owner 2026-12-06; `true` from the constructor): a concave blend whose
+    /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
+    /// (`FilletSession::set_concave_overflow_trim`).
+    pub concave_overflow_trim: bool,
+    /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
+    /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
+    /// (`FilletSession::took_concave_overflow_trim`).
+    pub took_concave_overflow_trim: bool,
     /// `m_vOverflowEdges` (the fork's, WR-634; cleared by `SetFilletParameters`): the
     /// edges of the blends that overflow, in solver order, when stopped so.
     pub overflow_edges: Vec<O>,
@@ -3377,6 +3385,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             index += 1;
             let judged = access.geometry_rails_fit_judged(k, solver, self)?;
             let continued = !judged.continued_cliffs.is_empty();
+            if judged.concave_overflow_trim {
+                self.took_concave_overflow_trim = true;
+            }
             if continued {
                 self.continued_cliffs
                     .insert(solver, judged.continued_cliffs);

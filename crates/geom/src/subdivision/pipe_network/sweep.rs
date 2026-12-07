@@ -1,6 +1,6 @@
 //! Adapt a kernel sweep to a Form cage and retain its ordered terminal rings.
 use super::{Cage, Result, bad};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 pub(super) struct Sweep {
     pub cage: Cage,
