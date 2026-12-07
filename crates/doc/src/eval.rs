@@ -4998,9 +4998,28 @@ impl EvalKey {
         constructions: &[usize],
         components: &ComponentDigests,
     ) -> EvalKey {
+        Self::with_components(doc, vals, f, fp, ctx, shared, st, steps, constructions, components, &FeatureComponents::new(doc))
+    }
+
+    /// [`EvalKey::new`] with the pass's [`FeatureComponents`] of the same design, built once
+    /// rather than for each feature.
+    #[allow(clippy::too_many_arguments)]
+    fn with_components(
+        doc: &Document,
+        vals: &BTreeMap<String, Value>,
+        f: &Feature,
+        fp: u64,
+        ctx: u64,
+        shared: u64,
+        st: &ModelState,
+        steps: &ImportDigests,
+        constructions: &[usize],
+        components: &ComponentDigests,
+        feature_components: &FeatureComponents,
+    ) -> EvalKey {
         // A frame member is built turned by the Rotate steps after it.
         let local = fingerprint(doc, 0, f, vals, false, steps)
-            ^ placement_digest(doc, f, Some(st), &FeatureComponents::new(doc))
+            ^ placement_digest(doc, f, Some(st), feature_components)
             ^ construct_digest(doc, vals, f, Some(st), constructions)
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
@@ -9078,7 +9097,19 @@ impl Model {
                     continue;
                 }
                 // The same feature on the same inputs: its earlier result.
-                let mut key = EvalKey::new(eval_doc, vals, f, fp, ctx, shared_ctx, &state, &self.import_digests, &constructions, &component_digests);
+                let mut key = EvalKey::with_components(
+                    eval_doc,
+                    vals,
+                    f,
+                    fp,
+                    ctx,
+                    shared_ctx,
+                    &state,
+                    &self.import_digests,
+                    &constructions,
+                    &component_digests,
+                    &components,
+                );
                 // A check that refused this feature's bodies on these inputs after its evaluation
                 // returned: it fails as it would have failed there.
                 if let Some(c) = carried.as_ref().filter(|c| c.id == f.id && c.key == key.whole) {
@@ -9348,7 +9379,19 @@ impl Model {
                         &components,
                     );
                     prev_fp = fp;
-                    key = EvalKey::new(eval_doc, vals, f, fp, ctx, shared_ctx, &state, &self.import_digests, &constructions, &component_digests);
+                    key = EvalKey::with_components(
+                        eval_doc,
+                        vals,
+                        f,
+                        fp,
+                        ctx,
+                        shared_ctx,
+                        &state,
+                        &self.import_digests,
+                        &constructions,
+                        &component_digests,
+                        &components,
+                    );
                 }
                 let reads = key
                     .reads
@@ -31385,6 +31428,10 @@ mod chain_tests {
 #[cfg(test)]
 #[path = "eval_cost_tests.rs"]
 pub(crate) mod cost_tests;
+
+#[cfg(test)]
+#[path = "eval_key_components_tests.rs"]
+mod eval_key_components_tests;
 
 #[cfg(test)]
 mod body_name_tests {
