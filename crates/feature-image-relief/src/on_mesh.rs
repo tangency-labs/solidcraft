@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use cad_values::Vec3;
 use solidcraft_kernel::body::Body;
 
+use crate::border::Border;
 use crate::map::{cross, dot, unit, upright};
 use crate::picture::Picture;
 use crate::{Laid, Mapping, Relief, ReliefError, Under, go_on, within};
@@ -276,6 +277,13 @@ pub(crate) fn lay_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, finer: f
     let mut region = patch(&triangles, &sides0, frame.start, |t| {
         triangles.get(t).and_then(|tri| normal_of(&positions, tri)).and_then(unit).is_some_and(|n| dot(n, n0) > FACING)
     });
+    // The patch's border: its sides to the rest of the body, whose points stay.
+    let within_patch = |t: &usize| region.get(*t).copied().unwrap_or(false);
+    let mut rim: Vec<(u32, u32)> =
+        sides0.iter().filter(|(_, on)| on.iter().any(within_patch) && !on.iter().all(within_patch)).map(|(side, _)| *side).collect();
+    rim.sort_unstable();
+    let lines: Vec<[Vec3; 2]> = rim.iter().filter_map(|&(a, b)| Some([*positions.get(a as usize)?, *positions.get(b as usize)?])).collect();
+    let border = Border::new(&lines, r, finer, |p| Some(picture.level(xy(p))));
     drop(sides0);
     // The surface's own normals at the patch's points, for a wrapped image: each point's
     // triangles' normals weighed by their areas; a point added on a side takes its ends'.
@@ -297,8 +305,8 @@ pub(crate) fn lay_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, finer: f
     // Cut the patch finer where the image asks it: each round marks the sides longer than the
     // size asked at them, and then, so that triangles keep their shape, the longest side of every
     // triangle with a marked side; each marked side is halved, on both its triangles.
-    if picture.has_detail() {
-        let size_at = |p: Vec3| picture.size(xy(p));
+    if picture.has_detail() || !border.is_level() {
+        let size_at = |p: Vec3| picture.size(xy(p)).min(border.size(p));
         for _ in 0..ROUNDS {
             let sides = sides(&triangles);
             let len = |a: u32, b: u32| -> f64 {

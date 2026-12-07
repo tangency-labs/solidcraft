@@ -176,6 +176,12 @@ impl Level {
         self.light == 0.0 && self.covered == 0.0
     }
 
+    /// The most a relief laid as `r` ([`Relief::laid_for`]) moves the point (mm). With a base offset,
+    /// light and dark high are laid alike: the whole height then counts wherever the image covers.
+    pub(crate) fn climb(self, r: &Relief) -> f64 {
+        if r.base == 0.0 { r.height * self.raised(r.invert) } else { (r.height + r.base.abs()) * self.covered }
+    }
+
     /// How much of the point the image covers, in [0, 1].
     pub(crate) fn covered(self) -> f64 {
         self.covered

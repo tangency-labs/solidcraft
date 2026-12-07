@@ -70,13 +70,18 @@ fn top_relief() -> Relief {
     }
 }
 
+/// The widest the wall at a solid's border can be where the relief climbs at least twice the
+/// `resolution` there: the side asked at the border is half of it, 0.25 mm longer for each
+/// millimetre in ([`GRADE`]), and a side is at most 1.5 times the side asked at its middle. One that
+/// reaches w in has its middle w / 2 in, so w = 1.5 (resolution / 2 + GRADE w / 2) at most.
+fn wall_at_most(resolution: f64) -> f64 {
+    0.75 * resolution / (1.0 - 0.75 * GRADE)
+}
+
 /// A white image wider than the top of a 20 × 20 × 10 box covers all of it: every point inside the
 /// top rises 1 mm, the border stays. The volume added is the top's 400 mm² × 1 mm less the wedge
-/// over the border row of triangles, half its width × 1 mm along the 80 mm border. The image's
-/// slope is its own edge (dark past it), 5 mm outside the top; the border is 4.5 of its 1 mm pixels
-/// from the nearest edge pixel, so the side asked there is 0.5 mm + 0.25 × 4.5 mm, and a side is
-/// at most 1.5 times what is asked before it is split. The mesh stays closed and the top is at
-/// 11 mm.
+/// over the border row of triangles, half its width × 1 mm along the 80 mm border ([`wall_at_most`]).
+/// The mesh stays closed and the top is at 11 mm.
 #[test]
 fn a_white_image_over_a_whole_flat_face_raises_it_by_the_height() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
@@ -87,15 +92,20 @@ fn a_white_image_over_a_whole_flat_face_raises_it_by_the_height() {
     println!("{} triangles in {:?}", m.triangles.len(), started.elapsed());
     assert!(closed(&m));
     let added = volume(&m) - 4000.0;
-    let border = 1.5 * (r.resolution + GRADE * 4.5);
+    let border = wall_at_most(r.resolution);
     assert!((400.0 - 80.0 * border / 2.0..=400.0).contains(&added), "{added}");
     let top = m.positions.iter().map(|p| p.z).fold(f64::MIN, f64::max);
     assert!((top - 11.0).abs() < 1e-9, "{top}");
 
     // Sunk rather than raised: the same points move the same distance the other way, and a
-    // prism's volume is linear in its heights, so exactly as much is taken away.
-    let sunk = relief(&body, &image, &Relief { engrave: true, ..r }).unwrap();
-    assert!((volume(&sunk) - 4000.0 + added).abs() < 1e-6, "{}", volume(&sunk));
+    // prism's volume is linear in its heights, so exactly as much is taken away before points are
+    // thinned. Thinned, each surface lies within a twentieth of the resolution of that: over the
+    // wall (80 mm by at most 1 mm and its width) it holds at most so much more or less.
+    let sunk = Relief { engrave: true, ..r };
+    let whole = |r: &Relief| volume(&relief_with(&body, &image, r, false, FINER, false).unwrap()) - 4000.0;
+    assert!((whole(&r) + whole(&sunk)).abs() < 1e-6, "{} {}", whole(&r), whole(&sunk));
+    let taken = 4000.0 - volume(&relief(&body, &image, &sunk).unwrap());
+    assert!((taken - added).abs() < 2.0 * 80.0 * (1.0 + border) * 0.05 * r.resolution, "{taken} {added}");
     // Inverted, white is low: nothing moves.
     let none = relief(&body, &image, &Relief { invert: true, ..r }).unwrap();
     assert_eq!(none.moved, 0);
@@ -217,16 +227,18 @@ fn a_relief_taller_than_a_bore_is_refused_with_the_height_that_fits() {
     assert!(closed(&fits));
 }
 
-/// More triangles than allowed is refused with the count.
+/// More triangles than allowed is refused with the count; many times more than allowed, before
+/// they are thinned and counted.
 #[test]
 fn too_many_triangles_are_refused() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
     let image = flat(30, 30, 1.0);
-    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), max_triangles: 100, ..top_relief() };
-    let Err(ReliefError::TooManyTriangles { count, cap: 100 }) = relief(&body, &image, &r) else {
+    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), max_triangles: 1000, ..top_relief() };
+    let Err(ReliefError::TooManyTriangles { count, cap: 1000 }) = relief(&body, &image, &r) else {
         panic!("refused");
     };
-    assert!(count > 100);
+    assert!(count > 1000);
+    assert_eq!(relief(&body, &image, &Relief { max_triangles: 100, ..r }), Err(ReliefError::TooFine));
 }
 
 /// Numbers out of range and a centre off the face are refused, never meshed.
@@ -645,7 +657,7 @@ fn as_mesh(body: &Body) -> Body {
 /// The box of the first test as a mesh body (its top two triangles) takes the same white image:
 /// the top's points rise 1 mm and its border stays. A side is cut until it is no longer than the
 /// size asked at its ends, so a border row triangle reaches at most the size asked at the border
-/// in from it: 0.5 mm + 0.25 × 4.5 mm, as there. Its frame is the solid's: the centre on the top,
+/// in from it: half the 0.5 mm resolution. Its frame is the solid's: the centre on the top,
 /// facing up, its width along X; a point off the mesh is taken onto it.
 #[test]
 fn a_mesh_body_takes_a_relief_as_the_solid_does() {
@@ -661,7 +673,7 @@ fn a_mesh_body_takes_a_relief_as_the_solid_does() {
     println!("{} triangles in {:?}", m.triangles.len(), started.elapsed());
     assert!(closed(&m));
     let added = volume(&m) - 4000.0;
-    let border = on_mesh::CUT * (0.5 + GRADE * 4.5);
+    let border = on_mesh::CUT * 0.25;
     assert!((400.0 - 80.0 * border / 2.0..=400.0).contains(&added), "{added}");
     let top = m.positions.iter().map(|p| p.z).fold(f64::MIN, f64::max);
     assert!((top - 11.0).abs() < 1e-9, "{top}");
@@ -1051,4 +1063,54 @@ fn a_wrapped_image_stands_the_height_off_a_turned_spline() {
     assert!((most - 0.5).abs() < 2e-3, "{most}");
     let full = m.positions.iter().filter(|q| (**q - at).x.abs() < 3.0 && q.y.abs() < 3.0 && (q.z - at.z).abs() < 3.0);
     assert!(full.clone().count() > 0 && full.clone().all(|q| (off(q) - 0.5).abs() < 2e-3));
+}
+
+/// An image raised right up to the face's border climbs from it in a wall, however far from there
+/// the image's own slopes are: past the widest the wall can be, the top of a 40 × 40 box is at its
+/// full height all round, and at the border at the box's. White over the whole top, its edge 30 mm
+/// outside; white tiles, which have no slope anywhere; dark high; a base offset; and sunk. The
+/// same on the box as a mesh body. A climb of 0.2 mm, less than the resolution, takes triangles as
+/// long as the resolution: twice as wide a wall. Where the image is dark along the border, the
+/// border asks for nothing.
+#[test]
+fn an_image_raised_up_to_the_border_climbs_from_it_in_a_wall() {
+    let solid = box_solid(v(0.0, 0.0, 0.0), v(40.0, 40.0, 10.0)).unwrap();
+    let mesh = as_mesh(&solid);
+    let at = v(20.0, 20.0, 10.0);
+    let (white, black) = (flat(10, 10, 1.0), flat(10, 10, 0.0));
+    let r = Relief { face: face_at(&solid, at), anchor: at, width: 100.0, resolution: 0.4, ..top_relief() };
+    let cases = [
+        (&white, r, 11.0),
+        (&white, Relief { tile: true, width: 10.0, ..r }, 11.0),
+        (&black, Relief { invert: true, ..r }, 11.0),
+        (&black, Relief { base: 1.0, ..r }, 11.0),
+        (&white, Relief { engrave: true, ..r }, 9.0),
+        (&white, Relief { height: 0.2, ..r }, 10.2),
+    ];
+    let off = 0.05 * r.resolution;
+    for (image, r, want) in cases {
+        let bodies: &[&Body] = if r.tile { &[&solid] } else { &[&solid, &mesh] };
+        for body in bodies {
+            let m = relief(body, image, &r).unwrap();
+            assert!(closed(&m));
+            let wall = wall_at_most(if r.height < r.resolution { 2.0 * r.resolution } else { r.resolution });
+            for k in 0..=50 {
+                // Along two of the border's sides, clear of the corners.
+                let along = 1.0 + 38.0 * f64::from(k) / 50.0 + 1e-4;
+                for (x, y) in [(wall, along), (along, 40.0 - wall)] {
+                    let z = top_at(&m, x, y);
+                    assert!((z - want).abs() <= off + 1e-9, "{z} at ({x}, {y}), not {want}: {r:?}");
+                }
+                assert!((top_at(&m, 1e-9, along) - 10.0).abs() < 1e-6);
+            }
+        }
+    }
+    let small = Relief { width: 5.0, ..r };
+    let border = |r: &Relief, image: &Grey| {
+        let map = map::FaceMap::new(&solid, r.face, at, 0.0, r.mapping).unwrap();
+        let picture = Picture::new(image, r, r.width, r.width, FINER);
+        border::Border::new(&[[v(0.0, 0.0, 10.0), v(40.0, 0.0, 10.0)]], r, FINER, |p| map.image_xy(p).map(|xy| picture.level(xy)))
+    };
+    assert!(border(&small, &white).is_level() && border(&r, &black).is_level());
+    assert!((border(&r, &white).size(v(20.0, 8.0, 10.0)) - (0.2 + GRADE * 8.0)).abs() < 1e-9);
 }

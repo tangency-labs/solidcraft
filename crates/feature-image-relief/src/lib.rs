@@ -7,7 +7,8 @@
 //! a step sharper than a triangle would otherwise come out as spikes wherever the triangles'
 //! corners fall. The body is meshed by the kernel's mesh path with a size field that asks for fine
 //! triangles only where the image has a slope or its edge ([`Grey::detail_distance`]), finer still
-//! on a wall steeper than it is wide, and coarser ones farther from it. Each point inside the face then
+//! on a wall steeper than it is wide, and coarser ones farther from it; and as fine along the face's
+//! border where the image raises the face right up to it (`border`). Each point inside the face then
 //! moves along the face's normal there by the image's level under it; the face's border points
 //! stay, so the face still meets its neighbours and the mesh stays closed. The face's sides are
 //! then turned to run along the walls rather than across them (`align`), and the points its
@@ -18,6 +19,7 @@
 //! height that fits.
 
 mod align;
+mod border;
 mod grey;
 mod map;
 mod on_mesh;
@@ -34,6 +36,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::{FaceSurface, MESH_MIN_ANGLE, MeshSpec, ShapeLimit, face_surface, probe, watch};
 
+use border::Border;
 use map::FaceMap;
 use picture::{Level, Picture};
 
@@ -258,6 +261,18 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
         (iw, ih) = (iw * fit, ih * fit);
     }
     let picture = Picture::new(image, r, iw, ih, finer);
+    // A twentieth of the resolution off the surface at most.
+    let face_chord = (r.resolution * 0.05).max(body.size() * 1e-6);
+    let lines = body.edge_polylines(face_chord).map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    let lines: Vec<[Vec3; 2]> = (body.record().edges.iter().zip(&lines))
+        .filter(|(e, _)| {
+            // An edge to another face: a seam of the face's own moves with it.
+            let here = |f: u32| f as usize == r.face;
+            e.uses.iter().any(|u| here(u.face)) && e.uses.iter().any(|u| !here(u.face))
+        })
+        .flat_map(|(_, points)| points.windows(2).filter_map(|w| Some([*w.first()?, *w.get(1)?])))
+        .collect();
+    let border = Border::new(&lines, r, finer, |p| map.image_xy_within(p, r.resolution).map(|xy| picture.level(xy)));
     // Once asked to stop, no point asks for finer triangles: the mesher then soon has no more to
     // split, on whichever thread it asks.
     let watched = watch::current();
@@ -265,17 +280,16 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
         if watched.as_ref().is_some_and(|w| w.cancelled()) {
             return f64::NAN;
         }
-        map.image_xy_within(p, r.resolution).map_or(f64::NAN, |xy| picture.size(xy))
+        map.image_xy_within(p, r.resolution).map_or(f64::NAN, |xy| picture.size(xy).min(border.size(p)))
     };
-    // A twentieth of the resolution off the surface at most. A flat face has no curve to follow,
-    // and its triangles are as fine as the size field asks: the body's other faces are then
-    // meshed as a standard export meshes them (unless that is finer), not to the relief's
-    // tolerance. A curved face takes the relief's tolerance everywhere, the others with it.
-    let face_chord = (r.resolution * 0.05).max(body.size() * 1e-6);
+    // A flat face has no curve to follow, and its triangles are as fine as the size field asks: the
+    // body's other faces are then meshed as a standard export meshes them (unless that is finer),
+    // not to the relief's tolerance. A curved face takes the relief's tolerance everywhere, the
+    // others with it.
     let flat = matches!(face_surface(body, r.face), Some(FaceSurface::Plane { .. }));
     let chord = if flat { face_chord.max(body.size() * EXPORT_CHORD).max(MIN_CHORD) } else { face_chord };
     let spec = MeshSpec { chord, size: None, min_angle: MESH_MIN_ANGLE };
-    let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if picture.has_detail() { Some(&size_at) } else { None };
+    let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if picture.has_detail() || !border.is_level() { Some(&size_at) } else { None };
     let (mesh, stats) = body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
     go_on()?;
     // The mesher stopped at the most points it gives a face, with triangles longer than asked left:
