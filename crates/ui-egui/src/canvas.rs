@@ -603,6 +603,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let triad = crate::dialogs_move::triad(app, &d);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
         dragging |= rotation.is_some_and(|(_, changed)| changed);
+        // The press on a handle queued giving the keyboard back to the field that had it before
+        // (X Distance after a pick) once the pointer is idle. The box takes it for the dragged
+        // value instead, so a number typed straight after the drag edits that axis.
+        if dragging && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
+            d.restore_value_focus = false;
+        }
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
         // handle takes the press and the drag never reaches the model (#6608).
         let mut place = box_place(app, proj);

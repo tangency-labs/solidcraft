@@ -6,7 +6,7 @@ use serde_json::json;
 use solidcraft_engine::forms_prototype::{FormTargetSpace, FormTransformStamp};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 use solidcraft_viewport_egui::ViewportCallback;

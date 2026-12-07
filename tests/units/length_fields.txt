@@ -546,6 +546,8 @@ joint.edit .offset LengthExpr
 joint.edit .offset_x LengthExpr
 joint.edit .offset_y LengthExpr
 joint.edit .translate_world Point3
+markup.add .at Point3
+markup.edit .at Point3
 mesh.convert .tolerance LengthExpr
 mesh.section_stack .from LengthExpr
 mesh.section_stack .plane<SketchPlane>.face Point3

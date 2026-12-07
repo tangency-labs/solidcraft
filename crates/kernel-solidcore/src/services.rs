@@ -41,13 +41,10 @@ pub use solidcraft_kernel_services::form_pipe;
 pub use solidcraft_kernel_services::form_subdivision;
 pub use solidcraft_kernel_services::forms_view_queries;
 pub use solidcraft_kernel_services::ordered_solve;
-pub use solidcraft_kernel_services::parameter_line;
-pub use solidcraft_kernel_services::rational_rim;
 /// Bounded ray proofs against a record's faces (forms picking).
 pub use solidcraft_kernel_services::ray;
 pub use solidcraft_kernel_services::ray_spline;
 pub use solidcraft_kernel_services::ray_tensor;
-pub use solidcraft_kernel_services::spline_space;
 
 pub use crate::placement::Rigid;
 

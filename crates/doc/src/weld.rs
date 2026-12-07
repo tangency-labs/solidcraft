@@ -451,10 +451,11 @@ impl WeldSettings {
         Ok(())
     }
 
-    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard,
-    /// with the user's own silent band where set (Q135, Q190).
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
+    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(Family::of(&self.symbol_standard), joint, deviation, sizes, level)
+        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }

@@ -228,7 +228,7 @@ impl JsonSchema for StyleParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let names: Vec<Value> = VisualStyle::ALL.iter().filter_map(|s| serde_json::to_value(s).ok()).collect();
         json_schema!({
-            "description": "How the model draws: visible (the default), visible_hidden, shaded, shaded_visible or shaded_visible_hidden.",
+            "description": "How the model draws: visible (the default), visible_hidden, shaded, shaded_visible, shaded_visible_hidden or unlit_visible (assigned colours without lighting, with visible edges).",
             "type": "string",
             "enum": names
         })

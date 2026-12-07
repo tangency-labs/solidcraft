@@ -6459,8 +6459,8 @@ fn a_refused_round_that_names_a_radius_to_try_searches_for_it() {
     assert_eq!(model.result(fillet).and_then(|r| r.error.clone()), None);
 }
 
-/// A round refused because it would cut through a thin wall into the hollow behind it names
-/// the radius at which it opens directly without searching (#10849; the kernel rig's 1668 case).
+/// A round refused because it would cut through a thin wall into the hollow behind it names,
+/// without searching, a radius solidcore built it at (#10849; the kernel rig's 1668 case).
 /// A 104 x 64 x 42 box hollowed 2 mm from the inside, open at the bottom: an R7 round of the
 /// outer top edge at (32, 42) has its centre at (32 - r, 42 - r), and its arc uncovers the
 /// hollow's corner (30, 40) where sqrt2 (r - 2) = r, r = 4 + 2 sqrt2 = 6.828427.
@@ -6497,8 +6497,10 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
     let error = model.result(fillet).and_then(|r| r.error.clone()).unwrap_or_default();
-    assert!(error.contains("into the hollow at (0.000, 30.000, 40.000) and open the part"), "{error}");
-    assert!(error.contains("the largest radius that fits is 6.828"), "{error}");
+    // solidcore's own refusal (the adapter's hollow check is gone), naming the radius its
+    // estimate built at, 6.818444, just under the 4 + 2√2 the wall opens at
+    assert!(error.contains("the blend would break through a wall into the hollow behind it"), "{error}");
+    assert!(error.contains("it builds at a radius of 6.818"), "{error}");
     assert_eq!(work.blends, 1, "{work:?}");
     assert_eq!(work.fit_searches, 0, "{work:?}");
 }
@@ -14243,6 +14245,83 @@ fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
     assert_eq!((ok.blends, ok.unchecked_builds_taken), (0, 1), "OK took the preview's round");
     let took = m.result(round).unwrap();
     assert_eq!((&took.error, &took.warning, &took.error_code), (&made.error, &made.warning, &made.error_code));
+}
+
+/// #27285: decode/input refusals on `FeatureKind::Import` settle once under `Rigor::Fast`
+/// (`certify_geometry = false`) and cache in preview without a redundant `Certified` retry, while
+/// kernel-level import failures (`KernelError::Failed`) still retry under `Certified`.
+#[test]
+fn a_failing_import_is_refused_once_with_certify_geometry_off() {
+    const INVALID_STEP: &str = "not a step file";
+    const EMPTY_STEP: &str = "\
+ISO-10303-21;\n\
+HEADER;\n\
+FILE_DESCRIPTION(('empty'),'2;1');\n\
+FILE_NAME('empty.step','2026-01-01T00:00:00',(''),(''),'','','');\n\
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n\
+ENDSEC;\n\
+DATA;\n\
+ENDSEC;\n\
+END-ISO-10303-21;\n";
+
+    kernel::rigor::following_designs(|| {
+        let mut doc = Document::new("invalid import");
+        doc.certify_geometry = false;
+        let invalid_kind = FeatureKind::Import {
+            file: "invalid.step".into(),
+            step: Arc::from(INVALID_STEP),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        let import_id = doc.add_feature(invalid_kind, Some("ImportInvalid")).unwrap();
+
+        let mut fast = Model::new();
+        let fast_work = counted(|| fast.evaluate(&doc));
+        let fast_error = fast.result(import_id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(!fast_error.is_empty(), "decode failure expected");
+        assert_eq!(fast_work.imports_read, 1, "a decode-failing import must not retry under Certified: {fast_work:?}");
+
+        let mut certified_doc = doc.clone();
+        certified_doc.certify_geometry = true;
+        let mut certified = Model::new();
+        let certified_work = counted(|| certified.evaluate(&certified_doc));
+        let certified_error = certified.result(import_id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert_eq!(certified_work.imports_read, 1, "{certified_work:?}");
+        assert_eq!(fast_error, certified_error, "Fast and Certified must report the exact same decode error");
+
+        // Preview and OK on a shared model cache: the settled decode refusal is cached and not re-read.
+        let mut base = Model::new();
+        let mut preview = base.clone();
+        preview.set_preview(true);
+        let preview_work = counted(|| preview.evaluate(&doc));
+        assert_eq!(preview_work.imports_read, 1, "{preview_work:?}");
+        assert_eq!(preview.result(import_id).and_then(|r| r.error.clone()).unwrap_or_default(), fast_error);
+
+        let ok_work = counted(|| base.evaluate(&doc));
+        assert_eq!(ok_work.imports_read, 0, "OK takes the settled decode refusal from cache: {ok_work:?}");
+        assert_eq!(base.result(import_id).and_then(|r| r.error.clone()).unwrap_or_default(), fast_error);
+
+        // A kernel-level `Failed` import refusal (`STEP import: no bodies`) is NOT settled at Fast
+        // and still keeps the Certified retry.
+        let mut empty_doc = Document::new("empty import");
+        empty_doc.certify_geometry = false;
+        let empty_kind = FeatureKind::Import {
+            file: "empty.step".into(),
+            step: Arc::from(EMPTY_STEP),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        let empty_id = empty_doc.add_feature(empty_kind, Some("ImportEmpty")).unwrap();
+        let mut empty_model = Model::new();
+        let empty_work = counted(|| empty_model.evaluate(&empty_doc));
+        let empty_error = empty_model.result(empty_id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(empty_error.contains("STEP import: no bodies"), "{empty_error}");
+        assert_eq!(empty_work.imports_read, 2, "KernelError::Failed import must keep Certified retry: {empty_work:?}");
+    });
 }
 
 mod chain_order_tests {

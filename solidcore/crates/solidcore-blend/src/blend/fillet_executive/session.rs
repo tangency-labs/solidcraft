@@ -3721,6 +3721,24 @@ impl<'target> FilletSession<'target> {
         self.objects.roll_over_ends = ends;
     }
 
+    /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend (one that
+    /// adds material) whose rail runs off its face across convex rims is trimmed by the
+    /// planar walls beyond them (keep-surface overflow) instead of refused as a concave
+    /// overflow. On by default; the ops blend turns it off only to build again a blend that
+    /// took the trim ([`Self::took_concave_overflow_trim`]) and then failed, so it gets the
+    /// refusal it had before the trim. Set it before [`Self::do_filleting`].
+    pub fn set_concave_overflow_trim(&mut self, on: bool) {
+        self.executive.concave_overflow_trim = on;
+    }
+
+    /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
+    /// (a rail's run off its face handed to the walls beyond it), whatever the session's
+    /// outcome.
+    #[must_use]
+    pub fn took_concave_overflow_trim(&self) -> bool {
+        self.executive.took_concave_overflow_trim
+    }
+
     /// How chamfers meeting at a vertex where every edge is chamfered close the corner
     /// (the blend corner's chamfer event, WR-716): the Mitre (the chamfer planes run on to
     /// meet each other) or the Facet (one plane through the rails' crossings), refused
@@ -6939,6 +6957,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
     ) -> Result<()> {
         self.classification()
             .classify(k, target, pseudo, face, class)
+    }
+    fn trims_concave_overflow(&self) -> bool {
+        self.executive.concave_overflow_trim
     }
     fn continued_cliff(&self, vertex: VertexId, edge: EdgeId) -> Option<FaceId> {
         use crate::blend::blend_corner::BlendCornerEvent;

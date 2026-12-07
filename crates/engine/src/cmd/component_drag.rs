@@ -4,6 +4,8 @@
 //! (`joint.reach` moves those as far as their joints allow). A chain of joints joined to nothing
 //! fixed moves as one, so its joints stay as they are.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::Value;
 use solidcraft_doc::{mat_inverse, mat_mul};
 
@@ -16,6 +18,19 @@ use crate::{EngineError, Result, Session};
 #[path = "component_drag_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
+
+#[cfg(test)]
+#[path = "component_drag_perf_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod perf_tests;
+
+// Element visits and lookups `drag_group` makes, to prove its cost in tests.
+#[cfg(test)]
+thread_local!(static PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+#[cfg(test)]
+fn probe(n: usize) {
+    PROBES.with(|p| p.set(p.get() + n as u64));
+}
 
 /// Most placements one drag moves (the dragged one and the chain of joints it is in).
 const MAX_MOVED: usize = 1000;
@@ -48,21 +63,60 @@ impl Session {
             }
             return Err(refused(format!("{} is held in {group} by a rigid group: drag {group}, or Unlock Contents first", placement.name)));
         }
-        // Is `o` the placement `top` or inside its component (in every placement of it)?
-        let within = |o: u64, top: u64| -> bool {
-            if o == top {
-                return true;
-            }
-            let (Some(o), Some(top)) = (doc.occurrences.iter().find(|x| x.id == o), doc.occurrences.iter().find(|x| x.id == top)) else {
-                return false;
-            };
-            o.parent != 0 && doc.component_within(o.parent, top.component)
-        };
+        // Index once what the sweeps below look up: each placement's (parent, component), each
+        // component's parent, and the components around each placement a joint names.
+        // The first entry of a duplicated id wins, as `find` did.
+        let mut occ = HashMap::new();
+        for o in &doc.occurrences {
+            occ.entry(o.id).or_insert((o.parent, o.component));
+        }
+        let mut comp_parent = HashMap::new();
+        for c in &doc.components {
+            comp_parent.entry(c.id).or_insert(c.parent);
+        }
+        #[cfg(test)]
+        probe(doc.occurrences.len() + doc.components.len());
         let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
+        let mut around: HashMap<u64, Vec<u64>> = HashMap::new();
+        for id in std::iter::once(dragged).chain(joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence])) {
+            let Some(&(parent, _)) = occ.get(&id) else { continue };
+            if parent == 0 || around.contains_key(&id) {
+                continue;
+            }
+            // The components `component_within(parent, _)` compares with: the same at most 1000
+            // steps up, the last being 0 or one with no component (a loop only repeats them).
+            let mut chain = Vec::new();
+            let mut c = parent;
+            for _ in 0..1000 {
+                chain.push(c);
+                #[cfg(test)]
+                probe(1);
+                match comp_parent.get(&c) {
+                    Some(&up) if c != 0 => c = up,
+                    _ => break,
+                }
+            }
+            around.insert(id, chain);
+        }
+        // Is `o` the placement `top` or inside its component (in every placement of it)? `o` is
+        // always the dragged placement or one a joint names, so `around` has it unless it is no
+        // placement or sits at the root.
+        let within = |o: u64, top: u64| -> bool {
+            #[cfg(test)]
+            probe(1 + around.get(&o).map_or(0, Vec::len));
+            o == top || occ.get(&top).is_some_and(|&(_, tc)| around.get(&o).is_some_and(|a| a.contains(&tc)))
+        };
         let mut members = vec![dragged];
+        let mut member_ids = HashSet::from([dragged]);
+        let mut member_components: HashSet<u64> = occ.get(&dragged).map(|&(_, c)| c).into_iter().collect();
         // Grow the chain one joint at a time; each pass adds a member or stops.
         for _ in 0..MAX_MOVED {
-            let inside = |o: u64| members.iter().any(|m| within(o, *m));
+            // `members.iter().any(|m| within(o, *m))`, through the members' components.
+            let inside = |o: u64| {
+                #[cfg(test)]
+                probe(1 + around.get(&o).map_or(0, Vec::len));
+                member_ids.contains(&o) || around.get(&o).is_some_and(|a| a.iter().any(|c| member_components.contains(c)))
+            };
             let next = joints.iter().find_map(|j| match (inside(j.a.occurrence), inside(j.b.occurrence)) {
                 (true, false) => Some((j, j.b.occurrence)),
                 (false, true) => Some((j, j.a.occurrence)),
@@ -88,6 +142,8 @@ impl Session {
                 return Err(refused(format!("{} holds {} to the assembly it is in: drag {}", joint.name, placement.name, name(other))));
             }
             members.push(other);
+            member_ids.insert(other);
+            member_components.extend(occ.get(&other).map(|&(_, c)| c));
             if members.len() > MAX_MOVED {
                 return Err(refused(format!("the chain of joints {} is in moves more than {MAX_MOVED} parts", placement.name)));
             }

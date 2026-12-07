@@ -3769,6 +3769,23 @@ fn bend_notes(s: &mut Session) -> Vec<String> {
 }
 
 #[test]
+fn a_bend_folds_its_note_onto_the_middle_of_the_bend() {
+    // A 90° flange on the base's 100 mm edge along y = 0: its one bend runs from x = 0 to 100, so
+    // the middle of its line is at x = 50, and it lies on the sheet round the bend, the inside
+    // radius (1 mm) or the outside one (1 + 2 mm thick) from the bend's axis. Its note is the
+    // DXF's text.
+    let s = shop_bend(90.0, None);
+    let bends = s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds");
+    assert_eq!(bends.len(), 1, "{bends:?}");
+    let b = &bends[0];
+    assert_eq!(b.info.note(solidcraft_doc::sheet::AngleDisplay::Bend, 1.0, 3), "B1 UP 90° R1");
+    let (on, way) = b.axis;
+    let from_axis = (b.at - on).cross(way).len();
+    assert!((from_axis - 1.0).abs() < 1e-6 || (from_axis - 3.0).abs() < 1e-6, "{from_axis} from the axis: {b:?}");
+    assert!((b.at.x - 50.0).abs() < 1e-6 && way.x.abs() > 1.0 - 1e-9, "{b:?}");
+}
+
+#[test]
 fn the_bend_table_gives_the_included_angle_beside_the_bend_angle() {
     // 180° less the bend angle whatever the rule shows: a 58° bend leaves 122°, a 90° one 90°.
     for (deg, included) in [(58.0, 122.0), (90.0, 90.0)] {

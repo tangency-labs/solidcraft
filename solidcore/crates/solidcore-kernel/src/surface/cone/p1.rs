@@ -1963,6 +1963,36 @@ impl Cone {
         Ok(inv)
     }
 
+    /// Not upstream (#27195): [`Self::step_inversion`]'s parameters and location for a
+    /// point the caller built on this surface, without the test that it lies on it
+    /// ([`SurfOfRevolution::step_parameters_built_on`], the point mirrored through the
+    /// apex and back as there); `None` unless the generator is a planar line, and the
+    /// caller then uses the tested inversion ([`Self::step_inversion`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the apex and of [`SurfOfRevolution::step_parameters_built_on`].
+    pub fn step_parameters_built_on(
+        &self,
+        k: &Kernel,
+        point_on_surf: Point3,
+        tol_3d: f64,
+    ) -> Result<Option<ConeStepInversion>> {
+        let pos = self.positive_point(k, point_on_surf)?;
+        let Some(r) = self.rev.step_parameters_built_on(k, pos.point, tol_3d)? else {
+            return Ok(None);
+        };
+        let mut inv = ConeStepInversion {
+            uv: r.uv,
+            location: r.location,
+            inside: r.inside,
+        };
+        if pos.negated {
+            inv.uv.y = 2.0 * pos.apex_param - inv.uv.y;
+        }
+        Ok(Some(inv))
+    }
+
     /// Not upstream (#2578): [`Self::step_inversion`] without the cone's domain
     /// ([`SurfOfRevolution::step_inversion_unbounded`] on the base parts, the point
     /// mirrored through the apex and back as there); a non-planar generator inverts

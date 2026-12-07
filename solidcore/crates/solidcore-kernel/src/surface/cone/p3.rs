@@ -1143,10 +1143,12 @@ impl Cone {
                 if faces { contact_tol_3d(k) } else { 0.0 },
             )?;
             let count = intersection.count();
+            // (each point with whether the solve put it on both circles: a crossing is; a
+            // tangent point is midway between the circles' nearest points)
             let points = match intersection {
                 CircleCircle::None => Vec::new(),
-                CircleCircle::Tangent(p) => vec![p],
-                CircleCircle::Crossing(p, q) => vec![p, q],
+                CircleCircle::Tangent(p) => vec![(p, false)],
+                CircleCircle::Crossing(p, q) => vec![(p, true), (q, true)],
                 CircleCircle::Coincident => return Ok(true),
             };
             // Axes within EFF_ZERO_SQRT are parallel here, but a move along `axis` leaves `other`
@@ -1156,7 +1158,7 @@ impl Cone {
             } else {
                 other_axis
             };
-            for point in points {
+            for (point, on_both) in points {
                 let line_point = point + (min - param) * axis;
                 // Upstream tests the bottom end of the line, which lies outside a face
                 // domain trimmed above the surface's own bottom, and skips the whole
@@ -1165,9 +1167,35 @@ impl Cone {
                 // ranges (to the tolerance); the inversions below decide the rest.
                 let test_point = line_point + 0.5 * (max - min) * axis;
                 let other_test_point = point + ((min - param) + 0.5 * (max - min)) * other_along;
+                // `ParallelCrossingOnBoth` (#27195): a crossing is a point the circle solve
+                // put on both cylinders' circles in the plane through `bottom` normal to
+                // `axis`, and each test point runs from it along its own cylinder's axis, so
+                // each lies on its cylinder by construction (up to the branch's own angle x
+                // length, `angle < EFF_ZERO_SQRT`). Its inversions give the parameters only;
+                // a membership test at `zero` here dropped both lines of two cylinders far
+                // from the origin, whose turned points miss their generators by the
+                // coordinates' rounding (1.5e-11 and 1.9e-11 against 1.1e-11), and the
+                // bodies were never cut. A tangent point is not on both: walls in contact
+                // (`circle_coplanar_circle_intersect_in_contact`) give the point midway
+                // between the circles, half the overlap off each, and the membership test
+                // still decides it, as before. So does a cylinder whose generator is not a
+                // planar line (a record read with `planar_generator` off), for which the
+                // closed form answers `None`: each surface on its own, as upstream. The
+                // sweep and the face domains below still decide whether a line is kept.
                 let zero = EFF_ZERO * (1.0 + line_point.max_dimension());
-                let inv = intersection_inversion(self, k, test_point, zero)?;
-                let other_inv = intersection_inversion(other, k, other_test_point, zero)?;
+                let invert = |cone: &Self, point: Point3| -> Result<Option<ConeStepInversion>> {
+                    let built_on = if on_both {
+                        cone.step_parameters_built_on(k, point, zero)?
+                    } else {
+                        None
+                    };
+                    match built_on {
+                        Some(inv) => Ok(Some(inv)),
+                        None => intersection_inversion(cone, k, point, zero),
+                    }
+                };
+                let (inv, other_inv) =
+                    (invert(self, test_point)?, invert(other, other_test_point)?);
                 let (Some(inv), Some(other_inv)) = (inv, other_inv) else {
                     continue;
                 };
@@ -1884,6 +1912,33 @@ mod tests {
             assert!(!more);
             assert_axial_lines(&out, [a, b], 2, 0.0, 10.0);
             assert_eq!(out.curve_types, vec![TsectCurveType::Crossing; 2]);
+        }
+    }
+
+    /// #27195: a cylinder read with its generator flagged non-planar has no closed-form
+    /// inversion for a point built on it, and the parallel branch inverts its crossing
+    /// points with the tested inversion, as upstream: the issue711 holes, either or both
+    /// so flagged, still cross in both lines, in either order.
+    #[test]
+    fn parallel_cylinders_flagged_non_planar_keep_both_crossing_lines() {
+        let k = Kernel::default();
+        for flags in 1..4 {
+            let mut a = cylinder(&k, Vec3::new(6.0, 0.0, -1.0), false, false, false);
+            let mut b = cylinder(&k, Vec3::new(3.0, 5.196, -1.0), false, false, false);
+            a.rev.planar_generator = flags & 1 == 0;
+            b.rev.planar_generator = flags & 2 == 0;
+            let da = axial_domain(&k, &a, 1.0, 11.0);
+            let db = b.rev().base().natural_uv_domain();
+            for (a, da, b, db) in [(&a, da, &b, db), (&b, db, &a, da)] {
+                let (more, out) = a.intersect_with_cone(&k, &da, b, &db, Some(1e-7)).unwrap();
+                assert!(!more, "flags={flags}");
+                assert_axial_lines(&out, [a, b], 2, 0.0, 10.0);
+                assert_eq!(
+                    out.curve_types,
+                    vec![TsectCurveType::Crossing; 2],
+                    "flags={flags}"
+                );
+            }
         }
     }
 

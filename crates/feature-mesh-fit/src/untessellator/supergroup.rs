@@ -456,29 +456,19 @@ pub fn join_neighbours(mesh: &Mesh, groups: Vec<Group>, owner: &mut [i64], watch
         }
     };
     // the touching pieces (two groups or more) of the free groups a candidate holds
-    let pieces = |c: usize, free: &[bool]| -> Vec<Vec<usize>> {
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for (&(a, b), &angle) in &steepest {
+        adj[a].push((b, angle));
+    }
+    let mut bufs = PieceBufs::new(n);
+    let mut pieces = |c: usize, free: &[bool]| -> Vec<Vec<usize>> {
         let s = candidates[c];
         let crease = super::grow::crease_for(mesh, s.kind());
         let members: Vec<usize> = holds[c].iter().copied().filter(|&g| free[g]).collect();
         if members.len() < 2 {
             return Vec::new();
         }
-        let cls: std::collections::HashMap<usize, u8> = members.iter().map(|&g| (g, class(&groups[g], &s))).collect();
-        let mut rep: Vec<usize> = (0..n).collect();
-        for (i, &a) in members.iter().enumerate() {
-            for &b in &members[i + 1..] {
-                let joins = steepest.get(&(a, b)).is_some_and(|&angle| angle < crease) && cls[&a] == cls[&b];
-                if joins {
-                    let (ra, rb) = (find(&mut rep, a), find(&mut rep, b));
-                    rep[ra.max(rb)] = ra.min(rb);
-                }
-            }
-        }
-        let mut by_root: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
-        for &g in &members {
-            by_root.entry(find(&mut rep, g)).or_default().push(g);
-        }
-        by_root.into_values().filter(|p| p.len() >= 2).collect()
+        touching_pieces(&members, &adj, crease, |g| class(&groups[g], &s), &mut bufs)
     };
     let mut free = vec![true; n];
     let mut joins: Vec<(Vec<usize>, Surface)> = Vec::new();
@@ -700,3 +690,57 @@ fn find(parent: &mut [usize], i: usize) -> usize {
     }
     r
 }
+
+/// A group that is not one of the members being joined (touching_pieces' `cls` buffer).
+const NOT_MEMBER: u8 = u8::MAX;
+
+/// touching_pieces' buffers, indexed by group and reused across calls: union-find parents, and each member's verdict.
+pub(crate) struct PieceBufs {
+    rep: Vec<usize>,
+    cls: Vec<u8>,
+}
+
+impl PieceBufs {
+    pub(crate) fn new(n: usize) -> Self {
+        PieceBufs { rep: (0..n).collect(), cls: vec![NOT_MEMBER; n] }
+    }
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// The touching pieces (two groups or more) of `members` (ascending): groups joined by an edge below `crease` (`adj`:
+/// each group's higher-numbered neighbours with the steepest edge) when their `class` is the same. Pieces ascend by
+/// their lowest group, and list their groups ascending.
+pub(crate) fn touching_pieces(
+    members: &[usize],
+    adj: &[Vec<(usize, f64)>],
+    crease: f64,
+    class: impl Fn(usize) -> u8,
+    bufs: &mut PieceBufs,
+) -> Vec<Vec<usize>> {
+    for &g in members {
+        bufs.rep[g] = g;
+        bufs.cls[g] = class(g);
+    }
+    for &a in members {
+        for &(b, angle) in &adj[a] {
+            #[cfg(test)]
+            PROBES.with(|p| p.set(p.get() + 1));
+            if angle < crease && bufs.cls[b] == bufs.cls[a] {
+                let (ra, rb) = (find(&mut bufs.rep, a), find(&mut bufs.rep, b));
+                bufs.rep[ra.max(rb)] = ra.min(rb);
+            }
+        }
+    }
+    let mut by_root: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for &g in members {
+        by_root.entry(find(&mut bufs.rep, g)).or_default().push(g);
+        bufs.cls[g] = NOT_MEMBER;
+    }
+    by_root.into_values().filter(|p| p.len() >= 2).collect()
+}
+
+#[cfg(test)]
+#[path = "supergroup_pieces_tests.rs"]
+mod pieces_tests;

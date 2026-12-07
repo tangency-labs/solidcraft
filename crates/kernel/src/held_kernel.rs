@@ -142,6 +142,54 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
     first
 }
 
+/// The answer to `ask` of the kernel the route asks first for the modelling operation `what`
+/// (its name). `None` when no kernel is asked, or when it does not take the operation, or fails or
+/// panics (logged): solidcore runs it then, the fallback counted
+/// ([`solidcraft_kernel_api::asked::fell_back`]). `Some(Err(..))` when the kernel did not make it
+/// and the run refuses solidcore's answer instead ([`Fallback::Refuse`],
+/// [`crate::KernelError::Refused`]).
+///
+/// The adapter keeps the same ask for the operations whose choice it still makes (its `route/`
+/// and the operations that ask mid-way), until those move up here too.
+#[cfg(feature = "solidcore")]
+pub(crate) fn ask<T>(
+    what: &str,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+) -> Option<crate::Result<T>> {
+    use solidcraft_kernel_api::asked::{Outcome, counted};
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    let name = kernel.backend().0;
+    // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
+    // loopback) runs them on its own forms of the bodies, which it does not hold as bodies.
+    let answer = || bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from);
+    let why = match crate::guard(what, answer) {
+        Ok(Some(made)) => {
+            counted(what, name, Outcome::Made);
+            return Some(Ok(made));
+        }
+        Ok(None) => {
+            counted(what, name, Outcome::Declined);
+            fell_back(&format!("{what}: {name} does not take it"));
+            "does not take it".to_owned()
+        }
+        Err(e) => {
+            log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
+            counted(what, name, Outcome::Failed);
+            fell_back(&format!("{what}: {name} failed"));
+            format!("failed ({e})")
+        }
+    };
+    (fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+}
+
+/// Counts one fallback to solidcore; the first of each kind is logged.
+#[cfg(feature = "solidcore")]
+fn fell_back(what: &str) {
+    if solidcraft_kernel_api::asked::fell_back(what) {
+        log::info!("fell back to solidcore: {what}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

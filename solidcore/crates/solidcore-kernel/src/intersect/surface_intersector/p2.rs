@@ -65,6 +65,13 @@
 //!   point, and their trims end on the degenerate boundary, before
 //!   `StepBackFromSingularity` places the singular parameter along the curve's tangent
 //!   (part 1).
+//! - **An end of a grazing curve that cannot be classified (not upstream,
+//!   solidcraft#27907).** `DoBoundaryPlaneTest` types a shared boundary curve from the
+//!   types of its two ends and ignores the status of their `ComputePointValues`. Here an
+//!   end the singularity handling refuses as a tangent contact it cannot trace through
+//!   counts as a point of a tangent curve (`SurfaceIntersector::grazing_end_type`): the
+//!   curve is already found, so the refusal no longer fails the whole intersection. Any
+//!   other error is passed on.
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks (graphics, dumps) and the
 //!   `SM_ASSERT`s (no-ops in release builds).
 
@@ -434,19 +441,18 @@ impl SurfaceIntersector<'_> {
                                 )
                             };
 
-                            // get endPoint SurfaceValues (statuses ignored)
-                            let mut start_pnt = TsectPnt::new();
-                            let mut end_pnt = TsectPnt::new();
-                            self.compute_point_values(k, [s0, s1], &mut start_pnt, None, None)?;
-                            self.compute_point_values(k, [e0, e1], &mut end_pnt, None, None)?;
+                            // get endPoint SurfaceValues (upstream ignores the statuses;
+                            // see `grazing_end_type`)
+                            let start_type = self.grazing_end_type(k, [s0, s1])?;
+                            let end_type = self.grazing_end_type(k, [e0, e1])?;
 
                             // classify IntersectionCurve from its endPoint classifications
-                            let ty = if start_pnt.point_type == IntersectionPointType::Coincidence
-                                && end_pnt.point_type == IntersectionPointType::Coincidence
+                            let ty = if start_type == IntersectionPointType::Coincidence
+                                && end_type == IntersectionPointType::Coincidence
                             {
                                 TsectCurveType::Coincident
-                            } else if start_pnt.point_type >= IntersectionPointType::TangentCurve
-                                && end_pnt.point_type >= IntersectionPointType::TangentCurve
+                            } else if start_type >= IntersectionPointType::TangentCurve
+                                && end_type >= IntersectionPointType::TangentCurve
                             {
                                 TsectCurveType::Tangent
                             } else {
@@ -470,6 +476,34 @@ impl SurfaceIntersector<'_> {
         // no pair of surface natural boundaries were found to be grazing
         let _ = OP_BPT;
         Ok(BoundaryPlaneTestResult::Unknown)
+    }
+
+    /// The type of the point at `uv_values`, an end of a boundary curve that
+    /// [`SurfaceIntersector::do_boundary_plane_test`] found lying on both surfaces
+    /// ([`SurfaceIntersector::compute_point_values`] with no previous point). Not upstream
+    /// (solidcraft#27907): an end where the normals are parallel and the singularity
+    /// handling finds no direction to pursue ([`IntersectFailure::Tangent`]) is a point of
+    /// a tangent curve. That refusal says a curve cannot be traced through the contact,
+    /// and none is traced here: the curve through the point is the boundary the two
+    /// surfaces share, and they are tangent at this point of it. An advanced
+    /// intersector reports every failure of its singularity handling as that refusal
+    /// and keeps the failure as its cause, so only a refusal with no other cause
+    /// counts ([`is_tangent_refusal`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SurfaceIntersector::compute_point_values`] but that refusal.
+    fn grazing_end_type(
+        &self,
+        k: &Kernel,
+        uv_values: [Point2; 2],
+    ) -> Result<IntersectionPointType> {
+        let mut point = TsectPnt::new();
+        match self.compute_point_values(k, uv_values, &mut point, None, None) {
+            Ok(()) => Ok(point.point_type),
+            Err(e) if is_tangent_refusal(&e) => Ok(IntersectionPointType::TangentCurve),
+            Err(e) => Err(e),
+        }
     }
 
     /// Evaluates the intersection point at the UV points `uv_values` into `point`
@@ -1894,6 +1928,16 @@ fn set3<T>(a: &mut [T; 3], i: usize, v: T) {
     }
 }
 
+/// Whether `e` is the refusal of a tangent contact that cannot be traced through
+/// ([`IntersectFailure::Tangent`]) and nothing else: it keeps no cause, or its cause is
+/// such a refusal too. An advanced intersector's `compute_point_values` reports any
+/// failure of its singularity handling as that refusal with the failure as its cause; an
+/// evaluation that failed there is not a tangent contact.
+fn is_tangent_refusal(e: &SolidError) -> bool {
+    e.intersect_failure() == Some(&IntersectFailure::Tangent)
+        && e.cause().is_none_or(is_tangent_refusal)
+}
+
 /// `ComputeSingularityPoint` (virtual) on points outside the arena: the basic
 /// intersector does not handle singular or tangent points (`SM_ERR`).
 fn compute_singularity_point_base(
@@ -2574,6 +2618,54 @@ mod tests {
         let mut q = p.clone();
         q.curve_pv[0] = Vec3::new(0.0, 0.0, 1e-4);
         assert!(!is_point_unique(k, Vec3::new(0.0, 0.0, 0.0), &[&q], &[], 1e-3).unwrap());
+    }
+
+    /// Only the refusal of a tangent contact counts as one: bare, or reported for a
+    /// refusal of the singularity handling. The same refusal reported for another
+    /// failure (an evaluation that failed) does not.
+    #[test]
+    fn a_tangent_refusal_with_another_cause_is_not_one() {
+        let refusal = || SolidError::intersect(OP_SING, IntersectFailure::Tangent);
+        let wrap = |cause| {
+            Failure::new(OP_SING, IntersectFailure::Tangent)
+                .caused_by(cause)
+                .into_error()
+        };
+        assert!(is_tangent_refusal(&refusal()));
+        assert!(is_tangent_refusal(&wrap(refusal())));
+        let other = SolidError::intersect(OP_SING, IntersectFailure::Failed("evaluation"));
+        assert!(!is_tangent_refusal(&other));
+        assert!(!is_tangent_refusal(&wrap(other)));
+    }
+
+    /// Two unit squares in the plane z = 0 that share the edge y = 1, 0 <= x <= 1: the
+    /// boundary test answers with that edge, a tangent curve from (0, 1, 0) to (1, 1, 0).
+    /// The normals are parallel at both ends, where the basic intersector refuses the
+    /// point; that refusal used to fail the test.
+    #[test]
+    fn two_coplanar_squares_sharing_an_edge_graze_in_that_edge() {
+        let k = &Kernel::default();
+        let a = plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let b = plane([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        let mut p1 = PatchBoundaryBoundingPlanes::new(d);
+        let mut p2 = PatchBoundaryBoundingPlanes::new(d);
+        let mut out = TsectCurves::default();
+        let bbox = Extent3d::from_bounds(0.0, 0.0, 0.0, 1.0, 2.0, 0.0);
+        let r = si.do_boundary_plane_test(k, &mut p1, &mut p2, 1e-3, &bbox, &mut out);
+        assert_eq!(r.unwrap(), BoundaryPlaneTestResult::Graze);
+        assert_eq!(out.curve_types, vec![TsectCurveType::Tangent]);
+        let edge = &out.curves_3d[0];
+        let (knots, _) = edge.knots(k, None).unwrap();
+        let mut ends =
+            [knots[0], knots[knots.len() - 1]].map(|t| edge.evaluate_point(k, t).unwrap());
+        ends.sort_by(|p, q| p.x.total_cmp(&q.x));
+        for (end, x) in ends.iter().zip([0.0, 1.0]) {
+            assert!((*end - Vec3::new(x, 1.0, 0.0)).length() < 1e-12, "{end:?}");
+        }
+        let mid = edge.evaluate_point(k, 0.5 * (knots[0] + knots[knots.len() - 1]));
+        assert!((mid.unwrap() - Vec3::new(0.5, 1.0, 0.0)).length() < 1e-12);
     }
 
     #[test]

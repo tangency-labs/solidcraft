@@ -52,6 +52,10 @@ mod projected_shadow_tests;
 mod ground_tests;
 
 #[cfg(test)]
+#[path = "viewport_changed_faces_tests.rs"]
+mod changed_faces_tests;
+
+#[cfg(test)]
 #[path = "viewport_refine_wait_tests.rs"]
 mod refine_wait_tests;
 
@@ -95,6 +99,7 @@ pub(crate) struct ViewScenes {
     lod: std::sync::Mutex<crate::display_lod::Lod>,
     lod_view: u64,
     lod_rest: CameraRest,
+    thin_edges: std::sync::Mutex<ThinEdges>,
     last_scene: std::sync::Mutex<Option<GpuScene>>,
     lod_waiting: std::sync::Mutex<Vec<(usize, std::sync::Arc<solidcraft_engine::geom::Mesh>)>>,
     lods_seen: u64,
@@ -158,6 +163,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.lod, &mut vp.lod);
         std::mem::swap(&mut self.lod_view, &mut vp.lod_view);
         std::mem::swap(&mut self.lod_rest, &mut vp.lod_rest);
+        std::mem::swap(&mut self.thin_edges, &mut vp.thin_edges);
         std::mem::swap(&mut self.last_scene, &mut vp.last_scene);
         std::mem::swap(&mut self.lod_waiting, &mut vp.lod_waiting);
         std::mem::swap(&mut self.lods_seen, &mut vp.lods_seen);
@@ -298,6 +304,8 @@ pub struct ViewportState {
     last_pick: Option<(u64, Vec<Hit>)>,
     alignment_hover: Option<(u64, Pos2, Option<Rect>, Option<(Hit, Option<Sel>)>)>,
     pub rect: Option<Rect>,
+    /// Model bodies whose projected bounds are too narrow for ordinary shaded edges.
+    thin_edges: std::sync::Mutex<ThinEdges>,
     /// The view being drawn when the window shows several together ([`crate::view_tiles`]): its
     /// frame goes to the GPU as a tile of its own. None: the one viewport.
     pub(crate) tile: Option<u64>,
@@ -1285,8 +1293,8 @@ fn scene_key_base(app: &SolveApp) -> u64 {
     // model. The document identity catches edits, including appearance-only ones (whose world
     // state may be the same Arc).
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize;
-    let world = std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize;
-    scene_key_for(app, doc, world, base_scene_key(app))
+    let world = crate::open_meshing::shown_world(app);
+    scene_key_for(app, doc, std::sync::Arc::as_ptr(&world) as usize, base_scene_key(app, &world))
 }
 
 fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
@@ -1298,13 +1306,16 @@ fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     h.finish()
 }
 
-/// Everything the model scene shows but the world, the session's revision and the display
-/// refinement (a drag drawn as a layer keeps the refinement it began with).
-fn base_scene_key(app: &SolveApp) -> u64 {
-    base_scene_key_with_names(app, None)
+/// The view's inputs to the model scene, including the edge mask for the supplied world.
+fn base_scene_key(app: &SolveApp, world: &std::sync::Arc<solidcraft_engine::doc::ModelState>) -> u64 {
+    base_scene_key_with_names(app, world, None)
 }
 
-fn base_scene_key_with_names(app: &SolveApp, previous_names: Option<&std::collections::BTreeMap<&str, &str>>) -> u64 {
+fn base_scene_key_with_names(
+    app: &SolveApp,
+    world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    previous_names: Option<&std::collections::BTreeMap<&str, &str>>,
+) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.ui.visual_style.hash(&mut h);
     app.preferences.vertex_markers.hash(&mut h);
@@ -1323,8 +1334,12 @@ fn base_scene_key_with_names(app: &SolveApp, previous_names: Option<&std::collec
     // What an Isolate hid may be drawn see-through or as edges.
     let hidden = &app.session.visibility.hidden_bodies;
     let isolated = app.session.visibility.before_isolate.as_ref().map(|b| &b.shown_bodies);
+    let (thin_key, thin_bodies) = thin_edges(app, world);
     if let Some(previous) = previous_names {
         let name_before = |name: &str| previous.get(name).copied();
+        // Compare the cached scene using the names it was built with.
+        let previous_thin = thin_bodies.iter().map(|name| name_before(name).unwrap_or(name)).collect();
+        thin_mask_key(&previous_thin).hash(&mut h);
         hidden.iter().map(|name| name_before(name).unwrap_or(name)).collect::<Vec<_>>().hash(&mut h);
         (
             app.preferences.isolate_others,
@@ -1332,6 +1347,7 @@ fn base_scene_key_with_names(app: &SolveApp, previous_names: Option<&std::collec
         )
             .hash(&mut h);
     } else {
+        thin_key.hash(&mut h);
         hidden.hash(&mut h);
         (app.preferences.isolate_others, isolated).hash(&mut h);
     }
@@ -2687,6 +2703,8 @@ struct BodyDraw {
     /// Drawn without its edge lines in every style (`body.edge_lines`): an overlay body such as
     /// a thin label keeps no outline while the others keep theirs.
     no_edges: bool,
+    /// Ordinary edges would cover this body's shaded faces at the current zoom.
+    thin: bool,
     /// The edge ends that are no vertex ([`solidcraft_engine::doc::ModelBody::running_on`]),
     /// which its vertex markers leave out; none unless markers are drawn.
     running_on: std::sync::Arc<solidcraft_engine::kernel::RunningOn>,
@@ -2723,6 +2741,7 @@ impl BodyDraw {
         )
             .hash(&mut h);
         self.no_edges.hash(&mut h);
+        self.thin.hash(&mut h);
         self.triangle_edge.map(|s| s.0).hash(&mut h);
         // The block holds the slot its box is tested under: another slot is another block.
         self.motion.hash(&mut h);
@@ -2733,6 +2752,8 @@ impl BodyDraw {
     fn build(&self, out: &mut crate::gpu::BlockBuilder, shaded: bool, edges: bool, hidden_edges: bool, markers: bool) {
         // A body drawn as its edges: no faces, and every edge, as the wireframe style draws.
         let (shaded, edges) = if self.wire { (false, true) } else { (shaded, edges && !self.no_edges) };
+        let markers = markers && edges;
+        let edges = edges && !self.thin;
         let m = &self.mesh;
         let color = |ti: usize| m.tri_face.get(ti).and_then(|f| self.face_colors.get(*f as usize)).copied().unwrap_or(self.body_color);
         let class = |ti: usize| {
@@ -2810,7 +2831,7 @@ impl BodyDraw {
         }
         // Vertex markers follow the edges: drawn where they are, faint behind the model where
         // hidden edges are, and not in plain shaded (#7834).
-        if edges && markers {
+        if markers {
             for p in vertex_markers(m, &self.running_on) {
                 let p = at(p);
                 out.marker(p, self.edge, VERTEX_MARKER_PX, false);
@@ -3391,7 +3412,7 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
         app,
         std::sync::Arc::as_ptr(&before) as usize,
         before_world.as_ptr() as usize,
-        base_scene_key_with_names(app, Some(&previous_names)),
+        base_scene_key_with_names(app, &world, Some(&previous_names)),
     );
     let lod = lod_generation(app);
     let after = &app.session.doc;
@@ -3800,12 +3821,101 @@ fn keep_body_tris(app: &SolveApp, made: &std::collections::HashMap<u64, CachedBl
     }
 }
 
+/// A shaded model edge is 1.3 px wide. Below 2 px opposing edges can cover
+/// the shaded strip. The threshold is in final pixels, before supersampling.
+const THIN_BODY_PX: f32 = 2.0;
+
+#[derive(Default)]
+struct ThinEdges {
+    world: Option<std::sync::Arc<solidcraft_engine::doc::ModelState>>,
+    bounds: Vec<(String, solidcraft_viewport::vec::Bounds, Mat4)>,
+    view: Option<u64>,
+    mask_key: u64,
+    bodies: std::sync::Arc<std::collections::BTreeSet<String>>,
+}
+
+fn thin_mask_key<T: Hash>(bodies: &std::collections::BTreeSet<T>) -> u64 {
+    if bodies.is_empty() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bodies.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Compute the ordinary shaded edge mask only when the projection or its bodies
+/// change. The scene key changes only when a body crosses the display threshold.
+fn thin_edges(
+    app: &SolveApp,
+    world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+) -> (u64, std::sync::Arc<std::collections::BTreeSet<String>>) {
+    let Some(rect) = app.viewport.rect.filter(|rect| rect.is_positive() && app.ui.visual_style == 0 && !crate::render_workspace::active(app)) else {
+        return (0, Default::default());
+    };
+    // The clipping depths affect z only. The mask needs the same x, y and w as the picture.
+    let cam = drawn_camera(app);
+    let vp = cam.view_proj(f64::from(rect.width()) / f64::from(rect.height().max(1.0)), 1.0);
+    let proj = Proj { cam, vp, rect, bounds: None };
+    let pixels_per_point = app.viewport.pixels_per_point().max(1e-3);
+    let key = crate::sketch_display::projection_key(&proj, pixels_per_point);
+    let Ok(mut cache) = app.viewport.thin_edges.lock() else { return (0, Default::default()) };
+    if !cache.world.as_ref().is_some_and(|cached| std::sync::Arc::ptr_eq(cached, world)) {
+        cache.bounds = world
+            .bodies
+            .iter()
+            .map(|body| {
+                let support_frame = body.support_frame();
+                if support_frame == solidcraft_engine::doc::IDENTITY && body.placed_definition().is_none() {
+                    return (body.name.clone(), solidcraft_engine::render::view_bounds(&body.mesh_bounds()), Mat4::IDENTITY);
+                }
+                let (mesh, placement) = body.mesh_in_place();
+                let (bounds, frame) = if placement == support_frame {
+                    (solidcraft_engine::render::view_bounds(&mesh.bounds()), placement)
+                } else if let Some(inverse) = solidcraft_engine::doc::mat_inverse(&support_frame) {
+                    // A solid Move can bake its turn into the mesh. Bound that mesh in the body's
+                    // moved support frame, before a world-axis box widens a diagonal stroke.
+                    let to_support = solidcraft_engine::doc::mat_mul(&inverse, &placement);
+                    let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
+                    for &point in &mesh.positions {
+                        bounds.add(solidcraft_engine::doc::apply_point(&to_support, point));
+                    }
+                    (bounds, support_frame)
+                } else {
+                    (solidcraft_engine::render::view_bounds(&mesh.bounds()), placement)
+                };
+                (body.name.clone(), bounds, Mat4(frame))
+            })
+            .collect();
+        cache.world = Some(world.clone());
+        cache.view = None;
+    }
+    if cache.view != Some(key) {
+        let limit = f64::from(THIN_BODY_PX / pixels_per_point);
+        let screen = Vec2::new(f64::from(rect.width()), f64::from(rect.height()));
+        let bodies: std::collections::BTreeSet<String> = cache
+            .bounds
+            .iter()
+            .filter(|(_, bounds, frame)| {
+                let projected = if *frame == Mat4::IDENTITY { vp } else { vp.mul(frame) };
+                projected.projects_box_within_strip(*bounds, screen, limit)
+            })
+            .map(|(name, _, _)| name.clone())
+            .collect();
+        if bodies != *cache.bodies {
+            cache.mask_key = thin_mask_key(&bodies);
+            cache.bodies = std::sync::Arc::new(bodies);
+        }
+        cache.view = Some(key);
+    }
+    (cache.mask_key, cache.bodies.clone())
+}
+
 /// The scene of the shown bodies of `st` that `takes` (by their place in it) and nothing else,
 /// built from the blocks in `kept` where their bodies come back as they were; with the blocks
 /// it holds by key. `whole`: all of the shown bodies (see [`Instances::new`]).
 fn body_scene(
     app: &SolveApp,
-    st: &solidcraft_engine::doc::ModelState,
+    st: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
     takes: impl Fn(usize) -> bool,
     whole: bool,
     kept: &mut std::collections::HashMap<u64, CachedBlock>,
@@ -3813,6 +3923,7 @@ fn body_scene(
     let tk = Tokens::get();
     let s = &app.session;
     let active_bodies = active_body_names(app);
+    let (_, thin_bodies) = thin_edges(app, st);
     let (shaded, edges) = match app.ui.visual_style {
         1 => (true, false),
         2 => (false, true),
@@ -4059,7 +4170,13 @@ fn body_scene(
         // Faces in looks of their own are drawn a look at a time, each in its first face's slot
         // (alike faces share a colour): only while every face has a slot of its own.
         let own_slots = slots.faces != u32::MAX && slots.face_capacity as usize >= faces;
-        let edge_colours = (slots.edge, slots.hidden_edge);
+        let thin = !wire && thin_bodies.contains(&b.name);
+        let edge_colours = if thin {
+            let clear = sc.color([0; 4]);
+            (clear, clear)
+        } else {
+            (slots.edge, slots.hidden_edge)
+        };
         // A body set to draw no edge lines (`body.edge_lines`), unless an Isolate shows it as them.
         // It is drawn from its own triangles: an instance draws its mesh's shared edges, which
         // every copy of that mesh shares.
@@ -4109,6 +4226,7 @@ fn body_scene(
                 edges_shared,
                 wire,
                 no_edges,
+                thin,
                 running_on: running_on.clone(),
                 values: None,
                 triangle_edge,
@@ -4133,6 +4251,7 @@ fn body_scene(
                 edges_shared: false,
                 wire,
                 no_edges,
+                thin,
                 running_on,
                 values: thickness.map(|m| m.values.clone()),
                 triangle_edge,
@@ -7253,12 +7372,15 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
     let replaced: std::collections::HashSet<&str> = app.preview.effective_replaced().iter().map(String::as_str).collect();
     let mut out = Vec::new();
     let mut emitted: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+    // `now`'s bodies by the body they place, grouped once rather than scanned for each `b`.
+    let placements = group_by_key(&now.bodies, |c| c.definition_name());
     for b in &after.bodies {
         // The body as `now` shows it, once per placement (the body itself outside a component).
-        let copies: Vec<_> = now
-            .bodies
+        let copies: Vec<_> = placements
+            .get(b.name.as_str())
+            .map_or(&[][..], Vec::as_slice)
             .iter()
-            .filter(|c| c.definition_name() == b.name)
+            .copied()
             .filter(|c| !shown_only || (app.body_visible(&c.name) && !replaced.contains(c.name.as_str())))
             .map(|c| (c, solidcraft_engine::doc::naming::face_names(c)))
             .collect();
@@ -7392,6 +7514,15 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
         }
     }
     out
+}
+
+/// `items` grouped by `key`, each group in the order of `items`.
+fn group_by_key<'a, T>(items: &'a [T], key: impl Fn(&'a T) -> &'a str) -> std::collections::HashMap<&'a str, Vec<&'a T>> {
+    let mut groups: std::collections::HashMap<&str, Vec<&T>> = std::collections::HashMap::new();
+    for item in items {
+        groups.entry(key(item)).or_default().push(item);
+    }
+    groups
 }
 
 /// Face `name` of `now`, whose faces are `names`, or the nearest face on its plane when a later
@@ -10759,6 +10890,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !sketch_dragging(app)
             && !crate::joint_drag::active(app)
             && !crate::dialogs_motion::playing(app)
+            && !joint_motions::playing_preview(app)
             && !joint_handle_pointer
             && !navigating
             && !dragging_layer
@@ -12002,6 +12134,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
     crate::model_annotations::draw(app, &painter, &proj);
+    crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
@@ -14318,6 +14451,8 @@ pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
             crate::view_angles::show(app, ui, rect);
         }
     }
+    crate::review_pins::poll(app, ui.ctx());
+    crate::review_pins::show(app, ui, rect);
     crate::navigation_bar_view::show(app, ui, rect);
 }
 
@@ -18151,6 +18286,7 @@ mod tests {
             edges_shared: false,
             wire: false,
             no_edges: false,
+            thin: false,
             running_on: Default::default(),
             values: None,
             triangle_edge: None,
@@ -18241,6 +18377,7 @@ mod tests {
             simplified: SimplifiedEdges::default(),
             edges_shared: false,
             wire: false,
+            thin: false,
             no_edges: false,
             running_on: Default::default(),
             values: None,

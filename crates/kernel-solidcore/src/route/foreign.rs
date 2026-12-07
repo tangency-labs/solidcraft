@@ -116,6 +116,24 @@ const fn code(k: Kernel) -> u8 {
     }
 }
 
+/// Primitive `p` made by Open CASCADE and named as solidcore names its own
+/// ([`crate::adopt::named_primitive`]): `None` when it stays on solidcore (another kernel chosen,
+/// or Open CASCADE's faces don't name as solidcore's do, logged).
+pub fn primitive(p: &solidcraft_kernel_api::Primitive) -> Option<Result<Body>> {
+    use solidcraft_kernel_api::Modelling;
+    let op = OpKind::of_primitive(p);
+    let made = run(&crate::backend::Occt, op, &[], |k, _| k.primitive(p).map(Some))?;
+    let named =
+        made.and_then(|b| b.ok_or_else(|| KernelError::Failed("the primitive is empty".into()))).and_then(|b| crate::adopt::named_primitive(p, b));
+    match named {
+        Ok(b) => Some(Ok(b)),
+        Err(e) => {
+            log::warn!("{}: Open CASCADE's faces don't name as solidcore's do ({e}); solidcore runs it", op.name());
+            None
+        }
+    }
+}
+
 /// `run` on `backend`, with `operands` taken there as their records and the result brought back
 /// as a body: `None` when the operation stays on solidcore (another kernel chosen, an operation
 /// or an operand the backend doesn't take), else the backend's answer. `Ok(None)` is an empty

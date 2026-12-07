@@ -6,6 +6,9 @@
 //! new end, which is exact for any parameter). A fit point spline is first made the control point
 //! spline it is, exactly, as a fillet does. A free end grows in place; an end or end-span point
 //! that something else holds stays, and the extension is a new spline from that end instead.
+//!
+//! A conic grows the same way along the conic itself ([`extend_conic`]): its rational quadratic
+//! carried on past the end, exactly.
 
 use solidcraft_geom::bspline::{self, HPoint};
 use solidcraft_geom::prelude::*;
@@ -90,7 +93,7 @@ fn isolated(sk: &Sketch, ci: usize, at_end: bool, cmd: &str) -> Result<Isolated>
             knots.extend([n as f64; 4]);
             (ids, 3, knots, false)
         }
-        _ => return Err(bad(cmd, "only lines, arcs and open splines can be extended")),
+        _ => return Err(bad(cmd, "only lines, arcs, conics and open splines can be extended")),
     };
     if rational {
         return Err(bad(cmd, format!("not supported yet: extending `{id}`, a rational spline")));
@@ -321,6 +324,156 @@ pub(super) fn extend_spline(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> 
     let unused: Vec<usize> = unused.into_iter().filter(|p| *p != 0 && !sk.curves.iter().any(|c| c.kind.uses(*p))).collect();
     if !unused.is_empty() {
         sk.remove_points(&unused);
+    }
+    Ok(stop_id)
+}
+
+/// A conic's rational quadratic Bézier from the end it grows from (index 0) to the end it grows
+/// past (index 2), as homogeneous points (x w, y w, w): the end weights 1, the apex's `rho / (1 -
+/// rho)`.
+type Homogeneous = [[f64; 3]; 3];
+
+/// The point of the conic `h`'s own quadratic (its homogeneous polynomial, carried on past 1)
+/// that the blossom gives at `(u, v)`: the curve's point at `u == v`, and with `(u, u)` and
+/// `(v, v)` the middle control point of its piece from `u` to `v`.
+fn blossom(h: &Homogeneous, u: f64, v: f64) -> [f64; 3] {
+    let (b0, b1, b2) = ((1.0 - u) * (1.0 - v), (1.0 - u) * v + u * (1.0 - v), u * v);
+    [0, 1, 2].map(|i| b0 * h[0][i] + b1 * h[1][i] + b2 * h[2][i])
+}
+
+/// The conic piece of `h` from parameter `u` to `v`, exactly, in the sketch's form (end weights
+/// 1, the middle `w`): the blossoms' points, the weights brought to that form by the Möbius
+/// change of parameter that keeps the curve. None where a weight is not positive (the piece
+/// would run through infinity, or round past half an ellipse) or the result is not finite.
+fn conic_piece(h: &Homogeneous, u: f64, v: f64) -> Option<Seg2> {
+    let [p0, p1, p2] = [blossom(h, u, u), blossom(h, u, v), blossom(h, v, v)];
+    if !(p0[2] > 0.0 && p1[2] > 0.0 && p2[2] > 0.0) {
+        return None;
+    }
+    let at = |p: [f64; 3]| Vec2::new(p[0] / p[2], p[1] / p[2]);
+    let (a, apex, b) = (at(p0), at(p1), at(p2));
+    let w = p1[2] / (p0[2] * p2[2]).sqrt();
+    (a.is_finite() && apex.is_finite() && b.is_finite() && w.is_finite() && w > 0.0).then_some(Seg2::Conic { a, apex, b, w })
+}
+
+/// The point nearer `at` of conic `ci`'s two ends, as `Some(true)` for its `b` end. None when
+/// `ci` is not a conic.
+pub fn conic_end_at(sk: &Sketch, ci: usize, at: Vec2) -> Option<bool> {
+    let CurveKind::Conic { a, b, .. } = sk.curves.get(ci)?.kind else { return None };
+    let (qa, qb) = (sk.point(a)?, sk.point(b)?);
+    (qa.dist(qb) > 1e-9).then(|| at.dist(qb) <= at.dist(qa))
+}
+
+/// Where conic `ci` grows from its end nearest `at`: that end (`at_end` for `b`), its Bézier
+/// from the other end, the parameter `t` (> 1) it is carried on to, and the point there with the
+/// curve that stops it.
+struct ConicAim {
+    at_end: bool,
+    h: Homogeneous,
+    t: f64,
+    q: Vec2,
+    cutter: usize,
+}
+
+fn conic_aim(sk: &Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<ConicAim> {
+    let id = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
+    let failed = || bad(cmd, format!("`{id}` could not be extended"));
+    let Some(CurveKind::Conic { a, b, apex, rho }) = sk.curves.get(ci).map(|c| c.kind.clone()) else { return Err(failed()) };
+    let at_end = conic_end_at(sk, ci, at).ok_or_else(failed)?;
+    let (pa, pb, pm) = (sk.point(a).ok_or_else(failed)?, sk.point(b).ok_or_else(failed)?, sk.point(apex).ok_or_else(failed)?);
+    let w = rho / (1.0 - rho);
+    if !(w.is_finite() && w > 0.0) {
+        return Err(failed());
+    }
+    let (from, to) = if at_end { (pa, pb) } else { (pb, pa) };
+    let h: Homogeneous = [[from.x, from.y, 1.0], [pm.x * w, pm.y * w, w], [to.x, to.y, 1.0]];
+    // As far on as the spline's end span looks, and nearer where the piece would run through
+    // infinity (a hyperbola's branch) first.
+    let mut reach_t = 1.0 + REACH;
+    let mut reach = conic_piece(&h, 1.0, reach_t);
+    for _ in 0..60 {
+        if reach.is_some() {
+            break;
+        }
+        reach_t = 1.0 + (reach_t - 1.0) / 2.0;
+        reach = conic_piece(&h, 1.0, reach_t);
+    }
+    let reach = reach.ok_or_else(failed)?;
+    let hits = super::sketch_freeform::extension_hits(sk, ci, &reach, cmd)?;
+    let start = reach.start();
+    let (s, q, cutter) = hits
+        .into_iter()
+        .map(|(q, oi)| (reach.closest_param(q), q, oi))
+        .filter(|(s, q, _)| *s > 1e-9 && q.dist(start) > 1e-7)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .ok_or_else(|| bad(cmd, format!("nothing is in the way of `{id}` to extend it to")))?;
+    // `s` is the parameter of the piece in the sketch's form; the piece's own parameter `u`
+    // (on 1..reach_t) differs by the Möbius change that made its end weights equal:
+    // u = s / (k (1 - s) + s), k = sqrt(end weight / start weight).
+    let (w0, w2) = (blossom(&h, 1.0, 1.0)[2], blossom(&h, reach_t, reach_t)[2]);
+    let k = (w2 / w0).sqrt();
+    let u = s / (k * (1.0 - s) + s);
+    let t = 1.0 + u * (reach_t - 1.0);
+    if !(t.is_finite() && t > 1.0) {
+        return Err(failed());
+    }
+    Ok(ConicAim { at_end, h, t, q, cutter })
+}
+
+/// The piece `sketch.extend` would add to conic `ci` from its end nearest `hover_pos`, as points
+/// from that end, for the viewport to show before the click. None when it cannot grow.
+pub fn extend_conic_preview(sk: &Sketch, ci: usize, hover_pos: Vec2) -> Option<Vec<Vec2>> {
+    let aim = conic_aim(sk, ci, hover_pos, "sketch.extend").ok()?;
+    Some(conic_piece(&aim.h, 1.0, aim.t)?.polyline(1e-3))
+}
+
+/// Extend conic `ci` from its end nearest `at` along the conic itself, out to the first curve in
+/// its way. A free end grows in place: the conic keeps its id and its far end, and its end and
+/// apex points move onto the longer piece of the same conic (exact: the conic's own rational
+/// quadratic carried on, [`conic_piece`]). An end or apex that something else holds stays, and
+/// the extension is a new conic from that end instead, as it is where the longer piece would round
+/// past half an ellipse. Returns the id of the point it reaches.
+pub(super) fn extend_conic(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<String> {
+    let id = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
+    let failed = || bad(cmd, format!("`{id}` could not be extended"));
+    let ConicAim { at_end, h, t, q, cutter } = conic_aim(sk, ci, at, cmd)?;
+    let Some(CurveKind::Conic { a, b, apex, .. }) = sk.curves.get(ci).map(|c| c.kind.clone()) else { return Err(failed()) };
+    let end = if at_end { b } else { a };
+    // A point the sketch already has at the stop (another curve's end) is joined, not doubled.
+    let ends_at = super::sketch_modify::stop_point(sk, ci, q);
+    let held = [end, apex].iter().any(|p| super::sketch_corner_freeform::held_by(sk, *p, &[ci]).is_some());
+    let rho_of = |w: f64| w / (1.0 + w);
+    let grown = conic_piece(&h, 0.0, t);
+    let stop = match grown {
+        Some(Seg2::Conic { apex: grown_apex, b: grown_end, w, .. }) if !held => {
+            for (p, to) in [(end, grown_end), (apex, grown_apex)] {
+                let Some(pt) = sk.points.get_mut(p) else { return Err(failed()) };
+                pt.pos = to;
+            }
+            if let Some(CurveKind::Conic { rho, .. }) = sk.curves.get_mut(ci).map(|c| &mut c.kind) {
+                *rho = rho_of(w);
+            }
+            end
+        }
+        _ => {
+            // A new conic from the end: the same conic from the end to the stop.
+            let Some(Seg2::Conic { apex: ext_apex, b: ext_end, w, .. }) = conic_piece(&h, 1.0, t) else { return Err(failed()) };
+            let new_apex = sk.add_point(ext_apex, None)?;
+            let stop = match ends_at {
+                Some(p) => p,
+                None => sk.add_point(ext_end, None)?,
+            };
+            sk.add_curve(CurveKind::Conic { a: end, b: stop, apex: new_apex, rho: rho_of(w) }, None)?;
+            stop
+        }
+    };
+    let stop_id = sk.points.get(stop).map(|x| x.id.clone()).unwrap_or_default();
+    match ends_at {
+        Some(other) if other != stop => {
+            super::sketch::add_c(sk, solidcraft_sketch::ConstraintKind::Coincident { p: stop, q: other })?;
+        }
+        Some(_) => {}
+        None => super::sketch_modify::pin(sk, stop, cutter)?,
     }
     Ok(stop_id)
 }

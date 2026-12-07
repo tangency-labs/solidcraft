@@ -2541,7 +2541,10 @@ fn walls_standing_apart_at_a_corner_of_the_plates_outline_convert_as_walls_furth
     for gap in [0.5, 0.8] {
         let (w, sh, v, l) = tray(gap);
         assert!(w.is_null() && sh == 1, "{gap}: {w} {sh}");
-        assert!((v - folded).abs() < 1e-6 && l.iter().zip(&lengths).all(|(a, b)| (a - b).abs() < 1e-6), "{gap}: {v} {l:?} vs {folded} {lengths:?}");
+        assert!(
+            (v - folded).abs() < 1e-6 && l.len() == lengths.len() && l.iter().zip(&lengths).all(|(a, b)| (a - b).abs() < 1e-6),
+            "{gap}: {v} {l:?} vs {folded} {lengths:?}"
+        );
     }
 }
 

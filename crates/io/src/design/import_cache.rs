@@ -113,6 +113,21 @@ impl ImportCache {
         )
     }
 
+    /// A cache of its own in the folder `name` inside this one, with the same budget: entries
+    /// there never evict this cache's, nor these theirs.
+    pub fn within(&self, name: &str) -> Self {
+        Self { directory: self.directory.join(name), budget: self.budget }
+    }
+
+    /// The key of the model this build evaluated for the design `document` (its JSON as read from
+    /// the file) opened from `file`: what an open that had to rebuild the design keeps, so the next
+    /// open of the same design in this build takes it instead of rebuilding again. The file's path
+    /// is part of it (a design may read files beside it, a font), as is the saved-design cache's
+    /// identity, so another build never takes it.
+    pub fn design_key(document: &[u8], file: &str) -> String {
+        digest(json!(["opened-design", digest(document), file, native_cache::identity()]).to_string().as_bytes())
+    }
+
     fn path(&self, key: &str) -> Option<PathBuf> {
         self.entry(key, "sc")
     }
@@ -314,6 +329,11 @@ impl ImportCache {
         for done in mine {
             done.wait();
         }
+    }
+
+    /// Wait for every write of this cache still pending ([`Self::write_after`]).
+    pub fn wait_for_writes(&self) {
+        self.join_pending(None);
     }
 
     /// How many wait for the pending writes of the entry at `path`.

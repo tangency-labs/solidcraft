@@ -1518,6 +1518,79 @@ fn extend_carries_an_open_spline_on_to_the_first_curve() {
     assert_eq!(sketch(&s), before);
 }
 
+/// A conic grows from the end nearest the click along the conic itself, to the first curve in
+/// the way: an ellipse's, a parabola's and a hyperbola's piece (rho 0.3, 0.5, 0.8), from either
+/// end. A free end grows in place: the conic keeps its id, every point of it as drawn is still on
+/// it, its new end lies on the stopping line, held there, where the preview ends. Where its end
+/// is shared with another curve, that end stays and a new conic of the same curve runs from it.
+#[test]
+fn extend_carries_a_conic_on_along_itself() {
+    let on = |q: Vec2, segs: &[solidcraft_kernel::api::record::Seg2]| {
+        segs.iter().map(|g| g.point_at(g.closest_param(q)).dist(q)).fold(f64::INFINITY, f64::min)
+    };
+    let pieces = |sk: &solidcraft_sketch::Sketch, ci: usize| sk.exact_segs(ci).unwrap_or_else(|| sk.exact_pieces(ci));
+    for rho in [0.3, 0.5, 0.8] {
+        for at in [[40.0, 0.0], [0.0, 0.0]] {
+            let mut s = new_sketch();
+            let conic =
+                ids(&run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [20, 10], "end": [40, 0], "rho": rho, "connect": false}))["curves"])
+                    [0]
+                .clone();
+            run(&mut s, "sketch.line", json!({"points": [[-60, -2], [100, -2]], "connect": false, "infer": false}));
+            let before = sketch(&s);
+            let ci = before.curve_index(&conic).unwrap();
+            let drawn = pieces(&before, ci);
+            let preview = crate::cmd::extend_conic_preview(&before, ci, Vec2::new(at[0], at[1])).expect("a preview");
+            run(&mut s, "sketch.extend", json!({"curve": conic, "at": at}));
+            let sk = sketch(&s);
+            assert_eq!(sk.curves.len(), before.curves.len(), "{rho} {at:?}: the conic grows in place");
+            let ci = sk.curve_index(&conic).unwrap();
+            assert!(matches!(sk.curves[ci].kind, CurveKind::Conic { .. }), "{rho} {at:?}: still a conic");
+            let grown = pieces(&sk, ci);
+            for g in &drawn {
+                for k in 0..=40 {
+                    let q = g.point_at(k as f64 / 40.0);
+                    assert!(on(q, &grown) < 1e-9, "{rho} {at:?}: the conic moved off {q:?} by {}", on(q, &grown));
+                }
+            }
+            let (a, b) = sk.curves[ci].kind.ends().unwrap();
+            let end = if at[0] > 0.0 { b } else { a };
+            let x = sk.point(end).unwrap();
+            assert!((x.y + 2.0).abs() < 1e-7, "{rho} {at:?}: ends at {x:?}");
+            assert!(preview.last().is_some_and(|p| p.dist(x) < 1e-6), "{rho} {at:?}: the preview ends at {:?}, the conic at {x:?}", preview.last());
+            assert!(
+                sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { p, .. } if p == end)),
+                "{rho} {at:?}: the end is held on the line"
+            );
+        }
+    }
+    // An end another curve shares stays: a new conic runs on from it, on the same conic.
+    let mut s = new_sketch();
+    let conic = ids(&run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [20, 10], "end": [40, 0], "rho": 0.5, "connect": false}))["curves"])
+        [0]
+    .clone();
+    run(&mut s, "sketch.line", json!({"points": [format!("{conic}.end"), [40, 20]], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[-60, -2], [100, -2]], "connect": false, "infer": false}));
+    let before = sketch(&s);
+    let ci = before.curve_index(&conic).unwrap();
+    run(&mut s, "sketch.extend", json!({"curve": conic, "at": [40, 0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.curves.len(), before.curves.len() + 1, "a new conic is added");
+    assert_eq!(sk.curves[sk.curve_index(&conic).unwrap()].kind, before.curves[ci].kind, "the conic as drawn stays");
+    let added = sk.curves.last().unwrap();
+    let CurveKind::Conic { a, b, .. } = added.kind else { panic!("the extension is a conic: {:?}", added.kind) };
+    assert!(sk.point(a).is_some_and(|p| p.dist(Vec2::new(40.0, 0.0)) < 1e-9), "it starts at the old end");
+    assert!(sk.point(b).is_some_and(|p| (p.y + 2.0).abs() < 1e-7), "it ends on the line");
+    // The parabola y = x (40 - x) / 80 through all three: the new piece lies on it too.
+    let added_pieces = pieces(&sk, sk.curves.len() - 1);
+    for g in &added_pieces {
+        for k in 0..=20 {
+            let q = g.point_at(k as f64 / 20.0);
+            assert!((q.y - q.x * (40.0 - q.x) / 80.0).abs() < 1e-9, "{q:?} is off the parabola");
+        }
+    }
+}
+
 #[test]
 fn exact_extend_takes_one_of_two_stops_at_the_same_distance() {
     // A vertical line and a diagonal cross the line's support at the same point: two curves stop

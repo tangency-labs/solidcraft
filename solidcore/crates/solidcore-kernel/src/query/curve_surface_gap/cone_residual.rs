@@ -75,6 +75,8 @@ use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::{ders_basis, knot, span, Nurbs};
 use crate::curve::ellipse::Ellipse;
+use crate::geom::certificates::{self, Proof, Rigor};
+use crate::geom::content::{Content, ContentId};
 use crate::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -1104,18 +1106,77 @@ pub(super) fn cone_net_residual(k: &Kernel, cone: &Cone, net: &Nurbs) -> Result<
 /// toward it (halves outside it dropped), each half's bound capped by the piece's own, so
 /// the bound is at most the whole net's. The whole net where `window` is `None`, or where its sweep range
 /// does not meet the net's (a bound over the whole net holds over any part of it).
+///
+/// A bound found is kept in the kernel's certificates ([`Proof::ConeNetResidual`]) under the
+/// cone, its out-of-bounds flag, the net and the window, with the kernel's tolerances (the
+/// seam's reach reads its zone tolerance), and given back for the same inputs: a face move
+/// carries every trim of its body again, and each trim's bound asks for this residual before
+/// it looks for its own kept answer, so a plate's later holes swept the cylinder nets of every
+/// hole before them again (#21609, #27064). The sweep reads nothing else (of the kernel, only
+/// its cancelled status), so a kept bound is the one the sweep gives. `None` and a cancelled
+/// sweep are not kept.
 pub(super) fn cone_net_residual_within(
     k: &Kernel,
     cone: &Cone,
     net: &Nurbs,
     window: Option<[[f64; 2]; 2]>,
 ) -> Result<Option<f64>> {
+    let key = residual_key(k, cone, net, window);
+    if let Some(key) = key {
+        let kept = certificates::lock(k).get(key, Rigor::Proved);
+        if let Some(kept) = kept {
+            k.check_cancelled(OP)?;
+            return Ok(Some(kept));
+        }
+    }
+    k.work_counters.add_cone_net_residual();
     let mut cancelled = false;
     let bound = enclose(k, cone, net, window, &mut cancelled);
     if cancelled {
         k.check_cancelled(OP)?;
     }
+    if let (Some(key), Some(value)) = (key, bound) {
+        certificates::keep_proved(k, key, value);
+    }
     Ok(bound)
+}
+
+/// The key [`cone_net_residual_within`] keeps its bound under: everything the sweep reads
+/// (the cone's content, its out-of-bounds flag, which the content leaves out as a solve's
+/// scope and which decides the clamp, the net's degrees, counts, knots and control points,
+/// and the window), with the kernel's tolerances and fixes. `None` for a kernel that keeps no
+/// memo or a cone with no digest.
+fn residual_key(
+    k: &Kernel,
+    cone: &Cone,
+    net: &Nurbs,
+    window: Option<[[f64; 2]; 2]>,
+) -> Option<ContentId> {
+    certificates::key(k, Proof::ConeNetResidual, true, |d| {
+        cone.content(d)?;
+        d.bool(cone.rev.is_out_of_bounds_enabled());
+        let Nurbs {
+            p,
+            q,
+            nu,
+            nv,
+            u,
+            v,
+            pw,
+        } = net;
+        for count in [*p, *q, *nu, *nv] {
+            d.usize(count);
+        }
+        for numbers in [u, v, pw] {
+            d.f64s(numbers);
+        }
+        d.bool(window.is_some());
+        for [lo, hi] in window.into_iter().flatten() {
+            d.f64(lo);
+            d.f64(hi);
+        }
+        Some(())
+    })
 }
 
 /// [`cone_net_residual`]'s enclosure; `cancelled` set (and `None`) where the kernel was
@@ -2058,6 +2119,86 @@ mod tests {
             super::cone_curve_gap_bound(c, &open, [0.2, 0.8]),
             None,
             "{name}"
+        );
+    }
+
+    /// (#21609) A residual is kept under everything its sweep reads: asked again with the same
+    /// cone, out-of-bounds flag, net and window, it is given back, bit for bit what a kernel
+    /// that keeps nothing sweeps, with no second sweep; the cone's flag flipped, the net lifted
+    /// or another window is swept on its own. The flag is flipped both ways a kernel flips it:
+    /// on the cone and its generator, and on the cone's own surface only, in place, as the
+    /// mass integration's unclamped scope does, which leaves the cone's content as it was. A
+    /// `None` is never kept. A cancelled kernel gets its error, not the kept bound.
+    #[test]
+    fn a_kept_residual_is_the_swept_one_for_its_cone_flag_net_and_window() {
+        use crate::surface::surface::SurfaceKind;
+        let mut k = Kernel::default();
+        let keeps_none = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let bits = |b: Option<f64>| b.map(f64::to_bits);
+        let all = cones(&k);
+        let mut checked = 0;
+        for (name, s, _, _) in &all {
+            let SurfaceKind::Cone(c) = s.kind() else {
+                unreachable!()
+            };
+            let (net, lifted) = nets(&k, s, 1.0e-3);
+            let (u0, u1) = (net.u[net.p], net.u[net.nu]);
+            let (v0, v1) = (net.v[net.q], net.v[net.nv]);
+            let mid = 0.5 * (u0 + u1);
+            let windows = [
+                None,
+                Some([[u0, mid], [v0, v1]]),
+                Some([[mid, u1], [v0, v1]]),
+            ];
+            let mut flipped = c.clone();
+            flipped.set_out_of_bounds_enabled(!c.rev.is_out_of_bounds_enabled());
+            let scoped = c.clone();
+            scoped
+                .rev
+                .base
+                .set_out_of_bounds_enabled_in_place(!c.rev.is_out_of_bounds_enabled());
+            assert_ne!(
+                scoped.rev.is_out_of_bounds_enabled(),
+                c.rev.is_out_of_bounds_enabled(),
+                "{name}"
+            );
+            for cone in [c, &flipped, &scoped] {
+                for n in [&net, &lifted] {
+                    for w in windows {
+                        let swept = super::cone_net_residual_within(&keeps_none, cone, n, w);
+                        let swept = swept.unwrap();
+                        let before = k.work_counters.cone_net_residuals();
+                        let first = super::cone_net_residual_within(&k, cone, n, w).unwrap();
+                        let again = super::cone_net_residual_within(&k, cone, n, w).unwrap();
+                        let sweeps = k.work_counters.cone_net_residuals() - before;
+                        assert_eq!(bits(first), bits(swept), "{name} {w:?}");
+                        assert_eq!(bits(again), bits(swept), "{name} {w:?}");
+                        let expected = if swept.is_some() { 1 } else { 2 };
+                        assert_eq!(sweeps, expected, "{name} {w:?}: {swept:?}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, all.len() * 18);
+
+        let (name, s, _, _) = &all[0];
+        let SurfaceKind::Cone(c) = s.kind() else {
+            unreachable!()
+        };
+        let (net, _) = nets(&k, s, 0.0);
+        let kept = super::cone_net_residual_within(&k, c, &net, None).unwrap();
+        assert!(kept.is_some(), "{name}");
+        let token = crate::kernel::CancelToken::default();
+        k.set_cancel_token(token.clone());
+        token.cancel();
+        let stopped = super::cone_net_residual_within(&k, c, &net, None);
+        assert!(
+            matches!(&stopped, Err(e) if e.is_cancelled()),
+            "{name}: {stopped:?}"
         );
     }
 }

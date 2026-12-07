@@ -1477,3 +1477,26 @@ fn a_face_extrude_is_lost_when_a_cut_put_before_it_only_touches_the_face_and_the
     let failed = sketch_result.error.unwrap_or_else(|| panic!("a face of another radius was taken for unchanged: {:?}", sketch_result.warning));
     assert!(failed.contains("is lost"), "{failed}");
 }
+
+/// A face the kernel stopped on before it decided whether it is flat has no plane normal: only a
+/// blend or a revolution goes undecided, and its display mesh's first triangle would give a
+/// curved one a normal, so Align and the other face commands refuse it. A plane and a curved
+/// face keep their answers.
+#[test]
+fn an_undecided_face_has_no_plane_normal() {
+    use solidcraft_kernel::SketchPlane;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [60, 0, 0], "operation": "new_body", "body_name": "Rod"}));
+    let st = s.model.state();
+    let plate = &st.body("Plate").unwrap().body;
+    let top = (0..plate.face_count())
+        .find(|&f| matches!(plate.sketch_plane_of_face(f), SketchPlane::Flat(p) if p.normal().z > 0.5 && p.origin.z > 4.0))
+        .expect("the plate's top face");
+    let n = super::flat_normal(plate.sketch_plane_of_face(top)).expect("a plane's normal");
+    assert!((n.z - 1.0).abs() < 1e-12, "{n:?}");
+    let rod = &st.body("Rod").unwrap().body;
+    let side = (0..rod.face_count()).find(|&f| rod.sketch_plane_of_face(f) == SketchPlane::NotFlat).expect("the rod's side");
+    assert_eq!(super::flat_normal(rod.sketch_plane_of_face(side)), None);
+    assert_eq!(super::flat_normal(SketchPlane::Undecided), None);
+}

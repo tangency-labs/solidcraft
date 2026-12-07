@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_doc::{Document, FeatureKind, Model, Visibility};
 
-use super::{OpenChecks, opened_design, read_design};
+use super::{OpenChecks, OpenedEvaluation, opened_design, read_design};
 use crate::params::bool_;
 use crate::{Result, Session};
 
@@ -42,6 +42,9 @@ pub struct OpenSteps {
     /// That cache, which the design keeps where its rebuild here differs from it
     /// (`open_saved_model`).
     stale: Option<solidcraft_doc::SavedModel>,
+    /// The model this build kept when it last rebuilt the design, or where it keeps the one this
+    /// open evaluates ([`OpenedEvaluation`]).
+    kept: Option<OpenedEvaluation>,
 }
 
 impl OpenSteps {
@@ -68,6 +71,9 @@ impl OpenSteps {
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
         let signed = file.signed;
+        let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed || !super::reuse_kept(p)?);
+        let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
+        let reused = kept.is_some() && saved.is_some();
         let checked = OpenChecks {
             report: if verify { file.report } else { None },
             chain: chain.clone(),
@@ -79,12 +85,15 @@ impl OpenSteps {
         // A cache another build computed is shown while the design is evaluated, as `doc.open`
         // gives it; never for a signed file, whose signature does not cover a cache.
         let provisional =
-            file.stale.as_ref().filter(|_| !file.signed).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(|provisional| {
-                let mut provisional = provisional.located_with(Some(path), chain.clone());
-                provisional.disk = disk;
-                provisional
-            });
-        let stale = file.stale.filter(|_| !file.signed);
+            file.stale.as_ref().filter(|_| !file.signed && !reused).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(
+                |provisional| {
+                    let mut provisional = provisional.located_with(Some(path), chain.clone());
+                    provisional.disk = disk;
+                    provisional
+                },
+            );
+        // A kept model was kept only where the rebuild matched the stale model: nothing to compare.
+        let stale = file.stale.filter(|_| !file.signed && !reused);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
@@ -110,6 +119,8 @@ impl OpenSteps {
             linked_bodies,
             provisional,
             stale,
+            // Kept again only when this open evaluates the design.
+            kept: kept.filter(|_| !reused),
         };
         Ok(Some(steps))
     }
@@ -173,14 +184,20 @@ impl OpenSteps {
             self.model = under(s.validation());
             self.adopted = false;
         }
-        if !self.adopted {
+        let evaluated = !self.adopted;
+        if evaluated {
             // Every result is current: this takes them all and keeps the placement proof
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
         }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
-        opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())
+        let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())?;
+        if let Some(keep) = keep {
+            keep.write(s);
+        }
+        Ok(reply)
     }
 }
 

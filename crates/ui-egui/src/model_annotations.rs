@@ -380,6 +380,7 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
         (FRAMES, tr!("ui.annotations_show_frames"), tr!("ui.annotations_hide_frames")),
         (DATUMS, tr!("ui.annotations_show_datums"), tr!("ui.annotations_hide_datums")),
         (NOTES, tr!("ui.annotations_show_notes"), tr!("ui.annotations_hide_notes")),
+        (crate::model_weld_symbols::WELDS, tr!("ui.annotations_show_welds"), tr!("ui.annotations_hide_welds")),
     ]
     .into_iter()
     .map(|(kind, show, hide)| {
@@ -409,7 +410,10 @@ pub(crate) fn browser_rows(
     let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
     // Each note sits in its component's folder: under the plane it lies on, else in Notes.
     let notes = notes_on(app, component, None);
-    if (planes.is_empty() && notes.is_empty()) || app.tree.search.on() {
+    // Weld symbols are the root's: welds belong to the design.
+    let welds: Vec<(u64, String)> =
+        if component == 0 { crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone())).collect() } else { Vec::new() };
+    if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
         return None;
     }
     let key = folder_key(component);
@@ -506,7 +510,49 @@ pub(crate) fn browser_rows(
         note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden);
     }
     notes_rows(app, rows, component, &notes, depth + 1, folder_shown);
+    weld_rows(app, rows, &welds, depth + 1, folder_shown);
     menu
+}
+
+/// The Weld Symbols group after Notes (RFC 0025, §5.2): a row per weld with a symbol; the group's
+/// eye shows or hides them all, as the folder menu's Weld Symbols item does.
+fn weld_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, welds: &[(u64, String)], depth: usize, folder_shown: bool) {
+    use crate::browser::{Row, Spec, is_open, node_row, toggle};
+    if welds.is_empty() {
+        return;
+    }
+    let key = kind_key(0, crate::model_weld_symbols::WELDS);
+    let open = is_open(app, &key, true);
+    let shown = !app.session.folder_hidden(&key);
+    let r = node_row(
+        rows,
+        Spec { key: &key, ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            eye: Some(shown),
+            icon: "folder",
+            label: tr!("ui.annotations_welds"),
+            dim: !shown || !folder_shown,
+            ..Default::default()
+        },
+    );
+    if r.eye {
+        let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [key], "visible": !shown}));
+    } else if r.fold || r.clicked {
+        toggle(app, &key, true);
+    }
+    if !open {
+        return;
+    }
+    for (id, label) in welds {
+        let row_key = format!("weld_symbol:{id}");
+        node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row { depth: depth + 1, icon: "weld", label, name: true, dim: !shown || !folder_shown, ..Default::default() },
+        );
+    }
 }
 
 /// The Notes group after the planes (RFC 0025, §5.2): each note a row with its eye, so a hidden

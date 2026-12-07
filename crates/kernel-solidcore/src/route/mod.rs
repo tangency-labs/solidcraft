@@ -1,58 +1,23 @@
-//! The router: which kernel runs each operation (`docs/design/kernel-layer.md`), one module per
-//! family of the interface ([`modelling`], [`exchange`], [`query`]). The families whose dispatch
-//! moved up live in the router (`crates/kernel`): developables, probe, nets, hatch, sections,
-//! runtime, planar, tessellate, threads, dxf, affine, profiles, curves, points, projection.
-//!
-//! These are the application's entry points for the operations of the kernel interface
-//! ([`OpKind`]). Each asks [`which`] kernel runs it and calls that kernel's adapter. Which kernels
-//! a build holds is decided at compile time; this build holds solidcore only, so the choice is a
-//! constant and every call is exactly the adapter's, which is the call made before the router.
-
-use solidcraft_kernel_api::OpKind;
+//! solidcore's side of the kernel entry points, one module per family of the interface
+//! ([`modelling`]): each runs the operation on solidcore through its
+//! adapter (`crate::backend::Solidcore`), after asking a registered kernel where one is. Which
+//! kernel runs an operation is the router's choice (`crates/kernel`'s `which`), never this
+//! crate's (`docs/design/kernel-layer.md` §1). The families whose dispatch moved up live in the
+//! router: exchange, developables, probe, nets, hatch, sections, runtime, planar, tessellate, threads, dxf,
+//! affine, profiles, curves, points, projection, query.
 
 pub(crate) mod held_kernel;
-pub mod query;
 
-mod exchange;
 #[cfg(feature = "backend-occt")]
 pub mod foreign;
 mod modelling;
 
-pub use exchange::*;
 pub use modelling::*;
-
-/// A kernel compiled into this build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Which {
-    /// solidcore, through its adapter (`crate::backend::Solidcore`): the kernel SolidCraft
-    /// maintains, and the default.
-    Solidcore,
-}
-
-/// The kernel that runs `op`. Only solidcore is compiled in, so it runs every operation.
-pub const fn which(_op: OpKind) -> Which {
-    Which::Solidcore
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use solidcore_record::Vec3;
-
-    #[test]
-    fn this_build_runs_every_operation_on_solidcore() {
-        for &op in OpKind::ALL {
-            assert_eq!(which(op), Which::Solidcore, "{}", op.name());
-        }
-    }
-
-    #[test]
-    fn a_routed_box_is_the_adapters_box() {
-        let (a, b) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 3.0, 4.0));
-        let routed = box_solid(a, b).unwrap();
-        let direct = crate::build::box_solid(a, b).unwrap();
-        assert_eq!(routed.record(), direct.record());
-    }
 
     fn records(bodies: &[crate::body::Body]) -> Vec<&solidcore_record::brep::Brep> {
         bodies.iter().map(|b| b.record()).collect()
@@ -110,7 +75,7 @@ mod tests {
     #[test]
     fn routed_fillets_and_chamfers_are_the_adapters() {
         use crate::{ChamferSide, FilletTurn};
-        let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
         let edges = [Vec3::new(30.0, 40.0, 20.0), Vec3::new(60.0, 20.0, 20.0), Vec3::new(60.0, 40.0, 10.0)];
         let (routed, gone) = fillet_removing(&b, &edges, 3.0, FilletTurn::Mitre).unwrap();
         let (direct, gone_direct) = crate::blend::fillet_removing(&b, &edges, 3.0, FilletTurn::Mitre).unwrap();
@@ -141,7 +106,7 @@ mod tests {
     #[test]
     fn routed_drafts_and_splits_are_the_adapters() {
         use solidcore_record::Plane;
-        let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap();
         let side = [Vec3::new(20.0, 5.0, 5.0)];
         assert_eq!(
             draft(&b, &side, &Plane::XY, Vec3::Z, 0.1).unwrap().record(),

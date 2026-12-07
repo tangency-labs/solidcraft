@@ -18,6 +18,10 @@ solidcraft-kernel-solidcore = { workspace = true, optional = true }
 # The registration's log lines (a kernel chosen, or one this build does not have).
 log = { workspace = true }
 
+[dev-dependencies]
+# A kernel built outside the tree, registered in the router's tests of the kernels it asks first.
+solidcraft-kernel-probe = { workspace = true }
+
 [features]
 default = ["solidcore"]
 # solidcore, the kernel we ship, through its adapter. Every crate that calls the kernel turns this

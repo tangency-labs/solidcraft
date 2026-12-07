@@ -1304,8 +1304,14 @@ impl Body {
         direction: [f64; 3],
     ) -> Result<Option<FaceRayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body("face_hit_by_ray", self, |k, b| {
-            BrepQuery::of_brep(b).first_face_hit(k, b, ray)
+        // the B-rep cache the body keeps for its rays (#24499), shared with `fire_ray`, and
+        // the face caches its solves made: made once, not once a ray, while the body is as
+        // they were made from
+        let hit = with_body_rays("face_hit_by_ray", self, |k, b, kept| {
+            let query = BrepQuery::of_brep(b);
+            let (cache, faces) =
+                RayCache::kept_with_faces(kept, k, b, query.effective_identity().keys)?;
+            query.first_face_hit_in(k, b, cache, faces, ray)
         })?;
         let Some(hit) = hit else {
             return Ok(None);

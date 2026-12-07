@@ -495,7 +495,10 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     assert!(!s.folder_hidden("c0/annotations"), "the folder keeps its own state");
     run(&mut s, "edit.undo", json!({}));
     assert!(!s.folder_hidden("c0/annotations/frames"));
-    for key in ["c0/annotations/welds", "c0/annotations/frames/x", "o:4/annotations/frames"] {
+    // Weld symbols are a kind of the folder too (RFC 0025 §4.6), so their key is taken.
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds"], "visible": false}));
+    assert!(s.folder_hidden("c0/annotations/welds"));
+    for key in ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames"] {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
     }
 }
