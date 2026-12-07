@@ -6945,6 +6945,7 @@ dependencies = [
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-services",
  "solidcraft-profile",
 ]
 
