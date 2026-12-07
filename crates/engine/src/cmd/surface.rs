@@ -3467,7 +3467,6 @@ mod tests {
     #[test]
     fn surface_loft_through_3d_sketch_curves_with_guide_rails() {
         use solidcraft_geom::prelude::*;
-        use solidcraft_kernel::services::brep::eval::SurfaceEval;
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Space"}));
@@ -3513,7 +3512,7 @@ mod tests {
                 .faces
                 .iter()
                 .filter_map(|f| {
-                    let ev = SurfaceEval::new(&f.surface).ok()?;
+                    let ev = solidcraft_kernel::record_surface(&f.surface).ok()?;
                     let uv = ev.project(p, None, f64::INFINITY)?;
                     Some(ev.point(uv)?.dist(p))
                 })

@@ -927,7 +927,7 @@ fn rounds_on_a_bar_running_tangent_into_a_cylinder() {
         .iter()
         .map(|f| &f.surface)
         .filter(|s| {
-            let e = solidcraft_kernel::services::brep::eval::SurfaceEval::new(s).ok();
+            let e = solidcraft_kernel::record_surface(s).ok();
             e.and_then(|e| e.project(p0, None, 1e-6).and_then(|uv| e.point(uv))).is_some_and(|q| q.dist(p0) < 1e-6)
         })
         .collect();

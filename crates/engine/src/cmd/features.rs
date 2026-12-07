@@ -8463,7 +8463,7 @@ mod corner_tests {
                 continue;
             }
             corners += 1;
-            let eval = solidcraft_kernel::services::brep::eval::SurfaceEval::new(&f.surface).unwrap();
+            let eval = solidcraft_kernel::record_surface(&f.surface).unwrap();
             let [[u0, u1], [v0, v1]] = f.domain;
             for i in 0..=4 {
                 for j in 0..=4 {

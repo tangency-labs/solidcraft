@@ -5794,7 +5794,7 @@ fn slotted_ball() -> Session {
 /// The record edge passing nearest `p`, sampled along its exact curve.
 fn record_edge_near(body: &solidcraft_kernel::Body, p: cad_values::Vec3) -> usize {
     let off = |e: &solidcraft_kernel::api::record::brep::Edge| {
-        let c = solidcraft_kernel::services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+        let c = solidcraft_kernel::record_curve(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=256).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 256.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
