@@ -48,13 +48,13 @@ fn pixels(file: &str) -> Result<[u32; 2], String> {
     ImageFile::from_file(0, &bytes).map(|image| image.pixels).map_err(|error| format!("{file}: {error}"))
 }
 
-/// The tool's panel: what a click does, then Cancel.
+/// The tool's panel: what a click does, then Finish (D08).
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let cancel = super::inset(ui, |ui| {
+    let finished = super::inset(ui, |ui| {
         ui_kit::text(ui, tr!("ui.drawing_image_tool.place"), ui_kit::Text::Note("ui.drawing_image_tool.place"));
-        super::panels::cancel_placement(ui)
+        super::panels::finish_placement(ui)
     });
-    if cancel {
+    if finished {
         close_panel(app);
     }
 }

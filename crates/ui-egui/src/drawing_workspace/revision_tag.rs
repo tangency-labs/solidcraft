@@ -35,6 +35,9 @@ struct Shown {
     key: (u64, u64, String, String, u64),
     at: Vec2,
     marks: Option<Marks>,
+    /// Its text waited for a font to fall back to: drawn again each frame until the font is found,
+    /// so the finished tag replaces the textless one.
+    waiting: bool,
 }
 
 /// How finely a preview's letters are flattened, on paper, as the Note tool's are.
@@ -114,9 +117,9 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>
                 ui_kit::text(ui, tr!("ui.drawing_revision_tag.text_hint"), ui_kit::Text::Note("drawing_revision_tag_text_hint"));
             }
         }
-        // A placing tool ends with Cancel; a placed tag's options with Cancel and OK, as a note's do.
+        // A placing tool ends with Finish (D08); a placed tag's options with Cancel and OK, as a note's do.
         if tag.is_none() {
-            return (super::panels::cancel_placement(ui), false);
+            return (super::panels::finish_placement(ui), false);
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -162,11 +165,15 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     // Worked out once for what is typed, on a copy of the session, and then only moved with the
     // pointer: a tag's drawing doesn't depend on where it sits.
     let key = (row, sheet, draft.size.trim().to_owned(), draft.text.clone(), app.session.revision);
-    if draft.shown.as_ref().is_none_or(|shown| shown.key != key) {
-        let marks = solidcraft_engine::drawing_scene::revision_tag_preview_scene(&app.session, &params)
-            .ok()
-            .map(|scene| Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM));
-        draft.shown = Some(Shown { key, at: point, marks });
+    if draft.shown.as_ref().is_none_or(|shown| shown.key != key || shown.waiting) {
+        let (marks, waiting) = match solidcraft_engine::drawing_scene::revision_tag_preview_scene(&app.session, &params) {
+            Ok((scene, waiting)) => (Some(Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM)), waiting),
+            Err(_) => (None, false),
+        };
+        if waiting {
+            painter.ctx().request_repaint();
+        }
+        draft.shown = Some(Shown { key, at: point, marks, waiting });
     }
     if let Some(Shown { at: drawn_at, marks: Some(marks), .. }) = &draft.shown {
         at.paint_preview(painter, marks, point - *drawn_at, Tokens::get().accent);
