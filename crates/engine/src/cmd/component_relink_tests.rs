@@ -4373,5 +4373,31 @@ fn relink_all_instances_preserves_generic_body_name_and_hidden_visibility() {
     assert_eq!(added.get("Helper"), Some(&false), "newly added hidden body is hidden in Battery:1");
     assert_eq!(added.get("Helper (Battery:2)"), Some(&false), "newly added hidden body is hidden in Battery:2");
 
+    // 4. Relinking a deleted locally renamed body when the new source introduces a different body
+    //    bearing that local assembly name must not falsely match the deleted body via `old_names`
+    //    when valid old records exist (the replacement gets a disambiguated name and fresh visibility).
+    let replace_v1 = dir.join("replace_v1.sc");
+    let replace_v2 = dir.join("replace_v2.sc");
+    let mut r1 = Session::default();
+    run(&mut r1, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Keep"}));
+    run(&mut r1, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "PartA"}));
+    run(&mut r1, "file.save", json!({"path": replace_v1}));
+    let mut r2 = Session::default();
+    run(&mut r2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Keep"}));
+    run(&mut r2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "PartA_New"}));
+    run(&mut r2, "file.save", json!({"path": replace_v2}));
+    let mut rs = Session::default();
+    let rcomp = run(&mut rs, "component.insert_design", json!({"path": replace_v1}))["component"].as_u64().unwrap();
+    run(&mut rs, "body.rename", json!({"body": "PartA", "name": "PartA_New"}));
+    run(&mut rs, "browser.visibility", json!({"items": ["PartA_New"], "visible": false}));
+    run(&mut rs, "component.relink", json!({"component": rcomp, "path": replace_v2}));
+    assert_eq!(linked_names(&rs, rcomp), ["Keep", "PartA_New (2)"]);
+    assert!(rs.body_visible("PartA_New (2)"), "new replacement body starts visible rather than inheriting deleted body's hidden state");
+    assert!(
+        !rs.visibility.hidden_bodies.iter().any(|n| n == "PartA_New"),
+        "deleted body's hidden entry is pruned: {:?}",
+        rs.visibility.hidden_bodies
+    );
+
     let _ = std::fs::remove_dir_all(dir);
 }

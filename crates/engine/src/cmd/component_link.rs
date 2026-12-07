@@ -5493,7 +5493,7 @@ fn realign_linked_bodies_with_records(
             if raw.is_empty() {
                 continue;
             }
-            if let Some(k) = (0..old_solids.len()).find(|k| !claimed.contains(k) && (old_solids[*k] == raw || old_names[*k] == raw)) {
+            if let Some(k) = (0..old_solids.len()).find(|k| !claimed.contains(k) && old_solids[*k] == raw) {
                 claimed.insert(k);
                 let kept_name = old_names.get(k).filter(|n| !n.is_empty()).cloned();
                 if let Some(ref kept) = kept_name {
@@ -6618,7 +6618,6 @@ fn take_design(
         f.link_faces = faces;
     }
     remove_stale_body_properties(s.doc_mut(), link.feature, &removed, &other_bodies);
-    prune_removed_hidden_bodies(s, link.feature, &removed, &other_bodies, &previous_world_names);
     let cname = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
     set_link_meshes(s, comp, link.feature, &cname, &file.display().to_string(), meshes)?;
     s.doc_mut().links.insert(
@@ -6648,6 +6647,7 @@ fn take_design(
     } else {
         tree::Synced::default()
     };
+    prune_removed_hidden_bodies(s, link.feature, &removed, &other_bodies, &previous_world_names);
     if sync {
         sync_names(s, comp, link.feature, &source_name, &source_names, &mut warnings);
     }
