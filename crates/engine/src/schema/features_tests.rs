@@ -662,6 +662,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "profiles",
         "sketch",
         "stays_surface",
+        "whole_curves",
     ];
     surface.extend(shape);
     surface.sort_unstable();

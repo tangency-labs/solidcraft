@@ -19,7 +19,7 @@ use crate::{KernelError, Result};
 
 pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
 pub use solidcraft_kernel_api::fit::{
-    BlendFit, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
+    BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
 
 pub(crate) fn unsupported(msg: &str) -> KernelError {
@@ -1072,7 +1072,9 @@ pub struct FitSearch {
 /// `fit: reduce` keeps that size in the model. A cancelled evaluation stops the search with an
 /// error, before its next candidate or as the candidate it stopped returns.
 fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    largest_that_fits_within(size, hint, blend, FIT_CANDIDATES)
+    // Each candidate's refusal is read only for where to look next: solidcore's estimate, not a
+    // size it builds again for each candidate.
+    solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, hint, blend, FIT_CANDIDATES))
 }
 
 /// The most candidates [`largest_that_fits`] builds: enough to bisect the grid of up to 10,000
@@ -1208,6 +1210,12 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
 /// large is the error.
 pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
+    // A search of sizes: its refusals name solidcore's estimates ([`largest_that_fits`]).
+    solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn))
+}
+
+/// [`fillet_max_each`], under [`solidcore_ops::with_estimated_sizes`].
+fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
     const MAX_GROUPS: usize = 8;
     const MAX_SEARCHES: usize = 2;
     let one = || -> Result<Option<(Vec<f64>, Body)>> { Ok(fillet_max(body, edges, radius, turn)?.map(|(r, b)| (vec![r; edges.len()], b))) };
@@ -1637,51 +1645,11 @@ fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
 fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
     let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
     let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
-    let form = match rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into())) {
-        Ok(form) => form,
-        // A record solidcore-ops' own import refuses (a plane whose axes a shear left skew): the
-        // same walk on the body's SMLib form, whose import reads such a face as its spline.
-        Err(refused) => return chain_on_smlib(&rec.body, seeds, &passed_over, angles).map_err(|_| refused),
-    };
+    let form = rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
     let (ops, order) = &*form;
     let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, &passed_over, angles)
         .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
     Ok(chain.members)
-}
-
-/// [`chain_of`] on `body`'s SMLib form ([`solidcraft_smlib::Brep::tangent_chain_with`]): the record's
-/// edges `seeds` and `passed` taken to the form's by its numbering, the chain's back to the
-/// record's, each once, in the order they joined. An error where the form numbers no edge of
-/// the record's.
-fn chain_on_smlib(body: &Body, seeds: &[usize], passed: &[usize], angles: solidcore_ops::ChainAngles) -> Result<Vec<usize>> {
-    let (brep, order) = crate::native::smlib_body_ordered(body)?;
-    let unnumbered = || KernelError::Invalid("the body's SMLib form does not number its record's edges".into());
-    let order = order.ok_or_else(unnumbered)?;
-    let identity = order.edges.is_empty() && order.pieces.is_empty();
-    let native = |e: usize| {
-        if identity {
-            return Some(e);
-        }
-        order.pieces.iter().find(|p| p.canonical == e).map(|p| p.edge).or_else(|| order.edges.iter().position(|&r| r == e))
-    };
-    let record = |m: usize| {
-        if identity {
-            return Some(m);
-        }
-        order.pieces.iter().find(|p| p.edge == m).map(|p| p.canonical).or_else(|| order.edges.get(m).copied())
-    };
-    let seeds: Vec<usize> = seeds.iter().map(|&e| native(e)).collect::<Option<_>>().ok_or_else(unnumbered)?;
-    let passed: Vec<usize> = passed.iter().filter_map(|&e| native(e)).collect();
-    let (members, _) = brep.tangent_chain_with(&seeds, &passed, angles).map_err(|e| crate::smlib_error("tangent chain", e))?;
-    let mut chain = Vec::with_capacity(members.len());
-    let mut seen = BTreeSet::new();
-    for m in members {
-        let e = record(m).ok_or_else(unnumbered)?;
-        if seen.insert(e) {
-            chain.push(e);
-        }
-    }
-    Ok(chain)
 }
 
 /// Whether edges `a` and `b` lie between the same two faces.
@@ -3376,7 +3344,7 @@ mod tests {
             E::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest: Some(1.5), unproved: false },
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
-            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
             E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
@@ -5151,8 +5119,12 @@ mod tests {
                 assert_eq!(made.faces(0.01).unwrap().len(), faces + 1, "{how} {d}");
             }
         }
+        // Refused naming a distance solidcore built the chamfer at, which builds.
         let too_large = crate::chamfer(&body, &pick, 85.0).map(|_| ()).unwrap_err().to_string();
-        assert!(too_large.contains("that fits"), "{too_large}");
+        assert!(too_large.contains("it builds at a distance of "), "{too_large}");
+        let named = crate::named_fit(&too_large).unwrap_or_else(|| panic!("{too_large}"));
+        assert!(named < 85.0, "{too_large}");
+        crate::chamfer(&body, &pick, named).unwrap_or_else(|e| panic!("{named}: {e}"));
     }
 
     /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) must stay
