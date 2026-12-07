@@ -780,6 +780,8 @@ impl SurfaceNet {
     }
 
     /// Builds a `SurfaceNet` from pre-decomposed rational Bézier pieces.
+    /// Exact coincidence can use these pieces as the definition only when both
+    /// rounding-error bounds are zero on every cell.
     #[must_use]
     pub fn from_pieces(
         u_degree: usize,
@@ -854,14 +856,28 @@ impl SurfaceNet {
         if pieces.is_empty() {
             return None;
         }
+        let domain = [u0, u1, v0, v1];
+        let mut raw_net = self.raw_net.clone();
+        if let Some(raw) = &mut raw_net {
+            // The floating-point pieces are enclosures, not the control net of
+            // the original surface restricted at the requested endpoints.
+            // Keep the definition and repeat this clip in exact arithmetic.
+            if raw
+                .clip_domain
+                .is_some_and(|clip| u0 < clip[0] || u1 > clip[1] || v0 < clip[2] || v1 > clip[3])
+            {
+                return None;
+            }
+            raw.clip_domain = Some(domain);
+        }
         Some(Self {
             u_degree: self.u_degree,
             v_degree: self.v_degree,
             u_knots: self.u_knots.clone(),
             v_knots: self.v_knots.clone(),
-            domain: [u0, u1, v0, v1],
+            domain,
             pieces,
-            raw_net: None,
+            raw_net,
         })
     }
 
@@ -3172,6 +3188,13 @@ fn restrict_cell_mode(
     if !(s0 < s1 && t0 < t1) {
         return None;
     }
+    // An actual subinterval can round to the entire normalized axis. Do not
+    // relabel the original control net with new endpoints and zero error.
+    if (s0 == 0.0 && s1 == 1.0 && (cu0 != cell.u0 || cu1 != cell.u1))
+        || (t0 == 0.0 && t1 == 1.0 && (cv0 != cell.v0 || cv1 != cell.v1))
+    {
+        return None;
+    }
     let mut out = cell.clone();
     if s0 > 0.0 || s1 < 1.0 {
         out = restrict_cell_dir(&out, 0, s0, s1)?;
@@ -4249,6 +4272,79 @@ mod tests {
                 "self-folding overhang crossing A must NEVER certify overhangs_disjoint or global projection"
             );
         }
+    }
+
+    #[test]
+    fn rounded_restriction_cannot_certify_exact_coincidence() {
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let plane = |tilt: f64| {
+            make_nurb(
+                1,
+                1,
+                knots.clone(),
+                knots.clone(),
+                vec![
+                    vec![[0.0, 0.0, 1.0], [0.0, 1.0, 1.0]],
+                    vec![[1.0, 0.0, 1.0 + tilt], [1.0, 1.0, 1.0 + tilt]],
+                ],
+            )
+        };
+        let a = SurfaceNet::from_nurb(&plane(0.0)).unwrap();
+        let b = SurfaceNet::from_nurb(&plane(f64::EPSILON)).unwrap();
+        let domain = [0.0, 0.25, 0.0, 1.0];
+        let a = a.restrict_to_domain(domain).unwrap();
+        let b = b.restrict_to_domain(domain).unwrap();
+        // These stored poles are identical after floating-point restriction, but the
+        // defining planes are separated by exactly 2^-55 at u=1/8.
+        assert_eq!(a.pieces[0].c, b.pieces[0].c);
+        assert!(a.pieces[0].err_xyz > 0.0 && b.pieces[0].err_xyz > 0.0);
+        assert!(certify_bspline_coincidence(&a, &b).is_none());
+        assert!(certify_bspline_coincidence_exact(&a, &b).is_none());
+        assert!(!exact_bezier_identical(&a.pieces[0], &b.pieces[0]));
+
+        // Independently exercise the path with no retained source and with either
+        // component of the rounding bound nonzero.
+        let exact = SurfaceNet::from_nurb(&plane(0.0)).unwrap();
+        let mut clean_cell = exact.pieces[0].clone();
+        clean_cell.err_xyz = 0.0;
+        clean_cell.err_w = 0.0;
+        let as_net = |cell: BezCell| {
+            SurfaceNet::from_pieces(
+                1,
+                1,
+                knots.clone(),
+                knots.clone(),
+                [0.0, 1.0, 0.0, 1.0],
+                vec![cell],
+            )
+            .unwrap()
+        };
+        // With no de Casteljau split, a proper clipped range must not just
+        // relabel the unchanged poles as exact at the new endpoints.
+        let mut relabeled = clean_cell.clone();
+        relabeled.u0 = -1.0;
+        let hi = 1.0 - f64::EPSILON / 2.0;
+        assert!(restrict_cell(&relabeled, -1.0, hi, 0.0, 1.0).is_none());
+
+        let clean_net = as_net(clean_cell.clone());
+        assert!(exact_bezier_identical(&clean_cell, &clean_cell));
+        assert!(certify_bspline_coincidence_exact(&clean_net, &clean_net).is_some());
+        for (xyz, weight) in [(f64::EPSILON, 0.0), (0.0, f64::EPSILON)] {
+            let mut uncertain = clean_cell.clone();
+            uncertain.err_xyz = xyz;
+            uncertain.err_w = weight;
+            assert!(!exact_bezier_identical(&clean_cell, &uncertain));
+            let net = as_net(uncertain);
+            assert!(certify_bspline_coincidence(&clean_net, &net).is_none());
+            assert!(certify_bspline_coincidence_exact(&clean_net, &net).is_none());
+        }
+
+        // A real clone, including a second restriction, retains the exact source
+        // and is still certifiable despite positive floating-point error bounds.
+        let inner = [0.0625, 0.2, 0.25, 0.75];
+        let twice = a.restrict_to_domain(inner).unwrap();
+        let once = exact.restrict_to_domain(inner).unwrap();
+        assert!(certify_bspline_coincidence_exact(&twice, &once).is_some());
     }
 
     /// Doot Round 7b P0 #3: a positive-width sliver `[1, 1 + 2^-48]` whose outer edge sits `0.5`

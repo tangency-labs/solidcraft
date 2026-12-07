@@ -687,10 +687,7 @@ impl ExactNet {
         ];
         let mut pieces = Vec::with_capacity(net.pieces.len());
         for p in &net.pieces {
-            let mut c = Vec::with_capacity(p.c.len());
-            for h in &p.c {
-                c.push(pole_to_exact(h)?);
-            }
+            let c = exact_cell_poles(p)?;
             pieces.push(ExactBezCell {
                 u0: ExactRat::from_f64(p.u0)?,
                 u1: ExactRat::from_f64(p.u1)?,
@@ -1070,13 +1067,19 @@ fn exact_cross_product_diff(a: &ExactBezCell, b: &ExactBezCell) -> Option<ExactC
     Some(ExactCrossDiff { du, dv, comp })
 }
 
+/// Without the original definition, only lossless coefficients are valid
+/// inputs to the exact verifier. Error-bounded poles cannot prove identity.
+fn exact_cell_poles(cell: &BezCell) -> Option<Vec<[ExactRat; 4]>> {
+    if cell.err_xyz != 0.0 || cell.err_w != 0.0 {
+        return None;
+    }
+    cell.c.iter().map(pole_to_exact).collect()
+}
+
 /// Exact rational check of `X_A W_B - X_B W_A == 0` for two `BezCell`s over the same `[0, 1]^2`.
 pub(super) fn exact_bezier_identical_exact(a: &BezCell, b: &BezCell) -> bool {
     let to_exact = |cell: &BezCell| -> Option<ExactBezCell> {
-        let mut c = Vec::with_capacity(cell.c.len());
-        for h in &cell.c {
-            c.push(pole_to_exact(h)?);
-        }
+        let c = exact_cell_poles(cell)?;
         Some(ExactBezCell {
             u0: ExactRat::zero(),
             u1: ExactRat::one(),
