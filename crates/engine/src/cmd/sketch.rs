@@ -4900,7 +4900,23 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
                         ),
                     ));
                 }
-                if let Some(pt) = sk.points.get_mut(q) {
+                // An offset output's points are placed by its source curves at every solve (#28023).
+                let offset_curve = if pt.exprs.is_none() { sk.offset_pinned_point_curve(q).map(str::to_string) } else { None };
+                if own
+                    && !has
+                    && let Some(curve) = &offset_curve
+                {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "point `{}` is placed by the offset of curve `{curve}`, so it cannot be released; use Break Offset Association to free it",
+                            pt.id
+                        ),
+                    ));
+                }
+                if offset_curve.is_none()
+                    && let Some(pt) = sk.points.get_mut(q)
+                {
                     pt.fixed = false;
                     pt.exprs = None;
                 }

@@ -375,6 +375,9 @@ pub fn run() -> ExitCode {
     };
     #[cfg(not(feature = "solidcore-profile"))]
     let r = run_command(&args);
+    // The models kept for the designs this run opened are written before it ends: the next run
+    // opens them without rebuilding.
+    solidcraft_engine::wait_for_kept_designs();
     // The table also when the command failed: where it spent its time before failing.
     let r = match (r, profiling.map(profiling::Profiling::finish)) {
         (Ok(()), Some(Err(e))) => Err(e),

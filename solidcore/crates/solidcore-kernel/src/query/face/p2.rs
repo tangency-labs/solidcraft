@@ -448,6 +448,52 @@ pub fn face_surface_cache(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<FaceSur
     surface_cache_of_face(k, b, f, &surface, cleared)
 }
 
+/// [`face_surface_cache`] where it reuses the trimmed cache face `f`'s surface keeps as it
+/// is, which writes nothing to `b`: that cache, taken out of the slot as
+/// [`face_surface_cache`] takes it (the same steps: its surface adopts the face surface's
+/// owner, `kept`), else `None` with the slot untouched (no cache kept, one in use, or one
+/// the lookup deletes and makes again: a face modified while the B-rep is not edited).
+/// Not upstream: lets a query on a B-rep lent copy on write
+/// ([`crate::topology::BrepEdit`]) ask for the write only where the lookup makes one.
+///
+/// # Errors
+///
+/// `SM_ERR_NULL_POINTER` for a face without surface (as [`face_surface_cache`]); those of
+/// the surface copies.
+pub fn stored_face_surface_cache(b: &Brep, f: FaceId) -> Result<Option<FaceSurfaceCache>> {
+    let face_surface = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| SolidError::query(OP_CACHE_FACE, QueryFailure::FaceWithoutSurface))?;
+    let cleared = b.is_surface_owner_cleared(f);
+    let editing = b.editing_enabled();
+    // `surface_cache_of_face`'s test for reusing the stored cache as it is
+    if !face_surface
+        .stored_trim_cache_is(|cache| !(cache.base().face_was_modified && !cleared && !editing))
+    {
+        return Ok(None);
+    }
+    // from here `surface_cache_of_face`'s steps for a stored cache it reuses
+    let surface = face_surface.clone_for_evaluation()?;
+    let mut standalone = surface.clone_for_evaluation()?;
+    if cleared {
+        let _ = standalone.set_owner(None::<crate::geom::object::ObjectRef>);
+    }
+    let TrimCacheSlot::Stored(mut cache) = surface.take_trim_cache() else {
+        return Ok(None);
+    };
+    cache
+        .base_mut()
+        .surface_mut()
+        .adopt_owner_of(if cleared { &standalone } else { &surface });
+    Ok(Some(FaceSurfaceCache {
+        cache: *cache,
+        trimmed: true,
+        kept: true,
+    }))
+}
+
 /// [`face_surface_cache`] of `surface`, a surface whose owner is face `f`: the face's
 /// own surface, or a copy of it that kept the face as owner (an offset's extended
 /// surface). The cache kept is `surface`'s own (its cache slot, shared with its
@@ -843,7 +889,7 @@ pub fn point_classify(
 ) -> Result<()> {
     point_classify_with_topology(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         uv,
         pc,
@@ -907,7 +953,7 @@ pub(crate) fn point_classify_requested(
 
 pub(crate) fn point_classify_live(
     k: &Kernel,
-    b: &mut Brep,
+    b: crate::topology::BrepEdit<'_>,
     f: FaceId,
     uv: Point2,
     pc: &mut PointClassification<EntityRef>,
@@ -988,7 +1034,7 @@ pub(crate) fn point_classify_indexed(
 ) -> Result<()> {
     point_classify_with_topology(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         uv,
         pc,
@@ -1097,7 +1143,7 @@ fn classify_by_trim_cache(
                     unit: "surface.surface_cache_p1",
                 });
             }
-            QueryTopology::Mutable(b) if own => face_cache_tree(k, b, f, tsc)?,
+            QueryTopology::Mutable(b) if own => face_cache_tree(k, b.edit()?, f, tsc)?,
             QueryTopology::Mutable(_) => tsc.build_tree(k)?,
         }
     }
