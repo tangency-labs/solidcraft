@@ -114,22 +114,27 @@ pub(crate) fn dragging() -> bool {
 }
 
 /// `e` with `side`'s sides brought to `to`, at least [`MIN_SIDE`]; `symmetric` keeps the middle.
-pub(crate) fn follow(e: [f64; 4], (sx, sy): Side, to: Vec2, symmetric: bool) -> [f64; 4] {
+fn follow(e: [f64; 4], side: Side, to: Vec2, symmetric: bool) -> [f64; 4] {
+    follow_at_least(e, side, to, symmetric, MIN_SIDE)
+}
+
+/// [`follow`] with its own least side, `least`, for shapes smaller than a plane.
+pub(crate) fn follow_at_least(e: [f64; 4], (sx, sy): Side, to: Vec2, symmetric: bool, least: f64) -> [f64; 4] {
     let mut out = e;
     let mut axis = |s: i8, lo: usize, hi: usize, v: f64| {
         let mid = (e[lo] + e[hi]) * 0.5;
         match s {
             -1 => {
-                out[lo] = v.min(e[hi] - MIN_SIDE);
+                out[lo] = v.min(e[hi] - least);
                 if symmetric {
-                    out[lo] = v.min(mid - MIN_SIDE * 0.5);
+                    out[lo] = v.min(mid - least * 0.5);
                     out[hi] = 2.0 * mid - out[lo];
                 }
             }
             1 => {
-                out[hi] = v.max(e[lo] + MIN_SIDE);
+                out[hi] = v.max(e[lo] + least);
                 if symmetric {
-                    out[hi] = v.max(mid + MIN_SIDE * 0.5);
+                    out[hi] = v.max(mid + least * 0.5);
                     out[lo] = 2.0 * mid - out[hi];
                 }
             }

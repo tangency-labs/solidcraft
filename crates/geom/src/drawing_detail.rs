@@ -29,6 +29,17 @@ type Result<T> = std::result::Result<T, Invalid>;
 /// detail shows nothing a reader could see.
 pub const MIN_WINDOW_MM: f64 = 0.01;
 
+/// Whether `boundary` drawn at `scale` makes a window at least [`MIN_WINDOW_MM`] across, the size
+/// [`Detail::new`] keeps. Measured before any paper translation, so rounding at the placed corners
+/// cannot change the answer.
+pub fn window_fits(boundary: Boundary, scale: Scale) -> bool {
+    let size = match boundary.shape {
+        Shape::Circle { radius, .. } => Vec2::new(radius, radius) * 2.0,
+        Shape::Rectangle(bounds) => bounds.size(),
+    } * scale.factor();
+    size.x >= MIN_WINDOW_MM && size.y >= MIN_WINDOW_MM
+}
+
 /// The most letters a detail label has: `ZZZ` is the last one.
 pub const MAX_LABEL_LETTERS: usize = 3;
 
@@ -166,14 +177,8 @@ impl Detail {
         let outline = boundary.shape.mapped(&parent.paper_map()).ok_or(Invalid(message))?;
         let window = boundary.shape.mapped(&frame.paper_map()).ok_or(Invalid(message))?;
         require(outline.on_paper(), "a detail's outline has positive size and lies within 5000 mm of the sheet's origin on its parent")?;
-        // Check the size before paper translation so rounding at the placed corners cannot
-        // change whether a detail meets the minimum.
-        let window_size = match boundary.shape {
-            Shape::Circle { radius, .. } => Vec2::new(radius, radius) * 2.0,
-            Shape::Rectangle(bounds) => bounds.size(),
-        } * scale.factor();
         require(
-            window_size.x >= MIN_WINDOW_MM && window_size.y >= MIN_WINDOW_MM && window.on_paper(),
+            window_fits(boundary, scale) && window.on_paper(),
             "a detail is at least 0.01 mm across and lies within 5000 mm of the sheet's origin",
         )?;
         // Far from the plane's origin the map's offset can round the centre away from the paper

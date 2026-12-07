@@ -9740,6 +9740,8 @@ fn a_detail_views_region_and_border_are_edited() {
         (top, json!({"border": true}), "only a detail view"),
         (top, json!({"boundary": {"circle": {"centre": [0, 0], "radius": 1}}}), "only a detail view"),
         (detail, json!({"boundary": {"circle": {"centre": [0, 0], "radius": 0}}}), "radius"),
+        // A region too small for the sheet to draw at the detail's scale: its outline would vanish.
+        (detail, json!({"boundary": {"circle": {"centre": [100, 20], "radius": 1e-4}}}), "0.01 mm across"),
         (
             detail,
             json!({"boundary": {"circle": {"centre": [0, 0], "radius": 1}}, "boundary_mm": {"circle": {"centre": [0, 0], "radius": 1}}}),

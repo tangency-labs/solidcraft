@@ -70,6 +70,7 @@ use solidcraft_doc::drawing_view::{
 };
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::Projection;
+use solidcraft_geom::drawing_detail::MIN_WINDOW_MM;
 use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Sheet};
 use solidcraft_geom::drawing_view::{Invalid, NamedView, PRESETS, ProjectedSide, Scale};
 use solidcraft_geom::paper::{MAX_COORDINATE_MM, MAX_SIDE_MM, Picture};
@@ -894,6 +895,18 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|chosen| chosen.as_ref().map(|chosen| configuration_of(s, chosen, EDIT)).transpose())
             .transpose()?,
     };
+    // A detail's new region or scale keeps the least window the sheet draws, as placing one does.
+    if found.boundary.is_some() || set.scale.is_some() {
+        let mut staged = Drawing::clone(s.drawing(EDIT)?);
+        change(&mut staged, id, set, &found)?;
+        if let Some(ViewKind::Detail { boundary, .. }) = staged.view(id).map(|v| &v.kind) {
+            let scale = staged.resolve_view(id).map_err(|e| bad(EDIT, e.to_string()))?.scale.value;
+            let region = boundary.geometry().map_err(|e| bad(EDIT, e.to_string()))?;
+            if !solidcraft_geom::drawing_detail::window_fits(region, scale) {
+                return Err(bad(EDIT, format!("a detail is at least {MIN_WINDOW_MM} mm across on its paper: make the region or the scale larger")));
+            }
+        }
+    }
     let descendants: Vec<u64> = s.drawing(EDIT)?.with_projected(&BTreeSet::from([id])).into_iter().filter(|v| *v != id).collect();
     let apart = found.exploded.is_some() || found.pose.is_some() || found.overlays.is_some() || found.configuration.is_some();
     if apart || set.visual_style.is_some() || set.reference_style.is_some() || set.linked.is_some() || set.shows.is_some() {

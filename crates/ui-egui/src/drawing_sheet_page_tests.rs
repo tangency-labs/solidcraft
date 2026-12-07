@@ -3434,6 +3434,59 @@ fn a_detail_regions_handle_and_inside_reshape_it_in_one_undo_step_each() {
     assert!(near_box(outline_box(&mut h, detail), (130.0, 170.0), (150.0, 190.0)), "and the radius");
 }
 
+/// A drag on a detail's outline when the detail isn't selected takes the detail and moves its region
+/// (#25423), never the detail's own label beside it. A note placed inside a selected detail's region
+/// still drags as itself: only a press on nothing else moves the region.
+#[test]
+fn a_details_outline_drags_its_region_and_a_note_inside_drags_the_note() {
+    let (mut h, front) = plate_sheet();
+    let detail = selected_detail(&mut h, &front, json!({"circle": {"centre": [140, 180], "radius": 10}}));
+    h.app.session.selection.clear();
+    h.frames(2);
+    h.step(&json!({"drag": [on_screen(140.0, 180.0), on_screen(150.0, 170.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    let moved = outline_box(&mut h, detail);
+    assert!(near_box(moved, (140.0, 160.0), (160.0, 180.0)), "the region moved: {moved:?}");
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    assert_eq!(h.app.session.selection, vec![Sel::Drawing { drawing, object: detail }], "and the detail is selected");
+    // A note inside the selected region: a drag from it moves the note, and the region stays.
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [146, 166], "content": "N"})).unwrap();
+    let note = solidcraft_engine::doc::ids::decode(note["note"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: detail }];
+    h.frames(2);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let at_note = |h: &mut Harness| {
+        let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+        objects.iter().find(|o| o.object == note).map(|o| o.bounds_mm.center()).expect("the note on the sheet")
+    };
+    let from = at_note(&mut h);
+    assert!(near_box(outline_box(&mut h, detail), (140.0, 160.0), (160.0, 180.0)) && (from - Vec2::new(150.0, 170.0)).len() < 10.0, "{from:?}");
+    h.step(&json!({"drag": [on_screen(from.x, from.y), on_screen(from.x + 20.0, from.y)], "steps": 6})).unwrap();
+    settle(&mut h);
+    assert!((at_note(&mut h) - from - Vec2::new(20.0, 0.0)).len() < 0.5, "the note followed the pointer");
+    assert!(near_box(outline_box(&mut h, detail), (140.0, 160.0), (160.0, 180.0)), "the region stayed");
+}
+
+/// A region dragged while its parent is drawn at an old scale keeps its size on the parent's plane:
+/// the outline on the sheet is the old drawing's, so the drag waits for the new one (#25423).
+#[test]
+fn a_detail_region_keeps_its_size_when_its_parent_is_rescaled() {
+    let (mut h, front) = plate_sheet();
+    let detail = selected_detail(&mut h, &front, json!({"circle": {"centre": [140, 180], "radius": 10}}));
+    let radius = |h: &Harness| match h.app.session.drawing("drawing.inspect").unwrap().view(detail).unwrap().kind {
+        solidcraft_engine::doc::drawing::view::ViewKind::Detail {
+            boundary: solidcraft_engine::doc::drawing::view::DetailBoundary::Circle { radius, .. }, ..
+        } => radius,
+        _ => panic!("a circular detail"),
+    };
+    let before = radius(&h);
+    h.app.run("drawing.view.edit", json!({"view": front, "set": {"scale": "1:1"}})).unwrap();
+    h.step(&json!({"drag": [on_screen(140.0, 180.0), on_screen(150.0, 170.0)], "steps": 6})).unwrap();
+    settle(&mut h);
+    assert_eq!(radius(&h), before, "the region's radius on the parent's plane");
+}
+
 /// A rectangular detail's corner handle moves that corner, and an edge's middle only that edge
 /// (#25423); the opposite sides stay.
 #[test]

@@ -15,20 +15,22 @@ use solidcraft_engine::{
         },
         ids::encode,
     },
-    drawing_scene::SheetObject,
-    geom::{Aabb2, paper::ObjectKind},
+    drawing_scene::{self, SheetObject},
+    geom::{Aabb2, drawing_detail::MIN_WINDOW_MM, paper::ObjectKind},
 };
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
 use super::OnScreen;
 use crate::SolveApp;
-use crate::plane_resize::{HANDLES, Side, follow, handle_at};
+use crate::plane_resize::{HANDLES, Side, follow_at_least, handle_at};
 
 /// How near the pointer must be to a handle to take it (screen points).
 const GRAB_PX: f32 = 8.0;
-/// The least radius a circle is dragged to, paper millimetres (the detail tool's least size).
-const MIN_RADIUS: f64 = 0.5;
+/// The least a region is dragged to across, paper millimetres: the least window a detail draws
+/// ([`MIN_WINDOW_MM`]), so a drag never grows a small region the engine takes. The engine still
+/// refuses one whose window, at the detail's scale, comes out smaller.
+const LEAST: f64 = MIN_WINDOW_MM;
 
 /// A region's outline on paper.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,10 +57,15 @@ pub(super) struct Drag {
     revision: u64,
 }
 
-/// The selected detail view (the only object selected) and its outline on paper.
-fn target(app: &SolveApp, drawing: &Drawing, objects: &[SheetObject]) -> Option<(u64, Shape)> {
+/// The selected detail view (the only object selected) and its outline on paper. None while it or
+/// its parent is drawn out of date (`stale`): the outline is the parent's last drawing, and a region
+/// read from an old scale would be saved at the new one.
+fn target(app: &SolveApp, drawing: &Drawing, objects: &[SheetObject], stale: &[u64]) -> Option<(u64, Shape)> {
     let [solidcraft_engine::Sel::Drawing { drawing: of, object }] = app.session.selection.as_slice() else { return None };
-    let ViewKind::Detail { boundary, .. } = drawing.view(*object).filter(|_| *of == drawing.id)?.kind else { return None };
+    let ViewKind::Detail { parent, boundary, .. } = drawing.view(*object).filter(|_| *of == drawing.id)?.kind else { return None };
+    if stale.contains(&parent) || stale.contains(object) {
+        return None;
+    }
     // The detail's own label is a ViewLabel object too, with no boundary, and the sheet lists it first.
     let outline = objects.iter().filter(|o| o.object == *object && o.kind == ObjectKind::ViewLabel).find_map(|o| o.boundary_mm)?;
     let shape = match boundary {
@@ -96,24 +103,44 @@ fn grip_at(shape: Shape, at: OnScreen, screen: Pos2) -> Option<Grip> {
 }
 
 /// A drag starting on the selected detail's region: its view, what it took and the outline.
-fn press(app: &SolveApp, response: &egui::Response, at: OnScreen, drawing: &Drawing, objects: &[SheetObject]) -> Option<(u64, Grip, Shape, Vec2)> {
+fn press(app: &SolveApp, response: &egui::Response, at: OnScreen, drawing: &Drawing, objects: &[SheetObject], stale: &[u64]) -> Option<(u64, Grip, Shape, Vec2)> {
     let screen = response.ctx.input(|input| input.pointer.press_origin())?;
     if crate::shell::covered(app, screen) {
         return None;
     }
-    let (view, shape) = target(app, drawing, objects)?;
+    let (view, shape) = target(app, drawing, objects, stale)?;
     Some((view, grip_at(shape, at, screen)?, shape, at.paper(screen)))
 }
 
 /// Whether a primary drag now is, or starts as, the region's.
-pub(super) fn owns(app: &SolveApp, response: &egui::Response, at: OnScreen, drawing: &Drawing, objects: &[SheetObject]) -> bool {
-    response.dragged_by(PointerButton::Primary) && press(app, response, at, drawing, objects).is_some()
+pub(super) fn owns(app: &SolveApp, response: &egui::Response, at: OnScreen, drawing: &Drawing, objects: &[SheetObject], stale: &[u64]) -> bool {
+    response.dragged_by(PointerButton::Primary) && press(app, response, at, drawing, objects, stale).is_some()
 }
 
 /// A drag that starts on the selected detail's region (`None`: it isn't the region's).
-pub(super) fn start(app: &SolveApp, response: &egui::Response, at: OnScreen, drawing: &Drawing, objects: &[SheetObject]) -> Option<Drag> {
-    let (view, grip, from, pointer) = press(app, response, at, drawing, objects)?;
+pub(super) fn start(app: &SolveApp, response: &egui::Response, at: OnScreen, drawing: &Drawing, objects: &[SheetObject], stale: &[u64]) -> Option<Drag> {
+    let (view, grip, from, pointer) = press(app, response, at, drawing, objects, stale)?;
     Some(Drag { view, grip, from, pointer, live: from, revision: app.session.revision })
+}
+
+impl Drag {
+    /// Whether it moves the whole region (a press inside it, on no handle).
+    pub(super) fn moves(&self) -> bool {
+        self.grip == Grip::Move
+    }
+}
+
+/// Whether `hit` at `point` on paper is a detail's outline on its parent, not the detail's own
+/// label: both are the detail's [`ObjectKind::ViewLabel`] objects, the outline the one with a
+/// boundary. A drag there is the region's, never the label's.
+pub(super) fn is_outline(objects: &[SheetObject], hit: &drawing_scene::Hit, point: Vec2, band: f64) -> bool {
+    hit.kind == ObjectKind::ViewLabel
+        && objects.iter().any(|o| {
+            o.object == hit.object
+                && o.kind == ObjectKind::ViewLabel
+                && o.boundary_mm.is_some()
+                && Aabb2 { min: o.bounds_mm.min - Vec2::new(band, band), max: o.bounds_mm.max + Vec2::new(band, band) }.contains(point)
+        })
 }
 
 /// `from` as the pointer's way `by` reshapes it; `symmetric` keeps a rectangle's middle.
@@ -124,10 +151,10 @@ fn reshape(from: Shape, grip: Grip, press: Vec2, by: Vec2, symmetric: bool) -> S
         // The edge follows the pointer from where it was taken, not from the handle's centre.
         (Shape::Circle { centre, radius }, Grip::Radius) => {
             let taken = (press - centre).len() - radius;
-            Shape::Circle { centre, radius: ((press + by - centre).len() - taken).max(MIN_RADIUS) }
+            Shape::Circle { centre, radius: ((press + by - centre).len() - taken).max(LEAST * 0.5) }
         }
         (Shape::Rectangle(b), Grip::Side(side)) => {
-            let e = follow(corners(b), side, handle_at(corners(b), side) + by, symmetric);
+            let e = follow_at_least(corners(b), side, handle_at(corners(b), side) + by, symmetric, LEAST);
             Shape::Rectangle(Aabb2 { min: Vec2::new(e[0], e[1]), max: Vec2::new(e[2], e[3]) })
         }
         (shape, _) => shape,
@@ -172,10 +199,11 @@ pub(super) fn paint(
     at: OnScreen,
     drawing: &Drawing,
     objects: &[SheetObject],
+    stale: &[u64],
     drag: Option<Drag>,
     hover: Option<Pos2>,
 ) {
-    let Some((view, shown)) = target(app, drawing, objects) else { return };
+    let Some((view, shown)) = target(app, drawing, objects, stale) else { return };
     let drag = drag.filter(|drag| drag.view == view);
     let shape = drag.map_or(shown, |drag| drag.live);
     let tk = Tokens::get();
@@ -199,12 +227,19 @@ pub(super) fn paint(
         crate::scenario::publish_handle(&name, p);
     }
     if let Some(grip) = under {
-        ui.ctx().set_cursor_icon(match grip {
-            Grip::Move => CursorIcon::Move,
-            Grip::Radius | Grip::Side((_, 0)) => CursorIcon::ResizeHorizontal,
-            Grip::Side((0, _)) => CursorIcon::ResizeVertical,
-            Grip::Side(_) => CursorIcon::ResizeNwSe,
-        });
+        ui.ctx().set_cursor_icon(cursor(grip));
+    }
+}
+
+/// The pointer over `grip`. Paper y runs up and the screen's down, so the paper's (1, 1) corner is
+/// the screen's north-east: a corner whose sides share a sign resizes north-east to south-west.
+fn cursor(grip: Grip) -> CursorIcon {
+    match grip {
+        Grip::Move => CursorIcon::Move,
+        Grip::Radius | Grip::Side((_, 0)) => CursorIcon::ResizeHorizontal,
+        Grip::Side((0, _)) => CursorIcon::ResizeVertical,
+        Grip::Side((x, y)) if x == y => CursorIcon::ResizeNeSw,
+        Grip::Side(_) => CursorIcon::ResizeNwSe,
     }
 }
 
@@ -219,6 +254,27 @@ mod tests {
         let grown = reshape(circle, Grip::Radius, Vec2::new(14.0, 10.0), Vec2::new(4.0, 0.0), false);
         assert_eq!(grown, Shape::Circle { centre: Vec2::new(10.0, 10.0), radius: 9.0 });
         let tiny = reshape(circle, Grip::Radius, Vec2::new(15.0, 10.0), Vec2::new(-5.0, 0.0), false);
-        assert_eq!(tiny, Shape::Circle { centre: Vec2::new(10.0, 10.0), radius: MIN_RADIUS });
+        assert_eq!(tiny, Shape::Circle { centre: Vec2::new(10.0, 10.0), radius: LEAST * 0.5 });
+    }
+
+    #[test]
+    fn each_corner_shows_its_own_diagonal() {
+        assert_eq!(cursor(Grip::Side((1, 1))), CursorIcon::ResizeNeSw, "north-east");
+        assert_eq!(cursor(Grip::Side((-1, -1))), CursorIcon::ResizeNeSw, "south-west");
+        assert_eq!(cursor(Grip::Side((-1, 1))), CursorIcon::ResizeNwSe, "north-west");
+        assert_eq!(cursor(Grip::Side((1, -1))), CursorIcon::ResizeNwSe, "south-east");
+    }
+
+    /// A small region the engine takes stays small: its edge follows the pointer, not a least size
+    /// meant for planes. A rectangle 0.5 mm wide, its right edge moved 0.1 mm out, is 0.6 mm wide;
+    /// a circle of radius 0.25, its edge 0.1 mm out, has radius 0.35.
+    #[test]
+    fn a_small_region_follows_the_pointer() {
+        let small = Shape::Rectangle(Aabb2 { min: Vec2::new(0.0, 0.0), max: Vec2::new(0.5, 0.5) });
+        let Shape::Rectangle(b) = reshape(small, Grip::Side((1, 0)), Vec2::new(0.5, 0.25), Vec2::new(0.1, 0.0), false) else { panic!("a rectangle") };
+        assert!((b.max.x - 0.6).abs() < 1e-12 && b.min.x == 0.0, "{b:?}");
+        let circle = Shape::Circle { centre: Vec2::ZERO, radius: 0.25 };
+        let Shape::Circle { radius, .. } = reshape(circle, Grip::Radius, Vec2::new(0.25, 0.0), Vec2::new(0.1, 0.0), false) else { panic!("a circle") };
+        assert!((radius - 0.35).abs() < 1e-12, "{radius}");
     }
 }

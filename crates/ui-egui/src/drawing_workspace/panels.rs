@@ -247,32 +247,54 @@ pub(super) struct ViewEdit {
 /// A detail view's region and border as its panel edits them: the shape, and its centre and size
 /// as typed, on the parent's plane.
 struct DetailEdit {
+    region: RegionRows,
+    /// The rows as the panel first showed them: while they still read so, the region is left as
+    /// it is, since centre and size read back into corners need not give the same numbers.
+    shown: RegionRows,
+    border: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct RegionRows {
     circle: bool,
     centre: String,
     /// A circle's radius (twice: the second unused), or a rectangle's width and height.
     size: [String; 2],
-    border: bool,
 }
 
-impl DetailEdit {
-    fn of(boundary: DetailBoundary, border: bool) -> DetailEdit {
+impl RegionRows {
+    fn of(boundary: DetailBoundary) -> RegionRows {
         let (circle, centre, size) = match boundary {
             DetailBoundary::Circle { centre, radius } => (true, centre, [radius, radius]),
             DetailBoundary::Rectangle { min, max } => (false, [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5], [max[0] - min[0], max[1] - min[1]]),
         };
-        DetailEdit { circle, centre: format!("{}, {}", centre[0], centre[1]), size: size.map(|v| v.to_string()), border }
+        RegionRows { circle, centre: format!("{}, {}", centre[0], centre[1]), size: size.map(|v| v.to_string()) }
     }
 
-    /// The region as typed; none while a number doesn't read.
+    /// The region as typed; none while a number doesn't read or the region isn't one
+    /// ([`DetailBoundary::geometry`], the rule `drawing.view.edit` keeps).
     fn boundary(&self) -> Option<DetailBoundary> {
         let number = |text: &str| text.trim().parse::<f64>().ok().filter(|v| v.is_finite());
         let (x, y) = self.centre.split_once(',')?;
         let [x, y, a, b] = [number(x)?, number(y)?, number(&self.size[0])?, number(&self.size[1])?];
-        Some(if self.circle {
+        let typed = if self.circle {
             DetailBoundary::Circle { centre: [x, y], radius: a }
         } else {
             DetailBoundary::Rectangle { min: [x - a * 0.5, y - b * 0.5], max: [x + a * 0.5, y + b * 0.5] }
-        })
+        };
+        typed.geometry().is_ok().then_some(typed)
+    }
+}
+
+impl DetailEdit {
+    fn of(boundary: DetailBoundary, border: bool) -> DetailEdit {
+        let region = RegionRows::of(boundary);
+        DetailEdit { shown: region.clone(), region, border }
+    }
+
+    /// The region to save: none while the rows read as first shown, or don't read.
+    fn changed(&self) -> Option<DetailBoundary> {
+        (self.region != self.shown).then(|| self.region.boundary()).flatten()
     }
 }
 
@@ -587,7 +609,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         settings.insert("exploded".into(), value);
     }
     if let (Some(region), Some((boundary, border))) = (&edit.detail, detail) {
-        if let Some(typed) = region.boundary().filter(|typed| *typed != boundary) {
+        if let Some(typed) = region.changed().filter(|typed| *typed != boundary) {
             settings.insert("boundary".into(), json!(typed));
         }
         if region.border != border {
@@ -633,16 +655,17 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
 /// A detail view's rows (#25423): its region's shape, centre and size on the parent's plane, and its
 /// border. Switching the shape keeps the centre and size ([`DetailBoundary::switched`]). False
 /// while a number doesn't read.
-fn detail_rows(ui: &mut egui::Ui, region: &mut DetailEdit) -> bool {
+fn detail_rows(ui: &mut egui::Ui, edit: &mut DetailEdit) -> bool {
     ui_kit::section_heading(ui, tr!("ui.drawing_detail.title"));
     let options = [tr!("ui.drawing_detail.circle"), tr!("ui.drawing_detail.rectangle")];
+    let region = &mut edit.region;
     let mut shape = usize::from(!region.circle);
     let row = ui_kit::choice_row(ui, tr!("ui.drawing_detail.shape"), "drawing:edit:detail_shape", &mut shape, &options);
     crate::scenario::publish_handle("drawing:edit:detail_shape", row.rect.right_center() - egui::vec2(12.0, 0.0));
     if (shape == 0) != region.circle
         && let Some(typed) = region.boundary()
     {
-        *region = DetailEdit::of(typed.switched(), region.border);
+        *region = RegionRows::of(typed.switched());
     }
     ui_kit::text_row(ui, tr!("ui.center"), &mut region.centre, "0, 0");
     if region.circle {
@@ -651,8 +674,9 @@ fn detail_rows(ui: &mut egui::Ui, region: &mut DetailEdit) -> bool {
         ui_kit::text_row(ui, tr!("ui.width"), &mut region.size[0], "20");
         ui_kit::text_row(ui, tr!("ui.height"), &mut region.size[1], "20");
     }
-    ui_kit::checkbox(ui, tr!("ui.drawing_panel.border"), &mut region.border);
-    region.boundary().is_some()
+    let typed = region.boundary().is_some();
+    ui_kit::checkbox(ui, tr!("ui.drawing_panel.border"), &mut edit.border);
+    typed
 }
 
 pub(super) struct DimensionEdit {
@@ -1454,5 +1478,36 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let mut print = !sheet.excluded.print;
     if ui_kit::checkbox(ui, tr!("ui.drawing_panel.print_sheet"), &mut print).changed() {
         change_sheet(app, sheet.id, "excluded", json!({"print": !print}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The panel leaves a region alone until a region row changes: centre and size read back into
+    /// corners need not give the same numbers (0.1 comes back as 0.10000000000000002).
+    #[test]
+    fn a_detail_region_is_saved_only_when_its_rows_change() {
+        let shown = DetailBoundary::Rectangle { min: [0.1, 0.0], max: [0.3, 1.0] };
+        let mut edit = DetailEdit::of(shown, false);
+        assert_eq!(edit.changed(), None, "untouched");
+        edit.border = true;
+        assert_eq!(edit.changed(), None, "the border alone leaves the region");
+        edit.region.size[0] = "0.4".into();
+        assert_eq!(edit.changed(), Some(DetailBoundary::Rectangle { min: [0.0, 0.0], max: [0.4, 1.0] }));
+    }
+
+    /// A region `drawing.view.edit` refuses doesn't read, so Apply and OK stay off for it.
+    #[test]
+    fn a_detail_region_of_no_size_does_not_read() {
+        let mut rows = RegionRows::of(DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 });
+        for radius in ["0", "-1"] {
+            rows.size[0] = radius.into();
+            assert_eq!(rows.boundary(), None, "radius {radius}");
+        }
+        let mut rows = RegionRows::of(DetailBoundary::Rectangle { min: [0.0, 0.0], max: [4.0, 2.0] });
+        rows.size[1] = "0".into();
+        assert_eq!(rows.boundary(), None, "no height");
     }
 }
