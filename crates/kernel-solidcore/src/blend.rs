@@ -1594,61 +1594,17 @@ fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
 
 /// `seeds` (edges in the record's order, each once), then every other edge that continues one
 /// of them tangentially, as [`tangent_chain`] follows them; `hidden` marks the edges a pick
-/// passes over.
+/// passes over. The walk is solidcore's ([`solidcore_ops::tangent_chain_with`]): edges continue
+/// within [`solidcraft_geom::TANGENT_CHAIN`], an edge is smooth within [`TANGENT`], and a chain
+/// stops where the crease of two curved faces closes.
 fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
-    let mut chain = seeds.to_vec();
-    // Which edges `chain` holds, beside it, so the walk asks in one step rather than scanning the
-    // chain for every edge it looks at, which made it slow down with the square of the chain's
-    // length (#19245).
-    let mut in_chain = vec![false; rec.rec.edges.len()];
-    for &s in seeds {
-        if let Some(slot) = in_chain.get_mut(s) {
-            *slot = true;
-        }
-    }
-    // Each edge's smoothness, decided once.
-    let mut smooth: Vec<Option<bool>> = vec![None; rec.rec.edges.len()];
-    let mut smooth_at = |f: usize| -> Result<bool> {
-        if let Some(known) = smooth.get(f).copied().flatten() {
-            return Ok(known);
-        }
-        let s = smooth_join(rec, f)?;
-        if let Some(slot) = smooth.get_mut(f) {
-            *slot = Some(s);
-        }
-        Ok(s)
-    };
-    let leaving = |e: usize, v: u32| leaving(&rec.rec, e, v);
-    let cos = solidcraft_geom::TANGENT_CHAIN.cos();
-    let convex = |e: usize, v: u32| convex_at(rec, e, v);
-    let mut k = 0;
-    while k < chain.len() {
-        let Some(&e) = chain.get(k) else { break };
-        k += 1;
-        let Some(edge) = rec.rec.edges.get(e) else { continue };
-        for v in edge.vertices {
-            let Some(d) = leaving(e, v) else { continue };
-            for (f, other) in rec.rec.edges.iter().enumerate() {
-                let passed_over = hidden.get(f).copied().unwrap_or(false);
-                let held = in_chain.get(f).copied().unwrap_or(true);
-                if passed_over || held || other.uses.len() < 2 || !other.vertices.contains(&v) || smooth_at(f)? {
-                    continue;
-                }
-                // the same two faces past a point where they touch: the crease turned over
-                if same_faces(rec, e, f) && closes_at(rec, e, v) {
-                    continue;
-                }
-                let turns_over = matches!((convex(e, v), convex(f, v)), (Some(a), Some(b)) if a != b);
-                if !turns_over && leaving(f, v).is_some_and(|g| d.dot(g) < -cos) {
-                    if let Some(slot) = in_chain.get_mut(f) {
-                        *slot = true;
-                    }
-                    chain.push(f);
-                }
-            }
-        }
-    }
-    Ok(chain)
+    let form = rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
+    let (ops, order) = &*form;
+    let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
+    let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
+    let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, &passed_over, angles)
+        .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
+    Ok(chain.members)
 }
 
 /// Whether edges `a` and `b` lie between the same two faces.
