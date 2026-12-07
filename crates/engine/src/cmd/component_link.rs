@@ -1168,66 +1168,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                 )
             });
         }
-        let mut realigned = None;
-        let other_bodies: std::collections::HashSet<String> = doc
-            .features
-            .iter()
-            .filter(|other| other.id != link.feature)
-            .flat_map(|other| other.body_names.iter().filter(|n| !n.is_empty()).cloned())
-            .collect();
-        let mut unpinned_inherited = if !step_file { realign_unpinned_inherited(doc, &link.inherited, &feature.body_names) } else { None };
-        let new_source_names = feature.body_names.clone();
-        let mut update_source_names = false;
-        if let Some(f) = doc.feature_mut(link.feature) {
-            match (&mut f.kind, feature.kind) {
-                // An unchanged STEP file gives back the text it was saved without; the tree,
-                // the skipped placements and the body names stay as the design saved them.
-                (FeatureKind::Import { step, .. }, FeatureKind::Import { step: read, .. }) if step_file && !changed => {
-                    *step = read;
-                    update_source_names = link.source_names.is_empty();
-                }
-                (_, kind) => {
-                    if f.body_names.is_empty() {
-                        f.body_names = feature.body_names;
-                        if let Some(next_inherited) = unpinned_inherited.take() {
-                            realigned = Some((next_inherited, Vec::new()));
-                        }
-                    } else {
-                        let out = realign_linked_bodies(
-                            &link.source_names,
-                            "",
-                            None,
-                            "",
-                            solidcraft_io::StepNames::default(),
-                            false,
-                            &f.body_names,
-                            &link.inherited,
-                            &feature.body_names,
-                            &other_bodies,
-                        );
-                        f.body_names = out.body_names;
-                        if !f.link_threads.is_empty() {
-                            let remapped: Vec<Vec<solidcraft_doc::ThreadInfo>> =
-                                out.old_slots.iter().map(|slot| slot.and_then(|k| f.link_threads.get(k)).cloned().unwrap_or_default()).collect();
-                            f.link_threads = if remapped.iter().all(Vec::is_empty) { Vec::new() } else { remapped };
-                        }
-                        realigned = Some((out.inherited, out.removed));
-                    }
-                    f.kind = kind;
-                    f.link_faces = faces;
-                    update_source_names = true;
-                }
-            }
-        }
-        if let Some((next_inherited, removed)) = realigned {
-            if !step_file && let Some(kept) = doc.links.get_mut(&comp) {
-                kept.inherited = next_inherited;
-            }
-            remove_stale_body_properties(doc, link.feature, &removed, &other_bodies);
-        }
-        if update_source_names && let Some(kept) = doc.links.get_mut(&comp) {
-            kept.source_names = new_source_names;
-        }
+        take_left_out_bodies(doc, comp, &link, feature.kind, feature.body_names, faces, changed);
         // The mesh bodies a linked design brings, left out with its solids. A design that has
         // mesh bodies only since this one was saved has no Mesh Import feature here: the link
         // is reported as changed, and Update Links brings them in. One that has none left loses
@@ -1247,6 +1188,108 @@ pub(super) fn read_left_out_bodies_with_repairs(
     }
     warnings
 }
+
+#[cfg(test)]
+thread_local! {
+    /// The sets of the other features' body names [`other_body_names`] built on this thread, for tests.
+    static OTHER_BODY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Take what the file of `link`, of the component `comp`, gives now into its Import feature, as
+/// [`read_left_out_bodies`] reads it: the feature `kind`, its `body_names` and its face names
+/// `faces`; `changed` when the file changed since the design was saved. Stored body names are
+/// realigned onto the new ones, the link's baselines and source names follow, and the properties
+/// of bodies that are gone are removed.
+fn take_left_out_bodies(
+    doc: &mut Document,
+    comp: u64,
+    link: &DesignLink,
+    kind: FeatureKind,
+    body_names: Vec<String>,
+    faces: Vec<Vec<String>>,
+    changed: bool,
+) {
+    let step_file = link.step_names.is_some();
+    let mut realigned = None;
+    // Only realigning the stored body names reads the bodies of the other features: an unchanged
+    // STEP file keeps the names the design saved, and a feature without stored names takes the new
+    // ones as they are. So their set is built for that case alone, and is the same set then.
+    // `other_bodies` is read (1) by `realign_linked_bodies`, called only in the second arm of the
+    // match below when `f.body_names` is not empty, and (2) by `remove_stale_body_properties`,
+    // which returns before reading it when `removed` is empty, as it is unless (1) gave it.
+    // `doc.feature` and `doc.feature_mut` find the same first feature of that id, nothing in
+    // between changes it (`realign_unpinned_inherited` only reads `doc`), and the second arm is
+    // taken exactly when the first one's patterns or guard fail, which `realigns` tests.
+    let keeps_saved_step = step_file && !changed && matches!(kind, FeatureKind::Import { .. });
+    let realigns =
+        doc.feature(link.feature).is_some_and(|f| !f.body_names.is_empty() && !(keeps_saved_step && matches!(f.kind, FeatureKind::Import { .. })));
+    let other_bodies = if realigns { other_body_names(doc, link.feature) } else { std::collections::HashSet::new() };
+    let mut unpinned_inherited = if !step_file { realign_unpinned_inherited(doc, &link.inherited, &body_names) } else { None };
+    let new_source_names = body_names.clone();
+    let mut update_source_names = false;
+    if let Some(f) = doc.feature_mut(link.feature) {
+        match (&mut f.kind, kind) {
+            // An unchanged STEP file gives back the text it was saved without; the tree,
+            // the skipped placements and the body names stay as the design saved them.
+            (FeatureKind::Import { step, .. }, FeatureKind::Import { step: read, .. }) if step_file && !changed => {
+                *step = read;
+                update_source_names = link.source_names.is_empty();
+            }
+            (_, kind) => {
+                if f.body_names.is_empty() {
+                    f.body_names = body_names;
+                    if let Some(next_inherited) = unpinned_inherited.take() {
+                        realigned = Some((next_inherited, Vec::new()));
+                    }
+                } else {
+                    let out = realign_linked_bodies(
+                        &link.source_names,
+                        "",
+                        None,
+                        "",
+                        solidcraft_io::StepNames::default(),
+                        false,
+                        &f.body_names,
+                        &link.inherited,
+                        &body_names,
+                        &other_bodies,
+                    );
+                    f.body_names = out.body_names;
+                    if !f.link_threads.is_empty() {
+                        let remapped: Vec<Vec<solidcraft_doc::ThreadInfo>> =
+                            out.old_slots.iter().map(|slot| slot.and_then(|k| f.link_threads.get(k)).cloned().unwrap_or_default()).collect();
+                        f.link_threads = if remapped.iter().all(Vec::is_empty) { Vec::new() } else { remapped };
+                    }
+                    realigned = Some((out.inherited, out.removed));
+                }
+                f.kind = kind;
+                f.link_faces = faces;
+                update_source_names = true;
+            }
+        }
+    }
+    if let Some((next_inherited, removed)) = realigned {
+        if !step_file && let Some(kept) = doc.links.get_mut(&comp) {
+            kept.inherited = next_inherited;
+        }
+        remove_stale_body_properties(doc, link.feature, &removed, &other_bodies);
+    }
+    if update_source_names && let Some(kept) = doc.links.get_mut(&comp) {
+        kept.source_names = new_source_names;
+    }
+}
+
+/// The names of the bodies of every feature of `doc` but `feature`, empty names left out.
+fn other_body_names(doc: &Document, feature: u64) -> std::collections::HashSet<String> {
+    #[cfg(test)]
+    OTHER_BODY_SCANS.with(|n| n.set(n.get() + 1));
+    doc.features.iter().filter(|other| other.id != feature).flat_map(|other| other.body_names.iter().filter(|n| !n.is_empty()).cloned()).collect()
+}
+
+#[cfg(test)]
+#[path = "component_link_other_bodies_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod other_bodies_tests;
 
 /// The Import feature and face names the file of `link` gives now, and whether that file
 /// changed since the link last read it, for a design opened from `from`; `mode` as in [`source_bodies`].
