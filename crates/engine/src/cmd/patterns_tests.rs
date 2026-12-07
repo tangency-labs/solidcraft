@@ -8332,3 +8332,19 @@ fn rectangular_pattern_zero_direction_gives_clear_error() {
         .to_string();
     assert!(err2.contains("second pattern direction must be non-zero and finite"), "{err2}");
 }
+
+#[test]
+fn chamfer_pattern_requires_matching_edges() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":120,"width":80,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let before = volume(&mut s);
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":20}));
+    assert!(result.is_err() || result.as_ref().is_ok_and(|v| !v["warning"].is_null() || !v["error"].is_null()), "{result:?}");
+    assert!((volume(&mut s) - before).abs() < 1e-8);
+}

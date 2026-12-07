@@ -24212,6 +24212,25 @@ fn replay_planned(
                         None => groups.push((ti, vec![i])),
                     }
                 }
+                // Validate the entire copy before blending any of its bodies. The blend
+                // picker accepts nearby edges for interactive picks; a transformed pick must
+                // actually land on an edge, or it can silently bevel a different slot.
+                let mut missing = false;
+                for (ti, idx) in &groups {
+                    let mb = st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?;
+                    let edge_indices: Vec<usize> = (0..mb.body.edge_count()).collect();
+                    for i in idx {
+                        let p = moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
+                        let hit = mb.body.closest_to_point(&[], &edge_indices, (*p).into())?;
+                        if !hit.is_some_and(|hit| hit.distance <= 1e-6) {
+                            missing = true;
+                        }
+                    }
+                }
+                if missing {
+                    append_warning(warning, format!("{} copy {} skipped: copied edges do not match", src.name, placement.slot.number));
+                    continue;
+                }
                 for (ti, idx) in groups {
                     let moved: Vec<Vec3> = idx.iter().filter_map(|i| moved_all.get(*i).copied()).collect();
                     let m = idx.first().and_then(|i| each.get(*i)).map_or(m, |(m, _)| m);
