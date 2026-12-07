@@ -154,9 +154,23 @@ impl Document {
     /// leaves the routes as they were and only the counter moved). Motion playback keeps
     /// its pre-study baseline across such an edit (with the edit carried in); any other
     /// difference still discards it.
+    /// Whether a Cable feature ([`crate::FeatureKind::CableBody`]) of this design follows a route
+    /// that differs in `other` (changed, added or gone): its body is built from the route, so
+    /// such a route edit changes the model.
+    pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
+        let route = |d: &Document, id: u64| d.cable_routes.iter().find(|r| r.id == id).cloned();
+        self.features.iter().chain(&other.features).any(|f| match f.kind {
+            crate::FeatureKind::CableBody { route: id } => route(self, id) != route(other, id),
+            _ => false,
+        })
+    }
+
     pub fn differs_only_in_routes(&self, other: &Document) -> bool {
         if self.cable_routes == other.cable_routes && self.next_id == other.next_id {
             return false; // Nothing differs: the pointer check in the caller covers this.
+        }
+        if self.cable_body_reads_changed_route(other) {
+            return false; // A cable's body is built from the route: the model changes with it.
         }
         let mut normalized = other.clone();
         normalized.cable_routes.clone_from(&self.cable_routes);

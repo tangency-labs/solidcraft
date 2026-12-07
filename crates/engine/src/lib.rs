@@ -4192,10 +4192,10 @@ impl Session {
     }
 
     fn cable_routes_only_change(&self, previous: &Document) -> bool {
-        if self.doc.cable_routes == previous.cable_routes {
+        if self.doc.cable_routes == previous.cable_routes || self.doc.cable_body_reads_changed_route(previous) {
             return false;
         }
-        // Routes read placements but don't change them. A route edit no longer moves the
+        // Routes read placements but don't change them; only a cable's body reads a route. A route edit no longer moves the
         // shared ID counter (route ids come from the routes alone); designs saved before
         // that may still differ by it, so it is normalized away here too.
         let mut normalized = previous.clone();

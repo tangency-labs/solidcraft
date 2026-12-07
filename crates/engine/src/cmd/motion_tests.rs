@@ -4567,3 +4567,56 @@ fn route_check_reports_where_a_cable_of_set_length_is_too_short() {
     let e = s.execute("route.check", &json!({"route": made["route"], "lengths": [50.0], "joint": "Hinge", "from": 0, "to": 90})).unwrap_err();
     assert!(e.to_string().contains("its own lengths"), "{e}");
 }
+
+/// The cable's body: its volume and centroid in the world, where the parts are now.
+fn cable_measure(s: &Session) -> (f64, Vec3) {
+    let m = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap();
+    (m.volume, m.centroid)
+}
+
+#[test]
+fn a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length() {
+    let mut s = lid();
+    // The ties are 57.2 mm apart with the lid shut, the furthest they get: 5 mm spare there.
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": lid_cable(false), "cut_length": 62.2, "od": 4}));
+    let id = made["route"].as_u64().unwrap();
+    run(&mut s, "route.body", json!({"route": id, "name": "Lid cable body", "body_name": "Cable"}));
+    // A 4 mm cable 62.2 mm long: π · 2² · 62.2 = 781.6 mm³, whatever shape it bends to.
+    let tube = std::f64::consts::PI * 4.0 * 62.2;
+    let (shut, at_shut) = cable_measure(&s);
+    assert!((shut - tube).abs() < 0.01 * tube, "volume {shut} against {tube}");
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let (open, at_open) = cable_measure(&s);
+    assert!((open - tube).abs() < 0.01 * tube, "volume {open} against {tube} at 90°");
+    // The lid's tie turned with the lid: so did the cable.
+    assert!((at_open - at_shut).len() > 5.0, "{at_shut:?} → {at_open:?}");
+    // Back where it was, the cable is where it was.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    let (_, again) = cable_measure(&s);
+    assert!((again - at_shut).len() < 1e-6, "{at_shut:?} → {again:?}");
+    // An edit of the route rebuilds the body: a longer cable has more volume.
+    run(&mut s, "route.edit", json!({"route": id, "cut_length": 72.2}));
+    let (longer, _) = cable_measure(&s);
+    assert!((longer - std::f64::consts::PI * 4.0 * 72.2).abs() < 0.01 * tube, "volume {longer} after the edit");
+    // Saved and opened again, the body is rebuilt the same.
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert!(reopened.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route } if route == id)));
+}
+
+#[test]
+fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
+    let mut s = lid();
+    let made = run(&mut s, "route.create", json!({"name": "Bare", "anchors": lid_cable(false)}));
+    let id = made["route"].as_u64().unwrap();
+    let e = s.execute("route.body", &json!({"route": id})).unwrap_err().to_string();
+    assert!(e.contains("outside diameter"), "{e}");
+    // Long enough at 120°, where the ties are closest, and too short with the lid shut.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 120}));
+    run(&mut s, "route.edit", json!({"route": id, "od": 3, "lengths": [45]}));
+    let body = run(&mut s, "route.body", json!({"route": id, "body_name": "Cable"}));
+    let feature = s.doc.features.last().map(|f| f.id).unwrap();
+    assert!(s.model.state().body("Cable").is_some(), "{body}");
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default();
+    assert!(error.contains("too short") && error.contains("anchor 1 to anchor 2"), "{error}");
+}

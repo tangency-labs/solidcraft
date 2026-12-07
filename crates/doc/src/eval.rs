@@ -7071,6 +7071,18 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             reads.sketch(doc, id);
         }
     };
+    // A cable's body reads its route (anchors, lengths, diameter), which lives beside the
+    // timeline, and every anchor's placement.
+    if let FeatureKind::CableBody { route } = &f.kind {
+        "cable route".hash(&mut h);
+        match doc.cable_routes.iter().find(|r| r.id == *route) {
+            Some(r) => {
+                serde_json::to_string(r).unwrap_or_default().hash(&mut h);
+                reads.paths.extend(r.anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
+            }
+            None => "gone".hash(&mut h),
+        }
+    }
     match &f.kind {
         FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, .. } => {
             if path_body.is_none() {
@@ -7654,7 +7666,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
     }
     reads.paths.extend(datums);
     if reads.is_empty() && !copied {
-        return if has_captured_anchor {
+        return if has_captured_anchor || matches!(f.kind, FeatureKind::CableBody { .. }) {
             h.finish() | 1
         } else if has_captured_profile {
             h.finish()
@@ -11452,6 +11464,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::BoundaryFill { operation, .. }
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::SurfaceNetwork { operation, .. } => *operation,
+        FeatureKind::CableBody { .. } => Operation::NewBody,
         _ => return None,
     })
 }
@@ -24925,6 +24938,8 @@ impl PickFrames {
     }
 }
 
+#[path = "eval_cable_body.rs"]
+mod cable_body;
 #[path = "model_cache.rs"]
 mod model_cache;
 #[path = "eval_more.rs"]
@@ -26963,6 +26978,7 @@ fn eval_feature_kind(
         | FeatureKind::Align { .. }
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st, warning),
         FeatureKind::Sketch { plane, sketch } => eval_sketch(doc, vals, f, plane, sketch, st, warning, crate::project::LostNames::Fail),
+        FeatureKind::CableBody { route } => apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route)?], Operation::NewBody, &[]),
         FeatureKind::Extrude { operation, targets, .. }
         | FeatureKind::Pipe { operation, targets, .. }
         | FeatureKind::Revolve { operation, targets, .. }

@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.cable_body": "Cable"
+  },
+  "ar": {
+    "ui.cable_body": "كابل"
+  },
+  "de": {
+    "ui.cable_body": "Kabel"
+  },
+  "es": {
+    "ui.cable_body": "Cable"
+  },
+  "fr": {
+    "ui.cable_body": "Câble"
+  },
+  "he": {
+    "ui.cable_body": "כבל"
+  },
+  "ja": {
+    "ui.cable_body": "ケーブル"
+  },
+  "vi": {
+    "ui.cable_body": "Cáp"
+  },
+  "zh": {
+    "ui.cable_body": "线缆"
+  }
+}
