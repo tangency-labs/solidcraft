@@ -42,7 +42,7 @@ impl PreparedRefinedWeld {
         self.operands
             .iter()
             .zip(operands)
-            .all(|(expected, actual)| !actual.is_mesh() && (expected.same(actual) || expected.record() == actual.record()))
+            .all(|(expected, actual)| !actual.is_mesh() && expected.same_content(actual))
     }
 }
 

@@ -33,7 +33,7 @@ use solidcraft_kernel::services::face_pair::{
 };
 use solidcraft_kernel::services::mid_joint::{
     JointCircle, PlaneCylinder, along_axis_to_plane, ellipse_in_frame, join_on_circles, move_edge_onto_line, onto_cylinder, plane_meets_cylinder,
-    planes_meeting, rim_on_plane,
+    planes_meeting,
 };
 use solidcraft_kernel::services::mid_sheet::{self as ms, Frame, Wall};
 use solidcraft_kernel::{
@@ -2447,10 +2447,10 @@ fn carry_ends(
 }
 
 /// Whether an open edge of sheet `sheet` (its rim) is a circle lying whole within `tol` of
-/// `plane`: the kernel's exact bound (`mid_joint::rim_on_plane`), no points sampled. A rim the
+/// `plane`: the kernel's exact bound ([`Body::rim_on_plane`]), no points sampled. A rim the
 /// kernel cannot read (input it refuses) does not count as on the plane: the end is not carried.
 fn rim_on(sheet: &Body, plane: &OutwardPlane, tol: f64) -> bool {
-    rim_on_plane(sheet.record(), plane, tol).is_ok_and(|on| on)
+    sheet.rim_on_plane(Vec3::from(plane.point), Vec3::from(plane.outward), tol).is_ok_and(|on| on)
 }
 
 /// The widest a hole is: the largest distance between two points of its outline, whatever way
