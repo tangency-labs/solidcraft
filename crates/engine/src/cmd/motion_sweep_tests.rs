@@ -4,8 +4,8 @@
 //! `joint.find_limits` against the same stops met both ways, a slider, the four-bar's toggles
 //! and the Hinge Assembly sample.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
@@ -232,6 +232,51 @@ fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
             assert_eq!(part["path_ids"].as_array().map(Vec::len), Some(1), "{by}");
         }
     }
+}
+
+/// Places a 1 mm cube 65 × 65 times, well clear of the parts under test: 4225 placements, more
+/// than the 4096 a contact sweep or route check may walk.
+fn place_many_pegs(s: &mut Session) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": "Peg", "grounded": true}));
+    run(s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [500, 500, 0]}));
+    run(s, "component.activate", json!({"component": "root"}));
+    run(
+        s,
+        "solid.pattern.rectangular",
+        json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 65, "spacing1": 2, "dir2": [0, 1, 0], "count2": 65, "spacing2": 2}),
+    );
+    assert!(s.doc.occurrences.len() > 4096, "{} placements", s.doc.occurrences.len());
+}
+
+/// A sweep of the parts it is given counts only those parts and the way down to them against
+/// its placement budget, not every placement of the design: a design placing a part 4225
+/// times elsewhere refused a sweep of two listed parts (#27045). A sweep of every part still
+/// meets the budget and is refused.
+#[test]
+fn a_sweep_of_listed_parts_is_not_refused_for_the_designs_other_placements() {
+    let mut s = door();
+    place_many_pegs(&mut s);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Block"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+    let e = s.execute("joint.sweep", &json!({"joint": "Hinge", "from": 0, "to": 90})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("placement budget"), "{e}");
+}
+
+/// A listed part inside a subassembly that is not listed is still checked: the sweep walks the
+/// way down to it while the design's other placements stay out of its budget (#27045). The stop
+/// sits where the block does, so the door meets it.
+#[test]
+fn a_sweep_finds_a_listed_part_inside_an_unlisted_subassembly() {
+    let mut s = door();
+    place_many_pegs(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Stop", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 50, "corner": [60, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Stop"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{r}");
 }
 
 /// A contact drive past its sample budget fails, as it always has, unless the call asks it to

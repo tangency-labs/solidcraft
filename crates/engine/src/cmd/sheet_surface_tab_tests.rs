@@ -32,7 +32,7 @@ fn contains(s: &Session, p: [f64; 3]) -> bool {
         .state()
         .bodies
         .first()
-        .is_some_and(|b| b.body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).ok() == Some(solidcraft_kernel::PointClass::Inside))
+        .is_some_and(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).ok() == Some(solidcraft_kernel::PointClass::Inside))
 }
 
 /// A rectangle sketch named `name` on the face at `face`, from the corners `a` to `b` (on that
@@ -40,7 +40,7 @@ fn contains(s: &Session, p: [f64; 3]) -> bool {
 fn face_rectangle(s: &mut Session, name: &str, face: [f64; 3], a: [f64; 3], b: [f64; 3]) {
     run(s, "sketch.create", json!({"plane": {"face": face}, "name": name}));
     let plane = s.model.state().sketches.last().map(|ss| ss.plane).unwrap_or_else(|| panic!("no sketch"));
-    let local = |p: [f64; 3]| plane.to_local(solidcore_record::Vec3::new(p[0], p[1], p[2]));
+    let local = |p: [f64; 3]| plane.to_local(cad_values::Vec3::new(p[0], p[1], p[2]));
     let (p0, p1) = (local(a), local(b));
     run(s, "sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]}));
     run(s, "sketch.finish", json!({}));

@@ -116,7 +116,12 @@ pub(super) fn plan(doc: &Document, id: u64, params: &mut Value, cmd: &str) -> Re
 pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: Option<solidcraft_doc::Mat>, cmd: &str) -> Result<()> {
     let new_body = matches!(
         trial.doc.feature(id).map(|f| &f.kind),
-        Some(FeatureKind::Extrude { operation: Operation::NewBody, .. } | FeatureKind::Revolve { operation: Operation::NewBody, .. })
+        Some(
+            FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                | FeatureKind::Revolve { operation: Operation::NewBody, .. }
+                | FeatureKind::Sweep { operation: Operation::NewBody, .. }
+                | FeatureKind::Loft { operation: Operation::NewBody, .. }
+        )
     );
     match change {
         Change::Stay(None) => Ok(()),
