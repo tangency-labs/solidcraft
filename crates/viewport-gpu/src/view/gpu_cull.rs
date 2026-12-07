@@ -23,7 +23,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use super::{EDGE_PX, INSTANCE_SIZE, InstanceLook, InstancedDraw, LOD_PX, edges, indirect};
+use super::{INSTANCE_SIZE, InstanceLook, InstancedDraw, LOD_PX, edges, indirect};
 
 const SHADER: &str = include_str!("cull.wgsl");
 /// Words of a placement ([`INSTANCE_SIZE`] bytes).
@@ -183,8 +183,8 @@ pub(super) struct GpuCull {
     edge_segments: Vec<u32>,
     /// The shader's `View` after its matrix and size.
     words: [u32; 8],
-    /// The view and the motions the placements were last culled for.
-    culled_for: Option<([[f32; 4]; 4], [f32; 2], bool, Option<u32>, u64)>,
+    /// The view, the edges' tolerance and the motions the placements were last culled for.
+    culled_for: Option<([[f32; 4]; 4], [f32; 2], bool, Option<u32>, u64, u32)>,
     /// The device's workgroups per dispatch dimension.
     max_groups: u32,
     readback: wgpu::Buffer,
@@ -448,7 +448,9 @@ impl GpuCull {
 
     /// Cull for the view `vp` of `size` pixels, in `encoder` (before the frame's passes), each
     /// placement where the motions in `table` put it (its slot named by its own word, else by its
-    /// entry in `palette`): again only when the view or the motions changed or `cpu_changed` (the
+    /// entry in `palette`), and each one's edges at the level that strays at most `edge_px` pixels
+    /// ([`super::Frame::edge_px`], as on the CPU): again only when the view, the motions or
+    /// `edge_px` changed or `cpu_changed` (the
     /// see-through placements the CPU culled, in `draws`' `shown`). With `hidden` (the last
     /// frame's depth pyramid, and whether the depth buffer is 1 at the near plane), also leaves
     /// out the placements it hides. Takes the statistics of an earlier cull that have come back
@@ -469,12 +471,13 @@ impl GpuCull {
         hover: Option<u32>,
         table: &super::MotionTable,
         palette: Option<&wgpu::Texture>,
+        edge_px: f32,
     ) {
         self.collect(indirect, edges);
         let motions = table.held();
         // Against a pyramid, each frame (it changes with every frame drawn); without one, again
         // only for another view, or after a cull that left out hidden placements.
-        let key = (*vp, size, hidden.is_some(), hover, motions.key());
+        let key = (*vp, size, hidden.is_some(), hover, motions.key(), edge_px.to_bits());
         if !cpu_changed && hidden.is_none() && self.culled_for == Some(key) {
             // A cull whose statistics could not be copied while the readback was busy: copy them
             // now that it is free (a cull below would overwrite its arguments).
@@ -517,7 +520,7 @@ impl GpuCull {
         for column in vp {
             view.extend(column.iter().flat_map(|x| x.to_le_bytes()));
         }
-        for x in [size[0], size[1], LOD_PX, EDGE_PX] {
+        for x in [size[0], size[1], LOD_PX, edge_px] {
             view.extend(x.to_le_bytes());
         }
         view.extend(self.words.iter().flat_map(|w| w.to_le_bytes()));
@@ -1277,10 +1280,13 @@ fn fs() -> @builtin(frag_depth) f32 {
             v.sort_unstable();
             v
         };
-        for (table, moved) in [(&moving, true), (&still, false), (&moving, true)] {
+        // The last round culls as a frame does while the view moves too: the edges at the coarser
+        // tolerance (`Frame::edge_px`), on the GPU as on the CPU.
+        let rounds = [(&moving, true, crate::view::EDGE_PX), (&still, false, crate::view::EDGE_PX), (&moving, true, crate::view::EDGE_PX_MOVING)];
+        for (table, moved, edge_px) in rounds {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            gpu.cull(&device, &queue, &mut encoder, &vp, size, table, crate::view::EDGE_PX, None, None);
-            cpu.cull(&device, &queue, &mut encoder, &vp, size, table, crate::view::EDGE_PX, None, None);
+            gpu.cull(&device, &queue, &mut encoder, &vp, size, table, edge_px, None, None);
+            cpu.cull(&device, &queue, &mut encoder, &vp, size, table, edge_px, None, None);
             queue.submit([encoder.finish()]);
             assert!(cpu.gpu_cull.is_none());
             let levels_drawn = drawn_as_on_the_cpu(&gpu, &cpu, &device, &queue);

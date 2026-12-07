@@ -3210,7 +3210,7 @@ impl Batches {
         });
         if let (Some(g), Some(indirect)) = (self.gpu_cull.as_mut(), self.indirect.as_mut()) {
             let palette = self.palette.as_ref().map(|p| &p.texture);
-            g.run(device, queue, encoder, vp, size, hidden, changed, &self.instanced, indirect, self.edges.as_mut(), hover, table, palette);
+            g.run(device, queue, encoder, vp, size, hidden, changed, &self.instanced, indirect, self.edges.as_mut(), hover, table, palette, edge_px);
             return;
         }
         if let Some(indirect) = self.indirect.as_mut()
