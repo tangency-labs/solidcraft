@@ -5651,6 +5651,7 @@ impl Session {
             user_named: self.user_named,
             open_preview: None,
             open_stale: None,
+            recheck: None,
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),
             log: Vec::new(),
