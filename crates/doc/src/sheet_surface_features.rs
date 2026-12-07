@@ -500,6 +500,8 @@ impl SurfaceSheet {
     }
 
     fn bend_for_edge(&self, body: &crate::ModelBody, edge: usize) -> Option<usize> {
+        #[cfg(test)]
+        corner_probe::bump(&corner_probe::EDGE_BENDS);
         let [first, second] = body.body.record().edges.get(edge)?.uses.as_slice() else { return None };
         let first = &self.parts.get(first.face as usize)?.as_ref()?.part;
         let second = &self.parts.get(second.face as usize)?.as_ref()?.part;
@@ -540,6 +542,8 @@ impl SurfaceSheet {
 
     /// The centrally named cap/bend boundary of a flange in the current body.
     pub fn bend_source_edge(&self, joint: usize, body: &crate::ModelBody) -> Result<SheetEdgeName> {
+        #[cfg(test)]
+        corner_probe::bump(&corner_probe::SOURCE_EDGES);
         if self.unfolded || self.altered_by.is_some() || self.parts.len() != body.body.face_count() || !self.bend_made_by_feature(joint) {
             return Err(DocError::reselect("flange source"));
         }
@@ -3489,6 +3493,19 @@ impl SurfaceSheet {
         if self.unfolded || self.altered_by.is_some() {
             return Vec::new();
         }
+        // A flange meets a corner at each of its ends, so the same panels and bends come up again
+        // and again: each panel's bend and each bend's source rim are looked up once (#28141).
+        // Both lookups read only this sheet and `body`, which nothing here changes, and their
+        // errors only skip a corner, so a remembered answer is the one a new lookup would give.
+        let mut panel_bends: std::collections::BTreeMap<usize, Option<usize>> = std::collections::BTreeMap::new();
+        let mut bend = |panel: usize| {
+            *panel_bends.entry(panel).or_insert_with(|| {
+                let name = &self.sheet.panels.get(panel)?.name;
+                self.bend_joint_for_part(&SheetPart::Cap { panel: name.clone(), surface: true })
+            })
+        };
+        let mut bend_sources: std::collections::BTreeMap<usize, Option<SheetEdgeName>> = std::collections::BTreeMap::new();
+        let mut source = |joint: usize| bend_sources.entry(joint).or_insert_with(|| self.bend_source_edge(joint, body).ok()).clone();
         let mut corners = std::collections::BTreeMap::new();
         for joint in &self.sheet.joints {
             let JointKind::Rip(rip) = &joint.kind else { continue };
@@ -3501,13 +3518,9 @@ impl SurfaceSheet {
             {
                 continue;
             }
-            let bend = |panel: usize| {
-                let name = &self.sheet.panels.get(panel)?.name;
-                self.bend_joint_for_part(&SheetPart::Cap { panel: name.clone(), surface: true })
-            };
             let (Some(first), Some(second)) = (bend(joint.a.panel), bend(joint.b.panel)) else { continue };
             let key = if first < second { [first, second] } else { [second, first] };
-            let (Ok(first_source), Ok(second_source)) = (self.bend_source_edge(first, body), self.bend_source_edge(second, body)) else { continue };
+            let (Some(first_source), Some(second_source)) = (source(first), source(second)) else { continue };
             match corners.entry(key) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(Some([first_source, second_source]));
@@ -5230,6 +5243,29 @@ fn crossed(l: &Loop2) -> bool {
     pieces.iter().enumerate().any(|(i, p)| pieces.iter().enumerate().skip(i + 2).filter(|(j, _)| !(i == 0 && *j == n - 1)).any(|(_, q)| hit(p, q)))
 }
 
+/// Counts of the lookups [`SurfaceSheet::corner_join_sources`] makes, kept per thread for the tests
+/// that prove it makes each one once.
+#[cfg(test)]
+pub(crate) mod corner_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Calls of `SurfaceSheet::bend_source_edge`.
+        pub(crate) static SOURCE_EDGES: Cell<usize> = const { Cell::new(0) };
+        /// Body edges whose bend `bend_for_edge` looked up.
+        pub(crate) static EDGE_BENDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
+        counter.set(counter.get() + 1);
+    }
+
+    /// (source-edge calls, edge bend lookups) counted on this thread since the last call; resets them.
+    pub(crate) fn take() -> (usize, usize) {
+        (SOURCE_EDGES.take(), EDGE_BENDS.take())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::PI;
@@ -6741,3 +6777,7 @@ mod tests {
         assert!((union - sum).abs() < 1e-6, "one flange's flat reads as overlapping by {}", sum - union);
     }
 }
+
+#[cfg(test)]
+#[path = "sheet_surface_features_corner_tests.rs"]
+mod corner_tests;
