@@ -41,11 +41,14 @@ pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Resu
 
 fn primitive(p: &Primitive) -> Result<Body> {
     if let Some(held) = super::held_kernel::ask(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
-        let body = Body::held(held?);
-        return Ok(match *p {
-            Primitive::Box { a, b } => with_box_sources(body, a, b),
-            _ => body,
-        });
+        // With the history the kernel gives, renumbered and checked over no operands as any body
+        // it makes from nothing, and named as solidcore names its own, as another kernel's
+        // primitive is.
+        let body = made_from_nothing(held?)?;
+        return match *p {
+            Primitive::Box { a, b } => Ok(with_box_sources(body, a, b)),
+            _ => named_primitive(p, body),
+        };
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::of_primitive(p), &[], |k, _| k.primitive(p).map(Some)) {
@@ -62,24 +65,26 @@ fn primitive(p: &Primitive) -> Result<Body> {
 }
 
 /// A registered kernel's box from `a` to `b` with the construction sources solidcore gives its
-/// own box's faces, each found by the plane the kernel gives it (square to an axis, at one end
-/// of the box); a box whose faces are not six such planes, one at each end of each axis, keeps none.
+/// own box's faces, each found by the plane the kernel gives it: square to an axis, at the box's
+/// low or high end of it within the body's tolerance (a kernel puts a face at the end it reaches:
+/// the top of a box from z 2.4 asked 4.0 tall is at 6.3999999999999995, where its corner says
+/// 6.4). A box whose faces are not six such planes, one at each end of each axis, keeps none.
 fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
     use solidcraft_geom::prelude::*;
     let (lo, hi) = (a.min(b), a.max(b));
+    let tolerance = body.tolerance();
+    let along = |v: Vec3| [v.x, v.y, v.z];
     // A box face lies square to the axis its plane does not run along, at the box's low or high
     // end of it.
     let role = |f: usize| {
         let p = body.planar_face(f)?;
-        let along = |v: Vec3| [v.x, v.y, v.z];
         let (x, y, at) = (along(p.x), along(p.y), along(p.origin));
         let axis = (0..3).find(|&k| x[k] == 0.0 && y[k] == 0.0)?;
-        let high = if at[axis] == along(hi)[axis] {
-            true
-        } else if at[axis] == along(lo)[axis] {
-            false
-        } else {
-            return None;
+        let near = |end: Vec3| (at[axis] - along(end)[axis]).abs() <= tolerance;
+        let high = match (near(hi), near(lo)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => return None,
         };
         Some((u8::try_from(axis).ok()?, high))
     };
@@ -99,7 +104,6 @@ fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
 /// Another kernel's primitive with the history and construction sources solidcore gives its own:
 /// a cylinder's wall and caps, a sphere's or torus's faces swept from its one profile segment. A
 /// box or a wedge keeps what came back.
-#[cfg(feature = "backend-occt")]
 fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
     match *p {
         Primitive::Cylinder { base, axis, radius, height } => {
