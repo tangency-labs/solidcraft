@@ -2995,6 +2995,17 @@ mod tests {
         s
     }
 
+    /// The seam on the wall's top rim (z = 10), measured with `inspect.continuity` on the exact
+    /// faces: its order, worst normal angle (degrees), curvature jump (1/mm) and jump of the
+    /// curvature's change (1/mm²).
+    fn rim_seam(s: &mut Session) -> (String, f64, f64, f64) {
+        let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let v = run(s, "inspect.continuity", json!({"body": "Wall", "edges": [[h, h, 10.0]], "samples": 65}));
+        let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+        let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
+        (e["order"].as_str().unwrap_or_default().to_string(), at("normal_angle_deg"), at("curvature_jump_per_mm"), at("curvature_change_jump_per_mm2"))
+    }
+
     /// A surface loft through sketch sections meets the straight extrusion of its end section
     /// with the continuity asked, exactly, as a solid loft does (#20545): measured across the rim
     /// where it is stitched onto a wall extruded from that section, at `inspect.continuity`'s
