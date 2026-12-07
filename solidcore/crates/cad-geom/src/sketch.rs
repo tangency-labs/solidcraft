@@ -11,7 +11,7 @@ use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Seg2, Vec2, Vec3};
 pub const DIRECTION_EPS: f64 = 1e-9;
 
 fn len2d(v: Vec2) -> f64 {
-    v.x.hypot(v.y)
+    crate::det::hypot(v.x, v.y)
 }
 
 fn unit2(v: Vec2) -> Option<Vec2> {
@@ -20,7 +20,7 @@ fn unit2(v: Vec2) -> Option<Vec2> {
 }
 
 fn from_angle(a: f64) -> Vec2 {
-    Vec2::new(a.cos(), a.sin())
+    Vec2::new(crate::det::cos(a), crate::det::sin(a))
 }
 
 fn perp(v: Vec2) -> Vec2 {
@@ -53,7 +53,9 @@ pub(crate) fn unit3(v: Vec3) -> Option<Vec3> {
 /// The control points a Bézier segment of degree `n` uses (`p[0..=n]`, `n` held to
 /// 1…[`MAX_BEZIER_DEGREE`]).
 pub fn bezier_controls(n: u8, p: &[Vec2; MAX_BEZIER_CTRL]) -> &[Vec2] {
-    &p[..(n as usize).clamp(1, MAX_BEZIER_DEGREE) + 1]
+    // The clamp keeps the range inside the array, so the whole array is never the answer.
+    p.get(..=(n as usize).clamp(1, MAX_BEZIER_DEGREE))
+        .unwrap_or(p)
 }
 
 /// De Casteljau on plane control points at `t`: the point, and the control points of the parts
@@ -70,7 +72,16 @@ pub fn casteljau(c: &[Vec2], t: f64) -> (Vec2, Vec<Vec2>, Vec<Vec2>) {
         if w.len() == 1 {
             break;
         }
-        w = w.windows(2).map(|x| lerp2(x[0], x[1], t)).collect();
+        w = w
+            .windows(2)
+            .map(|x| {
+                if let [a, b] = x {
+                    lerp2(*a, *b, t)
+                } else {
+                    Vec2::ZERO
+                }
+            })
+            .collect();
     }
     right.reverse();
     (left.last().copied().unwrap_or(Vec2::ZERO), left, right)
@@ -142,9 +153,10 @@ pub fn seg_start_tangent(s: &Seg2) -> Vec2 {
         }
         Seg2::Bezier { n, ref p } => {
             let c = bezier_controls(n, p);
+            let first = c.first().copied().unwrap_or(p[0]);
             c.iter()
                 .skip(1)
-                .find_map(|q| unit2(*q - c[0]))
+                .find_map(|q| unit2(*q - first))
                 .unwrap_or(Vec2::X)
         }
     }
@@ -203,7 +215,9 @@ pub fn seg_reversed(s: &Seg2) -> Seg2 {
         Seg2::Bezier { n, ref p } => {
             let mut q = *p;
             let k = (n as usize).clamp(1, MAX_BEZIER_DEGREE);
-            q[..=k].reverse();
+            if let Some(r) = q.get_mut(..=k) {
+                r.reverse();
+            }
             Seg2::Bezier { n, p: q }
         }
     }
@@ -218,7 +232,7 @@ pub fn seg_chords(s: &Seg2, tol: f64) -> f64 {
         Seg2::Arc { radius, sweep, .. } => {
             sweep.abs()
                 / if tol < radius {
-                    2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).acos()
+                    2.0 * crate::det::acos((1.0 - tol / radius).clamp(-1.0, 1.0))
                 } else {
                     std::f64::consts::TAU / 8.0
                 }
@@ -232,10 +246,16 @@ pub fn seg_chords(s: &Seg2, tol: f64) -> f64 {
             let c = bezier_controls(n, p);
             bound(
                 c.windows(3)
-                    .map(|w| len2d(w[0] - w[1] * 2.0 + w[2]))
+                    .map(|w| {
+                        if let [a, b, c] = w {
+                            len2d(*a - *b * 2.0 + *c)
+                        } else {
+                            0.0
+                        }
+                    })
                     .fold(0.0, f64::max)
-                    * (n as f64)
-                    * (n as f64 - 1.0),
+                    * f64::from(n)
+                    * (f64::from(n) - 1.0),
             )
         }
     }
