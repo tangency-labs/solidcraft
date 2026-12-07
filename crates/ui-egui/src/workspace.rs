@@ -1575,7 +1575,9 @@ pub fn sync_context(app: &mut crate::SolveApp) {
             None
         };
         app.ui.tab = if focused_sketch(app).is_some() {
-            "SKETCH"
+            // The 3D Brush's own ink sketch keeps the Annotate tab it is on (owner 2026-12-07: the
+            // brush moves out of sketch); its panel has Done, and Esc finishes it.
+            if brush_on_annotate(app) { "ANNOTATE" } else { "SKETCH" }
         } else if let Some(back) = back.as_deref().filter(|t| *t != "SKETCH" && visible_tabs(app).contains(t)) {
             // Finishing a sketch goes back to the tab it came from (#3250).
             visible_tabs(app).into_iter().find(|t| t == &back).unwrap_or_else(|| home_tab(app))
@@ -1592,6 +1594,12 @@ pub fn sync_context(app: &mut crate::SolveApp) {
     if !visible_tabs(app).contains(&app.ui.tab.as_str()) {
         app.ui.tab = home_tab(app).into();
     }
+}
+
+/// The 3D Brush draws in the ink sketch it started, from the Annotate tab.
+fn brush_on_annotate(app: &crate::SolveApp) -> bool {
+    focused_sketch(app).is_some_and(|sketch| app.ink_sketches.get(&app.session.uid) == Some(&sketch))
+        && visible_tabs(app).contains(&"ANNOTATE")
 }
 
 pub fn select_command_tab(app: &mut crate::SolveApp, id: &str) {
@@ -2352,6 +2360,11 @@ mod tests {
         assert!(!h.app.session.annotating());
         assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
         assert_eq!(h.app.ui.tab, "ANNOTATE", "the tab stays");
+        // The 3D Brush draws in its own ink sketch, outside the mode, and the Annotate tab stays.
+        h.app.start("sketch.brush_3d");
+        sync_context(&mut h.app);
+        assert!(focused_sketch(&h.app).is_some() && !h.app.session.annotating());
+        assert_eq!(h.app.ui.tab, "ANNOTATE", "no Sketch tab for the brush");
     }
 
     #[test]
