@@ -98,6 +98,11 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
     if sections.iter().any(|s| s.len() != samples) {
         return Err(KernelError::Invalid("every cross-section must have the same number of stations".into()));
     }
+    // A frame always names the direction the blend leaves in, though solidcore reads it only at
+    // the first and the last section.
+    if sections.iter().flatten().any(|f| f.leave.x == 0.0 && f.leave.y == 0.0 && f.leave.z == 0.0) {
+        return Err(KernelError::Invalid("a cross-section's frame leaves in no direction".into()));
+    }
     let a = |v: Vec3| [v.x, v.y, v.z];
     let frames: Vec<Vec<railed::BlendFrame>> = sections
         .iter()

@@ -342,22 +342,14 @@ pub struct BlendFrame {
 /// definition.
 ///
 /// # Errors
-/// [`Error::Argument`] for a frame not finite or a leave direction of no length (interior
-/// sections' included: a frame always names a direction); the kernel's refusals
-/// ([`Error::Refused`] in its words for input it refuses, else by their status);
+/// [`Error::Argument`] for a frame not finite; the kernel's refusals ([`Error::Refused`] in its
+/// words for input it refuses, else by their status);
 /// [`Error::Empty`].
 pub fn loft_blend(
     sections: &[Vec<BlendFrame>],
     orders: [Continuity; 2],
     crown: [f64; 2],
 ) -> Result<Body> {
-    if sections
-        .iter()
-        .flatten()
-        .any(|f| f.leave.iter().all(|c| *c == 0.0))
-    {
-        return Err(Error::Argument);
-    }
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     let frames: Vec<Vec<SectionFrame>> = sections
         .iter()
