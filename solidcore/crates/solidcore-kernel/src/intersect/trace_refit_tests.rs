@@ -304,3 +304,44 @@ fn a_family_left_as_it_is_says_why() {
     .unwrap();
     assert!(ok.is_ok());
 }
+
+/// The path `(0.8 + 0.24 t, 0.3 + 0.4 t + 0.05 sin 3t)`: it runs past the saddle's `u = 1`.
+fn past_the_edge(t: f64) -> ([f64; 2], [f64; 2]) {
+    (
+        [0.8 + 0.24 * t, 0.3 + 0.4 * t + 0.05 * det::sin(3.0 * t)],
+        [0.24, 0.4 + 0.15 * det::cos(3.0 * t)],
+    )
+}
+
+/// An offset that evaluates past its base's domain on its extension (the shell's extended
+/// offsets): a uv curve running past the base's `u = 1` is bounded by the base's partials inside
+/// and the extension's outside, and its image stays within the bound.
+#[test]
+fn a_trace_past_an_offsets_base_is_bounded_on_its_extension() {
+    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::vector2d::Point2;
+    use crate::surface::offset_surface::OffsetSurface;
+    let k = Kernel::default();
+    let mut off = OffsetSurface::new(&k, 0.5, saddle(), true, SS_NONE).unwrap();
+    off.set_allow_extension(true);
+    let s = Surface::from(off);
+    // an evaluation past the base makes the extension the offset then holds
+    s.evaluate_point(&k, Point2::new(1.06, 0.5)).unwrap();
+    let (ts, _, c2) = trace_of(past_the_edge);
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &s)], 1e-4, 1e-3).unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    assert!(fit.after < fit.before, "{} -> {}", fit.before, fit.after);
+    let (f2, s2) = (nl(&fit.curves[0]), nl(&c2));
+    let mut samples: Vec<f64> = (0..=1000).map(|i| f64::from(i) / 1000.0).collect();
+    samples.extend(ts.iter().copied());
+    for t in samples {
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let pa = s.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+        let pb = s.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+        let gap = (pa - pb).length();
+        assert!(gap <= fit.bounds[0], "at {t}: {gap} > {}", fit.bounds[0]);
+    }
+}

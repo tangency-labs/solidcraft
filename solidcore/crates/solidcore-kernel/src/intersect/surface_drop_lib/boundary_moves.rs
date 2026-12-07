@@ -241,6 +241,50 @@ impl MoveBound {
         }
     }
 
+    /// For an offset of a B-spline base that evaluates past its base's domain on the extended
+    /// base it holds ([`crate::surface::offset_surface::OffsetSurface::with_extended_base_surface`]):
+    /// the bound of that offset of the extension, over the extension's own domain, and the
+    /// base's domain (inside it the offset reads the base, [`MoveBound::of`]). `None` where
+    /// the surface is not such an offset, holds no extension yet, wraps or clamps instead of
+    /// extending (a periodic or singular offset), or the extension is not a B-spline without
+    /// a procedural definition.
+    #[must_use]
+    pub fn of_offset_extension(k: &Kernel, surface: &Surface) -> Option<(Self, Extent2d)> {
+        let SurfaceKind::OffsetSurface(o) = surface.kind() else {
+            return None;
+        };
+        if o.is_periodic() != [0, 0] || o.singularities() != 0 {
+            return None;
+        }
+        let d = o.offset_distance();
+        if !d.is_finite() {
+            return None;
+        }
+        let base = o.base_surface().natural_uv_domain_with_nurb(k).ok()?;
+        o.with_extended_base_surface(|ext| {
+            let ext = ext?;
+            if ext.procedural_definition().is_some() {
+                return None;
+            }
+            let SurfaceKind::BSpline(b) = ext.kind() else {
+                return None;
+            };
+            let domain = ext.natural_uv_domain_with_nurb(k).ok()?;
+            let net = Nurbs::of(b).ok()?;
+            Some((
+                Self {
+                    net,
+                    offset: Some((d, domain)),
+                    budget: 0.0,
+                    spent: Cell::new(0.0),
+                    refused: Cell::new(false),
+                    proved_span: Cell::new(false),
+                },
+                base,
+            ))
+        })
+    }
+
     /// Upper bounds of `|S_u|` and `|S_v|` over the box `[u0, u1] x [v0, v1]` (rounding
     /// included), or `None` where they are not proved ([`MoveBound::lipschitz`]'s cases: a box
     /// outside an offset's net, or holding a C0 knot of it, or weights or `|N|` not proved

@@ -39,6 +39,14 @@
 //! member's UV extent) and cut to the surface's natural domain; `L` is the largest of their
 //! certified partial bounds ([`MoveBound::speed_over`]: a B-spline surface or an offset of one,
 //! rounding included). The UV budget is the smaller of `g` and `budget / sqrt(L_u^2 + L_v^2)`.
+//! An offset that evaluates past its base's domain on the extension it holds (the shell's
+//! extended offsets, `OffsetSurface::with_extended_base_surface`) is bounded over a box running
+//! past that domain piece by piece: the base's partials over the part inside, the extension's
+//! over the strips outside ([`MoveBound::of_offset_extension`]). The extension is the base's
+//! G1R extension (NLib's, `extend_toward`): the base's own net carried on with its tangent
+//! plane, so the offset is continuous across the domain's edge (ARGUED from the extension's
+//! construction), and a segment crossing it is bounded by the larger bound times its length,
+//! piece by piece.
 //! Proof that the image bound holds: at each parameter `t` the source's point `c(t)` is in its
 //! span's polygon box `B`, the fit's `f(t)` is within the UV budget `<= g` of it, so both are in
 //! `B` grown by `g`; the source's and the fit's control points are all in the domain (checked;
@@ -338,6 +346,9 @@ fn uv_budget(
     let Some(speed) = MoveBound::of(k, s, 0.0) else {
         return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     };
+    // an offset that evaluates past its base's domain on the extension it holds: the
+    // extension's bound there (module docs)
+    let extension = MoveBound::of_offset_extension(k, s);
     let domain = s.natural_uv_domain_with_nurb(k)?;
     if !inside(c, &domain) {
         return Ok(Err(TraceSkip::OffDomain { member }));
@@ -374,7 +385,11 @@ fn uv_budget(
         };
         let ub = lo_hi(|q| q.x, domain.u_min(), domain.u_max());
         let vb = lo_hi(|q| q.y, domain.v_min(), domain.v_max());
-        let Some((su, sv)) = speed.speed_over(ub, vb) else {
+        let over = speed.speed_over(ub, vb).or_else(|| {
+            let (ext, base) = extension.as_ref()?;
+            split_speed(&speed, ext, base, ub, vb)
+        });
+        let Some((su, sv)) = over else {
             let [u0, u1] = ub;
             let [v0, v1] = vb;
             return Ok(Err(TraceSkip::SpeedUnproved {
@@ -392,6 +407,48 @@ fn uv_budget(
         return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     }
     Ok(Ok((uv, hyp, domain)))
+}
+
+/// The partial bounds of an offset over a box that runs past its base's domain `base`: the
+/// base's over the box's part inside it, the extension's over the strips outside it (the
+/// strips and that part cover the box), the larger of each. `None` where one is not proved.
+fn split_speed(
+    inner: &MoveBound,
+    ext: &MoveBound,
+    base: &Extent2d,
+    [u0, u1]: [f64; 2],
+    [v0, v1]: [f64; 2],
+) -> Option<(f64, f64)> {
+    let (bu0, bu1, bv0, bv1) = (base.u_min(), base.u_max(), base.v_min(), base.v_max());
+    let mut parts: Vec<(&MoveBound, [f64; 2], [f64; 2])> = Vec::new();
+    // inside the base's domain
+    let (iu, iv) = ([u0.max(bu0), u1.min(bu1)], [v0.max(bv0), v1.min(bv1)]);
+    if iu[0] <= iu[1] && iv[0] <= iv[1] {
+        parts.push((inner, iu, iv));
+    }
+    // the strips past each side, whole across u past the u sides and within them past the v
+    if u0 < bu0 {
+        parts.push((ext, [u0, u1.min(bu0)], [v0, v1]));
+    }
+    if u1 > bu1 {
+        parts.push((ext, [u0.max(bu1), u1], [v0, v1]));
+    }
+    let mid = [u0.max(bu0), u1.min(bu1)];
+    if mid[0] <= mid[1] {
+        if v0 < bv0 {
+            parts.push((ext, mid, [v0, v1.min(bv0)]));
+        }
+        if v1 > bv1 {
+            parts.push((ext, mid, [v0.max(bv1), v1]));
+        }
+    }
+    let (mut lu, mut lv) = (0.0_f64, 0.0_f64);
+    for (bound, u, v) in parts {
+        let (su, sv) = bound.speed_over(u, v)?;
+        lu = lu.max(su);
+        lv = lv.max(sv);
+    }
+    Some((lu, lv))
 }
 
 /// Whether every control point of the 2D curve `c` lies in `domain` (then the curve does: the
