@@ -6,6 +6,9 @@
 //! the corner's three edges, as an edge chamfer's face is made in place of its edge.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+// The adapter's own tests and examples, written against the router's name for it.
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
+
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::history::{Change, FaceOrigin};
 use solidcraft_kernel::{Body, BoolOp, PointClass, boolean, box_solid, chamfer_vertices, extrude};

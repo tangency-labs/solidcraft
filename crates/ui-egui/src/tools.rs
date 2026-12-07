@@ -1,9 +1,9 @@
 //! Interactive sketch tools: click points on the sketch plane (or pick sketch entities) and the
 //! tool runs the matching command. Tools are UI state only; the work is done by commands.
 
+use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -1531,7 +1531,7 @@ pub fn finish(app: &mut SolveApp) {
 /// Rubber-band preview of the shape being drawn.
 pub(crate) fn paint_preview_curve(
     mut sketch: solidcraft_engine::sketch::Sketch,
-    plane: &solidcore_record::Plane,
+    plane: &cad_values::Plane,
     painter: &egui::Painter,
     proj: &Proj,
     stroke: Stroke,
@@ -1552,7 +1552,7 @@ pub(crate) fn paint_preview_curve(
 
 /// `phase` is where a dashed path's pattern stands at its first point (see
 /// [`crate::viewport::sketch_segments`]).
-pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, phase: f64, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
+pub(crate) fn paint_sketch_path(points: &[cad_values::Vec3], mode: u8, phase: f64, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
     if mode == 0 {
         let screen: Vec<_> = points.iter().filter_map(|point| proj.to_screen(*point)).collect();
         if screen.len() >= 2 {
@@ -1571,7 +1571,7 @@ pub(crate) fn paint_sketch_path(points: &[solidcore_record::Vec3], mode: u8, pha
 pub(crate) fn paint_curve(
     sketch: &solidcraft_engine::sketch::Sketch,
     index: usize,
-    plane: &solidcore_record::Plane,
+    plane: &cad_values::Plane,
     painter: &egui::Painter,
     proj: &Proj,
     stroke: Stroke,
@@ -1586,12 +1586,12 @@ pub(crate) fn paint_curve(
 pub(crate) fn paint_curve_placed(
     sketch: &solidcraft_engine::sketch::Sketch,
     index: usize,
-    plane: &solidcore_record::Plane,
+    plane: &cad_values::Plane,
     painter: &egui::Painter,
     proj: &Proj,
     stroke: Stroke,
     budget: &mut solidcraft_engine::render::SamplingBudget,
-    placed: Option<&dyn Fn(solidcore_record::Seg2) -> solidcore_record::Seg2>,
+    placed: Option<&dyn Fn(cad_values::Seg2) -> cad_values::Seg2>,
 ) {
     for part in crate::sketch_display::curve_with_budget_placed(sketch, index, plane, proj, painter.ctx().pixels_per_point(), budget, placed).parts {
         let (mode, phase) = crate::sketch_display::stroke_pattern(sketch, index, plane, &part);
@@ -1816,7 +1816,7 @@ pub(crate) fn pointer_ring_shown(t: &Tool, at: Pos2) -> bool {
 pub(crate) fn highlight_curve(
     sk: &solidcraft_engine::sketch::Sketch,
     ci: usize,
-    plane: &solidcore_record::Plane,
+    plane: &cad_values::Plane,
     painter: &egui::Painter,
     proj: &Proj,
     budget: &mut solidcraft_engine::render::SamplingBudget,
@@ -1837,7 +1837,7 @@ pub(crate) fn highlight_point(painter: &egui::Painter, sp: Pos2) {
 fn external_pick_screen_pos(app: &SolveApp, v: &Value, proj: &Proj) -> Option<Pos2> {
     if let Some(pt) = v.get("vertex").or_else(|| v.get("edge")).and_then(Value::as_array) {
         let (x, y, z) = (pt.first()?.as_f64()?, pt.get(1)?.as_f64()?, pt.get(2)?.as_f64()?);
-        return proj.to_screen(solidcraft_kernel::api::record::Vec3::new(x, y, z));
+        return proj.to_screen(cad_values::Vec3::new(x, y, z));
     }
     let sid = v.get("sketch").and_then(Value::as_u64)?;
     let pid = v.get("point").and_then(Value::as_str)?;
@@ -1875,7 +1875,7 @@ pub(crate) fn axis_guide_ends(anchor: Vec2, horizontal: bool, to: impl Fn(Vec2) 
 }
 
 /// The thin dashed guide the Horizontal and Vertical tools show along their direction.
-fn paint_axis_guide(anchor: Vec2, horizontal: bool, plane: &solidcore_record::Plane, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
+fn paint_axis_guide(anchor: Vec2, horizontal: bool, plane: &cad_values::Plane, painter: &egui::Painter, proj: &Proj, stroke: Stroke) {
     let Some(ends) = axis_guide_ends(anchor, horizontal, |p| proj.to_screen(plane.to_world(p)), proj.rect) else { return };
     painter.extend(crate::ui_kit::dashed_line(&ends, painter.clip_rect(), stroke, 6.0, 4.0));
     // Where it crosses the view, for checks: flat for a horizontal guide in a top view.
@@ -1936,9 +1936,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             } else if let Ok(v) = serde_json::from_str::<Value>(id) {
                 if let Some(axis) = v.get("axis").and_then(Value::as_str) {
                     let dir = match axis {
-                        "X" => Some(solidcore_record::Vec3::X),
-                        "Y" => Some(solidcore_record::Vec3::Y),
-                        "Z" => Some(solidcore_record::Vec3::Z),
+                        "X" => Some(cad_values::Vec3::X),
+                        "Y" => Some(cad_values::Vec3::Y),
+                        "Z" => Some(cad_values::Vec3::Z),
                         _ => None,
                     };
                     if let Some(dir) = dir {
@@ -2102,7 +2102,7 @@ pub(crate) fn rounded_outline(a: Vec2, b: Vec2, r: f64) -> Vec<Vec2> {
 mod constraint_cursor_tests {
     use super::*;
     use crate::scenario::Harness;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     #[test]
     fn constraint_cursor_icon_follows_tool_and_dynamic_hv() {

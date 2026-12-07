@@ -39,8 +39,9 @@
 //! Curved faces and curved edges are not searched yet (tubes, pipes, bent sheet), and a mesh part
 //! has no joints.
 
+use cad_values::Vec3;
 use solidcraft_feature_weld::run;
-use solidcraft_kernel::{Body, Result, api::record::Vec3, flush_edges};
+use solidcraft_kernel::{Body, Result, flush_edges};
 
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_tab_slot::tab_in_slot;
@@ -302,7 +303,7 @@ pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
             if found.iter().any(|f: &FoundJoint| f.faces == [rising, on]) {
                 continue;
             }
-            for (path, gap) in open_corner(parts, j.run, j.gap, j.air, reach, tol)? {
+            for (path, gap) in open_corner(parts, (1 - x, j.face), j.run, j.gap, j.air, reach, tol)? {
                 found.push(FoundJoint { kind: JointKind::InsideCorner, faces: [on, rising], edge: (x, j.edge), path, gap, air: j.air });
             }
         }
@@ -362,22 +363,26 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
 }
 
 /// The stretches of an inside corner's run `corner` whose space the two parts leave open: the run
-/// moved into the corner ([`run::off_corner`]) and cut where either part takes it
-/// ([`Body::open_stretches`]), then moved back. A corner the parts close within `reach` of its
-/// faces, such as a tab's edge in the clearance of the slot it goes through, is no place for a
-/// weld. All of the run when `reach` is no more than `tol` (nothing to look past).
+/// moved into the corner, `reach` off both faces whatever the corner's angle and the run's `gap`
+/// off face `on` (`(part, face)`, the face it lies over; [`run::corner_standoff`]), cut where
+/// either part takes it ([`Body::open_stretches`]), then moved back as far. A corner the parts
+/// close within `reach` of its faces, such as a tab's edge in the clearance of the slot it goes
+/// through, is no place for a weld. All of the run when `reach` is no more than `tol` (nothing to
+/// look past), or the corner has no angle to look into. An overlap is kept: the weld judges it.
 fn open_corner(
     parts: [&Body; 2],
+    on: (usize, usize),
     corner: [[f64; 3]; 2],
     gap: [f64; 2],
     air: [f64; 3],
     reach: f64,
     tol: f64,
 ) -> Result<Vec<([[f64; 3]; 2], [f64; 2])>> {
-    if reach <= tol {
+    let by = parts[on.0].planar_face(on.1).and_then(|p| run::corner_standoff(air, p.x.into(), p.y.into(), gap, reach));
+    let Some(by) = by.filter(|_| reach > tol) else {
         return Ok(vec![(corner, gap)]);
-    }
-    let mut pieces = vec![(run::off_corner(corner, air, reach, false), gap)];
+    };
+    let mut pieces = vec![(run::off_corner(corner, air, by, false), gap)];
     for part in parts {
         let mut kept = Vec::new();
         for (path, gap) in pieces {
@@ -387,7 +392,7 @@ fn open_corner(
         }
         pieces = kept;
     }
-    Ok(pieces.into_iter().map(|(path, gap)| (run::off_corner(path, air, reach, true), gap)).collect())
+    Ok(pieces.into_iter().map(|(path, gap)| (run::off_corner(path, air, by, true), gap)).collect())
 }
 
 /// The tolerance points are tested at: the coarsest of the parts' own.

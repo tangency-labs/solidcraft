@@ -8,9 +8,12 @@
 //! (.config/nextest.toml, .github/workflows/ci.yml): its random inputs differ on every run, so a
 //! known kernel bug would turn main red at random. The nightly `property-tests` job runs it with
 //! more cases. A long local run:
-//! `PROPTEST_CASES=2000 cargo test -p solidcraft-kernel --test boolean_props`.
+//! `PROPTEST_CASES=2000 cargo test -p solidcraft-kernel-solidcore --test boolean_props`.
 //! proptest saves every failing seed in `tests/boolean_props.proptest-regressions`. Commit it, and
 //! copy the shrunk case into a `#[test]` below (ignored, with its issue, until the kernel is fixed).
+
+// The adapter's own tests and examples, written against the router's name for it.
+extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use proptest::prelude::*;
 use solidcore_record::Vec3;
@@ -238,7 +241,7 @@ proptest! {
 }
 
 // Cases the property tests found, as plain tests. Ignored until the kernel bug is fixed: run them
-// with `cargo test -p solidcraft-kernel --test boolean_props -- --ignored`.
+// with `cargo test -p solidcraft-kernel-solidcore --test boolean_props -- --ignored`.
 
 /// The saved commutativity case: two boxes meeting only along an edge. Their union in either
 /// order is the two solids touching along it, 437.5 + 625 = 1062.5; they share no volume, and

@@ -43,13 +43,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use cad_values::{Loop2, Vec2};
 use sha2::{Digest, Sha256};
 use solidcraft_geom::paper::text::{
     Cluster, Embed, Font, FontFlags, FontGlyph, FontMetrics, MAX_FONT_FAMILY, MAX_POSTSCRIPT_NAME, MAX_RUN_GLYPHS, MAX_RUN_TEXT_BYTES, PlacedGlyph,
     TextRun, is_postscript_char,
 };
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Loop2, Vec2};
 
 use crate::fonts::fallback::{self, Han, Query};
 use crate::fonts::{

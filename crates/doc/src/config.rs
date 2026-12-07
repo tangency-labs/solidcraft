@@ -821,7 +821,7 @@ mod tests {
     }
 
     fn test_joint(id: u64, name: &str, suppressed: bool) -> crate::joints::Joint {
-        let origin = crate::joints::Snap::Frame { origin: solidcore_record::Vec3::ZERO, z: solidcore_record::Vec3::Z, x: None };
+        let origin = crate::joints::Snap::Frame { origin: cad_values::Vec3::ZERO, z: cad_values::Vec3::Z, x: None };
         crate::joints::Joint {
             id,
             name: name.into(),
