@@ -3744,7 +3744,7 @@ fn tap_size_refuses_an_over_constrained_size_without_adding_a_reference() {
     assert!(!crate::dim_view::editing());
     assert_eq!(h.app.session.doc.to_json(), before);
     assert_eq!(h.app.session.undo.len(), undo);
-    let expected = solidcraft_ui_text::tr("ui.sketch_tap_size_fixed");
+    let expected = tr!("ui.sketch_tap_size_fixed");
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(expected));
 }
 
