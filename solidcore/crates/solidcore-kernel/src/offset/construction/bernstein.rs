@@ -944,7 +944,9 @@ mod tests {
             move |i: usize, j: usize| {
                 #[allow(clippy::cast_precision_loss)]
                 let (x, y) = (i as f64, j as f64);
-                (seed * (x + 1.3) * (y + 0.7)).sin() * 10.0_f64.powf((x - y) * 0.7) + seed
+                det::sin(seed * (x + 1.3) * (y + 0.7))
+                    * det::powi(10f64, (i + 2 * j) as i32 % 5 - 2)
+                    + seed
             }
         };
         for (da, db) in [
