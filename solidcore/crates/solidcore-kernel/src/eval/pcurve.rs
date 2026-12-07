@@ -2207,173 +2207,27 @@ fn basis(knots: &[f64], p: usize, span: usize, t: f64) -> Option<Vec<f64>> {
     Some(n)
 }
 
-/// Rounding allowed at the ends of a knot domain, in units of `f64::EPSILON` times its size.
-const DOMAIN_ROUNDING: f64 = 8.0;
-/// Most knots a cut takes. A record spline of `131_072` controls has at most degree 16, so at
-/// most `131_089` knots; `262_144` covers that.
-const MAX_KNOTS: usize = 1 << 18;
+/// Most knots a cut takes (the neutral `cad-nurbs`' bound, which its cut checks).
+use cad_nurbs::knot_cut::MAX_KNOTS;
 
-/// The knot span of `u` for degree `p` and `n` control points: the last non-empty span in
-/// `[p, n − 1]` that starts at or before `u` (`None` outside the domain, past rounding).
-pub(crate) fn find_span(knots: &[f64], p: usize, n: usize, u: f64) -> Option<usize> {
-    if n <= p || knots.len() != n + p + 1 || !u.is_finite() {
-        return None;
+/// The knot span of a parameter (moved to the neutral `cad-nurbs`, re-exported here).
+pub(crate) use cad_nurbs::find_span;
+
+/// Boehm insertion and the exact cut (moved to the neutral `cad-nurbs`, re-exported here).
+pub(crate) use cad_nurbs::knot_cut::insert_guide_knot;
+#[cfg(test)]
+use cad_nurbs::knot_cut::insert_knot;
+pub use cad_nurbs::knot_cut::segment;
+use cad_nurbs::knot_cut::{segment_data, SegmentError};
+
+/// The kernel's error for a cut refusal of `operation`.
+fn into_solid(error: SegmentError, operation: &'static str) -> SolidError {
+    use cad_nurbs::knot_cut::Kind;
+    match error.kernel_reason() {
+        (Kind::InvalidInput, reason) => SolidError::invalid_input(operation, reason),
+        (Kind::PortInvariant, reason) => SolidError::port_invariant(operation, reason),
+        (Kind::Unsupported, reason) => SolidError::Unsupported { operation, reason },
     }
-    let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
-    let slack = DOMAIN_ROUNDING * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
-    if u < lo - slack || u > hi + slack {
-        return None;
-    }
-    let u = u.max(lo).min(hi);
-    let mut k = if u >= hi {
-        n - 1
-    } else {
-        let below = knots.get(p..n)?.partition_point(|&x| x <= u);
-        p + below.checked_sub(1)?
-    };
-    #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN knot ends no span, as `<` refuses it
-    while k > p && !(knots.get(k)? < knots.get(k + 1)?) {
-        k -= 1;
-    }
-    Some(k)
-}
-
-/// A typed cut failure shared by the legacy text API and the kernel restart.
-#[derive(Debug, thiserror::Error)]
-enum SegmentError {
-    #[error("{0}")]
-    Input(&'static str),
-    #[error("{0}")]
-    Invariant(&'static str),
-    #[error("too many knots")]
-    TooManyKnots,
-    #[error("[{a}, {b}] is not a piece of the domain [{lo}, {hi}]")]
-    Interval { a: f64, b: f64, lo: f64, hi: f64 },
-    #[error("knot {0} is outside the domain")]
-    Knot(f64),
-}
-
-impl SegmentError {
-    fn into_solid(self, operation: &'static str) -> SolidError {
-        match self {
-            Self::Input(reason) => SolidError::invalid_input(operation, reason),
-            Self::Invariant(reason) => SolidError::port_invariant(operation, reason),
-            Self::TooManyKnots => SolidError::Unsupported {
-                operation,
-                reason: "too many knots",
-            },
-            Self::Interval { .. } => {
-                SolidError::invalid_input(operation, "segment interval outside the spline domain")
-            }
-            Self::Knot(_) => SolidError::invalid_input(operation, "knot outside the spline domain"),
-        }
-    }
-}
-
-/// One Boehm insertion of `u` into a B-spline of degree `p` with homogeneous control points.
-fn insert_knot(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    u: f64,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
-    insert_knot_with(p, knots, ctrl, u, |lo, u, hi| {
-        let alpha = (u - lo) / (hi - lo);
-        (alpha, 1.0 - alpha)
-    })
-}
-
-/// Boehm insertion with separate knot differences for both blend factors.
-/// This retains the small factor beside a large homogeneous weight.
-pub(crate) fn insert_guide_knot(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    u: f64,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), String> {
-    insert_knot_with(p, knots, ctrl, u, guide_factors).map_err(|error| error.to_string())
-}
-
-fn guide_factors(lo: f64, u: f64, hi: f64) -> (f64, f64) {
-    let span = hi - lo;
-    ((u - lo) / span, (hi - u) / span)
-}
-
-fn insert_knot_with(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    u: f64,
-    factors: impl Fn(f64, f64, f64) -> (f64, f64),
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
-    let n = ctrl.len();
-    if n <= p || knots.len() != n + p + 1 {
-        return Err(SegmentError::Input(
-            "knot and control point counts do not match the degree",
-        ));
-    }
-    if knots.len() >= MAX_KNOTS {
-        return Err(SegmentError::TooManyKnots);
-    }
-    if knots.iter().any(|k| !k.is_finite())
-        || knots.windows(2).any(|w| matches!(w, [a, b] if b < a))
-    {
-        return Err(SegmentError::Input("knots must be finite and not decrease"));
-    }
-    let k = find_span(knots, p, n, u).ok_or(SegmentError::Knot(u))?;
-    let kn = |i: usize| knots.get(i).copied().unwrap_or(0.0);
-    let pt = |i: usize| ctrl.get(i).copied().unwrap_or([0.0; 4]);
-    let mut q = Vec::new();
-    for i in 0..=n {
-        q.push(if i + p <= k {
-            pt(i)
-        } else if i > k {
-            pt(i - 1)
-        } else {
-            let (lo, hi) = (kn(i), kn(i + p));
-            let (alpha, beta) = if hi > lo {
-                factors(lo, u, hi)
-            } else {
-                (1.0, 0.0)
-            };
-            let mut r = [0.0; 4];
-            for ((r, x), y) in r.iter_mut().zip(pt(i)).zip(pt(i - 1)) {
-                *r = x * alpha + y * beta;
-            }
-            r
-        });
-    }
-    let mut nk: Vec<f64> = knots.iter().take(k + 1).copied().collect();
-    nk.push(u);
-    nk.extend(knots.iter().skip(k + 1));
-    Ok((nk, q))
-}
-
-/// The piece of a B-spline (degree `p`, knots, homogeneous control points) on `[a, b]`, a
-/// sub-interval of its domain, as a clamped B-spline whose domain is exactly `[a, b]`: Boehm
-/// insertion of `a` and `b` until each has multiplicity `p` (NURBS Book §5.3), then the knots and
-/// control points between them.
-///
-/// # Errors
-/// Counts that do not match the degree, an interval outside the domain, or too many knots.
-pub fn segment(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    a: f64,
-    b: f64,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), String> {
-    segment_data(p, knots, ctrl, a, b).map_err(|e| e.to_string())
-}
-
-fn segment_data(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    a: f64,
-    b: f64,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
-    segment_data_with(p, knots, ctrl, a, b, insert_knot)
 }
 
 /// Exact authored tensor-row restriction using separate knot-difference factors.
@@ -2385,72 +2239,8 @@ pub(crate) fn segment_guide(
     a: f64,
     b: f64,
 ) -> crate::Result<(Vec<f64>, Vec<[f64; 4]>)> {
-    segment_data_with(p, knots, ctrl, a, b, |p, knots, ctrl, t| {
-        insert_knot_with(p, knots, ctrl, t, guide_factors)
-    })
-    .map_err(|error| error.into_solid("eval::pcurve::segment_guide"))
-}
-
-fn segment_data_with(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    a: f64,
-    b: f64,
-    insert: impl Fn(
-        usize,
-        &[f64],
-        &[[f64; 4]],
-        f64,
-    ) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError>,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
-    let n = ctrl.len();
-    if n <= p || knots.len() != n + p + 1 {
-        return Err(SegmentError::Input(
-            "knot and control point counts do not match the degree",
-        ));
-    }
-    let (lo, hi) = (
-        knots.get(p).copied().unwrap_or(f64::NAN),
-        knots.get(n).copied().unwrap_or(f64::NAN),
-    );
-    if !(lo <= a && a < b && b <= hi) {
-        return Err(SegmentError::Interval { a, b, lo, hi });
-    }
-    let (mut k, mut c) = (knots.to_vec(), ctrl.to_vec());
-    for t in [a, b] {
-        for _ in 0..p {
-            if k.iter().filter(|&&x| x == t).count() >= p {
-                break;
-            }
-            (k, c) = insert(p, &k, &c, t)?;
-        }
-    }
-    let j0 = k
-        .iter()
-        .rposition(|&x| x == a)
-        .filter(|&j| j >= p)
-        .ok_or(SegmentError::Invariant("segment start"))?;
-    let j1 = k
-        .iter()
-        .position(|&x| x == b)
-        .filter(|&j| j > j0)
-        .ok_or(SegmentError::Invariant("segment end"))?;
-    let points = c
-        .get(j0 - p..j1)
-        .ok_or(SegmentError::Invariant("segment control points"))?
-        .to_vec();
-    let inner = k
-        .get(j0 + 1..j1)
-        .ok_or(SegmentError::Invariant("segment knots"))?;
-    let mut out = Vec::new();
-    out.extend(std::iter::repeat_n(a, p + 1));
-    out.extend_from_slice(inner);
-    out.extend(std::iter::repeat_n(b, p + 1));
-    if out.len() != points.len() + p + 1 {
-        return Err(SegmentError::Invariant("segment counts"));
-    }
-    Ok((out, points))
+    cad_nurbs::knot_cut::segment_guide_data(p, knots, ctrl, a, b)
+        .map_err(|error| into_solid(error, "eval::pcurve::segment_guide"))
 }
 
 /// Start a closed spline or polyline at `start` inside its natural domain `[a, b]`.
@@ -2521,9 +2311,9 @@ pub fn restart_curve(curve: &Curve, start: f64) -> crate::Result<Curve> {
         return Err(invalid("spline restart outside the open domain"));
     }
     let (mut tail_knots, mut tail) =
-        segment_data(p, &knots, &ctrl, start, b).map_err(|e| e.into_solid(OP))?;
+        segment_data(p, &knots, &ctrl, start, b).map_err(|e| into_solid(e, OP))?;
     let (head_knots, head) =
-        segment_data(p, &knots, &ctrl, a, start).map_err(|e| e.into_solid(OP))?;
+        segment_data(p, &knots, &ctrl, a, start).map_err(|e| into_solid(e, OP))?;
     let &[tx, ty, tz, tw] = tail
         .last()
         .ok_or_else(|| SolidError::port_invariant(OP, "spline seam end"))?;
