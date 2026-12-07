@@ -218,6 +218,10 @@ mod tests {
         for bad in [json!({"id":id + 1000}), json!({"id":id,"typo":1})] {
             assert!(matches!(s.execute("weld.status", &bad), Err(crate::EngineError::BadParams { .. })), "{bad}");
         }
+        // with the schema check off, a misspelt key is still refused, not read as every weld
+        s.param_check = ParamCheck::Off;
+        assert!(matches!(s.execute("weld.status", &json!({"idd":id})), Err(crate::EngineError::BadParams { .. })));
+        assert_eq!(s.execute("weld.status", &json!({})).unwrap()["welds"].as_array().map(Vec::len), Some(1));
     }
     /// T309: a weld's 3D symbol place is set, partly changed and put back by command, as one undo
     /// step each; hostile places and unknown welds are refused.
@@ -560,6 +564,7 @@ pub struct WeldSymbolPlaced {
 /// Where the design's welds stand with their parts as they are now: each found again by its picks'
 /// names and built there. Read only: nothing is saved.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct WeldStatusParams {
     /// One weld, by the identity weld.create returned; left out: every weld.
@@ -599,8 +604,8 @@ pub struct WeldStatusEntry {
 /// Built: where its picks' names are now. no_longer_fits: its picks are found but a size no longer
 /// fits. lost: a part, face or edge it was picked on is gone. ambiguous: a face it was picked on is
 /// split into pieces. failed: its picks are found but it does not build there. suppressed: a part,
-/// face or edge it was picked on is made by a suppressed or rolled back feature. Every status but
-/// built keeps the weld's last good shape until it is picked again.
+/// face or edge it was picked on is made by a suppressed or rolled back feature. weld.status only
+/// reports this: it builds each weld on a copy of the design and keeps no shape.
 #[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WeldStatusKind {
