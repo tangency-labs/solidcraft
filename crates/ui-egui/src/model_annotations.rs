@@ -60,7 +60,7 @@ pub(crate) struct Placed {
     /// Drawn: its plane is shown and has a place (now, or when it was last found).
     shown: bool,
     /// Its plane, for the edge-on fade.
-    plane: solidcraft_kernel::api::record::Plane,
+    plane: cad_values::Plane,
 }
 
 /// One annotation plane as it was last worked out.
@@ -137,7 +137,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             };
             let shown = !plane.hidden && frame.is_some();
             let at = to_world(Vec2::new(at[0], at[1]));
-            let plane = frame.unwrap_or(solidcraft_kernel::api::record::Plane::XY);
+            let plane = frame.unwrap_or(cad_values::Plane::XY);
             all.push(Placed { id, kind, layout, at, end, lost, component: plane_component, shown, plane });
         };
         for datum in &plane.datums {
@@ -227,7 +227,7 @@ pub(crate) fn box_rect(kind: Kind, at: Pos2, size_mm: Vec2) -> Rect {
 
 /// The annotation plane `id` where the view last worked it out: where it is now, or where it was
 /// last found.
-pub(crate) fn plane_of(app: &SolveApp, id: u64) -> Option<solidcraft_kernel::api::record::Plane> {
+pub(crate) fn plane_of(app: &SolveApp, id: u64) -> Option<cad_values::Plane> {
     worked(app).planes.iter().find(|p| p.id == id).and_then(|p| p.plane)
 }
 
@@ -252,7 +252,7 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> 
 /// How much of an annotation plane shows as the view turns it edge-on (RFC 0025, §5.3): all of it
 /// from 25° off edge-on, fading to nothing within 10° of edge-on, where what lies in the plane can't
 /// be read. A plane seen square on, from either side, shows fully.
-pub(crate) fn edge_on_fade(proj: &Proj, plane: &solidcraft_kernel::api::record::Plane) -> f32 {
+pub(crate) fn edge_on_fade(proj: &Proj, plane: &cad_values::Plane) -> f32 {
     let Some(cos) = solidcraft_kernel::direction_cosine(proj.cam.back().into(), plane.normal().into()) else { return 1.0 };
     let off_edge_on = cos.abs().min(1.0).asin().to_degrees();
     ((off_edge_on - FADE_GONE_DEG) / (FADE_FULL_DEG - FADE_GONE_DEG)).clamp(0.0, 1.0) as f32

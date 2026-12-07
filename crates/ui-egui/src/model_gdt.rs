@@ -12,6 +12,7 @@
 //! - A click on a placed frame or datum opens the same tool on it: OK runs `annotation.frame.edit` or
 //!   `annotation.datum.edit`, and a new pick in Feature changes what it controls.
 
+use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -19,7 +20,6 @@ use solidcraft_engine::doc::annotations::AnnotationPlane;
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self as rules, Standard, Style};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
