@@ -3492,6 +3492,7 @@ mod recognition {
 mod arc_conversion_regressions {
     use super::super::arc_conversion::*;
     use super::super::profile::Seg2;
+    use super::super::recognition::RecognitionVector;
     use crate::math::det;
     use crate::math::Vec2;
 
