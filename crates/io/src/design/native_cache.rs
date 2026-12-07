@@ -43,6 +43,7 @@ pub(super) fn identity() -> Value {
 }
 
 /// Keep the normal import identity unchanged and separate caches from other kernels.
+#[cfg(test)]
 pub(super) fn identity_for_kernel(kernel: &str) -> Value {
     identity_for_route(kernel, &std::collections::BTreeMap::new())
 }
