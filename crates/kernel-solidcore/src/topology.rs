@@ -106,7 +106,7 @@ pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopol
 mod tests {
     use super::*;
     use solidcore_record::Vec3;
-    use solidcore_record::brep::{self, Brep};
+    use solidcore_record::brep::Brep;
     use solidcraft_kernel_api::{HeldEdge, HeldFace, HeldLoop, HeldRegion, HeldShell, HeldTopology};
 
     /// `t` as another kernel might give it: its own ids (not the record's indices) and its lists
