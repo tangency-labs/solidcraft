@@ -3937,12 +3937,7 @@ fn fan_diagonal_data(body: &solidcraft_doc::ModelBody, mesh: &solidcraft_geom::M
         let Ok(k) = u32::try_from(k) else { continue };
         corner.entry([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).or_insert(k);
     }
-    let end = |v: u32| {
-        welded
-            .get(v as usize)
-            .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
-            .and_then(|key| corner.get(&key).copied())
-    };
+    let end = |v: u32| welded.get(v as usize).map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).and_then(|key| corner.get(&key).copied());
     let mut out = Vec::with_capacity(marks.len().saturating_mul(2));
     for &[a, b] in marks {
         if let (Some(i), Some(j)) = (end(a), end(b)) {
