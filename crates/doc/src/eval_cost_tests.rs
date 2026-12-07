@@ -11746,6 +11746,45 @@ fn saved_body_copies_without_thread_marker_rebuild() {
     }
 }
 
+/// A tapped hole over a bore whose wall cannot take its thread says so (#27215). A design saved
+/// before that note keeps the old fingerprint, so it must evaluate again on open, not reuse the
+/// result that has no note.
+#[test]
+fn saved_tapped_holes_without_the_skipped_thread_note_rebuild() {
+    let mut doc = Document::new("tapped over a bore");
+    block(&mut doc, "Plate", Vec3::new(10.0, 0.0, 0.0), [30.0, 30.0, 10.0]);
+    let at = Vec3::new(20.0, 10.0, 10.0);
+    let tapped = |depth: &str| {
+        let mut hole = m8_hole(at, false);
+        if let FeatureKind::Hole { thread, thread_depth, .. } = &mut hole {
+            *thread = Some("M8".into());
+            *thread_depth = Some(depth.into());
+        }
+        hole
+    };
+    doc.add_feature(tapped("6"), None).unwrap();
+    // The 8 mm bore's wall cannot take 20 mm of thread.
+    let id = doc.add_feature(tapped("20"), None).unwrap();
+    let model = built(&doc);
+    let note = "not threaded: its wall cannot take the thread";
+    assert!(model.result(id).unwrap().warning.as_deref().is_some_and(|w| w.contains(note)), "{:?}", model.result(id).unwrap().warning);
+    let mut saved = model.saved(&doc).unwrap();
+    // Simulate a result saved before the note: its old fingerprint, and no note.
+    let vals = super::evaluation_values(&doc).0;
+    let f = doc.feature(id).unwrap();
+    let prev = model.results[model.results.len() - 2].fingerprint;
+    let steps = ImportDigests::default();
+    let current = fingerprint(&doc, prev, f, &vals, false, &steps);
+    let legacy = fingerprint_before_copied_threads(&doc, prev, f, &vals, false, &steps);
+    assert_ne!(current, legacy);
+    let old_chain = model.result(id).unwrap().fingerprint ^ current ^ legacy;
+    let features = saved.records["features"].as_array_mut().unwrap();
+    features.last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old_chain:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "old fingerprint must reject the saved tapped hole");
+    let rebuilt = built(&doc);
+    assert!(rebuilt.result(id).unwrap().warning.as_deref().is_some_and(|w| w.contains(note)));
+}
+
 #[test]
 fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
     let mut doc = threaded_copy_plate();
