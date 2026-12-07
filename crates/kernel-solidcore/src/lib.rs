@@ -440,6 +440,7 @@ pub use measure::levels_along;
 pub use measure::levels_along_direction;
 pub use measure::line_meets_box;
 pub use measure::measure;
+pub use measure::measure_inertia;
 pub use measure::measure_many;
 pub use measure::measure_mass;
 pub use measure::measure_mass_many;
