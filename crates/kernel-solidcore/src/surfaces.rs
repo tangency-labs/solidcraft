@@ -20,8 +20,8 @@ use std::collections::BTreeSet;
 
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
@@ -314,7 +314,8 @@ pub fn morph_surface(
     if crate::watch::cancelled() {
         return Err(crate::watch::cancelled_error("morph"));
     }
-    if [target, base, control].iter().all(|b| crate::route::held_by_active(b)) {
+    if let Some(asked) = crate::route::asked_holds(&[target, base, control], "morph") {
+        asked?;
         use solidcore_ops::morph::{MorphMapMode, MorphProjection};
         // The faces by the kernel's ids: a face it gives no id for leaves the morph to solidcore.
         let faces = match &options.faces {
@@ -534,7 +535,8 @@ pub(crate) type Chain = Vec<(usize, bool)>;
 /// `[body]`: the face is new, its edges the body's own.
 pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
     let checked = || if at.is_empty() || at.len() > 10_000 { Err(invalid("pick the edges of a closed loop")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "patch") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "patch", |k, h| k.patch_edges(h, at)) {
             return made;
@@ -679,7 +681,8 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
         }
         Ok(())
     };
-    if crate::route::held_by_active(body) && crate::route::held_by_active(support) {
+    if let Some(asked) = crate::route::asked_holds(&[body, support], "supported cap") {
+        asked?;
         checked()?;
         let ids = support.held_face_ids(&[face]);
         let made = crate::route::held_of_many(&[body, support], "supported cap", |k, held| match (held, ids.as_deref()?) {
@@ -784,7 +787,8 @@ fn picked_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
 /// over `[body]`: the faces and their edges are the body's.
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     let checked = || if at.is_empty() { Err(invalid("pick the faces to copy")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "copy faces") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "copy faces", |k, h| k.copy_faces(h, at)) {
             return made;
@@ -878,7 +882,8 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 /// is over `[body]`: each face is the body's, turned over or not.
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     let checked = || if !body.is_surface() { Err(invalid("a solid's faces face out: unstitch it into surfaces first")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "reverse normal") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "reverse normal", |k, h| k.reverse_faces(h, at)) {
             return made;
@@ -896,7 +901,8 @@ pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// each face left is the body's.
 pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let checked = || if faces.is_empty() { Err(invalid("no faces given")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "delete face") {
+        asked?;
         checked()?;
         let ids = body.held_face_ids(faces);
         if let Some(made) = crate::route::held_one_named(body, "delete face", |k, h| k.remove_faces(h, ids.as_deref()?)) {
@@ -1178,7 +1184,8 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
 /// is over `[body]`: the face is the body's face rebuilt, each edge the one it was moved from.
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     let checked = || if !(distance.is_finite() && distance > 0.0) { Err(invalid("the extension distance must be positive")) } else { Ok(()) };
-    if crate::route::held_by_active(body) {
+    if let Some(asked) = crate::route::asked_holds(&[body], "extend") {
+        asked?;
         checked()?;
         if let Some(made) = crate::route::held_one_named(body, "extend", |k, h| k.extend_edges(h, at, distance)) {
             return made;
@@ -1722,6 +1729,49 @@ pub fn loft_sheet_shaped(
     lofted_sheet(sections, Some(joins), rails, fit, faced, shape)
 }
 
+/// [`loft_sheet_shaped`] whose ends meet the straight extrusion of their section square to its
+/// plane (#20545), as a solid loft's do ([`LoftShape::continuity`]): `continuity[e]` `g0` passes
+/// through that section, `g1` leaves it square to its plane, `g2` also with no bend across it,
+/// `g3` also with no change of that bend, all exactly (solidcore's square ends,
+/// `solidcore_ops::sweep::loft_sheet_with_ends`). `crown[e]` (−0.9 to 3) scales how fast a square
+/// end leaves, as the sampled blend's crown does: 0 at the speed of the straight way to the next
+/// section. The sections are planar sketch chains, joined as [`loft_sheet_shaped`] takes them, with
+/// no rails, connectors or end angles; at least one end is above `g0`.
+///
+/// # Errors
+/// Both ends `g0`, an end past `g3`, a crown outside −0.9 to 3, and what [`loft_sheet_shaped`]
+/// refuses.
+pub fn loft_sheet_square_ends(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    faced: bool,
+    continuity: [crate::Continuity; 2],
+    crown: [f64; 2],
+) -> Result<Body> {
+    use crate::continuity_order::Construction;
+    use solidcore_ops::sweep::LoftEnd;
+    if continuity == [crate::Continuity::G0; 2] {
+        return Err(invalid("a surface loft with square ends needs an end above g0"));
+    }
+    let mut ends = [LoftEnd::Free; 2];
+    for ((end, g), c) in ends.iter_mut().zip(continuity).zip(crown) {
+        let g = g.built_by(Construction::Bridge)?;
+        if !(-0.9..=3.0).contains(&c) {
+            return Err(invalid("a surface loft's crown must be within -0.9 and 3"));
+        }
+        if g != crate::Continuity::G0 {
+            *end = LoftEnd::Square { weight: 1.0 + c, order: g.order() };
+        }
+    }
+    let shape = LoftShape::default();
+    let (all_closed, matched, reversed) = sheet_matched(sections, Some(joins), &[], &shape)?;
+    let lofted = sheet_rows(&matched, all_closed, &[], crate::RailFit::default())?;
+    // The rows run as the sections were matched: last section first when `reversed`.
+    let [a, b] = ends;
+    let (r, sources) = imp::lofted_with_ends(&lofted, if reversed { [b, a] } else { [a, b] })?;
+    named_sheet(r, sources, &matched, all_closed, faced)
+}
+
 /// A section of a surface loft in space: either a planar chain of sketch segments on its plane,
 /// or a chain of 3D sketch curves ([`crate::PointPath`]).
 #[derive(Clone, Debug)]
@@ -1766,6 +1816,13 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
 #[must_use]
 pub fn loft_section_closed(chain: &[Seg2]) -> bool {
     solidcore_ops::sweep::loft_section_closed(chain, 1e-6)
+}
+
+/// Whether a planar sketch chain spans a plane of its own (solidcore's
+/// `loft_section_spans_plane`): a section [`loft_sheet_square_ends`] can be square to.
+#[must_use]
+pub fn loft_section_spans_plane(chain: &[Seg2]) -> bool {
+    solidcore_ops::sweep::loft_section_spans_plane(chain)
 }
 
 /// An uncapped loft through two closed planar sketch sections with a single G1 end. The
@@ -1889,6 +1946,12 @@ fn lofted_sheet(
     let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let (r, sources) = imp::lofted(&lofted, shape.leaves(reversed)?, reversed)?;
+    named_sheet(r, sources, &matched, all_closed, faced)
+}
+
+/// The sheet a planar loft's skin `r` makes, each face named by the section curves `sources` says
+/// it is skinned from, and faced as [`lofted_sheet`] faces it.
+fn named_sheet(r: Brep, sources: Option<Vec<Vec<usize>>>, matched: &[crate::loft_rails::Section], all_closed: bool, faced: bool) -> Result<Body> {
     let h = match sources {
         // each face named by the curves of every section in the columns of its curves (curve k
         // of a section of n is any s n + k)
@@ -2800,6 +2863,26 @@ mod imp {
     /// accepts it. `leaves` say how it leaves its first row and arrives at its last (#16528; both
     /// at their default, the sheet without them); `reversed` says the rows run from the section
     /// given last, so a refusal names the end as given.
+    /// [`lofted`] with square `ends` (#20545; at least one), in the order of the rows:
+    /// solidcore's skin with those ends (`solidcore_ops::sweep::loft_sheet_with_ends`), checked as
+    /// [`lofted`] checks its sheet.
+    pub(super) fn lofted_with_ends(
+        sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+    ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
+        let (curves, _) = sheet_skin(sections);
+        let (body, sources) = solidcore_ops::sweep::loft_sheet_with_ends(&curves, ends).map_err(|e| match e {
+            solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
+            e => failed(format!("surface loft: {e}")),
+        })?;
+        let (r, _) = body.to_record().map_err(|e| failed(format!("surface loft: {e}")))?;
+        let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
+        if !check.is_valid() {
+            return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
+        }
+        Ok((r, sources))
+    }
+
     pub(super) fn lofted(
         sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
@@ -2823,7 +2906,7 @@ mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, trim};
     use solidcore_record::Loop2;
-    use solidcraft_geom::brep::eval::SurfaceEval;
+    use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
@@ -3844,7 +3927,7 @@ mod tests {
     /// moves by at most 2πr·t·(R1/R)²·τ(1 + sin α_r)/cos α_r. The result's own edge
     /// tolerances stay within τ·R1/R, the offset of the input's.
     fn thicken_a_sphere_patch_across_its_seam(outer: f64) {
-        use crate::profiles::{ProfileCurve, revolve_curves};
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
         use std::f64::consts::{PI, TAU};
         let (a, t, top, inner) = (2.655, 0.03, 0.5f64, outer - 1.0);
         let arc = |r: f64| ProfileCurve::Arc { center: [0.0; 3], axis: [0.0, 1.0, 0.0], reference: [0.0, 0.0, 1.0], radius: r, start: 0.0, end: top };
@@ -3858,7 +3941,7 @@ mod tests {
             ProfileCurve::Line { start: at(outer), end: at(inner) },
             arc(inner),
         ];
-        let cap = revolve_curves(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, false, None).unwrap();
+        let cap = crate::backend::Solidcore.revolve_curves(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, false, None).unwrap();
         let face = (0..cap.face_count())
             .find(|f| measure(&crate::offset_surface(&cap, &[*f], 0.0, 0.01).unwrap()).unwrap().bbox.max.z > outer - 0.1)
             .unwrap();

@@ -671,13 +671,22 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
         assert!(s.sampled <= s.stated, "{name}: the spline is outside the face's tolerance: {s:?}");
         written.extend(stand_ins.into_iter().map(|s| (name, s)));
     }
+    let mut thickened_bound = 0.0_f64;
     for (name, s) in written {
         let bound = s.certified.unwrap_or_else(|| panic!("{name}: the written spline is not the certified net: {s:?}"));
         assert!(bound <= s.stated / 2.0, "{name}: {s:?}");
+        if name == "thickened" {
+            thickened_bound = bound;
+        }
     }
-    // the shell raised edge tolerances past twice the face's: half the largest is past the face's
+    // the shell raised edge tolerances past twice the face's: half the largest is past the face's.
+    // The thickened body's edges keep the face's tolerance, plus at most the net's certified bound
+    // where an edge's trim was kept across the swap onto the net (#27699: the trim's
+    // image moves by at most that bound)
     let largest = largest_edge_tolerance(&shelled);
-    assert!(largest > 2.0 * 1e-5 && largest_edge_tolerance(&fin) == 1e-5, "{largest}");
+    let thickened = largest_edge_tolerance(&fin);
+    assert!(largest > 2.0 * 1e-5, "{largest}");
+    assert!(thickened >= 1e-5 && thickened <= 1e-5 + thickened_bound, "{thickened} (bound {thickened_bound})");
 }
 
 /// A rotated cuboid keeps its geometry when each plane origin moves within its plane.

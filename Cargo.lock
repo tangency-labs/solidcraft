@@ -759,6 +759,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-nurbs"
+version = "0.1.0"
+
+[[package]]
 name = "cad-values"
 version = "0.1.0"
 dependencies = [
@@ -6156,6 +6160,7 @@ version = "0.1.0"
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-nurbs",
  "serde",
  "solidcore-failure",
  "spade",
@@ -6672,6 +6677,8 @@ dependencies = [
 name = "solidcraft-geom"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
+ "cad-nurbs",
  "cad-values",
  "serde",
  "serde_json",
@@ -6768,6 +6775,7 @@ dependencies = [
 name = "solidcraft-kernel"
 version = "0.57.0"
 dependencies = [
+ "log",
  "solidcraft-kernel-api",
  "solidcraft-kernel-solidcore",
 ]
@@ -6776,6 +6784,7 @@ dependencies = [
 name = "solidcraft-kernel-api"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "serde",
  "serde_json",
@@ -6794,8 +6803,12 @@ dependencies = [
 name = "solidcraft-kernel-services"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "solidcore-ops",
  "solidcore-record",
+ "solidcore-tess",
+ "solidcraft-math",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6956,6 +6969,7 @@ dependencies = [
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-services",
  "solidcraft-profile",
 ]
 
@@ -7116,11 +7130,11 @@ dependencies = [
 name = "solidcraft-viewport"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "image",
  "serde",
  "serde_json",
- "solidcore-tess",
  "solidcraft-color",
 ]
 
@@ -7139,13 +7153,13 @@ dependencies = [
 name = "solidcraft-viewport-gpu"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "log",
  "naga",
  "pollster 0.4.0",
  "serde",
  "serde_json",
- "solidcore-tess",
  "solidcraft-color",
  "solidcraft-viewport",
  "thiserror 2.0.21",

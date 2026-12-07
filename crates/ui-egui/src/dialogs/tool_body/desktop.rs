@@ -155,6 +155,14 @@ impl ToolBody for DesktopToolBody<'_> {
         crate::end_plate_canvas::show(app, self.ui, k);
     }
 
+    fn gdt_fields(
+        &mut self,
+        draft: &mut crate::drawing_workspace::gdt::Draft,
+        given: &crate::drawing_workspace::gdt::Given<'_>,
+    ) -> Option<&'static str> {
+        crate::drawing_workspace::gdt::fields(self.ui, draft, given)
+    }
+
     fn popup_visible(&mut self, id: &'static str) {
         let ctx = self.ui.ctx();
         // Read the frame before locking the data: the context's lock is not re-entrant (#26708).
