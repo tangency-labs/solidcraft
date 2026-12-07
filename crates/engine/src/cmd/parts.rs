@@ -3204,6 +3204,8 @@ pub(super) fn envelope_radius(family: &str, size: &str, length: Option<f64>) -> 
         Shape::Nut { s, .. } => hex(s),
         Shape::Ring { d_out, .. } => d_out / 2.0,
         Shape::Rod { d, .. } => d / 2.0,
+        Shape::SpringWasher { outer, .. } | Shape::Bearing { outer, .. } => outer / 2.0,
+        Shape::Shoulder { shoulder, head_diameter, thread, .. } => head_diameter.max(shoulder).max(thread) / 2.0,
     })
 }
 
