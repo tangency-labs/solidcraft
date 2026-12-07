@@ -3260,6 +3260,28 @@ fn follow_units(fields: &mut [(Field, Input)]) {
     }
 }
 
+/// What the host's own checks find wrong in a run form, at the field it is about, as the
+/// built-in dialogs say it: every value its schema refuses (`true`: drawn as an error), and the
+/// first required field still empty, the one Run waits for (`false`: drawn as a status). Hidden
+/// fields send nothing and say nothing.
+fn run_field_messages(fields: &[(Field, Input)]) -> std::collections::BTreeMap<String, (String, bool)> {
+    let mut messages = std::collections::BTreeMap::new();
+    let mut waits = false;
+    for (field, input) in fields.iter().filter(|(f, _)| f.visible) {
+        match params(&[(field.clone(), input.clone())]) {
+            Err(Problem::Invalid(label)) => {
+                messages.insert(field.key.clone(), (tr!("ui.plugin_dialog_invalid", field = &label), true));
+            }
+            Err(Problem::Missing(label)) if !waits => {
+                waits = true;
+                messages.insert(field.key.clone(), (tr!("ui.plugin_dialog_missing", field = &label), false));
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
 fn body(
     app: &SolveApp,
     ui: &mut egui::Ui,
@@ -3268,7 +3290,10 @@ fn body(
     picker: &mut Option<crate::dialogs::Dialog>,
     claim: &mut Claim,
 ) -> Option<String> {
-    let field_errors = dialog.form_guard.as_ref().map(|_| dialog.field_errors(app)).unwrap_or_default();
+    let field_errors: std::collections::BTreeMap<String, (String, bool)> = match dialog.form_guard {
+        Some(_) => dialog.field_errors(app).into_iter().map(|(key, error)| (key, (error, true))).collect(),
+        None => dialog.fields.as_deref().map(run_field_messages).unwrap_or_default(),
+    };
     let id = dialog.id;
     let plugin = &dialog.plugin;
     // What this command is for, when its schema says so; the plugin's own name, version and
@@ -3365,8 +3390,9 @@ fn body(
                     if let Some(hint) = &field.hint {
                         render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
                     }
-                    if let Some(error) = field_errors.get(&field.key) {
-                        render(ui, [ToolField::error_status(&format!("error:{}", field.key), error)]);
+                    if let Some((message, error)) = field_errors.get(&field.key) {
+                        let row = format!("error:{}", field.key);
+                        render(ui, [if *error { ToolField::error_status(&row, message) } else { ToolField::status(&row, message) }]);
                     }
                     if field.grant_read {
                         render(
@@ -3414,6 +3440,8 @@ fn body(
         render(ui, [ToolField::error_status("plugin_error", error)]);
     } else if let Some(why) = why_not
         && dialog.fields.is_some()
+        // Said at its field already.
+        && !field_errors.values().any(|(message, _)| message == why)
         && shown(app, plugin)
         && !other_design
         && missing.is_empty()
