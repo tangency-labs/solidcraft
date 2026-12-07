@@ -345,14 +345,18 @@ fn a_blend_too_large_is_refused_with_the_largest_size_that_fits() {
     let bar = Shape::Box([14.0, 0.0, 0.0], [14.0, 6.0, 10.0]);
     let uprights = [[14.0, 0.0, 5.0], [28.0, 0.0, 5.0], [14.0, 6.0, 5.0], [28.0, 6.0, 5.0]];
     for r in [3.001, 3.5] {
+        let start = std::time::Instant::now();
         let e = timed("fit_199", move || blend(&bar.core(), Blend::Round, &uprights, &[r], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
+        eprintln!("bar uprights r {r} refused in {:?}", start.elapsed());
         let Error::TooLarge { size, kind, at: Some(at), .. } = e else { panic!("{r}: {e:?}") };
         assert!((size - 3.0).abs() < 1e-9 && kind == crate::FitKind::Radius, "{r}: {size} {kind:?}");
         assert!(uprights.iter().any(|p| (0..3).all(|i| (p[i] - at[i]).abs() < 1e-9)), "{r}: {at:?}");
     }
     let rib = Shape::Box([0.0; 3], [40.0, 4.0, 20.0]);
     let top = [[20.0, 0.0, 20.0], [20.0, 4.0, 20.0]];
+    let start = std::time::Instant::now();
     let e = timed("fit_1080", move || blend(&rib.core(), Blend::Chamfer, &top, &[3.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
+    eprintln!("rib chamfer d 3 refused in {:?}", start.elapsed());
     let Error::TooLarge { size, kind, at: Some(_), .. } = e else { panic!("{e:?}") };
     assert!((size - 2.0).abs() < 1e-12 && kind == crate::FitKind::Distance, "{size} {kind:?}");
 }
