@@ -12,7 +12,7 @@ fn app() -> SolveApp {
 
 fn gear(app: &SolveApp) -> Gear {
     match app.dialog.as_ref().map(|d| &d.kind) {
-        Some(Kind::Gear(g)) => g.clone(),
+        Some(Kind::Gear(g)) => (**g).clone(),
         other => panic!("not the Gears dialog: {other:?}"),
     }
 }
@@ -263,7 +263,7 @@ fn several_circles_at_once_make_one_gear_each() {
     assert!(s.iter().any(|s| s.kind == "mesh" && [s.a, s.b] == [0, 1]), "c1 and c2 touch: {s:?}");
     g.links.accept_all();
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(g);
+    d.kind = Kind::Gear(Box::new(g));
     d.inputs = inputs;
     let c = apply_commands(&app, &d).unwrap();
     assert_eq!(c[0].0, "gear.create");
@@ -294,7 +294,7 @@ fn a_deleted_pick_is_named_missing_until_re_picked() {
     let (text, bad) = next_step(&app, &g);
     assert!(bad && text.contains("is missing") && text.contains("curve gone"), "{text}");
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(g.clone());
+    d.kind = Kind::Gear(Box::new(g.clone()));
     let e = apply_commands(&app, &d).unwrap_err();
     assert!(e.contains("Gear A") && e.contains("curve gone") && e.contains("is missing"), "{e}");
     // Re-picked: the new circle takes its place.
@@ -540,7 +540,7 @@ fn items_and_the_links_make_the_request_and_edit_restores_them() {
     assert_eq!((e.drive_item, e.rpm.as_str()), (Some((1, 0)), "1000"));
     // OK on the reopened dialog sends the same items.
     let mut d2 = d.clone();
-    d2.kind = Kind::Gear(e);
+    d2.kind = Kind::Gear(Box::new(e));
     let again = &apply_commands(&app, &d2).unwrap()[0].1;
     assert_eq!(again["items"], p["items"]);
     assert_eq!(again["links"], p["links"]);
@@ -894,7 +894,7 @@ fn bore_and_hub_circles_from_picks_and_suggestions() {
     click(&app, &mut g, &mut inputs, at("b"));
     assert_eq!(g.items.len(), 2);
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(g.clone());
+    d.kind = Kind::Gear(Box::new(g.clone()));
     d.inputs = inputs.clone();
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     let slots: Vec<&str> = p["items"][0]["components"].as_array().unwrap().iter().map(|c| c["slot"].as_str().unwrap()).collect();
@@ -912,7 +912,7 @@ fn bore_and_hub_circles_from_picks_and_suggestions() {
     use_detail(&app, &mut g, offer, &mut inputs);
     assert_eq!(g.items[1].details, vec![(at("bbore"), false)]);
     // Edit restores them.
-    d.kind = Kind::Gear(g.clone());
+    d.kind = Kind::Gear(Box::new(g.clone()));
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     let set = solidcraft_engine::schema::gear::GearSet {
         group: 7,
@@ -964,7 +964,7 @@ fn the_housing_cutout_and_bearing_points_on_shaft_lines() {
     click(&app, &mut g, &mut inputs, Sel::SketchCurve { id: "b".into(), sketch: Some(s1) });
     g.cutout.on = true;
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(g.clone());
+    d.kind = Kind::Gear(Box::new(g.clone()));
     d.inputs = inputs.clone();
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     assert_eq!(p["clearance_body"]["bearing"], json!("608"), "{p}");
@@ -973,7 +973,7 @@ fn the_housing_cutout_and_bearing_points_on_shaft_lines() {
     let mut bare = g.clone();
     bare.items[0].picks.truncate(2);
     let mut db = d.clone();
-    db.kind = Kind::Gear(bare);
+    db.kind = Kind::Gear(Box::new(bare));
     let pb = apply_commands(&app, &db).unwrap()[0].1.clone();
     assert!(pb["clearance_body"].is_object() && pb["clearance_body"].get("bearing").is_none(), "{pb}");
     let slots: Vec<&str> = p["items"][0]["components"].as_array().unwrap().iter().map(|c| c["slot"].as_str().unwrap()).collect();
@@ -1004,14 +1004,14 @@ fn the_housing_cutout_and_bearing_points_on_shaft_lines() {
     let mut c = g.clone();
     c.chamfer = "0.5 mm".into();
     c.chamfer_faces = 1;
-    d.kind = Kind::Gear(c);
+    d.kind = Kind::Gear(Box::new(c));
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     assert_eq!(p["tooth_chamfer"], json!({"size": 0.5, "faces": "a"}), "{p}");
     let e = for_set(&solidcraft_engine::schema::gear::GearSet { request: p.clone(), ..set.clone() });
     assert_eq!((e.chamfer.as_str(), e.chamfer_faces), ("0.5 mm", 1));
     let mut off = e.clone();
     off.chamfer.clear();
-    d.kind = Kind::Gear(off);
+    d.kind = Kind::Gear(Box::new(off));
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     assert!(p.get("tooth_chamfer").is_none(), "{p}");
 }
@@ -1118,7 +1118,7 @@ fn round_two_fixes_wording_and_new_circles_on_edit() {
     g.items[0].gears[0] = Default::default();
     g.items[1].gears[0] = Default::default();
     let mut d = app.dialog.clone().unwrap();
-    d.kind = Kind::Gear(g.clone());
+    d.kind = Kind::Gear(Box::new(g.clone()));
     d.inputs = inputs.clone();
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
     assert_eq!(p["ui"]["gear_dropped"][0], json!([abore]), "{p}");

@@ -464,7 +464,7 @@ fn spur_driver_change_keeps_the_ids() {
 #[test]
 fn spur_save_reopen_then_edit() {
     let (f, before, _) = spur();
-    let saved = solidcraft_io::write_design(&f.s.doc).unwrap();
+    let saved = solidcraft_io::write_design_container(&f.s.doc).unwrap();
     let mut s = Session::new(solidcraft_io::read_design(&saved).unwrap());
     assert_eq!(whole(&mut s), before, "reopened as it was");
     let d = f.dim("Pitch circles", &["a"], "diameter");
@@ -556,7 +556,7 @@ fn common(script: &str, sketch: &str, diameters: &[(&str, &str)], distance: Opti
         run(&mut f.s, "timeline.rename", json!({"feature": id, "name": format!("Renamed {k}")}));
     }
     assert_eq!(whole(&mut f.s), before);
-    let saved = solidcraft_io::write_design(&f.s.doc).unwrap();
+    let saved = solidcraft_io::write_design_container(&f.s.doc).unwrap();
     let mut s = Session::new(solidcraft_io::read_design(&saved).unwrap());
     assert_eq!(whole(&mut s), before);
     set_dim(&mut s, &d, to);
@@ -611,7 +611,7 @@ fn everything_drivetrain_keeps_its_references() {
     }
     undo(&mut f.s);
     assert_eq!(whole(&mut f.s), before);
-    let saved = solidcraft_io::write_design(&f.s.doc).unwrap();
+    let saved = solidcraft_io::write_design_container(&f.s.doc).unwrap();
     let mut s = Session::new(solidcraft_io::read_design(&saved).unwrap());
     assert_eq!(whole(&mut s), before);
 }

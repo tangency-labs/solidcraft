@@ -179,7 +179,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
 ];
 
-const KINDS: [(GearType, Kind); 21] = [
+const KINDS: &[(GearType, Kind)] = &[
     (GearType::Spur, Kind::Spur),
     (GearType::Helical, Kind::Helical),
     (GearType::Herringbone, Kind::Herringbone),
@@ -203,7 +203,7 @@ const KINDS: [(GearType, Kind); 21] = [
     (GearType::Differential, Kind::Differential),
 ];
 
-const CHAINS: [(ChainSize, &str); 18] = [
+const CHAINS: &[(ChainSize, &str)] = &[
     (ChainSize::B04, "04b"),
     (ChainSize::B05, "05b"),
     (ChainSize::B06, "06b"),
@@ -224,7 +224,7 @@ const CHAINS: [(ChainSize, &str); 18] = [
     (ChainSize::Custom, solidcraft_gear::sprocket::CUSTOM),
 ];
 
-const BELTS: [(BeltProfile, &str); 11] = [
+const BELTS: &[(BeltProfile, &str)] = &[
     (BeltProfile::Gt2_2, "gt2_2"),
     (BeltProfile::Gt2_3, "gt2_3"),
     (BeltProfile::Gt2_5, "gt2_5"),

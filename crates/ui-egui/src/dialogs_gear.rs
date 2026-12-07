@@ -845,7 +845,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if let Some(set) = selected_set(app) {
         let mut inputs = inputs();
         inputs[1].items = targets_of(&set);
-        return Some((Kind::Gear(for_set(&set)), inputs));
+        return Some((Kind::Gear(Box::new(for_set(&set))), inputs));
     }
     let g = match &app.gear_after_sketch {
         Some(after) => Gear { calc: None, action: None, ..after.dialog.clone() },
@@ -859,7 +859,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             g
         }
     };
-    Some((Kind::Gear(g), inputs()))
+    Some((Kind::Gear(Box::new(g)), inputs()))
 }
 
 /// The gear set the selection or the timeline's picked folder stands for, if any.
@@ -936,7 +936,7 @@ pub fn open_set(app: &mut SolveApp, group: u64) -> Result<(), String> {
     app.start("gear.create");
     match app.dialog.as_mut() {
         Some(d) if matches!(d.kind, Kind::Gear(_)) => {
-            d.kind = Kind::Gear(g);
+            d.kind = Kind::Gear(Box::new(g));
             if let Some(input) = d.inputs.get_mut(1) {
                 input.items = targets;
             }

@@ -208,7 +208,7 @@ pub fn gear_replies(r: &Value) -> Vec<GearReply> {
         .filter_map(|g| {
             let (item, gear) = end(Some(g))?;
             let num = |k: &str| g.get(k).and_then(Value::as_f64);
-            Some(GearReply {
+            g.is_object().then(|| GearReply {
                 item,
                 gear,
                 teeth: num("teeth").map_or(0, |z| z.round().max(0.0) as u32),
@@ -221,7 +221,6 @@ pub fn gear_replies(r: &Value) -> Vec<GearReply> {
                 profile_shift: num("profile_shift"),
                 warnings: g.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
             })
-            .filter(|_| g.is_object())
         })
         .collect()
 }

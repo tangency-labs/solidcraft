@@ -707,7 +707,7 @@ pub enum SelectionRole {
 
 impl SelectionRole {
     /// Every role, in the order a picker lists them.
-    pub const ALL: [SelectionRole; 13] = [
+    pub const ALL: &[SelectionRole] = &[
         SelectionRole::Auto,
         SelectionRole::Spur,
         SelectionRole::Helical,

@@ -1013,7 +1013,11 @@ mod migration_tests {
             "OTHER/SOLID/CREATE":["solid.extrude"]
         }));
         let create = &custom.panels["DESIGN/MODEL/CREATE"];
-        assert_eq!(create, &["plastic.boss", "plastic.rest", "solid.hole", "solid.revolve"]);
+        assert_eq!(
+            create,
+            &["plastic.boss", "plastic.rest", "solid.hole", "solid.revolve", "gear.create"],
+            "a newly promoted command joins old pins"
+        );
         assert!(!create.iter().any(|id| id == "solid.extrude"));
         assert!(custom.panels["DESIGN/MODEL/ARRANGE"].contains(&"solid.move".into()));
         assert!(!custom.panels["DESIGN/MODEL/MODIFY"].contains(&"solid.fillet".into()));

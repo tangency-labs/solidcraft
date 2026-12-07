@@ -113,9 +113,8 @@ fn a_folder_set_still_opens_updates_and_becomes_one_feature() {
     assert!(s.doc.features.len() > 2);
     let group = r["group"].as_u64().unwrap();
     // Saved and opened again: the folder set is read as it was.
-    let text = serde_json::to_string(&*s.doc).unwrap();
-    let doc: solidcraft_doc::Document = serde_json::from_str(&text).unwrap();
-    let mut s = Session::new(doc);
+    let saved = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut s = Session::new(solidcraft_io::read_design(&saved).unwrap());
     no_errors(&s);
     let sets = crate::gear_sets(&s);
     assert_eq!(sets.len(), 1);

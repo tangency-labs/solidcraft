@@ -625,7 +625,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Plastic features (`dialogs_plastic`).
             Plastic(crate::dialogs_plastic::Pl),
             /// Gears drawn in a sketch (`dialogs_gear`).
-            Gear(crate::dialogs_gear::Gear),
+            Gear(Box<crate::dialogs_gear::Gear>),
             /// Frame members (`dialogs_frame`).
             Frame(crate::dialogs_frame::Member),
             /// End caps on frame members (`dialogs_end_cap`).
