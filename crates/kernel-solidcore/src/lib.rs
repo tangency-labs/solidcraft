@@ -1206,10 +1206,16 @@ pub fn kernel_route() -> KernelRoute {
     if backend != "solidcore" {
         versions.insert(backend.to_owned(), built_in);
     }
+    let routed = solidcraft_kernel_api::asked::route();
     let route = match route::held_kernel::registered() {
         Some((name, version)) => {
             versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
-            format!("{} first, {backend} the rest", name.0)
+            // The route in words (which operations go where), its rest on this backend.
+            let words = if routed.is_all_solidcore() { format!("{} first, solidcore the rest", name.0) } else { routed.words() };
+            match words.strip_suffix("solidcore the rest") {
+                Some(head) => format!("{head}{backend} the rest"),
+                None => words,
+            }
         }
         None if backend == "solidcore" => "all solidcore".to_owned(),
         // The loopback holds every body; Open CASCADE takes only the operations it supports.
