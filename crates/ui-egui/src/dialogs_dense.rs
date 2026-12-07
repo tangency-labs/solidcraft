@@ -3709,7 +3709,8 @@ mod tests {
         }
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
-        assert!(refused.contains("the largest radius that fits is 3 mm"), "{refused}");
+        // the two rounds on each 6 mm end face meet at r = 3 (a full round): solidcore built that size before naming it
+        assert!(refused.contains("it builds at a radius of 3 mm"), "{refused}");
         let mut dialog = h.app.dialog.take().unwrap();
         dialog.refuse(&h.app, refused);
         h.app.dialog = Some(dialog);
