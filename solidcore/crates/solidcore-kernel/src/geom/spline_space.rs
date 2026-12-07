@@ -10,9 +10,9 @@
 //! harmonic-mean slopes of Fritsch and Butland (1984).
 use crate::error::nurbs::NurbsFailure;
 use crate::eval::pcurve::find_span;
-use crate::eval::plan::basis::{local_basis_array, Side};
 use crate::math::Vec3;
 use crate::{Result, SolidError};
+use cad_nurbs::basis::{local_basis_array, Side};
 
 /// Most basis functions in a densely factored interpolation space.
 pub const MAX_SPACE_DIMENSION: usize = 2048;

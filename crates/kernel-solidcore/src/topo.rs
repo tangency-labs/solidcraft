@@ -813,7 +813,7 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
             }
         }
         if let Some(e) = record.edges.get(edge)
-            && let Ok(eval) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters())
+            && let Ok(eval) = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters())
         {
             let [t0, t1] = e.interval;
             for k in 0..=4 {
