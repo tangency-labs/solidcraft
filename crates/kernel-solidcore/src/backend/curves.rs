@@ -138,26 +138,11 @@ impl Curves for Solidcore {
         let sweep::Curve::Nurbs { knots, points, .. } = joined else {
             return Err(CurveRefused("the pieces did not join into one spline".into()));
         };
-        let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
-            return Err(CurveRefused("the spline has no knots".into()));
-        };
         let curve = Curve::Spline { knots, points: points.iter().map(|p| [p[0], p[1], p[2]]).collect() };
-        let mut out = curve.clone();
-        let mut spent = 0.0;
-        for t in curve_knots::joints(&curve, [lo, hi]).map_err(refused)? {
-            // One copy at a time, while the bounds so far leave room; a knot no longer there, or a
-            // move past what is left, ends the knot's removals.
-            for _ in 0..degree {
-                match curve_knots::remove_knot(&out, t, (tolerance - spent).max(0.0)) {
-                    Ok((next, bound)) => {
-                        out = next;
-                        spent += bound;
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-        Ok(out)
+        // The joints it does not need taken out as `without_smooth_joints` takes them: each
+        // removal certified on the stretch it can move, each span's moves summed
+        // (`curve_knots::without_smooth_joints`).
+        curve_knots::without_smooth_joints(&curve, tolerance).map(|(out, _)| out).map_err(refused)
     }
 
     fn without_smooth_joints(&self, curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
