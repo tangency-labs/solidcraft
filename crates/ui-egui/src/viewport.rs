@@ -11208,6 +11208,21 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if finish_tap {
         ui.ctx().request_repaint();
     }
+    // A press on the Line chain's last point that turns into a drag draws a tangent arc. Not only
+    // `inside`: by the time it is a drag the pointer can be over the new segment's own value boxes,
+    // which ride beside that point.
+    if app.tool.is_some()
+        && !freehand
+        && !held
+        && !app.viewport.touch.owned()
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !crate::dim_view::consumed_outside_press()
+        && resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(a) = ui.input(|i| i.pointer.press_origin()).filter(|a| rect.contains(*a))
+    {
+        crate::sketch_line_arc::start_drag(app, &proj, a);
+    }
     if let Some(p) = hover.filter(|_| inside && !finger_double_tap) {
         let pen_select = resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen_release, p);
         if app.tool.is_some() && !freehand {
@@ -11251,6 +11266,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else if app.tool.is_some()
             && !freehand
             && !app.viewport.trim_drag
+            && !crate::sketch_line_arc::dragging(app)
             && !crate::dim_view::consumed_outside_press()
             && !held
             && !finger_navigates
@@ -11258,12 +11274,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && mode.is_none()
             && resp.drag_started_by(egui::PointerButton::Primary)
         {
-            // A press on the Line chain's last point that turns into a drag draws a tangent arc.
             // Any other press of a tool that turns into a drag is a click that moved on the way
             // (#2448): its release clicks.
-            if !ui.input(|i| i.pointer.press_origin()).is_some_and(|a| crate::sketch_line_arc::start_drag(app, &proj, a)) {
-                app.viewport.tool_click = true;
-            }
+            app.viewport.tool_click = true;
         }
         // While acquiring a midpoint dimension's second entity, geometry takes precedence
         // over existing dimension lines ending on it. Dimension text can still supply a value.

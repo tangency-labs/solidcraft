@@ -43,8 +43,6 @@ pub struct LineChain {
     back: Vec<((Vec2, Option<String>), Option<String>)>,
     /// A press on the last point is being dragged into an arc.
     drag: Option<ArcDrag>,
-    /// The next arc leaves the point going back the way the chain came (the opposite tangent).
-    reverse: bool,
 }
 
 /// A press on the chain's last point that became a drag: the arc follows the pointer until the
@@ -55,8 +53,6 @@ struct ArcDrag {
     from: Pos2,
     /// The chain was drawing lines, and goes back to them once the arc is placed or dropped.
     lines: bool,
-    /// The drag has gone far enough to say which way the arc leaves.
-    aimed: bool,
 }
 
 impl LineChain {
@@ -110,8 +106,8 @@ pub fn rejoin(app: &SolveApp, t: &mut Tool) {
     t.pts = pts;
     t.lined.clear();
     crate::sketch_dims::reset(t);
-    let (drag, reverse) = (t.chain.drag, t.chain.reverse);
-    t.chain = LineChain { curve, back, drag, reverse, ..LineChain::default() };
+    let drag = t.chain.drag;
+    t.chain = LineChain { curve, back, drag, ..LineChain::default() };
 }
 
 /// A drawing snap has no point id until the command materializes it. Keep its picked position
@@ -214,8 +210,7 @@ pub fn start_drag(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
         switch(app);
     }
     if let Some(t) = app.tool.as_mut() {
-        t.chain.drag = Some(ArcDrag { from: press, lines, aimed: false });
-        t.chain.reverse = false;
+        t.chain.drag = Some(ArcDrag { from: press, lines });
         t.chain.back_to_lines = false;
     }
     app.set_tool_hint(tr!(app, "ui.line_arc_drag_hint").to_string());
@@ -227,28 +222,10 @@ pub fn dragging(app: &SolveApp) -> bool {
     app.tool.as_ref().is_some_and(|t| t.chain.drag.is_some())
 }
 
-/// The drag has reached `p`: the arc's end follows it. Its first move away from the point says
-/// which way the arc leaves: on along the chain, or back across the point (the opposite tangent).
+/// The drag has reached `p`: the arc's end follows it. The arc carries on from the chain's last
+/// segment, tangent to it, and bends toward the pointer's side.
 pub fn drag_to(app: &mut SolveApp, proj: &Proj, p: Pos2, shift: bool) {
     crate::tools::on_hover(app, proj, p, shift);
-    let Some(drag) = app.tool.as_ref().and_then(|t| t.chain.drag).filter(|d| !d.aimed) else { return };
-    if on_point(drag.from, p) {
-        return;
-    }
-    let reverse = {
-        let state = crate::open_meshing::session_world(&app.session);
-        let sketch = app.session.active_sketch.and_then(|s| state.sketch(s)).map(|ss| &ss.sketch);
-        app.tool.as_ref().zip(sketch).and_then(|(t, sketch)| {
-            let start = t.pts.first()?.1.as_deref()?;
-            solidcraft_engine::cmd::tangent_arc_goes_back(sketch, t.chain.curve.as_deref()?, start, t.hover.as_ref()?.0)
-        })
-    };
-    // Straight ahead or back there is no arc to tell by: the next move says.
-    let Some(reverse) = reverse else { return };
-    if let Some(t) = app.tool.as_mut() {
-        t.chain.reverse = reverse;
-        t.chain.drag = Some(ArcDrag { aimed: true, ..drag });
-    }
 }
 
 /// The drag let go at `at` (`None`: outside the view): the arc ends there, unless the pointer came
@@ -275,8 +252,7 @@ fn after_drag(app: &mut SolveApp, drag: ArcDrag) {
         if let Some(t) = app.tool.as_mut() {
             t.chain.back_to_lines = false;
         }
-    } else if let Some(t) = app.tool.as_mut() {
-        t.chain.reverse = false;
+    } else if let Some(t) = app.tool.as_ref() {
         let hint = if in_arc_mode(t) { tr!(app, "ui.line_arc_hint").to_string() } else { crate::tools::hint(LINE) };
         app.set_tool_hint(hint);
     }
@@ -325,7 +301,7 @@ pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String
     };
     let to = end.1.as_ref().filter(on_point).map_or_else(|| json!([end.0.x, end.0.y]), |id| json!(id));
     // A failure (the end straight ahead) has said why in the status line; the chain stays as it is.
-    let made = crate::tools::draw(app, tool, json!({"start": start, "curve": curve, "end": to, "reverse": tool.chain.reverse}));
+    let made = crate::tools::draw(app, tool, json!({"start": start, "curve": curve, "end": to}));
     if let Some(id) = made.as_ref().ok().and_then(|v| v["curves"].get(0)).and_then(Value::as_str) {
         let drawn_from = tool.pts.first().cloned();
         tool.pts = vec![(end.0, Some(format!("{id}.end")))];
@@ -338,7 +314,7 @@ pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String
 /// The arc a click would make with the pointer at `hover`, for the preview.
 pub fn preview_arc(sketch: &Sketch, t: &Tool, hover: Vec2) -> Option<Sketch> {
     let start = t.pts.first()?.1.as_deref()?;
-    solidcraft_engine::cmd::tangent_arc_preview(sketch, t.chain.curve.as_deref()?, start, hover, t.chain.reverse)
+    solidcraft_engine::cmd::tangent_arc_preview(sketch, t.chain.curve.as_deref()?, start, hover)
 }
 
 /// What the cursor says the next click makes (command, icon): while drawing tangent arcs, and just

@@ -249,30 +249,79 @@ fn a_press_and_drag_on_the_last_point_draws_a_tangent_arc_and_goes_back_to_lines
     assert_eq!(tool(&h), Some("sketch.line"));
 }
 
+/// Whether the arc `arc` leaves its as-drawn start running along `dir`: the radius there is
+/// square to `dir` and the arc turns the way `dir` points, not back against it.
+fn arc_leaves_along(sk: &solidcraft_engine::sketch::Sketch, arc: &str, dir: cad_values::Vec2) -> bool {
+    let i = sk.curve_index(arc).unwrap();
+    let curve = &sk.curves[i];
+    let CurveKind::Arc { c, a, b } = curve.kind else { return false };
+    let (centre, start) = (sk.point(c).unwrap(), sk.point(if curve.reversed { b } else { a }).unwrap());
+    let r = start - centre;
+    // Counter-clockwise the arc leaves along r turned left; drawn clockwise, along r turned right.
+    let leaving = if curve.reversed { cad_values::Vec2::new(r.y, -r.x) } else { cad_values::Vec2::new(-r.y, r.x) };
+    let leaving = leaving * (1.0 / r.len());
+    leaving.dist(dir) < 1e-6
+}
+
+fn tangent_between(sk: &solidcraft_engine::sketch::Sketch, a: usize, b: usize) -> bool {
+    sk.constraints
+        .iter()
+        .any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Tangent { a: x, b: y } if (x, y) == (a, b) || (x, y) == (b, a)))
+}
+
+/// Arc after arc: each drag-arc leaves the last one's end running the way that arc ran there, so
+/// the chain stays smooth. A line along +X into (0, 0); a drag to (10, 10) is the quarter turn
+/// about (0, 10), reaching (10, 10) running +Y. From there a drag to (20, 20) leaves running +Y
+/// and bends right: the quarter turn about (20, 10), an S with the first.
 #[test]
-fn dragging_back_across_the_last_point_draws_the_opposite_tangent_arc() {
+fn arc_after_arc_each_is_tangent_to_the_one_before() {
     let mut h = chain_with_a_line(false);
-    drag_on(&mut h, [0.0, 0.0], [-10.0, 10.0]);
-    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
-    // Leaving (0, 0) back along -X: the centre is again on the normal, (0, 10), and the arc is
-    // the quarter turn up to (-10, 10), not the three quarters going on along +X.
-    let sk = sketch(&h);
-    let (centre, radius, start, end) = last_arc(&sk);
-    assert!(centre.dist(cad_values::Vec2::new(0.0, 10.0)) < 1e-6, "centre {centre:?}");
-    assert!((radius - 10.0).abs() < 1e-6, "radius {radius}");
-    assert!(start.dist(cad_values::Vec2::ZERO) < 1e-6 && end.dist(cad_values::Vec2::new(-10.0, 10.0)) < 1e-6);
-    assert!((last_arc_sweep(&sk) - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "a quarter turn, back the way the line came");
-    assert!(sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Tangent { .. })));
-    assert_eq!(tool(&h), Some("sketch.line"));
-    // The next drag decides afresh. The arc reaches (-10, 10) going +Y, so (-20, 0) lies behind
-    // it: back across the point, a quarter turn about (-20, 10).
-    drag_on(&mut h, [-10.0, 10.0], [-20.0, 0.0]);
+    drag_on(&mut h, [0.0, 0.0], [10.0, 10.0]);
+    drag_on(&mut h, [10.0, 10.0], [20.0, 20.0]);
     assert_eq!(curves(&h), 3, "{:?}", h.app.status);
     let sk = sketch(&h);
-    let (centre, radius, _, end) = last_arc(&sk);
-    assert!(centre.dist(cad_values::Vec2::new(-20.0, 10.0)) < 1e-6 && (radius - 10.0).abs() < 1e-6, "centre {centre:?} radius {radius}");
-    assert!(end.dist(cad_values::Vec2::new(-20.0, 0.0)) < 1e-6);
+    let (first, second) = (sk.curves[1].id.clone(), sk.curves[2].id.clone());
+    assert!(matches!(sk.curves[2].kind, CurveKind::Arc { .. }));
+    let (centre, radius, start, end) = last_arc(&sk);
+    assert!(centre.dist(cad_values::Vec2::new(20.0, 10.0)) < 1e-6 && (radius - 10.0).abs() < 1e-6, "centre {centre:?} radius {radius}");
+    assert!(start.dist(cad_values::Vec2::new(10.0, 10.0)) < 1e-6 && end.dist(cad_values::Vec2::new(20.0, 20.0)) < 1e-6);
     assert!((last_arc_sweep(&sk) - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    // The same direction where they meet: the first ends running +Y, the second leaves running +Y.
+    assert!(arc_leaves_along(&sk, &first, cad_values::Vec2::new(1.0, 0.0)), "the first leaves the line running +X");
+    assert!(arc_leaves_along(&sk, &second, cad_values::Vec2::new(0.0, 1.0)), "the second leaves running +Y, as the first ran there");
+    assert!(tangent_between(&sk, 1, 2), "tangent to the arc before it: {:?}", sk.constraints);
+    assert_eq!(sk.resolve_point(&format!("{first}.end")), sk.resolve_point(&format!("{second}.start")), "on the first arc's own end");
+    assert_eq!(tool(&h), Some("sketch.line"));
+}
+
+/// Line, arc, arc, line: both arcs tangent to what comes before them, a click between them a
+/// line from the arc's end. A drag toward a place behind the last segment still carries on from
+/// it, tangent, the long way round: never a cusp back against it.
+#[test]
+fn a_line_arc_arc_line_chain_stays_tangent_and_a_drag_behind_goes_the_long_way_round() {
+    let mut h = chain_with_a_line(false);
+    drag_on(&mut h, [0.0, 0.0], [10.0, 10.0]);
+    // From (10, 10), running +Y: (0, 20) is up and to the left, the quarter turn about (0, 10)
+    // continued; (20, 0) is behind and to the right.
+    drag_on(&mut h, [10.0, 10.0], [20.0, 0.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    let sk = sketch(&h);
+    let second = sk.curves[2].id.clone();
+    assert!(arc_leaves_along(&sk, &second, cad_values::Vec2::new(0.0, 1.0)), "it leaves running +Y, as the first arc ran there");
+    assert!(tangent_between(&sk, 1, 2));
+    // Leaving (10, 10) running +Y and bending right to (20, 0): centre (20, 10), radius 10, three
+    // quarters round.
+    let (centre, radius, _, end) = last_arc(&sk);
+    assert!(centre.dist(cad_values::Vec2::new(20.0, 10.0)) < 1e-6 && (radius - 10.0).abs() < 1e-6, "centre {centre:?} radius {radius}");
+    assert!(end.dist(cad_values::Vec2::new(20.0, 0.0)) < 1e-6);
+    assert!((last_arc_sweep(&sk) - 3.0 * std::f64::consts::FRAC_PI_2).abs() < 1e-6, "the long way round");
+    // A click is a line from its end.
+    click_at(&mut h, [40.0, 0.0]);
+    assert_eq!(curves(&h), 4, "{:?}", h.app.status);
+    let sk = sketch(&h);
+    assert!(matches!(sk.curves[3].kind, CurveKind::Line { .. }));
+    assert_eq!(sk.resolve_point(&format!("{second}.end")), sk.resolve_point(&format!("{}.start", sk.curves[3].id)));
+    assert!(tangent_between(&sk, 0, 1) && tangent_between(&sk, 1, 2), "{:?}", sk.constraints);
 }
 
 #[test]

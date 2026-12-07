@@ -693,10 +693,6 @@ pub struct ArcTangentParams {
     /// The curve to be tangent to. Default: the first drawn curve that ends at `start`.
     #[serde(default)]
     pub curve: Option<String>,
-    /// True: the arc leaves `start` going back the way the curve came (the opposite tangent), as
-    /// the Line tool's press and drag back across the point draws it. Default: it carries on.
-    #[serde(default)]
-    pub reverse: bool,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,

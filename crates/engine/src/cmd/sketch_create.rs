@@ -1364,25 +1364,12 @@ fn tangent_arc_centre(dir: Vec2, start: Vec2, end: Vec2) -> Option<(Vec2, bool)>
     Some((start + n * (d.len2() / den), den > 0.0))
 }
 
-/// Whether a tangent arc from point `start` on `curve` to `toward` should go back across the point
-/// (the opposite tangent, `reverse`): the arc carrying on along the curve would turn more than a
-/// half turn to get there, so `toward` lies behind the point. `None` where there is no such arc
-/// (straight ahead or back, or `start` no end of `curve`).
-pub fn tangent_arc_goes_back(sk: &Sketch, curve: &str, start: &str, toward: Vec2) -> Option<bool> {
-    match tangent_arc_preview(sk, curve, start, toward, false)?.shape(0)? {
-        Shape::Round { sweep, .. } => Some(sweep.abs() > std::f64::consts::PI),
-        Shape::Line { .. } => None,
-    }
-}
-
 /// The arc `sketch.arc.tangent` would draw from point `start` on `curve` to `end`, alone in a
-/// sketch of its own for a preview. `None` where the command would refuse. `reverse` as the
-/// command's: the arc leaves going back the way the curve came.
-pub fn tangent_arc_preview(sk: &Sketch, curve: &str, start: &str, end: Vec2, reverse: bool) -> Option<Sketch> {
+/// sketch of its own for a preview. `None` where the command would refuse.
+pub fn tangent_arc_preview(sk: &Sketch, curve: &str, start: &str, end: Vec2) -> Option<Sketch> {
     let pi = sk.resolve_point(start)?;
     let s0 = sk.point(pi)?;
-    let dir = leaving_dir(sk, sk.curve_index(curve)?, pi)?;
-    let (center, ccw) = tangent_arc_centre(if reverse { -dir } else { dir }, s0, end)?;
+    let (center, ccw) = tangent_arc_centre(leaving_dir(sk, sk.curve_index(curve)?, pi)?, s0, end)?;
     if !center.is_finite() {
         return None;
     }
@@ -1455,7 +1442,6 @@ fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
             None => tangent_start_curve(sk, &candidates).ok_or_else(|| bad(cmd, "no line or arc ends at `start`"))?,
         };
         let t = leaving_dir(sk, ci, pi).ok_or_else(|| bad(cmd, "`start` is not an end of that curve"))?;
-        let t = if p.get("reverse").and_then(Value::as_bool).unwrap_or(false) { -t } else { t };
         let s0 = st.pos();
         let (center, ccw) = tangent_arc_centre(t, s0, end).ok_or_else(|| bad(cmd, "the end is straight ahead: draw a line instead"))?;
         let a = if ccw {
