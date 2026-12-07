@@ -83,7 +83,7 @@ pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
-pub use runtime::{ErrorClass, FailureCode, Runtime};
+pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceSpan, SweepOptions, SweepOrientation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
