@@ -4057,6 +4057,57 @@ mod cad_geom_pins {
         }
     }
 
+    /// The clamped arc functions at and one ulp either side of ±1, at ±0, and at NaN and the
+    /// infinities: the old clamps and NaN behaviour exactly.
+    #[test]
+    fn clamped_arc_functions_keep_their_edges() {
+        let up = |x: f64| f64::from_bits(x.to_bits() + 1);
+        let down = |x: f64| f64::from_bits(x.to_bits() - 1);
+        let edges = [
+            1.0,
+            up(1.0),
+            down(1.0),
+            -1.0,
+            up(-1.0),
+            down(-1.0),
+            0.0,
+            -0.0,
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for x in edges {
+            assert_eq!(
+                cad_geom::vector::clamped_acos(x).canon(),
+                before6::acos(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                cad_geom::vector::clamped_asin(x).canon(),
+                before6::asin(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                crate::geom::vector3d::acos(x).canon(),
+                before6::acos(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                crate::geom::vector3d::asin(x).canon(),
+                before6::asin(x).canon(),
+                "{x}"
+            );
+        }
+        // NaN stays NaN; past ±1 the clamps answer exactly
+        assert!(cad_geom::vector::clamped_acos(f64::NAN).is_nan());
+        assert!(cad_geom::vector::clamped_asin(f64::NAN).is_nan());
+        assert_eq!(cad_geom::vector::clamped_acos(up(1.0)), 0.0);
+        assert_eq!(cad_geom::vector::clamped_acos(down(-1.0)), PI);
+        assert_eq!(cad_geom::vector::clamped_asin(up(1.0)), PI / 2.0);
+        assert_eq!(cad_geom::vector::clamped_asin(down(-1.0)), -PI / 2.0);
+    }
+
     /// cad-geom's refusal reads as the kernel interface's refusal of the same input did.
     #[test]
     fn a_refusal_reads_invalid_argument() {
