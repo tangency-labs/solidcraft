@@ -17,6 +17,7 @@ layer that needs another layer's job calls that layer; it never carries its own 
 | Kernel | `solidcore`, a facade over `solidcore-kernel` | Bodies, curves and surfaces, and every computation on them: build, evaluate, measure, intersect, fit | **build:** skin, sweep, blend, fillet, offset, booleans, trim, sew, curves and surfaces from control points and knots; **evaluate:** points, derivatives, normals, curvature, frames, normal sections, projection; **measure:** distance, angle, area, volume, mass properties, continuity across an edge (gap, normal angle, curvature difference); **intersect:** curve/surface, surface/surface, ray/body; **fit:** knot insertion and removal, degree elevation, Greville, interpolation, approximation, constrained fits (an edge row matched to a target at G0/G1/G2); **check** | anything app-specific: defaults, command shapes, UI, and a feature's own maths (below) |
 | Neutral values | `cad-values` | Plain values no kernel owns: `Vec2`, `Vec3`, `Plane`, `Seg2`, `Loop2`, `Region2` (the record re-exports them under its own paths) | points, sketch planes, profiles; serde | any maths; any kernel or record type |
 | Neutral mesh | `cad-mesh` | The display mesh a kernel hands its applications: `Mesh` (positions, normals, triangles and their faces, edge polylines and their display flags) and `MeshBufferLimits`, and the display plan a GPU evaluates as data a viewport reads: `FacePlan`, `PoleNode`, `PoleRule` and the `DisplayPlan` trait with its borrowed `PlanSurface`/`PlanCurve` views (tess re-exports the types under its own paths and implements the trait for its `TessPlan`) | the mesh and plan to draw; serde | any maths; any kernel or record type |
+| Neutral refusals | `cad-refusals` | Typed refusals applications name without a kernel, with their words: `DatumRefusal` (a datum construction's) and `DomeRefusal` (a dome's); ops and the kernel re-export them under their own paths | the refusal and its words | any maths; any kernel or record type; mapping a kernel's failures onto them (the kernel's and ops' job) |
 | Failure | `solidcore-failure` | The plain data of a failure, shared by the kernel, ops and the applications' kernel interface | `ErrorKind` (the stable kinds, with the registry of their codes), `Response` | any maths; any kernel or record type |
 | Record | `solidcore-record` | Geometry as data | `Brep`, `Surface`, `Curve`; serde; structural validation (counts, indices, finite numbers); the neutral STEP model and its parser | any maths |
 | Convert | `solidcore-convert` | The one record ↔ kernel conversion, used by ops and tess | record `Surface`, `Curve`, `Curve2`, `Frame`, `Plane`, `Vec3` to the kernel's values and back, field by field | any maths |
@@ -77,15 +78,16 @@ Allowed edges between workspace crates (`layers.toml`, checked by `cargo xtask l
 ```
 cad-values         -> (none: serde only)
 cad-mesh           -> cad-values (serde, no geometry crate)
+cad-refusals       -> (none; thiserror only)
 solidcore-failure  -> (none)
 solidcore-record   -> cad-values (no geometry crate)
 solidcore          -> the kernel's own crates (re-exports only, no code)
 solidcore-offset   -> solidcore-blend, solidcore-sweep, solidcore-kernel
 solidcore-blend    -> solidcore-sweep, solidcore-kernel
 solidcore-sweep    -> solidcore-kernel
-solidcore-kernel   -> solidcore-failure
+solidcore-kernel   -> solidcore-failure, cad-refusals
 solidcore-convert  -> solidcore, solidcore-record
-solidcore-ops      -> solidcore, solidcore-record, solidcore-convert
+solidcore-ops      -> solidcore, solidcore-record, solidcore-convert, cad-refusals
 solidcore-tess     -> solidcore, solidcore-record, solidcore-convert, cad-mesh
 apps               -> solidcore-ops, solidcore-record, solidcore-tess
 feature crates     -> cad-values only; a kernel through the application's kernel interface
@@ -97,6 +99,7 @@ feature crates     -> cad-values only; a kernel through the application's kernel
 
 - **`cad-values` belongs to no kernel.** It lives in this tree so the mirror builds on its own, but it depends on nothing here, and an application may name it without naming solidcore: an app that reaches its kernel through an interface takes its points, planes and profiles from it.
 - **`cad-mesh` belongs to no kernel either.** It depends only on `cad-values` (and serde), and tess re-exports its `Mesh`, so the mesh tess builds and the mesh an app draws are one type: an app that reaches its kernel through an interface takes the mesh shape from it, with no copy. The same holds for the display plan: an app reads tess's `TessPlan` through `cad_mesh::DisplayPlan`, its surfaces borrowed, with no copy.
+- **`cad-refusals` belongs to no kernel either.** It holds the typed refusals an application reads by their variants (a datum construction's, a dome's) with their words, and depends on nothing in this tree; ops and the kernel re-export them, and map the kernel's own failures onto them, so a refusal is defined once and an application's kernel interface names it without naming solidcore.
 - **Apps never depend on `solidcore` directly.** A modelling call goes through `solidcore-ops`. A number an app needs (a distance, an area, a nearest face) is an ops call.
 - **The kernel depends on no other layer.** Record ↔ kernel conversion is `solidcore-convert`'s job, so the kernel never sees the record.
 - **Tess calls the kernel's evaluator.** Its own fast evaluator is allowed only if it is private, display-only, and never reachable from ops or the apps. A display mesh never decides anything a model depends on.
@@ -108,7 +111,7 @@ feature crates     -> cad-values only; a kernel through the application's kernel
 | The dependency edges in §3; consumers name only `solidcore`, never a crate behind it | `cargo xtask layers`, from `cargo metadata` and `layers.toml` |
 | No new upward reference between the kernel's modules that are not cut into crates yet | `cargo xtask layers`: `scripts/ci/layer-violations.tsv` only shrinks |
 | `solidcore` holds only re-exports | `cargo xtask layers` |
-| The neutral values and mesh, the record, the conversion and ops compute no geometric quantity | clippy `disallowed-methods` in `cad-values`, `cad-mesh`, `solidcore-record`, `solidcore-convert` and `solidcore-ops`: `f64::{sqrt, cbrt, hypot, sin, cos, tan, asin, acos, atan, atan2, powi, powf, exp, ln, mul_add}`, and the kernel's vector and matrix methods (`dot`, `cross`, `normalize`, `length`, `transform`, …). None of them depends on a maths crate. Comparing a returned number with a tolerance, and scaling it for display, stay allowed |
+| The neutral values, mesh and refusals, the record, the conversion and ops compute no geometric quantity | clippy `disallowed-methods` in `cad-values`, `cad-mesh`, `cad-refusals`, `solidcore-record`, `solidcore-convert` and `solidcore-ops`: `f64::{sqrt, cbrt, hypot, sin, cos, tan, asin, acos, atan, atan2, powi, powf, exp, ln, mul_add}`, and the kernel's vector and matrix methods (`dot`, `cross`, `normalize`, `length`, `transform`, …). None of them depends on a maths crate. Comparing a returned number with a tolerance, and scaling it for display, stay allowed |
 | Apps compute nothing on a body's curves or surfaces | `cargo xtask app-geometry` in each app: a shrink-only allowlist of the remaining sites (as SolidCraft's `xtask/mesh-decisions.txt`). The list never grows; each refactor PR deletes its lines |
 | Display meshes decide nothing | SolidCraft's existing `cargo xtask mesh-decisions`, kept until the apps compute no geometry at all |
 | One implementation per job | `docs/jobs.toml`: each job names its one crate and module. `cargo xtask jobs` fails when a job's public entry point is defined anywhere else |
