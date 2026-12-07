@@ -2187,6 +2187,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         let station_cap = pnts.len().saturating_mul(SKIN_STATION_FACTOR);
         let (deviations, curve_types) = (out.deviations.len(), out.curve_types.len());
         let mut round = 0;
+        // (#27335) whether an earlier round measured every span's section
+        let mut measured_all = false;
         // (#15482) each span's middle section, kept across the rounds
         let mut mid_sections = MidSections::new();
         let built = loop {
@@ -2241,9 +2243,18 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 };
                 SolidError::blend(OP_FLUSH, failure)
             };
-            if round == SKIN_ROUNDS || measured.saturating_add(splits.len()) > station_cap {
+            // (#27335) a round that loses sections an earlier round measured is refused at
+            // once: more stations only crowd the spans where no section is found, and each
+            // further round costs a full build of the skin (seconds on a variable round run
+            // past its edge's end into a corner round)
+            let lost_sections = measured_all && !worst.is_finite();
+            if round == SKIN_ROUNDS
+                || lost_sections
+                || measured.saturating_add(splits.len()) > station_cap
+            {
                 return Err(past_cap());
             }
+            measured_all |= worst.is_finite();
             let Some((more, more_knots)) =
                 self.add_skin_stations(solver, k, pnts, knots, splits, station_cap)?
             else {
