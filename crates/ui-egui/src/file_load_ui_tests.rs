@@ -482,6 +482,31 @@ fn a_file_load_is_checked_at_the_requests_own_level() {
 /// (Unix: the crafted link names a file beside the design, so nothing leaves this computer.)
 #[cfg(unix)]
 #[test]
+fn scoped_update_links_asks_only_for_its_components_host() {
+    use crate::network_prompt::{Answer, NetworkPrompt, Then, answer};
+    let mut h = crate::scenario::Harness::new();
+    let mut ids = Vec::new();
+    for host in ["selected.example", "other.example"] {
+        let id = h.app.run("component.create", json!({"name": host})).unwrap()["component"].as_u64().unwrap();
+        h.app
+            .session
+            .doc_mut()
+            .links
+            .insert(id, solidcraft_engine::doc::DesignLink { path: format!(r"\\{host}\share\part.solidcraft"), ..Default::default() });
+        ids.push(id);
+    }
+    crate::network_prompt::update_links_for(&mut h.app, Some(vec![ids[0]]));
+    assert_eq!(h.app.network_prompt, Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![ids[0]])) }));
+    assert!(h.app.file_load.idle());
+    answer(&mut h.app, Answer::Once);
+    let request = h.app.file_load.current_request().expect("scoped worker after consent");
+    assert_eq!(request.kind, crate::file_load::Kind::UpdateLinks);
+    assert_eq!(request.options.get("components"), Some(&json!([ids[0]])));
+    assert_eq!(request.allow_hosts, vec!["selected.example"]);
+    h.app.file_load.cancel();
+}
+
+#[test]
 fn update_links_and_open_linked_design_ask_before_a_network_location() {
     use crate::network_prompt::{Answer, NetworkPrompt, Then, answer};
     let dir = scratch("network");
@@ -517,7 +542,7 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     // Update Links asks, naming the server, and Cancel reads nothing.
     let assembly = h.app.session.doc.clone();
     h.app.start("component.update_links");
-    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks });
+    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None) });
     assert_eq!(h.app.network_prompt, asked);
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     h.frames(2);

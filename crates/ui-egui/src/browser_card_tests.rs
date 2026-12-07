@@ -2573,6 +2573,34 @@ fn link_answer(h: &mut Harness) {
 }
 
 #[test]
+fn browser_context_menu_update_links_uses_scoped_worker() {
+    let mut h = Harness::new();
+    let part = h.dir.join("worker-part.solidcraft");
+    let mut source = solidcraft_engine::Session::default();
+    source.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    let component = h.app.run("component.insert_design", json!({"path": part})).unwrap()["component"].as_u64().unwrap();
+    link_answer(&mut h);
+    source.execute("component.create", &json!({"name": "Changed part"})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    h.app.synthetic.push(egui::Event::WindowFocused(true));
+    link_answer(&mut h);
+    fn update(items: &[crate::ui_kit::Item]) -> Option<&crate::ui_kit::Item> {
+        items.iter().find_map(|item| if item.label == "Update Links" { Some(item) } else { update(&item.children) })
+    }
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id: component });
+    let item = update(&items).expect("changed link offers Update Links");
+    let before = h.app.session.doc.clone();
+    crate::context_menu::run_item(&mut h.app, item, egui::Pos2::ZERO);
+    assert!(h.app.file_load.busy(), "the row must start a worker");
+    let request = h.app.file_load.current_request().expect("Update Links request");
+    assert_eq!(request.kind, crate::file_load::Kind::UpdateLinks);
+    assert_eq!(request.options.get("components"), Some(&json!([component])));
+    assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc), "no synchronous update");
+    h.app.file_load.cancel();
+}
+
+#[test]
 fn browser_link_update_from_changed_row() {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -2600,6 +2628,12 @@ fn browser_link_update_from_changed_row() {
     assert!(item.enabled);
     let reply = h.call("ui.menuPick", json!({"item":"Update Links"}));
     assert_eq!(reply["ok"], true, "{reply}");
+    let began = std::time::Instant::now();
+    while !h.app.file_load.idle() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(120), "Update Links went on");
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     link_answer(&mut h);
     assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Linked);
     assert!(update(&crate::context_menu::items(&h.app, &target)).is_none_or(|item| !item.enabled));
