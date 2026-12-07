@@ -28,13 +28,16 @@ mod wide_vertices;
 
 pub use assert_valid::{
     assert_valid, assert_valid_scoped, check_brep, check_brep_full, check_brep_local,
-    check_brep_scoped, check_brep_with_keys, check_brep_with_keys_scoped, curve_assert_valid,
-    validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass, ToleranceGaps,
-    ValidityScope,
+    check_brep_scoped, check_brep_unskipped, check_brep_with_keys, check_brep_with_keys_scoped,
+    curve_assert_valid, validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass,
+    ToleranceGaps, ValidityScope,
 };
-pub(crate) use assert_valid::{edge_ends, edges_read_in_radial_order};
+pub(crate) use assert_valid::{edge_ends, edges_read_in_radial_order, face_passes_test34};
 pub use pointers::validate_geometry;
-pub(crate) use pointers::{curve_clears, GROWTH_PAST_RATIO};
+pub(crate) use pointers::{
+    curve_clears, edge_tube_reaches_trimmed_cached, vertex_ball_reaches_cached, ClearanceCache,
+    GROWTH_PAST_RATIO,
+};
 pub use pointers::{
     edge_tube_reaches, edge_tube_reaches_trimmed, validate_pointers, vertex_ball_reaches,
     PointerCheck,

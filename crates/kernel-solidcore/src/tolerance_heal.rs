@@ -243,10 +243,6 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the healed body: {e}"))),
     })?;
-    if let Some(why) = worse(before, check.as_ref()) {
-        log::debug!(target: "repair", "tolerance heal not kept: {why}");
-        return Ok(None);
-    }
     // The deciding check above is solidcore-ops' of the body it converted. SMLib's own check of
     // the body as it is must be bettered as well: a heal is kept only when both say so. A
     // caller that already checked the body gave that check (`own`); else it is run now.
@@ -263,7 +259,9 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
                 checked.as_ref()
             }
         };
-        if let Some(why) = own.map_or(Some("SMLib's check passes the body".to_string()), |own| worse_than(own, check.as_ref())) {
+        if let Some(why) = own.map_or(Ok(Some("SMLib's check passes the body".to_string())), |own| {
+            worse_than_with_ops(ops, before, report.after.as_ref(), own, check.as_ref())
+        })? {
             log::debug!(target: "repair", "tolerance heal not kept: {why}");
             return Ok(None);
         }
@@ -552,20 +550,6 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the repaired body: {e}"))),
     })?;
     let check = raw_check.clone().and_then(|c| without_exempt(c, exempt));
-    if let Some(why) = worse(before, check.as_ref()) {
-        if report.refused.is_empty() {
-            log::debug!(target: "repair", "bad-gap repair not kept: {why}");
-            report.refused.push(why);
-        } else {
-            log::debug!(
-                target: "repair",
-                "bad-gap repair not kept: {why} ({} refused: {:?})",
-                report.refused.len(),
-                report.refused,
-            );
-        }
-        return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
-    }
     let checked;
     let raw_own = if check.is_some() || before.failures == 0 {
         match own {
@@ -589,7 +573,9 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
     if check.is_some()
-        && let Some(why) = own.map_or(Some("SMLib's check passes the body".to_string()), |own| worse_than(own, check.as_ref()))
+        && let Some(why) = own.map_or(Ok(Some("SMLib's check passes the body".to_string())), |own| {
+            worse_than_with_ops(ops, before, report.after.as_ref(), own, check.as_ref())
+        })?
     {
         if report.refused.is_empty() {
             log::debug!(target: "repair", "bad-gap repair not kept: {why}");
@@ -759,20 +745,116 @@ fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
-/// Why the check of the body kept (`after`, `None` when it passes) is not better than the
-/// check that decided the heal (`before`), or `None` when it is: it fails fewer tests, and no
-/// kind of test (its owner's class and number, `SmEdge::Test #7`) more often.
-fn worse(before: &solidcore_ops::check::CheckReport, after: Option<&CheckFailure>) -> Option<String> {
+fn has_skipped_assert_valid(report: &solidcore_ops::check::CheckReport) -> bool {
+    report.text.lines().any(|l| l.starts_with("AssertValid skipped"))
+}
+
+fn ops_classes(report: &solidcore_ops::check::CheckReport) -> BTreeMap<String, usize> {
     let mut was: BTreeMap<String, usize> = BTreeMap::new();
-    for line in before.text.lines() {
+    for line in report.text.lines() {
         if let Some(k) = kind(line) {
             *was.entry(k).or_insert(0) += 1;
         }
     }
+    was
+}
+
+fn unskipped_if_needed(
+    ops: &solidcore_ops::Body,
+    before: &solidcore_ops::check::CheckReport,
+    after_ops: Option<&solidcore_ops::check::CheckReport>,
+    after: Option<&CheckFailure>,
+) -> Result<Option<solidcore_ops::check::CheckReport>> {
+    if after.is_none() || !has_skipped_assert_valid(before) || after_ops.is_some_and(has_skipped_assert_valid) {
+        return Ok(None);
+    }
+    let run = || ops.check_unskipped(solidcore_ops::check::CheckLevel::All);
+    let report = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, run),
+        None => run(),
+    };
+    report.map(Some).map_err(|e| match e {
+        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("check unskipped: {m}")),
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
+    })
+}
+
+fn is_pointer_gap_class(class: &str) -> bool {
+    matches!(
+        class,
+        "SmBrep::Test #0" | "SmBrep::Test #1" | "SmBrep::Test #2" | "SmBrep::Test #3" | "SmBrep::Test #4" | "SmBrep::Test #61" | "SmEdge::Test #13"
+    )
+}
+
+fn promote_unskipped_assert_valid(
+    was: &mut BTreeMap<String, usize>,
+    failures: &mut usize,
+    before: &solidcore_ops::check::CheckReport,
+    unskipped: &solidcore_ops::check::CheckReport,
+    take_sum: bool,
+) {
+    let skipped_classes = ops_classes(before);
+    for (k, n) in ops_classes(unskipped) {
+        if is_pointer_gap_class(&k) {
+            continue;
+        }
+        let extra = n.saturating_sub(skipped_classes.get(&k).copied().unwrap_or(0));
+        if extra > 0 {
+            let entry = was.entry(k).or_insert(0);
+            *entry = if take_sum { (*entry).saturating_add(extra) } else { (*entry).max(extra) };
+            *failures = failures.saturating_add(extra);
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn worse_with_ops(
+    ops: &solidcore_ops::Body,
+    before: &solidcore_ops::check::CheckReport,
+    after_ops: Option<&solidcore_ops::check::CheckReport>,
+    after: Option<&CheckFailure>,
+) -> Result<Option<String>> {
+    let mut was = ops_classes(before);
+    let mut failures = before.failures;
+    if let Some(unskipped) = unskipped_if_needed(ops, before, after_ops, after)? {
+        promote_unskipped_assert_valid(&mut was, &mut failures, before, &unskipped, true);
+    }
+    Ok(worse_by_kind(&was, failures, after))
+}
+
+fn worse_than_with_ops(
+    ops: &solidcore_ops::Body,
+    before: &solidcore_ops::check::CheckReport,
+    after_ops: Option<&solidcore_ops::check::CheckReport>,
+    own: &CheckFailure,
+    after: Option<&CheckFailure>,
+) -> Result<Option<String>> {
+    let mut was: BTreeMap<String, usize> = BTreeMap::new();
+    for t in &own.tests {
+        if let Some(k) = kind(&t.name) {
+            *was.entry(k).or_insert(0) += t.times;
+        }
+    }
+    let mut before_failures = own.failures;
+    if let Some(unskipped) = unskipped_if_needed(ops, before, after_ops, after)? {
+        promote_unskipped_assert_valid(&mut was, &mut before_failures, before, &unskipped, false);
+    }
+    Ok(worse_by_kind(&was, before_failures, after))
+}
+
+/// Why the check of the body kept (`after`, `None` when it passes) is not better than the
+/// check that decided the heal (`before`), or `None` when it is: it fails fewer tests, and no
+/// kind of test (its owner's class and number, `SmEdge::Test #7`) more often.
+#[cfg_attr(not(test), allow(dead_code))]
+fn worse(before: &solidcore_ops::check::CheckReport, after: Option<&CheckFailure>) -> Option<String> {
+    let was = ops_classes(before);
     worse_by_kind(&was, before.failures, after)
 }
 
 /// [`worse`], against SMLib's own check of the body (`before`).
+#[cfg_attr(not(test), allow(dead_code))]
 fn worse_than(before: &CheckFailure, after: Option<&CheckFailure>) -> Option<String> {
     let mut was: BTreeMap<String, usize> = BTreeMap::new();
     for t in &before.tests {
@@ -910,6 +992,58 @@ mod tests {
         assert!(s.contains("3 UV trims rebuilt"), "{s}");
         assert!(s.contains("no tolerance raised"), "{s}");
         assert!(s.contains("fails 0 tests, was 4"), "{s}");
+    }
+
+    #[test]
+    fn worse_with_ops_compares_unskipped_before_when_assert_valid_was_skipped() {
+        let good = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut rec = good.record().clone();
+        rec.vertices[0].point[2] += 3.0e-4;
+        if let solidcore_record::brep::Loop::Edges { edges } = &mut rec.faces[0].loops[0] {
+            match &mut edges[0].pcurve {
+                solidcore_record::brep::Curve2::Spline { points, .. } => points[0][0] += 3.0e-4,
+                solidcore_record::brep::Curve2::RationalSpline { homogeneous, .. } => {
+                    homogeneous[0][0] += 3.0e-4 * homogeneous[0][2];
+                }
+            }
+        }
+        let bad = Body::from_record(rec).unwrap();
+        let ops_pair = bad.ops_body().unwrap();
+        let ops = &ops_pair.0;
+        let before = ops.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(has_skipped_assert_valid(&before), "{}", before.text);
+        let unskipped = ops.check_unskipped(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(unskipped.failures > before.failures, "before={} unskipped={}", before.failures, unskipped.failures);
+        assert!(unskipped.text.contains("SmTrimmingTools::Test #0"), "{}", unskipped.text);
+
+        // An AssertValid defect already present in unskipped `before` (and fewer total failures)
+        // is accepted rather than falsely treated as a new regression.
+        let exposed = failed(&[("SmTrimmingTools::Test #0 Edge/Edge Gap", 1)]);
+        assert_eq!(worse_with_ops(ops, &before, None, Some(&exposed)).unwrap(), None);
+
+        // A genuinely new defect kind absent from unskipped `before` is still rejected.
+        let novel = failed(&[("SmLoop::Test #2 Bad Loop Orient", 1)]);
+        assert!(worse_with_ops(ops, &before, None, Some(&novel)).unwrap().is_some_and(|w| w.contains("SmLoop::Test #2")));
+    }
+
+    #[test]
+    fn worse_than_with_ops_allows_unchanged_preexisting_defect_counted_higher_by_smlib() {
+        let good = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let ops_pair = good.ops_body().unwrap();
+        let ops = &ops_pair.0;
+        let ops_before = solidcore_ops::check::CheckReport {
+            failures: 3,
+            text: "SmBrep::Test #0 Bad Gap: Edge/Vertex gap [owner SmEdgeuse]\n\
+                   SmBrep::Test #0 Bad Gap: Edge/Vertex gap [owner SmEdgeuse]\n\
+                   SmFace::Test #29 Face crosses Seam [owner SmFace]\n"
+                .into(),
+        };
+        let smlib_before = failed(&[("SmBrep::Test #0 Bad Gap", 2), ("SmFace::Test #29 Face crosses Seam", 2)]);
+        let smlib_after = failed(&[("SmFace::Test #29 Face crosses Seam", 2)]);
+        // Cross-checking against ops_before flags #29 (2 > 1), whereas comparing SMLib after vs SMLib
+        // before accepts the improvement (4 -> 2, #29 unchanged at 2).
+        assert!(worse_with_ops(ops, &ops_before, None, Some(&smlib_after)).unwrap().is_some());
+        assert_eq!(worse_than_with_ops(ops, &ops_before, None, &smlib_before, Some(&smlib_after)).unwrap(), None);
     }
 
     #[test]

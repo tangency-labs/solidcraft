@@ -258,16 +258,59 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     };
     let body_step0b: &Body = &body;
 
+    // 0b-post: when bad-gap repair cleared pointer failures on a body whose SMLib check still
+    // fails (for example a pre-existing `SmFace::Test #34` hairpin hidden until `AssertValid`
+    // could run), give the tolerance-scale healer one pass on the pointer-clean body.
+    let post_gap_healed = if opts.heal_first
+        && body_step0b.smlib().is_ok()
+        && let Some(gap_check) = report.gap_repaired.as_ref().and_then(|g| g.check.as_ref())
+    {
+        match crate::tolerance_heal::heal_given_check(body_step0b, Some(gap_check)) {
+            Ok(healed) => healed,
+            Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+            Err(KernelError::Internal(e)) => {
+                log::warn!(target: "repair", "the post-gap tolerance heal failed: kernel internal error: {e}");
+                if report.heal_failed.is_none() {
+                    report.heal_failed = Some(format!("kernel internal error: {e}"));
+                }
+                None
+            }
+            Err(e) => {
+                log::debug!(target: "repair", "the post-gap tolerance heal could not run: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let ran_post_gap_heal = post_gap_healed.is_some();
+    let body = match post_gap_healed {
+        Some((healed, heal)) => {
+            report.healed = Some(heal);
+            std::borrow::Cow::Owned(healed)
+        }
+        None => std::borrow::Cow::Borrowed(body_step0b),
+    };
+    let body_step0b_post: &Body = &body;
+
     // 0c. A part SMLib takes whose check still fails: heal B-spline curve cusps (#13 and #14)
     // without raising any edge, vertex, or face tolerance.
-    let still_failing = match (&report.gap_repaired, &report.healed) {
-        (Some(g), _) => g.check.is_some(),
-        (None, Some(h)) => h.check.is_some(),
-        (None, None) => true,
+    let own_check = if ran_post_gap_heal {
+        report.healed.as_ref().and_then(|h| h.check.as_ref())
+    } else {
+        report.gap_repaired.as_ref().and_then(|g| g.check.as_ref()).or_else(|| report.healed.as_ref().and_then(|h| h.check.as_ref()))
     };
-    let cusp_healed = if opts.heal_first && body_step0b.smlib().is_ok() && still_failing {
-        let own = report.gap_repaired.as_ref().and_then(|g| g.check.as_ref()).or_else(|| report.healed.as_ref().and_then(|h| h.check.as_ref()));
-        match crate::tolerance_heal::heal_curve_cusps_given_check(body_step0b, own) {
+    let still_failing = if ran_post_gap_heal {
+        report.healed.as_ref().is_some_and(|h| h.check.is_some())
+    } else {
+        match (&report.gap_repaired, &report.healed) {
+            (Some(g), _) => g.check.is_some(),
+            (None, Some(h)) => h.check.is_some(),
+            (None, None) => true,
+        }
+    };
+    let cusp_healed = if opts.heal_first && body_step0b_post.smlib().is_ok() && still_failing {
+        match crate::tolerance_heal::heal_curve_cusps_given_check(body_step0b_post, own_check) {
             Ok(healed) => healed,
             Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
             Err(KernelError::Internal(e)) => {
@@ -290,7 +333,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             report.cusp_healed = Some(cusp_report);
             std::borrow::Cow::Owned(repaired)
         }
-        None => std::borrow::Cow::Borrowed(body_step0b),
+        None => std::borrow::Cow::Borrowed(body_step0b_post),
     };
     let body_step0c: &Body = &body;
 
@@ -391,6 +434,28 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         let (patched, post_gap) = patch_holes(current, &mut report.holes, opts.gap)?;
         current = patched;
         merge_gap_report(&mut report.gap_repaired, post_gap);
+    }
+    if (!pairs.is_empty() || report.holes.iter().any(|h| h.patched))
+        && current.smlib().is_ok()
+        && let Some(post_check) = crate::validation::failing_check(&current)?
+    {
+        match crate::tolerance_heal::repair_bad_gaps(&current, opts.gap, Some(&post_check)) {
+            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, post_gap, _)) => {
+                current = *repaired;
+                merge_gap_report(&mut report.gap_repaired, Some(post_gap));
+            }
+            Ok(crate::tolerance_heal::GapRepairOutcome::Unchanged { .. }) => {}
+            Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+            Err(KernelError::Internal(e)) => {
+                log::warn!(target: "repair", "the post-stitch bad-gap repair failed: kernel internal error: {e}");
+                if report.heal_failed.is_none() {
+                    report.heal_failed = Some(format!("kernel internal error: {e}"));
+                }
+            }
+            Err(e) => {
+                log::debug!(target: "repair", "the post-stitch bad-gap repair could not run: {e}");
+            }
+        }
     }
     if !report.changed() {
         let holes = hole_descriptions(&report.holes, opts.patch_holes);
@@ -953,6 +1018,8 @@ fn merge_gap_report(slot: &mut Option<crate::GapRepair>, next: Option<crate::Gap
             prev.moved_vertices += next.moved_vertices;
             prev.grown_edges += next.grown_edges;
             prev.grown_vertices += next.grown_vertices;
+            prev.snapped_edges += next.snapped_edges;
+            prev.rebuilt_trims += next.rebuilt_trims;
             prev.largest_gap = prev.largest_gap.max(next.largest_gap);
             prev.largest_tolerance = prev.largest_tolerance.max(next.largest_tolerance);
             prev.failed[1] = next.failed[1];
@@ -2164,5 +2231,51 @@ mod tests {
         assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "check passes after repair");
         let vol = measure(&repaired).unwrap().volume;
         assert!((vol - want_vol).abs() <= 1e-4 * want_vol, "{vol} vs {want_vol}");
+    }
+
+    #[test]
+    fn repairs_open_part_with_bad_gap_and_merges_post_stitch_gap_report() {
+        let faces = box_faces();
+        let open = open_box(&faces);
+        // Lid 5e-4 mm above walls so stitch is required to close the shell without exceeding
+        // ratio bounds, combined with a 3e-4 mm displaced bottom vertex on the assembled open part.
+        let lid = transform(&faces[1], Vec3::new(0.0, 0.0, 5.0e-4), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap();
+        let combined = stitch(&[&open, &lid], 1e-6).unwrap();
+        let mut rec = combined.record().clone();
+        let v_bot = rec.vertices.iter().position(|v| v.point[2] < 1.0 && v.point[0] < 1.0 && v.point[1] < 1.0).unwrap();
+        rec.vertices[v_bot].point[2] -= 3.0e-4;
+        let part = Body::from_record(rec).unwrap();
+
+        let (fixed, report) = repair(&part, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        assert!(report.closed && report.modelling, "{report:?}");
+        assert_eq!(report.sewn.len(), 4, "{report:?}");
+        let gap_rep = report.gap_repaired.clone().expect("bad-gap repair should populate gap_repaired");
+        assert!(gap_rep.moved_vertices >= 1, "{gap_rep:?}");
+        let post_chk = crate::validation::failing_check(&fixed).unwrap();
+        assert!(post_chk.is_none(), "expected 0 check failures after repair, got {post_chk:?}");
+        let vol = measure(&fixed).unwrap().volume;
+        assert!((6000.0..=6020.0).contains(&vol), "{vol}");
+
+        // Post-stitch gap report merges additively onto pre-stitch counts while keeping post-stitch check.
+        let mut merged = Some(gap_rep.clone());
+        let post = crate::GapRepair {
+            moved_vertices: 2,
+            grown_edges: 1,
+            grown_vertices: 3,
+            snapped_edges: 1,
+            rebuilt_trims: 2,
+            largest_gap: 0.1,
+            largest_tolerance: 0.2,
+            failed: [4, 0],
+            check: None,
+        };
+        merge_gap_report(&mut merged, Some(post));
+        let merged = merged.unwrap();
+        assert_eq!(merged.moved_vertices, gap_rep.moved_vertices + 2);
+        assert_eq!(merged.grown_edges, gap_rep.grown_edges + 1);
+        assert_eq!(merged.grown_vertices, gap_rep.grown_vertices + 3);
+        assert_eq!(merged.snapped_edges, gap_rep.snapped_edges + 1);
+        assert_eq!(merged.rebuilt_trims, gap_rep.rebuilt_trims + 2);
+        assert_eq!(merged.failed[1], 0);
     }
 }

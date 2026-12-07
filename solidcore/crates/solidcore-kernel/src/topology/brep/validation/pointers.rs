@@ -1520,6 +1520,106 @@ pub(crate) fn curve_clears(
     Ok(true)
 }
 
+/// Reusable bounding-box cache for repeated vertex-ball and edge-tube clearance probes.
+#[derive(Default)]
+pub(crate) struct ClearanceCache {
+    face_loose: BTreeMap<FaceId, Option<Extent3d>>,
+    face_surf: BTreeMap<FaceId, Option<Extent3d>>,
+    edge_raw: BTreeMap<EdgeId, Option<Extent3d>>,
+}
+
+impl ClearanceCache {
+    /// Invalidates cached loose face boxes incident to vertex `v` after `v` moves or grows.
+    pub(crate) fn invalidate_vertex(&mut self, b: &Brep, v: VertexId) -> Result<()> {
+        for e in crate::topology::vertex::edges(b, v, None)? {
+            for &eu in &b.edge(e)?.edgeuses {
+                if let Some(f) = eu1::face(b, eu)? {
+                    self.face_loose.remove(&f);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Invalidates cached loose face boxes incident to edge `e` (and its endpoints) after `e`
+    /// grows or changes.
+    pub(crate) fn invalidate_edge(&mut self, b: &Brep, e: EdgeId) -> Result<()> {
+        for &eu in &b.edge(e)?.edgeuses {
+            if let Some(f) = eu1::face(b, eu)? {
+                self.face_loose.remove(&f);
+            }
+        }
+        let (sv, ev) = edge::start_end_vertices(b, e)?;
+        for v in [sv, ev].into_iter().flatten() {
+            self.invalidate_vertex(b, v)?;
+        }
+        Ok(())
+    }
+}
+
+fn cached_edge_raw_box(
+    k: &Kernel,
+    cache: Option<&mut ClearanceCache>,
+    e: EdgeId,
+    curve: &Curve,
+    interval: &Extent1d,
+) -> Result<Option<Extent3d>> {
+    if let Some(&cached) = cache.as_ref().and_then(|c| c.edge_raw.get(&e)) {
+        return Ok(cached);
+    }
+    let found = exclusion_probe(curve.certified_bounding_box(k, interval))?
+        .flatten()
+        .filter(Extent3d::is_defined);
+    if let Some(c) = cache {
+        c.edge_raw.insert(e, found);
+    }
+    Ok(found)
+}
+
+fn cached_face_loose_box(
+    k: &Kernel,
+    b: &mut Brep,
+    cache: Option<&mut ClearanceCache>,
+    f: FaceId,
+) -> Result<Option<Extent3d>> {
+    if let Some(&cached) = cache.as_ref().and_then(|c| c.face_loose.get(&f)) {
+        return Ok(cached);
+    }
+    let found = exclusion_probe(crate::query::face::p1::calculate_bounding_box(
+        k, &mut *b, f, false,
+    ))?
+    .filter(Extent3d::is_defined);
+    if let Some(c) = cache {
+        c.face_loose.insert(f, found);
+    }
+    Ok(found)
+}
+
+fn cached_face_surf_box(
+    k: &Kernel,
+    cache: Option<&mut ClearanceCache>,
+    f: FaceId,
+    surface: &Surface,
+    domain: &Extent2d,
+    zone: f64,
+) -> Result<Option<Extent3d>> {
+    if let Some(&cached) = cache.as_ref().and_then(|c| c.face_surf.get(&f)) {
+        return Ok(cached);
+    }
+    let found =
+        exclusion_probe(surface.calculate_bounding_box(k, domain, [true, false, false], true))?
+            .and_then(|boxes| boxes.normal_box)
+            .filter(Extent3d::is_defined)
+            .map(|mut whole| {
+                whole.expand_absolute(zone);
+                whole
+            });
+    if let Some(c) = cache {
+        c.face_surf.insert(f, found);
+    }
+    Ok(found)
+}
+
 /// Whether the ball of vertex `v` (its stored tolerance) may reach topology the vertex does not
 /// bound: the clearance half of Test #82 ([`check_vertex_clearance`]) run for this one vertex,
 /// whatever its tolerance. A proof by boxes decides it; a query that cannot be proven counts as
@@ -1529,17 +1629,27 @@ pub(crate) fn curve_clears(
 ///
 /// Those of the geometric queries that are not findings (cancelled, unported) and a missing entity.
 pub fn vertex_ball_reaches(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    vertex_ball_reaches_cached(k, b, v, None)
+}
+
+/// [`vertex_ball_reaches`] reusing `cache` across repeated bad-gap probes.
+pub(crate) fn vertex_ball_reaches_cached(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    cache: Option<&mut ClearanceCache>,
+) -> Result<bool> {
     let mut r = Reports {
         array: None,
         failed: false,
     };
-    check_vertex_clearance(k, b, &mut r, &[v])?;
+    check_vertex_clearance_with_cache(k, b, &mut r, &[v], cache)?;
     Ok(r.failed)
 }
 
 /// How many pairs of boxes a tube clearance proof may ask for, per entity, before it gives up
 /// (and the tube counts as reaching).
-const TUBE_PAIRS: usize = 2048;
+const TUBE_PAIRS: usize = 4096;
 
 /// A piece of an entity that a box can bound: a surface cell or a curve interval.
 #[derive(Clone, Copy)]
@@ -1676,6 +1786,7 @@ fn tube_clears_with(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
+    tube_whole: Option<Extent3d>,
     obstacle: &Obstacle<'_>,
     radius: f64,
     trimmed: bool,
@@ -1685,10 +1796,10 @@ fn tube_clears_with(
         interval: *interval,
         zone: 0.0,
     };
+    let Some(box_a0) = tube_whole else {
+        return Ok(false);
+    };
     if trimmed {
-        let Some((tube_whole, _)) = tube.cell_box(k, &tube.root(), true)? else {
-            return Ok(false);
-        };
         if let Obstacle::Face {
             surface,
             domain,
@@ -1705,26 +1816,30 @@ fn tube_clears_with(
             .filter(Extent3d::is_defined)
             {
                 whole.expand_absolute(*zone);
-                if tube_whole.min_distance(&whole) >= radius {
+                if box_a0.min_distance(&whole) >= radius {
                     return Ok(true);
                 }
             }
         }
     }
-    let mut pairs = vec![(tube.root(), obstacle.root())];
+    let Some((box_o0, lengths_o0)) = obstacle.cell_box(k, &obstacle.root(), trimmed)? else {
+        return Ok(false);
+    };
+    if box_a0.min_distance(&box_o0) >= radius {
+        return Ok(true);
+    }
+    // Each pair carries its pieces' boxes and side lengths, so a box is found once per piece.
+    let mut pairs = vec![(
+        (tube.root(), box_a0, None),
+        (obstacle.root(), box_o0, lengths_o0),
+    )];
     let mut asked = 0_usize;
-    while let Some((a, o)) = pairs.pop() {
+    while let Some(((a, box_a, lengths_a), (o, box_o, lengths_o))) = pairs.pop() {
         k.check_cancelled("topology::brep::validation::tube_clearance")?;
         if asked >= TUBE_PAIRS {
             return Ok(false);
         }
         asked += 1;
-        let (Some((box_a, lengths_a)), Some((box_o, lengths_o))) = (
-            tube.cell_box(k, &a, trimmed)?,
-            obstacle.cell_box(k, &o, trimmed)?,
-        ) else {
-            return Ok(false);
-        };
         if box_a.min_distance(&box_o) >= radius {
             continue;
         }
@@ -1732,9 +1847,23 @@ fn tube_clears_with(
         let prefer_a = box_a.size().length() >= box_o.size().length();
         let (halves_a, halves_o) = (split_cell(&a, lengths_a), split_cell(&o, lengths_o));
         if prefer_a && !halves_a.is_empty() || halves_o.is_empty() && !halves_a.is_empty() {
-            pairs.extend(halves_a.into_iter().map(|h| (h, o)));
+            for h in halves_a {
+                let Some((box_h, lengths_h)) = tube.cell_box(k, &h, trimmed)? else {
+                    return Ok(false);
+                };
+                if box_h.min_distance(&box_o) < radius {
+                    pairs.push(((h, box_h, lengths_h), (o, box_o, lengths_o)));
+                }
+            }
         } else if !halves_o.is_empty() {
-            pairs.extend(halves_o.into_iter().map(|h| (a, h)));
+            for h in halves_o {
+                let Some((box_h, lengths_h)) = obstacle.cell_box(k, &h, trimmed)? else {
+                    return Ok(false);
+                };
+                if box_a.min_distance(&box_h) < radius {
+                    pairs.push(((a, box_a, lengths_a), (h, box_h, lengths_h)));
+                }
+            }
         } else {
             return Ok(false);
         }
@@ -2086,7 +2215,7 @@ fn planar_trimmed_face_clears(
 ///
 /// As [`vertex_ball_reaches`].
 pub fn edge_tube_reaches(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
-    edge_tube_reaches_with(k, b, e, false)
+    edge_tube_reaches_with(k, b, e, false, None)
 }
 
 /// Variant of [`edge_tube_reaches`] for tolerance healing that also proves clearance on curved
@@ -2096,15 +2225,31 @@ pub fn edge_tube_reaches(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
 ///
 /// As [`edge_tube_reaches`].
 pub fn edge_tube_reaches_trimmed(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
-    edge_tube_reaches_with(k, b, e, true)
+    edge_tube_reaches_with(k, b, e, true, None)
 }
 
-fn edge_tube_reaches_with(k: &Kernel, b: &mut Brep, e: EdgeId, trimmed: bool) -> Result<bool> {
+pub(crate) fn edge_tube_reaches_trimmed_cached(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    cache: Option<&mut ClearanceCache>,
+) -> Result<bool> {
+    edge_tube_reaches_with(k, b, e, true, cache)
+}
+
+fn edge_tube_reaches_with(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    trimmed: bool,
+    mut cache: Option<&mut ClearanceCache>,
+) -> Result<bool> {
     let data = b.edge(e)?;
     let (radius, interval) = (data.tolerance, data.interval);
     let Some(curve) = data.curve.clone() else {
         return Ok(true);
     };
+    let tube_whole = cached_edge_raw_box(k, cache.as_deref_mut(), e, &curve, &interval)?;
     let first = edge::vertex(b, e)?;
     let last = edge::other_vertex(b, e, first)?;
     let ends: Vec<VertexId> = [first, last].into_iter().flatten().collect();
@@ -2126,9 +2271,25 @@ fn edge_tube_reaches_with(k: &Kernel, b: &mut Brep, e: EdgeId, trimmed: bool) ->
         if ends.iter().any(|v| incident.contains(v)) {
             continue;
         }
-        let face = b.face(f)?;
-        let (domain, zone) = (face.uv_domain, tol::zone_tol3d(k, face.tolerance));
-        let Some(surface) = face.surface.as_ref() else {
+        let (domain, zone, whole_surf_box) = {
+            let face = b.face(f)?;
+            let (domain, zone) = (face.uv_domain, tol::zone_tol3d(k, face.tolerance));
+            let Some(surface) = face.surface.as_ref() else {
+                return Ok(true);
+            };
+            let whole = if trimmed {
+                cached_face_surf_box(k, cache.as_deref_mut(), f, surface, &domain, zone)?
+            } else {
+                None
+            };
+            (domain, zone, whole)
+        };
+        if let (Some(tw), Some(w)) = (tube_whole, whole_surf_box) {
+            if tw.min_distance(&w) >= radius {
+                continue;
+            }
+        }
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
             return Ok(true);
         };
         let Some(surface) = exclusion_probe(surface.clone_for_evaluation())? else {
@@ -2139,7 +2300,7 @@ fn edge_tube_reaches_with(k: &Kernel, b: &mut Brep, e: EdgeId, trimmed: bool) ->
             domain,
             zone,
         };
-        if !tube_clears_with(k, &curve, &interval, &obstacle, radius, trimmed)? {
+        if !tube_clears_with(k, &curve, &interval, tube_whole, &obstacle, radius, trimmed)? {
             if trimmed
                 && matches!(surface.kind(), SurfaceKind::Plane(_))
                 && planar_trimmed_face_clears(k, b, f, &surface, &curve, &interval, radius)?
@@ -2163,16 +2324,26 @@ fn edge_tube_reaches_with(k: &Kernel, b: &mut Brep, e: EdgeId, trimmed: bool) ->
         {
             continue;
         }
-        let data = b.edge(other)?;
-        let Some(c) = data.curve.as_ref() else {
-            return Ok(true);
+        let (c, other_ivl, other_zone) = {
+            let data = b.edge(other)?;
+            let Some(c) = data.curve.clone() else {
+                return Ok(true);
+            };
+            (c, data.interval, tol::zone_tol3d(k, data.tolerance))
         };
+        let other_raw = cached_edge_raw_box(k, cache.as_deref_mut(), other, &c, &other_ivl)?;
+        if let (Some(tw), Some(mut ow)) = (tube_whole, other_raw) {
+            ow.expand_absolute(other_zone);
+            if tw.min_distance(&ow) >= radius {
+                continue;
+            }
+        }
         let obstacle = Obstacle::Edge {
-            curve: c,
-            interval: data.interval,
-            zone: tol::zone_tol3d(k, data.tolerance),
+            curve: &c,
+            interval: other_ivl,
+            zone: other_zone,
         };
-        if !tube_clears_with(k, &curve, &interval, &obstacle, radius, trimmed)? {
+        if !tube_clears_with(k, &curve, &interval, tube_whole, &obstacle, radius, trimmed)? {
             return Ok(true);
         }
     }
@@ -2292,6 +2463,16 @@ fn check_vertex_clearance(
     r: &mut Reports<'_>,
     vertices: &[VertexId],
 ) -> Result<()> {
+    check_vertex_clearance_with_cache(k, b, r, vertices, None)
+}
+
+fn check_vertex_clearance_with_cache(
+    k: &Kernel,
+    b: &mut Brep,
+    r: &mut Reports<'_>,
+    vertices: &[VertexId],
+    mut cache: Option<&mut ClearanceCache>,
+) -> Result<()> {
     if vertices.is_empty() {
         return Ok(());
     }
@@ -2329,10 +2510,7 @@ fn check_vertex_clearance(
             // The missing surface has already been reported by the pointer check.
             continue;
         }
-        let bbox = exclusion_probe(crate::query::face::p1::calculate_bounding_box(
-            k, &mut *b, f, false,
-        ))?
-        .filter(Extent3d::is_defined);
+        let bbox = cached_face_loose_box(k, b, cache.as_deref_mut(), f)?;
         let candidates = match bbox {
             Some(bounds) => vertex_index.boxes_in_box(&bounds, 0.0),
             None => (0..vertices.len()).collect(),
@@ -2460,15 +2638,17 @@ fn check_vertex_clearance(
     }
     for e in b.edge_list().to_vec() {
         k.check_cancelled("topology::brep::validation::vertex_exclusion")?;
-        let data = b.edge(e)?;
-        let Some(curve) = data.curve.as_ref() else {
-            continue;
+        let (curve, interval, e_tol) = {
+            let data = b.edge(e)?;
+            let Some(curve) = data.curve.clone() else {
+                continue;
+            };
+            (curve, data.interval, data.tolerance)
         };
         // a box that bounds the edge's curve and its zone; none proves nothing here
-        let bbox = exclusion_probe(curve.certified_bounding_box(k, &data.interval))?
-            .flatten()
-            .map(|mut bbox| {
-                bbox.expand_absolute(tol::zone_tol3d(k, data.tolerance));
+        let bbox =
+            cached_edge_raw_box(k, cache.as_deref_mut(), e, &curve, &interval)?.map(|mut bbox| {
+                bbox.expand_absolute(tol::zone_tol3d(k, e_tol));
                 bbox
             });
         let candidates = match bbox {
@@ -2504,7 +2684,7 @@ fn check_vertex_clearance(
             }
             let drop = exclusion_probe(curve.drop_point(
                 k,
-                &data.interval,
+                &interval,
                 point,
                 None,
                 b.tolerance(),
@@ -2533,7 +2713,7 @@ fn check_vertex_clearance(
                 }
                 report_vertex_exclusion(b, r, v, EntityRef::Edge(e), Some(drop.distance))?;
                 excluded.insert(v);
-            } else if !curve_clears(k, curve, &data.interval, data.tolerance, point, radius)? {
+            } else if !curve_clears(k, &curve, &interval, e_tol, point, radius)? {
                 // the solve found no contact but boxes cannot prove there is none
                 report_vertex_exclusion(b, r, v, EntityRef::Edge(e), None)?;
                 excluded.insert(v);
@@ -4049,12 +4229,13 @@ mod issue_891_tests {
         )
         .unwrap();
         let curve = Curve::from(line);
+        let box_c = curve.certified_bounding_box(&k, &interval).unwrap();
         assert!(
-            tube_clears_with(&k, &curve, &interval, &obstacle, 0.05, true).unwrap(),
+            tube_clears_with(&k, &curve, &interval, box_c, &obstacle, 0.05, true).unwrap(),
             "axis line is 10 mm from cylinder wall and must clear 0.05 mm tube"
         );
         assert!(
-            !tube_clears_with(&k, &curve, &interval, &obstacle, 10.5, true).unwrap(),
+            !tube_clears_with(&k, &curve, &interval, box_c, &obstacle, 10.5, true).unwrap(),
             "10.5 mm tube must reach cylinder wall"
         );
     }
@@ -4103,16 +4284,19 @@ mod issue_891_tests {
             )
             .unwrap();
             let curve = Curve::from(line);
+            let box_c = curve.certified_bounding_box(&k, &interval).unwrap();
             let obstacle = Obstacle::Face {
                 surface: &moved,
                 domain,
                 zone: tol::zone_tol3d(&k, 1e-5),
             };
             assert!(
-                tube_clears_with(&k, &curve, &interval, &obstacle, 0.05, true).unwrap(),
+                tube_clears_with(&k, &curve, &interval, box_c, &obstacle, 0.05, true).unwrap(),
                 "turned {turn} degrees, the edge is 0.1 from the wall, 0.05 past the tube"
             );
-            assert!(!tube_clears_with(&k, &curve, &interval, &obstacle, 0.11, true).unwrap());
+            assert!(
+                !tube_clears_with(&k, &curve, &interval, box_c, &obstacle, 0.11, true).unwrap()
+            );
         }
     }
 
@@ -4215,8 +4399,9 @@ mod issue_891_tests {
             zone: tol::zone_tol3d(&k, b.face(bottom).unwrap().tolerance),
         };
         let ext_curve = b.edge(e_ext).unwrap().curve.clone().unwrap();
+        let ext_box = ext_curve.certified_bounding_box(&k, &interval).unwrap();
         assert!(
-            !tube_clears_with(&k, &ext_curve, &interval, &obstacle, 0.01, true).unwrap(),
+            !tube_clears_with(&k, &ext_curve, &interval, ext_box, &obstacle, 0.01, true).unwrap(),
             "untrimmed widened domain must overlap e_ext so planar_trimmed_face_clears runs"
         );
         assert!(
@@ -4236,6 +4421,122 @@ mod issue_891_tests {
         assert!(
             edge_tube_reaches_trimmed(&k, &mut b, e_cross).unwrap(),
             "crossing wire edge must reach bottom face"
+        );
+    }
+
+    #[test]
+    fn tube_clears_long_aspect_ratio_bspline_surface() {
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        // 100 mm in U x 0.2 mm in V, tilted in Z so the whole-surface bounding box overlaps z = 1.0,
+        // while a local edge at x in [5, 15], z = 1.0 sits 0.7 mm clear of the surface.
+        let net = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 0.2, 0.0, NOW),
+            ],
+            vec![
+                CPoint::new(100.0, 0.0, 2.0, NOW),
+                CPoint::new(100.0, 0.2, 2.0, NOW),
+            ],
+        ];
+        let nurb = NurbSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let obstacle = Obstacle::Face {
+            surface: &surface,
+            domain,
+            zone: 1e-4,
+        };
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let clear_line = Line::create_line_segment(
+            3,
+            Vec3::new(5.0, 0.1, 1.0),
+            Vec3::new(15.0, 0.1, 1.0),
+            Some(&interval),
+        )
+        .unwrap();
+        let clear_curve = Curve::from(clear_line);
+        let clear_box = clear_curve.certified_bounding_box(&k, &interval).unwrap();
+        assert!(
+            tube_clears_with(
+                &k,
+                &clear_curve,
+                &interval,
+                clear_box,
+                &obstacle,
+                0.005,
+                true
+            )
+            .unwrap(),
+            "binary splitting along the long 3D axis must clear well within the pair budget"
+        );
+        let touching_line = Line::create_line_segment(
+            3,
+            Vec3::new(5.0, 0.1, 0.2),
+            Vec3::new(15.0, 0.1, 0.2),
+            Some(&interval),
+        )
+        .unwrap();
+        let touching_curve = Curve::from(touching_line);
+        let touching_box = touching_curve
+            .certified_bounding_box(&k, &interval)
+            .unwrap();
+        assert!(
+            !tube_clears_with(
+                &k,
+                &touching_curve,
+                &interval,
+                touching_box,
+                &obstacle,
+                0.005,
+                true
+            )
+            .unwrap(),
+            "crossing line must still report intersection"
+        );
+    }
+
+    #[test]
+    fn surface_clears_thin_anisotropic_cylindrical_strip() {
+        use crate::surface::cone::Cone;
+        use crate::Point3;
+
+        let k = Kernel::default();
+        // Cylinder of radius 1.6 mm, 280 deg arc centered on +X, V-height 0.017 mm.
+        let cyl = Cone::new_cylinder_bounded(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.6,
+            -140.0,
+            140.0,
+            0.017,
+            false,
+            false,
+            false,
+        );
+        let surf = Surface::from(cyl);
+        let domain = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let clear_pt = Vec3::new(1.621, 0.0, 0.0085);
+        assert!(
+            surface_clears(&k, &surf, &domain, 0.005, clear_pt, 0.009).unwrap(),
+            "binary 3D-span split must prove clearance on thin cylindrical strip within 512 boxes"
+        );
+        assert!(
+            !surface_clears(&k, &surf, &domain, 0.005, clear_pt, 0.025).unwrap(),
+            "ball reaching past cylinder wall must still be rejected"
         );
     }
 }

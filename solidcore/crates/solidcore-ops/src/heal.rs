@@ -91,6 +91,94 @@ pub struct HealReport {
     pub why_not: Option<String>,
 }
 
+fn has_skipped_assert_valid(report: &CheckReport) -> bool {
+    report
+        .text
+        .lines()
+        .any(|l| l.starts_with("AssertValid skipped"))
+}
+
+/// Pointer/gap test classes that `ValidatePointers` already covers or masks behind `#61`;
+/// promoting them from `check_unskipped(before)` would let a partial edit mask `#61` into
+/// `#4`/`#13` on an unrepaired edge.
+fn is_pointer_gap_class(class: &str) -> bool {
+    matches!(
+        class,
+        "SmBrep::Test #0"
+            | "SmBrep::Test #1"
+            | "SmBrep::Test #2"
+            | "SmBrep::Test #3"
+            | "SmBrep::Test #4"
+            | "SmBrep::Test #61"
+            | "SmEdge::Test #13"
+    )
+}
+
+/// Decides whether `after` (checked on `candidate`) improves over `before` (checked on `body`)
+/// without failing any test class more often. When `before` skipped `AssertValid` because
+/// `ValidatePointers` failed, pre-existing non-gap `AssertValid` defects are read via
+/// [`Body::check_unskipped`] so exposing them after fixing pointers is not misread as a
+/// regression.
+fn regression_reason(
+    body: &Body,
+    before: &CheckReport,
+    candidate: &Body,
+    after: &CheckReport,
+    noun: &str,
+) -> Result<Option<String>> {
+    let before_skipped = has_skipped_assert_valid(before);
+    let after_skipped = has_skipped_assert_valid(after);
+    let (was, baseline_failures, target) = if before_skipped && !after_skipped {
+        let mut was = classes(before);
+        let mut baseline_failures = before.failures;
+        let skipped_classes = was.clone();
+        let unskipped = body.check_unskipped(CheckLevel::All)?;
+        for (class, n) in classes(&unskipped) {
+            if is_pointer_gap_class(&class) {
+                continue;
+            }
+            let extra = n.saturating_sub(skipped_classes.get(&class).copied().unwrap_or(0));
+            if extra > 0 {
+                *was.entry(class).or_insert(0) += extra;
+                baseline_failures = baseline_failures.saturating_add(extra);
+            }
+        }
+        (was, baseline_failures, std::borrow::Cow::Borrowed(after))
+    } else if before_skipped && after_skipped && after.failures >= before.failures {
+        let unskipped_before = body.check_unskipped(CheckLevel::All)?;
+        let unskipped_after = candidate.check_unskipped(CheckLevel::All)?;
+        (
+            classes(&unskipped_before),
+            unskipped_before.failures,
+            std::borrow::Cow::Owned(unskipped_after),
+        )
+    } else {
+        (
+            classes(before),
+            before.failures,
+            std::borrow::Cow::Borrowed(after),
+        )
+    };
+    let new: Vec<String> = classes(&target)
+        .into_iter()
+        .filter(|(class, n)| *n > was.get(class).copied().unwrap_or(0))
+        .map(|(class, _)| class)
+        .collect();
+    if !new.is_empty() {
+        return Ok(Some(format!(
+            "the {noun} body fails more tests of a kind than the body: {}",
+            new.join(", ")
+        )));
+    }
+    if target.failures >= baseline_failures {
+        return Ok(Some(format!(
+            "the {noun} body fails {} tests, the body {}",
+            target.failures, baseline_failures
+        )));
+    }
+    Ok(None)
+}
+
 /// How many failures of each class (reporting type and number, `SmEdge::Test #7`) a check
 /// reports.
 fn classes(report: &CheckReport) -> BTreeMap<String, usize> {
@@ -208,6 +296,7 @@ fn summarise(healed: &Healed, report: &mut HealReport) {
         .chain(healed.collapsed.iter().map(|(_, d)| *d))
         .chain(healed.folded_hairpins.iter().map(|(_, d)| *d))
         .chain(healed.cut_pieces.iter().map(|(_, d)| *d))
+        .chain(healed.folded_hairpins.iter().map(|(_, d)| *d))
         .fold(0.0, f64::max);
     report.refused = healed
         .refused_edges
@@ -393,25 +482,9 @@ pub fn heal_tolerance_defects(
     }
     let candidate = Body::new(healed_brep);
     let after = candidate.check(CheckLevel::All)?;
-    let was = classes(&before);
-    let new: Vec<String> = classes(&after)
-        .into_iter()
-        .filter(|(class, n)| *n > was.get(class).copied().unwrap_or(0))
-        .map(|(class, _)| class)
-        .collect();
     report.after = Some(after.clone());
-    if !new.is_empty() {
-        report.why_not = Some(format!(
-            "the healed body fails more tests of a kind than the body: {}",
-            new.join(", ")
-        ));
-        return Ok((None, report));
-    }
-    if after.failures >= before.failures {
-        report.why_not = Some(format!(
-            "the healed body fails {} tests, the body {}",
-            after.failures, before.failures
-        ));
+    if let Some(why) = regression_reason(body, &before, &candidate, &after, "healed")? {
+        report.why_not = Some(why);
         return Ok((None, report));
     }
     // each face of the healed record by the record face of `body` it was
@@ -679,28 +752,7 @@ pub fn repair_bad_gaps(
     let candidate = Body::new(healed_brep);
     let after = candidate.check(CheckLevel::All)?;
     report.after = Some(after.clone());
-    let was = classes(&before);
-    let new: Vec<String> = classes(&after)
-        .into_iter()
-        .filter(|(class, n)| *n > was.get(class).copied().unwrap_or(0))
-        .map(|(class, _)| class)
-        .collect();
-    if !new.is_empty() {
-        let why = format!(
-            "the repaired body fails more tests of a kind than the body: {}",
-            new.join(", ")
-        );
-        report.why_not = Some(why.clone());
-        if report.refused.is_empty() {
-            report.refused.push(why);
-        }
-        return Ok((None, report));
-    }
-    if after.failures >= before.failures {
-        let why = format!(
-            "the repaired body fails {} tests, the body {}",
-            after.failures, before.failures
-        );
+    if let Some(why) = regression_reason(body, &before, &candidate, &after, "repaired")? {
         report.why_not = Some(why.clone());
         if report.refused.is_empty() {
             report.refused.push(why);

@@ -793,6 +793,80 @@ fn check_once(
 /// [`crate::SolidError::InvalidInput`] for a level above 4 or broken topology links
 /// upstream would dereference; [`crate::SolidError::Unported`] from a check not yet
 /// ported; those of the geometric callees.
+/// [`check_brep_scoped`] running `AssertValid` even when `ValidatePointers` fails, so heal
+/// comparisons can see pre-existing entity validity defects that `ValidatePointers` otherwise hides.
+///
+/// # Errors
+///
+/// As [`check_brep_scoped`].
+pub fn check_brep_unskipped(
+    k: &mut Kernel,
+    b: &mut Brep,
+    level: CheckLevel,
+    scope: ValidityScope,
+) -> Result<BrepCheck> {
+    let naming = b.naming();
+    if naming == NamingScheme::Unknown {
+        return Err(SolidError::invalid_input(
+            "topology::brep::validation::check_brep_unskipped",
+            "the B-rep records no naming scheme, so its geometry owners cannot be checked",
+        ));
+    }
+    let recorded = b.geometry_owner_keys().clone();
+    let keys =
+        |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
+    let mut standing = standing_where_trims_lack(b)?;
+    let given = give_face_trims(k, standing.as_mut())?;
+    let b = standing.as_mut().unwrap_or(b);
+    let mut pointer_reports = AssertArray::new();
+    let mut faces_whole = true;
+    let (pointers, _) = validate_pointers_traced(
+        k,
+        b,
+        Some(&mut pointer_reports),
+        level.code(),
+        false,
+        &keys,
+        &mut faces_whole,
+        false,
+        &given,
+    )?;
+    let mut reports = AssertArray::new();
+    let av_ok = assert_valid_with(
+        k,
+        b,
+        Some(&mut reports),
+        level.code(),
+        true,
+        &keys,
+        scope,
+        false,
+        &given,
+    )?;
+    let repeated: Vec<usize> = (0..reports.len())
+        .rev()
+        .filter(|&i| {
+            reports
+                .get(i)
+                .is_some_and(|r| r.is_warning() && pointer_reports.contains(r))
+        })
+        .collect();
+    for i in repeated {
+        reports.remove_at(i);
+    }
+    Ok(BrepCheck {
+        pointers,
+        pointer_reports,
+        assert_valid: Some(av_ok),
+        reports,
+    })
+}
+
+/// `SmBrep::AssertValid` checking every entity of `b`.
+///
+/// # Errors
+///
+/// As [`assert_valid_scoped`].
 pub fn assert_valid(
     k: &mut Kernel,
     b: &mut Brep,
@@ -802,6 +876,11 @@ pub fn assert_valid(
     keys: &dyn Fn(EntityRef) -> ObjectRef,
 ) -> Result<bool> {
     assert_valid_scoped(k, b, reports, level, walk, keys, ValidityScope::Body)
+}
+
+/// Checks `SmFace::Test #34` (partially coincident edges) on one face.
+pub(crate) fn face_passes_test34(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+    face::assert_test_face34(k, b, f)
 }
 
 /// [`assert_valid`] holding the tolerance pass to `scope`.

@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport};
 use solidcore::geom::tol::ANG_TOL_DEG;
 use solidcore::topology::brep::validation::{
-    check_brep_local, check_brep_scoped, BrepCheck, CheckLevel as KernelCheckLevel,
+    check_brep_local, check_brep_scoped, check_brep_unskipped, BrepCheck,
+    CheckLevel as KernelCheckLevel,
 };
 
 /// What a check holds the tolerance pass to: [`ValidityScope::Stitched`] for a body a stitch produced.
@@ -139,6 +140,48 @@ impl Body {
             }
             answer(unknown, || check_brep_scoped(k, b, lv, scope))
         })?)
+    }
+
+    /// Runs the validity check while continuing through `AssertValid` even if `ValidatePointers`
+    /// fails, so repairs that clear pointer failures can distinguish newly introduced `AssertValid`
+    /// defects from pre-existing ones.
+    ///
+    /// # Errors
+    /// Those of [`Body::check`].
+    pub fn check_unskipped(&self, level: CheckLevel) -> Result<CheckReport> {
+        let lv = kernel_level(level);
+        let guard = self.lock();
+        let unknown = guard.naming() == NamingScheme::Unknown;
+        let trusted_record = guard.trusted_record();
+        drop(guard);
+        let c = measure_body("check unskipped", self, |k, b| {
+            if trusted_record {
+                b.set_validate_only(true);
+            }
+            answer(unknown, || {
+                check_brep_unskipped(k, b, lv, ValidityScope::Body)
+            })
+        })?;
+        let c = match c {
+            Ok(c) => c,
+            Err(r) => return Err(r.error()),
+        };
+        let mut text = String::new();
+        let mut failures = 0usize;
+        collect(&c.pointer_reports, &mut text, &mut failures);
+        if !c.pointers.is_passed() && failures == 0 {
+            failures += 1;
+            let _ = writeln!(text, "SmBrep::ValidatePointers failed without a report");
+        }
+        if let Some(ok) = c.assert_valid {
+            let av_before = failures;
+            collect(&c.reports, &mut text, &mut failures);
+            if !ok && failures == av_before {
+                failures += 1;
+                text.push_str("SmBrep::AssertValid failed without a report\n");
+            }
+        }
+        Ok(CheckReport { failures, text })
     }
 
     /// Diagnose a tight UV trim on a result whose ordinary full check already
