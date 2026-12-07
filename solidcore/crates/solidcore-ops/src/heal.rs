@@ -30,6 +30,9 @@ use solidcore::heal::curve_cusps::{
 use solidcore::heal::periodic_seams::{
     heal_periodic_seams as core_heal_periodic_seams, PeriodicSeamHealed, SeamHealKind, SeamRefusal,
 };
+use solidcore::heal::surface_poles::{
+    heal_near_singular_surfaces, PoleRefusal, SurfacePolesHealed,
+};
 use solidcore::heal::tolerance_defects::{heal_short_edges_and_slivers, Healed, Refusal};
 use solidcore::topology::brep::p3::{brep_copy_mapped, edit_brep};
 use solidcore::topology::Brep;
@@ -424,6 +427,255 @@ pub fn heal_tolerance_defects(
         report.why_not = Some(format!("the heal would grow {rec_grew} tolerances"));
         return Ok((None, report));
     }
+    let face_source = healed_order
+        .faces
+        .iter()
+        .map(|f| copies.iter().position(|c| c == f))
+        .collect::<Option<Vec<usize>>>()
+        .ok_or(Error::Exception)?;
+    report.kept = true;
+    Ok((
+        Some(HealedBody {
+            body: candidate,
+            record,
+            face_source,
+        }),
+        report,
+    ))
+}
+
+/// What [`repair_surface_poles`] found and did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoleRepairReport {
+    /// The full check of the body as it came; `None` when the repair changed nothing (or could
+    /// not run).
+    pub before: Option<CheckReport>,
+    /// The full check of the repaired copy, or `None` if no repair was tried or checked.
+    pub after: Option<CheckReport>,
+    /// Whether the repaired copy is the result.
+    pub kept: bool,
+    /// Near-singular spline surface boundary sides collapsed cleanly to exact poles.
+    pub collapsed_poles: usize,
+    /// Unbounded analytic face domains widened without changing surface geometry.
+    pub widened_domains: usize,
+    /// Thin two-edge faces collapsed onto one shared edge when tightening would leave a degenerate surface.
+    pub collapsed_slivers: usize,
+    /// Largest certified surface deviation across collapsed spline poles and sliver edges (mm).
+    pub largest_deviation: f64,
+    /// Faces failing `SmSurface::Test #5` that could not be repaired safely, each with why.
+    pub refused: Vec<String>,
+    /// Why the repaired copy was not kept, when it was not.
+    pub why_not: Option<String>,
+}
+
+fn pole_refusal_text(r: &PoleRefusal) -> String {
+    match r {
+        PoleRefusal::ClosedDirection => {
+            "surface is closed in the direction of the near-singular boundary".into()
+        }
+        PoleRefusal::UnclampedBoundary => "boundary knots could not be clamped".into(),
+        PoleRefusal::DegenerateSurface => {
+            "collapsing the side would leave a degenerate or uniformly thin surface".into()
+        }
+        PoleRefusal::NonPositiveWeight => {
+            "rational spline surface has a non-positive or non-finite weight".into()
+        }
+        PoleRefusal::ExceedsDeviation { deviation, limit } => {
+            format!("certified surface deviation {deviation:e} mm exceeds limit {limit:e} mm")
+        }
+        PoleRefusal::EdgeOffFace(_, Some(g)) => {
+            format!("an edge lies {g:e} mm off the tightened surface, past half its tolerance")
+        }
+        PoleRefusal::EdgeOffFace(_, None) => {
+            "an edge has no certified gap bound to the tightened surface".into()
+        }
+        PoleRefusal::VertexOffFace(_, Some(g)) => {
+            format!("a vertex lies {g:e} mm off the tightened surface, past half its tolerance")
+        }
+        PoleRefusal::VertexOffFace(_, None) => {
+            "a vertex has no certified gap bound to the tightened surface".into()
+        }
+        PoleRefusal::TrimRebuildFailed => {
+            "rebuilding UV trims failed or would grow a tolerance".into()
+        }
+        PoleRefusal::WorsenedValidation => {
+            "local validity check did not improve without regressions".into()
+        }
+        PoleRefusal::UnsupportedSurface => {
+            "surface kind does not support pole tightening or domain widening".into()
+        }
+    }
+}
+
+fn summarise_surface_poles(healed: &SurfacePolesHealed, report: &mut PoleRepairReport) {
+    report.collapsed_poles = healed.collapsed_poles.len();
+    report.widened_domains = healed.widened_domains.len();
+    report.collapsed_slivers = healed.collapsed_slivers.len();
+    report.largest_deviation = healed
+        .collapsed_poles
+        .iter()
+        .map(|p| p.deviation)
+        .chain(healed.collapsed_slivers.iter().map(|s| s.deviation))
+        .fold(0.0, f64::max);
+    report.refused = healed
+        .refused_faces
+        .iter()
+        .map(|(_, r)| format!("face left: {}", pole_refusal_text(r)))
+        .collect();
+}
+
+/// Repairs `SmSurface::Test #5 Bad Surf Pole Approximation` defects on `body` (its record faces
+/// in `order`) up to `max_dev`, tightening near-singular spline boundaries to exact poles within
+/// certified surface deviation and widening narrow unbounded analytic domains without changing
+/// geometry or growing any tolerance. Returns `None` (keep `body`) when nothing changed, when
+/// `body` already passes the full check, or when the repaired copy is not strictly better with
+/// zero regressed test classes.
+///
+/// # Errors
+/// [`Error::Argument`] for non-positive/non-finite `max_dev` or an `order` not of `body`;
+/// [`Error::Cancelled`] when stopped; those of [`Body::check`], copy, or record conversion.
+pub fn repair_surface_poles(
+    body: &Body,
+    order: &Order,
+    max_dev: f64,
+) -> Result<(Option<HealedBody>, PoleRepairReport)> {
+    let mut report = PoleRepairReport {
+        before: None,
+        after: None,
+        kept: false,
+        collapsed_poles: 0,
+        widened_domains: 0,
+        collapsed_slivers: 0,
+        largest_deviation: 0.0,
+        refused: Vec::new(),
+        why_not: None,
+    };
+    if !(max_dev.is_finite() && max_dev > 0.0) {
+        return Err(Error::Argument);
+    }
+    {
+        let g = body.lock();
+        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect();
+        if unique.len() != order.faces.len()
+            || order.faces.len() != g.face_list().len()
+            || order.faces.iter().any(|&f| g.face(f).is_err())
+        {
+            return Err(Error::Argument);
+        }
+    }
+    let made = run_on("repair_surface_poles", &[("brep", body)], |k| {
+        let (mut a, mut expect_copy, copies, tolerances) = {
+            let g = body.lock();
+            let (a, map) = brep_copy_mapped(k, &g)?;
+            let (expect_copy, _) = brep_copy_mapped(k, &g)?;
+            let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
+                EntityRef::Face(f) => Some(f),
+                _ => None,
+            }) else {
+                return Ok(Err(Error::Exception));
+            };
+            let mut tolerances = Vec::new();
+            for &e in g.edge_list() {
+                if let Ok(Some(EntityRef::Edge(c))) = map.get_at(Some(EntityRef::Edge(e))) {
+                    tolerances.push((EntityRef::Edge(c), g.edge(e)?.tolerance));
+                }
+            }
+            for &v in g.vertex_list() {
+                if let Ok(Some(EntityRef::Vertex(c))) = map.get_at(Some(EntityRef::Vertex(v))) {
+                    tolerances.push((EntityRef::Vertex(c), g.vertex(v)?.tolerance));
+                }
+            }
+            (a, expect_copy, copies, tolerances)
+        };
+        let expect = Expect::of(k, &mut expect_copy)?;
+        let healed = match edit_brep(k, &mut a, |k, b, scope| {
+            heal_near_singular_surfaces(k, b, scope.env, max_dev)
+        }) {
+            Ok(h) => h,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) => return Ok(Ok(Err(format!("the surface pole repair failed: {e}")))),
+        };
+        let mut grew = 0usize;
+        for (x, before_tol) in tolerances {
+            let after_tol = match x {
+                EntityRef::Edge(e) => a.edge(e).ok().map(|r| r.tolerance),
+                EntityRef::Vertex(v) => a.vertex(v).ok().map(|r| r.tolerance),
+                _ => None,
+            };
+            if after_tol.is_some_and(|t| t > before_tol || t.is_nan()) {
+                grew += 1;
+            }
+        }
+        if grew > 0 {
+            return Ok(Ok(Err(format!(
+                "the surface pole repair would grow {grew} tolerances"
+            ))));
+        }
+        Ok(Ok(match finish(k, a, expect)? {
+            Ok(a) => Ok((a, healed, copies)),
+            Err(e) => Err(format!(
+                "the repaired copy fails the result contract: {e:?}"
+            )),
+        }))
+    });
+    let made = match made.and_then(|r| r) {
+        Ok(made) => made,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e) => {
+            let before = body.check(CheckLevel::All)?;
+            if !before.is_valid() {
+                return Err(e);
+            }
+            report.before = Some(before);
+            report.why_not = Some("the body passes the check".into());
+            return Ok((None, report));
+        }
+    };
+    let (healed_brep, healed, copies) = match made {
+        Ok(made) => made,
+        Err(why) => {
+            report.why_not = Some(why);
+            return Ok((None, report));
+        }
+    };
+    summarise_surface_poles(&healed, &mut report);
+    if healed.collapsed_poles.is_empty()
+        && healed.widened_domains.is_empty()
+        && healed.collapsed_slivers.is_empty()
+    {
+        report.why_not = Some("no near-singular surface boundary could be repaired".into());
+        return Ok((None, report));
+    }
+    let before = body.check(CheckLevel::All)?;
+    report.before = Some(before.clone());
+    if before.is_valid() {
+        report.why_not = Some("the body passes the check".into());
+        return Ok((None, report));
+    }
+    let candidate = Body::new(healed_brep);
+    let after = candidate.check(CheckLevel::All)?;
+    report.after = Some(after.clone());
+    let was = classes(&before);
+    let new: Vec<String> = classes(&after)
+        .into_iter()
+        .filter(|(class, n)| *n > was.get(class).copied().unwrap_or(0))
+        .map(|(class, _)| class)
+        .collect();
+    if !new.is_empty() {
+        report.why_not = Some(format!(
+            "the repaired body fails more tests of a kind than the body: {}",
+            new.join(", ")
+        ));
+        return Ok((None, report));
+    }
+    if after.failures >= before.failures {
+        report.why_not = Some(format!(
+            "the repaired body fails {} tests, the body {}",
+            after.failures, before.failures
+        ));
+        return Ok((None, report));
+    }
+    let (record, healed_order) = candidate.to_record()?;
     let face_source = healed_order
         .faces
         .iter()

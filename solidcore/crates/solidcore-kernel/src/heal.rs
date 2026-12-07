@@ -12,4 +12,5 @@ pub mod gap;
 pub mod heal_data;
 pub mod periodic_seams;
 pub mod stitch;
+pub mod surface_poles;
 pub mod tolerance_defects;

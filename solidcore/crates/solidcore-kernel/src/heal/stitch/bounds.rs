@@ -2824,4 +2824,73 @@ mod tests {
             "expected tight spline-vs-line bound, got {gap}"
         );
     }
+
+    #[test]
+    fn curves_bounds_rational_arc_against_nearby_spline_far_from_origin() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::from(BSplineCurve::from_nurb(
+            Nurbs::new(
+                vec![
+                    CPoint {
+                        x: 100.0,
+                        y: 100.0,
+                        z: 100.0,
+                        w: 1.0,
+                    },
+                    CPoint {
+                        x: 101.0 * w,
+                        y: 100.0 * w,
+                        z: 100.0 * w,
+                        w,
+                    },
+                    CPoint {
+                        x: 101.0,
+                        y: 101.0,
+                        z: 100.0,
+                        w: 1.0,
+                    },
+                ],
+                2,
+                vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let k = Kernel::default();
+        let (a0, a1) = (1.45, 1.50);
+        let p0 = arc.evaluate_point(&k, a0).unwrap();
+        let p1 = arc.evaluate_point(&k, a1).unwrap();
+        let mid = arc.evaluate_point(&k, 0.5 * (a0 + a1)).unwrap();
+        let shifted_mid = Point3::new(mid.x - 0.001, mid.y + 0.001, mid.z);
+        let spline_curve = spline(
+            vec![
+                CPoint {
+                    x: p1.x,
+                    y: p1.y,
+                    z: p1.z,
+                    w: NOW,
+                },
+                CPoint {
+                    x: shifted_mid.x,
+                    y: shifted_mid.y,
+                    z: shifted_mid.z,
+                    w: NOW,
+                },
+                CPoint {
+                    x: p0.x,
+                    y: p0.y,
+                    z: p0.z,
+                    w: NOW,
+                },
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 0.01, 0.01, 0.01],
+        );
+        let bound = curves(&arc, [a0, a1], &spline_curve, [0.01, 0.0]).unwrap();
+        assert!(
+            bound < 0.005,
+            "expected tight centred bound for rational arc far from origin, got {bound}"
+        );
+    }
 }

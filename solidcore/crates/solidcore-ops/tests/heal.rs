@@ -4374,6 +4374,653 @@ fn a_degenerate_end_piece_longer_than_edge_tolerance_is_refused() {
     );
 }
 
+fn near_pole_triangle_record(
+    knots_u: Vec<f64>,
+    domain_u: [f64; 2],
+    weights: Option<Vec<Vec<f64>>>,
+    p01: [f64; 3],
+    tol: f64,
+) -> Record {
+    let p00 = [0.0, 0.0, 0.0];
+    let p10 = [10.0, 0.0, 0.0];
+    let p11 = [10.0, 10.0, 0.0];
+    let (u0, u1) = (domain_u[0], domain_u[1]);
+    let diag_curve = match &weights {
+        Some(w) => {
+            let w00 = w[0][0];
+            let w01 = w[0][1];
+            let w10 = w[1][0];
+            let w11 = w[1][1];
+            let wm = 0.5 * (w01 + w10);
+            let pm = [
+                0.5 * (w01 * p01[0] + w10 * p10[0]) / wm,
+                0.5 * (w01 * p01[1] + w10 * p10[1]) / wm,
+                0.5 * (w01 * p01[2] + w10 * p10[2]) / wm,
+            ];
+            Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [w11 * p11[0], w11 * p11[1], w11 * p11[2], w11],
+                    [wm * pm[0], wm * pm[1], wm * pm[2], wm],
+                    [w00 * p00[0], w00 * p00[1], w00 * p00[2], w00],
+                ],
+            }
+        }
+        None => Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![
+                p11,
+                [0.5 * (p01[0] + p10[0]), 0.5 * (p01[1] + p10[1]), 0.0],
+                p00,
+            ],
+        },
+    };
+    let surface = match weights {
+        Some(w) => Surface::RationalSpline {
+            u_knots: knots_u,
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![
+                vec![
+                    [
+                        w[0][0] * p00[0],
+                        w[0][0] * p00[1],
+                        w[0][0] * p00[2],
+                        w[0][0],
+                    ],
+                    [
+                        w[0][1] * p01[0],
+                        w[0][1] * p01[1],
+                        w[0][1] * p01[2],
+                        w[0][1],
+                    ],
+                ],
+                vec![
+                    [
+                        w[1][0] * p10[0],
+                        w[1][0] * p10[1],
+                        w[1][0] * p10[2],
+                        w[1][0],
+                    ],
+                    [
+                        w[1][1] * p11[0],
+                        w[1][1] * p11[1],
+                        w[1][1] * p11[2],
+                        w[1][1],
+                    ],
+                ],
+            ],
+        },
+        None => Surface::Spline {
+            u_knots: knots_u,
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![p00, p01], vec![p10, p11]],
+        },
+    };
+    Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: tol,
+        vertices: vec![
+            Vertex {
+                point: p00,
+                tolerance: tol,
+            },
+            Vertex {
+                point: p10,
+                tolerance: tol,
+            },
+            Vertex {
+                point: p11,
+                tolerance: tol,
+            },
+        ],
+        edges: vec![
+            Edge {
+                curve: Curve::Line {
+                    start: p00,
+                    end: p10,
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [0, 1],
+                tolerance: tol,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                }],
+            },
+            Edge {
+                curve: Curve::Line {
+                    start: p10,
+                    end: p11,
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [1, 2],
+                tolerance: tol,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 1,
+                    upper: false,
+                }],
+            },
+            Edge {
+                curve: diag_curve,
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [2, 0],
+                tolerance: tol,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 2,
+                    upper: false,
+                }],
+            },
+        ],
+        faces: vec![Face {
+            nurbs: None,
+            surface,
+            domain: [[u0, u1], [0.0, 1.0]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge {
+                        edge: 0,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[u0, 0.0], [u1, 0.0]],
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 1,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[u1, 0.0], [u1, 1.0]],
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 2,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[u1, 1.0], [u0, 0.0]],
+                        },
+                    },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    }
+}
+
+#[test]
+fn repair_surface_poles_collapses_polynomial_rational_and_unclamped_splines() {
+    let cases = [
+        (
+            "polynomial",
+            near_pole_triangle_record(
+                vec![0.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0],
+                None,
+                [0.002, 0.002, 0.0],
+                0.02,
+            ),
+        ),
+        (
+            "rational",
+            near_pole_triangle_record(
+                vec![0.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0],
+                Some(vec![vec![1.0, 1.5], vec![1.0, 1.0]]),
+                [0.002, 0.002, 0.0],
+                0.02,
+            ),
+        ),
+        (
+            "unclamped",
+            near_pole_triangle_record(
+                vec![-1.0, 0.0, 1.0, 2.0],
+                [0.0, 1.0],
+                None,
+                [0.002, 0.002, 0.0],
+                0.02,
+            ),
+        ),
+    ];
+
+    for (name, rec) in cases {
+        let (body, order) = Body::from_record(&rec, true).unwrap();
+        let before = body.check(CheckLevel::All).unwrap();
+        assert!(
+            before.text.contains("SmSurface::Test #5"),
+            "{name}: expected Test #5 before repair: {before}"
+        );
+
+        let (healed_opt, report) =
+            solidcore_ops::heal::repair_surface_poles(&body, &order, 0.05).unwrap();
+        assert!(report.kept, "{name}: {report:?}");
+        assert_eq!(report.collapsed_poles, 1, "{name}: {report:?}");
+        assert!(
+            report.largest_deviation > 0.0 && report.largest_deviation <= 0.05,
+            "{name}: {report:?}"
+        );
+        let healed = healed_opt.unwrap();
+        let after = healed.body.check(CheckLevel::All).unwrap();
+        assert!(
+            after.is_valid(),
+            "{name}: expected clean check, got {after}"
+        );
+        for (eb, ea) in rec.edges.iter().zip(healed.record.edges.iter()) {
+            assert!(ea.tolerance <= eb.tolerance, "{name}: edge tol grew");
+        }
+        for (vb, va) in rec.vertices.iter().zip(healed.record.vertices.iter()) {
+            assert!(va.tolerance <= vb.tolerance, "{name}: vertex tol grew");
+        }
+        if name == "rational" {
+            let Surface::RationalSpline { homogeneous, .. } = &healed.record.faces[0].surface
+            else {
+                panic!("expected RationalSpline surface");
+            };
+            assert!(
+                (homogeneous[0][0][3] - 1.0).abs() < 1e-12
+                    && (homogeneous[0][1][3] - 1.5).abs() < 1e-12
+                    && (homogeneous[1][0][3] - 1.0).abs() < 1e-12
+                    && (homogeneous[1][1][3] - 1.0).abs() < 1e-12,
+                "weights must be preserved"
+            );
+        }
+    }
+}
+
+#[test]
+fn repair_surface_poles_widens_narrow_plane_and_respects_limits_and_cancel() {
+    let strip = Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: 0.02,
+        vertices: vec![
+            Vertex {
+                point: [0.0, 0.0, 0.0],
+                tolerance: 0.02,
+            },
+            Vertex {
+                point: [10.0, 0.0, 0.0],
+                tolerance: 0.02,
+            },
+            Vertex {
+                point: [10.5, 0.002, 0.0],
+                tolerance: 0.02,
+            },
+            Vertex {
+                point: [0.5, 0.002, 0.0],
+                tolerance: 0.02,
+            },
+        ],
+        edges: vec![
+            Edge {
+                curve: Curve::Line {
+                    start: [0.0, 0.0, 0.0],
+                    end: [10.0, 0.0, 0.0],
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [0, 1],
+                tolerance: 0.02,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                }],
+            },
+            Edge {
+                curve: Curve::Line {
+                    start: [10.0, 0.0, 0.0],
+                    end: [10.5, 0.002, 0.0],
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [1, 2],
+                tolerance: 0.02,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 1,
+                    upper: false,
+                }],
+            },
+            Edge {
+                curve: Curve::Line {
+                    start: [10.5, 0.002, 0.0],
+                    end: [0.5, 0.002, 0.0],
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [2, 3],
+                tolerance: 0.02,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 2,
+                    upper: false,
+                }],
+            },
+            Edge {
+                curve: Curve::Line {
+                    start: [0.5, 0.002, 0.0],
+                    end: [0.0, 0.0, 0.0],
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [3, 0],
+                tolerance: 0.02,
+                uses: vec![EdgeUseRef {
+                    face: 0,
+                    r#loop: 0,
+                    position: 3,
+                    upper: false,
+                }],
+            },
+        ],
+        faces: vec![Face {
+            nurbs: None,
+            surface: Surface::Plane {
+                origin: [0.0, 0.0, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            domain: [[0.0, 10.5], [0.0, 0.002]],
+            loops: vec![Loop::Edges {
+                edges: vec![
+                    OrientedEdge {
+                        edge: 0,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[0.0, 0.0], [10.0, 0.0]],
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 1,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[10.0, 0.0], [10.5, 0.002]],
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 2,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[10.5, 0.002], [0.5, 0.002]],
+                        },
+                    },
+                    OrientedEdge {
+                        edge: 3,
+                        forward: true,
+                        pcurve: Curve2::Spline {
+                            knots: vec![0.0, 0.0, 1.0, 1.0],
+                            points: vec![[0.5, 0.002], [0.0, 0.0]],
+                        },
+                    },
+                ],
+            }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    };
+
+    let (body_strip, order_strip) = Body::from_record(&strip, true).unwrap();
+    let (healed_strip, rep_strip) =
+        solidcore_ops::heal::repair_surface_poles(&body_strip, &order_strip, 0.1).unwrap();
+    assert!(
+        rep_strip.kept && rep_strip.widened_domains == 1,
+        "{rep_strip:?}"
+    );
+    let healed_strip = healed_strip.unwrap();
+    let after_strip = healed_strip.body.check(CheckLevel::All).unwrap();
+    assert!(
+        !after_strip.text.contains("SmSurface::Test #5"),
+        "expected Test #5 cleared: {after_strip}"
+    );
+    for (eb, ea) in strip.edges.iter().zip(healed_strip.record.edges.iter()) {
+        assert!(ea.tolerance <= eb.tolerance, "edge tol grew");
+    }
+
+    // Tight max_dev refuses spline pole collapse.
+    let poly_rec = near_pole_triangle_record(
+        vec![0.0, 0.0, 1.0, 1.0],
+        [0.0, 1.0],
+        None,
+        [0.002, 0.002, 0.0],
+        0.02,
+    );
+    let (poly_body, poly_order) = Body::from_record(&poly_rec, true).unwrap();
+    let (refused_res, refused_rep) =
+        solidcore_ops::heal::repair_surface_poles(&poly_body, &poly_order, 1e-4).unwrap();
+    assert!(refused_res.is_none() && !refused_rep.kept);
+    assert!(
+        refused_rep
+            .refused
+            .iter()
+            .any(|r| r.contains("certified surface deviation")),
+        "{refused_rep:?}"
+    );
+
+    // Clean body stays untouched; stopped token cancels.
+    let clean_rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 1e-5,
+            edge: 1e-5,
+            vertex: 1e-5,
+        },
+    );
+    let (clean_body, clean_order) = Body::from_record(&clean_rec, true).unwrap();
+    let (clean_res, clean_rep) =
+        solidcore_ops::heal::repair_surface_poles(&clean_body, &clean_order, 0.1).unwrap();
+    assert!(clean_res.is_none() && !clean_rep.kept);
+
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let cancelled = solidcore_ops::cancel::within(&token, || {
+        solidcore_ops::heal::repair_surface_poles(&poly_body, &poly_order, 0.05)
+    });
+    assert!(matches!(cancelled, Err(solidcore_ops::Error::Cancelled)));
+}
+
+fn thin_two_edge_sliver_box_record() -> Record {
+    use solidcore_record::brep::Curve2;
+    let mut rec = polyhedron(
+        &box_corners(10.0, 10.0, 10.0),
+        BOX_CYCLES,
+        Tols {
+            body: 0.01,
+            edge: 0.005,
+            vertex: 0.005,
+        },
+    );
+    // Find the shared vertical edge between corner 1 (10,0,0) and corner 5 (10,0,10)
+    // on front face (2, y = 0) and right face (3, x = 10).
+    let front_face = 2_usize;
+    let right_face = 3_usize;
+    let e_front = match &rec.faces[front_face].loops[0] {
+        Loop::Edges { edges } => edges[1].edge as usize,
+        Loop::Vertex { .. } => panic!("expected edge loop"),
+    };
+    let w = 0.9995_f64;
+    rec.edges[e_front].curve = Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![
+            [10.0, 0.0, 0.0, 1.0],
+            [9.9995 * w, 0.0, 5.0 * w, w],
+            [10.0, 0.0, 10.0, 1.0],
+        ],
+    };
+    if let Loop::Edges { edges } = &mut rec.faces[front_face].loops[0] {
+        edges[1].pcurve = Curve2::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [10.0, 0.0, 1.0],
+                [9.9995 * w, 5.0 * w, w],
+                [10.0, 10.0, 1.0],
+            ],
+        };
+    }
+
+    let e_sliver = rec.edges.len() as u32;
+    let verts = rec.edges[e_front].vertices;
+    rec.edges.push(Edge {
+        nurbs: None,
+        curve: Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [10.0, 0.0, 0.0],
+                [10.0, 0.0, 10.0 / 3.0],
+                [10.0, 0.0, 20.0 / 3.0],
+                [10.0, 0.0, 10.0],
+            ],
+        },
+        interval: [0.0, 1.0],
+        vertices: verts,
+        tolerance: 0.005,
+        uses: vec![
+            EdgeUseRef {
+                face: right_face as u32,
+                r#loop: 0,
+                position: 3,
+                upper: true,
+            },
+            EdgeUseRef {
+                face: 6,
+                r#loop: 0,
+                position: 0,
+                upper: false,
+            },
+        ],
+    });
+    if let Loop::Edges { edges } = &mut rec.faces[right_face].loops[0] {
+        edges[3].edge = e_sliver;
+    }
+    rec.edges[e_front].uses[1] = EdgeUseRef {
+        face: 6,
+        r#loop: 0,
+        position: 1,
+        upper: true,
+    };
+
+    rec.faces.push(Face {
+        nurbs: None,
+        surface: Surface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                vec![
+                    [10.0, 0.0, 0.0],
+                    [9.9994, 0.0, 10.0 / 3.0],
+                    [9.9994, 0.0, 20.0 / 3.0],
+                    [9.9996, 0.0, 10.0],
+                ],
+                vec![
+                    [10.0, 0.0, 0.0],
+                    [10.0, 0.0, 10.0 / 3.0],
+                    [10.0, 0.0, 20.0 / 3.0],
+                    [10.0004, 0.0, 10.0],
+                ],
+            ],
+        },
+        domain: [[0.0, 1.0], [0.0, 1.0]],
+        loops: vec![Loop::Edges {
+            edges: vec![
+                OrientedEdge {
+                    edge: e_sliver,
+                    forward: true,
+                    pcurve: Curve2::Spline {
+                        knots: vec![0.0, 0.0, 1.0, 1.0],
+                        points: vec![[1.0, 0.0], [1.0, 1.0]],
+                    },
+                },
+                OrientedEdge {
+                    edge: e_front as u32,
+                    forward: false,
+                    pcurve: Curve2::Spline {
+                        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                        points: vec![[1.0, 0.0], [0.0, 0.5], [1.0, 1.0]],
+                    },
+                },
+            ],
+        }],
+    });
+    if let Shell::Faces { faces, .. } = &mut rec.shells[0] {
+        faces.push(OrientedFace {
+            face: 6,
+            forward: true,
+        });
+    }
+    rec.canonical().unwrap().brep
+}
+
+#[test]
+fn repair_surface_poles_collapses_uniformly_thin_two_edge_sliver_face() {
+    let rec = thin_two_edge_sliver_box_record();
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.text.contains("SmSurface::Test #5"),
+        "expected Test #5 before repair: {before}"
+    );
+
+    let (healed_opt, report) =
+        solidcore_ops::heal::repair_surface_poles(&body, &order, 0.05).unwrap();
+    assert!(
+        report.kept,
+        "before ({}):\n{}\nreport: {report:?}",
+        before.failures, before.text
+    );
+    assert_eq!(report.collapsed_slivers, 1, "{report:?}");
+    assert!(
+        report.largest_deviation > 0.0 && report.largest_deviation <= 0.005,
+        "{report:?}"
+    );
+    let healed = healed_opt.unwrap();
+    assert_eq!(healed.record.faces.len(), 6);
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.is_valid(),
+        "expected clean check after sliver collapse, got {after}"
+    );
+    for (vb, va) in rec.vertices.iter().zip(healed.record.vertices.iter()) {
+        assert!(va.tolerance <= vb.tolerance, "vertex tol grew");
+    }
+    for edge in &healed.record.edges {
+        assert!(edge.tolerance <= 0.005, "edge tol grew: {}", edge.tolerance);
+    }
+}
+
 #[test]
 fn heal_periodic_seams_fixes_partial_and_full_cylinders_without_tolerance_growth() {
     use solidcore_ops::boolean::boolean;

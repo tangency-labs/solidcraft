@@ -754,6 +754,134 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
     Ok(SeamHealOutcome::Healed(Box::new(out), seam_heal))
 }
 
+/// Near-singular surface boundary repair performed before face rebuilding, sewing, and hole patching.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoleRepair {
+    /// Spline boundary edges collapsed to exact certified poles.
+    pub collapsed_poles: usize,
+    /// Unbounded analytic face domains widened clear of the surface's singular threshold.
+    pub widened_domains: usize,
+    /// Thin two-edge faces collapsed onto one shared edge when pole tightening would leave a degenerate surface.
+    pub collapsed_slivers: usize,
+    /// The largest certified surface deviation introduced by pole or sliver collapse, mm.
+    pub largest_deviation: f64,
+    /// Failed tests of the check before (the one that decided the repair) and after (SMLib's
+    /// check of the repaired body as kept).
+    pub failed: [usize; 2],
+    /// SMLib's check of the repaired body as kept ([`crate::validation::failing_check`]): what
+    /// it fails, `None` when it passes.
+    pub check: Option<CheckFailure>,
+}
+
+impl PoleRepair {
+    /// The surface-pole repair in a line, for a repair report.
+    pub fn summary(&self) -> String {
+        let mut done = Vec::new();
+        if self.collapsed_poles > 0 {
+            done.push(format!("{} surface poles tightened (largest deviation {:.2e} mm)", self.collapsed_poles, self.largest_deviation));
+        }
+        if self.widened_domains > 0 {
+            done.push(format!("{} analytic surface domains widened", self.widened_domains));
+        }
+        if self.collapsed_slivers > 0 {
+            done.push(format!("{} degenerate sliver faces collapsed (largest deviation {:.2e} mm)", self.collapsed_slivers, self.largest_deviation));
+        }
+        format!("{}; SMLib's check fails {} tests, was {}", done.join(", "), self.failed[1], self.failed[0])
+    }
+}
+
+/// Result of attempting near-singular surface boundary repair on a `Body`.
+pub(crate) enum PoleRepairOutcome {
+    Healed(Box<Body>, PoleRepair),
+    Unchanged,
+}
+
+/// Tightens near-singular spline boundary poles and widens narrow unbounded analytic face
+/// domains (`SmSurface::Test #5`) up to `max_dev`, keeping the result only when SMLib takes it
+/// and its SMLib check fails fewer tests than both the deciding solidcore check and SMLib's own
+/// check of `body`, with zero regressed test classes.
+pub(crate) fn repair_surface_poles(body: &Body, max_dev: f64, own: Option<&CheckFailure>) -> Result<PoleRepairOutcome> {
+    let Some(form) = body.ops_body() else {
+        return Ok(PoleRepairOutcome::Unchanged);
+    };
+    let (ops, order) = &*form;
+    let repair = || solidcore_ops::heal::repair_surface_poles(ops, order, max_dev);
+    let repaired = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, repair),
+        None => repair(),
+    };
+    let (repaired, report) = repaired.map_err(|e| match e {
+        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("surface pole repair: {m}")),
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
+    })?;
+    let Some(repaired) = repaired else {
+        log::debug!(
+            target: "repair",
+            "surface pole repair not kept: {:?} ({} refused: {:?})",
+            report.why_not,
+            report.refused.len(),
+            report.refused,
+        );
+        return Ok(PoleRepairOutcome::Unchanged);
+    };
+    let Some(before) = report.before.as_ref() else {
+        log::debug!(target: "repair", "surface pole repair not kept: no check of the body decided it");
+        return Ok(PoleRepairOutcome::Unchanged);
+    };
+    let out = Body::from_record(repaired.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    if let Some(refused) = out.smlib_refusal() {
+        log::debug!(target: "repair", "surface pole repair not kept: SMLib refuses the repaired body: {}", refused.why);
+        return Ok(PoleRepairOutcome::Unchanged);
+    }
+    let check = crate::validation::failing_check(&out).map_err(|e| match e {
+        e @ KernelError::Internal(_) => e,
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the repaired body: {e}"))),
+    })?;
+    if let Some(why) = worse(before, check.as_ref()) {
+        log::debug!(target: "repair", "surface pole repair not kept: {why}");
+        return Ok(PoleRepairOutcome::Unchanged);
+    }
+    let checked;
+    let own = if check.is_some() || before.failures == 0 {
+        match own {
+            Some(own) => Some(own),
+            None => {
+                checked = crate::validation::failing_check(body).map_err(|e| match e {
+                    e @ KernelError::Internal(_) => e,
+                    _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+                    e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
+                })?;
+                checked.as_ref()
+            }
+        }
+    } else {
+        None
+    };
+    if before.failures == 0 && own.is_none() {
+        log::debug!(target: "repair", "surface pole repair not kept: SMLib's check passes the body");
+        return Ok(PoleRepairOutcome::Unchanged);
+    }
+    if check.is_some()
+        && let Some(why) = own.map_or(Some("SMLib's check passes the body".to_string()), |own| worse_than(own, check.as_ref()))
+    {
+        log::debug!(target: "repair", "surface pole repair not kept: {why}");
+        return Ok(PoleRepairOutcome::Unchanged);
+    }
+    let before_failures = if before.failures > 0 { before.failures } else { own.map_or(0, |o| o.failures) };
+    let pole_repair = PoleRepair {
+        collapsed_poles: report.collapsed_poles,
+        widened_domains: report.widened_domains,
+        collapsed_slivers: report.collapsed_slivers,
+        largest_deviation: report.largest_deviation,
+        failed: [before_failures, check.as_ref().map_or(0, |c| c.failures)],
+        check,
+    };
+    Ok(PoleRepairOutcome::Healed(Box::new(out), pole_repair))
+}
+
 /// Whether the token over this thread's work is stopped.
 fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())

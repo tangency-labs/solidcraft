@@ -4919,14 +4919,51 @@ fn collapse_two_edge_faces_among_inner(
         let (Some(keep), Some(gone)) = (eu1::edge(b, use1)?, eu1::edge(b, use2)?) else {
             continue;
         };
-        if keep == gone {
-            continue;
+        if collapse_two_edge_face_pair(k, b, env, f, keep, gone, require_zero_area)?.is_some() {
+            collapsed = true;
         }
-        // the edges run between the same two vertices, the same way
-        let ends = edge::start_end_vertices(b, keep)?;
-        if ends != edge::start_end_vertices(b, gone)? || ends.0 == ends.1 || ends.0.is_none() {
-            continue;
-        }
+    }
+    Ok(collapsed)
+}
+
+/// Collapses two-edge face `f` by removing `gone` and moving its other-face uses onto `keep`.
+///
+/// Both edges must share the same two distinct vertices in the same direction, and each must
+/// bound `f` and one other face (`other_face` for `gone`). Returns `Ok(Some(other_face))` when
+/// collapsed, `Ok(None)` when the topology or area precondition does not hold.
+pub(crate) fn collapse_two_edge_face_pair(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+    keep: EdgeId,
+    gone: EdgeId,
+    require_unknown_area: bool,
+) -> Result<Option<FaceId>> {
+    if b.face(f).is_err() || keep == gone {
+        return Ok(None);
+    }
+    let loops = face2::loops(b, f, false, None)?;
+    let [l] = loops[..] else {
+        return Ok(None);
+    };
+    let lu = b.loop_(l)?.loopuse.ok_or_else(|| broken_link(LOOP_NO_LU))?;
+    let uses = lu1::edgeuses(b, lu, None, None)?;
+    let [use1, use2] = uses[..] else {
+        return Ok(None);
+    };
+    let (Some(e1), Some(e2)) = (eu1::edge(b, use1)?, eu1::edge(b, use2)?) else {
+        return Ok(None);
+    };
+    if !((e1 == keep && e2 == gone) || (e1 == gone && e2 == keep)) {
+        return Ok(None);
+    }
+    // the edges run between the same two vertices, the same way
+    let ends = edge::start_end_vertices(b, keep)?;
+    if ends != edge::start_end_vertices(b, gone)? || ends.0 == ends.1 || ends.0.is_none() {
+        return Ok(None);
+    }
+    if require_unknown_area {
         // the loop has no area; a test that could not answer reads as area, except that a
         // cancellation (or an unported status) stops the collapse, never swallowed (#21915)
         let area =
@@ -4934,78 +4971,77 @@ fn collapse_two_edge_faces_among_inner(
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 area => area,
             };
-        if require_zero_area && !matches!(area, Ok(OrientType::Unknown)) {
-            continue;
+        if !matches!(area, Ok(OrientType::Unknown)) {
+            return Ok(None);
         }
-        // each edge is used by this face and by one other, as a solid edge is
-        let (Some(rest_keep), Some(rest_drop)) = (
-            other_face_edge_uses(b, keep, f)?,
-            other_face_edge_uses(b, gone, f)?,
-        ) else {
-            continue;
-        };
-        // the uses of the other edge, in the order the list keeps its pairs: the use that
-        // runs with the list's primary use first, on the opposite side of the face
-        let primary = eu1::orientation(b, rest_keep[0])?;
-        let drop_pair = if eu1::orientation(b, rest_drop[0])? == primary {
-            rest_drop
-        } else {
-            [rest_drop[1], rest_drop[0]]
-        };
-        let (Some(r_keep), Some(r_drop)) =
-            (eu1::radial(b, rest_keep[0])?, eu1::radial(b, drop_pair[0])?)
-        else {
-            continue;
-        };
-        if eu1::orientation(b, drop_pair[0])? != primary
-            || eu1::orientation(b, rest_keep[1])? == primary
-            || eu1::orientation(b, drop_pair[1])? == primary
-            || eu1::face(b, r_keep)? != Some(f)
-            || eu1::face(b, r_drop)? != Some(f)
-            || eu1::faceuse(b, r_keep)? == eu1::faceuse(b, r_drop)?
-        {
-            continue;
-        }
-        let Some(other_face) = eu1::face(b, drop_pair[0])? else {
-            continue;
-        };
+    }
+    // each edge is used by this face and by one other, as a solid edge is
+    let (Some(rest_keep), Some(rest_drop)) = (
+        other_face_edge_uses(b, keep, f)?,
+        other_face_edge_uses(b, gone, f)?,
+    ) else {
+        return Ok(None);
+    };
+    // the uses of the other edge, in the order the list keeps its pairs: the use that
+    // runs with the list's primary use first, on the opposite side of the face
+    let primary = eu1::orientation(b, rest_keep[0])?;
+    let drop_pair = if eu1::orientation(b, rest_drop[0])? == primary {
+        rest_drop
+    } else {
+        [rest_drop[1], rest_drop[0]]
+    };
+    let (Some(r_keep), Some(r_drop)) =
+        (eu1::radial(b, rest_keep[0])?, eu1::radial(b, drop_pair[0])?)
+    else {
+        return Ok(None);
+    };
+    if eu1::orientation(b, drop_pair[0])? != primary
+        || eu1::orientation(b, rest_keep[1])? == primary
+        || eu1::orientation(b, drop_pair[1])? == primary
+        || eu1::face(b, r_keep)? != Some(f)
+        || eu1::face(b, r_drop)? != Some(f)
+        || eu1::faceuse(b, r_keep)? == eu1::faceuse(b, r_drop)?
+    {
+        return Ok(None);
+    }
+    let Some(other_face) = eu1::face(b, drop_pair[0])? else {
+        return Ok(None);
+    };
 
-        delete_face_in(
-            k,
-            b,
-            env,
-            &mut DeletionMarks::Retained,
-            f,
-            DeleteFaceOptions {
-                delete_edges_vertices: false,
-                do_region_nesting: false,
-                region_to_keep: None,
-            },
-            None,
-        )?;
+    delete_face_in(
+        k,
+        b,
+        env,
+        &mut DeletionMarks::Retained,
+        f,
+        DeleteFaceOptions {
+            delete_edges_vertices: false,
+            do_region_nesting: false,
+            region_to_keep: None,
+        },
+        None,
+    )?;
 
-        // the other face's uses move to the edge that stays
-        for eu in drop_pair {
-            b.edgeuse_mut(eu)?.edge = Some(keep);
-        }
-        let tolerance = b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance);
-        {
-            let kept = b.edge_mut(keep)?;
-            kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
-            kept.tolerance = tolerance;
-        }
-        b.edge_mut(gone)?.edgeuses.clear();
-        for l in face2::loops(b, other_face, false, None)? {
-            for used in &mut b.loop_mut(l)?.edges {
-                if used.edge == gone {
-                    used.edge = keep;
-                }
+    // the other face's uses move to the edge that stays
+    for eu in drop_pair {
+        b.edgeuse_mut(eu)?.edge = Some(keep);
+    }
+    let tolerance = b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance);
+    {
+        let kept = b.edge_mut(keep)?;
+        kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
+        kept.tolerance = tolerance;
+    }
+    b.edge_mut(gone)?.edgeuses.clear();
+    for l in face2::loops(b, other_face, false, None)? {
+        for used in &mut b.loop_mut(l)?.edges {
+            if used.edge == gone {
+                used.edge = keep;
             }
         }
-        edge::destroy(k, b, gone, env)?;
-        collapsed = true;
     }
-    Ok(collapsed)
+    edge::destroy(k, b, gone, env)?;
+    Ok(Some(other_face))
 }
 
 /// The two uses of `e` that are not on face `f`, in the order of the edge's use list, when

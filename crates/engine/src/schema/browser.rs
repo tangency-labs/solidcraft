@@ -110,6 +110,9 @@ pub struct RepairDone {
     /// healed without growing tolerances, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seam_healed: Option<String>,
+    /// Near-singular surface poles tightened or narrow analytic domains widened (`SmSurface::Test #5`), in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poles_repaired: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
