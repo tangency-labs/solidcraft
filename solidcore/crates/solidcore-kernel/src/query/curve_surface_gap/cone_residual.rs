@@ -1108,8 +1108,8 @@ pub(super) fn cone_net_residual(k: &Kernel, cone: &Cone, net: &Nurbs) -> Result<
 /// does not meet the net's (a bound over the whole net holds over any part of it).
 ///
 /// A bound found is kept in the kernel's certificates ([`Proof::ConeNetResidual`]) under the
-/// cone, the net and the window, with the kernel's tolerances (the seam's reach reads its zone
-/// tolerance), and given back for the same inputs: a face move
+/// cone, its out-of-bounds flag, the net and the window, with the kernel's tolerances (the
+/// seam's reach reads its zone tolerance), and given back for the same inputs: a face move
 /// carries every trim of its body again, and each trim's bound asks for this residual before
 /// it looks for its own kept answer, so a plate's later holes swept the cylinder nets of every
 /// hole before them again (#21609, #27064). The sweep reads nothing else (of the kernel, only
@@ -1142,8 +1142,9 @@ pub(super) fn cone_net_residual_within(
 }
 
 /// The key [`cone_net_residual_within`] keeps its bound under: everything the sweep reads
-/// (the cone's content, the net's degrees, counts, knots and control points, and the
-/// window), with the kernel's tolerances and fixes. `None` for a kernel that keeps no
+/// (the cone's content, its out-of-bounds flag, which the content leaves out as a solve's
+/// scope and which decides the clamp, the net's degrees, counts, knots and control points,
+/// and the window), with the kernel's tolerances and fixes. `None` for a kernel that keeps no
 /// memo or a cone with no digest.
 fn residual_key(
     k: &Kernel,
@@ -1153,6 +1154,7 @@ fn residual_key(
 ) -> Option<ContentId> {
     certificates::key(k, Proof::ConeNetResidual, true, |d| {
         cone.content(d)?;
+        d.bool(cone.rev.is_out_of_bounds_enabled());
         let Nurbs {
             p,
             q,
