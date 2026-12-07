@@ -24212,18 +24212,56 @@ fn replay_planned(
                         None => groups.push((ti, vec![i])),
                     }
                 }
-                // Validate the entire copy before blending any of its bodies. The blend
-                // picker accepts nearby edges for interactive picks; a transformed pick must
-                // actually land on an edge, or it can silently bevel a different slot.
+                // Compare against the seed's input edges, not an absolute click tolerance:
+                // interactive picks can be off the edge. Validate the whole copy atomically.
                 let mut missing = false;
-                for (ti, idx) in &groups {
-                    let mb = st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?;
-                    let edge_indices: Vec<usize> = (0..mb.body.edge_count()).collect();
-                    for i in idx {
-                        let p = moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
-                        let hit = mb.body.closest_to_point(&[], &edge_indices, (*p).into())?;
-                        if !hit.is_some_and(|hit| hit.distance <= 1e-6) {
-                            missing = true;
+                if let Some((_, before, _)) = inputs.history.seed_inputs(vals, src) {
+                    for (ti, idx) in &groups {
+                        let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
+                        for i in idx {
+                            let source_pick = *found.get(*i).ok_or_else(|| DocError::Invalid("missing blend source pick".into()))?;
+                            let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
+                            let source_body = blend_target(before, &None, &[source_pick])?;
+                            let source = &before.bodies.get(source_body).ok_or_else(|| DocError::Invalid("missing blend source body".into()))?.body;
+                            // Query individual exact curves so the closest edge retains its identity.
+                            let nearest = |body: &kernel::Body, point: Vec3| -> Result<Option<(usize, f64)>> {
+                                let mut best: Option<(usize, f64)> = None;
+                                for edge in 0..body.edge_count() {
+                                    if let Some(hit) = body.closest_to_point(&[], &[edge], point.into())?
+                                        && best.is_none_or(|(_, distance)| hit.distance < distance)
+                                    {
+                                        best = Some((edge, hit.distance));
+                                    }
+                                }
+                                Ok(best)
+                            };
+                            let (Some((se, sd)), Some((ce, cd))) = (nearest(source, source_pick)?, nearest(target, copy_pick)?) else {
+                                missing = true;
+                                continue;
+                            };
+                            if cd > sd + 1e-6 {
+                                missing = true;
+                                continue;
+                            }
+                            let sg = kernel::edge_geometry(source, &[se])?;
+                            let cg = kernel::edge_geometry(target, &[ce])?;
+                            let transform = each.get(*i).map_or(m, |(m, _)| m);
+                            // Compare geometric loci, not curve parameters: booleans can move
+                            // a circle's seam or reparameterize a copied intersection curve.
+                            // Endpoints of straight edges still enforce length and direction.
+                            let inverse = crate::mat_inverse(transform).ok_or_else(|| DocError::Invalid("invalid blend copy transform".into()))?;
+                            for fraction in [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
+                                let sp = sg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(transform, p));
+                                let cp = cg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(&inverse, p));
+                                for (body, edge, point) in [(target, ce, sp), (source, se, cp)] {
+                                    let Some(point) = point else {
+                                        missing = true;
+                                        continue;
+                                    };
+                                    let hit = body.closest_to_point(&[], &[edge], point.into())?;
+                                    missing |= !hit.is_some_and(|hit| hit.distance <= 1e-6);
+                                }
+                            }
                         }
                     }
                 }
