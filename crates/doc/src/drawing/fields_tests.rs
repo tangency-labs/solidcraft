@@ -434,7 +434,7 @@ fn a_sheets_scale_is_the_one_its_base_views_share() {
 fn a_view_at_a_scale_of_its_own_leaves_the_sheet_its_main_scale() {
     use crate::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
     use crate::drawing::view::DetailBoundary;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut d = drawing();
     let scale = |d: &Drawing| [0, 1, 2].map(|at| shown(d, at, None, vec![field(Source::Sheet, "scale")]));
     let mut ids = IdSource::seeded(763);

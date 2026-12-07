@@ -64,3 +64,32 @@ fn offset_torus_face() {
     let v = volume(&mut s);
     assert!((v - 2.0 * PI * PI * 20.0 * 36.0).abs() < 1e-3 * v, "{v}");
 }
+
+/// #22792: a ball R 1200 with its top cut off at z = 720, a notch R 115 cut from z = -240 up
+/// through the top across the sphere's seam, then split at z = -240, and the part above shelled
+/// 120 inward, closed. Split Body leaves the part's floor rim as two arcs (its rim is a chain of
+/// two edges), and the shell was refused: the offset of the sphere "loses its surface's seam,
+/// which meets the face's boundary at 1 end on 2 rims". By hand (solidcore's offset tests,
+/// `a_split_sphere_notched_across_its_seam_shells_closed`) the shelled part is
+/// 1571977505.58073713 mm³.
+#[test]
+fn a_split_sphere_notched_across_its_seam_shells_closed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0.0, 0.0, 0.0], "radius": 1200.0, "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 2402.0, "width": 2402.0, "height": 1200.0, "corner": [-1201.0, -1201.0, 720.0], "operation": "cut", "targets": ["Part"]}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 115.0, "height": 960.0, "base": [953.1202002269408, 114.72525406097867, -240.0], "axis": "Z", "operation": "cut", "targets": ["Part"]}),
+    );
+    run(&mut s, "solid.split_body", json!({"body": "Part", "plane": {"origin": [0.0, 0.0, -240.0], "normal": [0.0, 0.0, 1.0]}}));
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 120.0, "body": "Part"}));
+    let got = solidcraft_kernel::measure(&s.model.state().body("Part").unwrap().body).unwrap().volume;
+    // the hand value 1571977505.58073713, as the nearest f64
+    let want = 1_571_977_505.580_737;
+    assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
+}

@@ -1,7 +1,7 @@
 //! Helpers to read hostile JSON parameters.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{Expr, FeatureId, PatternAddress, PatternMemberIdentity, PatternMemberKey, PatternStep};
 
 use crate::{EngineError, Result, kernel};
@@ -336,18 +336,16 @@ pub fn string_list_or_default(p: &Value, k: &str) -> Vec<String> {
 }
 
 /// A continuity word (`g0` … `g4`, [`kernel::Continuity::parse`]) for `what` (the key or entry
-/// it was given as), refused when it is not a word and when `by` does not build that order: the
-/// kernel's [`kernel::Construction`] table says which orders it does.
+/// it was given as), refused when it is not a word and when neither the active kernel nor
+/// solidcore, its fallback, builds that order ([`kernel::built_by`]).
 pub fn continuity(cmd: &str, v: Option<&Value>, what: &str, by: kernel::Construction) -> Result<kernel::Continuity> {
-    let (lowest, highest) = by.orders();
+    let levels = kernel::solidcore_levels(by);
+    let (lowest, highest) = (levels.lowest, levels.highest);
     let g = v
         .and_then(Value::as_str)
         .and_then(kernel::Continuity::parse)
         .ok_or_else(|| bad(cmd, format!("{what} must be {}", kernel::Continuity::words(lowest, highest))))?;
-    g.built_by(by).map_err(|e| match e {
-        kernel::KernelError::Invalid(why) => bad(cmd, format!("{what}: {why}")),
-        other => other.into(),
-    })
+    kernel::built_by(g, by).map_err(|kernel::api::NotBuilt(why)| bad(cmd, format!("{what}: {why}")))
 }
 
 /// Whether any text in `p` is shaped like a definition, `name = expression` (#4071), so the

@@ -109,8 +109,8 @@ mod tests {
         d.configs.columns = vec![crate::config::Column::Param("L".into())];
         let ids = [d.allocate_id().unwrap(), d.allocate_id().unwrap()];
         d.configs.rows = vec![
-            crate::config::ConfigRow { id: ids[0], name: "Short".into(), cells: vec!["25 mm".into()] },
-            crate::config::ConfigRow { id: ids[1], name: "Long".into(), cells: vec!["30 mm".into()] },
+            std::sync::Arc::new(crate::config::ConfigRow { id: ids[0], name: "Short".into(), cells: vec!["25 mm".into()] }),
+            std::sync::Arc::new(crate::config::ConfigRow { id: ids[1], name: "Long".into(), cells: vec!["30 mm".into()] }),
         ];
         d.apply_configuration("Long").unwrap();
         let mut old: Value = serde_json::from_str(&d.to_json()).unwrap();
@@ -137,7 +137,8 @@ mod tests {
         let mut d = crate::Document::new("Plate");
         d.set_param("L", "25 mm", None, None).unwrap();
         d.configs.columns = vec![crate::config::Column::Param("L".into())];
-        d.configs.rows = vec![crate::config::ConfigRow { id: d.allocate_id().unwrap(), name: "Long".into(), cells: vec!["30 mm".into()] }];
+        d.configs.rows =
+            vec![std::sync::Arc::new(crate::config::ConfigRow { id: d.allocate_id().unwrap(), name: "Long".into(), cells: vec!["30 mm".into()] })];
         d.configs.active = Some("Long".into());
         let mut newer: Value = serde_json::from_str(&d.to_json()).unwrap();
         newer["format"] = Value::from(crate::format::format_string(crate::format::FORMAT + 1));
