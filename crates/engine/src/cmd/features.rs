@@ -345,7 +345,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MIRROR_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
+            "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements) | components: [component or occurrence names] (placed again as their mirror image, as component.mirror: as?, symmetry?, follow?); ",
             "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin)",
         )),
     CommandSpec::new("solid.hole", "Hole", hole).begins_edit()
@@ -5191,6 +5191,10 @@ fn mirror_plane(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Pla
 
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.mirror";
+    if !string_list(cmd, p, "components")?.is_empty() {
+        // Placed again as the mirror image; the plane is in the active component's frame.
+        return super::component::mirror::mirror(s, p, cmd, s.active_component);
+    }
     let bodies = string_list(cmd, p, "bodies")?;
     let explicit_placements = body_placements(p, cmd)?;
     if !explicit_placements.is_empty() && bodies.is_empty() {
