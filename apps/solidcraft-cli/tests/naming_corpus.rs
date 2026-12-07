@@ -24,10 +24,10 @@ use solidcraft_engine::geom::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::{FaceAttachmentStatus, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, naming};
-use solidcraft_engine::kernel::api::record::Vec3;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -593,8 +593,9 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         "NAMING_CORPUS_KERNEL compares with solidcore: unset SOLIDCRAFT_KERNEL (it is `{asked}`)"
     );
     // The kernel `SOLIDCRAFT_KERNEL` names, as the CLI registers it (none by default, and none for
-    // the loopback, which the router handles itself).
-    solidcraft_cli::install_kernel();
+    // the loopback, which the router handles itself, unless `SOLIDCRAFT_LOOPBACK_OPERATIONS=1`
+    // registers its operations).
+    let registered = solidcraft_cli::install_kernel();
     let designs = designs();
     // Every design is built twice, as two jobs: (design, which build). The heaviest go first.
     for heavy in HEAVIEST {
@@ -632,6 +633,15 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
     }
     if let Some(report) = record_reads_report() {
         eprintln!("{report}");
+    }
+    // What fell back to solidcore with a kernel registered, by kind: the operations it has yet to
+    // take.
+    if let Some(kernel) = registered {
+        let fallbacks = solidcraft_kernel::held_kernel::fallbacks();
+        eprintln!("kernel {kernel}: {} fallback(s) to solidcore", fallbacks.iter().map(|(_, n)| n).sum::<u64>());
+        for (what, n) in &fallbacks {
+            eprintln!("  {n:>6}  {what}");
+        }
     }
     let mut problems = Vec::new();
     if let Some((report, verdict)) = kernel_report(&results) {

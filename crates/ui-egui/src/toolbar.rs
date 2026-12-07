@@ -3514,7 +3514,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         // Alt+1 to Alt+9 show the shown design's first to ninth view (Ctrl+1 to Ctrl+7 keep
-        // turning the view cube).
+        // turning the view).
         if shown
             && mods.alt
             && !mods.command
