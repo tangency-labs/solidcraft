@@ -8299,6 +8299,8 @@ impl Document {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 used.extend(sketch.dimension_params().into_iter().cloned());
                 used.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
+                // The words of a text read parameters in their own syntax (`'Size ' + number(w)`).
+                used.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
             }
             if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
                 used.extend(joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).flat_map(|e| expr::references(e)));
@@ -8314,6 +8316,11 @@ impl Document {
         }
         for p in &self.params {
             used.extend(expr::references(&p.expr));
+        }
+        // A text parameter built from parameters (`'Size ' + number(w)`) is never pruned, so what it
+        // reads stays, whether or not a sketch word uses it.
+        for p in self.text_params.iter().filter(|p| p.built) {
+            used.extend(crate::text_params::references(&p.text));
         }
         used
     }
