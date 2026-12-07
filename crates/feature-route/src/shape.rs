@@ -35,11 +35,15 @@ pub struct ShapeAnchor {
 /// How finely and how long the shape is solved.
 #[derive(Clone, Copy, Debug)]
 pub struct ShapeOptions {
-    /// Segments for the whole route, shared out by length, at least 4 a span.
+    /// Segments for the whole route, shared out by length, at least 4 a span; at most
+    /// [`MAX_SEGMENTS`].
     pub segments: usize,
     /// Newton steps before the solve gives up.
     pub max_iterations: usize,
 }
+
+/// The most segments [`ShapeOptions::segments`] may ask for.
+pub const MAX_SEGMENTS: usize = 1024;
 
 impl Default for ShapeOptions {
     fn default() -> Self {
@@ -56,6 +60,16 @@ pub struct SpanShape {
     pub points: Vec<Vec3>,
     /// Each segment's unit direction (a seed for the next pose).
     tangents: Vec<Vec3>,
+}
+
+impl SpanShape {
+    /// Whether the span lies straight between its anchors: its length their distance.
+    fn pulled_straight(&self) -> bool {
+        match (self.points.first(), self.points.last()) {
+            (Some(&a), Some(&b)) => self.length_mm - (b - a).len() <= 1e-7 * self.length_mm.max(1e-9),
+            _ => false,
+        }
+    }
 }
 
 /// A bend of the solved shape: where the centreline turns at a point between two segments.
@@ -103,6 +117,15 @@ pub enum ShapeError {
     /// Newton's method did not settle within its steps: the steps taken and how far the spans'
     /// ends still miss their anchors, mm.
     Unsettled { iterations: usize, residual_mm: f64 },
+    /// Span `span` is pulled straight, so the cable cannot leave anchor `anchor` (one of the
+    /// span's two) along that anchor's direction: it needs more length to turn there.
+    Straightened { span: usize, anchor: usize },
+}
+
+/// A direction given at an anchor (a clip's axis) as a unit vector; `None` for one of no
+/// length or not finite.
+pub fn unit_direction(d: Vec3) -> Option<Vec3> {
+    d.normalized().filter(|u| u.is_finite())
 }
 
 impl Shape {
@@ -128,6 +151,10 @@ impl Shape {
         let mut out = Vec::new();
         let mut previous: Option<(Vec3, f64)> = None;
         for (s, span) in self.spans.iter().enumerate() {
+            // A span of no length (two anchors at one point) has no direction to compare.
+            if !(span.length_mm > 0.0) {
+                continue;
+            }
             let h = span.length_mm / span.tangents.len().max(1) as f64;
             for (i, &t) in span.tangents.iter().enumerate() {
                 if let Some((before, h_before)) = previous {
@@ -390,8 +417,9 @@ impl Problem {
         if lengths.len() != spans {
             return Err(ShapeError::Invalid("give one length a span"));
         }
-        if !(1..=4096).contains(&options.segments) || !(1..=10_000).contains(&options.max_iterations) {
-            return Err(ShapeError::Invalid("segments 1…4096 and iterations 1…10000"));
+        // The Newton matrix is dense, two unknowns a segment: 1024 segments keep it near 70 MB.
+        if !(1..=MAX_SEGMENTS).contains(&options.segments) || !(1..=10_000).contains(&options.max_iterations) {
+            return Err(ShapeError::Invalid("segments 1…1024 and iterations 1…10000"));
         }
         if anchors.iter().any(|a| !a.point.is_finite()) || lengths.iter().any(|l| !l.is_finite() || *l < 0.0) {
             return Err(ShapeError::Invalid("anchors and lengths must be finite, lengths not below 0"));
@@ -400,7 +428,7 @@ impl Problem {
         for a in anchors {
             directions.push(match a.direction {
                 None => None,
-                Some(d) => Some(d.normalized().filter(|u| u.is_finite()).ok_or(ShapeError::Invalid("an anchor direction has no length"))?),
+                Some(d) => Some(unit_direction(d).ok_or(ShapeError::Invalid("an anchor direction has no length"))?),
             });
         }
         let points: Vec<Vec3> = anchors.iter().map(|a| a.point).collect();
@@ -415,10 +443,21 @@ impl Problem {
         let mut taut = false;
         for s in 0..spans {
             let reach = chords[s].len();
-            if reach > lengths[s] + 1e-9 * scale {
+            // Measured against the span itself, not where it lies: a gap is as short a
+            // millimetre from the origin as a kilometre away.
+            if reach > lengths[s] + 1e-9 * lengths[s].max(reach) {
                 return Err(ShapeError::TooShort { first: s, last: s, deficit_mm: reach - lengths[s] });
             }
             if lengths[s] - reach <= 1e-7 * lengths[s].max(1e-9) {
+                // Pulled straight: it leaves each end along its chord, which an anchor's
+                // direction must then be (to about a milliradian).
+                if let Some(along) = chords[s].normalized() {
+                    for anchor in [s, s + 1] {
+                        if directions[anchor].is_some_and(|d| d.dot(along) < 1.0 - 5e-7) {
+                            return Err(ShapeError::Straightened { span: s, anchor });
+                        }
+                    }
+                }
                 frozen[s] = true;
                 held[s] = reach;
                 taut = true;
@@ -494,7 +533,9 @@ impl Problem {
             let chord = self.chords[s];
             let mut ts: Vec<Vec3> = if self.frozen[s] {
                 vec![chord.normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0)); self.n[s]]
-            } else if let Some(sh) = seed {
+            } else if let Some(sh) = seed.filter(|sh| !sh.spans[s].pulled_straight()) {
+                // A span the seed had pulled straight has all its directions alike, which
+                // cannot open into a slack span: it starts from an arc instead.
                 let old = &sh.spans[s];
                 let before = match (old.points.first(), old.points.last()) {
                     (Some(a), Some(b)) => *b - *a,
@@ -1319,5 +1360,46 @@ mod tests {
         let far = [tied(v(f64::MAX, 0.0, 0.0)), tied(v(-f64::MAX, 0.0, 0.0))];
         assert!(shape(&far, &[1.0], None, ShapeOptions::default()).is_err());
         assert!(matches!(shape(&a, &[2.0], None, ShapeOptions { segments: 0, ..ShapeOptions::default() }), Err(ShapeError::Invalid(_))));
+        // The dense Newton matrix is bounded before it is made.
+        let many = ShapeOptions { segments: MAX_SEGMENTS + 1, ..ShapeOptions::default() };
+        assert!(matches!(shape(&a, &[2.0], None, many), Err(ShapeError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_short_cable_is_as_short_far_from_the_origin() {
+        for x in [0.0, 1e6, 1e9] {
+            let a = [tied(v(x, 0.0, 0.0)), tied(v(x + 50.0, 0.0, 0.0))];
+            match shape(&a, &[49.5], None, ShapeOptions::default()) {
+                Err(ShapeError::TooShort { deficit_mm, .. }) => assert!((deficit_mm - 0.5).abs() < 1e-3, "{x}: {deficit_mm}"),
+                other => panic!("{x}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_taut_span_cannot_leave_an_anchor_across_its_direction() {
+        let along = |d: Vec3| [ShapeAnchor { point: v(0.0, 0.0, 0.0), hold: Hold::Tied, direction: Some(d) }, tied(v(50.0, 0.0, 0.0))];
+        assert!(matches!(
+            shape(&along(v(0.0, 1.0, 0.0)), &[50.0], None, ShapeOptions::default()),
+            Err(ShapeError::Straightened { span: 0, anchor: 0 })
+        ));
+        let straight = shape(&along(v(1.0, 0.0, 0.0)), &[50.0], None, ShapeOptions::default()).unwrap();
+        assert!(straight.taut && straight.tightest().is_none());
+    }
+
+    #[test]
+    fn a_cable_pulled_straight_at_one_pose_goes_slack_at_the_next() {
+        let at = |x: f64| [tied(v(0.0, 0.0, 0.0)), tied(v(x, 0.0, 0.0))];
+        let taut = shape(&at(100.0), &[100.0], None, ShapeOptions::default()).unwrap();
+        assert!(taut.taut);
+        let slack = shape(&at(90.0), &[100.0], Some(&taut), ShapeOptions::default()).unwrap();
+        assert!((slack.length_mm() - 100.0).abs() < 1e-6 && slack.tightest().is_some(), "{slack:?}");
+    }
+
+    #[test]
+    fn a_span_of_no_length_makes_no_bend() {
+        let a = [tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 0.0, 0.0)), tied(v(0.0, 10.0, 0.0))];
+        let solved = shape(&a, &[0.0, 10.0], None, ShapeOptions::default()).unwrap();
+        assert!(solved.tightest().is_none(), "{:?}", solved.bends());
     }
 }

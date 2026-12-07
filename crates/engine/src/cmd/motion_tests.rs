@@ -4436,6 +4436,7 @@ fn a_saved_cable_holds_its_lengths_directions_and_slides() {
     let first = (40.0f64 * 40.0 + 12.0 * 12.0).sqrt();
     let spare = 79.8 - first - 30.0;
     let expected = [first + spare * first / (first + 30.0), 30.0 + spare * 30.0 / (first + 30.0)];
+    assert_eq!(lengths.len(), 2, "{listed}");
     assert!(lengths.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-9), "{listed}");
     assert_eq!(route["anchors"][0]["direction"], json!([0.0, -1.0, 0.0]), "{listed}");
     assert_eq!(route["anchors"][1]["slides"], true, "{listed}");
@@ -4459,6 +4460,21 @@ fn a_saved_cable_holds_its_lengths_directions_and_slides() {
         )
         .unwrap_err();
     assert!(e.to_string().contains("one length a span"), "{e}");
+    // New anchors further apart than the kept lengths reach are refused; the same anchors
+    // again keep them.
+    let wide = json!([
+        {"occurrence": "Lid", "point": [0, 30, 6]},
+        {"occurrence": "Base", "point": [0, -40, -6], "slides": true},
+        {"occurrence": "Base", "point": [30, -40, -6]}
+    ]);
+    let e = s.execute("route.edit", &json!({"route": id, "anchors": wide})).unwrap_err().to_string();
+    assert!(e.contains("spans 0 to 1 hold") && e.contains("shorter than their anchors"), "{e}");
+    run(&mut s, "route.edit", json!({"route": id, "anchors": anchors}));
+    // Across a sliding anchor only the sum must reach: 40 mm is short of the first span's
+    // 41.8, and with 40 more for the second (30) the run reaches.
+    run(&mut s, "route.edit", json!({"route": id, "lengths": [40, 40]}));
+    let e = s.execute("route.edit", &json!({"route": id, "lengths": [40, 30]})).unwrap_err().to_string();
+    assert!(e.contains("spans 0 to 1 hold 70 mm"), "{e}");
     run(&mut s, "route.edit", json!({"route": id, "lengths": null}));
     assert!(run(&mut s, "route.list", json!({}))["routes"][0]["lengths"].is_null());
     let refused = |s: &mut Session, params: Value, words: &str| {
@@ -4521,7 +4537,7 @@ fn route_check_solves_the_cable_shape_along_the_motion() {
     let tightest = along["shape"]["tightest"]["radius_mm"].as_f64().unwrap();
     assert!(tightest > 12.0, "{along}");
     assert_eq!(along["shape"]["poses_below_radius"].as_u64(), Some(0), "{along}");
-    assert!(along["shape"]["self_contact"].is_null(), "{along}");
+    assert_eq!(along["shape"].get("self_contact"), Some(&Value::Null), "{along}");
     // Without lengths there is no shape, and the reply is as before.
     let mut plain = hinge.clone();
     plain["anchors"] = lid_cable(true);

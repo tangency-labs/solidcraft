@@ -66,8 +66,10 @@ pub struct RouteAnchorParam {
     #[serde(default)]
     pub round: bool,
     /// The direction the cable must have at this anchor, travelling from the route's first
-    /// anchor towards its last (a clip's or gland's axis), as a world direction at the pose
-    /// shown; any length above 0. It turns with the part. Read only for a route with
+    /// anchor towards its last (a clip's or gland's axis), as a world direction where the
+    /// anchor's point is read (`route.create` and `route.edit`: as shown; `route.check`: where
+    /// the parts are placed, as Motion Trace reads the point); any length above 0. It turns
+    /// with the part. Read only for a route with
     /// `lengths`. Default: the cable takes whatever direction bends it least.
     #[serde(default)]
     pub direction: Option<[f64; 3]>,
@@ -350,14 +352,16 @@ pub struct RouteChecked {
 pub struct RouteShape {
     /// Every pose the motion reached.
     pub samples: Vec<RouteShapeSample>,
-    /// The tightest bend over every pose solved, or `null`: the cable runs straight throughout.
+    /// The tightest bend over the poses solved, or `null`: none of them bends the cable. Poses
+    /// not solved (too short, straightened, unsettled) are in `samples` only: read them there
+    /// before taking `null` for a straight cable.
     pub tightest: Option<RouteBend>,
     /// With `radius`: how many poses bend the cable tighter than it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poses_below_radius: Option<usize>,
     /// With an outside diameter (the call's `od` or the saved route's): the nearest the cable
     /// comes to itself, where two parts of it more than two diameters apart along it lie nearer
-    /// than the diameter, or `null`: nowhere.
+    /// than the diameter, or `null`: nowhere on the poses solved (`samples` lists the others).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_contact: Option<Option<RouteSelfContact>>,
 }
@@ -373,6 +377,9 @@ pub enum RouteShapeSample {
     TooShort { sample: usize, first: usize, last: usize, deficit_mm: f64 },
     /// The solve did not settle; `residual_mm` is how far a span's end still missed its anchor.
     Unsettled { sample: usize, residual_mm: f64 },
+    /// Span `span` is pulled straight, so the cable cannot leave anchor `anchor` along that
+    /// anchor's direction: it needs more length to turn there.
+    Straightened { sample: usize, span: usize, anchor: usize },
 }
 
 /// A bend of the solved cable.

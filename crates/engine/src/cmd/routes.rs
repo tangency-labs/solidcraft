@@ -192,7 +192,9 @@ fn make_anchor(s: &Session, given: &RouteAnchorParam, cmd: &str) -> Result<Route
         (placement.component, local, direction.map(|d| turned(&inverse, d)))
     };
     let direction = direction
-        .map(|d| d.normalized().filter(|u| u.is_finite()).ok_or_else(|| bad(cmd, "an anchor's `direction` must be [x, y, z] of some length")))
+        .map(|d| {
+            solidcraft_feature_route::shape::unit_direction(d).ok_or_else(|| bad(cmd, "an anchor's `direction` must be [x, y, z] of some length"))
+        })
         .transpose()?;
     let sources = s.doc.route_sources(&path);
     if let Some(source) = sources.iter().find(|source| !source.is_known()) {
@@ -241,16 +243,12 @@ fn cable_lengths(s: &Session, anchors: &[RouteAnchor], lengths: Option<Vec<f64>>
                     format!("`lengths` lists one length a span: {} for {} anchors", anchors.len().saturating_sub(1), anchors.len()),
                 ));
             }
-            let points = shown()?;
-            for (span, (l, pair)) in lengths.iter().zip(points.windows(2)).enumerate() {
+            for (span, l) in lengths.iter().enumerate() {
                 if !l.is_finite() || *l < 0.0 || *l >= 1e7 {
                     return Err(bad(cmd, format!("span {span}'s length must be a number of mm, 0 or more (smaller than 1e7)")));
                 }
-                let reach = (pair[1] - pair[0]).len();
-                if *l + 1e-9 * reach.max(1.0) < reach {
-                    return Err(bad(cmd, format!("span {span} holds {l} mm, shorter than its anchors are apart as shown ({reach} mm)")));
-                }
             }
+            reaches(anchors, &lengths, &shown()?, cmd)?;
             Ok(Some(lengths))
         }
         (None, Some(cut)) => {
@@ -262,6 +260,32 @@ fn cable_lengths(s: &Session, anchors: &[RouteAnchor], lengths: Option<Vec<f64>>
             })
         }
     }
+}
+
+/// Refuse `lengths` that cannot reach the anchors as shown: a tied span shorter than its
+/// anchors are apart, or spans joined by sliding anchors shorter together than theirs (length
+/// moves through a sliding anchor, so only the sum must reach).
+fn reaches(anchors: &[RouteAnchor], lengths: &[f64], points: &[Vec3], cmd: &str) -> Result<()> {
+    let reach: Vec<f64> = points.windows(2).map(|p| (p[1] - p[0]).len()).collect();
+    let mut first = 0;
+    for last in 0..lengths.len() {
+        // A run ends at a span whose far anchor is tied (or the route's end).
+        if anchors.get(last + 1).is_some_and(|a| a.slides) && last + 1 < lengths.len() {
+            continue;
+        }
+        let held: f64 = lengths[first..=last].iter().sum();
+        let apart: f64 = reach[first..=last].iter().sum();
+        if held + 1e-9 * apart.max(1.0) < apart {
+            let spans = if first == last {
+                format!("span {first} holds {held} mm, shorter than its")
+            } else {
+                format!("spans {first} to {last} hold {held} mm, shorter than their")
+            };
+            return Err(bad(cmd, format!("{spans} anchors are apart as shown ({apart} mm)")));
+        }
+        first = last + 1;
+    }
+    Ok(())
 }
 
 /// Each anchor's `round` and `slides`.
@@ -383,6 +407,7 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .transpose()?;
     let route = &s.doc.cable_routes[index];
+    let replaced = anchors.is_some();
     let anchors = anchors.unwrap_or_else(|| route.anchors.clone());
     let lengths = match (params.lengths, params.cut_length) {
         (Some(Some(_)), Some(_)) => return Err(bad(cmd, "give `lengths` or `cut_length`, not both")),
@@ -390,10 +415,21 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(Some(given)), None) => cable_lengths(s, &anchors, Some(given), None, cmd)?,
         (None, Some(cut)) => cable_lengths(s, &anchors, None, Some(cut), cmd)?,
         (Some(None), None) => None,
-        // Kept: they must still be one a span of the (possibly new) anchors.
+        // Kept: they must still be one a span of the new anchors, and reach them as shown. A
+        // name or diameter edit checks nothing: a motion may well have taken the cable past
+        // its reach, and Route Check reports that.
         (None, None) => match &route.lengths {
             Some(kept) if kept.len() + 1 != anchors.len() => {
                 return Err(bad(cmd, "the route holds one length a span: give `lengths` or `cut_length` for the new anchors, or `lengths: null`"));
+            }
+            Some(kept) if replaced => {
+                let shown = anchors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, anchor)| anchor_at(s, anchor, true).map_err(|broken| bad(cmd, format!("anchor {i} is broken: {}", broken.word()))))
+                    .collect::<Result<Vec<_>>>()?;
+                reaches(&anchors, kept, &shown, cmd)?;
+                Some(kept.clone())
             }
             kept => kept.clone(),
         },

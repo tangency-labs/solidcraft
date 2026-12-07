@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use solidcraft_doc::routes::{CableRoute, RouteAnchor};
 use solidcraft_feature_route::shape::{Hold, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
 use solidcraft_feature_route::{RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error};
-use solidcraft_geom::Vec3Geom;
 use solidcraft_geom::mesh_distance::TriangleSet;
 
 use crate::params::bad;
@@ -259,9 +258,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                     let inverse = solidcraft_doc::mat_inverse(&super::path_world(&placed, path, cmd)?)
                         .ok_or_else(|| bad(cmd, "the occurrence's placement is not invertible"))?;
                     let local = super::routes::turned(&inverse, Vec3::new(d[0], d[1], d[2]));
-                    let local = local
-                        .normalized()
-                        .filter(|u| u.is_finite())
+                    let local = solidcraft_feature_route::shape::unit_direction(local)
                         .ok_or_else(|| bad(cmd, "an anchor's `direction` must be [x, y, z] of some length"))?;
                     Ok((path.clone(), Some(local)))
                 })
@@ -423,6 +420,7 @@ fn shapes(
             }
             Err(ShapeError::TooShort { first, last, deficit_mm }) => samples.push(RouteShapeSample::TooShort { sample, first, last, deficit_mm }),
             Err(ShapeError::Unsettled { residual_mm, .. }) => samples.push(RouteShapeSample::Unsettled { sample, residual_mm }),
+            Err(ShapeError::Straightened { span, anchor }) => samples.push(RouteShapeSample::Straightened { sample, span, anchor }),
             Err(ShapeError::Invalid(why)) => return Err(bad(cmd, why)),
         }
     }
