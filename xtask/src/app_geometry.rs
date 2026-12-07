@@ -168,12 +168,23 @@ fn base(root: &Path, base_ref: Option<&str>) -> Result<(String, BTreeSet<String>
 /// The sites of revision `rev`, its Rust extracted into `dir`.
 fn sites_at(root: &Path, rev: &str, dir: &Path) -> Result<BTreeSet<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // A crate the revision does not have yet (one moved since) is left out: `git archive` fails on
+    // a pathspec that matches nothing, and `scan` skips it anyway.
+    let present = |c: &&&str| {
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["cat-file", "-e", &format!("{rev}:{c}")])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
     let mut archive = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(["archive", "--format=tar", rev, "--"])
         // The crates' Rust, and the assets' Rust their `#[path]` modules include.
-        .args(CRATES.iter().chain(&["assets"]).map(|c| format!(":(glob){c}/**/*.rs")))
+        .args(CRATES.iter().chain(&["assets"]).filter(present).map(|c| format!(":(glob){c}/**/*.rs")))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

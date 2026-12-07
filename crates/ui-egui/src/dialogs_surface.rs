@@ -43,11 +43,21 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"thickness": thickness, "symmetric": symmetric, "operation": OPS.get(*operation).copied().unwrap_or("new")});
         // `to_object`: the edges go up to the plane, face or body in the To Object input, not a
         // distance. An extension back to the surface's own bounds shows as Distance.
+        // `mode`: how the surface goes on past its edges, as the Continuity row shows it: 0
+        // natural (the default, not sent), 1 tangent (G1), 2 curvature (G2); a law extension (3)
+        // is kept as stored, with its angle.
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
-            FeatureKind::SurfaceExtend { distance, up_to, .. }) {
+            FeatureKind::SurfaceExtend { distance, up_to, mode, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
             to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
-        } => if *to_object { json!({}) } else { json!({"distance": distance}) };
+            mode: usize = 0 => extend_mode_index(*mode),
+        } => {
+            let mut p = if *to_object { json!({}) } else { json!({"distance": distance}) };
+            if let Some(word) = EXTEND_MODES.get(*mode).filter(|_| (1..EXTEND_LAW).contains(mode)) {
+                p["mode"] = json!(word);
+            }
+            p
+        };
         Fair("surface.fair", "ui.fair_surface_title", [("Surface or faces", BODIES | FACES, true)],
             FeatureKind::SurfaceFair { strength, iterations, keep_edges, tolerance, .. }) {
             strength: f64 = 1.0 => *strength,
@@ -345,6 +355,25 @@ const UNTRIM_HOLES: [&str; 3] = ["All", "Picked", "None"];
 /// How far Extend goes: a distance, or up to a picked plane, face or body.
 const EXTENTS: [&str; 2] = ["Distance", "To Object"];
 
+/// Extend's `mode` words by the dialog's index: natural, then tangent (G1) and curvature (G2), the
+/// Continuity row's levels, then law, which the dialog keeps but does not offer.
+const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
+const EXTEND_LAW: usize = 3;
+
+/// The levels an extension builds beside Natural: Tangent (G1) and Curvature (G2).
+const EXTEND_LEVELS: Levels = Levels::new(1, 2);
+
+/// A stored extension's mode as an index into [`EXTEND_MODES`].
+fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode) -> usize {
+    use solidcraft_engine::doc::ExtendMode;
+    match mode {
+        ExtendMode::Natural => 0,
+        ExtendMode::Tangent => 1,
+        ExtendMode::Curvature => 2,
+        ExtendMode::Law => EXTEND_LAW,
+    }
+}
+
 /// Extend's pick input for what the edges go up to: Extrude's To Object label, taking what
 /// `surface.extend`'s `up_to` takes.
 const EXTEND_TO: &str = "To Object";
@@ -530,13 +559,24 @@ pub(crate) fn rows(
             *symmetric = dir == 1;
             enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS).reveals(&[crate::dialogs::targets::TARGETS])]);
         }
-        Surf::Extend { distance, to_object } => {
+        Surf::Extend { distance, to_object, mode } => {
             let mut extent = usize::from(*to_object);
             render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
             *to_object = extent == 1;
             drafts.pick(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
             if !*to_object {
                 enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+            }
+            // The shared continuity picker, with Natural (the surface itself) first. A law
+            // extension has no row and stays as it was.
+            if *mode != EXTEND_LAW {
+                let mut level = (*mode > 0).then_some(*mode);
+                // Natural's own hover line first, then a line per level.
+                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(EXTEND_LEVELS, None));
+                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, EXTEND_LEVELS, &help, |field| {
+                    render(host, [field])
+                });
+                *mode = level.unwrap_or(0);
             }
         }
         Surf::Revolve { angle, symmetric, .. } => {
@@ -1722,10 +1762,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::SurfaceExtend { edges, mode, angle, up_to, neighbours, .. } => {
-            // The dialog edits the edges and the distance or the plane, face or body they go up to; the
-            // rest (a law extension's angle too) is kept as it was.
+            // The dialog edits the edges, the distance or the plane, face or body they go up to, and
+            // the continuity; the rest (a law extension with its angle too) is kept as it was.
+            // Natural, tangent and curvature are the Continuity row's; a law extension is kept.
             let mut extra = Map::new();
-            if !mode.is_natural() {
+            if *mode == solidcraft_engine::doc::ExtendMode::Law {
                 extra.insert("mode".into(), json!(mode));
             }
             if let Some(a) = angle {
