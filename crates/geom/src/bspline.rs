@@ -14,7 +14,7 @@
 pub use solidcore_tess::eval::basis::{Side, basis_derivatives, binomial, local_basis, local_basis_array};
 use std::ops::{Add, AddAssign, Mul, Sub};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 mod curve;
 mod interval;

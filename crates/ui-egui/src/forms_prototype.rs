@@ -34,6 +34,7 @@ mod soft_selection;
 mod surface;
 mod tool_panel;
 mod tools;
+pub(crate) use tools::{can_undo_insert_point, undo_insert_point};
 mod transform_feedback;
 mod transform_job;
 mod translation_snap;
@@ -759,6 +760,14 @@ fn select_all(app: &mut SolveApp) {
     }
     selection::sync(app);
 }
+/// Remove a transient Insert Point pick for Backspace or the configured Undo binding.
+pub(crate) fn undo_insert_point_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers) -> bool {
+    can_undo_insert_point(app)
+        && ((mods.is_none() && key == egui::Key::Backspace)
+            || crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods)).contains(&"edit.undo"))
+        && undo_insert_point(app)
+}
+
 /// Context shortcuts must never delete document bodies while a cage is being edited.
 pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
     if app.session.forms_prototype.is_none() {

@@ -1,0 +1,352 @@
+//! solidcore's curves and fitting ([`Curves`]): each the solidcore-ops call this crate's callers
+//! made before the interface existed, its refusal's words kept whole.
+
+use solidcore_ops::{curve, curve_fit, curve_knots, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
+use solidcore_record::brep::{Curve, Curve2};
+use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
+use solidcore_record::projection::PlanarSpline;
+use solidcore_record::{Plane, Seg2, Vec2};
+use solidcraft_kernel_api::curves::{RationalCurveRef, RimError, RimPiece};
+use solidcraft_kernel_api::{CurveRefused, CurveSample, Curves};
+
+use super::Solidcore;
+
+/// solidcore's refusal, in its words.
+fn refused(e: solidcore_ops::Error) -> CurveRefused {
+    CurveRefused(e.to_string())
+}
+
+fn rim_curve(source: RationalCurveRef<'_>) -> rational_rim::Curve<'_> {
+    rational_rim::Curve { degree: source.degree, knots: source.knots, ctrl: source.controls }
+}
+
+fn rim_pieces<'a>(source: impl ExactSizeIterator<Item = RimPiece<'a>>) -> Result<Vec<([f64; 2], rational_rim::Curve<'a>)>, RimError> {
+    // Limit the descriptor array before allocating. The kernel checks the knot and control data.
+    const MAX_PIECES: usize = 512;
+    if !(1..=MAX_PIECES).contains(&source.len()) {
+        return Err(RimError::Invalid("rational rim requires a bounded complete piece sequence".into()));
+    }
+    Ok(source.take(MAX_PIECES + 1).map(|(range, curve)| (range, rim_curve(curve))).collect())
+}
+
+fn rim_error(error: rational_rim::SplineError) -> RimError {
+    match error {
+        rational_rim::SplineError::Invalid(message) => RimError::Invalid(message),
+        rational_rim::SplineError::TooLarge(message) => RimError::TooLarge(message),
+    }
+}
+
+impl Curves for Solidcore {
+    fn rational_rim_gap(
+        &self,
+        first: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        second: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> Result<Option<f64>, RimError> {
+        rational_rim::rational_rim_gap(&rim_pieces(first)?, &rim_pieces(second)?, reversed, tolerance, work).map_err(rim_error)
+    }
+
+    fn rational_rim_to_native_gap(
+        &self,
+        fitted: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        native: RationalCurveRef<'_>,
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> Result<Option<f64>, RimError> {
+        rational_rim::rational_rim_to_native_gap(&rim_pieces(fitted)?, &rim_curve(native), reversed, tolerance, work).map_err(rim_error)
+    }
+
+    fn piece_plane_crossings(&self, pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
+        curve::piece_plane_crossings(pieces, plane).map_err(refused)
+    }
+
+    fn plane_section(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<PlaneSection, CurveRefused> {
+        curve::plane_section(curve, interval, plane).map_err(refused)
+    }
+
+    fn closest_point(&self, curve: &Curve, p: [f64; 3], tolerance: f64) -> Result<Option<CurvePoint>, CurveRefused> {
+        curve::closest_point(curve, p, tolerance).map_err(refused)
+    }
+
+    fn plane_crossings(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
+        curve::plane_crossings(curve, interval, plane).map_err(refused)
+    }
+
+    fn crossings(&self, a: &Curve, b: &Curve, along: Option<[f64; 3]>, tolerance: f64) -> Result<Vec<Crossing>, CurveRefused> {
+        curve::crossings(a, b, along, tolerance).map_err(refused)
+    }
+
+    fn join_curves(&self, a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
+        curve::join_curves(a, b, tolerance).map_err(refused)
+    }
+
+    fn cubic_pieces(&self, points: [[f64; 3]; 4]) -> Result<Vec<CubicPiece>, CurveRefused> {
+        curve::cubic_pieces(points).map_err(refused)
+    }
+
+    fn arc_through(&self, points: [[f64; 3]; 3]) -> Result<Curve, CurveRefused> {
+        curve::arc_through(points).map_err(refused)
+    }
+
+    fn closest_to_ray(&self, curve: &Curve, origin: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<Option<CurveRayPoint>, CurveRefused> {
+        curve::closest_to_ray(curve, origin, direction, tolerance).map_err(refused)
+    }
+
+    fn curve_interval(&self, curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]> {
+        solidcore_ops::label::curve_interval(curve, nurbs, interval)
+    }
+
+    fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused> {
+        curve::arc_length(curve, interval).map_err(refused)
+    }
+
+    fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused> {
+        curve::point_at_arc_length(curve, interval, from_end, distance)
+            .map(|s| CurveSample { parameter: s.parameter, point: s.point, tangent: s.tangent, past_end: s.past_end })
+            .map_err(refused)
+    }
+
+    fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused> {
+        curve_fit::fit_spline_bounds(pieces, near).map_err(refused)
+    }
+
+    fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused> {
+        curve_fit::curve_distance(a, b).map_err(refused)
+    }
+
+    fn join_bezier_pieces(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Curve, CurveRefused> {
+        let degree = pieces.first().map_or(0, |p| p.len().saturating_sub(1));
+        let knots: Vec<f64> = std::iter::repeat_n(0.0, degree + 1).chain(std::iter::repeat_n(1.0, degree + 1)).collect();
+        let run: Vec<sweep::Curve> = pieces
+            .iter()
+            .map(|p| sweep::Curve::Nurbs { degree, points: p.iter().map(|q| [q[0], q[1], 0.0, 1.0]).collect(), knots: knots.clone() })
+            .collect();
+        let joined = if let [one] = &run[..] { one.clone() } else { sweep::join_profile_pieces(&run).map_err(refused)? };
+        let sweep::Curve::Nurbs { knots, points, .. } = joined else {
+            return Err(CurveRefused("the pieces did not join into one spline".into()));
+        };
+        let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
+            return Err(CurveRefused("the spline has no knots".into()));
+        };
+        let curve = Curve::Spline { knots, points: points.iter().map(|p| [p[0], p[1], p[2]]).collect() };
+        let mut out = curve.clone();
+        let mut spent = 0.0;
+        for t in curve_knots::joints(&curve, [lo, hi]).map_err(refused)? {
+            // One copy at a time, while the bounds so far leave room; a knot no longer there, or a
+            // move past what is left, ends the knot's removals.
+            for _ in 0..degree {
+                match curve_knots::remove_knot(&out, t, (tolerance - spent).max(0.0)) {
+                    Ok((next, bound)) => {
+                        out = next;
+                        spent += bound;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn without_smooth_joints(&self, curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused> {
+        let Curve::Spline { knots, points } = curve else {
+            return Err(CurveRefused("only a clamped, unweighted spline has joints to take out".into()));
+        };
+        let degree = knots.len().checked_sub(points.len() + 1).ok_or_else(|| CurveRefused("the spline's knots do not fit its points".into()))?;
+        let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
+            return Err(CurveRefused("the spline has no knots".into()));
+        };
+        let mut out = curve.clone();
+        let mut spent = 0.0;
+        for t in curve_knots::joints(curve, [lo, hi]).map_err(refused)? {
+            for _ in 0..degree {
+                match curve_knots::remove_knot(&out, t, (tolerance - spent).max(0.0)) {
+                    Ok((next, bound)) => {
+                        out = next;
+                        spent += bound;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn rebuild_within(
+        &self,
+        curve: &Curve,
+        degree: usize,
+        tolerance: f64,
+        start: Option<[f64; 3]>,
+        end: Option<[f64; 3]>,
+    ) -> Result<(Curve, f64), CurveRefused> {
+        curve_fit::rebuild_within(curve, degree, tolerance, start, end).map_err(refused)
+    }
+
+    fn fit_splines(&self, p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>, CurveRefused> {
+        fit_projection::fit_splines(p, periodic, limit).map_err(refused)
+    }
+
+    fn check_control(&self, n: usize, degree: usize, knots: &[f64], weights: &[f64], limit: usize) -> Result<(), CurveRefused> {
+        fit_projection::check_control(n, degree, knots, weights, limit).map_err(refused)
+    }
+
+    fn homogeneous_controls(&self, p: &[Vec2], weights: &[f64]) -> Result<Vec<[f64; 4]>, CurveRefused> {
+        fit_projection::homogeneous_controls(p, weights).map_err(refused)
+    }
+
+    fn reversed_metadata(&self, knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        fit_projection::reversed_metadata(knots, weights)
+    }
+
+    fn linear_image(&self, p: &[Vec2], degree: usize, knots: &[f64], weights: &[f64], roundoff: f64) -> Result<Option<[Vec2; 2]>, CurveRefused> {
+        fit_projection::linear_image(p, degree, knots, weights, roundoff).map_err(refused)
+    }
+
+    fn check_periodic(&self, p: &[Vec2]) -> Result<(), CurveRefused> {
+        fit_projection::check_periodic(p).map_err(refused)
+    }
+
+    fn fit_beziers(&self, p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRefused> {
+        fit_projection::fit_beziers(p, periodic).map_err(refused)
+    }
+
+    fn natural_spans(&self, p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused> {
+        fit_projection::natural_spans(p).map_err(refused)
+    }
+
+    fn bspline_closest(
+        &self,
+        ctrl: &[Vec2],
+        degree: u8,
+        periodic: bool,
+        knots: Option<&[f64]>,
+        weights: Option<&[f64]>,
+        q: Vec2,
+    ) -> Option<PlanarBsplineClosest> {
+        fit_projection::bspline_closest(ctrl, degree, periodic, knots, weights, q)
+    }
+
+    fn seg_ctrl_aabb_dist2(&self, seg: &Seg2, q: Vec2) -> f64 {
+        fit_projection::seg_ctrl_aabb_dist2(seg, q)
+    }
+
+    fn ordered_nearby_points(&self, old: &[Vec2], new: &[Vec2], within: f64, work: usize) -> Result<bool, CurveRefused> {
+        point_identity::ordered_nearby_points(old, new, within, work).map_err(refused)
+    }
+
+    fn pcurve_eval(&self, c: &Curve2, t: f64) -> Option<[f64; 2]> {
+        pcurve::eval(c, t)
+    }
+
+    fn curve_points(&self, curve: &Curve, ts: &[f64]) -> Option<Vec<Option<[f64; 3]>>> {
+        let exact = solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?;
+        Some(ts.iter().map(|&t| exact.point(t)).collect())
+    }
+
+    fn seg_curve(&self, seg: &Seg2, plane: &Plane) -> Result<Option<Curve>, CurveRefused> {
+        let Some(placed) = solidcore_ops::sweep::Curve::from_seg2(seg, plane) else { return Ok(None) };
+        placed.to_record().map(|r| Some(r.curve)).map_err(refused)
+    }
+
+    type Spline = spline::Spline;
+
+    fn spline_max_degree(&self) -> usize {
+        spline::MAX_DEGREE
+    }
+
+    fn spline(&self, degree: usize, knots: &[f64], control: &[[f64; 2]]) -> Result<spline::Spline, CurveRefused> {
+        spline::spline(degree, knots, control).map_err(refused)
+    }
+
+    fn spline_degree(&self, s: &spline::Spline) -> usize {
+        spline::degree(s)
+    }
+
+    fn spline_knots(&self, s: &spline::Spline) -> Vec<f64> {
+        spline::knots(s).to_vec()
+    }
+
+    fn spline_control(&self, s: &spline::Spline) -> Vec<[f64; 2]> {
+        spline::control(s)
+    }
+
+    fn spline_point(&self, s: &spline::Spline, u: f64, from_left: bool) -> Result<[f64; 2], CurveRefused> {
+        spline::point(s, u, from_left).map_err(refused)
+    }
+
+    fn spline_derivatives(&self, s: &spline::Spline, u: f64, order: usize, from_left: bool) -> Result<Vec<[f64; 2]>, CurveRefused> {
+        spline::derivatives(s, u, order, from_left).map_err(refused)
+    }
+
+    fn knot_span(&self, degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<usize> {
+        spline::knot_span(degree, knots, u, from_left)
+    }
+
+    fn basis_functions(&self, degree: usize, knots: &[f64], u: f64, from_left: bool) -> Option<(usize, Vec<f64>)> {
+        spline::basis_functions(degree, knots, u, from_left)
+    }
+
+    fn spline_distance_bound(&self, a: &spline::Spline, b: &spline::Spline) -> Result<f64, CurveRefused> {
+        spline::distance_bound(a, b).map_err(refused)
+    }
+
+    fn spline_bezier_pieces(&self, s: &spline::Spline) -> Result<Vec<spline::Spline>, CurveRefused> {
+        spline::bezier_pieces(s).map_err(refused)
+    }
+
+    fn spline_clamped(&self, s: &spline::Spline, range: [f64; 2]) -> Result<spline::Spline, CurveRefused> {
+        spline::clamped(s, range).map_err(refused)
+    }
+
+    fn spline_split(&self, s: &spline::Spline, u: f64) -> Result<(spline::Spline, spline::Spline), CurveRefused> {
+        spline::split(s, u).map_err(refused)
+    }
+
+    fn spline_degree_reduced(&self, s: &spline::Spline) -> Option<spline::Spline> {
+        spline::degree_reduced(s)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// One cubic, (t, t³) on 0..2, held as two Bézier spans joined at t = 1: joined, every copy
+    /// of that knot comes out, since the curve is one polynomial there, and what is left is that
+    /// cubic's own Bézier on 0..2, (0, 0) (2/3, 0) (4/3, 0) (2, 8).
+    #[test]
+    fn join_bezier_pieces_takes_out_a_joint_inside_one_polynomial() {
+        let third = 1.0 / 3.0;
+        let pieces = vec![
+            vec![[0.0, 0.0], [third, 0.0], [2.0 * third, 0.0], [1.0, 1.0]],
+            vec![[1.0, 1.0], [4.0 * third, 2.0], [5.0 * third, 4.0], [2.0, 8.0]],
+        ];
+        let Curve::Spline { knots, points } = Solidcore.join_bezier_pieces(&pieces, 1e-9).unwrap() else { panic!("a spline") };
+        assert_eq!(knots.len(), 8, "{knots:?}");
+        let want = [[0.0, 0.0], [2.0 * third, 0.0], [4.0 * third, 0.0], [2.0, 8.0]];
+        assert_eq!(points.len(), 4);
+        for (p, w) in points.iter().zip(want) {
+            assert!((p[0] - w[0]).abs() < 1e-12 && (p[1] - w[1]).abs() < 1e-12, "{p:?} is not {w:?}");
+        }
+    }
+
+    /// The same cubic's two spans given on different parameter widths (the second span, t from 1
+    /// to 3 of (t, t³) scaled, is the curve on a span twice as long): the join finds the widths
+    /// from the speed at the joint, and the joint still comes out.
+    #[test]
+    fn join_bezier_pieces_finds_the_widths_that_keep_the_speed() {
+        // (t, t³) on 0..1 and on 1..3: the second Bézier from the polynomial at t = 1 + 2 s.
+        let b = |t0: f64, t1: f64| -> Vec<[f64; 2]> {
+            let h = t1 - t0;
+            let y = [t0.powi(3), t0.powi(3) + h * t0 * t0, t0.powi(3) + 2.0 * h * t0 * t0 + h * h * t0, t1.powi(3)];
+            (0..4).map(|i| [t0 + h * i as f64 / 3.0, y[i]]).collect()
+        };
+        let Curve::Spline { points, .. } = Solidcore.join_bezier_pieces(&[b(0.0, 1.0), b(1.0, 3.0)], 1e-9).unwrap() else { panic!("a spline") };
+        assert_eq!(points.len(), 4, "{points:?}");
+        assert!(points.last().is_some_and(|p| (p[0] - 3.0).abs() < 1e-12 && (p[1] - 27.0).abs() < 1e-9), "{points:?}");
+    }
+}

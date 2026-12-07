@@ -31,6 +31,7 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 pub use solidcore_record as record;
 
 pub mod affine;
+pub mod asked;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
@@ -42,6 +43,7 @@ pub mod hatch;
 pub mod held;
 pub mod lines;
 pub mod modelling;
+pub mod nets;
 pub mod planar;
 pub mod points;
 pub mod probe;
@@ -65,20 +67,21 @@ pub use exchange::{Exchange, StepRefused};
 pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
-    EdgeExact, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane,
-    HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, StoredBody, Validity,
+    EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
+    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
 };
 pub use lines::Lines;
 pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
     Taper, TrimKeep,
 };
+pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
-pub use query::{FaceHit, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint};
+pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
@@ -112,6 +115,8 @@ pub enum OpKind {
     Sphere,
     /// A torus ([`Primitive::Torus`]).
     Torus,
+    /// A wedge ([`Primitive::Wedge`]).
+    Wedge,
     /// Planar regions extruded along their plane's normal ([`Modelling::extrude`]).
     Extrude,
     /// Planar regions turned about an axis ([`Modelling::revolve`]).
@@ -174,6 +179,8 @@ pub enum OpKind {
     /// Bodies from profiles of curves in space: revolved, extruded, planar sheets, balls
     /// ([`Profiles`]).
     Profiles,
+    /// A face's control net read for a client to show ([`ControlNets`]).
+    ControlNets,
 }
 
 impl OpKind {
@@ -183,6 +190,7 @@ impl OpKind {
         OpKind::Cylinder,
         OpKind::Sphere,
         OpKind::Torus,
+        OpKind::Wedge,
         OpKind::Extrude,
         OpKind::Revolve,
         OpKind::Boolean,
@@ -211,6 +219,7 @@ impl OpKind {
         OpKind::Tessellate,
         OpKind::Runtime,
         OpKind::Profiles,
+        OpKind::ControlNets,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -220,6 +229,7 @@ impl OpKind {
             OpKind::Cylinder => "cylinder",
             OpKind::Sphere => "sphere",
             OpKind::Torus => "torus",
+            OpKind::Wedge => "wedge",
             OpKind::Extrude => "extrude",
             OpKind::Revolve => "revolve",
             OpKind::Boolean => "boolean",
@@ -248,6 +258,7 @@ impl OpKind {
             OpKind::Tessellate => "tessellate",
             OpKind::Runtime => "runtime",
             OpKind::Profiles => "profiles",
+            OpKind::ControlNets => "control_nets",
         }
     }
 
@@ -258,6 +269,7 @@ impl OpKind {
             Primitive::Cylinder { .. } => OpKind::Cylinder,
             Primitive::Sphere { .. } => OpKind::Sphere,
             Primitive::Torus { .. } => OpKind::Torus,
+            Primitive::Wedge { .. } => OpKind::Wedge,
         }
     }
 }
@@ -410,6 +422,7 @@ mod tests {
         assert_eq!(OpKind::of_primitive(&Primitive::Sphere { center: o, radius: 1.0 }), OpKind::Sphere);
         assert_eq!(OpKind::of_primitive(&Primitive::Torus { center: o, major: 2.0, minor: 1.0 }), OpKind::Torus);
         assert_eq!(OpKind::of_primitive(&Primitive::Cylinder { base: o, axis: o, radius: 1.0, height: 1.0 }), OpKind::Cylinder);
+        assert_eq!(OpKind::of_primitive(&Primitive::Wedge { corner: o, size: o, top_x: [0.0; 2], top_z: [0.0, 1.0] }), OpKind::Wedge);
     }
 
     #[test]

@@ -165,6 +165,7 @@ fn failed(call: &'static str, body: &Body, e: Error) -> Error {
 /// too short, a swept turn not built, a corner no blend handles), the kernel's statuses as the
 /// status, the blend refusals and failures ops types carried as they are ([`Error::Refused`]),
 /// and every other error as any solidcore-ops call's ([`super::call::error`]).
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     match e {
@@ -234,6 +235,38 @@ fn picked_edges(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance:
     }
 }
 
+/// How a blend operation names the edges to blend: by 3D points nearest each edge, or by
+/// resolved indices in SMLib's own edge order.
+#[derive(Clone, Copy)]
+enum Edges<'a> {
+    Nearest { points: &'a [[f64; 3]], tolerance: f64 },
+    Native(&'a [usize]),
+}
+
+impl Edges<'_> {
+    fn len(self) -> usize {
+        match self {
+            Edges::Nearest { points, .. } => points.len(),
+            Edges::Native(indices) => indices.len(),
+        }
+    }
+
+    fn is_ok(self) -> bool {
+        match self {
+            Edges::Nearest { points, tolerance } => points_ok(points, false) && tolerance_ok(tolerance),
+            Edges::Native(indices) => !indices.is_empty() && indices.len() <= MAX_POINTS,
+        }
+    }
+}
+
+/// Resolves `edges` to deduplicated native edge indices on `body`.
+fn resolve_edges(call: &'static str, body: &Body, edges: Edges<'_>) -> Result<Picks> {
+    match edges {
+        Edges::Nearest { points, tolerance } => picked_edges(call, body, points, tolerance),
+        Edges::Native(indices) => Ok(each_once(indices)),
+    }
+}
+
 /// A copy of `body` for an operation to build on (`SmApiBrepCopy`): solidcore-ops' operations
 /// change the body they are given.
 fn copy(call: &'static str, body: &Body) -> Result<Body> {
@@ -264,6 +297,21 @@ pub(crate) fn blend(
     blend_holes(body, kind, points, sizes, tolerance, corners, setbacks, open).map(|(b, _)| b)
 }
 
+/// [`blend_holes_edges`] without its holes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blend_edges(
+    body: &Body,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    corners: &[[f64; 3]],
+    setbacks: &[f64],
+    corner_tolerance: f64,
+    open: Corners,
+) -> Result<Body> {
+    blend_holes_edges(body, kind, edges, sizes, corners, setbacks, corner_tolerance, open).map(|(b, _)| b)
+}
+
 /// `smlib_blend_dropping`: [`blend`] with one size per point, no corners, and per point whether it
 /// picked an edge that a larger round, overflowing its faces, removed whole.
 pub(crate) fn blend_dropping(body: &Body, kind: Blend, turn: Turn, points: &[[f64; 3]], sizes: &[f64], tolerance: f64) -> Result<(Body, Vec<bool>)> {
@@ -281,8 +329,28 @@ pub(crate) fn blend_dropping_turns(
     tolerance: f64,
 ) -> Result<(Body, Vec<bool>)> {
     let mut dropped = vec![false; points.len()];
-    let (b, _) = blend_call(body, kind, turn, edge_turns, points, sizes, tolerance, &[], &[], Corners::Filled, &mut dropped)?;
+    let (b, _) =
+        blend_call(body, kind, turn, edge_turns, Edges::Nearest { points, tolerance }, sizes, tolerance, &[], &[], Corners::Filled, &mut dropped)?;
     Ok((b, dropped))
+}
+
+/// [`blend_dropping_turns`] taking SMLib edge indices directly instead of picking by 3D points.
+pub(crate) fn blend_dropping_turns_edges(
+    body: &Body,
+    kind: Blend,
+    turn: Turn,
+    edge_turns: &[crate::EdgeTurn],
+    edges: &[usize],
+    sizes: &[f64],
+) -> Result<(Body, Vec<bool>)> {
+    let mut dropped = vec![false; edges.len()];
+    let (b, _) = blend_call(body, kind, turn, edge_turns, Edges::Native(edges), sizes, 0.0, &[], &[], Corners::Filled, &mut dropped)?;
+    Ok((b, dropped))
+}
+
+/// [`blend_dropping`] taking SMLib edge indices directly instead of picking by 3D points.
+pub(crate) fn blend_dropping_edges(body: &Body, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Body, Vec<bool>)> {
+    blend_dropping_turns_edges(body, kind, turn, &[], edges, sizes)
 }
 
 /// `blend_call` (as `smlib_fillet`, `smlib_chamfer`, `smlib_blend`, `smlib_blend_setback` and
@@ -300,7 +368,34 @@ pub(crate) fn blend_holes(
     setbacks: &[f64],
     open: Corners,
 ) -> Result<(Body, Vec<Hole>)> {
-    blend_call(body, kind, Turn::Mitre, &[], points, sizes, tolerance, corners, setbacks, open, &mut vec![false; points.len()])
+    blend_call(
+        body,
+        kind,
+        Turn::Mitre,
+        &[],
+        Edges::Nearest { points, tolerance },
+        sizes,
+        tolerance,
+        corners,
+        setbacks,
+        open,
+        &mut vec![false; points.len()],
+    )
+}
+
+/// [`blend_holes`] taking SMLib edge indices directly instead of picking edges by 3D points.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blend_holes_edges(
+    body: &Body,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    corners: &[[f64; 3]],
+    setbacks: &[f64],
+    corner_tolerance: f64,
+    open: Corners,
+) -> Result<(Body, Vec<Hole>)> {
+    blend_call(body, kind, Turn::Mitre, &[], Edges::Native(edges), sizes, corner_tolerance, corners, setbacks, open, &mut vec![false; edges.len()])
 }
 
 /// `blend_call`: [`blend_holes`], with per point in `dropped` whether it picked an edge an
@@ -309,17 +404,18 @@ pub(crate) fn blend_holes(
 ///
 /// The blend is solidcore-ops' ([`solidcore_ops::blend_with`] /
 /// [`solidcore_ops::blend_with_turns`]), on a copy of the body: the edges and corners the points
-/// pick ([`solidcore_ops::pick`]) by their indices in the copy's lists. An edge picked twice takes
-/// its first point's size and turn, and a vertex picked twice its first point's setback.
+/// pick ([`solidcore_ops::pick`]), or the edges named directly by their indices in the copy's
+/// lists. An edge picked twice takes its first point's size and turn, and a vertex picked twice its
+/// first point's setback.
 #[allow(clippy::too_many_arguments)] // the capi's blend_call
 fn blend_call(
     body: &Body,
     kind: Blend,
     turn: Turn,
     edge_turns: &[crate::EdgeTurn],
-    points: &[[f64; 3]],
+    edges: Edges<'_>,
     sizes: &[f64],
-    tolerance: f64,
+    corner_tolerance: f64,
     corners: &[[f64; 3]],
     setbacks: &[f64],
     open: Corners,
@@ -327,10 +423,10 @@ fn blend_call(
 ) -> Result<(Body, Vec<Hole>)> {
     let one_size = sizes.len() == 1;
     let has_swept = if edge_turns.is_empty() { turn == Turn::Swept } else { edge_turns.iter().any(|t| t.turn == Turn::Swept) };
-    if !points_ok(points, false)
-        || !tolerance_ok(tolerance)
-        || !(one_size || sizes.len() == points.len())
-        || !(edge_turns.is_empty() || edge_turns.len() == points.len())
+    if !edges.is_ok()
+        || (!corners.is_empty() && !tolerance_ok(corner_tolerance))
+        || !(one_size || sizes.len() == edges.len())
+        || !(edge_turns.is_empty() || edge_turns.len() == edges.len())
         || !points_ok(corners, true)
         || setbacks.len() != corners.len()
         || (has_swept && kind != Blend::Round)
@@ -346,12 +442,13 @@ fn blend_call(
     }
     const CALL: &str = "blend_call";
     let w = copy(CALL, body)?;
-    let picked = picked_edges(CALL, &w, points, tolerance)?;
+    let picked = resolve_edges(CALL, &w, edges)?;
     let each: Vec<f64> = picked.first.iter().map(|&i| sizes.get(if one_size { 0 } else { i }).copied().unwrap_or(0.0)).collect();
     let map_turn = |t: Turn| match t {
         Turn::Mitre => solidcore_ops::Turn::Mitre,
         Turn::Swept => solidcore_ops::Turn::Swept,
         Turn::Auto => solidcore_ops::Turn::Auto,
+        Turn::MitreFirst => solidcore_ops::Turn::MitreFirst,
     };
     let each_turns: Vec<solidcore_ops::EdgeTurn> = if edge_turns.is_empty() {
         Vec::new()
@@ -364,9 +461,13 @@ fn blend_call(
             .collect()
     };
     // Each corner point picks a vertex; a vertex picked twice takes the first point's setback.
-    let at = match ops(CALL, &w, || solidcore_ops::pick::vertices(&w, corners, tolerance))? {
-        Ok(each) => each_once(&each),
-        Err(m) => return Err(failed(CALL, &w, corner_miss(miss(m)))),
+    let at = if corners.is_empty() {
+        Picks { entities: Vec::new(), first: Vec::new(), place: Vec::new() }
+    } else {
+        match ops(CALL, &w, || solidcore_ops::pick::vertices(&w, corners, corner_tolerance))? {
+            Ok(each) => each_once(&each),
+            Err(m) => return Err(failed(CALL, &w, corner_miss(miss(m)))),
+        }
     };
     let back: Vec<solidcore_ops::SetBack> = at
         .entities
@@ -411,11 +512,20 @@ fn blend_call(
 /// whose outward normal leans most along `first`, and by `second` on the other, with bevelled
 /// corners ([`solidcore_ops::chamfer_sides_facing`], on a copy of the body).
 pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
+    chamfer_sides_with(body, Edges::Nearest { points, tolerance }, distance, second, first)
+}
+
+/// [`chamfer_sides`] taking SMLib edge indices directly instead of picking by 3D points.
+pub(crate) fn chamfer_sides_edges(body: &Body, edges: &[usize], distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
+    chamfer_sides_with(body, Edges::Native(edges), distance, second, first)
+}
+
+fn chamfer_sides_with(body: &Body, edges: Edges<'_>, distance: f64, second: ChamferSecond, first: [f64; 3]) -> Result<Body> {
     let second_ok = match second {
         ChamferSecond::Angle(a) => a.is_finite() && a > 1e-6 && a < std::f64::consts::PI - 1e-6,
         ChamferSecond::Distance(d) => size_ok(d),
     };
-    if !points_ok(points, false) || !tolerance_ok(tolerance) || !size_ok(distance) || !second_ok || !first.iter().all(|x| x.is_finite()) {
+    if !edges.is_ok() || !size_ok(distance) || !second_ok || !first.iter().all(|x| x.is_finite()) {
         return Err(Error::Argument);
     }
     if first.iter().all(|&x| x == 0.0) {
@@ -423,7 +533,7 @@ pub(crate) fn chamfer_sides(body: &Body, points: &[[f64; 3]], tolerance: f64, di
     }
     const CALL: &str = "smlib_chamfer_sides";
     let w = copy(CALL, body)?;
-    let picked = picked_edges(CALL, &w, points, tolerance)?;
+    let picked = resolve_edges(CALL, &w, edges)?;
     let second = match second {
         ChamferSecond::Distance(d) => solidcore_ops::ChamferSecond::Distance(d),
         ChamferSecond::Angle(a) => solidcore_ops::ChamferSecond::Angle(a),
@@ -513,7 +623,16 @@ pub(crate) fn fillet_variable(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    if !points_ok(&[point], false) || !start.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) || !law_ok(degree, knots, radii) {
+    fillet_variable_with(body, Edges::Nearest { points: std::slice::from_ref(&point), tolerance }, start, degree, knots, radii)
+}
+
+/// [`fillet_variable`] taking an SMLib edge index directly instead of picking by 3D point.
+pub(crate) fn fillet_variable_edge(body: &Body, edge: usize, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+    fillet_variable_with(body, Edges::Native(std::slice::from_ref(&edge)), start, degree, knots, radii)
+}
+
+fn fillet_variable_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+    if !edges.is_ok() || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
     if law_pinches(degree, knots, radii) {
@@ -521,7 +640,7 @@ pub(crate) fn fillet_variable(
     }
     const CALL: &str = "smlib_fillet_variable";
     let w = copy(CALL, body)?;
-    let picked = picked_edges(CALL, &w, &[point], tolerance)?;
+    let picked = resolve_edges(CALL, &w, edges)?;
     let [e] = picked.entities[..] else { return Err(Error::NoMatch { point: 0 }) };
     // The round is the union of its balls (smlib#78, solidcore#2262): each ball touches it along
     // the circle shifted -r r'/|c'| from its great circle. A law whose balls fold over one
@@ -542,7 +661,23 @@ pub(crate) fn fillet_variable_chain(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<Body> {
-    if !points_ok(points, false) || !start.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) || !law_ok(degree, knots, radii) {
+    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, degree, knots, radii)
+}
+
+/// [`fillet_variable_chain`] taking SMLib edge indices directly instead of picking by 3D points.
+pub(crate) fn fillet_variable_chain_edges(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<Body> {
+    fillet_variable_chain_with(body, Edges::Native(edges), start, degree, knots, radii)
+}
+
+fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+    if !edges.is_ok() || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
     if law_pinches(degree, knots, radii) {
@@ -550,7 +685,7 @@ pub(crate) fn fillet_variable_chain(
     }
     const CALL: &str = "smlib_fillet_variable_chain";
     let w = copy(CALL, body)?;
-    let picked = picked_edges(CALL, &w, points, tolerance)?;
+    let picked = resolve_edges(CALL, &w, edges)?;
     ops(CALL, &w, || solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii))?;
     Ok(w)
 }
@@ -638,7 +773,6 @@ mod tests {
         assert!(matches!(status(topology(TopologyFailure::Missing("the edge's curve"))), Error::Status(1006)));
         assert!(matches!(status(topology(TopologyFailure::InvalidValue("a zero normal"))), Error::Status(1007)));
         assert!(matches!(status(topology(TopologyFailure::Inconsistent("two outer loops"))), Error::Status(1005)));
-        assert!(matches!(status(topology(TopologyFailure::DropFailed { status: 1010 })), Error::Status(1010)));
         let at = Failure::new("topology::vertexuse", TopologyFailure::Failed("x"))
             .at(solidcore::EntityRef::Vertex(solidcore::topology::VertexId::from_index(2)))
             .into_error();

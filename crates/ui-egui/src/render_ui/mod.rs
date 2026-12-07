@@ -32,14 +32,14 @@ pub(crate) fn canvas(app: &SolveApp, viewport: Rect) -> Rect {
     crate::shell::content_rect(app, viewport)
 }
 
-/// The toolbar's shared floating Chrome card hosts both rows; there is no Render ribbon.
+/// The toolbar's shared Chrome surface hosts both Render rows.
 pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     use crate::render_workspace::Stage;
     crate::scenario::publish_rect("render:stage_bar", rect);
     ui.ctx().data_mut(|d| d.remove::<Rect>(egui::Id::unique("sc_ribbon_search")));
     let labels: Vec<_> = Stage::ALL.iter().map(|stage| app.tr_by_id(stage.label()).to_string()).collect();
     let selected = Stage::ALL.iter().position(|s| *s == app.render_workspace.view.stage).unwrap_or(0);
-    let ready = [crate::render_workspace::job_ready(app, "render.start"), crate::render_workspace::job_ready(app, "render.cancel")];
+    let ready = crate::toolbar::RENDER_JOBS.map(|id| crate::render_workspace::job_ready(app, id));
     let actions = [
         ui_kit::StageAction {
             icon: Some("play"),
@@ -63,13 +63,13 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         for (stage, chip) in Stage::ALL.iter().zip(choice.chips).filter(|(_, r)| r.is_positive()) {
             crate::scenario::publish_target(&format!("render:stage:{}", stage.key()), chip);
         }
-        for (id, action) in ["render.start", "render.cancel"].iter().zip(choice.actions).filter(|(_, r)| r.is_positive()) {
+        for (id, action) in crate::toolbar::RENDER_JOBS.iter().zip(choice.actions).filter(|(_, r)| r.is_positive()) {
             crate::scenario::publish_target(&format!("render:stage:{id}"), action);
         }
         if let Some(stage) = choice.stage.and_then(|index| Stage::ALL.get(index)) {
             let _ = app.run("view.render_stage", serde_json::json!({"stage":stage.key()}));
         }
-        if let Some(id) = choice.action.and_then(|index| ["render.start", "render.cancel"].get(index)) {
+        if let Some(id) = choice.action.and_then(|index| crate::toolbar::RENDER_JOBS.get(index)) {
             app.start(id);
         }
     }

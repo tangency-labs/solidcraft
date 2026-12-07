@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcraft_kernel::api::record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 
 /// Polyline samples per spline span / conic / ellipse quarter.
 const SPAN_SAMPLES: usize = 24;
@@ -43,8 +43,8 @@ const ALONG_SAMPLES: usize = 64;
 /// the first one's start. Lines and arcs are measured exactly; other pieces over
 /// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.
 /// `None` without pieces or for a share that is not a number.
-pub fn point_along(segs: &[solidcraft_kernel::api::record::Seg2], at: f64) -> Option<Vec2> {
-    use solidcraft_kernel::api::record::Seg2;
+pub fn point_along(segs: &[cad_values::Seg2], at: f64) -> Option<Vec2> {
+    use cad_values::Seg2;
     let first = segs.first()?;
     if !at.is_finite() {
         return None;
@@ -105,7 +105,11 @@ pub fn ellipse_axes(u: Vec2, v: Vec2, toward: Vec2) -> (Vec2, Vec2) {
     // The eigenvectors of [u v][u v]^T.
     let (p, s, q) = (u.x * u.x + v.x * v.x, u.y * u.y + v.y * v.y, u.x * u.y + v.x * v.y);
     let spread = (((p - s) / 2.0).powi(2) + q * q).sqrt();
-    let (big, small) = ((p + s) / 2.0 + spread, ((p + s) / 2.0 - spread).max(0.0));
+    let big = (p + s) / 2.0 + spread;
+    // The product of the two eigenvalues is det²: the small one this way does not cancel to 0
+    // under a stretch of 65536 one way and 1/65536 the other, as `(p + s) / 2 - spread` does.
+    let det = u.x * v.y - u.y * v.x;
+    let small = if big > 0.0 { det * det / big } else { 0.0 };
     let phi = 0.5 * (2.0 * q).atan2(p - s);
     let mut major = Vec2::new(phi.cos(), phi.sin()) * big.sqrt();
     if major.dot(u) < 0.0 {
@@ -139,6 +143,24 @@ pub fn arc_nurbs(o: Vec2, from: Vec2, to: Vec2) -> (Vec<Vec2>, crate::Nurbs) {
         knots.extend(std::iter::repeat_n(knot, if n + 1 == spans { 3 } else { 2 }));
     }
     (pts, crate::Nurbs { knots, weights })
+}
+
+/// The middle of the counter-clockwise arc about `o` from `start` to `end`, at the radius of
+/// `start`. `None` for an arc of no radius.
+pub fn arc_middle(o: Vec2, start: Vec2, end: Vec2) -> Option<Vec2> {
+    let (u, v) = (start - o, end - o);
+    let r = u.x.hypot(u.y);
+    if r <= f64::EPSILON || !r.is_finite() {
+        return None;
+    }
+    let a0 = u.y.atan2(u.x);
+    let mut sweep = v.y.atan2(v.x) - a0;
+    // Equal ends: a full turn, as the planar arc draws it.
+    while sweep <= 1e-12 {
+        sweep += std::f64::consts::TAU;
+    }
+    let half = a0 + sweep / 2.0;
+    Some(Vec2::new(o.x + r * half.cos(), o.y + r * half.sin()))
 }
 
 pub fn ellipse_polyline(c: Vec2, m: Vec2, r: f64) -> Vec<Vec2> {
@@ -233,7 +255,7 @@ pub fn spline_point(p: &[Vec2], control: bool, degree: u8, t: f64) -> Vec2 {
         return p.first().copied().unwrap_or_default();
     }
     if control {
-        return bspline_at(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize, t);
+        return bspline_at(p, degree.clamp(1, cad_values::MAX_BEZIER_DEGREE as u8) as usize, t);
     }
     let spans = fit_spans(p);
     let n = spans.len().max(1);
@@ -770,7 +792,7 @@ pub fn spline_polyline(p: &[Vec2], control: bool, degree: u8) -> Vec<Vec2> {
         return p.to_vec();
     }
     if control {
-        return bspline_polyline(p, degree.clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8) as usize);
+        return bspline_polyline(p, degree.clamp(1, cad_values::MAX_BEZIER_DEGREE as u8) as usize);
     }
     let mut out = Vec::new();
     for (p0, p1, t0, t1) in fit_spans(p) {
@@ -841,6 +863,13 @@ mod tests {
         assert!(major.dist(Vec2::new(3.0, 0.0)) < 1e-12 && minor.dist(Vec2::new(0.0, -1.0)) < 1e-12, "{major:?} {minor:?}");
         let (_, minor) = ellipse_axes(u, v, Vec2::new(0.0, 0.0));
         assert!(minor.dist(Vec2::new(0.0, 1.0)) < 1e-12, "{minor:?}");
+    }
+
+    #[test]
+    fn an_extreme_stretch_keeps_the_minor_axis() {
+        let (major, minor) = ellipse_axes(Vec2::new(65536.0, 0.0), Vec2::new(0.0, 1.0 / 65536.0), Vec2::new(0.0, 1.0));
+        assert!(major.dist(Vec2::new(65536.0, 0.0)) < 1e-9, "{major:?}");
+        assert!((minor.y * 65536.0 - 1.0).abs() < 1e-12 && minor.x.abs() < 1e-18, "{minor:?}");
     }
 
     #[test]

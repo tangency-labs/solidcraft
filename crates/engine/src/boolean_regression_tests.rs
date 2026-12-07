@@ -1,8 +1,8 @@
 //! Booleans that failed, panicked or hung, replayed from the scripts in
 //! `examples/regressions/` (each script's description says what went wrong).
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use std::path::Path;
@@ -463,10 +463,10 @@ fn shallow_cuts_rebuild_after_inserting_an_earlier_pocket() {
         let actual = volume(&session, "Plate");
         assert!((actual - expected).abs() < 0.02, "{actual} vs {expected}");
         let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap();
-        assert!(!mesh.contains(solidcore_record::Vec3::new(12.0, 14.0, 9.0)));
-        assert!(mesh.contains(solidcore_record::Vec3::new(12.0, 14.0, 8.0)));
-        assert!(!mesh.contains(solidcore_record::Vec3::new(20.0, 20.0, 9.5)));
-        assert!(mesh.contains(solidcore_record::Vec3::new(20.0, 20.0, 9.0)));
+        assert!(!mesh.contains(cad_values::Vec3::new(12.0, 14.0, 9.0)));
+        assert!(mesh.contains(cad_values::Vec3::new(12.0, 14.0, 8.0)));
+        assert!(!mesh.contains(cad_values::Vec3::new(20.0, 20.0, 9.5)));
+        assert!(mesh.contains(cad_values::Vec3::new(20.0, 20.0, 9.0)));
     }
 }
 
@@ -491,7 +491,7 @@ fn eighteen_tabs_join_the_ribs_of_a_chamfered_base() {
         println!("#2059 volume {got:.6} / {expected:.6} mm³; one valid shell, eighteen tabs");
         for k in 0..6 {
             let angle = k as f64 * std::f64::consts::TAU / 6.0;
-            let p = |x: f64, y: f64, z| solidcore_record::Vec3::new(x * angle.cos() - y * angle.sin(), x * angle.sin() + y * angle.cos(), z);
+            let p = |x: f64, y: f64, z| cad_values::Vec3::new(x * angle.cos() - y * angle.sin(), x * angle.sin() + y * angle.cos(), z);
             for x in [15.5, 25.5, 35.5] {
                 assert!(mesh.contains(p(x, 0.0, 12.0)), "tab {k} at {x}");
                 assert!(!mesh.contains(p(x, 1.2, 12.0)), "tab {k} grew sideways at {x}");
@@ -1697,7 +1697,7 @@ fn closed_sweep_redefines_to_a_half_turn_torus_cut() {
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.02)).unwrap();
     let expected = (std::f64::consts::PI * 64.0 - 64.0) * std::f64::consts::TAU * 30.0;
     assert!((mesh.measure().volume - expected).abs() < expected * 0.015);
-    for (point, material) in [(solidcore_record::Vec3::new(30.0, 0.0, 0.0), false), (solidcore_record::Vec3::new(30.0, 0.0, 7.0), true)] {
+    for (point, material) in [(cad_values::Vec3::new(30.0, 0.0, 0.0), false), (cad_values::Vec3::new(30.0, 0.0, 7.0), true)] {
         assert_eq!(mesh.contains(point), material, "material at {point:?}");
     }
 }
@@ -1729,7 +1729,7 @@ fn many_extrusion_profiles_preserve_material_and_body_identity() {
         assert!((volume(&s, "Stock") - expected).abs() < 1e-6);
         let stock = state.body("Stock").unwrap();
         for (point, present) in [([3.0, 3.0, 22.0], operation == "join"), ([3.0, 3.0, 18.0], operation != "cut"), ([7.0, 3.0, 18.0], true)] {
-            assert_eq!(stock.mesh().contains(solidcore_record::Vec3::from(point)), present, "{operation}: {point:?}");
+            assert_eq!(stock.mesh().contains(cad_values::Vec3::from(point)), present, "{operation}: {point:?}");
         }
         assert!(stock.body.validity().is_empty());
         assert!(s.revision > before);
@@ -1762,10 +1762,10 @@ fn many_circular_extrusion_profiles_cut_a_curved_target() {
     let stock = state.body("Stock").unwrap();
     assert!(stock.body.validity().is_empty());
     let mesh = stock.mesh();
-    assert!(mesh.contains(solidcore_record::Vec3::new(0.0, 0.0, 10.0)));
+    assert!(mesh.contains(cad_values::Vec3::new(0.0, 0.0, 10.0)));
     for x in [-9.0, -3.0, 3.0, 9.0] {
         for y in [-9.0, -3.0, 3.0, 9.0] {
-            assert!(!mesh.contains(solidcore_record::Vec3::new(x, y, 10.0)), "hole at {x}, {y}");
+            assert!(!mesh.contains(cad_values::Vec3::new(x, y, 10.0)), "hole at {x}, {y}");
         }
     }
 }
@@ -1835,7 +1835,7 @@ fn faces_in_different_planes_extrude_each_from_the_picked_body() {
 
 #[test]
 fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut source = Session::default();
     source.execute("solid.box", &json!({"corner":[-16,-16,-3],"length":32,"width":32,"height":1,"body_name":"Other"})).unwrap();
     source.execute("solid.cylinder", &json!({"radius":14,"height":8,"body_name":"Stock"})).unwrap();
@@ -2723,12 +2723,10 @@ fn fuzz_seed_73_boolean_join_builds() {
 }
 
 /// Issue #10: fuzzer seed 185. Box, join cylinder, cut cylinder, then rectangular pattern on the
-/// cut cylinder. The pattern's boolean result is refused as "SMLib's result is not a closed
-/// solid". Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a
-/// regression test that fails without the fix.
-/// Root cause not yet found — pattern boolean result tolerance, topologically different from
-/// seed 73's "Bad Gap" boolean tolerance issue.
-#[ignore = "fails until the pattern boolean root cause for seed 185 is found (#10)"]
+/// cut cylinder. The pattern's boolean result was refused as "SMLib's result is not a closed
+/// solid" (a pattern boolean result tolerance, topologically different from seed 73's "Bad Gap"
+/// boolean tolerance issue). Every failing seed of the boolean fuzzer is a reproducible bug,
+/// fixed with a regression test that fails without the fix.
 #[test]
 fn fuzz_seed_185_pattern_builds() {
     let s = replay(include_str!("../../../examples/regressions/fuzz_seed_185_pattern.json"));
@@ -2742,13 +2740,11 @@ fn fuzz_seed_185_pattern_builds() {
 }
 
 /// Issue #10: fuzzer seed 178. Box, fillet, cut cylinder, cut box, shell, rectangular pattern,
-/// then fillet. The final fillet is refused as "SMLib fillet: SMLib's check refuses the result:
-/// Tolerance: Edge tolerance relative to brep tolerance (offset=0.083186985, tolerance=0.01)".
-/// Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a regression test
-/// that fails without the fix.
-/// Root cause not yet found — fillet result tolerance, topologically different from seed 73's
-/// "Bad Gap" boolean tolerance issue.
-#[ignore = "fails until the fillet tolerance root cause for seed 178 is found (#10)"]
+/// then fillet. The final fillet was refused as "SMLib fillet: SMLib's check refuses the result:
+/// Tolerance: Edge tolerance relative to brep tolerance (offset=0.083186985, tolerance=0.01)"
+/// (a fillet result tolerance, topologically different from seed 73's "Bad Gap" boolean
+/// tolerance issue). Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a
+/// regression test that fails without the fix.
 #[test]
 fn fuzz_seed_178_fillet_builds() {
     let s = replay(include_str!("../../../examples/regressions/fuzz_seed_178_fillet.json"));
@@ -3100,7 +3096,7 @@ fn outer_top_fillet_after_the_inner_round_builds_one_closed_body() {
 /// each piece of the arch at the exact 1 mm normal (16 for the small arch, 97 nodes; 32 for the
 /// large ones, 193): the sections the loft was reported on, whatever node count Offset picks now.
 fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize) -> [(&'static str, Value); 6] {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut sketch = solidcraft_sketch::Sketch::new();
     let points: Vec<usize> =
         arch.as_array().unwrap().iter().map(|p| sketch.add_point(Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap()), None).unwrap()).collect();
@@ -3108,7 +3104,7 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
     let source = sketch.add_curve(spline, None).unwrap();
     let pieces = sketch.exact_segs(source).unwrap();
     let inside = Vec2::new(inside[0].as_f64().unwrap(), inside[1].as_f64().unwrap());
-    let normal_point = |seg: &solidcore_record::Seg2, t: f64, d: f64| seg.point_at(t) + seg.derivative(t).normalized().unwrap().perp() * d;
+    let normal_point = |seg: &cad_values::Seg2, t: f64, d: f64| seg.point_at(t) + seg.derivative(t).normalized().unwrap().perp() * d;
     // The side `inside` lies on, as Offset's `side` picks it: nearer the offset crown.
     let crown = &pieces[pieces.len() / 2];
     let d = if normal_point(crown, 0.0, 1.0).dist(inside) < normal_point(crown, 0.0, -1.0).dist(inside) { 1.0 } else { -1.0 };
@@ -3147,7 +3143,7 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
 /// legs is the loft, the two legs are equal), and the box's cut by the box's top, z = -10.
 #[test]
 fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_legs() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let small = offset_arch("Q1", 1.0, json!([[-10, -18], [-9, -12], [-6, -6], [0, -4], [6, -6], [9, -12], [10, -18]]), json!([0, -12]), 16);
     let high = offset_arch("Q2", 80.0, json!([[-60, -18], [-58, 0], [-45, 18], [0, 28], [45, 18], [58, 0], [60, -18]]), json!([0, 0]), 32);
     let low = offset_arch("Q3", 196.0, json!([[-50, -18], [-49, -8], [-38, 4], [0, 10], [38, 4], [49, -8], [50, -18]]), json!([0, -5]), 32);
@@ -3516,7 +3512,7 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     let body = &bodies[0].body;
     assert!(body.validity().is_empty() && body.shell_count() == 1, "{:?}, {} shells", body.validity(), body.shell_count());
     use solidcraft_kernel::PointClass::{Inside, Outside};
-    let class = |x: f64, y: f64, z: f64| body.classify_point(solidcore_record::Vec3::new(x, y, z)).unwrap();
+    let class = |x: f64, y: f64, z: f64| body.classify_point(cad_values::Vec3::new(x, y, z)).unwrap();
     for y in [-0.15, 0.0, 0.15] {
         assert_eq!(class(499.6, y, 0.1), Outside, "the hole at y {y} is cut");
         assert_eq!(class(499.6, y, 0.25), Inside, "the hole at y {y} stops at 0.2");
@@ -3607,7 +3603,7 @@ fn a_notch_through_a_thin_round_on_a_large_half_torus_is_cut() {
     let body = &bodies[0].body;
     assert!(body.validity().is_empty() && body.shell_count() == 1, "{:?}, {} shells", body.validity(), body.shell_count());
     use solidcraft_kernel::PointClass::{Inside, Outside};
-    let class = |x: f64, y: f64, z: f64| body.classify_point(solidcore_record::Vec3::new(x, y, z)).unwrap();
+    let class = |x: f64, y: f64, z: f64| body.classify_point(cad_values::Vec3::new(x, y, z)).unwrap();
     assert_eq!(class(0.0, 500.46, 0.05), Outside, "the notch");
     assert_eq!(class(0.0, 500.38, 0.05), Inside, "beside the notch");
 }
@@ -4422,6 +4418,24 @@ fn ribbed_tube_and_ring_volume(z: f64, tr: f64) -> f64 {
     v_ann + v_tube_ribs + v_ring + v_rr - ring_in_ring - ring_in_wall - bore_overlap
 }
 
+/// Report #24466: replay the saved design's 50 mm ruled sheet, thickened by 5 mm on
+/// one side, and its quarter-turn copy. Unlike #19957's symmetric 2 mm offset,
+/// this covers an asymmetric offset and the saved construction-plane workflow.
+/// The strips cross at the z axis, so their join must have one shell and consume
+/// the copied tool when keep_tools is false.
+#[test]
+fn join_thickened_twisted_loft_and_rotated_copy() {
+    let doc = solidcraft_doc::Document::from_json(r#"{"features":[{"id":1,"name":"Sketch1","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[{"id":"k1","l":0,"p":0,"type":"midpoint"}],"counters":{"k":1,"l":1},"curves":[{"a":1,"b":2,"construction":false,"id":"l1","type":"line"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"l1.start","pos":[25.0,0.0]},{"fixed":false,"id":"l1.end","pos":[-25.0,0.0]}]},"suppressed":false,"type":"sketch"},{"id":2,"name":"Plane1","param_names":["d1"],"plane":{"base":{"name":"XY","type":"origin"},"distance":"100","type":"offset"},"suppressed":false,"type":"construction_plane"},{"id":3,"name":"Sketch2","plane":{"feature":2,"type":"construction"},"sketch":{"constraints":[{"id":"k1","l":0,"p":0,"type":"midpoint"}],"counters":{"k":1,"l":1},"curves":[{"a":1,"b":2,"construction":false,"id":"l1","type":"line"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"l1.start","pos":[0.0,25.0]},{"fixed":false,"id":"l1.end","pos":[0.0,-25.0]}]},"suppressed":false,"type":"sketch"},{"body_names":["Body1"],"faced":true,"id":4,"name":"SurfaceLoft1","sections":[{"curves":["l1"],"sketch":1},{"curves":["l1"],"sketch":3}],"stays_surface":true,"suppressed":false,"type":"surface_loft"},{"bodies":["Body1"],"body_names":["Body2"],"id":5,"name":"Thicken1","operation":"new_body","param_names":["d2"],"suppressed":false,"symmetric":false,"thickness":"5","type":"thicken"},{"angle":"-90 deg","bodies":["Body2"],"body_names":["Body2 (2)"],"copy":true,"copy_frames":[[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]],"id":6,"name":"Move1","origin":["0 mm","0 mm","50 mm"],"param_names":["d3","d4","d5","d6"],"rotate_axis":[0.0,0.0,1.0],"suppressed":false,"translate":["0 mm","0 mm","0 mm"],"type":"move"}],"format":"solidcraft/75","name":"Boolean_failure","next_component_color_index":0,"next_id":7,"params":[],"reserved_body_names":["Body1","Body2"],"units":"mm","visibility":{"hidden_bodies":["Body1"],"hidden_occurrences":[],"hidden_origin":[],"hidden_sketches":[],"shown_sketches":[]}}"#).unwrap();
+    let mut s = Session::new(doc);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    s.execute("solid.combine", &json!({"target": "Body2", "tools": ["Body2 (2)"], "operation": "join", "keep_tools": false})).unwrap();
+    let state = s.model.state();
+    let body = &state.body("Body2").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    assert!(state.body("Body2 (2)").is_none());
+}
+
 /// #25609: picking two adjacent regions split by a line that crosses a fit-point spline between
 /// two of its fit points extrudes cleanly as one valid solid (both `new` and `join` onto a base
 /// body), matching the combined volume of extruding the two regions separately.
@@ -4478,4 +4492,40 @@ fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
     assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
     let vol_join = volume(&s_join, "Base");
     assert!((vol_join - (base_vol + sum_vol)).abs() < 1e-4, "join volume {vol_join} vs {}", base_vol + sum_vol);
+}
+
+/// #22139: the lower plate meets the upper one at z = 0, with its first sketch corner
+/// shifted by 2e-5 mm in both directions. The original public sketch/extrude path must
+/// join them, including the first extrusion's rebuilt operand, as one closed body.
+#[test]
+fn joining_thin_plates_with_a_slightly_shifted_corner_builds() {
+    let mut s = Session::default();
+    let d = 2e-5;
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Top sketch"})),
+        ("sketch.line", json!({"points": [[0, 0], [70, 0], [70, 35], [0, 35], [0, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 0.3, "operation": "new", "name": "Top", "body_name": "Plate"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, -0.6], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Lower sketch"})),
+        ("sketch.line", json!({"points": [[d, d], [70, 0], [70, 35], [0, 35], [d, d]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 0.6, "operation": "join", "name": "Lower"})),
+    ] {
+        let result = s.execute(command, &params);
+        assert!(result.is_ok(), "{command}: {result:?}");
+    }
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Plate").unwrap().body;
+    let validity = body.validity();
+    assert!(validity.is_empty(), "{validity:?}");
+
+    // Shoelace removes d*(70+35)/2 from the lower rectangle's area. The plates'
+    // interiors do not overlap, so their volumes add. Use measure's documented
+    // 1e-8 relative integration accuracy (kernel/src/measure.rs), not a fitted bound.
+    let expected = 70.0 * 35.0 * 0.3 + (70.0 * 35.0 - d * (70.0 + 35.0) / 2.0) * 0.6;
+    let got = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((got - expected).abs() <= 1e-8 * expected, "volume {got} vs {expected}");
 }
