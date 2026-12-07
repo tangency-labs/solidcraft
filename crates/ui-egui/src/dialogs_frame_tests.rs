@@ -3815,3 +3815,67 @@ fn a_click_on_a_picked_member_marks_its_row_and_ctrl_click_takes_it_out() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(path(d), &items[..13], "Ctrl+click takes it out");
 }
+
+/// A tube between two points across the box's top, its Frame Member open for editing and seen
+/// from straight above; its Path's two points, and a point over the tube's body off its centreline
+/// (a click there is on the body, not on the centreline Remove Tube picks).
+fn pair_tube() -> (crate::scenario::Harness, Vec<Sel>, Vec3) {
+    let mut h = tall_harness();
+    let pair = json!({"a": vertex(0., 0., 400.), "b": vertex(600., 400., 400.)});
+    for (id, p) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [600, 400]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 400, "name": "Box", "body_name": "Box"})),
+        ("frame.member", json!({"profile": tube(), "pairs": [pair]})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    let f = h.app.session.doc.features.last().unwrap().id;
+    h.app.cam = solidcraft_viewport::Camera {
+        target: Vec3::new(300.0, 200.0, 400.0),
+        yaw: 0.0,
+        pitch: std::f64::consts::FRAC_PI_2,
+        roll: 0.0,
+        distance: 500.0,
+        fov: 0.0,
+        up: Default::default(),
+        ..h.app.cam
+    };
+    h.app.edit_feature(f);
+    h.frames_after_preview(30);
+    let items = path(h.app.dialog.as_ref().unwrap()).to_vec();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(h.app.preview.members.iter().any(|(id, ..)| id == "pair1"), "{:?}", h.app.preview.members);
+    // 12 mm across the diagonal from its middle.
+    (h, items, Vec3::new(300.0 - 6.66, 200.0 + 9.98, 400.0))
+}
+
+/// A click on a picked point-to-point tube's body stands for its whole row: a plain click marks
+/// the row and adds no point, Shift+click (a toggle by default) takes the row out; with Corner
+/// Overrides active the click offers it nothing.
+#[test]
+fn a_click_on_a_pair_tube_marks_its_row_and_shift_click_takes_it_out() {
+    let (mut h, items, at) = pair_tube();
+    let click = |h: &mut crate::scenario::Harness, chord: Option<&str>| {
+        let mut step = json!({"click": {"world": [at.x, at.y, at.z]}});
+        if let Some(key) = chord {
+            step[key] = json!(true);
+        }
+        h.step(&step).unwrap();
+        h.frames(3);
+    };
+    h.app.dialog.as_mut().unwrap().active = 2;
+    click(&mut h, None);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((path(d), d.inputs[2].items.len(), d.marked.clone()), (items.as_slice(), 0, None), "Corner Overrides is offered nothing");
+    h.app.dialog.as_mut().unwrap().active = 0;
+    click(&mut h, None);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(path(d), items.as_slice(), "no point is added");
+    assert_eq!(d.error, None, "nothing waits for a second point");
+    assert_eq!(d.marked, Some((0, items[0].clone())), "the tube's row is marked");
+    assert!(crate::scenario::rect_of("dialog:lit:Path:0").is_some(), "and lit");
+    click(&mut h, Some("shift"));
+    assert!(path(h.app.dialog.as_ref().unwrap()).is_empty(), "Shift+click takes the tube's row out");
+}

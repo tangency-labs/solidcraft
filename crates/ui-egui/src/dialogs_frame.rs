@@ -308,9 +308,10 @@ fn member_root(id: &str) -> &str {
 }
 
 /// The bodies of the members of the Path row under the pointer, or of the row a click marked:
-/// the view lights them (`viewport::build_highlight`).
+/// the view lights them (`viewport::build_highlight`). None while the preview computes: its pairs
+/// may be numbered for another path ([`tubes`]).
 pub(crate) fn hovered_members(app: &SolveApp) -> Vec<&str> {
-    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Frame(_))) else { return Vec::new() };
+    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Frame(_)) && !app.preview.busy) else { return Vec::new() };
     let Some((0, hovered)) = d.list_hover.as_ref().or(d.marked.as_ref()) else { return Vec::new() };
     let items = crate::selection::items(&d.inputs, 0);
     let row = path_entries(items).into_iter().find(|r| items.get(r.first()) == Some(hovered));
@@ -318,9 +319,10 @@ pub(crate) fn hovered_members(app: &SolveApp) -> Vec<&str> {
     app.preview.members.iter().filter(|(m, ..)| member_root(m) == id).map(|(_, b, _)| b.as_str()).collect()
 }
 
-/// The Path pick whose row has the member `body`: the row lit when the pointer is on it.
+/// The Path pick whose row has the member `body`: the row lit when the pointer is on it. None
+/// while the preview computes, as for [`hovered_members`].
 pub(crate) fn row_of_body(app: &SolveApp, body: &str) -> Option<Sel> {
-    let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Frame(_)))?;
+    let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Frame(_)) && !app.preview.busy)?;
     let (id, ..) = app.preview.members.iter().find(|(_, b, _)| b == body)?;
     let items = crate::selection::items(&d.inputs, 0);
     let row = path_entries(items).into_iter().find(|r| row_member(&app.preview.centrelines, items, *r) == Some(member_root(id)))?;

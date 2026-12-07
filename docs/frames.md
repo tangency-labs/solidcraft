@@ -340,10 +340,14 @@ In the dialog a point-to-point tube is one **Path** row ("Tube n: a → b"). A f
 prompt "Pick the second point" and is not a row yet.
 
 Pointing at a **Path** row lights its member in the view, and pointing at a member lights its row,
-scrolled into view. The Endplate Connector's **Member Ends** rows and their plates light each other
-the same way. In both lists a click in the view on something already picked keeps it and marks its
-row until the pointer is on another row or item; the row's ✕, or Ctrl+click in the view, takes it
-out. Like every list of picked items, these show ten rows before they scroll.
+scrolled into view while the list is open. The Endplate Connector's **Member Ends** rows and their
+plates light each other the same way. In both lists a click in the view on something already picked,
+or on its member or plate, keeps it and marks its row until the pointer is on another row or item;
+a member stands for its whole row, a tube between two points too. The row's ✕, or Ctrl+click in the
+view (Shift+click too, unless Preferences make Shift only add), takes it out. Ctrl also hides the
+preview, so a Ctrl+click lands on what the member or plate covers: the sketch line or the end face.
+A curved or continuous path lights only through its first curve's row. Like every list of picked
+items, these show ten rows before they scroll.
 
 **Lined-up sections.** Under Auto the sections of all tubes are lined up: up is the sketch's normal
 and the outer tubes run round the outline anticlockwise, so square and rectangular sections meet wall

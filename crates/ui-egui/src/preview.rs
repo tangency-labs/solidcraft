@@ -381,6 +381,9 @@ pub struct PreviewState {
     pub plates: Vec<(String, Arc<Mesh>)>,
     /// The members of a Frame Member's preview (see [`Built::members`]).
     pub members: Vec<(String, String, Arc<Mesh>)>,
+    /// The boxes of `plates` and `members` by body, worked out once per result: the view tries a
+    /// body's mesh under the pointer only where the ray meets its box.
+    row_boxes: Vec<(String, Aabb3)>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -462,6 +465,11 @@ impl PreviewState {
         plates.chain(self.members.iter().map(|(_, n, m)| (n.as_str(), m))).filter(move |_| shown)
     }
 
+    /// [`PreviewState::row_bodies`] with their boxes: a body whose box is missing is left out.
+    pub(crate) fn row_bodies_boxed(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>, &Aabb3)> {
+        self.row_bodies().filter_map(|(n, m)| Some((n, m, self.row_boxes.iter().find(|(b, _)| b == n).map(|(_, bb)| bb)?)))
+    }
+
     /// The preview mesh of the plate or member body `name` ([`PreviewState::row_bodies`]).
     pub(crate) fn body_mesh(&self, name: &str) -> Option<&Arc<Mesh>> {
         self.row_bodies().find(|(n, _)| *n == name).map(|(_, m)| m)
@@ -537,6 +545,7 @@ impl PreviewState {
         self.hovered_corner = None;
         self.plates.clear();
         self.members.clear();
+        self.row_boxes.clear();
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -677,6 +686,8 @@ impl PreviewState {
                 self.hovered_corner = None;
                 self.plates = b.plates;
                 self.members = b.members;
+                let bodies = self.plates.iter().map(|(n, m)| (n, m)).chain(self.members.iter().map(|(_, n, m)| (n, m)));
+                self.row_boxes = bodies.map(|(n, m)| (n.clone(), solidcraft_engine::geom::MeshGeom::bounds(&**m))).collect();
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),

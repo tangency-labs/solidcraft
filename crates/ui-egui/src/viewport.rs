@@ -8107,24 +8107,36 @@ fn list_hover(app: &mut SolveApp) {
 // ponytail: only the preview's plates and members are tried, so one behind another body still
 // lights; test the model's faces in front of it if that is ever confusing.
 fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>) -> bool {
+    // Only the bodies whose box the ray meets are tried, on their own meshes: preview meshes are
+    // small and change with every result, so they stay out of the model's pick indexes.
     let under = ray.and_then(|(o, d)| {
         app.preview
-            .row_bodies()
-            .filter_map(|(name, mesh)| Some((crate::pick_index::raycast(app.viewport.pick_index.of(mesh).as_deref(), mesh, o, d)?.0, name)))
+            .row_bodies_boxed()
+            .filter(|(_, _, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some())
+            .filter_map(|(name, mesh, _)| Some((mesh.raycast(o, d)?.0, name)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, name)| name.to_string())
     });
     let row = under.as_deref().and_then(|b| crate::dialogs_frame::row_of_body(app, b).or_else(|| crate::dialogs_end_plate::row_of_plate(app, b)));
     let body = under.filter(|_| row.is_some());
-    let hovered = app.viewport.hover.as_ref().and_then(|hit| candidate(app, std::slice::from_ref(hit))).map(|(_, sel)| sel);
     let mut changed = app.viewport.hover_preview_body != body;
     app.viewport.hover_preview_body = body;
+    // The item under the pointer, read only while a row is marked.
+    let hovered = app
+        .dialog
+        .as_ref()
+        .and_then(|d| d.marked.as_ref())
+        .and_then(|_| app.viewport.hover.as_ref())
+        .and_then(|hit| candidate(app, std::slice::from_ref(hit)))
+        .map(|(_, sel)| sel);
     if let Some(d) = app.dialog.as_mut() {
         let view_hover = row.map(|sel| (0, sel));
         changed |= d.view_hover != view_hover;
+        // Marked until another row or item is under the pointer, or its pick has gone.
         let elsewhere = |m: &(usize, Sel)| {
             [view_hover.as_ref(), d.list_hover.as_ref()].into_iter().flatten().any(|x| x != m)
                 || hovered.as_ref().is_some_and(|h| !crate::selection::same_item(h, &m.1))
+                || !crate::selection::items(&d.inputs, m.0).contains(&m.1)
         };
         if d.marked.as_ref().is_some_and(elsewhere) {
             d.marked = None;
@@ -8135,18 +8147,42 @@ fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>) -> bool {
     changed
 }
 
-/// The pick whose member or plate is under the pointer in the view (`Dialog::view_hover`): a
-/// click there is a click on that pick.
-fn view_hovered_pick(app: &SolveApp) -> Option<(Hit, Sel)> {
-    let (_, sel) = app.dialog.as_ref()?.view_hover.clone()?;
-    Some((sel_hit(app, &sel)?, sel))
+/// A click on a member or plate in the view whose row is lit (`Dialog::view_hover`) stands for
+/// the whole row, a tube between two points too; it is never a pick of the row's item. While
+/// that list's input is the active one a plain click marks the row (`mark_picked_row`), and a
+/// toggle click (Ctrl, or Shift by default) takes the row out as its ✕ does; with another input
+/// active it does nothing. False when no row is lit.
+fn body_row_click(app: &mut SolveApp, toggle: bool) -> bool {
+    let Some(d) = app.dialog.as_mut() else { return false };
+    let Some((input, item)) = d.view_hover.clone() else { return false };
+    if d.active != input {
+        return true;
+    }
+    if toggle {
+        let items = crate::selection::items(&d.inputs, input);
+        let row = if matches!(d.kind, crate::dialogs::Kind::Frame(_)) {
+            crate::dialogs_frame::path_entries(items).iter().position(|r| items.get(r.first()) == Some(&item))
+        } else {
+            items.iter().position(|x| *x == item)
+        };
+        if let Some(row) = row {
+            d.drag_undo.picked();
+            d.remove_listed(&app.session, input, row, &item);
+        }
+        d.view_hover = None;
+        d.marked = None;
+    } else {
+        d.marked = Some((input, item));
+        d.listed = Some(input);
+    }
+    true
 }
 
 /// A plain click (`toggle` off) on what the Frame Member's Path or the Endplate Connector's Member
 /// Ends already holds keeps it and marks its row, the list opened and scrolled to it. A click that
-/// may toggle (Ctrl) goes on to take it out, as before. True when the click marked a row.
+/// may toggle (Ctrl, or Shift by default) goes on to take it out, as before. A point of the Path
+/// is picked again: it starts another pair. True when the click marked a row.
 pub(crate) fn mark_picked_row(app: &mut SolveApp, sel: &Sel, toggle: bool) -> bool {
-    // A point of the path is picked again to start another pair.
     if toggle || crate::selection::is_point(sel) {
         return false;
     }
@@ -8592,8 +8628,12 @@ const SKETCH_HALO_WIDTH: f32 = 2.0;
 /// the view (`preview_row_hover`). Only those the preview shows.
 fn row_lit_bodies(app: &SolveApp) -> Vec<&str> {
     let hovered = crate::dialogs_end_plate::hovered_plate(app).into_iter().chain(crate::dialogs_frame::hovered_members(app));
-    let mut lit: Vec<&str> = hovered.chain(app.viewport.hover_preview_body.as_deref()).collect();
-    lit.retain(|name| app.preview.body_mesh(name).is_some());
+    let mut lit: Vec<&str> = Vec::new();
+    for name in hovered.chain(app.viewport.hover_preview_body.as_deref()) {
+        if !lit.contains(&name) && app.preview.body_mesh(name).is_some() {
+            lit.push(name);
+        }
+    }
     lit
 }
 
@@ -11892,11 +11932,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         d.pick(&app.session, Sel::SketchPoint { id: format!("{wire}@{index}") });
                         app.dialog = Some(d);
                     }
-                } else if let Some((hit, sel)) = cand.clone().and_then(|(hit, sel)| Some((hit, sel?))).or_else(|| view_hovered_pick(app)) {
+                } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
                         dialog_pick(app, &hit, sel);
                     }
+                } else if body_row_click(app, add && allow_toggle) {
+                    // A member or plate with a row in the list: the row is marked, or taken out.
                 } else if let Some(mut dialog) = app.dialog.take() {
                     // A pick field clicked into says what it is for when the click is not one (#10428).
                     if dialog.awaiting_pick {
