@@ -366,8 +366,14 @@ mod tests {
         assert_eq!(
             got,
             [
-                ((op.to_owned(), "alt".to_owned()), Counts { made: 0, declined: 0, failed: 1, refused_too: 0, not_held: 1, imported: 1, import_nanos: 7000 }),
-                ((op.to_owned(), "probe".to_owned()), Counts { made: 2, declined: 1, failed: 0, refused_too: 0, not_held: 0, imported: 0, import_nanos: 0 })
+                (
+                    (op.to_owned(), "alt".to_owned()),
+                    Counts { made: 0, declined: 0, failed: 1, refused_too: 0, not_held: 1, imported: 1, import_nanos: 7000 }
+                ),
+                (
+                    (op.to_owned(), "probe".to_owned()),
+                    Counts { made: 2, declined: 1, failed: 0, refused_too: 0, not_held: 0, imported: 0, import_nanos: 0 }
+                )
             ]
         );
     }
