@@ -17,8 +17,8 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use solidcraft_feature_weld::edge_place::{self, FaceEdge};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};

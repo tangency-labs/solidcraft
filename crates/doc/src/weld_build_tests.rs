@@ -137,6 +137,31 @@ fn a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record() {
     assert_eq!(bodies[0].lumps().unwrap().len(), 1);
 }
 
+/// T264: a pair of face picks across the clearance names its corner only when they are the
+/// corner's two faces: one side of the tab and the plate's top builds, a second pair both on the
+/// plate's top is refused rather than taken for whichever corner has that face.
+#[test]
+fn a_fillet_across_a_gap_refuses_a_pair_of_picks_on_one_face() {
+    let plate =
+        solidcraft_kernel::boolean(&block([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), &block([-10.3, -3.3, -7.0], [10.3, 3.3, 1.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap();
+    let tab = block([-10.0, -3.0, -40.0], [10.0, 3.0, 3.0]);
+    let side = [10.0, 0.0, 1.5];
+    let (p, q) = ([15.0, 0.0, 0.0], [0.0, 8.0, 0.0]);
+    let good = [face("tab", face_at(&tab, [1.0, 0.0, 0.0], side), side), face("plate", face_at(&plate, UP, p), p)];
+    let one_face = [face("plate", face_at(&plate, UP, p), p), face("plate", face_at(&plate, UP, q), q)];
+    let parts = [("tab", &tab), ("plate", &plate)];
+    let fillet = |line: Vec<WeldPick>| {
+        saved("fillet", &[("z", 2.5)], vec![("line", line)], |s| {
+            s.face = "flat".into();
+            s.size_by_leg = true;
+        })
+    };
+    assert!(build_weld(&fillet(good.to_vec()), &parts).is_ok());
+    assert!(build_weld(&fillet(good.iter().chain(&one_face).cloned().collect()), &parts).is_err());
+}
+
 #[test]
 fn a_butt_weld_between_two_plates_builds_from_its_record() {
     let build = |there: bool| {
@@ -346,6 +371,46 @@ fn an_edge_weld_builds_from_its_record() {
         built(&s, &[("a", &a), ("b", &b)])
     };
     same_moved(&build(false), &build(true), "edge");
+}
+
+/// T344: an edge weld's saved face size, ends and side reach the build: a convex cap `h` high, a
+/// concave face on both sides (the joint's own ends at z 0 and the plates' far ends at z -15), and
+/// a rounded end, which keeps the cap within the path.
+#[test]
+fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
+    let [a, b] = [block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0])];
+    let (p, q) = ([1.5, 15.0, 0.0], [4.5, 15.0, 0.0]);
+    let area = || vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+    let parts = [("a", &a), ("b", &b)];
+    let volume = |b: &Body| b.volume_at(1e-9).unwrap();
+    // a circular segment 6 wide and h high, 30 long
+    let segment = |h: f64| {
+        let r = (9.0 + h * h) / (2.0 * h);
+        let th = 2.0 * (3.0 / r).asin();
+        r * r / 2.0 * (th - th.sin()) * 30.0
+    };
+    let convex = built(&saved("edge", &[("w", 6.0), ("h", 1.0)], vec![("area", area())], |s| s.face = "convex".into()), &parts);
+    assert_eq!(convex.len(), 1);
+    assert!((volume(&convex[0]) - segment(1.0)).abs() < 1e-6 * segment(1.0), "convex h 1: {}", volume(&convex[0]));
+    let both = built(
+        &saved("edge", &[("w", 6.0), ("h", 0.5)], vec![("area", area())], |s| {
+            s.face = "concave".into();
+            s.both_sides = true;
+        }),
+        &parts,
+    );
+    assert_eq!(both.len(), 2, "one weld on each side");
+    let want = (6.0 * 0.7 - segment(0.5) / 30.0) * 30.0;
+    for (body, (lo, hi)) in both.iter().zip([(0.0, 0.7), (-15.7, -15.0)]) {
+        let bb = body.exact_bounds().unwrap();
+        assert!((bb.min.z - lo).abs() < 1e-6 && (bb.max.z - hi).abs() < 1e-6, "{bb:?}");
+        assert!((volume(body) - want).abs() < 1e-6 * want, "concave: {} against {want}", volume(body));
+    }
+    let other = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.side = "other".into()), &parts);
+    assert!(other.len() == 1 && other[0].exact_bounds().unwrap().max.z < -15.0 + 1e-6, "the other side only");
+    let rounded = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.ends = "rounded".into()), &parts);
+    let bb = rounded[0].exact_bounds().unwrap();
+    assert!(bb.min.y > -1e-6 && bb.max.y < 30.0 + 1e-6 && volume(&rounded[0]) < segment(1.5), "rounded ends within the path: {bb:?}");
 }
 
 #[test]
