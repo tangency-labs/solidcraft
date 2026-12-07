@@ -384,7 +384,12 @@ fn an_offsets_trace_on_its_bases_edge_stays_on_the_base() {
 /// row `mid`: the saddle itself (refined there, G1 across the line) for its own middle row,
 /// a net that turns at the line for another.
 fn saddle_with_line(mid: [[f64; 3]; 2]) -> Surface {
-    let p = |q: [f64; 3]| CPoint::new(q[0], q[1], q[2], 1.0);
+    saddle_with_line_weighted(mid, 1.0)
+}
+
+/// [`saddle_with_line`] with its middle row's weight `w` (homogeneous points `(x w, y w, z w)`).
+fn saddle_with_line_weighted(mid: [[f64; 3]; 2], w: f64) -> Surface {
+    let p = |q: [f64; 3]| CPoint::new(q[0] * w, q[1] * w, q[2] * w, w);
     let rows = vec![
         vec![
             CPoint::new(0.0, 0.0, 0.0, 1.0),
@@ -448,6 +453,25 @@ fn an_offset_is_refitted_across_its_bases_g1_knot_line_and_not_across_a_turn() {
         let pb = smooth.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
         let gap = (pa - pb).length();
         assert!(gap <= fit.bounds[0], "at {t}: {gap} > {}", fit.bounds[0]);
+    }
+    // a polynomial net stored with weights a rounding off 1 (as a shell's extended base is):
+    // refitted across the line the same way
+    let rounded = Surface::from(
+        OffsetSurface::new(
+            &k,
+            0.5,
+            saddle_with_line_weighted(
+                [[1.0, 0.0, 0.0], [1.0, 3.0, 0.25]],
+                1.0 + 6.0 * f64::EPSILON,
+            ),
+            true,
+            SS_NONE,
+        )
+        .unwrap(),
+    );
+    match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &rounded)], 1e-4, 1e-3).unwrap() {
+        Ok(fit) => assert!(fit.after < fit.before),
+        Err(why) => panic!("left as it is: {why:?}"),
     }
     let turned = Surface::from(
         OffsetSurface::new(

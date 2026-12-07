@@ -122,7 +122,7 @@ pub enum SpeedRefusal {
     /// A knot line in the box parts the offset's net: a knot past the degree's multiplicity
     /// whose two rows there are not one ([`MoveBound::speed_over_across_knots`]).
     KnotParts,
-    /// The rows about a knot line in the box do not hold one weight in each column.
+    /// A weight of the rows about a knot line in the box is not positive.
     KnotWeights,
     /// The net's legs across a knot line in the box are in no positive ratio: it turns there.
     KnotTurns,
@@ -429,7 +429,7 @@ impl MoveBound {
     /// An upper bound of the jump of the offset by `d_abs` across the net's knot line `kn` of
     /// direction `c` (0 a line of constant u) within the box, where the net is proved G1
     /// across it; the reason where it is not ([`SpeedRefusal`]: a knot line that parts the net,
-    /// rows of other weights, legs in no positive ratio, or a normal not proved).
+    /// a weight not positive, legs in no positive ratio, or a normal not proved).
     ///
     /// The knot is of multiplicity the degree `p`, at places `f..f+p` of the knot vector, so
     /// the net runs through row `i = f - 1` there (or of one more, a net joined there, whose
@@ -438,11 +438,15 @@ impl MoveBound {
     /// the net), and its partial across
     /// the line is, from before and after, `S_c^- = a sum_j N_j(t) (P_ij - P_(i-1)j)` and
     /// `S_c^+ = b sum_j N_j(t) (P_(i+1)j - P_ij)` along the line (t the other parameter),
-    /// `a = p / (kn - u_i) > 0`, `b > 0`, for a polynomial net; for a rational one whose rows
-    /// `i - 1, i, i + 1` hold one weight `w_j` at each `j` too, with `N_j w_j / w` (a convex
-    /// combination) in place of `N_j`. With `lambda > 0` and each leg off `lambda` times its
-    /// other side's by at most `eps`, `S_c^- = c S_c^+ + e`, `c = a lambda / b > 0`,
-    /// `|e| <= a eps`; the partial along the line `S_t` is one on both sides (row i). The
+    /// `a = p / (kn - u_i) > 0`, `b > 0`, for a polynomial net. For a rational one (positive
+    /// weights; a polynomial net stored with weights a rounding off 1 is one), in homogeneous
+    /// form `A / w`: `S_c^- = (a / w) sum_j N_j(t) (H_j^- - S d_j^-)`, `H_j^-` the leg of the
+    /// homogeneous points `(x w, y w, z w)` and `d_j^-` of the weights, and the same after
+    /// with `b`. With `lambda > 0` and `|H_j^- - lambda H_j^+| + max|S| |d_j^- - lambda d_j^+|
+    /// <= eps w_min` for every `j` (`w >= w_min`, the row's least weight, and `|S|` on the line
+    /// at most its points' largest length, a convex combination of them), `S_c^- = c
+    /// S_c^+ + e`, `c = a lambda / b > 0`, `|e| <= a eps` (the `N_j` sum to one); the partial
+    /// along the line `S_t` is one on both sides (row i). The
     /// unit normals `n(x) = x / |x|` of `x = S_c^- x S_t` and of `c S_c^+ x S_t` (the same
     /// as of `S_c^+ x S_t`, `c > 0`) differ by at most `2 |x - y| / |x| <= 2 a eps |S_t| /
     /// |x|`, so the offset `S + d n` jumps by at most `d` times that: `|S_t|` bounded above
@@ -493,8 +497,11 @@ impl MoveBound {
             };
             <[f64; 4]>::try_from(n.pw.get(idx * 4..idx * 4 + 4)?).ok()
         };
-        let mut legs: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(ocount);
-        let mut scale = 0.0_f64;
+        // the homogeneous legs (x w, y w, z w) and the weights' steps either side, the row's
+        // least weight and its points' largest length (|S| on the line is at most that: S is a
+        // convex combination of the row's points)
+        let mut legs: Vec<([f64; 3], f64, [f64; 3], f64)> = Vec::with_capacity(ocount);
+        let (mut scale, mut w_min, mut s_max) = (0.0_f64, f64::INFINITY, 0.0_f64);
         for j in 0..ocount {
             let (Some(pm), Some(p0), Some(q0), Some(pp)) =
                 (at(il - 1, j), at(il, j), at(ir, j), at(ir + 1, j))
@@ -504,22 +511,28 @@ impl MoveBound {
             if p0 != q0 {
                 return Err(KnotParts);
             }
-            let w = p0[3];
-            if !(w > 0.0 && w.is_finite()) || pm[3] != w || pp[3] != w {
-                return Err(KnotWeights);
+            for q in [pm, p0, pp] {
+                if !(q[3] > 0.0 && q[3].is_finite()) {
+                    return Err(KnotWeights);
+                }
+                scale = scale
+                    .max(q[0].abs())
+                    .max(q[1].abs())
+                    .max(q[2].abs())
+                    .max(q[3]);
             }
-            let e = |q: [f64; 4]| [q[0] / w, q[1] / w, q[2] / w];
-            let (em, e0, ep) = (e(pm), e(p0), e(pp));
-            for q in [em, e0, ep] {
-                scale = scale.max(q[0].abs()).max(q[1].abs()).max(q[2].abs());
-            }
+            w_min = w_min.min(p0[3]);
+            let e0 = [p0[0] / p0[3], p0[1] / p0[3], p0[2] / p0[3]];
+            s_max = s_max.max((e0[0] * e0[0] + e0[1] * e0[1] + e0[2] * e0[2]).sqrt());
             legs.push((
-                [e0[0] - em[0], e0[1] - em[1], e0[2] - em[2]],
-                [ep[0] - e0[0], ep[1] - e0[1], ep[2] - e0[2]],
+                [p0[0] - pm[0], p0[1] - pm[1], p0[2] - pm[2]],
+                p0[3] - pm[3],
+                [pp[0] - p0[0], pp[1] - p0[1], pp[2] - p0[2]],
+                pp[3] - p0[3],
             ));
         }
         let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-        let (num, den) = legs.iter().fold((0.0, 0.0), |(nu, de), (l, r)| {
+        let (num, den) = legs.iter().fold((0.0, 0.0), |(nu, de), (l, _, r, _)| {
             (nu + dot(*l, *r), de + dot(*r, *r))
         });
         let lambda = num / den;
@@ -527,17 +540,22 @@ impl MoveBound {
             return Err(KnotTurns);
         }
         let mut eps = 0.0_f64;
-        for (l, r) in &legs {
+        for (l, dl, r, dr) in &legs {
             let x = [
                 l[0] - lambda * r[0],
                 l[1] - lambda * r[1],
                 l[2] - lambda * r[2],
             ];
-            eps = eps.max(dot(x, x).sqrt());
+            eps = eps.max(dot(x, x).sqrt() + s_max * (dl - lambda * dr).abs());
         }
         // (the legs' and this sum's rounding: each coordinate a few units in the last place
-        // of the points, times 1 + lambda)
-        let eps = round_up(eps * (1.0 + 1.0e-12) + 64.0 * f64::EPSILON * scale * (1.0 + lambda));
+        // of the points, times 1 + lambda, and with S's share; then over the least weight)
+        let eps = round_up(
+            round_up(
+                eps * (1.0 + 1.0e-12)
+                    + 64.0 * f64::EPSILON * scale * (1.0 + s_max) * (1.0 + lambda),
+            ) / round_down(w_min),
+        );
         // the strip before the line within the box
         let (su_box, sv_box) = if c == 0 {
             (Ivl::new(u0.max(before), kn), Ivl::new(v0, v1))
