@@ -499,7 +499,7 @@ impl MeshGeom for Mesh {
     }
 
     fn mass_properties(&self) -> Option<MassProperties> {
-        let m = solidcraft_kernel_services::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
+        let m = cad_geom::mass::closed_mesh_mass_properties(&self.positions, self.triangle_indices())?;
         Some(MassProperties { volume: m.volume, centroid: Vec3::from(m.centroid), inertia: m.inertia })
     }
 
@@ -1261,7 +1261,7 @@ fn mesh_pick_index(mesh: &Mesh) -> std::sync::Arc<CachedMeshIndex> {
     index
 }
 
-pub(crate) use solidcraft_kernel_services::forms_view_queries::RayFrame;
+pub(crate) use cad_geom::ray_frame::RayFrame;
 
 /// Point-in-mesh queries in bulk: for each of `Mesh::contains`'s three ray directions, the
 /// triangles binned on a grid in the plane square to it, so a ray tests only the triangles
