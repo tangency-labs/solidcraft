@@ -1,9 +1,9 @@
+/// The sketch's 2D point type, for the crate's other modules to take from here.
+pub(crate) use cad_values::Vec2;
+use cad_values::{Plane, Seg2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
-/// The sketch's 2D point type, for the crate's other modules to take from here.
-pub(crate) use solidcraft_kernel::api::record::Vec2;
-use solidcraft_kernel::api::record::{Plane, Seg2, Vec3};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::link::{LinkGeom, LinkKind, LinkSource, sketch_axis_geom};
@@ -903,7 +903,7 @@ pub struct SketchView {
 /// Where a sketch's 2D geometry lies for its 3D curves ([`Sketch::frame`]): derived from the
 /// model each time the sketch's links are refreshed, so two sketches compare equal whatever it is.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SketchFrame(pub Option<solidcraft_kernel::api::record::Plane>);
+pub struct SketchFrame(pub Option<cad_values::Plane>);
 
 impl PartialEq for SketchFrame {
     fn eq(&self, _: &SketchFrame) -> bool {
@@ -2275,7 +2275,7 @@ impl Sketch {
         }
         match cu.kind {
             CurveKind::Circle { c, r } => match self.point(c) {
-                Some(c) => solidcraft_kernel::api::record::Loop2::circle(c, r).segs,
+                Some(c) => cad_values::Loop2::circle(c, r).segs,
                 None => Vec::new(),
             },
             _ => self.line_or_arc_seg(ci).into_iter().collect(),
@@ -2345,9 +2345,7 @@ impl Sketch {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 nurbs.segs(&p, *degree)
             }
-            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. }
-                if (*degree as usize) <= solidcraft_kernel::api::record::MAX_BEZIER_DEGREE =>
-            {
+            CurveKind::Spline { pts, control: true, degree, nurbs: None, .. } if (*degree as usize) <= cad_values::MAX_BEZIER_DEGREE => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 let k = (*degree as usize).min(p.len().saturating_sub(1)).max(1);
                 Some(crate::curves::bspline_beziers(&p, k).iter().filter_map(|c| solidcraft_geom::bezier(c)).collect())
@@ -2359,7 +2357,7 @@ impl Sketch {
     /// The exact [`Seg2`] pieces of a curve of any kind, in the curve's own direction of travel:
     /// lines, circles and arcs from their analytic form, free-form curves through
     /// [`Sketch::exact_segs`]. Empty for a curve with no exact pieces (a spline above
-    /// `solidcraft_kernel::api::record::MAX_BEZIER_DEGREE`).
+    /// `cad_values::MAX_BEZIER_DEGREE`).
     pub fn exact_pieces(&self, ci: usize) -> Vec<Seg2> {
         match self.exact_segs(ci) {
             Some(segs) => segs,
@@ -2438,14 +2436,8 @@ impl Sketch {
                     }
                     nurbs.check(pts.len(), *degree)?;
                 }
-                if pts.len() < 2
-                    || pts.len() > crate::curves::MAX_SPLINE_POINTS
-                    || !(1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8).contains(degree)
-                {
-                    return Err(SketchError::Invalid(format!(
-                        "a spline needs 2 to 500 points and degree 1 to {}",
-                        solidcraft_kernel::api::record::MAX_BEZIER_DEGREE
-                    )));
+                if pts.len() < 2 || pts.len() > crate::curves::MAX_SPLINE_POINTS || !(1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(degree) {
+                    return Err(SketchError::Invalid(format!("a spline needs 2 to 500 points and degree 1 to {}", cad_values::MAX_BEZIER_DEGREE)));
                 }
                 if *periodic && *control {
                     crate::periodic::validate_closed_control(pts.len(), *degree)?;

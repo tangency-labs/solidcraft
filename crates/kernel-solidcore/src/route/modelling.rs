@@ -433,17 +433,31 @@ pub(crate) fn held_of_many(
         &[&dyn solidcraft_kernel_api::HeldBody],
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
+    held_of_many_with(bodies, what, |k, held| ask(k, held).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
+}
+
+/// [`held_of_many`] for an operation that also gives back a value of its own (`T`: the gap a
+/// blend leaves at its boundaries, say).
+pub(crate) fn held_of_many_with<T>(
+    bodies: &[&Body],
+    what: &str,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+        &[&dyn solidcraft_kernel_api::HeldBody],
+    ) -> Option<std::result::Result<(std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, T), solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<(Body, T)>> {
     if bodies.is_empty() || !bodies.iter().all(|b| held_by_active(b)) {
         return None;
     }
     let held: Vec<&dyn solidcraft_kernel_api::HeldBody> = bodies.iter().map(|b| b.held_body()).collect::<Option<_>>()?;
-    let made = super::held_kernel::run(what, |k| ask(k, &held))?;
+    let (made, extra) = super::held_kernel::run(what, |k| ask(k, &held))?;
     let result = Body::held(made);
-    Some(match result.kernel_history(Some(bodies)) {
+    let result = match result.kernel_history(Some(bodies)) {
         Some(Ok(history)) => result.with_history(history, bodies),
         Some(Err(e)) => Err(e),
         None => Ok(result),
-    })
+    };
+    Some(result.map(|b| (b, extra)))
 }
 
 /// [`held_one`] for an operation that also gives back what it says of its inputs (`T`: the
@@ -779,10 +793,29 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
 
 /// [`split_faces_with_map`], except that a listed face the tool misses is left whole and named
 /// in the third value instead of refusing the split; a tool that misses them all is refused. A
-/// body a held kernel keeps is split as by [`split_faces_with_map`], every listed face or none.
+/// body a held kernel keeps is split by that kernel the same way; a kernel that does not leave
+/// missed faces whole splits every listed face or refuses.
 pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
-    if let Some(made) = held_one(body, OpKind::Split, |k, h| k.split_faces(h, &body.held_face_ids(faces)?, &held_tool(tool, h)?)) {
-        return made.and_then(|b| split_map(&b).map(|map| (b, map, Vec::new())));
+    let ids = body.held_face_ids(faces);
+    let made = held_one_with(body, OpKind::Split, |k, h| {
+        let (ids, tool) = (ids.as_deref()?, held_tool(tool, h)?);
+        k.split_faces_where_crossed(h, ids, &tool).or_else(|| k.split_faces(h, ids, &tool).map(|r| r.map(|b| (b, Vec::new()))))
+    });
+    if let Some(made) = made {
+        let (b, missed) = made?;
+        let map = split_map(&b)?;
+        // The kernel names the faces it left whole by its ids, each one of `ids`.
+        let ids = ids.unwrap_or_default();
+        let missed = missed
+            .iter()
+            .map(|m| {
+                ids.iter()
+                    .position(|id| id == m)
+                    .and_then(|i| faces.get(i).copied())
+                    .ok_or_else(|| crate::KernelError::Failed("a held split leaves whole a face it was not given".into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((b, map, missed));
     }
     match which(OpKind::Split) {
         Which::Solidcore => crate::splitface::split_faces_where_crossed(body, faces, tool),
