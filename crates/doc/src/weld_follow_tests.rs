@@ -2,6 +2,7 @@
 //! changed, and evaluated again; the weld saved and read back between.
 
 use serde_json::{Value, json};
+use solidcraft_geom::Vec3Geom;
 
 use super::{WeldStatus, follow_document, follow_picks, follow_weld, size_that_fits};
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
@@ -185,8 +186,7 @@ fn a_fillet_follows_its_parts_moved_and_turned_by_a_feature() {
         let (a, b) = (t.exact_bounds().unwrap(), h.exact_bounds().unwrap());
         let room = tee_box.inflated(1e-6);
         assert!(room.contains(a.min) && room.contains(a.max), "bead {a:?} outside the moved tee {tee_box:?}");
-        // squared length over 1 mm²: the centre moved more than 1 mm
-        assert!((a.center() - b.center()).len2() > 1.0, "bead {a:?} left where it was {b:?}");
+        assert!((a.center() - b.center()).len() > 1.0, "bead {a:?} left where it was {b:?}");
     }
 }
 
