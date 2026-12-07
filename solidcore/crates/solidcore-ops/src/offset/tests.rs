@@ -9,8 +9,8 @@ use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
 use super::{
-    offset_faces, offset_sheet, offset_solid, shell, shell_with, thicken, thicken_closed,
-    transform_face,
+    offset_faces, offset_faces_with, offset_sheet, offset_sheet_with, offset_solid, shell,
+    shell_with, thicken, thicken_closed, transform_face, transform_face_with, Motion,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
@@ -6142,6 +6142,58 @@ fn an_inside_out_body_is_refused() {
     );
     assert_eq!(offset_faces(&b, &o, &[0], -2.0), Err(Error::Argument));
     assert_eq!(b.to_smb(false).unwrap(), before);
+}
+
+/// `closed` is the body `proved` is: the same record (geometry, topology, canonical order), and
+/// then the same `.smb` bytes. The bytes are compared only after the record: a proof's first step
+/// gives every use on a face its UV trim (`give_missing_trims`), so the body the proved contract
+/// makes carries those trims and the body the plain contract makes does not yet. Making the record
+/// gives a body the same trims (`Body::to_record`), and from then on the two are byte for byte the
+/// same: the trims are the only difference, and they are made when the record is.
+fn same_body(closed: &Body, proved: &Body) {
+    assert_eq!(closed.to_record().unwrap().0, proved.to_record().unwrap().0);
+    assert_eq!(closed.to_smb(false).unwrap(), proved.to_smb(false).unwrap());
+}
+
+/// Under the plain contract a face move takes its input as given and proves no result: for a
+/// valid solid the body is the one the proved contract makes (moved in, so the room test runs,
+/// and turned), and a closed sheet's offset is too ([`same_body`]).
+#[test]
+fn faces_moved_under_closed_give_the_proved_body() {
+    all_fixes();
+    let (proved, closed) = (block(), block());
+    let o = order(&proved);
+    let t = top(&proved, &o);
+    offset_faces(&proved, &o, &[t], -2.0).unwrap();
+    offset_faces_with(&closed, &o, &[t], -2.0, Contract::Closed).unwrap();
+    same_body(&closed, &proved);
+    closed.check_solid().unwrap();
+
+    let (proved, closed) = (block(), block());
+    let motion = Motion {
+        translate: [0.0, 0.0, 1.0],
+        origin: [15.0, 10.0, 10.0],
+        axis: [1.0, 0.0, 0.0],
+        angle: 0.1,
+    };
+    assert!(transform_face(
+        &proved,
+        &o,
+        t,
+        motion.translate,
+        motion.origin,
+        motion.axis,
+        motion.angle
+    )
+    .unwrap());
+    assert!(transform_face_with(&closed, &o, t, motion, Contract::Closed).unwrap());
+    same_body(&closed, &proved);
+    closed.check_solid().unwrap();
+    // a closed sheet (the block's six faces) offset onto the offset solid
+    let (proved, closed) = (block(), block());
+    offset_sheet(&proved, 1.0).unwrap();
+    offset_sheet_with(&closed, 1.0, Contract::Closed).unwrap();
+    same_body(&closed, &proved);
 }
 
 /// A 90.5 x 52 x 50 box less a tunnel lofted (degree 2) from a circle r 16 about (4, -5) on its
