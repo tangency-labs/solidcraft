@@ -15011,7 +15011,7 @@ fn over_a_mouth(body: &Body, p: Vec3) -> bool {
     if body.is_mesh() {
         return false;
     }
-    let tol = body.record().tolerance.max(1e-9);
+    let tol = body.tolerance().max(1e-9);
     (0..body.face_count()).any(|face| {
         body.planar_face(face).is_some_and(|plane| plane.height(p).abs() <= tol)
             && matches!(body.point_within_face_outline(face, p, tol), Ok(Some(_)))
@@ -15048,7 +15048,7 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
         if b.body.is_mesh() {
             return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
         }
-        let tol = b.body.record().tolerance.max(1e-9);
+        let tol = b.body.tolerance().max(1e-9);
         if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol).contains(p)) {
             return false;
         }
@@ -26965,7 +26965,17 @@ fn eval_feature_kind(
             // off the material) has no wall to thread: it is told so by the warning above, as the
             // untapped hole is, and threads only the bore that is already there, as a copy does.
             // When material was removed, a thread that cannot be placed still fails the hole.
-            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
+            // A wall that is there but cannot take the thread leaves the hole unthreaded: say so,
+            // as the copies of a tapped hole do.
+            let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
+            if unthreaded > 0 {
+                let note = if unthreaded == 1 {
+                    "the hole is not threaded: its wall cannot take the thread".to_string()
+                } else {
+                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                };
+                append_warning(warning, note);
+            }
             Ok(())
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),
@@ -27262,7 +27272,7 @@ fn eval_feature_kind(
             }
             apply_traced(doc, st, f, made, *operation, &[])
         }
-        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, wires, direction } => {
+        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, wires, direction, drawn_polylines } => {
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mut picked: Vec<usize> = Vec::new();
@@ -27297,15 +27307,17 @@ fn eval_feature_kind(
                 }
                 (None, Some(sid)) => {
                     let ss = require_sketch(doc, st, sid.0, "sketch")?;
-                    // Each curve's exact segments (lines and arcs split by their own plane and cylinder),
-                    // or with `loops` the curves joined end to end: a closed chain is not extended.
+                    // Each curve's exact segments (lines and arcs split by their own plane and cylinder,
+                    // splines, ellipses and conics by their own swept spans), or with `loops` the curves
+                    // joined end to end: a closed chain is not extended. A split saved before free-form
+                    // curves split exactly keeps their drawn polylines.
                     let curves: Vec<Vec<solidcore_record::Seg2>> = if *loops {
                         let ids: Vec<String> = ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect();
                         surface::curve_chains(ss, &ids)?
                     } else {
                         (0..ss.sketch.curves.len())
                             .filter(|ci| ss.sketch.curves.get(*ci).is_some_and(|c| !c.construction))
-                            .map(|ci| ss.sketch.segs(ci))
+                            .map(|ci| if *drawn_polylines { None } else { ss.sketch.exact_segs(ci) }.unwrap_or_else(|| ss.sketch.segs(ci)))
                             .filter(|segs| !segs.is_empty())
                             .collect()
                     };

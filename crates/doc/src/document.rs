@@ -1,5 +1,5 @@
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Continuity;
 pub use solidcraft_kernel::SharedRecords;
@@ -2084,6 +2084,12 @@ pub enum FeatureKind {
         /// faces at it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction: Option<Dir>,
+        /// With `sketch`, each curve on its own (no `loops`, no `wires`): its splines, ellipses
+        /// and conics split along the polylines they are drawn with. Only designs saved before
+        /// curves split as their exact shapes set it, so they rebuild as they were saved; new
+        /// splits leave it off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drawn_polylines: bool,
     },
     /// Scale bodies about a point (uniform, or per axis).
     Scale {
@@ -4459,7 +4465,7 @@ impl MeshData {
         let allocation = |_| crate::DocError::Invalid("could not reserve mesh normal generation".into());
         let mut positions = Vec::new();
         positions.try_reserve_exact(self.positions.len() / 3).map_err(allocation)?;
-        positions.extend(self.positions.as_chunks::<3>().0.iter().map(|p| solidcore_record::Vec3::new(p[0], p[1], p[2])));
+        positions.extend(self.positions.as_chunks::<3>().0.iter().map(|p| cad_values::Vec3::new(p[0], p[1], p[2])));
         let mut triangles = Vec::new();
         triangles.try_reserve_exact(self.triangles.len() / 3).map_err(allocation)?;
         triangles.extend_from_slice(self.triangles.as_chunks::<3>().0);
@@ -6653,6 +6659,11 @@ pub struct Document {
     /// Notes: text anchored to points in model space, drawn as screen-facing callouts (#1631).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::notes::Note>,
+    /// Model annotations (RFC 0025): annotation planes with their dimensions, feature control
+    /// frames and datum features, by component, and each component's ISO or ASME choice. Browser
+    /// items, never timeline features.
+    #[serde(default, skip_serializing_if = "crate::annotations::Annotations::is_empty", deserialize_with = "crate::annotations::deserialize")]
+    pub annotations: crate::annotations::Annotations,
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
@@ -6784,7 +6795,7 @@ impl Visibility {
 pub struct NamedView {
     #[serde(default)]
     pub name: String,
-    pub target: solidcore_record::Vec3,
+    pub target: cad_values::Vec3,
     pub yaw: f64,
     pub pitch: f64,
     pub distance: f64,
@@ -6978,6 +6989,7 @@ impl Document {
             .chain(self.canvases.iter().map(|c| c.id))
             .chain(self.point_clouds.iter().map(|c| c.id))
             .chain(self.notes.iter().map(|n| n.id))
+            .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
             .chain(a.joints.iter().map(|j| j.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
@@ -7053,6 +7065,7 @@ impl Document {
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
             notes: Vec::new(),
+            annotations: Default::default(),
             welds: Vec::new(),
             visibility: Visibility::default(),
             drawings: Vec::new(),
@@ -8546,8 +8559,12 @@ impl Document {
         }
     }
 
-    /// Mutable access to a sketch feature's sketch.
+    /// Mutable access to a sketch feature's sketch, or an annotation plane's (RFC 0025: a plane's
+    /// id is a sketch id to every sketch command).
     pub fn sketch_mut(&mut self, id: u64) -> Result<&mut Sketch> {
+        if self.feature(id).is_none() {
+            return self.annotations.plane_mut(id).map(|plane| &mut plane.sketch).ok_or_else(|| DocError::Unknown(format!("sketch {id}")));
+        }
         match self.feature_mut(id).map(|f| &mut f.kind) {
             Some(FeatureKind::Sketch { sketch, .. }) => Ok(sketch),
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
@@ -8558,7 +8575,16 @@ impl Document {
         match self.feature(id).map(|f| &f.kind) {
             Some(FeatureKind::Sketch { sketch, .. }) => Ok(sketch),
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
-            None => Err(DocError::Unknown(format!("sketch {id}"))),
+            None => self.annotations.plane(id).map(|plane| &plane.sketch).ok_or_else(|| DocError::Unknown(format!("sketch {id}"))),
+        }
+    }
+
+    /// The component sketch `id` belongs to: its feature's, or its annotation plane's; 0 (the
+    /// root) for neither.
+    pub fn sketch_component(&self, id: u64) -> u64 {
+        match self.feature(id) {
+            Some(f) => f.component,
+            None => self.annotations.plane(id).map_or(0, |plane| plane.component),
         }
     }
 
@@ -8585,6 +8611,7 @@ impl Document {
         for c in &sk.constraints {
             sk.validate(&c.kind)?;
         }
+        sk.refresh_pattern_spacings()?;
         self.apply_wire_values(vals, sk)
     }
 
@@ -8610,7 +8637,7 @@ impl Document {
                             None => Ok(keep),
                         }
                     };
-                    *at = solidcore_record::Vec3::new(value(x, at.x)?, value(y, at.y)?, value(z, at.z)?);
+                    *at = cad_values::Vec3::new(value(x, at.x)?, value(y, at.y)?, value(z, at.z)?);
                 }
             }
             Ok(())

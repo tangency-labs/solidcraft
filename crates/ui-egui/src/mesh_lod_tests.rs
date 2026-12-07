@@ -3,7 +3,7 @@ use solidcraft_engine::geom::prelude::*;
 
 /// A sphere mesh of about `2 n²` triangles, each corner its own point.
 fn sphere(n: u32) -> Arc<Mesh> {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let at = |i: u32, j: u32| {
         let (t, p) = (std::f64::consts::PI * f64::from(i) / f64::from(n), std::f64::consts::TAU * f64::from(j) / f64::from(2 * n));
         let (st, sp, cp) =
@@ -75,8 +75,8 @@ fn every_mesh_gets_levels_whatever_its_size() {
     let small: Vec<Arc<Mesh>> = (0..5).map(|k| sphere(8 + k)).collect();
     // One triangle: nothing to simplify.
     let single = Arc::new(Mesh {
-        positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-        normals: vec![solidcore_record::Vec3::Z; 3],
+        positions: vec![cad_values::Vec3::ZERO, cad_values::Vec3::X, cad_values::Vec3::Y],
+        normals: vec![cad_values::Vec3::Z; 3],
         triangles: vec![[0, 1, 2]],
         ..Default::default()
     });

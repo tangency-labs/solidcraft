@@ -458,7 +458,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.model.state_before(id);
     let section =
         ends.iter().find_map(|e| end_plate::end_frame(&s.doc, &vals, f.component, &before, e).ok()).map(|fr| fr.section).unwrap_or_default();
-    // The bodies built, by their slots: 2·i is end i's plate.
+    // The bodies built, by their slots: 2·i is end i's plate, 2·i + 1 its face plate.
     let built: std::collections::BTreeMap<usize, String> = s
         .model
         .result(id)
@@ -495,7 +495,11 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         mark: mark.clone(),
         variant,
         section,
-        ends: ends.iter().enumerate().map(|(i, e)| InspectEnd { number: e.number, body: built.get(&(2 * i)).cloned() }).collect(),
+        ends: ends
+            .iter()
+            .enumerate()
+            .map(|(i, e)| InspectEnd { number: e.number, body: built.get(&(2 * i)).cloned(), face_body: built.get(&(2 * i + 1)).cloned() })
+            .collect(),
         checks,
         fitting: fitting(s, variant_fit),
     };
