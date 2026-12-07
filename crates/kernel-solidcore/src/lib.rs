@@ -498,7 +498,7 @@ pub use meshbody::mesh_body_with_normals;
 pub use meshbody::reduce_mesh;
 pub use native::body_from_smlib;
 pub use native::brep_record;
-pub use native::decode_native_body;
+pub use native::{RestoreHeld, decode_native_body, decode_native_body_with};
 pub use native::encode_native_body;
 pub use native::native_preview_mesh;
 pub use native::shared_brep_record;

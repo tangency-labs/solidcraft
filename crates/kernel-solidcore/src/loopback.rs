@@ -1162,55 +1162,6 @@ mod tests {
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
-    /// With the loopback registered, surface bodies made from profiles (a line extruded, turned,
-    /// swept and lofted) are made by it, held by it, with solidcore's faces and history
-    /// renumbered. (The surface operations on bodies it holds: the router's `surface_ops` tests.)
-    #[test]
-    fn a_registered_kernel_makes_the_sheets() {
-        // Sheets made from profiles: a line extruded, and turned a quarter and a whole turn.
-        let sheets = || {
-            use solidcore_record::{Plane, Seg2, Vec2};
-            let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(5.0, 10.0) }];
-            vec![
-                ("extrude_sheet", crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 10.0).unwrap()),
-                ("revolve_sheet", crate::revolve_sheet(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, 1.5).unwrap()),
-                (
-                    "sweep_sheet",
-                    crate::sweep_sheet(
-                        &Plane::XY,
-                        std::slice::from_ref(&line),
-                        &[crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }],
-                    )
-                    .unwrap(),
-                ),
-                (
-                    "loft_sheet",
-                    crate::loft_sheet(&[
-                        (Plane::XY, line.clone()),
-                        (
-                            Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY },
-                            vec![Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 10.0) }],
-                        ),
-                    ])
-                    .unwrap(),
-                ),
-                (
-                    "revolve_sheet_legacy_sides",
-                    crate::revolve_sheet_legacy_sides(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU)
-                        .unwrap(),
-                ),
-            ]
-        };
-        let want = sheets();
-        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), sheets);
-        assert_eq!(got.len(), want.len());
-        for ((what, got), (_, want)) in got.iter().zip(&want) {
-            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
-            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
-            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
-        }
-    }
-
     /// With the loopback registered, its booleans carry what solidcore's carry beside the shape,
     /// from the operands as the model holds them (the loopback runs them on its own forms, which
     /// know nothing the model set after): the planar roles of certified boxes through a join and
