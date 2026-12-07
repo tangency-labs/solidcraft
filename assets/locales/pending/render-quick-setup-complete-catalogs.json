@@ -1,0 +1,62 @@
+{
+  "ar": {
+    "render.quick_environment_dark": "استوديو مظلم",
+    "render.quick_environment_help": "اختر بيئة لمراجعة إضاءتها وأرضيتها. لن يتغير تأطير اللقطة.",
+    "render.quick_environment_overcast": "سماء غائمة",
+    "render.quick_environment_studio": "استوديو",
+    "render.quick_environment_workbench": "منضدة عمل",
+    "render.quick_quality_final": "نهائي",
+    "render.quick_quality_help": "اختر إعدادًا مسبقًا لأخذ العينات. لن يتغير حجم الإخراج أو المشهد.",
+    "render.quick_quality_quick": "سريع",
+    "render.quick_quality_standard": "قياسي",
+    "render.quick_setup": "إعداد سريع"
+  },
+  "he": {
+    "render.quick_environment_dark": "אולפן חשוך",
+    "render.quick_environment_help": "בחרו סביבה כדי לבדוק את התאורה והמשטח שלה. המסגור לא ישתנה.",
+    "render.quick_environment_overcast": "עננות",
+    "render.quick_environment_studio": "אולפן",
+    "render.quick_environment_workbench": "שולחן עבודה",
+    "render.quick_quality_final": "סופי",
+    "render.quick_quality_help": "בחרו הגדרת דגימה מוכנה. גודל הפלט והסצנה לא ישתנו.",
+    "render.quick_quality_quick": "מהיר",
+    "render.quick_quality_standard": "רגיל",
+    "render.quick_setup": "הגדרה מהירה"
+  },
+  "ja": {
+    "render.quick_environment_dark": "暗いスタジオ",
+    "render.quick_environment_help": "環境を選んで照明と床を確認します。構図は変わりません。",
+    "render.quick_environment_overcast": "曇天",
+    "render.quick_environment_studio": "スタジオ",
+    "render.quick_environment_workbench": "作業台",
+    "render.quick_quality_final": "最終",
+    "render.quick_quality_help": "サンプリングのプリセットを選択します。出力サイズやシーンは変わりません。",
+    "render.quick_quality_quick": "高速",
+    "render.quick_quality_standard": "標準",
+    "render.quick_setup": "クイック設定"
+  },
+  "vi": {
+    "render.quick_environment_dark": "Studio tối",
+    "render.quick_environment_help": "Chọn môi trường để xem ánh sáng và nền. Bố cục khung hình không đổi.",
+    "render.quick_environment_overcast": "Trời nhiều mây",
+    "render.quick_environment_studio": "Studio",
+    "render.quick_environment_workbench": "Bàn làm việc",
+    "render.quick_quality_final": "Hoàn thiện",
+    "render.quick_quality_help": "Chọn thiết lập lấy mẫu có sẵn. Kích thước đầu ra và cảnh không đổi.",
+    "render.quick_quality_quick": "Nhanh",
+    "render.quick_quality_standard": "Tiêu chuẩn",
+    "render.quick_setup": "Thiết lập nhanh"
+  },
+  "zh": {
+    "render.quick_environment_dark": "暗调摄影棚",
+    "render.quick_environment_help": "选择环境以查看其照明和地面。构图保持不变。",
+    "render.quick_environment_overcast": "阴天",
+    "render.quick_environment_studio": "摄影棚",
+    "render.quick_environment_workbench": "工作台",
+    "render.quick_quality_final": "最终",
+    "render.quick_quality_help": "选择采样预设。输出尺寸和场景保持不变。",
+    "render.quick_quality_quick": "快速",
+    "render.quick_quality_standard": "标准",
+    "render.quick_setup": "快速设置"
+  }
+}
