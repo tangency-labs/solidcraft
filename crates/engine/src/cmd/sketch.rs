@@ -535,6 +535,16 @@ pub(super) fn surface_edit_solved<T>(
         solidcraft_doc::surface_sketch::SurfaceAttachment::Lost { message } => return Err(EngineError::Other(message)),
     };
     let out = f(&mut sk, &mut doc)?;
+    // A curve drawn in the chart is only meaningful where the surface carries it: a circle whose
+    // centre and radius are on the face can still run past the face's edge, and is refused here
+    // rather than lifted into a shape the face does not have.
+    for index in 0..sk.curves.len() {
+        for point in sk.polyline(index) {
+            if !chart.in_domain(point.x, point.y) || chart.region(point.x, point.y) != crate::doc::kernel::surface_chart::Region::OnFace {
+                return Err(EngineError::Other("the curve leaves the face".into()));
+            }
+        }
+    }
     let mut solved = sk.clone();
     let report = solidcraft_sketch::surface::surface_solve(&mut solved, &*chart).map_err(|refusal| EngineError::Other(refusal.message()))?;
     sketch_store::checked(&solved)?;
@@ -2119,6 +2129,9 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     let closed = bool_(p, "closed").unwrap_or(false);
+    // A sketch on a curved face has no horizontal or vertical: its chart's axes are metric only
+    // at the origin, so the inference is not offered there (the surface solver refuses it).
+    let surface = s.active_sketch.is_some_and(|id| matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::SurfaceSketch { .. })));
     let infer = bool_(p, "infer").unwrap_or(false);
     let ids = string_list(cmd, p, "ids")?;
     for id in &ids {
@@ -2150,7 +2163,9 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if infer {
                 let d = b.pos() - a.pos();
-                let axis = if d.y.abs() <= d.len() * 1e-9 {
+                let axis = if surface {
+                    false
+                } else if d.y.abs() <= d.len() * 1e-9 {
                     cons.push(add_c(sk, ConstraintKind::Horizontal { l: c })?);
                     true
                 } else if d.x.abs() <= d.len() * 1e-9 {
