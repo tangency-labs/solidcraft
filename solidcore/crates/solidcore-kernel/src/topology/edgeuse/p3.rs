@@ -2334,7 +2334,10 @@ const COMPACT_SPAN_SHARE: f64 = 1e-3;
 /// Every trim made where an edge has none comes through here (a trim lost when its edge's curve
 /// is set again, `brep.edge_set_curve`, is dropped again through here too).
 ///
-/// The refit is the kernel's one compact refit of traced curves
+/// The drop's runs under the floor are first collapsed as they are, with no fit
+/// ([`crate::intersect::trace_refit::collapse_trace`]: each run becomes one C0 joint, the rest of
+/// the drop unchanged), and that trim is kept where it is within the room and the check passes
+/// it. Otherwise the refit is the kernel's one compact refit of traced curves
 /// ([`crate::intersect::trace_refit::refit_trace`]): the trim as its one member on the face's
 /// surface, no span under [`COMPACT_SPAN_SHARE`] of its domain, within the room the edge's
 /// tolerance leaves above the drop's distance (`tol / 2 - d`: `SetUVTrimCurve` raises a
@@ -2359,7 +2362,7 @@ fn compact_refused_trim(
     created: CreatedUvTrimCurve,
 ) -> Result<CreatedUvTrimCurve> {
     use crate::geom::assert_array::ObjectKey;
-    use crate::intersect::trace_refit::{refit_trace, TraceMember};
+    use crate::intersect::trace_refit::{collapse_trace, refit_trace, TraceMember};
     let CurveKind::BSpline(dense) = created.curve.kind() else {
         return Ok(created);
     };
@@ -2404,6 +2407,21 @@ fn compact_refused_trim(
         return Ok(created);
     }
     let members = [TraceMember::OnSurface(&created.curve, surface)];
+    // the drop's runs under the floor collapsed as they are first: where they are all the
+    // check refuses, the drop's shape is kept everywhere else
+    if let Some(c) = ignored(collapse_trace(k, &members, room, floor))?.flatten() {
+        if let (Some(curve), Some(&bound)) = (c.curves.first(), c.bounds.first()) {
+            if let CurveKind::BSpline(collapsed) = curve.kind() {
+                if bound.is_finite() && bound <= room && passes(collapsed)? {
+                    return Ok(CreatedUvTrimCurve {
+                        curve: curve.clone(),
+                        max_dist_to_surf: created.max_dist_to_surf + bound,
+                        max_deviation: created.max_deviation,
+                    });
+                }
+            }
+        }
+    }
     let Some(fit) = ignored(refit_trace(k, &members, room, floor))?.flatten() else {
         return Ok(created);
     };
