@@ -977,3 +977,90 @@ fn a_joint_in_error_is_marked_in_the_browser_and_the_history() {
     assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
     assert!(crate::scenario::handles("status:error:").is_empty(), "every mark goes: {:?}", crate::scenario::handles("status:"));
 }
+
+/// RFC 0025: beside Joints, a component with annotation planes gets an Annotations folder; each
+/// plane is a row with its eye, and the folder's eye hides them all.
+#[test]
+fn an_annotations_folder_lists_the_planes_and_its_eyes_hide_them() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    assert!(crate::scenario::handle_at("row:Annotations").is_none());
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Annotations").is_none(), "no annotations, no folder");
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Annotations").is_some(), "{:?}", crate::browser::drawn_rows());
+    assert!(crate::scenario::handle_at("row:Front").is_some());
+    assert!(crate::scenario::handle_at("row:[A]").is_some());
+    assert_eq!(crate::model_annotations::placed(&h.app).len(), 1, "the datum is drawn on the model");
+    click(&mut h, "eye:Front");
+    assert!(h.app.session.doc.annotations.planes[0].hidden, "the plane's eye hides it, one undo step");
+    assert!(crate::model_annotations::placed(&h.app).is_empty());
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    click(&mut h, "eye:Annotations");
+    assert!(h.app.session.folder_hidden("c0/annotations"));
+    assert!(!h.app.session.doc.annotations.planes[0].hidden, "the folder's eye leaves each plane's own");
+}
+
+/// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
+/// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
+/// still marked in the Browser.
+#[test]
+fn a_lost_annotation_plane_keeps_its_annotations_in_place_and_hidden_ones_still_read_lost() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base": {"face": [40, 20, 30]}, "offset": 5, "name": "Above"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"plane": "Above"}, "name": "Top notes"})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 30]}, "at": [0, -10]})).unwrap();
+    h.frames(3);
+    let placed = crate::model_annotations::placed(&h.app);
+    assert_eq!(placed.len(), 1);
+    assert!(!placed[0].lost);
+    h.app.run("timeline.delete", json!({"feature": "Above"})).unwrap();
+    h.frames(3);
+    let placed = crate::model_annotations::placed(&h.app);
+    assert_eq!(placed.len(), 1, "the datum stays where it was last found");
+    assert!(placed[0].lost, "its plane is lost");
+    assert!(crate::scenario::handle_at("status:warning:Top notes").is_some(), "{:?}", crate::scenario::handles("status:"));
+    assert!(crate::scenario::handle_at("status:warning:[A]").is_some(), "{:?}", crate::scenario::handles("status:"));
+    click(&mut h, "eye:Top notes");
+    h.frames(3);
+    assert!(h.app.session.doc.annotations.planes[0].hidden);
+    assert!(crate::model_annotations::placed(&h.app).is_empty(), "a hidden plane draws nothing");
+    assert!(crate::scenario::handle_at("status:warning:[A]").is_some(), "hidden, it still reads lost: {:?}", crate::scenario::handles("status:"));
+}
+
+/// RFC 0025, §5.3: an annotation plane's dimensions draw on the model and fade as the plane turns
+/// edge-on, gone within 10° of it; a drag on one's value moves its text on its plane, as in a
+/// sketch, in one undo step.
+#[test]
+fn a_plane_dimension_fades_edge_on_and_its_text_drags_on_its_plane() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "top"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("sketch.dimension", json!({"sketch": plane, "entities": [{"edge": [40, 0, 30], "body": "Box"}], "text_at": [40, -10]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    h.frames(3);
+    let (_, id, at) = crate::dim_view::model_drawn().into_iter().find(|d| d.0 == plane).expect("drawn, seen square on");
+    let text = |h: &Harness| h.app.session.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.id == id).and_then(|c| c.text);
+    let (before, undo) = (text(&h), h.app.session.undo.len());
+    h.step(&json!({"drag": [[at.x, at.y], [at.x + 60.0, at.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let after = text(&h);
+    assert!(after.is_some() && after != before, "the text moved on the plane: {before:?} -> {after:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+    assert!(h.app.session.doc.annotations.planes[0].sketch.constraints.iter().all(|c| !c.kind.is_dimension() || c.driven), "still driven");
+    // Seen edge-on, from the front, the top plane's dimensions are gone.
+    h.call("ui.view", json!({"view": "front"}));
+    h.settle();
+    h.frames(3);
+    assert!(crate::dim_view::model_drawn().iter().all(|d| d.0 != plane), "{:?}", crate::dim_view::model_drawn());
+}
