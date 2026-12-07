@@ -1982,3 +1982,16 @@ fn a_ball_in_its_socket_reports_the_gap_between_them() {
         assert!((f(&near["distance_mm"]) - gap).abs() < 1e-6, "r {r}, gap {gap}: {c}");
     }
 }
+
+/// #27102 too: two cylinders of radius 5 side by side, nearest along the line x = 5 + gap / 2,
+/// y = 0. Touching, they read 0.0020 before, at points 1.15° round from that line.
+#[test]
+fn two_cylinders_side_by_side_report_the_gap_between_them() {
+    for gap in [0.0, 0.001, 0.5] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [0, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "A"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [10.0 + gap, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "B"}));
+        let c = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
+        assert!((f(&c["near"][0]["distance_mm"]) - gap).abs() < 1e-6, "gap {gap}: {c}");
+    }
+}
