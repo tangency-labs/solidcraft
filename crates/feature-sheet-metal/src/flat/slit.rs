@@ -330,12 +330,15 @@ fn edge_through(outer: &Loop2, holes: &[Loop2], a: Vec2, b: Vec2, near: f64) -> 
                 _ => None,
             })
             .collect();
-        let [mut from, mut to] = *lines.iter().find(|[p, q]| along(*q).min(length) - along(*p).max(0.0) > near)?;
-        // Each step runs one end on by more than `near`, so the lines run out.
+        // From the line that runs furthest along the way, however short: pieces of an edge split
+        // anywhere, each shorter than `near`, are still found.
+        let over = |[p, q]: &[Vec2; 2]| along(*q).min(length) - along(*p).max(0.0);
+        let [mut from, mut to] = *lines.iter().filter(|l| over(l) > 0.0).max_by(|l, m| over(l).total_cmp(&over(m)))?;
+        // Each step runs one end on, to another line's further end, so the lines run out.
         loop {
-            if let Some([_, q]) = lines.iter().find(|[p, q]| p.dist(to) <= near && along(*q) > along(to) + near) {
+            if let Some([_, q]) = lines.iter().find(|[p, q]| p.dist(to) <= near && along(*q) > along(to)) {
                 to = *q;
-            } else if let Some([p, _]) = lines.iter().find(|[p, q]| q.dist(from) <= near && along(*p) < along(from) - near) {
+            } else if let Some([p, _]) = lines.iter().find(|[p, q]| q.dist(from) <= near && along(*p) < along(from)) {
                 from = *p;
             } else {
                 return Some([from, to]);
@@ -538,9 +541,10 @@ mod tests {
         let back = opening_corner_apart(&outer, &holes, (&left, &b9), (&bottom, &b9), t, k, gap, 1e-9).unwrap();
         assert!(back.corner.dist(Vec2::ZERO) < 1e-12 && back.at_end == (true, false), "{back:?}");
         // The walls' ends' edges split at their middles, as edges of the part split there would
-        // be, or elsewhere along them: the same corner. An end that bends where it is split
-        // doesn't close the square.
-        let split = |cut: [Vec2; 2]| {
+        // be, or elsewhere along them, or into halves shorter than `near` (0.6, the ends 1 long
+        // and 1 short of the crossing, within (near, t + near]): the same corner. An end that
+        // bends where it is split doesn't close the square.
+        let split = |cut: [Vec2; 2], near: f64| {
             let hole = Loop2::polygon(&[
                 Vec2::new(1.0, 0.0),
                 Vec2::new(10.0, 0.0),
@@ -551,11 +555,12 @@ mod tests {
                 Vec2::new(1.0, 1.0),
                 cut[1],
             ]);
-            opening_corner_apart(&outer, &[hole.ccw()], (&bottom, &b9), (&left, &b9), t, k, gap, 1e-9)
+            opening_corner_apart(&outer, &[hole.ccw()], (&bottom, &b9), (&left, &b9), t, k, gap, near)
         };
-        assert_eq!(split([Vec2::new(0.5, 1.0), Vec2::new(1.0, 0.5)]), Some(found), "split at their middles");
-        assert_eq!(split([Vec2::new(0.25, 1.0), Vec2::new(1.0, 1.0 / 3.0)]), Some(found), "split off their middles");
-        assert_eq!(split([Vec2::new(0.5, 1.1), Vec2::new(1.0, 0.5)]), None, "bent where split");
+        assert_eq!(split([Vec2::new(0.5, 1.0), Vec2::new(1.0, 0.5)], 1e-9), Some(found), "split at their middles");
+        assert_eq!(split([Vec2::new(0.25, 1.0), Vec2::new(1.0, 1.0 / 3.0)], 1e-9), Some(found), "split off their middles");
+        assert_eq!(split([Vec2::new(0.5, 1.0), Vec2::new(1.0, 0.5)], 0.6), Some(found), "split into halves shorter than near");
+        assert_eq!(split([Vec2::new(0.5, 1.1), Vec2::new(1.0, 0.5)], 1e-9), None, "bent where split");
         // Lines that stop further short than t, or meet the other on it, or run parallel, have none.
         assert_eq!(opening_corner_apart(&outer, &holes, (&bottom, &b9), (&left, &bend(8.0)), t, k, gap, 1e-9), None, "2 short");
         let across = Anchor { panel: 0, origin: Vec2::new(5.0, 10.0), dir: Vec2::new(0.0, -1.0) };
