@@ -20,6 +20,8 @@ macro_rules! planned {
     };
 }
 
+pub(crate) mod annotation;
+pub(crate) mod annotation_mode;
 pub mod assembly_stability;
 mod board_import;
 mod board_layers;
@@ -37,10 +39,11 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
-mod component_clone;
+pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod construct;
 mod construct_auto;
+mod control_net;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
 mod dogbone;
@@ -53,6 +56,7 @@ mod drawing_centre_mark;
 mod drawing_check;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
+pub mod drawing_file;
 mod drawing_fill;
 pub(crate) mod drawing_gdt;
 mod drawing_hardware_callout;
@@ -71,6 +75,7 @@ mod drawing_view;
 mod edit;
 mod envelopes;
 mod export_stamp;
+mod extrude_component;
 mod face;
 mod fastener_rationalize;
 mod features;
@@ -81,6 +86,9 @@ mod join_pieces;
 mod loft_handles;
 mod tab_slot;
 mod thread_engagement;
+pub use annotation::PlaneNow;
+pub use annotation::plane_now as annotation_plane_now;
+pub use annotation::view_plane as annotation_view_plane;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
@@ -105,10 +113,14 @@ pub use construct::picked_plane_refs;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;
+pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
+pub use drawing_dimension::Outline as DrawingOutline;
+pub use drawing_dimension::outline as drawing_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
+pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::pending_icon as drawing_pending_icon;
 pub(crate) use edit::pick_mode;
@@ -172,9 +184,10 @@ pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
-pub use file::use_step_import_store;
+pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
-pub use frame_end_plate::{end_plate_refusal, end_plate_refusals};
+pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
+pub use gears::gear_diameters;
 pub(crate) use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
@@ -206,6 +219,7 @@ pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::tangent_arc_preview;
 pub use sketch_create::tangent_arc_starts_at;
+pub use sketch_extend_freeform::{extend_conic_preview, extend_spline_preview};
 pub(crate) use sketch_group::close_unedited;
 pub use sketch_import::drawing_import_command;
 pub use sketch_modify::TrimHover;
@@ -239,6 +253,8 @@ mod frame_end_plate;
 mod frame_gusset;
 mod frame_rotate_member;
 mod free_occurrences;
+mod gear_profile;
+mod gears;
 mod generator;
 #[cfg(test)]
 mod generator_tests;
@@ -249,6 +265,7 @@ pub(crate) mod joints;
 mod libraries;
 mod limit_warnings;
 mod machinability;
+mod markups;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -262,6 +279,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 mod named_selection;
 mod notes;
+mod open_saved_model;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -290,6 +308,8 @@ pub(crate) use measure_sel::shape_of;
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
+#[cfg(test)]
+mod gears_tests;
 #[cfg(test)]
 mod kernel_heal_tests;
 mod package_flatten;
@@ -365,6 +385,7 @@ pub(crate) use sketch_create::MAX_TEXT_EDITS;
 mod sketch_divide;
 mod sketch_ends;
 mod sketch_equation;
+mod sketch_extend_freeform;
 mod sketch_freeform;
 mod sketch_import;
 mod sketch_inspect;
@@ -381,8 +402,11 @@ mod sketch_rational;
 pub mod sketch_selection;
 mod sketch_store;
 mod socket_reach;
+mod split_files;
+pub mod state;
 mod surface;
 mod surface_analysis;
+pub use surface_analysis::ThicknessJob;
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
@@ -684,13 +708,14 @@ impl CommandSpec {
             shortcut: self.shortcut,
             params: self.params,
             enabled: e.is_ok(),
+            state: state::command_state(s, &state::StateOverlay::default(), self.id),
             disabled_reason: e.err(),
             planned: self.planned,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
     pub label: &'static str,
@@ -700,6 +725,7 @@ pub struct CommandInfo {
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
     pub enabled: bool,
+    pub state: state::CommandState,
     pub disabled_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planned: Option<&'static str>,
@@ -780,6 +806,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
+    v.extend(control_net::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
@@ -812,6 +839,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());
+    v.extend(gears::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());
     v.extend(pulleys::COMMANDS.iter());
     v.extend(shaft_spline::COMMANDS.iter());
@@ -821,6 +849,9 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
+    v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
@@ -853,6 +884,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(view_pick::COMMANDS.iter());
     v.extend(view_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
+    v.extend(split_files::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
     v.extend(drawing_auto_mark::COMMANDS.iter());
@@ -868,6 +900,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_dimension::COMMANDS.iter());
     v.extend(drawing_model_dimensions::COMMANDS.iter());
     v.extend(drawing_export::COMMANDS.iter());
+    v.extend(drawing_file::COMMANDS.iter());
     v.extend(export_stamp::COMMANDS.iter());
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());

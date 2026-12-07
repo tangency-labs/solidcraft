@@ -79,11 +79,6 @@ impl Binomials {
             .copied()
             .unwrap_or(0.0)
     }
-
-    /// Not upstream (#26513): the row `C(n, 0..=n)`; empty for `n` past the table.
-    fn row(&self, n: usize) -> &[f64] {
-        self.rows.get(n).map_or(&[], Vec::as_slice)
-    }
 }
 
 /// A tensor-product Bernstein polynomial on `[0, 1]^2`.
@@ -177,23 +172,23 @@ impl Bernstein2 {
         if du > MAX_DEGREE || dv > MAX_DEGREE {
             return Err(invalid("Bernstein product degree too large"));
         }
-        // Each coefficient scaled by its binomials once (#26513), not once per coefficient of the
-        // other factor: the same products in the same order, accumulated in the same order, so
-        // every number is the one the loop over `Binomials::get` gave, bit for bit.
-        let scaled = |p: &Self| -> Vec<f64> {
-            let (ru, rv) = (b.row(p.du), b.row(p.dv));
-            p.rows()
-                .zip(ru)
-                .flat_map(|(r, &cu)| r.iter().zip(rv).map(move |(&x, &cv)| x * cu * cv))
-                .collect()
-        };
-        let (xs, ys) = (scaled(self), scaled(other));
         let mut out = vec![0.0; (du + 1) * (dv + 1)];
-        for (ia, ra) in xs.chunks(self.dv + 1).enumerate() {
+        // the second factor's scaled coefficients, each the same product as in the loop below
+        // (`y C(du_b, ib) C(dv_b, jb)`, multiplied in that order), made once instead of once
+        // per coefficient of the first factor
+        let mut scaled = Vec::with_capacity(other.c.len());
+        for (ib, rb) in other.rows().enumerate() {
+            for (jb, &y) in rb.iter().enumerate() {
+                scaled.push(y * b.get(other.du, ib) * b.get(other.dv, jb));
+            }
+        }
+        let width = other.dv + 1;
+        for (ia, ra) in self.rows().enumerate() {
             for (ja, &x) in ra.iter().enumerate() {
-                for (ib, rb) in ys.chunks(other.dv + 1).enumerate() {
-                    let at = (ia + ib) * (dv + 1) + ja;
-                    if let Some(slots) = out.get_mut(at..at + rb.len()) {
+                let x = x * b.get(self.du, ia) * b.get(self.dv, ja);
+                for (ib, rb) in scaled.chunks(width).enumerate() {
+                    let row = (ia + ib) * (dv + 1) + ja;
+                    if let Some(slots) = out.get_mut(row..row + rb.len()) {
                         for (slot, &y) in slots.iter_mut().zip(rb) {
                             *slot += x * y;
                         }
@@ -201,10 +196,9 @@ impl Bernstein2 {
                 }
             }
         }
-        let (ru, rv) = (b.row(du), b.row(dv));
-        for (row, &cu) in out.chunks_mut(dv + 1).zip(ru) {
-            for (slot, &cv) in row.iter_mut().zip(rv) {
-                *slot /= cu * cv;
+        for (i, row) in out.chunks_mut(dv + 1).enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot /= b.get(du, i) * b.get(dv, j);
             }
         }
         Self::new(du, dv, out)
@@ -914,6 +908,73 @@ mod tests {
         Bernstein2::new(du, dv, c).unwrap()
     }
 
+    /// The product, written as it was before its second factor's scaled coefficients were
+    /// made once: every coefficient of both factors scaled inside the loop.
+    fn mul_reference(a: &Bernstein2, o: &Bernstein2, b: &Binomials) -> Vec<f64> {
+        let (du, dv) = (a.du + o.du, a.dv + o.dv);
+        let mut out = vec![0.0; (du + 1) * (dv + 1)];
+        for (ia, ra) in a.rows().enumerate() {
+            for (ja, &x) in ra.iter().enumerate() {
+                let x = x * b.get(a.du, ia) * b.get(a.dv, ja);
+                for (ib, rb) in o.rows().enumerate() {
+                    let row = (ia + ib) * (dv + 1);
+                    for (jb, &y) in rb.iter().enumerate() {
+                        let y = y * b.get(o.du, ib) * b.get(o.dv, jb);
+                        if let Some(slot) = out.get_mut(row + ja + jb) {
+                            *slot += x * y;
+                        }
+                    }
+                }
+            }
+        }
+        for (i, row) in out.chunks_mut(dv + 1).enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot /= b.get(du, i) * b.get(dv, j);
+            }
+        }
+        out
+    }
+
+    /// The product is the same bits as the product computed with every coefficient scaled in
+    /// the loop, over degrees from constants to unequal (3, 5) by (4, 2) and ones (elevation).
+    #[test]
+    fn the_product_keeps_its_bits() {
+        let b = Binomials::new();
+        let wobble = |seed: f64| {
+            move |i: usize, j: usize| {
+                #[allow(clippy::cast_precision_loss)]
+                let (x, y) = (i as f64, j as f64);
+                det::sin(seed * (x + 1.3) * (y + 0.7))
+                    * det::powi(10f64, (i + 2 * j) as i32 % 5 - 2)
+                    + seed
+            }
+        };
+        for (da, db) in [
+            ((0, 0), (0, 0)),
+            ((0, 0), (2, 3)),
+            ((1, 0), (1, 1)),
+            ((3, 5), (4, 2)),
+            ((2, 2), (2, 2)),
+            ((6, 1), (0, 7)),
+        ] {
+            for seed in [0.37, -1.9, 12.25] {
+                let a = poly(da.0, da.1, wobble(seed));
+                let o = poly(db.0, db.1, wobble(seed * 0.5 + 0.1));
+                let ones = poly(db.0, db.1, |_, _| 1.0);
+                for other in [&o, &ones] {
+                    let got = a.mul(other, &b).unwrap();
+                    let want = mul_reference(&a, other, &b);
+                    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(
+                        bits(got.coefficients()),
+                        bits(&want),
+                        "{da:?} {db:?} {seed}"
+                    );
+                }
+            }
+        }
+    }
+
     const SAMPLES: [f64; 5] = [0.0, 0.2, 0.5, 0.7, 1.0];
 
     #[test]
@@ -941,63 +1002,6 @@ mod tests {
                 let sv = s.eval(u, v);
                 assert!((sv - pq.eval(0.1 + 0.5 * u, 0.2 + 0.7 * v)).abs() < 1e-12);
                 assert!(pq.min_coefficient() <= want && want <= pq.max_coefficient());
-            }
-        }
-    }
-
-    /// The product as it was written before #26513: every binomial looked up inside the loop.
-    fn mul_by_lookup(p: &Bernstein2, q: &Bernstein2, b: &Binomials) -> Vec<f64> {
-        let (du, dv) = (p.du + q.du, p.dv + q.dv);
-        let mut out = vec![0.0; (du + 1) * (dv + 1)];
-        for (ia, ra) in p.rows().enumerate() {
-            for (ja, &x) in ra.iter().enumerate() {
-                let x = x * b.get(p.du, ia) * b.get(p.dv, ja);
-                for (ib, rb) in q.rows().enumerate() {
-                    let row = (ia + ib) * (dv + 1);
-                    for (jb, &y) in rb.iter().enumerate() {
-                        let y = y * b.get(q.du, ib) * b.get(q.dv, jb);
-                        if let Some(slot) = out.get_mut(row + ja + jb) {
-                            *slot += x * y;
-                        }
-                    }
-                }
-            }
-        }
-        for (i, row) in out.chunks_mut(dv + 1).enumerate() {
-            for (j, slot) in row.iter_mut().enumerate() {
-                *slot /= b.get(du, i) * b.get(dv, j);
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn product_is_bit_for_bit_the_lookup_product() {
-        let b = Binomials::new();
-        let mut seed: u64 = 0x2651_3000;
-        let mut next = move || {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 1.0e3
-        };
-        for (du, dv, eu, ev) in [
-            (0, 0, 0, 0),
-            (3, 3, 3, 3),
-            (6, 6, 3, 3),
-            (0, 4, 5, 0),
-            (12, 9, 6, 6),
-            (40, 2, 30, 7),
-        ] {
-            let p = Bernstein2::new(du, dv, (0..(du + 1) * (dv + 1)).map(|_| next()).collect())
-                .unwrap();
-            let q = Bernstein2::new(eu, ev, (0..(eu + 1) * (ev + 1)).map(|_| next()).collect())
-                .unwrap();
-            let got = p.mul(&q, &b).unwrap();
-            let want = mul_by_lookup(&p, &q, &b);
-            assert_eq!(got.coefficients().len(), want.len());
-            for (g, w) in got.coefficients().iter().zip(&want) {
-                assert_eq!(g.to_bits(), w.to_bits(), "degrees {du} {dv} x {eu} {ev}");
             }
         }
     }

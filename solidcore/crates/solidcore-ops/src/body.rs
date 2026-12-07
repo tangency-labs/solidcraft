@@ -17,6 +17,7 @@ use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, Pro
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
+use solidcore::query::brep::KeptFaceCaches;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -85,6 +86,10 @@ pub(crate) struct RayCache {
     settings: Settings,
     state: RayState,
     cache: BrepCache,
+    /// The face surface caches (each face's trimmed cache and its tree) the solves of the
+    /// B-rep in that state made, for the next ray's solves: made and dropped with `cache`.
+    /// Boxed: its key holds the kernel's settings, and a body is moved by value.
+    faces: Box<KeptFaceCaches>,
 }
 
 /// What of a B-rep a ray fire's solve may change and its B-rep cache reads: how many edge uses
@@ -134,6 +139,20 @@ impl RayCache {
         b: &Brep,
         keys: &dyn Fn(CacheObject) -> ObjectRef,
     ) -> solidcore::Result<&'c BrepCache> {
+        Ok(Self::kept_with_faces(slot, k, b, keys)?.0)
+    }
+
+    /// [`RayCache::kept`] with the face surface caches kept beside it: those the earlier
+    /// rays' solves made while the B-rep was in the state it is in now, else none.
+    ///
+    /// # Errors
+    /// As [`RayCache::kept`].
+    pub(crate) fn kept_with_faces<'c>(
+        slot: &'c mut Option<RayCache>,
+        k: &Kernel,
+        b: &Brep,
+        keys: &dyn Fn(CacheObject) -> ObjectRef,
+    ) -> solidcore::Result<(&'c BrepCache, &'c KeptFaceCaches)> {
         let settings = Settings::of(k);
         let state = RayState::of(b);
         let kept = match slot.take() {
@@ -142,9 +161,11 @@ impl RayCache {
                 settings,
                 state,
                 cache: make_brep_cache(k, CacheSource::Brep(b), keys)?,
+                faces: Box::new(KeptFaceCaches::new()),
             },
         };
-        Ok(&slot.insert(kept).cache)
+        let kept = slot.insert(kept);
+        Ok((&kept.cache, &kept.faces))
     }
 }
 
@@ -286,6 +307,17 @@ impl std::ops::DerefMut for BodyGuard<'_> {
 }
 
 impl BodyGuard<'_> {
+    /// A copy of the proof and template the body holds beside its B-rep, for an operation that
+    /// works on a copy of the B-rep (the same content, so the same proof stands for it, as
+    /// [`Body::copy_counted`]'s copy keeps it): [`Expect::of_held`] then reads it instead of
+    /// proving the copy again.
+    pub(crate) fn proof(&self) -> Proof {
+        Proof {
+            outward: self.0.outward.clone(),
+            primitive: self.0.primitive,
+        }
+    }
+
     /// The B-rep for a ray fire, with the slot of its kept search structure ([`RayCache`]): the
     /// proof and the template dropped, as any mutable access drops them, the kept structure
     /// kept (#24499).
@@ -999,6 +1031,36 @@ impl Expect {
     /// # Errors
     /// The kernel's, from the solid test.
     pub(crate) fn of(k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
+        Self::of_unless_held(k, input, None)
+    }
+
+    /// [`Expect::of`], read from `proof` instead where it holds under `k`'s settings (a proof
+    /// the input's body holds beside the B-rep `input` copies: [`BodyGuard::proof`]); a
+    /// template or no proof proves as [`Expect::of`] does. Only a held proof stands for a new
+    /// one: the solid test's result is the same, and nothing is proved again (check-once). A
+    /// solid input still gets its missing trims, as [`Expect::of`] gives them, so the B-rep an
+    /// edit then works on is the one it would be.
+    ///
+    /// # Errors
+    /// As [`Expect::of`].
+    pub(crate) fn of_unless_held(
+        k: &mut Kernel,
+        input: &mut Brep,
+        proof: Option<&Proof>,
+    ) -> solidcore::Result<Expect> {
+        if proof
+            .and_then(|p| p.outward.as_ref())
+            .is_some_and(|o| o.holds(k))
+        {
+            let solid = is_manifold_solid(input)?;
+            if solid {
+                give_missing_trims(k, input)?;
+            }
+            return Ok(Expect {
+                solid,
+                touching: false,
+            });
+        }
         // (the trims only for a body the solid test will check: past its topology test)
         let solid = is_manifold_solid(input)? && {
             give_missing_trims(k, input)?;
@@ -1258,6 +1320,26 @@ pub fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
     let [x, y, z] = size;
     run("create_box", |k| primitives::create_box(k, o, x, y, z))
         .map(|b| Body::primitive(b, Template::Block { origin: o, size }))
+}
+
+/// The wedge of the box `size` = (dx, dy, dz) from `origin`: its face at y = dy spans x in
+/// `top_x` and z in `top_z` (`[low, high]` each, measured from `origin`); a span past the box
+/// flares that face outward, and a collapsed span makes it an edge.
+///
+/// # Errors
+/// [`Error::Refused`] for a size not above zero, a span not ordered, or both spans collapsed (an
+/// apex, which is a pyramid); [`Error::Argument`] for an origin that is not finite.
+pub fn make_wedge(
+    origin: [f64; 3],
+    size: [f64; 3],
+    top_x: [f64; 2],
+    top_z: [f64; 2],
+) -> Result<Body> {
+    let o = point(origin)?;
+    run("create_wedge", |k| {
+        primitives::create_wedge(k, o, size, top_x, top_z)
+    })
+    .map(Body::new)
 }
 
 /// A cylinder about +Z from its base centre, radius and height positive (`SmApiCreateCylinder`).
@@ -1554,5 +1636,116 @@ mod tests {
             }
         }
         assert!(body.kept_rays_fit(), "the second pass changed the body");
+    }
+
+    /// A plate 60 x 20 x 8 with `holes` blind holes of radius 2 and depth 5 along x, 8 apart,
+    /// cut into its top: the many-faced body a hole callout fires its rays at.
+    fn holed_plate(k: &mut Kernel, holes: usize) -> Brep {
+        let mut plate = primitives::create_box(k, Vec3::ZERO, 60.0, 20.0, 8.0).unwrap();
+        for i in 0..holes {
+            let at = Vec3::new(6.0 + 8.0 * i as f64, 10.0, 3.0);
+            let hole = primitives::create_cylinder(k, at, 2.0, 6.0).unwrap();
+            plate = solidcore::boolean::api_brep::boolean_difference(k, plate, hole).unwrap();
+        }
+        plate
+    }
+
+    /// The first face a ray meets over the B-rep cache the body keeps for its rays (shared
+    /// with `fire_ray`) is the one over a cache made for the body as it stands, on a box, a
+    /// sphere, the union whose rays make trims and a plate with seven blind holes: rays
+    /// through faces, along the holes' axes onto their floors, through an edge and a corner
+    /// (a tie between faces, which goes to the first in the face order), grazing a face, from
+    /// inside and missing, on two passes, `fire_ray` fired between them.
+    #[test]
+    fn a_first_face_hit_over_the_kept_cache_is_one_over_a_cache_made_for_it() {
+        type Rays = Vec<([f64; 3], [f64; 3])>;
+        let mut k = Kernel::default();
+        let down = [0.0, 0.0, -1.0];
+        let bodies: Vec<(&str, Brep, Rays)> = vec![
+            (
+                "box",
+                primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+                vec![
+                    ([3.0, 4.0, 20.0], down),
+                    ([10.0, 4.0, 20.0], down),
+                    ([10.0, 10.0, 20.0], down),
+                    ([0.0, 0.0, 20.0], down),
+                    ([-5.0, 0.0, 10.0], [1.0, 0.0, 0.0]),
+                    ([20.0, 20.0, 20.0], [-1.0, -1.0, -1.0]),
+                    ([5.0, 5.0, 5.0], [0.0, 1.0, 0.0]),
+                    ([50.0, 50.0, 20.0], down),
+                ],
+            ),
+            (
+                "sphere",
+                primitives::create_sphere(&mut k, Vec3::ZERO, 5.0).unwrap(),
+                vec![
+                    ([0.0, 0.0, 20.0], down),
+                    ([1.0, 2.0, 20.0], down),
+                    ([5.0, 0.0, 20.0], down),
+                    ([-20.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                    ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                    ([9.0, 9.0, 20.0], down),
+                ],
+            ),
+            (
+                "union",
+                united(&mut k),
+                vec![
+                    ([3.0, 4.0, 20.0], down),
+                    ([12.0, 5.0, 20.0], down),
+                    ([10.0, 9.0, 20.0], down),
+                    ([10.0, 1.0, 20.0], down),
+                    ([30.0, 5.0, 5.0], [-1.0, 0.0, 0.0]),
+                    ([14.0, -20.0, 10.0], [0.0, 1.0, 0.0]),
+                    ([-20.0, 5.0, 5.0], [1.0, 0.0, 0.0]),
+                ],
+            ),
+            (
+                "plate",
+                holed_plate(&mut k, 7),
+                (0..7)
+                    .flat_map(|i| {
+                        let x = 6.0 + 8.0 * f64::from(i);
+                        [
+                            ([x, 10.0, 20.0], down),
+                            ([x + 2.0, 10.0, 20.0], down),
+                            ([x, 10.0, 6.0], [1.0, 0.0, 0.0]),
+                            ([x, 10.0, 3.0], [0.0, 1.0, 0.0]),
+                        ]
+                    })
+                    .chain([
+                        ([60.0, 20.0, 20.0], down),
+                        ([-5.0, 10.0, 4.0], [1.0, 0.0, 0.0]),
+                    ])
+                    .collect(),
+            ),
+        ];
+        for (name, brep, rays) in bodies {
+            let body = Body::new(brep);
+            let order = body.own_order();
+            let mut hits = 0;
+            for pass in 0..2 {
+                for &(o, d) in &rays {
+                    let now = body.lock().clone_standing_for_self().unwrap();
+                    let fresh = Body::new(now);
+                    let fresh_order = fresh.own_order();
+                    let kept = body.face_hit_by_ray(&order, o, d);
+                    assert!(body.keeps_rays(), "{name}: the ray left no kept cache");
+                    let made = fresh.face_hit_by_ray(&fresh_order, o, d);
+                    assert_eq!(
+                        kept, made,
+                        "{name}, pass {pass}, ray from {o:?} along {d:?}"
+                    );
+                    hits += usize::from(matches!(kept, Ok(Some(_))));
+                }
+                let _ = body.fire_rays(&order, &rays);
+            }
+            assert!(
+                hits >= rays.len(),
+                "{name}: {hits} hits of {} rays",
+                rays.len()
+            );
+        }
     }
 }

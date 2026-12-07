@@ -607,9 +607,10 @@ fn through_three(
         .then_some((center, radius))
 }
 
-/// Project a boundary of a known cylinder along its axis. Its circle comes from
-/// that exact support, not a fit. The native net must certify the radial bound,
-/// one-way traversal and selected extent, including its vertices, within `tol`.
+/// Read a boundary as an arc of a known circle about `center` of `radius` in `frame`: a
+/// cylinder's seen along its axis, or the one a curve's ends and end directions give. The circle
+/// is given, never a fit. The native net must certify the radial bound, one-way traversal and
+/// selected extent, including its vertices, within `tol`.
 pub fn circular_boundary(
     k: &Kernel,
     run: &Run,
@@ -647,7 +648,7 @@ pub fn circular_boundary(
     {
         return None;
     }
-    // Retain the native endpoint angles on the support's exact circle. A
+    // Retain the native endpoint angles on the given exact circle. A
     // marched end can be radially off it within the certified reading bound.
     let on_circle = |p: Point2| {
         let d = p - center;
