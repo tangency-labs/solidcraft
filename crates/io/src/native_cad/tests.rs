@@ -1550,3 +1550,17 @@ fn a_file_with_no_face_gives_its_sketches_alone() {
     assert!(native_cad_shapeless_sketches(BLOCK_FCSTD, "block.FCStd").is_none());
     assert!(native_cad_shapeless_sketches(BLOCK_3DM, "block.3dm").is_none());
 }
+
+/// A polar pattern's pitch becomes our angle only where it means the same: four copies 90° apart
+/// are a whole turn, four 30° apart the 90° from the first to the last; four 120° apart, or a hair
+/// under (which the written angle's rounding takes to a whole turn, spread 90° apart), have none.
+#[test]
+fn a_polar_pitch_becomes_an_angle_only_where_it_means_the_same() {
+    let deg = |d: f64| d.to_radians();
+    let turn = std::f64::consts::TAU;
+    assert_eq!(design::polar_angle(deg(90.0), 4.0), Some(turn));
+    assert!(design::polar_angle(deg(30.0), 4.0).is_some_and(|a| (a - deg(90.0)).abs() < 1e-12));
+    assert_eq!(design::polar_angle(deg(120.0), 4.0), None);
+    assert_eq!(design::polar_angle(deg(119.999_999_980_866_68), 4.0), None);
+    assert_eq!(design::polar_angle(deg(150.0), 4.0), None);
+}

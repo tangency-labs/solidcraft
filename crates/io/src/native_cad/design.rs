@@ -660,17 +660,13 @@ impl Builder {
                     .ok_or_else(|| format!("{name}: no count"))?;
                 // cadmpeg's span runs from the first copy to the last, as ours does for less than
                 // a whole turn.
-                // Our angle for less than a whole turn runs from the first copy to the last, and a
-                // whole turn spreads the copies evenly round it. A pitch is either: the copies
-                // evenly round a whole turn, or short of one; copies a pitch puts round a turn
-                // and past it have no such angle.
-                let turn = std::f64::consts::TAU;
                 let angle = match s(spacing, "kind") {
                     Some("span") => self.value(sv.get("span")),
                     Some("pitch") => match self.value(sv.get("pitch")) {
-                        Some(step) if (step.abs() * count - turn).abs() < 1e-9 => Some(turn.copysign(step)),
-                        Some(step) if step.abs() * (count - 1.0) < turn - 1e-9 => Some(step * (count - 1.0)),
-                        Some(_) => return Err(format!("{name}: a polar pattern whose copies go round more than a turn is not rebuilt yet")),
+                        Some(step) => Some(
+                            polar_angle(step, count)
+                                .ok_or_else(|| format!("{name}: a polar pattern whose copies go round a whole turn or more is not rebuilt yet"))?,
+                        ),
                         None => None,
                     },
                     _ => None,
@@ -866,6 +862,23 @@ fn near(a: Vec3, b: Vec3) -> bool {
 
 fn near_plane(a: &Plane, b: &Plane) -> bool {
     near(a.origin, b.origin) && near(a.x, b.x) && near(a.y, b.y)
+}
+
+/// Our polar pattern's angle for `count` copies a `pitch` apart (radians): our angle short of a
+/// whole turn runs from the first copy to the last, and a whole turn (to within 1e-9 rad, as the
+/// evaluator takes it) spreads the copies evenly round it. So a pitch spreading the copies evenly
+/// round a whole turn is a whole turn, one whose copies stay clearly short of a turn is its first
+/// to last angle, and one whose first to last angle reaches a turn, or comes within the margin of
+/// one that the written angle's rounding and the evaluator's test could cross, has no angle of
+/// ours (`None`).
+pub(super) fn polar_angle(pitch: f64, count: f64) -> Option<f64> {
+    let turn = std::f64::consts::TAU;
+    // Wider than the evaluator's 1e-9 rad and the written angle's 1e-9° rounding together.
+    const MARGIN: f64 = 1e-6;
+    if (pitch.abs() * count - turn).abs() < 1e-9 {
+        return Some(turn.copysign(pitch));
+    }
+    (pitch.abs() * (count - 1.0) < turn - MARGIN).then_some(pitch * (count - 1.0))
 }
 
 /// One locus key: an entity and the part of it.

@@ -2038,3 +2038,23 @@ fn a_placed_spindle_torus_is_its_meridian_circle_revolved_and_placed() {
         }
     }
 }
+
+/// A region naming one shell a hundred thousand times is refused for its count, and the walks
+/// that run before the count (its tolerance, its faces' indices, whether its shells close) take
+/// that shell once: the cube's region so named reads in what one read of it costs, not a hundred
+/// thousand.
+#[test]
+fn a_shell_named_many_times_is_walked_once_before_the_count() {
+    let mut ir = cube();
+    let shell = ir.geometry.shells.first().unwrap().id.clone();
+    let region = ir.geometry.regions.first_mut().unwrap();
+    for _ in 0..100_000 {
+        region.push_shell(shell.clone());
+    }
+    let model = Model::of(&ir);
+    let id = ir.geometry.regions.first().unwrap().id.as_str();
+    assert_eq!(model.distinct_shells(id).len(), 1);
+    assert_eq!(model.face_indices(id).len(), 6);
+    let m = refused(&ir);
+    assert!(m.starts_with("more than") && m.ends_with("shells"), "{m}");
+}

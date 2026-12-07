@@ -347,6 +347,18 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// The shells of region `id` the model has, each once, in the region's order. The walks
+    /// that run before a region's counts are checked ([`Model::preflight`]) take these, so a
+    /// region naming one shell many times costs one walk of it, not one a reference.
+    fn distinct_shells(&self, id: &str) -> Vec<&'a Shell> {
+        let mut seen = HashSet::new();
+        self.shells_in(id)
+            .iter()
+            .filter(|s| seen.insert(s.as_str()))
+            .filter_map(|s| self.shells.get(s.as_str()).copied())
+            .collect()
+    }
+
     /// The faces of `shell`, in the model's order.
     fn faces_of(&self, shell: &Shell) -> &[&'a FaceId] {
         self.shell_faces
@@ -486,10 +498,15 @@ impl<'a> Model<'a> {
             return false;
         }
         let twins = self.twin_edges(id);
-        self.shells_in(id).iter().all(|s| {
-            let Some(shell) = self.shells.get(s.as_str()) else {
-                return false;
-            };
+        // A shell the model does not have is not closed.
+        if self
+            .shells_in(id)
+            .iter()
+            .any(|s| !self.shells.contains_key(s.as_str()))
+        {
+            return false;
+        }
+        self.distinct_shells(id).into_iter().all(|shell| {
             let mut uses: HashMap<&str, usize> = HashMap::new();
             let whole_sphere = self
                 .faces_of(shell)
@@ -549,11 +566,7 @@ impl<'a> Model<'a> {
     fn twin_edges(&self, id: &str) -> HashMap<&'a str, &'a str> {
         let mut twins = HashMap::new();
         let mut uses: HashMap<&'a str, usize> = HashMap::new();
-        for shell in self
-            .shells_in(id)
-            .iter()
-            .filter_map(|s| self.shells.get(s.as_str()))
-        {
+        for shell in self.distinct_shells(id) {
             for e in self.edges_of(shell).into_iter().flatten() {
                 *uses.entry(e).or_default() += 1;
             }
@@ -645,9 +658,8 @@ impl<'a> Model<'a> {
     /// one loose edge does not loosen every face.
     fn region_tolerance(&self, id: &str, document: f64) -> f64 {
         let most = self
-            .shells_in(id)
-            .iter()
-            .filter_map(|s| self.shells.get(s.as_str()))
+            .distinct_shells(id)
+            .into_iter()
             .flat_map(|shell| self.faces_of(shell))
             .filter_map(|f| self.faces.get(f.as_str()))
             .filter_map(|(_, face)| face.tolerance.map(|t| t.get()))
@@ -658,9 +670,8 @@ impl<'a> Model<'a> {
 
     /// The model indices of region `id`'s faces (what a refusal names a face by).
     fn face_indices(&self, id: &str) -> HashSet<u64> {
-        self.shells_in(id)
-            .iter()
-            .filter_map(|s| self.shells.get(s.as_str()))
+        self.distinct_shells(id)
+            .into_iter()
             .flat_map(|shell| self.faces_of(shell))
             .filter_map(|f| self.faces.get(f.as_str()).map(|(i, _)| *i as u64))
             .collect()
