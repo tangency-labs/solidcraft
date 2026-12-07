@@ -3711,3 +3711,107 @@ fn mounting_plate_dialog_requires_a_face_and_whole_hole_count() {
     plate.count = "4.5".into();
     assert!(apply_commands(&app, &dialog).unwrap_err().contains("whole number"));
 }
+
+/// A ladder of fourteen 300 mm lines along Y on XY, 60 mm apart, framed with the tube, and the
+/// Frame Member open for editing, its preview done; seen from straight above, and the Path's
+/// fourteen picks.
+fn ladder() -> (crate::scenario::Harness, Vec<Sel>) {
+    let mut h = tall_harness();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Ladder"})).unwrap();
+    for i in 0..14 {
+        h.app.run("sketch.line", json!({"points": [[60 * i, 0], [60 * i, 300]]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("frame.member", json!({"sketch": "Ladder", "profile": tube()})).unwrap();
+    let f = h.app.session.doc.features.last().unwrap().id;
+    h.app.cam = solidcraft_viewport::Camera {
+        target: Vec3::new(390.0, 150.0, 0.0),
+        yaw: 0.0,
+        pitch: std::f64::consts::FRAC_PI_2,
+        roll: 0.0,
+        distance: 1600.0,
+        fov: 0.0,
+        up: Default::default(),
+        ..h.app.cam
+    };
+    h.app.edit_feature(f);
+    h.frames_after_preview(30);
+    let items = path(h.app.dialog.as_ref().unwrap()).to_vec();
+    assert_eq!(items.len(), 14, "{items:?}");
+    (h, items)
+}
+
+/// The body the preview built for the line `item` picks, with its mesh.
+fn member_of(h: &crate::scenario::Harness, item: &Sel) -> (String, std::sync::Arc<solidcraft_engine::geom::Mesh>) {
+    let line = line_id(Some(item)).unwrap();
+    let (_, body, mesh) = h.app.preview.members.iter().find(|(id, ..)| id == line).unwrap_or_else(|| panic!("{:?}", h.app.preview.members));
+    (body.clone(), mesh.clone())
+}
+
+/// The lit triangles: the Path's sketch lines are picked, so the highlight is drawn as projected
+/// sketch feedback, in the scene's own triangles.
+fn opaque(h: &crate::scenario::Harness) -> usize {
+    crate::viewport::build_highlight(&h.app).tris.len()
+}
+
+/// Hovering a Path row lights its line's member in the view, as the preview built it: the row's
+/// hover lights the tube, not only the sketch line under it.
+#[test]
+fn hovering_a_path_row_lights_its_member() {
+    let (mut h, items) = ladder();
+    let (body, _) = member_of(&h, &items[3]);
+    let unlit = opaque(&h);
+    h.app.dialog.as_mut().unwrap().list_hover = Some((0, items[3].clone()));
+    assert_eq!(super::hovered_members(&h.app), [body.as_str()]);
+    let lit = opaque(&h);
+    assert!(lit > unlit, "the hovered row's member lights: {lit} > {unlit}");
+    h.app.preview.members.retain(|(_, b, _)| *b != body);
+    assert!(opaque(&h) < lit, "what lit is the member's mesh");
+}
+
+/// The pointer over a member in the view lights its Path row, the list scrolled to show it: the
+/// last of fourteen, below the ten rows in view. The member lights as the row's hover lights it.
+#[test]
+fn a_member_under_the_pointer_lights_and_reveals_its_row() {
+    let (mut h, items) = ladder();
+    h.step(&json!({"click": {"handle": "dialog:list_toggle:Path"}})).unwrap();
+    h.frames(2);
+    let (body, mesh) = member_of(&h, &items[13]);
+    let c = solidcraft_engine::geom::MeshGeom::bounds(&*mesh).center();
+    h.step(&json!({"move": {"world": [c.x, c.y, c.z]}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().view_hover, Some((0, items[13].clone())));
+    assert_eq!(h.app.viewport.hover_preview_body.as_deref(), Some(body.as_str()));
+    let row = crate::scenario::rect_of("dialog:lit:Path:13").expect("its row is lit");
+    let view = crate::scenario::rect_of("dialog:list_view:Path").expect("the list's view");
+    assert!(row.top() >= view.top() - 0.5 && row.bottom() <= view.bottom() + 0.5, "scrolled into view: {row:?} in {view:?}");
+    let lit = opaque(&h);
+    h.app.preview.members.retain(|(_, b, _)| *b != body);
+    assert!(opaque(&h) < lit, "the member under the pointer is lit");
+}
+
+/// A plain click on a picked member keeps it picked and marks its Path row, the list opened and
+/// scrolled to it, until the pointer is on another row or item; Ctrl+click takes it out.
+#[test]
+fn a_click_on_a_picked_member_marks_its_row_and_ctrl_click_takes_it_out() {
+    let (mut h, items) = ladder();
+    let (_, mesh) = member_of(&h, &items[13]);
+    // Off the line's middle, where a click would take its midpoint.
+    let c = solidcraft_engine::geom::MeshGeom::bounds(&*mesh).center() - Vec3::new(0.0, 70.0, 0.0);
+    h.step(&json!({"click": {"world": [c.x, c.y, c.z]}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(path(d), items.as_slice(), "still picked");
+    assert_eq!(d.marked, Some((0, items[13].clone())));
+    let row = crate::scenario::rect_of("dialog:lit:Path:13").expect("its row is marked");
+    let view = crate::scenario::rect_of("dialog:list_view:Path").expect("the list is open");
+    assert!(row.top() >= view.top() - 0.5 && row.bottom() <= view.bottom() + 0.5, "scrolled into view: {row:?} in {view:?}");
+    // Off the ladder the row stays marked.
+    h.step(&json!({"move": {"world": [390.0, 450.0, 0.0]}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dialog:lit:Path:13").is_some(), "marked until another row or item is under the pointer");
+    h.step(&json!({"click": {"world": [c.x, c.y, c.z]}, "ctrl": true})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(path(d), &items[..13], "Ctrl+click takes it out");
+}

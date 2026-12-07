@@ -524,6 +524,9 @@ pub struct ViewportState {
     pub hover_feature: Option<u64>,
     /// Bodies whose browser row is under the cursor: highlighted the same way.
     pub hover_bodies: Vec<String>,
+    /// The preview's plate or frame member under the pointer whose dialog row is lit with it
+    /// (`preview_row_hover`).
+    pub(crate) hover_preview_body: Option<String>,
     /// The origin or construction plane whose browser row is under the cursor: lit as if the
     /// pointer were on it in the view.
     pub hover_plane: Option<String>,
@@ -8097,6 +8100,67 @@ fn list_hover(app: &mut SolveApp) {
     }
 }
 
+/// The plate or frame member of the preview under the pointer (`ray`), nearest first, when the
+/// open dialog lists a pick for it: it is lit, and so is its row (`Dialog::view_hover`), as the
+/// row's hover lights it. A row a click marked stays lit until another row or item is under the
+/// pointer. True when what is lit changed.
+// ponytail: only the preview's plates and members are tried, so one behind another body still
+// lights; test the model's faces in front of it if that is ever confusing.
+fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>) -> bool {
+    let under = ray.and_then(|(o, d)| {
+        app.preview
+            .row_bodies()
+            .filter_map(|(name, mesh)| Some((crate::pick_index::raycast(app.viewport.pick_index.of(mesh).as_deref(), mesh, o, d)?.0, name)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, name)| name.to_string())
+    });
+    let row = under.as_deref().and_then(|b| crate::dialogs_frame::row_of_body(app, b).or_else(|| crate::dialogs_end_plate::row_of_plate(app, b)));
+    let body = under.filter(|_| row.is_some());
+    let hovered = app.viewport.hover.as_ref().and_then(|hit| candidate(app, std::slice::from_ref(hit))).map(|(_, sel)| sel);
+    let mut changed = app.viewport.hover_preview_body != body;
+    app.viewport.hover_preview_body = body;
+    if let Some(d) = app.dialog.as_mut() {
+        let view_hover = row.map(|sel| (0, sel));
+        changed |= d.view_hover != view_hover;
+        let elsewhere = |m: &(usize, Sel)| {
+            [view_hover.as_ref(), d.list_hover.as_ref()].into_iter().flatten().any(|x| x != m)
+                || hovered.as_ref().is_some_and(|h| !crate::selection::same_item(h, &m.1))
+        };
+        if d.marked.as_ref().is_some_and(elsewhere) {
+            d.marked = None;
+            changed = true;
+        }
+        d.view_hover = view_hover;
+    }
+    changed
+}
+
+/// The pick whose member or plate is under the pointer in the view (`Dialog::view_hover`): a
+/// click there is a click on that pick.
+fn view_hovered_pick(app: &SolveApp) -> Option<(Hit, Sel)> {
+    let (_, sel) = app.dialog.as_ref()?.view_hover.clone()?;
+    Some((sel_hit(app, &sel)?, sel))
+}
+
+/// A plain click (`toggle` off) on what the Frame Member's Path or the Endplate Connector's Member
+/// Ends already holds keeps it and marks its row, the list opened and scrolled to it. A click that
+/// may toggle (Ctrl) goes on to take it out, as before. True when the click marked a row.
+pub(crate) fn mark_picked_row(app: &mut SolveApp, sel: &Sel, toggle: bool) -> bool {
+    // A point of the path is picked again to start another pair.
+    if toggle || crate::selection::is_point(sel) {
+        return false;
+    }
+    let Some(d) =
+        app.dialog.as_mut().filter(|d| d.active == 0 && matches!(d.kind, crate::dialogs::Kind::Frame(_) | crate::dialogs::Kind::EndPlate(_)))
+    else {
+        return false;
+    };
+    let Some(item) = crate::selection::items(&d.inputs, 0).iter().find(|x| crate::selection::same_item(x, sel)).cloned() else { return false };
+    d.marked = Some((0, item));
+    d.listed = Some(0);
+    true
+}
+
 /// How far from the pointer (screen points) an edge is still taken by a joint origin input.
 pub(crate) const JOINT_EDGE_REACH: f32 = 3.0;
 
@@ -8522,6 +8586,16 @@ pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) 
 
 /// How much wider a sketch curve's halo is than the curve (#4862): a 1 px rim each side.
 const SKETCH_HALO_WIDTH: f32 = 2.0;
+
+/// The preview bodies lit with a dialog row: an Endplate Connector's plate and a Frame Member's
+/// members of the row under the pointer (or marked by a click), and the one under the pointer in
+/// the view (`preview_row_hover`). Only those the preview shows.
+fn row_lit_bodies(app: &SolveApp) -> Vec<&str> {
+    let hovered = crate::dialogs_end_plate::hovered_plate(app).into_iter().chain(crate::dialogs_frame::hovered_members(app));
+    let mut lit: Vec<&str> = hovered.chain(app.viewport.hover_preview_body.as_deref()).collect();
+    lit.retain(|name| app.preview.body_mesh(name).is_some());
+    lit
+}
 
 /// Light the faces of a preview mesh that `lit` takes, as hovered: the body's colour lifted and
 /// the hover edges around them.
@@ -9024,7 +9098,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.preview.key.hash(&mut h);
     app.preview.rolled_back.hash(&mut h);
     app.preview.corner_hover().map(|_| (app.preview.key, app.preview.hovered_corner)).hash(&mut h);
-    crate::dialogs_end_plate::hovered_plate(app).filter(|name| app.preview.plate(name).is_some()).hash(&mut h);
+    row_lit_bodies(app).hash(&mut h);
     app.viewport.refused_ring.hash(&mut h);
     crate::dialogs_end_plate::lit_ends(app).iter().map(|(body, face, _)| (body, face)).for_each(|end| end.hash(&mut h));
     // Where a Move dialog has moved its bodies; while its triad is dragged, only that it is.
@@ -9991,11 +10065,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let faces: std::collections::BTreeSet<usize> = corner.faces.iter().flatten().copied().collect();
         light_preview_faces(&mut feedback, app, &t, &corner.body, &corner.mesh, hover_edge, |face| faces.contains(&face));
     }
-    // The plate of the Endplate Connector's Member Ends row under the pointer, whole.
-    if let Some(name) = crate::dialogs_end_plate::hovered_plate(app)
-        && let Some(mesh) = app.preview.plate(name)
-    {
-        light_preview_faces(&mut feedback, app, &t, name, mesh, hover_edge, |_| true);
+    // The plate or members of the dialog row under the pointer, whole, and the one under it in the view.
+    for name in row_lit_bodies(app) {
+        if let Some(mesh) = app.preview.body_mesh(name) {
+            light_preview_faces(&mut feedback, app, &t, name, mesh, hover_edge, |_| true);
+        }
     }
     // Print faces (#8429): tinted towards the colour section views give cut faces, and outlined,
     // so the face a slicer export lays its body on shows at a glance. Drawn before the selection,
@@ -11205,6 +11279,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::select_other::hover_override(app);
     list_hover(app);
+    let over_preview = hover.filter(|_| inside && !navigating && !skip_picking && !held).map(|p| proj.ray(p));
+    if preview_row_hover(app, over_preview) {
+        ui.ctx().request_repaint();
+    }
     let rotating = app.preferences.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.
     let ink_drag = crate::brush_3d::move_input(
@@ -11814,9 +11892,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         d.pick(&app.session, Sel::SketchPoint { id: format!("{wire}@{index}") });
                         app.dialog = Some(d);
                     }
-                } else if let Some((hit, Some(sel))) = cand {
+                } else if let Some((hit, sel)) = cand.clone().and_then(|(hit, sel)| Some((hit, sel?))).or_else(|| view_hovered_pick(app)) {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
-                    if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) {
+                    if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
                         dialog_pick(app, &hit, sel);
                     }
                 } else if let Some(mut dialog) = app.dialog.take() {

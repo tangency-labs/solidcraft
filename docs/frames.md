@@ -339,6 +339,12 @@ is fitted to the sketch tubes and the first.
 In the dialog a point-to-point tube is one **Path** row ("Tube n: a → b"). A first point waits with the
 prompt "Pick the second point" and is not a row yet.
 
+Pointing at a **Path** row lights its member in the view, and pointing at a member lights its row,
+scrolled into view. The Endplate Connector's **Member Ends** rows and their plates light each other
+the same way. In both lists a click in the view on something already picked keeps it and marks its
+row until the pointer is on another row or item; the row's ✕, or Ctrl+click in the view, takes it
+out. Like every list of picked items, these show ten rows before they scroll.
+
 **Lined-up sections.** Under Auto the sections of all tubes are lined up: up is the sketch's normal
 and the outer tubes run round the outline anticlockwise, so square and rectangular sections meet wall
 to wall in any plane. A tube drawn against that direction is reversed; its face names stay the same.
