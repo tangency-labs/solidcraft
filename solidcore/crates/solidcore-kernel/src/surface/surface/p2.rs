@@ -3881,6 +3881,33 @@ impl Surface {
         self.transform_at_depth(k, rotate_n_move, scale, 0)
     }
 
+    /// Whether [`Surface::transform`] is this surface's own edit of its own data: a plane, a
+    /// cone, a sphere, a torus or a B-spline that is the net of no kept definition. `false` for
+    /// a kind with no transform (the base `SM_ERR`: curve bounded, step), for a kind that moves
+    /// through other geometry it holds (a revolution's or an extrusion's curve, an offset's
+    /// base, a volume's, a blend's supports), and for the net of a kept definition, which
+    /// moves with it and may refuse. Read by a caller that must know before it moves a copy
+    /// whether the move is the surface's alone (#27205).
+    #[must_use]
+    pub fn transforms_by_itself(&self) -> bool {
+        self.definition.is_none()
+            && match &self.kind {
+                SurfaceKind::Plane(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+                | SurfaceKind::BSpline(_) => true,
+                SurfaceKind::SurfOfRevolution(_)
+                | SurfaceKind::SurfOfExtrusion(_)
+                | SurfaceKind::ProceduralBlend(_)
+                | SurfaceKind::BallPatch(_)
+                | SurfaceKind::CurveBounded(_)
+                | SurfaceKind::Step(_)
+                | SurfaceKind::OffsetSurface(_)
+                | SurfaceKind::SrfInVolume(_) => false,
+            }
+    }
+
     /// Carry geometry depth through only the branches the native transform visits.
     pub(crate) fn transform_at_depth(
         &mut self,
@@ -8461,15 +8488,23 @@ impl crate::geom::content::Content for Surface {
             fitted_net: _,
         } = self;
         // Not upstream (#11615): of the kept definitions, a screw-swept wall's has a digest
-        // (a thread's or a coil's), written before its net with whether the net is fitted to
-        // it; the others (rounds, corners, drafts, section and foot blends) have none yet, so
-        // their faces are never clean
+        // (a thread's or a coil's) and a certified offset sheet's (check-once: a shell's or a
+        // thickened body's faces, so a later feature's check meets them as clean instead of
+        // testing them against their exact offsets again), each written before its net with
+        // whether the net is fitted to it; the others (rounds, corners, drafts, section and foot
+        // blends) have none yet, so their faces are never clean
         if let Some(definition) = definition {
-            let KeptDefinition::Sweep(sweep) = definition.as_ref() else {
-                return None;
-            };
-            d.tag(0x5EE9);
-            sweep.content(d)?;
+            match definition.as_ref() {
+                KeptDefinition::Sweep(sweep) => {
+                    d.tag(0x5EE9);
+                    sweep.content(d)?;
+                }
+                KeptDefinition::Offset(offset) => {
+                    d.tag(0x0FF5);
+                    offset.content(d)?;
+                }
+                _ => return None,
+            }
             d.bool(self.net_is_fitted());
         }
         match self.kind() {

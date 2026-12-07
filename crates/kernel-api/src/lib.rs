@@ -66,8 +66,8 @@ pub use exchange::{Exchange, StepRefused};
 pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
-    EdgeExact, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane,
-    HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, StoredBody, Validity,
+    EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
+    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
 };
 pub use lines::Lines;
 pub use modelling::{
@@ -114,6 +114,8 @@ pub enum OpKind {
     Sphere,
     /// A torus ([`Primitive::Torus`]).
     Torus,
+    /// A wedge ([`Primitive::Wedge`]).
+    Wedge,
     /// Planar regions extruded along their plane's normal ([`Modelling::extrude`]).
     Extrude,
     /// Planar regions turned about an axis ([`Modelling::revolve`]).
@@ -187,6 +189,7 @@ impl OpKind {
         OpKind::Cylinder,
         OpKind::Sphere,
         OpKind::Torus,
+        OpKind::Wedge,
         OpKind::Extrude,
         OpKind::Revolve,
         OpKind::Boolean,
@@ -225,6 +228,7 @@ impl OpKind {
             OpKind::Cylinder => "cylinder",
             OpKind::Sphere => "sphere",
             OpKind::Torus => "torus",
+            OpKind::Wedge => "wedge",
             OpKind::Extrude => "extrude",
             OpKind::Revolve => "revolve",
             OpKind::Boolean => "boolean",
@@ -264,6 +268,7 @@ impl OpKind {
             Primitive::Cylinder { .. } => OpKind::Cylinder,
             Primitive::Sphere { .. } => OpKind::Sphere,
             Primitive::Torus { .. } => OpKind::Torus,
+            Primitive::Wedge { .. } => OpKind::Wedge,
         }
     }
 }
@@ -416,6 +421,7 @@ mod tests {
         assert_eq!(OpKind::of_primitive(&Primitive::Sphere { center: o, radius: 1.0 }), OpKind::Sphere);
         assert_eq!(OpKind::of_primitive(&Primitive::Torus { center: o, major: 2.0, minor: 1.0 }), OpKind::Torus);
         assert_eq!(OpKind::of_primitive(&Primitive::Cylinder { base: o, axis: o, radius: 1.0, height: 1.0 }), OpKind::Cylinder);
+        assert_eq!(OpKind::of_primitive(&Primitive::Wedge { corner: o, size: o, top_x: [0.0; 2], top_z: [0.0, 1.0] }), OpKind::Wedge);
     }
 
     #[test]

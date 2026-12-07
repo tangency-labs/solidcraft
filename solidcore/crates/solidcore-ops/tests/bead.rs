@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use solidcore_ops::bead::{
-    beads, between_angle, inside_corners, meet_angle, pair_angle, weld_among, weld_body, Between,
-    End, Joint, Meet, Placed, Run, Size,
+    beads, between_angle, inside_corners, meet_angle, meet_read, pair_angle, weld_among, weld_body,
+    Between, End, Joint, Meet, Placed, Run, Size,
 };
 use solidcore_ops::boolean::imprint;
 use solidcore_ops::boolean::union_all;
@@ -971,7 +971,9 @@ fn a_leg_past_a_rounded_edge_runs_on_over_the_round() {
             [PointClass::Inside, PointClass::Inside, PointClass::Outside],
             "{name}"
         );
-        // 10 up the web reaches past the round (at most sqrt(3^2 + 8^2) = 8.54 from the root)
+        // 10 up the web reaches past the round (at most sqrt(3^2 + 8^2) = 8.54 from the root):
+        // refused with the leg that fits on the flat side, 5 (the halving's bracket and the
+        // face's tolerance below it), which builds
         let past = weld_among(
             &parts,
             &[Placed::Meet(meet([10.0, LEG]))],
@@ -979,7 +981,26 @@ fn a_leg_past_a_rounded_edge_runs_on_over_the_round() {
             &[],
             [End::Square; 2],
         );
-        assert!(past.is_err(), "{name}: a leg past the round was built");
+        let Err(Error::TooLarge {
+            size,
+            kind: FitKind::Leg,
+            ..
+        }) = past
+        else {
+            panic!(
+                "{name}: a leg past the round gave {:?}",
+                past.map(|_| "a bead")
+            )
+        };
+        assert!((5.0 - 1e-4..=5.0).contains(&size), "{name}: fits at {size}");
+        weld_among(
+            &parts,
+            &[Placed::Meet(meet([size, LEG]))],
+            0.0,
+            &[],
+            [End::Square; 2],
+        )
+        .unwrap_or_else(|e| panic!("{name}: the leg that fits, {size}: {e:?}"));
         assert_eq!(
             [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()],
             before,
@@ -998,6 +1019,25 @@ fn a_leg_past_a_rounded_edge_runs_on_over_the_round() {
         "one part: {v} against {want}"
     );
     assert_eq!(t.to_smb(false).unwrap(), before, "the part changed");
+    // a batch: that joint carries, and a second, at the foot of a sharp-topped web 4 high asked
+    // for legs of 10, blocks: the refusal is the second's, with its own fit (4), not the first's
+    // flat side (5)
+    let short = make_box([80.0, 0.0, 10.0], [5.0, LENGTH, 4.0]).unwrap();
+    let two = union_all(vec![base(), rounded_web(), short]).unwrap();
+    let a = edge_at(&two, [45.0, 50.0, 10.0]);
+    let b = edge_at(&two, [80.0, 50.0, 10.0]);
+    match beads(
+        &[&two],
+        &[joint(0, a, [LEG, LEG]), joint(0, b, [10.0, 10.0])],
+        0.0,
+    ) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Leg,
+            ..
+        }) => assert!((4.0 - 1e-4..=4.0).contains(&size), "batch: fits at {size}"),
+        got => panic!("batch: {:?}", got.map(|_| "a bead")),
+    }
 }
 
 /// Q286 with the parts moved (T216): two webs, separate parts, stand on a base and meet in a
@@ -1224,6 +1264,95 @@ fn joints_found_from_both_faces_do_not_depend_on_which_is_named_first() {
         before,
         "a part changed"
     );
+}
+
+/// A part that ends mid-weld (T208): a web 140 long (y from -20 to 120) standing on a base 100
+/// long, their faces picked ([`Meet`]). The bead stops at the base's ends: the triangle of legs 6
+/// along the 100 where the web's foot lies on the base, and [`meet_read`] says the joint was cut
+/// short, 100 of the edge's 140 (each end inside the base by a few zone tolerances). In place, and with both
+/// parts turned by 37 degrees about z and about (1, 2, 3) (and moved), each read back from its
+/// record (T216). A point in the bead's triangle over the base is inside it, one past the base's
+/// end outside; neither part changes. A web on the whole base is not cut short.
+#[test]
+fn a_weld_stops_where_the_part_under_it_ends() {
+    let none = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let about_z = [
+        [0.7986355100472928, 0.6018150231520483, 0.0],
+        [-0.6018150231520483, 0.7986355100472928, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let triangle = LEG * LEG / 2.0;
+    for (name, a, shift) in [
+        ("in place", none, [0.0; 3]),
+        ("z", about_z, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
+        let moved = |b: Body| {
+            let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+            b.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+                .unwrap();
+            let (record, _) = b.to_record().unwrap();
+            Body::from_record(&record, false).unwrap().0
+        };
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let base = moved(make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap());
+        for (from, to) in [(-20.0, 120.0), (0.0, LENGTH)] {
+            let web = moved(make_box([45.0, from, 10.0], [10.0, to - from, 50.0]).unwrap());
+            let (side, web_order) = record_face_at(&web, at([45.0, 50.0, 35.0]));
+            let (top, base_order) = record_face_at(&base, at([30.0, 50.0, 10.0]));
+            let before = [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()];
+            let parts = [(&web, &web_order), (&base, &base_order)];
+            let meet = Meet {
+                parts: [0, 1],
+                faces: [side, top],
+                size: Size::Legs([LEG, LEG]),
+            };
+            let read = meet_read(&parts, &meet)
+                .unwrap_or_else(|e| panic!("{name} {from}: {e:?}"))
+                .unwrap_or_else(|| panic!("{name} {from}: no joint found"));
+            assert!(
+                (read.angle - std::f64::consts::FRAC_PI_2).abs() <= 1e-9,
+                "{name} {from}: {}",
+                read.angle
+            );
+            if from < 0.0 {
+                assert!(
+                    matches!(read.cut_short.as_slice(), [c] if (c.length - LENGTH).abs() <= 1e-4
+                        && (c.edge_length - (to - from)).abs() <= 1e-9),
+                    "{name}: {:?}",
+                    read.cut_short
+                );
+            } else {
+                assert!(read.cut_short.is_empty(), "{name}: {:?}", read.cut_short);
+            }
+            let bead = weld_among(&parts, &[Placed::Meet(meet)], 0.0, &[], [End::Square; 2])
+                .unwrap_or_else(|e| panic!("{name} {from}: {e:?}"));
+            bead.check_solid().unwrap();
+            let v = bead.volume(1e-12).unwrap();
+            // each end inside the base's by at most three times its zone tolerance (3e-5): the
+            // triangle times 6e-5 at most
+            assert!((v - triangle * LENGTH).abs() <= 1e-3, "{name} {from}: {v}");
+            let [inside, past] = [at([43.0, 99.0, 12.0]), at([43.0, 101.0, 12.0])];
+            let got = bead.classify_points(&[inside, past]).unwrap();
+            assert_eq!(
+                got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                [PointClass::Inside, PointClass::Outside],
+                "{name} {from}"
+            );
+            assert_eq!(
+                [web.to_smb(false).unwrap(), base.to_smb(false).unwrap()],
+                before,
+                "{name} {from}: a part changed"
+            );
+        }
+    }
 }
 
 /// A turn of a test part: its name, the turn (rows the images of x, y and z) and the shift.

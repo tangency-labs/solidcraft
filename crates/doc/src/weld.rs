@@ -12,6 +12,9 @@ pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "ar
 pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
+/// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
+/// accepts them; the panel does not list them yet (Q277).
+pub const FLARE_GROOVES: &[&str] = &["flare_bevel", "flare_v"];
 /// Butt roots: as welded, melt-through, a backing run, and a backing strip left in place or
 /// taken off after welding (ISO 2553:2019 supplementary symbols M and MR; T50).
 pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backing_permanent", "backing_removable"];
@@ -30,7 +33,7 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
         "fillet" => &["a", "z", "z1", "z2", "h", "s"],
         "butt" => &["h", "s"],
-        "edge" => &["w"],
+        "edge" => &["w", "h"],
         "seam" => &["w", "l"],
         "plug" => &["h", "e"],
         "spot" | "stud" => &["d", "e"],
@@ -69,6 +72,26 @@ pub struct WeldPick {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
+    /// The persistent name of the face or edge picked (`F2:+z`, `F1:+x|F1:+z`), which finds it
+    /// again after its part changes ([`crate::weld_follow`], T80). Older designs have none: their
+    /// picks are named the first time the weld follows its parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Where a weld's place (a spot's or stud's point, a seam's corner) sits on its flat face: its
+    /// distance in from two straight edges of the face, found again by their names, so a face that
+    /// slides in its own plane takes the place along ([`crate::weld_follow`]). Set the first time
+    /// the weld follows its parts; older designs and places on curved faces have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_edges: Option<FromEdges>,
+}
+/// A place's distances in from two straight edges of its face ([`WeldPick::from_edges`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FromEdges {
+    /// The two edges' persistent names.
+    pub edges: [String; 2],
+    /// How far in from each, square to it, mm.
+    pub inward: [f64; 2],
 }
 impl WeldPick {
     pub fn validate(&self) -> Result<(), String> {
@@ -76,9 +99,19 @@ impl WeldPick {
         if points.iter().flatten().count() > 1 || points.iter().flatten().flatten().any(|v| !v.is_finite() || v.abs() >= 1e9) {
             return Err("a pick accepts at most one finite point, edge or face coordinate".into());
         }
+        if self.name.as_ref().is_some_and(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN) {
+            return Err("a pick's name must be 1 byte to 1 MiB long".into());
+        }
+        if let Some(from) = &self.from_edges
+            && (from.edges.iter().any(|n| n.is_empty() || n.len() > crate::persistent_name::MAX_NAME_LEN)
+                || from.inward.iter().any(|v| !v.is_finite() || v.abs() >= 1e9)
+                || self.face.is_none())
+        {
+            return Err("a place's edges need names 1 byte to 1 MiB long, finite distances and a face point".into());
+        }
         if self.point.is_some() {
-            if self.body.is_some() || self.index.is_some() {
-                return Err("a fixed point has no body or index".into());
+            if self.body.is_some() || self.index.is_some() || self.name.is_some() {
+                return Err("a fixed point has no body, index or name".into());
             }
         } else if self.body.as_ref().is_none_or(|b| b.trim().is_empty() || b.len() > 1024) || self.index.is_none_or(|i| i > 1_000_000) {
             return Err("an edge or face pick needs body and index".into());
@@ -325,7 +358,7 @@ impl WeldSettings {
         }
         for (name, value, allowed) in [
             ("symbol_standard", self.symbol_standard.as_str(), SYMBOL_STANDARDS),
-            ("groove", self.groove.as_str(), GROOVES),
+            ("groove", self.groove.as_str(), if FLARE_GROOVES.contains(&self.groove.as_str()) { FLARE_GROOVES } else { GROOVES }),
             ("penetration", self.penetration.as_str(), &["full", "partial"][..]),
             ("root", self.root.as_str(), ROOTS),
             ("tack_mode", self.tack_mode.as_str(), &["pitch", "count", "points"][..]),

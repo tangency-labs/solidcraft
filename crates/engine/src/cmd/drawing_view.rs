@@ -43,10 +43,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::Plane;
+use cad_values::Vec2;
 use serde::Serialize;
 use serde_json::{Value, json};
-use solidcore_record::Plane;
-use solidcore_record::Vec2;
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::balloon::Balloon;
