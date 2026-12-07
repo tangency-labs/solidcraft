@@ -1053,6 +1053,69 @@ impl Rev {
         })
     }
 
+    /// The angle of the half-plane through the axis that holds the whole profile, measured from
+    /// `e1` about `a`: a line's ends, an arc's plane and every point of it, or a spline's control
+    /// points all in it (a spline lies in the hull of its control points), to 1e-12 of the
+    /// profile's size. `None` for any other profile, or one that reaches across the axis.
+    fn meridian_angle(&self) -> Option<f64> {
+        let tol = 1e-12 * (1. + self.rmax + (self.hrange[1] - self.hrange[0]));
+        let radial = |p: Vec3| {
+            let w = p - self.o;
+            w - self.a * w.dot(self.a)
+        };
+        if let C3::Arc { o, x, y, r, range } = &self.profile {
+            // A circular or elliptic arc in the plane through the axis at its centre's angle, or
+            // at its widest point's where its centre is on the axis: o + x r0 cos t + y r1 sin t
+            // there, and its distance out along that plane's radial e never below 0 over `range`
+            // (the least of A + B cos t + C sin t, at the ends or where the sum turns).
+            let (u, v) = (*x * r[0], *y * r[1]);
+            let centre = radial(*o);
+            let e = centre.normalized().or_else(|| {
+                [u, v, u + v, u - v]
+                    .into_iter()
+                    .find_map(|w| (w - self.a * w.dot(self.a)).normalized())
+            })?;
+            let side = self.a.cross(e);
+            if !(centre.dot(side).abs() <= tol
+                && u.dot(side).abs() <= tol
+                && v.dot(side).abs() <= tol)
+            {
+                return None;
+            }
+            let (a0, b0, c0) = (centre.dot(e), u.dot(e), v.dot(e));
+            let f = |t: f64| a0 + b0 * det::cos(t) + c0 * det::sin(t);
+            let lowest = det::atan2(-c0, -b0);
+            let inside = |t: f64| {
+                let k = ((range[0] - t) / std::f64::consts::TAU).ceil();
+                t + k * std::f64::consts::TAU <= range[1]
+            };
+            let least = [range[0], range[1]]
+                .into_iter()
+                .chain(inside(lowest).then_some(lowest))
+                .map(f)
+                .fold(f64::INFINITY, f64::min);
+            return (least >= -tol).then(|| det::atan2(e.dot(self.e2), e.dot(self.e1)));
+        }
+        let pts: Vec<Vec3> = match &self.profile {
+            C3::Line { a, b } => vec![*a, *b],
+            C3::Spline { points, .. } => points
+                .iter()
+                .map(|h| (h[3] > 0.).then(|| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])))
+                .collect::<Option<_>>()?,
+            _ => return None,
+        };
+        let far = pts
+            .iter()
+            .map(|p| radial(*p))
+            .max_by(|x, y| x.len().total_cmp(&y.len()))?;
+        let e = far.normalized()?;
+        let side = self.a.cross(e);
+        pts.iter()
+            .map(|p| radial(*p))
+            .all(|r| r.dot(side).abs() <= tol && r.dot(e) >= -tol)
+            .then(|| det::atan2(e.dot(self.e2), e.dot(self.e1)))
+    }
+
     fn rh(&self, s: f64) -> [f64; 2] {
         let w = self.profile.at(s) - self.o;
         let h = w.dot(self.a);
@@ -1217,6 +1280,25 @@ impl Rev {
                 }
             }
         }
+        if da.abs() <= 1e-12 {
+            // Square to the axis the silhouette is where the meridian plane faces d sideways:
+            // h' (d1 cos θ + d2 sin θ) = r' (a.d) = 0 at θ = φ ± π/2 for every profile point.
+            // A profile in one half-plane through the axis is then the silhouette turned there,
+            // exactly: the profile curve itself under a rotation.
+            if let Some(at) = self.meridian_angle() {
+                for sign in [1., -1.] {
+                    let turn = phi + sign * std::f64::consts::FRAC_PI_2 - at;
+                    let (o, a) = (self.o, self.a);
+                    let (c, s) = (det::cos(turn), det::sin(turn));
+                    let dir = move |v: Vec3| v * c + a.cross(v) * s + a * (a.dot(v) * (1. - c));
+                    let point = move |p: Vec3| o + dir(p - o);
+                    if let Ok(turned) = self.profile.placed(&point, &dir) {
+                        out.push((turned, 0.));
+                    }
+                }
+                return out;
+            }
+        }
         let c = |s: f64| {
             let t = self.rh_d(s);
             if t[1].abs() <= 1e-300 {
@@ -1347,10 +1429,23 @@ impl Rev {
                 }
             }
         }
-        let best = (best.0, best.1);
-        let mut s = best.0;
+        self.descend(q, best.0)
+    }
+
+    /// Newton's method for the profile parameter closest to `(r, h)`, from `s`, with the
+    /// squared distance.
+    fn descend(&self, q: [f64; 2], mut s: f64) -> (f64, f64) {
+        let on = det::powi(
+            1e-13 * (1. + self.rmax + (self.hrange[1] - self.hrange[0])),
+            2,
+        );
         for _ in 0..30 {
             let p = self.rh(s);
+            // On the profile to rounding: no step can do better (along a boundary circle the
+            // previous point's parameter is this one's, and no derivative is needed).
+            if det::powi(p[0] - q[0], 2) + det::powi(p[1] - q[1], 2) <= on {
+                break;
+            }
             let d = self.rh_d(s);
             let f = (p[0] - q[0]) * d[0] + (p[1] - q[1]) * d[1];
             let fp = d[0] * d[0] + d[1] * d[1];
@@ -1378,7 +1473,20 @@ impl Rev {
         } else {
             hint.map_or(0., |u| u[0])
         };
-        let (s, _) = self.closest([r, h]);
+        // Along a boundary the previous point's profile parameter is a start a step or two
+        // from this one's. Newton's method from there is taken when it lands on the profile,
+        // within 1e-7 of the chart's size (a point off the face by an imported file's
+        // tolerance still lands); else the whole profile is searched.
+        let near = det::powi(
+            1e-7 * (1. + self.rmax + (self.hrange[1] - self.hrange[0])),
+            2,
+        );
+        let (s, _) = hint
+            .and_then(|u| u.get(1).copied())
+            .filter(|s| s.is_finite())
+            .map(|s| self.descend([r, h], super::vec::clamp_to(s, self.dom[0], self.dom[1])))
+            .filter(|(_, d2)| *d2 <= near)
+            .unwrap_or_else(|| self.closest([r, h]));
         // Of a part of a turn, the copy nearest its middle: an end rounds either way.
         let t = if self.theta[1] - self.theta[0] >= TAU - 1e-9 {
             theta.rem_euclid(TAU)

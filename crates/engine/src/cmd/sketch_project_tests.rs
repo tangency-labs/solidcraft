@@ -5287,7 +5287,20 @@ fn a_revolved_spline_projects_its_outline_as_two_splines() {
             ends.sort_by(f64::total_cmp);
             assert!(ends[0].abs() < 1e-6 && (ends[1] - 60.).abs() < 1e-6 && a.y.abs() < 1e-6 && b.y.abs() < 1e-6, "{refs}: {a:?} {b:?}");
             for p in sketch.polyline(i) {
-                assert!((p.y.abs() - radius(p.x)).abs() < 1e-3, "{refs}: {p:?}");
+                assert!((p.y.abs() - radius(p.x)).abs() < 1e-9, "{refs}: {p:?}");
+            }
+            // The profile itself, turned onto the outline: its own four control points, not a
+            // spline fitted through samples of it.
+            let CurveKind::Spline { pts, control, .. } = &c.kind else { unreachable!() };
+            assert!(*control, "{refs}: {:?}", c.kind);
+            let mut got: Vec<solidcore_record::Vec2> = pts.iter().map(|k| sketch.points[*k].pos).collect();
+            if got[0].x > got[got.len() - 1].x {
+                got.reverse();
+            }
+            let want = [(0., 0.), (20., 15.), (40., 15.), (60., 0.)];
+            assert_eq!(got.len(), want.len(), "{refs}: {got:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!((g.x - w.0).abs() < 1e-9 && (g.y.abs() - w.1).abs() < 1e-9, "{refs}: {got:?}");
             }
         }
     }

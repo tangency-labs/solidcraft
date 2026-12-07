@@ -1119,6 +1119,55 @@ fn a_torus_seen_along_its_axis_has_both_equator_silhouettes() {
     );
 }
 
+/// Seen square to its axis a torus's outline is its tube's circle turned to either side and the
+/// two circles where the tube is level: every one exact, none traced (#27331).
+#[test]
+fn a_torus_seen_square_to_its_axis_has_its_tube_circles_exactly() {
+    let frame = k::Frame {
+        origin: [0.; 3],
+        x_axis: [1., 0., 0.],
+        y_axis: [0., 1., 0.],
+    };
+    let tau = std::f64::consts::TAU;
+    let s = chart(&Surface::Torus {
+        frame,
+        major_radius: 20.,
+        minor_radius: 5.,
+        longitude: [0., tau],
+        meridian: [0., tau],
+    });
+    let mut circles: Vec<(f64, Vec3, f64)> = s
+        .rev_silhouette(Vec3::new(0., 1., 0.))
+        .iter()
+        .map(|(c, dev)| match c {
+            C3::Arc { o, r, .. } => (r[0], *o, *dev),
+            _ => panic!("circles expected: {c:?}"),
+        })
+        .collect();
+    circles.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then(a.1.x.total_cmp(&b.1.x))
+            .then(a.1.z.total_cmp(&b.1.z))
+    });
+    assert_eq!(circles.len(), 4, "{circles:?}");
+    let want = [
+        (5., [-20., 0.]),
+        (5., [20., 0.]),
+        (20., [0., -5.]),
+        (20., [0., 5.]),
+    ];
+    for ((r, o, dev), (wr, wo)) in circles.iter().zip(want) {
+        assert!(
+            *dev == 0.
+                && (r - wr).abs() < 1e-12
+                && (o.x - wo[0]).abs() < 1e-12
+                && o.y.abs() < 1e-12
+                && (o.z - wo[1]).abs() < 1e-12,
+            "{circles:?}"
+        );
+    }
+}
+
 #[test]
 fn far_apart_bodies_do_not_merge_nearby_visible_edges() {
     // A 5 mm cube and a box 100 m away: coincidence is judged at the chords' own accuracy,
@@ -7675,7 +7724,43 @@ fn a_revolved_spline_patch_is_charted_as_a_revolution_with_its_profile_as_silhou
             assert!((x - radius(z)).abs() <= 1e-6 * h, "{p:?}");
         }
         assert!((widest - 0.75 * r).abs() <= 1e-6 * h, "{widest}");
+        // Exactly the profile turned onto the outline: its own control points, (0, 0), (r, h/3),
+        // (r, 2h/3), (0, h), in the XZ plane on one side of the axis, over the whole profile.
+        let exact = s.spline.as_ref().expect("an exact silhouette");
+        let mut pts: Vec<[f64; 3]> = exact
+            .homogeneous
+            .iter()
+            .map(|q| [q[0] / q[3], q[1] / q[3], q[2] / q[3]])
+            .collect();
+        pts.sort_by(|a, b| a[2].total_cmp(&b[2]));
+        let want = [[0., 0.], [r, h / 3.], [r, 2. * h / 3.], [0., h]];
+        assert_eq!(pts.len(), want.len(), "{pts:?}");
+        let side = pts
+            .iter()
+            .map(|q| q[0])
+            .fold(0., |m: f64, x| if x.abs() > m.abs() { x } else { m });
+        for (q, w) in pts.iter().zip(want) {
+            assert!(
+                (q[0] - side.signum() * w[0]).abs() <= 1e-12 * h
+                    && q[1].abs() <= 1e-12 * h
+                    && (q[2] - w[1]).abs() <= 1e-12 * h,
+                "{pts:?}"
+            );
+        }
+        assert_eq!(exact.range, [0., 1.], "{exact:?}");
+        let ends: Vec<f64> = exact.ends.iter().map(|e| e[2]).collect();
+        assert!(
+            ends.iter().any(|z| z.abs() <= 1e-12 * h)
+                && ends.iter().any(|z| (z - h).abs() <= 1e-12 * h),
+            "{ends:?}"
+        );
     }
+    let sides: Vec<f64> = sils
+        .iter()
+        .filter_map(|s| s.spline.as_ref())
+        .map(|e| e.homogeneous[1][0].signum())
+        .collect();
+    assert!(sides.contains(&1.) && sides.contains(&-1.), "{sides:?}");
 }
 
 /// A long revolved spline about X, its profile in the XZ plane and u along the profile, as

@@ -231,6 +231,9 @@ pub fn split_spline_at(spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<O
     }
 }
 
+/// An exact spline curve in space and the chains of them, from solidcore.
+pub use solidcore_ops::curve_chain::{SpaceCurve, joined_space_curves};
+
 #[cfg(test)]
 mod tests {
     use super::*;

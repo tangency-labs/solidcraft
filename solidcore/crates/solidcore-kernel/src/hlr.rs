@@ -1489,6 +1489,23 @@ pub struct Silhouette {
     /// Points along it, from its start to its end: on the curve itself where `accuracy` is
     /// analytic, on its sampled approximation (within `accuracy`) otherwise.
     pub points: Vec<[f64; 2]>,
+    /// The silhouette as the exact spline it is, where it is one (a revolution's profile turned
+    /// onto its outline, seen square to the axis): in space, placed, `geometry` its image
+    /// between the parameters `range`. `None` otherwise.
+    pub spline: Option<SilhouetteSpline>,
+}
+
+/// An exact spline silhouette in space ([`Silhouette::spline`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SilhouetteSpline {
+    /// Its knots (clamped; the degree is their count less the points' less one).
+    pub knots: Vec<f64>,
+    /// Its homogeneous control points `[x w, y w, z w, w]`.
+    pub homogeneous: Vec<[f64; 4]>,
+    /// The parameters of the silhouette's ends on it.
+    pub range: [f64; 2],
+    /// The silhouette's ends, at `range`.
+    pub ends: [[f64; 3]; 2],
 }
 
 /// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`, every one whole and
@@ -1592,7 +1609,39 @@ pub fn silhouettes_on(
         };
         let (geometry, accuracy) = piece_geometry(&track, &piece, placed, view);
         let accuracy = widened(accuracy, track.bound);
+        // An exact spline on an exact surface, placed in the scene: the local placement, then
+        // back from the body's centre.
+        let spline = match track.c3() {
+            C3::Spline { knots, points, .. }
+                if track.acc == CurveAccuracy::Analytic && !(track.bound > 0.) =>
+            {
+                points
+                    .iter()
+                    .map(|h| {
+                        let w = h[3];
+                        (w > 0.).then(|| {
+                            let q = placed.apply(Vec3::new(h[0] / w, h[1] / w, h[2] / w)) + origin;
+                            [q.x * w, q.y * w, q.z * w, w]
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|homogeneous| {
+                        let end = |t: f64| {
+                            let q = placed.apply(track.c3().at(t)) + origin;
+                            [q.x, q.y, q.z]
+                        };
+                        SilhouetteSpline {
+                            knots: knots.clone(),
+                            homogeneous,
+                            range: track.range,
+                            ends: [end(track.range[0]), end(track.range[1])],
+                        }
+                    })
+            }
+            _ => None,
+        };
         out.push(Silhouette {
+            spline,
             face,
             geometry: geometry.into_iter().map(|g| shift_seg(g, shift)).collect(),
             accuracy,

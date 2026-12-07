@@ -4321,9 +4321,14 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let mut sils = Vec::new();
     let mut traced = Vec::new();
+    let mut exact = Vec::new();
     for s in hlr::silhouettes(def, &placed, &view, &opts).ok()? {
+        if let Some(e) = s.exact.clone() {
+            exact.push((e, s));
+            continue;
+        }
         if matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic) {
-            sils.extend(silhouette_pieces(&s, size)?);
+            sils.extend(silhouette_pieces(&s, size, plane, body.body.planar_edges_tolerance())?);
             continue;
         }
         let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
@@ -4333,6 +4338,15 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
             continue;
         }
         traced.push(pts);
+    }
+    // Exact spline silhouettes (a revolved spline's profile turned onto its outline), one per face
+    // of its surface: one curve again where they run on into each other, read exactly in the
+    // plane. Should one of them not be read exactly, all of them are traced and fitted as before.
+    let tol = body.body.planar_edges_tolerance();
+    let curves = solidcraft_kernel::projection::joined_space_curves(exact.iter().map(|(e, _)| e.clone()).collect(), (size * 1e-9).max(1e-9));
+    match curves.iter().map(|c| exact_space_curve(c, plane, tol)).collect::<Option<Vec<_>>>() {
+        Some(read) => sils.extend(read.into_iter().flatten()),
+        None => traced.extend(exact.iter().map(|(_, s)| s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>())),
     }
     // One surface split into faces (a revolved spline's spans) has its silhouette traced on
     // each: the pieces that run on into each other are fitted as one curve.
@@ -4347,17 +4361,59 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     Some(solidcraft_kernel::projection::drop_coincident(out, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect())
 }
 
-/// The pieces of silhouette `s` of a body of size `size`, as outline pieces: an analytic one
-/// as its lines and conic arcs, tidied by the kernel; a contoured one (a free-form face's)
+/// The pieces of silhouette `s` of a body of size `size`, as outline pieces: an exact spline as
+/// its exact image in `plane` ([`exact_spline_silhouette`], read to `tol`); an analytic one as its lines
+/// and conic arcs, tidied by the kernel; a contoured one (a free-form face's)
 /// fitted through its points, one spline where they allow it. `None` when an analytic piece is
 /// not a sketch curve.
-fn silhouette_pieces(s: &solidcraft_kernel::hlr::Silhouette, size: f64) -> Option<Vec<solidcraft_kernel::projection::OutlinePiece>> {
+fn silhouette_pieces(
+    s: &solidcraft_kernel::hlr::Silhouette,
+    size: f64,
+    plane: &Plane,
+    tol: f64,
+) -> Option<Vec<solidcraft_kernel::projection::OutlinePiece>> {
+    if let Some(exact) = exact_spline_silhouette(s, size, plane, tol) {
+        return Some(exact);
+    }
     if matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic) {
         let pieces: Vec<LinkGeom> = s.geometry.iter().map(LinkGeom::from_seg).collect::<Option<_>>()?;
         return Some(solidcraft_kernel::projection::tidy_silhouette(pieces.into_iter().map(outline_piece).collect()));
     }
     let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
     Some(fitted_run(&pts, size).into_iter().map(outline_piece).collect())
+}
+
+/// A silhouette that is an exact spline in space (a revolved spline's profile turned onto its
+/// outline) read exactly in `plane` to `tol`, as an edge is: the same control points under the
+/// projection, split at knots where it has more than a sketch spline holds. The kernel places
+/// the curve with the plane's origin at its own, so it is read in the plane moved there. A chain
+/// of Bézier pieces (a sketch spline as a revolve keeps it) is first the spline it was cut from
+/// ([`solidcraft_kernel::projection::joined_space_curves`], to 1e-9 of the body's size `size`).
+/// `None` for any other silhouette, or one the reading does not certify.
+fn exact_spline_silhouette(
+    s: &solidcraft_kernel::hlr::Silhouette,
+    size: f64,
+    plane: &Plane,
+    tol: f64,
+) -> Option<Vec<solidcraft_kernel::projection::OutlinePiece>> {
+    let curves = solidcraft_kernel::projection::joined_space_curves(vec![s.exact.clone()?], (size * 1e-9).max(1e-9));
+    let read = curves.iter().map(|c| exact_space_curve(c, plane, tol)).collect::<Option<Vec<_>>>()?;
+    Some(read.into_iter().flatten().collect())
+}
+
+/// Exact spline `c` in space read exactly in `plane` to `tol` ([`exact_spline_silhouette`]).
+fn exact_space_curve(
+    c: &solidcraft_kernel::projection::SpaceCurve,
+    plane: &Plane,
+    tol: f64,
+) -> Option<Vec<solidcraft_kernel::projection::OutlinePiece>> {
+    use solidcraft_kernel::projection;
+    let (curve, range, ends) = c;
+    let at_origin = Plane { origin: Vec3::ZERO, ..*plane };
+    let pieces = projection::project_curve(curve, *range, true, *ends, &at_origin, tol, &mut 262_144)?;
+    let classified = projection::classify_pieces(&at_origin, &pieces, solidcraft_sketch::MAX_SPLINE_POINTS, solidcraft_sketch::MAX_COORD).ok()?;
+    let geom = projection_links(classified).ok()?;
+    Some(projection::tidy_stretch(geom.into_iter().map(outline_piece).collect()))
 }
 
 /// Curves through the points `pts` of a traced silhouette of a body of size `size`: one spline
@@ -4457,7 +4513,7 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
         if s.face != face {
             continue;
         }
-        let Some(pieces) = silhouette_pieces(&s, size) else { continue };
+        let Some(pieces) = silhouette_pieces(&s, size, plane, body.body.planar_edges_tolerance()) else { continue };
         let pieces: Vec<LinkGeom> = pieces.into_iter().map(link_of_piece).collect();
         if whole {
             sides.extend(pieces);
