@@ -342,14 +342,22 @@ pub struct BlendFrame {
 /// definition.
 ///
 /// # Errors
-/// [`Error::Argument`] for a frame not finite; the kernel's refusals ([`Error::Refused`] in its
-/// words for input it refuses, else by their status);
+/// [`Error::Argument`] for a frame not finite or a leave direction of no length (interior
+/// sections' included: a frame always names a direction); the kernel's refusals
+/// ([`Error::Refused`] in its words for input it refuses, else by their status);
 /// [`Error::Empty`].
 pub fn loft_blend(
     sections: &[Vec<BlendFrame>],
     orders: [Continuity; 2],
     crown: [f64; 2],
 ) -> Result<Body> {
+    if sections
+        .iter()
+        .flatten()
+        .any(|f| f.leave.iter().all(|c| *c == 0.0))
+    {
+        return Err(Error::Argument);
+    }
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     let frames: Vec<Vec<SectionFrame>> = sections
         .iter()
@@ -424,13 +432,33 @@ pub fn section_frames(
     stations: usize,
     min_in_plane: f64,
 ) -> Result<Vec<BlendFrame>> {
+    section_frames_ordered(body, None, edges, leave, stations, min_in_plane)
+}
+
+/// [`section_frames`] with `edges` as indices into the body's record through `order` (its
+/// record's [`crate::Order`]), or into the body's own edge list without one.
+///
+/// # Errors
+/// As [`section_frames`].
+pub fn section_frames_ordered(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    leave: [f64; 3],
+    stations: usize,
+    min_in_plane: f64,
+) -> Result<Vec<BlendFrame>> {
     use solidcore::sweep::section_blend::{section_frames as kernel_frames, FrameOptions};
     let arr = |v: Vec3| [v.x, v.y, v.z];
     crate::session::read_body("section_frames", body, |k, b| {
         let list = b.edge_list();
         let mut chain = Vec::with_capacity(edges.len());
         for &i in edges {
-            let Some(&e) = list.get(i) else {
+            let e = match order {
+                Some(order) => crate::order::edge(order, i).ok(),
+                None => list.get(i).copied(),
+            };
+            let Some(e) = e else {
                 return Ok(Err(Error::Argument));
             };
             chain.push(e);
