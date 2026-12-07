@@ -40,10 +40,17 @@ impl Chart {
         let (a, b) = Self::unit(&m, a, b)?;
         let (p, q) = (m.f * a + m.g * b, -(m.e * a + m.f * b));
         let (p, q) = Self::unit(&m, p, q)?;
+        // u, v and the outward normal right-handed: a view squared to these axes then keeps its
+        // up direction, instead of flipping when the surface's own (u, v) runs the other way.
+        let tu = su * a + sv * b;
+        let mut v_axis = [p, q];
+        if tu.cross(su * p + sv * q).dot(normal) < 0.0 {
+            v_axis = [-p, -q];
+        }
         Some(Chart {
             origin,
             u_axis: [a, b],
-            v_axis: [p, q],
+            v_axis,
         })
     }
 

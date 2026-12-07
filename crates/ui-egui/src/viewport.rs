@@ -4184,12 +4184,16 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         if !solidcraft_engine::view::sketch_shown(&app.session, surface_sketch.feature) {
             continue;
         }
+        // Drawn through the body only while it is being edited, or when the preference asks:
+        // otherwise the body hides it, so what is in front of the face reads as in front.
+        let through = crate::sketch_view::active_sketch(app) == Some(surface_sketch.feature)
+            || app.preferences.reference_geometry_through_bodies;
         for line in &surface_sketch.lines {
             for pair in line.windows(2) {
                 let [a, b] = pair else { continue };
                 let a = Vec3::new(a[0], a[1], a[2]).to_f32();
                 let b = Vec3::new(b[0], b[1], b[2]).to_f32();
-                sc.line(a, b, surface_colour, 2.0, true);
+                sc.line(a, b, surface_colour, 2.0, through);
             }
         }
     }
@@ -9451,7 +9455,7 @@ pub(crate) fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// The chart (x, y) under `pos` for a sketch on a curved face: the clicked face's point
 /// lowered through the chart. `None` when the click is not on the sketch's face, off the
 /// surface, or at a singular point (a pole or a seam the chart cannot trust) — never fudged.
-fn surface_cursor(app: &SolveApp, proj: &Proj, pos: Pos2, frame: &solidcraft_engine::doc::SketchFrame<'_>) -> Option<Vec2> {
+fn surface_cursor(app: &SolveApp, proj: &Proj, pos: Pos2, frame: &solidcraft_engine::doc::SketchFrame<'_>, sid: u64) -> Option<Vec2> {
     let solidcraft_engine::doc::SketchFrame::Surface { face, chart } = frame else { return None };
     for hit in pick_for_tool(app, proj, pos) {
         let Hit::Face { index, point, .. } = hit else { continue };
@@ -9459,6 +9463,24 @@ fn surface_cursor(app: &SolveApp, proj: &Proj, pos: Pos2, frame: &solidcraft_eng
             continue;
         }
         let [x, y] = chart.lower_point([point.x, point.y, point.z]).ok()?;
+        // Across a periodic direction the click has many preimages: take the one nearest the
+        // points already in the sketch (or its origin), so a curve takes the short way round the
+        // seam instead of a whole turn the long way.
+        let mut x = x;
+        if let Some(period) = chart.period()[0] {
+            let st = crate::open_meshing::shown_world(app);
+            let target = st
+                .surface_sketch(sid)
+                .and_then(|s| {
+                    s.sketch
+                        .points
+                        .iter()
+                        .map(|p| p.pos.x)
+                        .min_by(|a, b| (a - x).abs().partial_cmp(&(b - x).abs()).unwrap_or(std::cmp::Ordering::Equal))
+                })
+                .unwrap_or(0.0);
+            x -= period * ((x - target) / period).round();
+        }
         if !chart.in_domain(x, y) || chart.region(x, y) != solidcraft_engine::doc::kernel::surface_chart::Region::OnFace {
             return None;
         }
@@ -9482,7 +9504,7 @@ pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opt
             let (o, d) = proj.ray(pos);
             crate::sketch_cursor_readout::plane_point(&plane, o, d)
         }
-        solidcraft_engine::doc::SketchFrame::Surface { .. } => surface_cursor(app, proj, pos, &frame),
+        solidcraft_engine::doc::SketchFrame::Surface { .. } => surface_cursor(app, proj, pos, &frame, sid),
     }
 }
 
@@ -9503,7 +9525,7 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     let frame = app.session.doc.sketch_frame(&st, sid)?;
     // A sketch on a curved face: the click's chart point, point snap only (no grid or inference).
     if let solidcraft_engine::doc::SketchFrame::Surface { .. } = frame {
-        return surface_cursor(app, proj, pos, &frame).map(|lp| (lp, None));
+        return surface_cursor(app, proj, pos, &frame, sid).map(|lp| (lp, None));
     }
     let solidcraft_engine::doc::SketchFrame::Plane(plane) = frame else { return None };
     let ss = st.sketch(sid)?;

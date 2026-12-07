@@ -239,6 +239,13 @@ impl<'a> SurfaceChart<'a> {
         }
     }
 
+    /// The surface's period along u and v, in its own (u, v): `None` where it is not periodic.
+    /// Used to choose the chart preimage a click means, so a curve takes the short way round.
+    #[must_use]
+    pub fn period(&self) -> [Option<f64>; 2] {
+        self.surface.domain().period
+    }
+
     /// A geodesic solver over this chart's surface, at the chart's tolerance: the shortest path
     /// between two chart points, its length, and the intrinsic quantities a sketch needs.
     #[must_use]
