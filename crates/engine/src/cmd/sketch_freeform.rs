@@ -171,6 +171,38 @@ fn cuts(sk: &Sketch, ci: usize, geo: &Geometry, cmd: &str) -> Result<Vec<Boundar
     Ok(out)
 }
 
+/// Where the other curves of the sketch meet `seg`, an exact piece not (yet) in the sketch (a
+/// spline's extension past its end, [`super::sketch_extend_freeform`]): each point with the curve
+/// that meets it there. Curve `ci` itself, and the guides it owns, are left out.
+pub(super) fn extension_hits(sk: &Sketch, ci: usize, seg: &Seg2, cmd: &str) -> Result<Vec<(Vec2, usize)>> {
+    let own = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
+    let geo = Geometry::Spans(vec![*seg]);
+    let record = recorded(seg, cmd)?;
+    let mut budget = 1_000_000usize;
+    let mut out = Vec::new();
+    for (oi, curve) in sk.curves.iter().enumerate() {
+        if oi == ci || curve.spline_guide_owner() == Some(own.as_str()) || curve.spline_guide_owner().is_some() {
+            continue;
+        }
+        let mut found = match sk.shape(oi) {
+            Some(support) => support_hits(&geo, &support, curve.infinite, &mut budget, cmd)?,
+            None => {
+                let mut hits = Vec::new();
+                for b in Geometry::new(sk, oi, cmd)?.records(cmd)? {
+                    budget = budget.checked_sub(1).ok_or_else(|| bad(cmd, "intersection work limit exceeded"))?;
+                    hits.extend(record_crossings(&record, &b, cmd)?);
+                }
+                hits
+            }
+        };
+        if let Some((a, b)) = curve.kind.ends() {
+            found.extend([a, b].into_iter().filter_map(|p| sk.point(p)).filter(|q| seg.point_at(seg.closest_param(*q)).dist(*q) < 1e-6));
+        }
+        out.extend(found.into_iter().map(|q| (q, oi)));
+    }
+    Ok(out)
+}
+
 pub(super) fn analytic_cut_points(sk: &Sketch, ci: usize, cmd: &str) -> Result<Vec<(Vec2, usize)>> {
     if !sk.curves.iter().any(|c| c.kind.is_freeform()) {
         return Ok(Vec::new());

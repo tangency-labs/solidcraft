@@ -592,3 +592,47 @@ fn a_spot_whose_edge_is_cut_away_stays_on_its_face_and_takes_the_next_edge() {
     assert_ne!(now.edges, from.edges);
     assert!(now.edges.iter().any(|n| n.contains("F3")) && (now.inward[0] - 3.0).abs() < 1e-9, "{now:?}");
 }
+
+#[test]
+fn a_butt_weld_round_two_tubes_whose_face_is_too_high_names_the_height_that_fits() {
+    // two tubes (40 to 48 round the x axis) end to end, 2 mm apart: the groove is turned about
+    // their axis (CodeRabbit on #27394: its fill's refusal reached follow_weld)
+    let tube = |id: u64, from: f64| {
+        let outer = json!({"id": id, "name": format!("Tube{id}"), "type": "cylinder", "base": [from, 0, 0], "axis": [1, 0, 0], "radius": "48", "height": "29"});
+        let mut bore = json!({"id": id + 10, "name": format!("Bore{id}"), "type": "cylinder", "base": [from - 1.0, 0, 0], "axis": [1, 0, 0], "radius": "40", "height": "31"});
+        bore["operation"] = json!("cut");
+        (outer, bore)
+    };
+    let ((left, mut left_bore), (right, mut right_bore)) = (tube(1, -30.0), tube(2, 1.0));
+    let names = evaluated(vec![left.clone(), right.clone()]).state();
+    left_bore["participants"] = json!([part(&names, 1).name]);
+    right_bore["participants"] = json!([part(&names, 2).name]);
+    let st = evaluated(vec![left, right, left_bore, right_bore]).state();
+    let (l, r) = (part(&st, 1), part(&st, 2));
+    let (lw, rw) = ([-1.0, 44.0, 0.0], [1.0, 44.0, 0.0]);
+    let lo = l.body.face_hits_by_ray([-15.0, 0.0, 100.0], [0.0, 0.0, -1.0]).unwrap()[0];
+    let ro = r.body.face_hits_by_ray([15.0, 0.0, 100.0], [0.0, 0.0, -1.0]).unwrap()[0];
+    let butt = |h: f64| {
+        saved(WeldSettings {
+            weld_type: "butt".into(),
+            size: [("h".to_owned(), h)].into_iter().collect(),
+            picks: [
+                ("groove".to_owned(), vec![face(l, face_at(&l.body, [1.0, 0.0, 0.0], lw), lw), face(r, face_at(&r.body, [1.0, 0.0, 0.0], rw), rw)]),
+                ("area".to_owned(), vec![face(l, lo.face, lo.point), face(r, ro.face, ro.point)]),
+            ]
+            .into_iter()
+            .collect(),
+            face: "convex".into(),
+            ..WeldSettings::default()
+        })
+    };
+    // a convex face 5 high over a 2 mm groove rises past half a circle: the height that fits
+    let f = follow_weld(&butt(5.0), &parts(&st));
+    let WeldStatus::NoLongerFits { size: "h", fits, .. } = f.status else {
+        panic!("{:?}", f.status);
+    };
+    assert!(fits > 0.0 && fits < 5.0, "{fits}");
+    // and that height builds
+    let (_, bodies) = built(&butt(fits), &st);
+    assert!(!bodies.is_empty());
+}
