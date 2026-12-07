@@ -752,6 +752,19 @@ mod smlib {
         );
     }
 
+    /// The wall a fold refusal names is strictly under the face's least radius (a wall of the
+    /// radius itself collapses), rounded down to a hundredth of a millimetre, or to two
+    /// significant figures under 0.1 mm.
+    #[test]
+    fn a_fold_names_a_wall_strictly_under_the_radius() {
+        use crate::wall_under_fold;
+        for (radius, wall) in [(0.6747217659156589, 0.67), (0.25, 0.24), (1.457435, 1.45), (2.0, 1.99), (0.0834, 0.083), (0.005, 0.0049)] {
+            let named = wall_under_fold(radius);
+            assert!((named - wall).abs() < 1e-12, "{radius}: {named}");
+            assert!(named < radius && named > 0.0, "{radius}: {named}");
+        }
+    }
+
     /// A wall refused for folding says where the fold is proved and the largest wall that works
     /// on that side; one that rounds to 0 mm says that no wall works on that side, because the
     /// face comes to a crease there, rather than naming a 0 mm wall.
@@ -760,7 +773,7 @@ mod smlib {
         let folds = |largest, at| crate::KernelError::WallFolds { op: "thicken".into(), largest, at }.to_string();
         assert_eq!(
             folds(Some(0.25), Some([1.0, -2.5, 3.0])),
-            "invalid input: thicken: the wall is thicker than the face curves at (1, -2.5, 3), so the face's offset would fold there; the largest wall that works on that side is 0.25 mm"
+            "invalid input: thicken: the wall is thicker than the face curves at (1, -2.5, 3), so the face's offset would fold there; the largest wall that works on that side is 0.24 mm"
         );
         let crease = folds(Some(1e-9), Some([1.0, 2.0, 3.0]));
         assert!(crease.contains("comes to a sharp crease or point at (1, 2, 3)") && crease.contains("at any wall on that side"), "{crease}");

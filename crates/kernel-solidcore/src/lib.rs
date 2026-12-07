@@ -892,10 +892,26 @@ pub(crate) fn fold_words(op: &str, largest: &Option<f64>, at: &Option<[f64; 3]>)
         ),
         Some(w) => format!(
             "{op}: the wall is thicker than the face curves{place}, so the face's offset would fold there; the largest wall that works on that side is {} mm",
-            mm(*w)
+            mm(wall_under_fold(*w))
         ),
         None => format!("{op}: the wall is thicker than a face curves{place}, so the face's offset would fold there"),
     }
+}
+
+/// The wall a fold refusal names for a face whose least radius of curvature on the wall's side is
+/// `radius` (the kernel's largest wall): strictly under it, since a wall of exactly the radius
+/// collapses the face's offset there to a line or point (#20781), rounded down to a hundredth of a
+/// millimetre (to two significant figures under 0.1 mm), as a fillet names the largest radius that
+/// fits less a margin. The largest multiple of that step below `radius`: 0.674722 names 0.67, and
+/// 0.25 names 0.24.
+pub(crate) fn wall_under_fold(radius: f64) -> f64 {
+    if !(radius.is_finite() && radius > 0.0) {
+        return radius;
+    }
+    // the step in micrometres: 10 from 0.1 mm up, else a tenth of the radius's leading digit
+    let um = radius * 1000.0;
+    let step = if radius >= 0.1 { 10.0 } else { 10f64.powf(um.log10().floor() - 1.0) };
+    ((um / step).ceil() - 1.0) * step / 1000.0
 }
 
 /// The words of [`KernelError::Wrapper`] after "the operation failed: ".
