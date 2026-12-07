@@ -135,6 +135,7 @@ crates/solidcore-kernel/src/kernel.rs	blend::definition_check	1
 crates/solidcore-kernel/src/kernel.rs	blend::fillet_section::definition	2
 crates/solidcore-kernel/src/kernel.rs	blend::fillet_section::section	1
 crates/solidcore-kernel/src/kernel.rs	blend::fillet_section::station	1
+crates/solidcore-kernel/src/kernel.rs	geom::certificates	2
 crates/solidcore-kernel/src/kernel.rs	geom::check_memo	3
 crates/solidcore-kernel/src/kernel.rs	geom::context	4
 crates/solidcore-kernel/src/kernel.rs	mass::loop_area	2
@@ -143,7 +144,6 @@ crates/solidcore-kernel/src/kernel.rs	nurbs::b_spline_surface_n_lib::p2	1
 crates/solidcore-kernel/src/kernel.rs	query::curve_surface_gap	2
 crates/solidcore-kernel/src/kernel.rs	query::face::bounds_memo	4
 crates/solidcore-kernel/src/kernel.rs	surface::procedural_blend	2
-crates/solidcore-kernel/src/kernel.rs	surface::procedural_blend::convert	2
 crates/solidcore-kernel/src/kernel.rs	surface::surface::certified_line	5
 crates/solidcore-kernel/src/kernel.rs	topology::edgeuse::p3	4
 crates/solidcore-kernel/src/kernel.rs	topology::topology	6
