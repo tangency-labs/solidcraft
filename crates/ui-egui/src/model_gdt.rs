@@ -176,6 +176,32 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     }
 }
 
+/// Delete placed frame or datum `id`, one undo step. A datum's frames stay, and need attention.
+pub(crate) fn delete(app: &mut SolveApp, id: u64) {
+    let Some(plane) = plane_with(app, id) else { return };
+    let (command, key) =
+        if plane.frames.iter().any(|f| f.id == id) { ("annotation.frame.delete", "frame") } else { ("annotation.datum.delete", "datum") };
+    if editing(app) == Some(id) {
+        crate::dialogs::cancel(app);
+        app.dialog = None;
+    }
+    if let Err(why) = app.run(command, json!({ key: id })) {
+        app.set_status(why, true);
+    }
+}
+
+/// The Delete key while the tool edits a placed frame or datum, with no field taking the key:
+/// that frame or datum goes, as a selected item does. True when it took the key.
+pub(crate) fn delete_editing(app: &mut SolveApp, typing: bool) -> bool {
+    match editing(app) {
+        Some(id) if !typing => {
+            delete(app, id);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The placed frame or datum the open tool edits: the view leaves it to the tool's preview.
 pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
     match app.dialog.as_ref().map(|d| &d.kind) {
@@ -521,6 +547,46 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.annotations.planes.is_empty(), "undo takes the plane and the datum");
+    }
+
+    /// A placed frame goes with Delete while it is open in its tool, or from its right-click menu,
+    /// one undo step each; its datum's frames stay.
+    #[test]
+    fn delete_takes_a_frame_open_in_its_tool_or_from_its_menu() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [0, -10]})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let frame = |h: &mut Harness| {
+            h.app
+                .run(
+                    "annotation.frame.add",
+                    json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [90, 20], "characteristic": "perpendicularity", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]}),
+                )
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let first = frame(&mut h);
+        edit(&mut h.app, first);
+        assert_eq!(editing(&h.app), Some(first));
+        let steps = h.app.session.undo.len();
+        crate::delete::delete_selection(&mut h.app);
+        assert!(h.app.dialog.is_none(), "the tool closes with it");
+        assert!(h.app.session.doc.annotations.planes[0].frames.is_empty());
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        let second = frame(&mut h);
+        let target = crate::context_menu::Target::Annotation { id: second };
+        let items = crate::context_menu::items(&h.app, &target);
+        let delete = items.iter().find(|i| i.id == "ui.deleteAnnotation").cloned().unwrap();
+        crate::context_menu::run_item(&mut h.app, &delete, egui::Pos2::ZERO);
+        assert!(h.app.session.doc.annotations.planes[0].frames.is_empty(), "the menu's Delete");
+        let target = crate::context_menu::Target::Annotation { id: datum };
+        let edit_item = crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.id == "ui.editAnnotation").unwrap();
+        crate::context_menu::run_item(&mut h.app, &edit_item, egui::Pos2::ZERO);
+        assert_eq!(editing(&h.app), Some(datum), "the menu's Edit opens the tool on it");
     }
 
     /// A refused add takes the plane it made away again and leaves no undo step.
