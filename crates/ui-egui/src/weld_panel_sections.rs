@@ -576,15 +576,29 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> 
     let at = egui::pos2((screen.center().x - width / 2.0).max(screen.left()), screen.top() + t.space_24 * 2.0);
     let mut event = WeldPanelEvent::None;
     let mut close = false;
+    // the size the window was dragged to: x the width of its body, y its height (0: as tall as
+    // what is in it)
+    let size_id = egui::Id::new("weld_symbol_editor_size");
+    let kept: Option<egui::Vec2> = ctx.data(|d| d.get_temp(size_id));
     host.area(egui::Id::new("weld_symbol_editor")).order(egui::Order::Foreground).default_pos(at).movable(true).show(ctx, |ui| {
         let frame = host.frame(ctx, t.panel, kit::frame::Side::Left);
         Container::show_backing(ui, frame, |ui| {
-            // three columns of the panel's own width, narrower on a small window
+            // three columns of the panel's own width until the window is dragged larger or
+            // smaller, never wider than the screen
             let margin = frame.total_margin().sum().x;
-            let col = (card_width(&t) - margin).min((screen.width() - margin - 2.0 * gap) / 3.0).max(t.control_height * 4.0);
-            ui.set_width(3.0 * col + 2.0 * gap);
+            let narrowest = 3.0 * t.control_height * 4.0 + 2.0 * gap;
+            let widest = (screen.width() - margin).max(narrowest);
+            let natural = 3.0 * (card_width(&t) - margin) + 2.0 * gap;
+            let tallest = (screen.height() * 0.9).max(160.0);
+            let mut size = kept.unwrap_or(vec2(natural, 0.0));
+            size.x = size.x.clamp(narrowest, widest);
+            let col = (size.x - 2.0 * gap) / 3.0;
+            // the drawn symbol grows with the window
+            let grown = (size.x / natural).max(1.0);
+            let height = if size.y > 0.0 { size.y.clamp(160.0, tallest) } else { (screen.height() * 0.8).max(160.0) };
+            ui.set_width(size.x);
             kit::panel::header(ui, "weld", "Define weld", || close = true);
-            egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height((screen.height() * 0.8).max(160.0)).show(ui, |ui| {
+            let body = egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height(height).auto_shrink([false, size.y <= 0.0]).show(ui, |ui| {
                 crate::tool_form::groups::stack(ui, |ui| {
                     let between = (gap - ui.spacing().item_spacing.x).max(0.0);
                     desktop_fields(ui, |host| symbol_form::top(host, state));
@@ -604,7 +618,7 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> 
                     ui.add_space(t.space_12);
                     // the symbol as it is drawn, large, and the weld's section beside it
                     ui.horizontal_top(|ui| {
-                        let size = vec2(2.0 * col + gap, chrome::symbol_band_height(&t) * 1.6);
+                        let size = vec2(2.0 * col + gap, chrome::symbol_band_height(&t) * 1.6 * grown);
                         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                         ui.painter().rect_filled(rect, t.radius_sm, t.dialog_footer);
                         symbol::paint(ui, rect.shrink(t.space_8), state, &t);
@@ -613,6 +627,22 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> 
                     });
                 });
             });
+            // the corner to drag the window larger or smaller by
+            let side = t.space_16;
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
+            let corner = row.right_bottom();
+            let grip = egui::Rect::from_min_max(corner - vec2(side, side), corner);
+            let drag = ui.interact(grip, egui::Id::new("weld_symbol_editor_grip"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+            for step in 1..=3 {
+                let d = step as f32 * side / 4.0;
+                ui.painter().line_segment([corner - vec2(d, 0.0), corner - vec2(0.0, d)], egui::Stroke::new(1.0, t.form_ink));
+            }
+            if drag.dragged() {
+                let by = drag.drag_delta();
+                let tall = if size.y > 0.0 { height } else { body.inner_rect.height() };
+                let to = vec2((size.x + by.x).clamp(narrowest, widest), (tall + by.y).clamp(160.0, tallest));
+                ui.ctx().data_mut(|d| d.insert_temp(size_id, to));
+            }
         });
     });
     if close {
