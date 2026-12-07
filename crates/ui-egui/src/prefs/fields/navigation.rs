@@ -83,6 +83,10 @@ macro_rules! navigation_preferences {
             /// about the middle of the selection's box instead of the Orbit around point. Off by
             /// default: the selection does not move the orbit point, as before.
             orbit_around_selection: bool = false, PAGE_NAVIGATION => check_tr("nav.orbit_around_selection.label");
+            /// With Orbit around the selection on, clearing the selection keeps the middle of the
+            /// last selection as the orbit point until something else is selected. Off by default:
+            /// with nothing selected the view turns about the Orbit around point.
+            orbit_keep_selection_centre: bool = false, PAGE_NAVIGATION => check_tr("nav.orbit_keep_selection_centre.label");
             /// The cursor preference as releases before the origin option saved it (`true` = the point
             /// under the cursor). [`migrate`] folds it into `orbit_around` when saved preferences are
             /// read, so an existing choice survives the upgrade; this version only writes `false`.

@@ -783,6 +783,7 @@ pub(crate) struct CameraInput {
 /// selectable, so a press that would start a selection navigates as on empty space; with
 /// `caps.orbit` off, bindings that orbit do nothing and pan and zoom work as usual.
 pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
+    remember_selection_pivot(app);
     consume_middle_paste(app, ui, rect, resp);
     let input = handle_input(app, ui, rect, resp, caps);
     hold_perspective_distance(app);
@@ -2130,20 +2131,51 @@ fn orbit_mark(app: &SolveApp, pivot: Option<Vec3>) -> Option<Vec3> {
     pivot.filter(|_| app.preferences.mark_orbit_point && (app.preferences.orbit_around != OrbitAround::ViewCentre || selection_orbits(app)))
 }
 
-/// Whether Orbit around the selection is on and something is selected.
+/// Whether Orbit around the selection is on and something is selected, or, with Keep the orbit
+/// center on, the middle of an earlier selection is kept.
 fn selection_orbits(app: &SolveApp) -> bool {
-    app.preferences.orbit_around_selection && !app.session.selection.is_empty()
+    app.preferences.orbit_around_selection && (!app.session.selection.is_empty() || kept_selection_pivot(app).is_some())
 }
 
-/// The point an orbit turns about while Orbit around the selection is on: the middle of the box
-/// around what is selected, where the view shows it. None when the option is off, nothing is
-/// selected, or the selection has no place in the view (a parameter, a hidden body).
-pub(crate) fn selection_pivot(app: &SolveApp) -> Option<Vec3> {
-    if !selection_orbits(app) {
+/// The middle of the box around what is selected now, where the view shows it. None when nothing
+/// is selected or the selection has no place in the view (a parameter, a hidden body).
+fn live_selection_pivot(app: &SolveApp) -> Option<Vec3> {
+    if app.session.selection.is_empty() {
         return None;
     }
     let c = crate::viewport::selection_bounds(app)?.center();
     (c.x.is_finite() && c.y.is_finite() && c.z.is_finite()).then_some(c)
+}
+
+/// The middle of the last selection, while Keep the orbit center is on.
+fn kept_selection_pivot(app: &SolveApp) -> Option<Vec3> {
+    app.preferences.orbit_keep_selection_centre.then(|| app.viewport.kept_selection_pivot.as_ref().map(|(_, p)| *p)).flatten()
+}
+
+/// Keep the middle of the selection for Keep the orbit center: worked out once each time the
+/// selection changes, so clearing the selection leaves the last one's middle in place. A
+/// selection with no place in the view (a parameter) leaves the point it had.
+fn remember_selection_pivot(app: &mut SolveApp) {
+    if !(app.preferences.orbit_around_selection && app.preferences.orbit_keep_selection_centre) {
+        app.viewport.kept_selection_pivot = None;
+        return;
+    }
+    if app.session.selection.is_empty() || app.viewport.kept_selection_pivot.as_ref().is_some_and(|(s, _)| *s == app.session.selection) {
+        return;
+    }
+    let point = live_selection_pivot(app).or_else(|| app.viewport.kept_selection_pivot.as_ref().map(|(_, p)| *p));
+    app.viewport.kept_selection_pivot = point.map(|p| (app.session.selection.clone(), p));
+}
+
+/// The point an orbit turns about while Orbit around the selection is on: the middle of the box
+/// around what is selected, where the view shows it. With nothing selected, the middle of the last
+/// selection while Keep the orbit center is on. None when the option is off, nothing is selected
+/// (and nothing is kept), or the selection has no place in the view (a parameter, a hidden body).
+pub(crate) fn selection_pivot(app: &SolveApp) -> Option<Vec3> {
+    if !app.preferences.orbit_around_selection {
+        return None;
+    }
+    if app.session.selection.is_empty() { kept_selection_pivot(app) } else { live_selection_pivot(app) }
 }
 
 /// The point an orbit turns about, by Orbit around: the view's centre ([`view_middle`]), the world origin, or the
@@ -5821,6 +5853,37 @@ mod tests {
                 device(&mut h.app, rect, NavCaps::MODEL);
             }
             assert_eq!(held(&h).distance(before) < 1.0, holds, "on={on} select={select}: the 3D mouse moved the box");
+        }
+    }
+
+    /// Keep the orbit center: after the selection is cleared, a twist still turns about the middle
+    /// of the last selection, and selecting another body moves the point there. Off, clearing the
+    /// selection gives the Orbit around point back (here the view's centre) and the body swings.
+    #[test]
+    fn keep_the_orbit_center_turns_about_the_last_selection_until_another_is_selected() {
+        use super::*;
+        use solidcraft_engine::Sel;
+        for keep in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+            h.app.preferences.orbit_around_selection = true;
+            h.app.preferences.orbit_keep_selection_centre = keep;
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+            h.app.run("solid.box", json!({"corner": [60, 0, 0], "length": 20, "width": 20, "height": 20, "operation": "new"})).unwrap();
+            h.app.fit_view();
+            h.frames(2);
+            let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+            let rect = h.app.viewport.rect.expect("the viewport");
+            for (name, middle) in [(names[1].clone(), Vec3::new(70.0, 10.0, 10.0)), (names[0].clone(), Vec3::new(10.0, 10.0, 10.0))] {
+                h.app.session.selection = vec![Sel::Body { name }];
+                h.frames(2);
+                h.app.session.selection.clear();
+                h.frames(2);
+                let at = |h: &crate::scenario::Harness| projection(&h.app, rect).to_screen(middle).expect("the box on screen");
+                let before = at(&h);
+                twist_turn(&mut h.app, rect, 0.4, Some(rect.center()));
+                assert_eq!(at(&h).distance(before) < 1.0, keep, "keep={keep}: the twist after clearing the selection moved {middle:?}");
+            }
         }
     }
 

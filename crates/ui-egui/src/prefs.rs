@@ -13225,8 +13225,13 @@ mod tests {
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
         assert!(restored.preferences.orbit_around_selection);
+        assert!(!old.orbit_keep_selection_centre, "Keep the orbit center is off by default");
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:orbit_keep_selection_centre");
+        assert!(h.app.preferences.orbit_keep_selection_centre);
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert!(!h.app.preferences.orbit_around_selection);
+        assert!(!h.app.preferences.orbit_keep_selection_centre);
     }
 
     /// An agent's slow commands compute off the window thread unless a person turned that off:
