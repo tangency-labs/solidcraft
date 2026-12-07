@@ -50,7 +50,7 @@ use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_tab_slot::tab_in_slot;
 
 /// How far apart parts may be for their joint to be found: AWS D1.1's largest fillet root
-/// opening (D1.1:2000 5.22.1, D1.1:2020 7.21.1), the widest gap the weld tolerances build.
+/// opening (D1.1:2025 7.21.1; 2000: 5.22.1), the widest gap the weld tolerances build.
 pub const DEFAULT_REACH_MM: f64 = 5.0;
 
 /// What a found joint is.
