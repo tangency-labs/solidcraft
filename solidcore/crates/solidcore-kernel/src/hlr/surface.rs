@@ -1990,7 +1990,8 @@ impl Nurbs {
             // The boundary at the start of the turning direction is a curve of the net only
             // where the knots are clamped there.
             let kk = knots.get(k)?;
-            if kk.iter().take(pk + 1).any(|x| *x != kk[0]) {
+            let first = kk.first()?;
+            if kk.iter().take(pk + 1).any(|x| x != first) {
                 continue;
             }
             let row = |m: usize| -> Option<Vec<[f64; 4]>> {

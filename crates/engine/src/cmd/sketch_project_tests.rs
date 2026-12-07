@@ -5465,7 +5465,7 @@ fn a_revolved_spline_projects_its_outline_as_two_splines() {
             }
             // The profile itself, turned onto the outline: its own four control points, not a
             // spline fitted through samples of it.
-            let CurveKind::Spline { pts, control, .. } = &c.kind else { unreachable!() };
+            let CurveKind::Spline { pts, control, .. } = &c.kind else { panic!("not a spline") };
             assert!(*control, "{refs}: {:?}", c.kind);
             let mut got: Vec<cad_values::Vec2> = pts.iter().map(|k| sketch.points[*k].pos).collect();
             if got[0].x > got[got.len() - 1].x {
@@ -5712,7 +5712,7 @@ fn a_revolved_fit_spline_projects_its_outline_as_one_lean_spline_per_side() {
     let splines: Vec<_> = sketch.curves.iter().enumerate().filter(|(_, c)| matches!(c.kind, CurveKind::Spline { .. })).collect();
     assert_eq!(splines.len(), 2, "{:?}", sketch.curves);
     for (i, c) in splines {
-        let CurveKind::Spline { pts, control, .. } = &c.kind else { unreachable!() };
+        let CurveKind::Spline { pts, control, .. } = &c.kind else { panic!("not a spline") };
         assert!(*control, "{:?}", c.kind);
         assert_eq!(pts.len(), fit.len() + 2, "{:?}", c.kind);
         let (a, b) = c.kind.ends().unwrap();

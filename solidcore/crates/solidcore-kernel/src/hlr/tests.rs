@@ -7834,7 +7834,7 @@ fn turned_spline(
                 (1., 1.)
             };
             let a = quarter * k as f64;
-            (stretch * a.cos(), stretch * a.sin(), w)
+            (stretch * det::cos(a), stretch * det::sin(a), w)
         })
         .collect();
     let homogeneous: Vec<Vec<[f64; 4]>> = ring
@@ -7974,7 +7974,10 @@ fn a_long_revolved_spline_patch_is_no_huge_sphere() {
     let profile: Vec<[f64; 2]> = (0..n)
         .map(|i| {
             let t = i as f64 / (n - 1) as f64;
-            [r * (std::f64::consts::PI * t).sin() * (1. - 0.4 * t), h * t]
+            [
+                r * det::sin(std::f64::consts::PI * t) * (1. - 0.4 * t),
+                h * t,
+            ]
         })
         .collect();
     let mut knots = vec![0.; 4];
@@ -7982,7 +7985,7 @@ fn a_long_revolved_spline_patch_is_no_huge_sphere() {
     knots.extend([1.; 4]);
     // Z onto X, the axis along X, then turned 0.12 about it and moved 0.37 along it: a
     // placement whose rounding makes the sphere (found by trying placements).
-    let (c, s) = (0.12f64.cos(), 0.12f64.sin());
+    let (c, s) = (det::cos(0.12), det::sin(0.12));
     let place = |p: [f64; 3]| [p[2] + 0.37, -c * p[1] - s * p[0], -s * p[1] + c * p[0]];
     let def = prepare(
         &turned_spline(&profile, &knots, &place, true),
