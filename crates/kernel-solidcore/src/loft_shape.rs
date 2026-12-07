@@ -14,7 +14,7 @@
 
 use solidcore_ops::sweep::{LoftEnd as OpsEnd, LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector};
 
-use crate::continuity_order::{Construction, Continuity};
+use crate::continuity_order::{BuiltBy, Construction, Continuity};
 
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
