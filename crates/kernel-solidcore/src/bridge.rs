@@ -739,7 +739,7 @@ fn bridge_round(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 
         }
     }
     for g in orders {
-        g.built_by(Construction::Bridge)?;
+        crate::continuity_order::built_by(g, Construction::Bridge)?;
     }
     let stations = a.len();
     let n = orders[0].conditions() + orders[1].conditions() - 1;

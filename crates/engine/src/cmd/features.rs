@@ -916,9 +916,9 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
                 // when a change makes a twin bounded by the same curves (#23291). Offset roles are
                 // renamed by their offset, so loops with them keep their curves alone.
                 if found.len() == count
-                    && let ProfileSel::Curves { sides, .. } = &mut selection
+                    && let ProfileSel::Curves { loops, sides } = &mut selection
                 {
-                    *sides = solidcraft_doc::picked_sides(ss, &found, &dynamic_loops);
+                    *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
                 }
                 *sel = selection;
                 continue;
@@ -3631,7 +3631,7 @@ fn separate_placements(
             "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
         );
         let id = s.doc_mut().allocate_id()?;
-        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false });
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
     }
     Ok((target, tools, done))
 }
@@ -7569,7 +7569,7 @@ pub(crate) fn loft_leave_form(v: &Value) -> std::result::Result<[Option<LoftEndL
 }
 
 /// A loft's `continuity` (#20545): one word for each end, the first section's first, `g0` to
-/// `g3` (`Construction::Bridge`); both `g0` without it. `null` is refused, as Surface Loft always
+/// `g3` in solidcore (`Construction::LoftEnds`); both `g0` without it. `null` is refused, as Surface Loft always
 /// refused it.
 pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_kernel::Continuity; 2]> {
     use solidcraft_kernel::{Construction, Continuity};
@@ -7577,7 +7577,7 @@ pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_
         None => Ok([Continuity::G0, Continuity::G0]),
         Some(v) => {
             let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
-            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
+            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::LoftEnds);
             Ok([word(list.first())?, word(list.get(1))?])
         }
     }
@@ -8885,3 +8885,7 @@ mod fillet_connected_rounds_tests;
 #[cfg(test)]
 #[path = "offset_chain_tangent_tests.rs"]
 mod offset_chain_tangent_tests;
+
+#[cfg(test)]
+#[path = "stable_profiles_sides_tests.rs"]
+mod stable_profiles_sides_tests;

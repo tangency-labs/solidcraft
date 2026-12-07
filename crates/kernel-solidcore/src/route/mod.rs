@@ -1,50 +1,24 @@
-//! The router: which kernel runs each operation (`docs/design/kernel-layer.md`), one module per
-//! family of the interface ([`modelling`], [`exchange`], [`query`]). The families whose dispatch
-//! moved up live in the router (`crates/kernel`): developables, probe, nets, hatch, sections,
-//! runtime, planar, tessellate, threads, dxf, affine, profiles, curves, points, projection.
-//!
-//! These are the application's entry points for the operations of the kernel interface
-//! ([`OpKind`]). Each asks [`which`] kernel runs it and calls that kernel's adapter. Which kernels
-//! a build holds is decided at compile time; this build holds solidcore only, so the choice is a
-//! constant and every call is exactly the adapter's, which is the call made before the router.
-
-use solidcraft_kernel_api::OpKind;
+//! solidcore's side of the kernel entry points, one module per family of the interface
+//! ([`modelling`], [`query`]): each runs the operation on solidcore through its
+//! adapter (`crate::backend::Solidcore`), after asking a registered kernel where one is. Which
+//! kernel runs an operation is the router's choice (`crates/kernel`'s `which`), never this
+//! crate's (`docs/design/kernel-layer.md` §1). The families whose dispatch moved up live in the
+//! router: exchange, developables, probe, nets, hatch, sections, runtime, planar, tessellate, threads, dxf,
+//! affine, profiles, curves, points, projection.
 
 pub(crate) mod held_kernel;
 pub mod query;
 
-mod exchange;
 #[cfg(feature = "backend-occt")]
 pub mod foreign;
 mod modelling;
 
-pub use exchange::*;
 pub use modelling::*;
-
-/// A kernel compiled into this build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Which {
-    /// solidcore, through its adapter (`crate::backend::Solidcore`): the kernel SolidCraft
-    /// maintains, and the default.
-    Solidcore,
-}
-
-/// The kernel that runs `op`. Only solidcore is compiled in, so it runs every operation.
-pub const fn which(_op: OpKind) -> Which {
-    Which::Solidcore
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use solidcore_record::Vec3;
-
-    #[test]
-    fn this_build_runs_every_operation_on_solidcore() {
-        for &op in OpKind::ALL {
-            assert_eq!(which(op), Which::Solidcore, "{}", op.name());
-        }
-    }
 
     #[test]
     fn a_routed_box_is_the_adapters_box() {
