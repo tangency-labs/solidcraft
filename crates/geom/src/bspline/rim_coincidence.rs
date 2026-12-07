@@ -1,6 +1,6 @@
 //! Adapt fitted rim definitions to the shared kernel's continuous gap proof.
 use super::{CurveN, SplineError, SplineResult};
-use solidcraft_kernel_services::rational_rim::{self as kernel, Curve};
+use cad_nurbs::rim_coincidence::{self as kernel, Curve};
 
 fn curve(source: &CurveN<4>) -> Curve<'_> {
     Curve { degree: source.degree, knots: &source.knots, ctrl: &source.ctrl }
@@ -13,10 +13,10 @@ fn pieces(source: &[([f64; 2], CurveN<4>)]) -> SplineResult<Vec<([f64; 2], Curve
     Ok(source.iter().map(|(range, source)| (*range, curve(source))).collect())
 }
 
-fn error(error: kernel::SplineError) -> SplineError {
+fn error(error: kernel::Refusal) -> SplineError {
     match error {
-        kernel::SplineError::Invalid(message) => SplineError::Invalid(message),
-        kernel::SplineError::TooLarge(message) => SplineError::TooLarge(message),
+        kernel::Refusal::Input => SplineError::Invalid(error.reason().into()),
+        kernel::Refusal::Storage => SplineError::TooLarge(error.reason().into()),
     }
 }
 

@@ -13,6 +13,8 @@ use crate::ui_kit::BackingTooltipExt as _;
 
 /// The commands that have help text. Each one needs a `help.<id>` message in the catalogs.
 pub const DOCUMENTED: &[&str] = &[
+    "annotation.datum.add",
+    "annotation.frame.add",
     "appearance.assign",
     "assembly.bom",
     "assembly.constraint.create",

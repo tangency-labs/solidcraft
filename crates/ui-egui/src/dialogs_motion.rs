@@ -6,10 +6,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
 use solidcraft_engine::doc::{Document, Mat, Model, ModelState};
-use solidcraft_engine::kernel::api::record::Vec3;
 use solidcraft_engine::{AutomaticExplode, Session};
 use solidcraft_panel_layout::form::CardDelete;
 

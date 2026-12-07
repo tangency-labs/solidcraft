@@ -51,6 +51,7 @@ mod colour_vision_tests;
 pub mod command_help;
 pub mod command_sketch;
 pub mod context_menu;
+mod context_menu_browser;
 mod context_menu_view;
 pub mod control;
 mod control_click;
@@ -205,6 +206,7 @@ pub(crate) mod mesh_lod;
 pub mod mesh_units;
 pub mod messages;
 pub(crate) mod model_annotations;
+pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
 pub(crate) mod motion;
 pub mod occurrence_drag;
@@ -565,6 +567,10 @@ pub struct UiState {
     /// while the row holds text that is no degree (#12323). Not saved.
     #[serde(skip)]
     pub spline_degree_last: u8,
+    /// The Continuity row of the sketch palette while Blend Curve runs: the level, 1 (Tangent,
+    /// G1, the command's default) to 4, kept for the next blend curve. Not saved.
+    #[serde(skip)]
+    pub blend_curve_continuity: usize,
     /// Last contextual body/sketch, only used to select on entry.
     #[serde(skip)]
     pub ribbon_context: Option<String>,
@@ -634,6 +640,7 @@ impl Default for UiState {
             ribbon_open: false,
             spline_degree: "3".into(),
             spline_degree_last: 3,
+            blend_curve_continuity: 1,
             show_browser: true,
             show_timeline: true,
             show_grid: true,
@@ -2030,10 +2037,10 @@ impl SolveApp {
             .and_then(Value::as_array)
             .map(|a| {
                 // A path listed twice (saved by an older version, or written by two pages) is
-                // shown once (#23033).
+                // shown once (#23033), also when it is spelt two ways (#27583).
                 let mut recent: Vec<String> = Vec::new();
                 for p in a.iter().filter_map(Value::as_str) {
-                    if recent.len() < home::MAX_RECENT && !recent.iter().any(|r| r == p) {
+                    if recent.len() < home::MAX_RECENT && !recent.iter().any(|r| solidcraft_engine::io::vfs::same_path_text(r, p)) {
                         recent.push(p.to_string());
                     }
                 }

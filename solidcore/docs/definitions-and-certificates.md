@@ -395,6 +395,14 @@ it by sampling the definition instead, and nothing they build is refused for wan
   for the proved lower bounds, and a candidate the readings take is not proved too.
 - **An offset sheet** keeps the bound its construction proved (`certified_offset`), not proved
   again on the sheet (`sheet_bound`).
+- **A UV trim's raise of its edge's tolerance** (`trim_raise_distance`,
+  `sampled_trim_raise_distance`): the trim's distance from the edge curve is sampled instead of
+  enclosed (`sampled_trim_gap`: the ends of 32 even pieces of the edge's interval and of four
+  pieces of each knot span of the trim and of a B-spline edge curve, each projected onto the
+  curve by Newton steps), and the tolerance left covers twice the largest distance seen; a
+  lowering below the drop's raise also needs twice the sampled distance of the edge's other
+  trims, and of the curve to its untrimmed faces, within it. A trim whose samples fail is proved
+  as with the setting on.
 - **Reading a record:** a stated bound is taken as it is (`ProceduralBlend::recertify`, an exact
   round's in `definition_surface`, an offset sheet's), and no proof is remembered
   (`Kernel::recertify_memo` holds only proofs).

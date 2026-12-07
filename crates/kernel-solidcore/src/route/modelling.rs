@@ -40,8 +40,8 @@ pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Resu
 }
 
 fn primitive(p: &Primitive) -> Result<Body> {
-    if let Some(held) = super::held_kernel::run(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
-        let body = Body::held(held);
+    if let Some(held) = super::held_kernel::ask(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
+        let body = Body::held(held?);
         return Ok(match *p {
             Primitive::Box { a, b } => with_box_sources(body, a, b),
             _ => body,
@@ -321,7 +321,7 @@ fn held_make(
         &dyn solidcraft_kernel_api::HeldKernel,
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
-    super::held_kernel::run(op.name(), ask).map(made_from_nothing)
+    super::held_kernel::ask(op.name(), ask).map(|made| made.and_then(made_from_nothing))
 }
 
 /// A body the registered kernel made from no operands, held, with its history renumbered and
@@ -344,7 +344,7 @@ fn held_make_each(
         &dyn solidcraft_kernel_api::HeldKernel,
     ) -> Option<std::result::Result<Vec<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Vec<Body>>> {
-    super::held_kernel::run(op.name(), ask).map(|made| made.into_iter().map(made_from_nothing).collect())
+    super::held_kernel::ask(op.name(), ask).map(|made| made.and_then(|made| made.into_iter().map(made_from_nothing).collect()))
 }
 
 /// `op` on a body the registered kernel holds ([`super::held_kernel`]), made by that kernel and
@@ -361,10 +361,13 @@ pub(crate) fn held_one(
     held_one_with(body, op, |k, h| ask(k, h).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
 }
 
-/// Whether `body` is held by the registered kernel that is active, so [`held_one`] asks that
-/// kernel for an operation on it (a caller checks its inputs first then, as solidcore's would).
-pub(crate) fn held_by_active(body: &Body) -> bool {
-    body.held_body().is_some_and(|held| super::held_kernel::active_backend() == Some(held.backend()))
+/// Whether the kernel the route asks for `op` holds every body of `bodies`, so [`held_one`] may
+/// ask it for the operation on them (a caller checks its inputs first then, as solidcore's
+/// would): `None` when no kernel is asked for `op`, or one is and an operand is not its body
+/// (solidcore runs it then, counted as a fallback); `Some(Err(..))` in that case when the run
+/// refuses solidcore's answer ([`crate::KernelError::Refused`]).
+pub(crate) fn asked_holds(bodies: &[&Body], op: &str) -> Option<Result<()>> {
+    super::held_kernel::holds_all(bodies, op).map(|held| held.map(|_| ()))
 }
 
 /// A body the registered kernel makes from profiles alone, `what` naming the operation (a
@@ -376,7 +379,7 @@ pub(crate) fn held_make_named(
         &dyn solidcraft_kernel_api::HeldKernel,
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
-    super::held_kernel::run(what, ask).map(made_from_nothing)
+    super::held_kernel::ask(what, ask).map(|made| made.and_then(made_from_nothing))
 }
 
 /// [`held_one`] for an operation `what` names that has no [`OpKind`] of its own (a surface
@@ -389,12 +392,11 @@ pub(crate) fn held_one_named(
         &dyn solidcraft_kernel_api::HeldBody,
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
-    if !held_by_active(body) {
-        return None;
-    }
-    let held = body.held_body()?;
-    let made = super::held_kernel::run(what, |k| ask(k, held))?;
-    Some(made_from(made, body))
+    let held = match super::held_kernel::holds(body, what)? {
+        Ok(held) => held,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(super::held_kernel::ask(what, |k| ask(k, held))?.and_then(|made| made_from(made, body)))
 }
 
 /// The pieces the registered kernel made of `body` (`what` naming the operation), each held by
@@ -413,11 +415,14 @@ pub(crate) fn held_pieces_named(
         >,
     >,
 ) -> Option<Result<(Vec<Body>, Option<Body>)>> {
-    if !held_by_active(body) {
-        return None;
-    }
-    let held = body.held_body()?;
-    let (pieces, rest) = super::held_kernel::run(what, |k| ask(k, held))?;
+    let held = match super::held_kernel::holds(body, what)? {
+        Ok(held) => held,
+        Err(e) => return Some(Err(e)),
+    };
+    let (pieces, rest) = match super::held_kernel::ask(what, |k| ask(k, held))? {
+        Ok(made) => made,
+        Err(e) => return Some(Err(e)),
+    };
     let pieces = pieces.into_iter().map(|m| made_from(m, body)).collect::<Result<Vec<_>>>();
     Some(pieces.and_then(|p| Ok((p, rest.map(|m| made_from(m, body)).transpose()?))))
 }
@@ -433,17 +438,37 @@ pub(crate) fn held_of_many(
         &[&dyn solidcraft_kernel_api::HeldBody],
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
-    if bodies.is_empty() || !bodies.iter().all(|b| held_by_active(b)) {
+    held_of_many_with(bodies, what, |k, held| ask(k, held).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
+}
+
+/// [`held_of_many`] for an operation that also gives back a value of its own (`T`: the gap a
+/// blend leaves at its boundaries, say).
+pub(crate) fn held_of_many_with<T>(
+    bodies: &[&Body],
+    what: &str,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+        &[&dyn solidcraft_kernel_api::HeldBody],
+    ) -> Option<std::result::Result<(std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, T), solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<(Body, T)>> {
+    if bodies.is_empty() {
         return None;
     }
+    if let Err(e) = super::held_kernel::holds_all(bodies, what)? {
+        return Some(Err(e));
+    }
     let held: Vec<&dyn solidcraft_kernel_api::HeldBody> = bodies.iter().map(|b| b.held_body()).collect::<Option<_>>()?;
-    let made = super::held_kernel::run(what, |k| ask(k, &held))?;
+    let (made, extra) = match super::held_kernel::ask(what, |k| ask(k, &held))? {
+        Ok(made) => made,
+        Err(e) => return Some(Err(e)),
+    };
     let result = Body::held(made);
-    Some(match result.kernel_history(Some(bodies)) {
+    let result = match result.kernel_history(Some(bodies)) {
         Some(Ok(history)) => result.with_history(history, bodies),
         Some(Err(e)) => Err(e),
         None => Ok(result),
-    })
+    };
+    Some(result.map(|b| (b, extra)))
 }
 
 /// [`held_one`] for an operation that also gives back what it says of its inputs (`T`: the
@@ -456,13 +481,12 @@ pub(crate) fn held_one_with<T>(
         &dyn solidcraft_kernel_api::HeldBody,
     ) -> Option<std::result::Result<(std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, T), solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<(Body, T)>> {
-    let held = body.held_body()?;
-    // Only the active kernel's own bodies are its to operate on.
-    if super::held_kernel::active_backend()? != held.backend() {
-        return None;
-    }
-    let (made, extra) = super::held_kernel::run(op.name(), |k| ask(k, held))?;
-    Some(made_from(made, body).map(|b| (b, extra)))
+    // Only the asked kernel's own bodies are its to operate on.
+    let held = match super::held_kernel::holds(body, op.name())? {
+        Ok(held) => held,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(super::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|(made, extra)| made_from(made, body).map(|b| (b, extra))))
 }
 
 /// A body the registered kernel made from `body`, held, with its history renumbered and
@@ -486,12 +510,11 @@ fn held_parts(
         &dyn solidcraft_kernel_api::HeldBody,
     ) -> Option<std::result::Result<Vec<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Vec<Body>>> {
-    let held = body.held_body()?;
-    if super::held_kernel::active_backend()? != held.backend() {
-        return None;
-    }
-    let made = super::held_kernel::run(op.name(), |k| ask(k, held))?;
-    Some(made.into_iter().map(|m| made_from(m, body)).collect())
+    let held = match super::held_kernel::holds(body, op.name())? {
+        Ok(held) => held,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(super::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|made| made.into_iter().map(|m| made_from(m, body)).collect()))
 }
 
 /// `tool` as the kernel holding `held` names it ([`solidcraft_kernel_api::HeldSplitTool`]):
@@ -536,17 +559,14 @@ fn split_map(split: &Body) -> Result<Vec<usize>> {
 /// kernel is registered, it does not hold both bodies, or it does not take the boolean: solidcore
 /// runs it then.
 fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
-    let kernel = super::held_kernel::active_backend()?;
-    let ours = |b: &Body| b.held_body().is_some_and(|h| h.backend() == kernel);
-    // Neither operand the kernel's: solidcore's boolean, no fallback.
-    if !ours(a) && !ours(b) {
-        return None;
+    // An operand another kernel's (or solidcore's): solidcore runs it, counted as a fallback.
+    if let Err(e) = super::held_kernel::holds_all(&[a, b], OpKind::Boolean.name())? {
+        return Some(Err(e));
     }
-    let made = super::held_kernel::run(OpKind::Boolean.name(), |k| match (a.held_body(), b.held_body()) {
-        // One operand another kernel's (or solidcore's): solidcore runs it, counted as a fallback.
-        (Some(ha), Some(hb)) if ours(a) && ours(b) => k.boolean(ha, hb, op),
-        _ => None,
-    })?;
+    let made = match super::held_kernel::ask(OpKind::Boolean.name(), |k| k.boolean(a.held_body()?, b.held_body()?, op))? {
+        Ok(made) => made,
+        Err(e) => return Some(Err(e)),
+    };
     let Some(made) = made else { return Some(Ok(None)) };
     let body = Body::held(made);
     Some(match body.kernel_history(Some(&[a, b])) {
@@ -688,7 +708,10 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
 /// The body hollowed to `thickness`, open at the faces nearest `open`.
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     if let Some(made) = held_one(b, OpKind::Shell, |k, h| k.shell(h, open, thickness)) {
-        return made;
+        // What solidcore's shell keeps on its result beside the shape (`polyhedron::shell`),
+        // read from the body and the result's faces: the lines its faces were split along on
+        // purpose, and the outer and inner shell roles of its planar walls.
+        return made.and_then(|s| s.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Shell, &[b], |k, f| match f {
@@ -779,10 +802,29 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
 
 /// [`split_faces_with_map`], except that a listed face the tool misses is left whole and named
 /// in the third value instead of refusing the split; a tool that misses them all is refused. A
-/// body a held kernel keeps is split as by [`split_faces_with_map`], every listed face or none.
+/// body a held kernel keeps is split by that kernel the same way; a kernel that does not leave
+/// missed faces whole splits every listed face or refuses.
 pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
-    if let Some(made) = held_one(body, OpKind::Split, |k, h| k.split_faces(h, &body.held_face_ids(faces)?, &held_tool(tool, h)?)) {
-        return made.and_then(|b| split_map(&b).map(|map| (b, map, Vec::new())));
+    let ids = body.held_face_ids(faces);
+    let made = held_one_with(body, OpKind::Split, |k, h| {
+        let (ids, tool) = (ids.as_deref()?, held_tool(tool, h)?);
+        k.split_faces_where_crossed(h, ids, &tool).or_else(|| k.split_faces(h, ids, &tool).map(|r| r.map(|b| (b, Vec::new()))))
+    });
+    if let Some(made) = made {
+        let (b, missed) = made?;
+        let map = split_map(&b)?;
+        // The kernel names the faces it left whole by its ids, each one of `ids`.
+        let ids = ids.unwrap_or_default();
+        let missed = missed
+            .iter()
+            .map(|m| {
+                ids.iter()
+                    .position(|id| id == m)
+                    .and_then(|i| faces.get(i).copied())
+                    .ok_or_else(|| crate::KernelError::Failed("a held split leaves whole a face it was not given".into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((b, map, missed));
     }
     match which(OpKind::Split) {
         Which::Solidcore => crate::splitface::split_faces_where_crossed(body, faces, tool),
@@ -858,13 +900,13 @@ pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usiz
 /// Split a body with every face of the surface body `sheet` as it is, where that cuts it into
 /// closed solids (`None` where it doesn't); `face` gives the sides.
 pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
-    if let Some(held) = body.held_body()
-        && super::held_kernel::active_backend() == Some(held.backend())
-        && let Some(made) = super::held_kernel::run(OpKind::Split.name(), |k| {
+    if let Some(held) = super::held_kernel::holds(body, OpKind::Split.name()) {
+        let held = held?;
+        if let Some(made) = super::held_kernel::ask(OpKind::Split.name(), |k| {
             k.split_body_by_sheet_where_it_cuts(held, held_sheet(sheet, held)?, sheet.held_face_ids(&[face])?.first().copied()?)
-        })
-    {
-        return made.map(|parts| parts.into_iter().map(|m| made_from(m, body)).collect()).transpose();
+        }) {
+            return made?.map(|parts| parts.into_iter().map(|m| made_from(m, body)).collect()).transpose();
+        }
     }
     match which(OpKind::Split) {
         Which::Solidcore => Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face),
