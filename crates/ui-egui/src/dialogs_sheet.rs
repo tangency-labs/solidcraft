@@ -1507,7 +1507,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 host,
                 [
                     Field::expr("sm_jog_offset", "Offset", offset, ""),
-                    Field::choice("sm_jog_measure", "Measure", measure, &JOG_MEASURE_LABELS),
+                    // Its own id (#28027): the bare label "Measure" is the Measure command's.
+                    Field::choice("sm_jog_measure", "ui.sheet_jog.measure", measure, &JOG_MEASURE_LABELS),
                     Field::expr("sm_jog_angle", "Angle", angle, ""),
                     Field::choice("sm_jog_pos", "Bend Line Position", position, &JOG_POSITION_LABELS),
                     Field::expr("sm_jog_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule")),

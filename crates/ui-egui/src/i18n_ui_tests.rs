@@ -359,6 +359,30 @@ fn tab_menu_close_is_not_the_close_clearance_fit() {
     assert!(h.widget(&fit).is_none(), "{fit:?} is the clearance fit, not the button");
 }
 
+/// The Jog dialog's "Measure" row (how the offset is measured) has its own id, read by id
+/// only, so its translation ("measurement reference") is not what the Measure command and
+/// its menu entries show (#28027). The same holds for the model dimension's "Measure" row
+/// ("what is measured").
+#[test]
+fn the_measure_command_is_not_labelled_as_the_jogs_measure_row() {
+    // The harness installs the catalogs.
+    let _h = Harness::new();
+    for language in ["ja", "zh", "ar", "he", "vi"] {
+        let locale = solidcraft_ui_text::Locale::for_language(language);
+        let jog = locale.text("ui.sheet_jog.measure");
+        assert_ne!(jog, "ui.sheet_jog.measure", "{language}: the Jog row is translated");
+        assert_ne!(jog, "Measure", "{language}: the Jog row is translated");
+        for shown in [locale.label("Measure"), locale.command("inspect.measure", "Measure")] {
+            assert_eq!(shown, locale.text("ui.measure"), "{language}: Measure reads as the Measure tool");
+            assert_ne!(shown, jog, "{language}");
+        }
+    }
+    assert_eq!(solidcraft_ui_text::Locale::for_language("en").label("ui.sheet_jog.measure"), "Measure");
+    // Japanese words the three differently; the command must not take the model dimension's.
+    let ja = solidcraft_ui_text::Locale::for_language("ja");
+    assert_ne!(ja.label("Measure"), ja.text("ui.model_gdt.measure"));
+}
+
 /// The continuity legend's Gap (an opening between faces) and the sheet-metal hem's gap are
 /// different words in some languages, so each has its own message.
 #[test]
