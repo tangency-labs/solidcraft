@@ -1243,6 +1243,116 @@ fn ends_reached(spans: &[BeadSpan]) -> Result<[bool; 2]> {
     ])
 }
 
+/// Whether `joint` is an edge already in `listed` (the edges of the joints before it), noting
+/// it there.
+fn edge_listed_twice(
+    listed: &mut std::collections::HashSet<(usize, EdgeId)>,
+    joint: &BeadJoint,
+) -> bool {
+    #[cfg(test)]
+    EDGE_NOTES.with(|c| c.set(c.get() + 1));
+    match joint {
+        BeadJoint::Edge { body, edge, .. } => !listed.insert((*body, *edge)),
+        BeadJoint::Faces { .. } => false,
+    }
+}
+
+/// The root of `i` in `parent`, the smallest index of its set (each set's root is its least
+/// member); the path is halved on the way.
+fn set_root(parent: &mut [usize], mut i: usize) -> usize {
+    loop {
+        let up = parent.get(i).copied().unwrap_or(i);
+        if up == i {
+            return i;
+        }
+        let above = parent.get(up).copied().unwrap_or(up);
+        if let Some(slot) = parent.get_mut(i) {
+            *slot = above;
+        }
+        i = above;
+    }
+}
+
+/// Joins the sets of `a` and `b`, under the smaller root.
+fn join_sets(parent: &mut [usize], a: usize, b: usize) {
+    let (ra, rb) = (set_root(parent, a), set_root(parent, b));
+    let (low, high) = (ra.min(rb), ra.max(rb));
+    if let Some(slot) = parent.get_mut(high) {
+        *slot = low;
+    }
+}
+
+/// The group of each of `points`: the least index among the points linked to it through points
+/// within `tol` of each other (the connected set of the graph whose edges are the pairs within
+/// `tol`). Pairs are found through a grid whose cells are twice `tol` wide, so only the
+/// 27 cells around a point can hold one within `tol` of it; the distance test itself decides
+/// every pair. A point or a cell too far out or not finite (the cell numbers would not hold)
+/// sends every pair to the test.
+fn link_ends(points: &[Point3], tol: f64) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..points.len()).collect();
+    let cell = 2.0 * tol;
+    let grid = tol.is_finite()
+        && tol > 0.0
+        && points.iter().all(|p| {
+            [p.x, p.y, p.z]
+                .iter()
+                .all(|c| c.is_finite() && c.abs() <= 1.0e9)
+        });
+    if grid {
+        let at = |c: f64| (c / cell).floor() as i64;
+        let mut cells: std::collections::BTreeMap<(i64, i64, i64), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (i, p) in points.iter().enumerate() {
+            let (cx, cy, cz) = (at(p.x), at(p.y), at(p.z));
+            for x in cx - 1..=cx + 1 {
+                for y in cy - 1..=cy + 1 {
+                    for z in cz - 1..=cz + 1 {
+                        for &j in cells.get(&(x, y, z)).map_or(&[][..], Vec::as_slice) {
+                            let Some(&q) = points.get(j) else { continue };
+                            if set_root(&mut parent, i) == set_root(&mut parent, j) {
+                                continue;
+                            }
+                            #[cfg(test)]
+                            END_PAIRS.with(|c| c.set(c.get() + 1));
+                            if p.distance(q) <= tol {
+                                join_sets(&mut parent, i, j);
+                            }
+                        }
+                    }
+                }
+            }
+            cells.entry((cx, cy, cz)).or_default().push(i);
+        }
+    } else {
+        for (i, &p) in points.iter().enumerate() {
+            for (j, &q) in points.iter().enumerate().take(i) {
+                if set_root(&mut parent, i) == set_root(&mut parent, j) {
+                    continue;
+                }
+                #[cfg(test)]
+                END_PAIRS.with(|c| c.set(c.get() + 1));
+                if p.distance(q) <= tol {
+                    join_sets(&mut parent, i, j);
+                }
+            }
+        }
+    }
+    (0..points.len())
+        .map(|i| set_root(&mut parent, i))
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Distance tests [`link_ends`] ran, and edges [`edge_listed_twice`] looked up (tests count).
+    static END_PAIRS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static EDGE_NOTES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "weld_bead_link_tests.rs"]
+mod link_tests;
+
 /// The beads along `joints` on the parts `parts`, in one body: [`bead_body`]'s beads, each
 /// joint an edge of one part or two faces of two parts along the line where they meet
 /// ([`BeadJoint`]), so one weld can join several parts (a gusset on a plate against a tube:
@@ -1330,17 +1440,13 @@ pub fn beads_among_with_notices(
             "beads take joints and one size per joint",
         ));
     }
-    for (i, joint) in joints.iter().enumerate() {
+    let mut listed = std::collections::HashSet::new();
+    for joint in joints {
         for b in joint.bodies() {
             part(parts, b)?;
         }
-        if let BeadJoint::Edge { body, edge, .. } = joint {
-            let twice = joints
-                .get(..i)
-                .is_some_and(|before| before.iter().any(|other| matches!(other, BeadJoint::Edge { body: b, edge: e, .. } if b == body && e == edge)));
-            if twice {
-                return Err(SolidError::invalid_input(OP, "each edge is listed once"));
-            }
+        if edge_listed_twice(&mut listed, joint) {
+            return Err(SolidError::invalid_input(OP, "each edge is listed once"));
         }
     }
     // the joints' ends, gathered where they lie within the fit tolerance of each other
@@ -1353,39 +1459,16 @@ pub fn beads_among_with_notices(
     }
     // a group holds every end linked to it through ends within the tolerance, so the groups do
     // not depend on the joints' order: each end takes the smallest group number it is linked to
-    let mut group: Vec<usize> = (0..found_ends.len()).collect();
-    loop {
-        let mut changed = false;
-        for (a, &(_, _, p)) in found_ends.iter().enumerate() {
-            for (b, &(_, _, q)) in found_ends.iter().enumerate() {
-                let (Some(&ga), Some(&gb)) = (group.get(a), group.get(b)) else {
-                    continue;
-                };
-                if ga != gb && p.distance(q) <= WELD_FIT_TOLERANCE {
-                    let low = ga.min(gb);
-                    for g in &mut group {
-                        if *g == ga || *g == gb {
-                            *g = low;
-                        }
-                    }
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut numbers = group.clone();
-    numbers.sort_unstable();
-    numbers.dedup();
+    let points: Vec<Point3> = found_ends.iter().map(|e| e.2).collect();
+    let group = link_ends(&points, WELD_FIT_TOLERANCE);
+    // the ends by group number, each group's in the ends' order
+    let mut order: Vec<usize> = (0..found_ends.len()).collect();
+    order.sort_by_key(|&i| group.get(i).copied().unwrap_or(i));
     let mut found: Vec<Corner> = Vec::new();
-    for n in numbers {
-        let members: Vec<(usize, bool, Point3)> = found_ends
+    for run in order.chunk_by(|&a, &b| group.get(a) == group.get(b)) {
+        let members: Vec<(usize, bool, Point3)> = run
             .iter()
-            .zip(&group)
-            .filter(|&(_, &g)| g == n)
-            .map(|(&e, _)| e)
+            .filter_map(|&i| found_ends.get(i).copied())
             .collect();
         // the corner's point: the least of its ends by x, then y, then z, whatever their order
         let Some(at) = members.iter().map(|e| e.2).min_by(|p, q| {
