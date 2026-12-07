@@ -156,7 +156,7 @@ impl Space {
             return Err(SolidError::nurbs(OP, NurbsFailure::Storage));
         }
         let mut work = 16_384;
-        crate::eval::ray_spline::Axis::validate(&knots, n, &mut work)
+        cad_nurbs::clamped::validate(&knots, n, &mut work)
             .map_err(|_| SolidError::nurbs(OP, NurbsFailure::Knots))?;
         Ok(Self { degree, knots })
     }
