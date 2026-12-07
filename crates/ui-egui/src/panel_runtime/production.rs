@@ -1275,12 +1275,14 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     }
 }
 
-/// A panel the window's size can hide: its instance id, icon and title.
+/// A panel the window's size can hide: its instance id, icon and title, and whether it waits for
+/// the person's answer (then it shows as its button would show it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SizedPanel {
     pub id: &'static str,
     pub icon: &'static str,
     pub title_key: &'static str,
+    pub waits: bool,
 }
 
 /// The open panels the window's size bears on: each docked side column's panels with the
@@ -1300,7 +1302,8 @@ pub(crate) fn sized_panels(app: &crate::SolveApp) -> Option<SizedPanels> {
     let registry = integration.runtime().layout().registry();
     // The History's tab icon is the Browser's; its button shows the History bar's Play instead.
     let icon = |product: Product| if product == Product::History { "play" } else { product.icon() };
-    let sized = |product: Product| SizedPanel { id: product.id(), icon: icon(product), title_key: product.title_key() };
+    let waits = |product: Product| product == Product::Assistant && app.agent_chat.awaits_answer();
+    let sized = |product: Product| SizedPanel { id: product.id(), icon: icon(product), title_key: product.title_key(), waits: waits(product) };
     let open = |id: &InstanceId| {
         let product = Product::from_instance(id).ok()?;
         let instance = layout.instance(id).ok()?;

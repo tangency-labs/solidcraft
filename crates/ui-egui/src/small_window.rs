@@ -10,7 +10,8 @@
 //!   ribbon's panels (folded to its tab row, a tab opens them over the view) and the history.
 //! - **Width** ([`hidden_columns`]): the panels docked at the sides take no more than half of the
 //!   window's width. The widest column goes first, the left one among equals; a button in the view
-//!   shows it again.
+//!   shows it again. A hidden panel that waits for the person's answer (the Assistant's Allow or
+//!   Deny) shows as its button would show it, and stays shown once answered.
 //! - **Feature cards** ([`card_at_bottom`]): a card that would take more than half of the view's
 //!   width goes along the view's bottom instead, at most half of its height, its body scrolling.
 //! - **View navigator** ([`navigator_shown`]): it takes at most a third of the view's shorter
@@ -206,6 +207,7 @@ pub(crate) fn update(app: &mut SolveApp, ctx: &egui::Context) {
     let fit = &mut app.shell.small_window;
     fit.bands = bands;
     fit.revealed.retain(|id| hidden.iter().any(|panel| panel.id == *id));
+    fit.revealed.extend(hidden.iter().filter(|panel| panel.waits).map(|panel| panel.id));
     fit.hidden = hidden;
 }
 
