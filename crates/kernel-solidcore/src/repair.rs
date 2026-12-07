@@ -273,15 +273,9 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         return Ok((current, report));
     }
 
-    // 2. and 3. The free edges: pairs within the gap, and loops of the rest.
+    // 2. and 3. The free edges: pairs within the gap, sewn first, then loops of what remains.
     let free = free_edges(current.record())?;
     let pairs = pair_up(current.record(), &free, opts.gap);
-    let paired: std::collections::HashSet<u32> = pairs.iter().flat_map(|p| [p.edges[0], p.edges[1]]).collect();
-    let rest: Vec<u32> = free.iter().copied().filter(|e| !paired.contains(e)).collect();
-    let loops = loops_of(current.record(), &rest);
-    for l in &loops {
-        report.holes.push(hole(current.record(), l));
-    }
     for p in &pairs {
         report.sewn.push(SewnGap { faces: p.faces, gap: p.gap, at: p.at });
     }
@@ -291,6 +285,12 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         // each of them glues and nothing farther apart does.
         let tol = (widest * 1.05).max(current.tolerance() * 2.0);
         current = crate::surfaces::stitch_no_worse(&[&current], tol, &TOLERANCE_BOUND_TESTS)?;
+    }
+    // Compute holes from the post-stitch free edges: stitch_no_worse can close additional
+    // unpaired free edges that lie within its stitch tolerance.
+    let remaining = if pairs.is_empty() { free } else { free_edges(current.record())? };
+    for l in &loops_of(current.record(), &remaining) {
+        report.holes.push(hole(current.record(), l));
     }
     if opts.patch_holes && !report.holes.is_empty() {
         current = patch_holes(current, &mut report.holes)?;
@@ -506,6 +506,7 @@ fn free_edges(r: &Brep) -> Result<Vec<u32>> {
 /// Two free edges within the gap of each other.
 #[derive(Clone, Debug, PartialEq)]
 struct Pair {
+    #[cfg(test)]
     edges: [u32; 2],
     faces: [usize; 2],
     gap: f64,
@@ -718,7 +719,13 @@ fn pair_up(r: &Brep, free: &[u32], gap: f64) -> Vec<Pair> {
         taken.insert(a);
         taken.insert(b);
         let at = points(r, a, 2).get(1).copied().unwrap_or(Vec3::ZERO);
-        out.push(Pair { edges: [a, b], faces: [fa, fb], gap: d, at });
+        out.push(Pair {
+            #[cfg(test)]
+            edges: [a, b],
+            faces: [fa, fb],
+            gap: d,
+            at,
+        });
     }
     out
 }
@@ -1434,6 +1441,29 @@ mod tests {
                 "bench_repair_pair_up_ab F={n}: pairs={} before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.2}x",
                 opt_pairs.len()
             );
+        }
+    }
+
+    #[test]
+    fn stitching_that_closes_unpaired_free_edges_clears_holes_from_report() {
+        let faces = box_faces();
+        let open = open_box(&faces);
+        // Lid lifted 0.049 mm at x = 0 and tilted up 0.0015 mm toward x = 10 (~0.0505 mm there).
+        // With gap = 0.05, pair_up pairs only the x = 0 edge, leaving the other 3 edges unpaired,
+        // yet stitch_no_worse uses tol = widest * 1.05 (~0.05145 mm) and closes the whole box.
+        let lifted = transform(&faces[1], Vec3::new(0.0, 0.0, 0.049), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap();
+        let lid = transform(&lifted, Vec3::ZERO, Vec3::new(0.0, 10.0, 30.049), Vec3::new(0.0, 1.0, 0.0), -0.00015).unwrap();
+        let part = stitch(&[&open, &lid], 1e-6).unwrap();
+        assert_eq!(part.record().edges.iter().filter(|e| e.uses.len() == 1).count(), 8);
+
+        for patch_holes in [false, true] {
+            let (fixed, report) = repair(&part, &RepairOptions { gap: 0.05, patch_holes, heal_first: true }).unwrap();
+            assert!(report.closed && report.modelling, "{report:?}");
+            assert!(report.holes.is_empty(), "closed body must not report stale holes: {report:?}");
+            assert_eq!(report.faces, [6, 6]);
+            assert!(!report.sewn.is_empty(), "{report:?}");
+            let volume = measure(&fixed).unwrap().volume;
+            assert!((6000.0..=6015.0).contains(&volume), "{volume}");
         }
     }
 }
