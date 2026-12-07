@@ -361,7 +361,9 @@ fn size(s: &WeldSettings, key: &'static str) -> Result<f64> {
     s.size.get(key).copied().ok_or(WeldBuildRefusal::NoSize(key))
 }
 
-/// The weld's quality level (`ISO 5817-B`), C when it names none.
+/// The weld's quality level (`ISO 5817-B`), C when it names none (BS EN 1090-2:2008+A1:2011
+/// 4.1.2: no execution class given is EXC2; 7.6: EXC2 takes level C). The standard it names picks
+/// the rows ([`Family::of_weld`]).
 fn level(s: &WeldSettings) -> Level {
     match s.quality.as_deref().and_then(|q| q.rsplit_once('-')).map(|(_, l)| l) {
         Some("B") => Level::B,
@@ -612,7 +614,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         row,
         start,
         ends: [end; 2],
-        family: Family::of(&s.symbol_standard),
+        family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
         level,
     };
     use crate::weld_fillet::FilletRefusal as R;
