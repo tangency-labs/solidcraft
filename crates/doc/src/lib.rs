@@ -207,6 +207,7 @@ pub use assembly::MAX_PLACEMENTS;
 pub use assembly::Mat;
 pub use assembly::MoveSpace;
 pub use assembly::Occurrence;
+pub use assembly::OccurrenceBatch;
 pub use assembly::SharedMat;
 pub use assembly::WorldNames;
 pub use assembly::apply_point;
