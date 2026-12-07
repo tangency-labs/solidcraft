@@ -2462,7 +2462,9 @@ fn dispatch_background(
                 return err(format!("{} `ui.help` with an item requires the design tab to be active", solidcraft_control::NOT_RUN));
             }
             let diagnostics = crate::help::diagnostics_for_session(bg.has_gpu, bg.help_gpu, bg.custom_titlebar, bg.policy, session);
-            ok(json!({"diagnostics": diagnostics, "version": crate::help::VERSION, "commit": crate::help::commit(), "built": crate::help::build_date()}))
+            ok(
+                json!({"diagnostics": diagnostics, "version": crate::help::VERSION, "commit": crate::help::commit(), "built": crate::help::build_date()}),
+            )
         }),
         "document.inspect" => wrap(session.execute("document.inspect", p).map_err(|e| e.to_string())),
         "document.revision" => wrap(session.execute("document.revision", p).map_err(|e| e.to_string())),
