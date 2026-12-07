@@ -55,6 +55,12 @@
 //! the line by at most a proved amount `J` (rounding, for a G1 extension), and a segment of the
 //! box is as long in the offset as the bound times its length plus `J` per line it crosses, so
 //! the 3D budget less the largest `J` is what the UV budget turns into.
+//! A knot line where the net is not proved G1 (a crease: the offset's normal jumps there) is not
+//! crossed: a span whose polygon keeps strictly to one side of it (but for the curve's own end
+//! points, which the fit keeps exactly, on the line) has its box cut to that side, and the fit
+//! must keep to it too over the span's parameters (each fit span meeting them, its polygon on
+//! that side alike), so both points of every segment the bound reads are on that side, where
+//! the offset reads that side's net alone; a span on both sides is left to the bound's refusal.
 //! Proof that the image bound holds: at each parameter `t` the source's point `c(t)` is in its
 //! span's polygon box `B`, the fit's `f(t)` is within the UV budget `<= g` of it, so both are in
 //! `B` grown by `g`; the source's and the fit's control points are all in the domain (checked;
@@ -195,7 +201,8 @@ pub enum TraceSkip {
         /// Its budget.
         budget: f64,
     },
-    /// A UV member's fit leaves its surface's domain.
+    /// A UV member's fit leaves its surface's domain, or crosses a crease of an offset's net
+    /// its source keeps to one side of.
     FitOffDomain {
         /// The member.
         member: usize,
@@ -247,7 +254,7 @@ pub fn refit_trace_or_skip(
     }
     // each member's budget in its own coordinates, and for a UV member its speed and domain
     let mut budgets = Vec::new();
-    let mut images: Vec<Option<(f64, Extent2d)>> = Vec::new();
+    let mut images: Vec<Option<(f64, Extent2d, Vec<CreaseSide>)>> = Vec::new();
     for (member, (m, (c, _))) in members.iter().zip(&sources).enumerate() {
         match m {
             TraceMember::Space(_) => {
@@ -255,12 +262,12 @@ pub fn refit_trace_or_skip(
                 images.push(None);
             }
             TraceMember::OnSurface(_, s) => {
-                let (uv_budget, speed, domain) = match uv_budget(k, c, s, budget, member)? {
+                let b = match uv_budget(k, c, s, budget, member)? {
                     Ok(b) => b,
                     Err(why) => return Ok(Err(why)),
                 };
-                budgets.push(uv_budget);
-                images.push(Some((speed, domain)));
+                budgets.push(b.uv);
+                images.push(Some((b.speed, b.domain, b.sides)));
             }
         }
     }
@@ -290,8 +297,8 @@ pub fn refit_trace_or_skip(
     {
         match image {
             None => bounds.push(b),
-            Some((speed, domain)) => {
-                if !inside(c, domain) {
+            Some((speed, domain, sides)) => {
+                if !inside(c, domain) || !keeps_sides(c, sides) {
                     return Ok(Err(TraceSkip::FitOffDomain { member }));
                 }
                 bounds.push(up(speed * b));
@@ -356,7 +363,7 @@ fn uv_budget(
     s: &Surface,
     budget: f64,
     member: usize,
-) -> Result<core::result::Result<(f64, f64, Extent2d), TraceSkip>> {
+) -> Result<core::result::Result<UvBudget, TraceSkip>> {
     let Some(speed) = MoveBound::of(k, s, 0.0) else {
         return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     };
@@ -402,6 +409,8 @@ fn uv_budget(
     let knots = c.knots();
     let (mut lu, mut lv) = (0.0_f64, 0.0_f64);
     let mut jump = 0.0_f64;
+    let mut sides: Vec<CreaseSide> = Vec::new();
+    let ends = [pts.first().copied(), pts.last().copied()];
     // span i (knots[i] < knots[i + 1], p <= i < number of points) is held by points i - p ..= i
     for i in p..pts.len() {
         let (Some(a), Some(b)) = (knots.get(i), knots.get(i + 1)) else {
@@ -418,8 +427,32 @@ fn uv_budget(
             let b = poly.iter().map(f).fold(f64::NEG_INFINITY, f64::max) + g;
             [a.max(lo), b.min(hi)]
         };
-        let ub = lo_hi(|q| q.x, domain.u_min(), domain.u_max());
-        let vb = lo_hi(|q| q.y, domain.v_min(), domain.v_max());
+        let mut ub = lo_hi(|q| q.x, domain.u_min(), domain.u_max());
+        let mut vb = lo_hi(|q| q.y, domain.v_min(), domain.v_max());
+        // a crease of an offset's net in the box (a knot line not proved G1, where the offset's
+        // normal jumps): the span's polygon on one side of it, the box is cut to that side and
+        // the fit must stay there too over the span (checked after the fit, `sides`); a polygon
+        // on both sides is left to the bound's refusal
+        for (dir, kn) in speed.unproved_knot_lines(ub, vb, budget) {
+            let range = if dir == 0 { &mut ub } else { &mut vb };
+            for above in [true, false] {
+                let side = CreaseSide {
+                    span: [*a, *b],
+                    dir,
+                    kn,
+                    above,
+                };
+                if side.holds(poly, ends) {
+                    if above {
+                        range[0] = range[0].max(kn);
+                    } else {
+                        range[1] = range[1].min(kn);
+                    }
+                    sides.push(side);
+                    break;
+                }
+            }
+        }
         // (a box holding a knot line where the offset's net is only C0: cut there, the
         // offset's jump across proved small and taken off the budget, module docs)
         let over = match speed.speed_over_across_knots(ub, vb) {
@@ -457,7 +490,70 @@ fn uv_budget(
     if !(hyp.is_finite() && hyp > 0.0 && uv > 0.0) {
         return Ok(Err(TraceSkip::SurfaceUnbounded { member }));
     }
-    Ok(Ok((uv, hyp, domain)))
+    Ok(Ok(UvBudget {
+        uv,
+        speed: hyp,
+        domain,
+        sides,
+    }))
+}
+
+/// A side of a crease of an offset's net that a source span keeps to ([`uv_budget`]): its fit
+/// must keep to it too over the span's parameters (its box's bound holds there only).
+#[derive(Clone, Copy, Debug)]
+struct CreaseSide {
+    /// The source span's parameters.
+    span: [f64; 2],
+    /// The crease's direction (0 a line of constant u) and knot.
+    dir: usize,
+    kn: f64,
+    /// Whether the span keeps to the side past the knot (else before it).
+    above: bool,
+}
+
+impl CreaseSide {
+    /// Whether the polygon `poly` keeps to the side strictly, but for the curve's own end
+    /// points (`ends`, kept exactly by the fit), which may lie on the crease: then the curve
+    /// off its ends is strictly on the side (a convex combination with a share of a point
+    /// strictly there), where the offset reads that side's net alone; on the crease itself it
+    /// is only at an end, where the fit and its source are one point.
+    fn holds(&self, poly: &[CPoint], ends: [Option<CPoint>; 2]) -> bool {
+        poly.iter().all(|q| {
+            let x = if self.dir == 0 { q.x } else { q.y };
+            let strictly = if self.above { x > self.kn } else { x < self.kn };
+            strictly || (x == self.kn && ends.iter().any(|e| e.is_some_and(|e| e == *q)))
+        })
+    }
+}
+
+/// A UV member's budget in UV, its surface's speed bound, its domain and the sides of creases
+/// its spans keep to ([`uv_budget`]).
+struct UvBudget {
+    uv: f64,
+    speed: f64,
+    domain: Extent2d,
+    sides: Vec<CreaseSide>,
+}
+
+/// Whether the fit `c` keeps to each side over its span: the control points of every fit span
+/// meeting the span's parameters (the fit there lies in their hull) on that side.
+fn keeps_sides(c: &NlCurve, sides: &[CreaseSide]) -> bool {
+    let p = c.degree();
+    let (knots, pts) = (c.knots(), c.cpts());
+    let ends = [pts.first().copied(), pts.last().copied()];
+    sides.iter().all(|sd| {
+        (p..pts.len()).all(|i| {
+            let (Some(&a), Some(&b)) = (knots.get(i), knots.get(i + 1)) else {
+                return true;
+            };
+            if a >= b || b <= sd.span[0] || a >= sd.span[1] {
+                return true;
+            }
+            i.checked_sub(p)
+                .and_then(|j| pts.get(j..=i))
+                .is_some_and(|poly| sd.holds(poly, ends))
+        })
+    })
 }
 
 /// The partial bounds of an offset over a box that runs past its base's domain `base`: the

@@ -211,16 +211,20 @@ fn has_c0_knot_inside(knots: &[f64], degree: usize, i: Ivl) -> bool {
     false
 }
 
-/// The distinct knots of multiplicity at least `degree` strictly inside `(lo, hi)`, in order
-/// (the lines [`has_c0_knot_inside`] finds).
+/// The distinct inner knots (not the knot vector's first or last value: the net's domain ends)
+/// of multiplicity at least `degree` strictly inside `(lo, hi)`, in order (the lines
+/// [`has_c0_knot_inside`] finds inside the net's domain).
 fn c0_lines_inside(knots: &[f64], degree: usize, lo: f64, hi: f64) -> Vec<f64> {
+    let (Some(&first), Some(&end)) = (knots.first(), knots.last()) else {
+        return Vec::new();
+    };
     let mut out: Vec<f64> = Vec::new();
     let mut run = 0usize;
     let mut last = f64::NAN;
     for &k in knots {
         run = if k == last { run + 1 } else { 1 };
         last = k;
-        if run == degree.max(1) && lo < k && k < hi {
+        if run == degree.max(1) && lo < k && k < hi && first < k && k < end {
             out.push(k);
         }
     }
@@ -424,6 +428,37 @@ impl MoveBound {
         } else {
             Err(SpeedRefusal::KnotJump)
         }
+    }
+
+    /// The knot lines of an offset's net strictly inside the box where the net is only C0 and
+    /// not proved G1 to within `cap` ([`MoveBound::knot_line_jump`] refuses, or proves a jump
+    /// of `cap` or more: a crease, or a line that parts the net), as `(direction, knot)`, 0 a
+    /// line of constant u. Empty for a B-spline surface.
+    #[must_use]
+    pub fn unproved_knot_lines(
+        &self,
+        [u0, u1]: [f64; 2],
+        [v0, v1]: [f64; 2],
+        cap: f64,
+    ) -> Vec<(usize, f64)> {
+        let Some((d, _)) = self.offset else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (c, lines) in [
+            (0, c0_lines_inside(&self.net.u, self.net.p, u0, u1)),
+            (1, c0_lines_inside(&self.net.v, self.net.q, v0, v1)),
+        ] {
+            for kn in lines {
+                if !self
+                    .knot_line_jump(c, kn, [u0, u1], [v0, v1], d.abs())
+                    .is_ok_and(|j| j < cap)
+                {
+                    out.push((c, kn));
+                }
+            }
+        }
+        out
     }
 
     /// An upper bound of the jump of the offset by `d_abs` across the net's knot line `kn` of

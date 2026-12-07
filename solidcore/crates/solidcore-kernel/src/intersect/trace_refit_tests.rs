@@ -538,3 +538,53 @@ fn an_offset_is_refitted_across_its_bases_joined_g1_knot_line() {
         assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
     }
 }
+
+/// The UV path `(0.5 + 0.35 t, 0.5 + 0.2 sin 3t)`: it starts on the line `u = 1/2` and keeps
+/// to its far side.
+fn beside_the_line(t: f64) -> ([f64; 2], [f64; 2]) {
+    (
+        [0.5 + 0.35 * t, 0.5 + 0.2 * det::sin(3.0 * t)],
+        [0.35, 0.6 * det::cos(3.0 * t)],
+    )
+}
+
+/// A trace that keeps to one side of a crease of an offset's base (a knot line where the net
+/// turns, the offset's normal jumping there), starting on it, is refitted with its boxes cut to
+/// that side and its fit kept there; the image stays within the bound.
+#[test]
+fn an_offsets_trace_beside_a_crease_of_its_base_is_refitted_on_its_side() {
+    use crate::geom::extent2d::SS_NONE;
+    use crate::geom::vector2d::Point2;
+    use crate::surface::offset_surface::OffsetSurface;
+    let k = Kernel::default();
+    let turned = Surface::from(
+        OffsetSurface::new(
+            &k,
+            0.5,
+            saddle_with_line([[1.0, 0.0, 0.3], [1.0, 3.0, 0.3]]),
+            true,
+            SS_NONE,
+        )
+        .unwrap(),
+    );
+    let (ts, _, c2) = trace_of(beside_the_line);
+    let fit = match refit_trace_or_skip(&k, &[TraceMember::OnSurface(&c2, &turned)], 1e-4, 1e-3)
+        .unwrap()
+    {
+        Ok(fit) => fit,
+        Err(why) => panic!("left as it is: {why:?}"),
+    };
+    assert!(fit.after < fit.before, "{} -> {}", fit.before, fit.after);
+    let (f2, s2) = (nl(&fit.curves[0]), nl(&c2));
+    for q in f2.cpts() {
+        assert!(q.x >= 0.5, "{q:?}");
+    }
+    let mut samples: Vec<f64> = (0..=1000).map(|i| f64::from(i) / 1000.0).collect();
+    samples.extend(ts.iter().copied());
+    for t in samples {
+        let (a, b) = (at(&f2, t), at(&s2, t));
+        let pa = turned.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+        let pb = turned.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+        assert!((pa - pb).length() <= fit.bounds[0], "at {t}");
+    }
+}
