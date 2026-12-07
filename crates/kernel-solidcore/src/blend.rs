@@ -1609,8 +1609,7 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
 /// tangentially all along it, so a blend of it is refused (there is nothing to round).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    let rec = Faces::of(body)?;
-    edges.into_iter().map(|e| smooth_join(&rec, e)).collect()
+    smooth_joins(body, &edges)
 }
 
 /// The picked edges' tangent chains, for a blend that is to run along them: `picks` (each the
@@ -1645,10 +1644,17 @@ pub(crate) fn offset_round_edges(body: &Body, moved: &[usize], grown: bool) -> R
             *slot = true;
         }
     }
+    let between_moved: Vec<usize> = (0..rec.rec.edges.len())
+        .filter(|&e| {
+            let faces = rec.faces_of(e);
+            faces.len() == 2 && faces.iter().all(|f| is_moved.get(*f as usize).copied().unwrap_or(false))
+        })
+        .collect();
+    let smooth = smooth_joins(body, &between_moved)?;
     let mut out = Vec::new();
-    for (e, edge) in rec.rec.edges.iter().enumerate() {
-        let faces = rec.faces_of(e);
-        if faces.len() != 2 || !faces.iter().all(|f| is_moved.get(*f as usize).copied().unwrap_or(false)) || smooth_join(&rec, e)? {
+    for (&e, smooth) in between_moved.iter().zip(smooth) {
+        let Some(edge) = rec.rec.edges.get(e) else { continue };
+        if smooth {
             continue;
         }
         if convex_at(&rec, e, edge.vertices[0]) == Some(grown) {
@@ -1755,15 +1761,60 @@ fn normal_reach(rec: &Faces) -> f64 {
     rec.rec.tolerance.max(1e-7) * 10.0
 }
 
-/// Whether edge `e`'s two uses meet tangentially (within [`TANGENT`]) all along it: a
-/// smooth edge, with no corner to blend (a seam a face meets itself across is one). An edge
-/// whose faces are tangent at one end only (a round running into a wall it is tangent to where
-/// the wall meets its face) is a crease everywhere else, which is not smooth; nor is a cusp, its
-/// faces folded back on each other (outward normals opposite), which SMLib rounds like any other
-/// edge. Decided exactly from the faces' surfaces and the uses' pcurves
-/// ([`crate::tangent_edge`]).
+/// Whether each of `edges` (record edges of `body`) has its two uses meeting tangentially (within
+/// [`TANGENT`]) all along it: a smooth edge, with no corner to blend (a seam a face meets itself
+/// across is one). An edge whose faces are tangent at one end only (a round running into a wall
+/// it is tangent to where the wall meets its face) is a crease everywhere else, which is not
+/// smooth; nor is a cusp, its faces folded back on each other (outward normals opposite), which
+/// SMLib rounds like any other edge, nor an edge with other than two uses. Decided by
+/// solidcore's exact test ([`solidcore_ops::tangent::edges_smooth_ordered`]); an edge it leaves
+/// undecided is not smooth, as the tangent chain reads it ([`chain_of`]).
+pub(crate) fn smooth_joins(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
+    Ok(edges_within(body, edges, TANGENT)?.into_iter().map(|s| s == Some(true)).collect())
+}
+
+/// Whether each of `edges` (record edges of `body`) has its faces meeting within `angle`
+/// radians (in `(0, π/2)`) all along it: solidcore's exact test
+/// ([`solidcore_ops::tangent::edges_smooth_ordered`]), `None` for an edge it leaves undecided
+/// or will not decide (a pcurve it reads as leaving its face's net): such an edge is not
+/// taken as smooth, so the blend is tried rather than refused. A cancel or a spent budget
+/// stops the work.
+fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
+    let (ops, order) = &*form;
+    let stops = |e: &solidcore_ops::Error| {
+        matches!(
+            e,
+            solidcore_ops::Error::Reentered
+                | solidcore_ops::Error::Cancelled
+                | solidcore_ops::Error::OutOfFuel { .. }
+                | solidcore_ops::Error::Argument
+        )
+    };
+    let failed = |e| crate::body::ops_failure("deciding which edges are smooth", e);
+    match solidcore_ops::tangent::edges_smooth_ordered(ops, order, edges, angle) {
+        Ok(all) => Ok(all),
+        Err(e) if stops(&e) => Err(failed(e)),
+        Err(_) if edges.len() == 1 => Ok(vec![None]),
+        // One edge the kernel will not decide: ask edge by edge, so the others keep theirs.
+        Err(_) => edges
+            .iter()
+            .map(|&e| match solidcore_ops::tangent::edges_smooth_ordered(ops, order, &[e], angle) {
+                Ok(one) => Ok(one.first().copied().flatten()),
+                Err(e) if stops(&e) => Err(failed(e)),
+                Err(_) => Ok(None),
+            })
+            .collect(),
+    }
+}
+
+/// [`smooth_joins`] of the one edge `e`.
+#[cfg(test)]
 fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
-    crate::tangent_edge::tangent_all_along(&rec.rec, |f| rec.side(f), e, TANGENT)
+    Ok(smooth_joins(&rec.body, &[e])?.first().copied().unwrap_or(false))
 }
 
 /// `seeds` (edges in the record's order, each once), then every other edge that continues one
@@ -2005,10 +2056,8 @@ fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
 pub(crate) fn unfinished_chain(body: &Body, picks: &[Vec3], edges: &[usize], hidden: &[bool]) -> Result<Option<Vec3>> {
     let rec = Faces::of(body)?;
     let at = |i: usize| picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-    for (i, &e) in edges.iter().enumerate() {
-        if smooth_join(&rec, e)? {
-            return Err(KernelError::Invalid(format!("the edge at {} is smooth: its faces meet tangentially, so there is nothing to round", at(i))));
-        }
+    if let Some(i) = smooth_joins(body, edges)?.iter().position(|smooth| *smooth) {
+        return Err(KernelError::Invalid(format!("the edge at {} is smooth: its faces meet tangentially, so there is nothing to round", at(i))));
     }
     let mut seeds: Vec<usize> = Vec::new();
     for &e in edges {
@@ -2023,17 +2072,46 @@ pub(crate) fn unfinished_chain(body: &Body, picks: &[Vec3], edges: &[usize], hid
 /// `radii[i]`: refuses a round too small to change the part. Across a crease whose faces' normals
 /// turn by δ, a round of radius r lies r·(sec(δ/2) − 1) (≈ r·δ²/8) inside the sharp edge at its
 /// middle, the farthest it moves the part; below the edge's tolerance the round is the edge
-/// itself to the model's accuracy (SMLib refuses to build it). δ is the least turn along the edge
-/// ([`crate::tangent_edge::least_angle_along`]); the message names the smallest radius that
-/// rounds it, tolerance / (sec(δ/2) − 1), rounded up to the micrometre.
+/// itself to the model's accuracy (SMLib refuses to build it). That is so all along the edge
+/// exactly when its faces meet within δ_r = 2·arccos(1 / (1 + tolerance / r)) all along it,
+/// solidcore's exact test at that angle ([`edges_within`]); only then is the round refused (an
+/// edge solidcore leaves undecided is not). The message names the faces' turn δ at the edge's
+/// middle (solidcore's outward normals there, [`solidcore_ops::Body::face_normal_at_edge`]) and
+/// the smallest radius that rounds it there, tolerance / (sec(δ/2) − 1), rounded up to the
+/// micrometre: at that radius δ_r is under δ, so the edge is not within it all along and this
+/// check passes it.
 pub(crate) fn rounds_too_small(body: &Body, picks: &[Vec3], edges: &[usize], radii: &[f64]) -> Result<()> {
     let rec = Faces::of(body)?;
+    let mut form = None;
     for (i, (&e, &r)) in edges.iter().zip(radii).enumerate() {
         let Some(edge) = rec.rec.edges.get(e) else { continue };
+        let [ua, ub] = edge.uses.as_slice() else { continue };
+        if ua.face == ub.face {
+            continue;
+        }
         let tolerance = edge.tolerance.max(rec.rec.tolerance);
-        let Some(turn) = crate::tangent_edge::least_angle_along(&rec.rec, |f| rec.side(f), e)? else { continue };
+        // The turn under which a round of radius r stays within the tolerance of its edge.
+        let within = 2.0 * (1.0 / (1.0 + tolerance / r)).acos();
+        if !(within > TANGENT && within < std::f64::consts::FRAC_PI_2) {
+            continue;
+        }
+        // The turn at the edge's middle first, which rules out every edge but a near-smooth one.
+        let form = match &form {
+            Some(form) => form,
+            None => match body.ops_body_result("a round's size", || KernelError::Invalid("a mesh body has no rounds".into())) {
+                Ok(f) => form.insert(f),
+                Err(_) => return Ok(()),
+            },
+        };
+        let (ops, order) = &**form;
+        let normal = |f: u32| ops.face_normal_at_edge(order, e, f as usize).ok().map(|n| n.value);
+        let (Some(na), Some(nb)) = (normal(ua.face), normal(ub.face)) else { continue };
+        let turn = crate::angle_between_deg(na, nb).to_radians();
         let reach = 1.0 / (0.5 * turn).cos() - 1.0;
-        if !(turn > TANGENT && reach.is_finite() && reach > 0.0) || r * reach >= tolerance {
+        if !(turn > TANGENT && turn < within && reach.is_finite() && reach > 0.0) {
+            continue;
+        }
+        if edges_within(body, &[e], within)?.first() != Some(&Some(true)) {
             continue;
         }
         let at = picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
