@@ -590,7 +590,7 @@ fn aws_edge_leg(t: f64) -> f64 {
 }
 
 /// The size notices of each joint in `sides`, once per joint ([`FilletNotice::ThroatUnderMinimum`]
-/// in ISO documents, [`FilletNotice::LegUnderMinimum`] and [`FilletNotice::LegPastEdge`] in AWS
+/// in ISO documents, none for ISO 10042 (aluminium) welds, [`FilletNotice::LegUnderMinimum`] and [`FilletNotice::LegPastEdge`] in AWS
 /// ones), the legs and throat of `size` with the profile `sagitta` at the joint's angle, as the
 /// kernel builds the bead ([`bead::legs_and_throat`]: a concave face's dip counted). Each plate is
 /// read on its own: one under 4 mm keeps the ISO notice back even where the other cannot be read,
@@ -621,6 +621,8 @@ fn size_notices(weld: &FilletWeld, size: Size, sagitta: f64, sides: &[JointSides
                     }
                 }
             }
+            // EN 1993-1-8's 3 mm least throat is a steel rule: aluminium welds get no throat notice.
+            Family::IsoAluminium => {}
             Family::Aws => {
                 let [Some(a), Some(b)] = plates() else { continue };
                 let thicker = a.thickness.max(b.thickness);
@@ -1360,6 +1362,17 @@ mod tests {
         let (thin, edge) = tee_of(3.0, 3.0);
         let got = fillet_weld(&weld(&thin, vec![edge], FilletSize::Throat(2.0), FilletFace::Flat)).unwrap();
         assert!(got.notices.is_empty(), "{:?}", got.notices);
+    }
+
+    /// ISO 10042 (aluminium) welds: EN 1993-1-8's 3 mm least throat is a steel rule, so a 2.5 mm
+    /// throat on parts 10 thick builds with no notice.
+    #[test]
+    fn an_iso_10042_throat_under_3_mm_is_not_told() {
+        let (part, edge) = tee_of(10.0, 10.0);
+        let mut w = weld(&part, vec![edge], FilletSize::Throat(2.5), FilletFace::Flat);
+        w.family = Family::IsoAluminium;
+        let got = fillet_weld(&w).unwrap().notices;
+        assert!(got.is_empty(), "{got:?}");
     }
 
     /// AWS documents, D1.1:2025 Table 7.7 by the thicker part: a web and base 10 thick ask 5 mm
