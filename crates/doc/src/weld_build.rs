@@ -394,27 +394,29 @@ pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, t
         let part = parts.iter().position(|(n, _)| *n == name).ok_or_else(|| WeldBuildRefusal::PartMissing(name.to_owned()))?;
         let index = target.index.ok_or(Picks("the pick the size goes up to has no index"))?;
         let body = parts[part].1;
-        let edges = body.edge_faces_and_points();
-        if target.face.is_some() {
+        if let Some(picked_at) = target.face {
             let face = body.planar_face(index).ok_or(Picks("the face the size goes up to is not flat"))?;
             let face = [face.origin, face.x, face.y].map(|v| [v.x, v.y, v.z]);
             // parallel to the face the weld rises against: the leg lies on the other one
             let off = planes.map(|p| up_to::plane_off_plane(&p, &face));
             let rising = one(off.map(|d| d.is_some()), "the face the size goes up to is not parallel to, and in front of, one of the joint's faces")?;
             let lying = 1 - rising;
-            // and it reaches that face: one of its edges touches it, else the leg ends nowhere
+            // and it reaches that face where it is picked, else the leg ends nowhere: straight down
+            // the face from the pick onto the leg's face, or straight across the leg's face from the
+            // joint's pick onto the face, the point met lying on both (exact, on the faces' trims)
             let (lp, lf) = faces[lying];
-            let touches = edges
-                .iter()
-                .filter(|(on, _)| on.iter().any(|&f| f as usize == index))
-                .flat_map(|(_, pts)| pts)
-                .any(|&q| parts[lp].1.point_lies_on_face(lf, q, TOUCH).ok().flatten().is_some());
-            if !touches {
-                return Err(Picks("the face the size goes up to does not reach the face the leg lies on"));
+            let leg_face = parts[lp].1;
+            let picked_at = body.point_lies_on_face(index, picked_at.into(), TOUCH).ok().flatten().map_or(picked_at, |v| [v.x, v.y, v.z]);
+            let from_target = meets_both(picked_at, up_to::across_to(&face, &planes[lying]), (leg_face, lf), (body, index));
+            let joint_at = if pairs { line[lying].at } else { line.first().and_then(|e| e.at) };
+            let from_joint = joint_at.is_some_and(|q| meets_both(q, up_to::across_to(&planes[lying], &face), (body, index), (leg_face, lf)));
+            if !(from_target || from_joint) {
+                return Err(Picks("the face the size goes up to does not reach the face the leg lies on where it is picked: pick it where it touches"));
             }
             (lying, off[rising])
         } else {
             // an edge pick, or a part and an index alone (an edge, as in `line`)
+            let edges = body.edge_faces_and_points();
             let (on, _) = edges.get(index).ok_or(Picks("the edge the size goes up to is not on its part"))?;
             let holds = faces.map(|(p, f)| p == part && on.iter().any(|&g| g as usize == f));
             let lying = one(holds, "the edge the size goes up to is not an edge of one of the joint's faces")?;
@@ -433,6 +435,14 @@ pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, t
         "z2" if lying == 1 => Ok(leg),
         _ => Err(Picks("the pick lies on the other leg's face")),
     }
+}
+
+/// Whether the line from `from` running `along` meets the face `hit` at a point that also lies on
+/// the face `then`: both exact, on the faces' surfaces and trims. False with no direction.
+fn meets_both(from: [f64; 3], along: Option<[f64; 3]>, hit: (&Body, usize), then: (&Body, usize)) -> bool {
+    along
+        .and_then(|d| hit.0.face_line_hit(hit.1, from.into(), d.into()).ok().flatten())
+        .is_some_and(|p| then.0.point_lies_on_face(then.1, p, TOUCH).ok().flatten().is_some())
 }
 
 /// The groove fill's face: the weld's face, its height `h` (else [`FACE_HEIGHT`]).

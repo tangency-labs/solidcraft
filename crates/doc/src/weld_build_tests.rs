@@ -317,8 +317,9 @@ fn a_fillet_s_size_is_taken_up_to_an_edge_a_face_or_a_vertex() {
 
     // a face reaches the plate (an end block standing on it, its face 6 from the web's) or does
     // not (the same block 92 above it): only the one that reaches gives a leg
-    for (z0, leg) in [(8.0, Some(6.0)), (100.0, None)] {
-        let end = block([10.0, -20.0, z0], [14.0, 20.0, z0 + 10.0]);
+    // a block wider than the plate touches it only along the middle of its edge: still on it
+    for (y, z0, leg) in [(20.0, 8.0, Some(6.0)), (30.0, 8.0, Some(6.0)), (20.0, 100.0, None)] {
+        let end = block([10.0, -y, z0], [14.0, y, z0 + 10.0]);
         let parts = [("web", &web), ("base", &base), ("end", &end)];
         let p = [10.0, 0.0, z0 + 5.0];
         let target = face("end", face_at(&end, [1.0, 0.0, 0.0], p), p);

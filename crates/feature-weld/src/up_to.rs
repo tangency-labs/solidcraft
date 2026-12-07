@@ -85,6 +85,16 @@ pub fn throat_of_legs(leg: f64, rising: &Plane, lying: &Plane) -> Option<f64> {
     (a.is_finite() && a > 0.0).then_some(a)
 }
 
+/// A unit direction within the plane `from` that crosses the plane `to`, square to the line they
+/// meet along: a line through a point of `from` along it stays in `from` and meets `to`. `None` for
+/// parallel planes.
+pub fn across_to(from: &Plane, to: &Plane) -> Option<[f64; 3]> {
+    let (n, m) = (normal(from)?, normal(to)?);
+    let d = cross(n, cross(n, m));
+    let l = length(d);
+    (l > ALONG && l.is_finite()).then(|| d.map(|v| v / l))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +141,13 @@ mod tests {
         assert!(near(throat_of_legs(8.0, &leaning, &TOP), 8.0 * 60f64.to_radians().sin()));
         // parallel faces meet nowhere
         assert_eq!(leg_along(8.0, &TOP, &TOP), None);
+    }
+
+    #[test]
+    fn a_direction_within_one_face_crosses_the_other() {
+        // down the web's face to the plate, and along the plate's top to the web
+        assert_eq!(across_to(&WEB, &TOP), Some([0.0, 0.0, -1.0]));
+        assert_eq!(across_to(&TOP, &WEB), Some([-1.0, 0.0, 0.0]));
+        assert_eq!(across_to(&TOP, &TOP), None);
     }
 }

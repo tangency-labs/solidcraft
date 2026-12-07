@@ -169,6 +169,15 @@ mod tests {
         assert!(matches!(&refused, Err(crate::EngineError::BadParams { .. })), "{refused:?}");
         assert!(refused.is_err_and(|e| e.to_string().contains("not on one of the joint's faces")));
     }
+    /// The published schema takes what the measure takes: a size half typed in the panel conforms.
+    #[test]
+    fn weld_size_up_to_schema_takes_a_half_typed_size() {
+        let schema = serde_json::to_value(input_schema_for::<WeldSizeUpToParams>()).unwrap();
+        let params = json!({"weld":{"weld_type":"fillet","size":{"z":""},"symbol":{"any":1}},"size":"z","target":{"point":[0,0,0]}});
+        assert!(conforms(&schema, &schema, &params), "{schema}");
+        let typo = json!({"weld":{"weld_type":"fillet","typo":true},"size":"z","target":{"point":[0,0,0]}});
+        assert!(!conforms(&schema, &schema, &typo));
+    }
 }
 use super::types::{LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
@@ -422,9 +431,23 @@ pub struct WeldSizeUpToParams {
 }
 /// weld.create's parameters read for a measure: `size` and `symbol` are dropped before they are
 /// checked, so a size half typed in the panel never stops the measure that replaces it.
-#[derive(Debug, JsonSchema)]
-#[schemars(transparent)]
+#[derive(Debug)]
 pub struct WeldToMeasure(pub WeldCreateParams);
+/// weld.create's schema, its `size` and `symbol` taking any value: they are not read.
+impl JsonSchema for WeldToMeasure {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "WeldToMeasure".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = WeldCreateParams::json_schema(generator);
+        if let Some(properties) = schema.as_object_mut().and_then(|o| o.get_mut("properties")).and_then(serde_json::Value::as_object_mut) {
+            for key in ["size", "symbol"] {
+                properties.insert(key.into(), serde_json::json!({"description": "Any value: not read when the size is measured."}));
+            }
+        }
+        schema
+    }
+}
 impl<'de> Deserialize<'de> for WeldToMeasure {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let mut weld = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
