@@ -2230,6 +2230,21 @@ fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opp
     assert_eq!(s.doc.assembly.mirrors.len(), 1);
 }
 
+/// The Mirror window sends a picked face as the plane: a component is mirrored across it as a
+/// Mirror of bodies is, not refused for wanting a normal.
+#[test]
+fn a_component_is_mirrored_across_a_picked_face() {
+    let (mut s, plate, _) = mirror_parts();
+    // The plate spans 30..70 in x; mirrored across its own end face it spans 70..110.
+    let r = run(&mut s, "solid.mirror", json!({"components": ["Plate"], "plane": {"face": [70, 20, 2.5]}, "as": "instance"}));
+    let copy = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let (bbox, _) = placed(&mut s, copy);
+    near(&bbox["min"][0], 70.0);
+    near(&bbox["max"][0], 110.0);
+    let (source_box, _) = placed(&mut s, plate);
+    near(&source_box["max"][0], 70.0);
+}
+
 #[test]
 fn mirrored_occurrences_survive_saving_and_hostile_mirrors_are_ignored() {
     let (mut s, plate, _) = mirror_parts();

@@ -1307,14 +1307,14 @@ fn flange_faces(after: &ModelState, sources: &[[solidcraft_engine::doc::SheetEdg
         .collect()
 }
 
-/// Whether a pattern places components again: its copies are placements, which only the placed
-/// world shows (#22942).
+/// Whether a pattern or a mirror places components again: its copies are placements, which only
+/// the placed world shows (#22942, #8400).
 fn places_components(command: &str, params: &Value) -> bool {
     let (command, params) = match command {
         "timeline.redefine" => (params.get("command").and_then(Value::as_str).unwrap_or_default(), params.get("params").unwrap_or(&Value::Null)),
         _ => (command, params),
     };
-    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path")
+    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path" | "solid.mirror")
         && ["components", "occurrences"].iter().any(|key| params.get(*key).and_then(Value::as_array).is_some_and(|list| !list.is_empty()))
 }
 

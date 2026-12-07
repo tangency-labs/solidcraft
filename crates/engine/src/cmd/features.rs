@@ -5183,7 +5183,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
 }
 
 /// Read the same plane in Mirror execution and its read-only body-contact preview.
-fn mirror_plane(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::PlaneRef> {
+pub(crate) fn mirror_plane(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::PlaneRef> {
     match p.get("plane").filter(|value| value.get("face").is_some()) {
         Some(face) => super::sketch::face::capture(s, face, cmd),
         None => plane_param(s, p.get("plane"), cmd),
