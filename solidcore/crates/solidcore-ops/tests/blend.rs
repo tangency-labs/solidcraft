@@ -3362,8 +3362,9 @@ fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
 /// point, as before, and the body is left as it was. Before, the round's trace along the rim
 /// stopped advancing after a few hundred points and added some 58,000 more within a
 /// box a few micrometres across until it ran out of points, about a minute's work; now it
-/// stops once 200 points in a row walk ten times as far as they get (they walk 119 times as
-/// far by then). The work is counted in the cancel token's polls, the same on every machine:
+/// stops once 200 points in a row walk ten times as far as they get within a thousandth of
+/// what the trace has reached (they walk 119 times as far by then, within 6.1 micrometres
+/// after 928 mm). The work is counted in the cancel token's polls, the same on every machine:
 /// the refusal now comes after 355,837 of them, and before it came after 5,478,085, so a
 /// token cancelled after 500,000 polls lets the refusal through now and stopped the call
 /// before.

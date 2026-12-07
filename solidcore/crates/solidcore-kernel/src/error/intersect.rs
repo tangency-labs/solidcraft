@@ -411,8 +411,9 @@ pub enum IntersectFailure {
         count: usize,
     },
     /// The trace's last `points` points walk at least ten times as far as the farthest of them
-    /// gets from where they began: they go back and forth and the trace no longer advances
-    /// along the curve, so it stops as [`IntersectFailure::TraceTooLong`] would, only sooner.
+    /// gets from where they began, and that within a thousandth of the trace's own reach: they
+    /// go back and forth and the trace no longer advances along the curve, so it stops as
+    /// [`IntersectFailure::TraceTooLong`] would, only sooner.
     /// Not upstream (#26784). [`ErrorKind::Unsupported`].
     TraceStalled {
         /// The number of points in the window that went back and forth.
