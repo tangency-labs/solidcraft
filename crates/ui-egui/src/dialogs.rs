@@ -12159,8 +12159,18 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::ImageRelief { face, .. } => {
+        FeatureKind::ImageRelief { face, facing, .. } => {
             let mut d = start("mesh.image_relief")?;
+            // On a mesh body that has changed since, the centre is where the relief finds it now.
+            let face = facing
+                .and_then(|way| {
+                    use solidcraft_engine::doc::image_relief::{Mapping, image_frame};
+                    let st = s.model.state();
+                    let on = &st.body(f.kind.face_body()?)?.body;
+                    let found = || Ok(image_frame(on, 0, face.0, 0.0, Mapping::Wrap, 0.0, Some(way.0)).ok());
+                    solidcraft_engine::kernel::guard("image relief centre", found).ok().flatten().filter(|_| on.is_mesh())
+                })
+                .map_or(*face, |found| found.centre.into());
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.get_mut(0) {
                 // On its own body only: a relief stacked on another's mesh body has its centre

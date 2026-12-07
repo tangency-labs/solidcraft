@@ -5399,6 +5399,7 @@ mod tests {
         let kind = FeatureKind::ImageRelief {
             body: "B".into(),
             face: Default::default(),
+            facing: None,
             image,
             width: "10".into(),
             angle: "0".into(),

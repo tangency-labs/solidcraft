@@ -658,6 +658,34 @@ fn a_graded_size_function_is_seeded_at_the_side_it_asks() {
     assert_closed(&w, "block with a graded size function");
 }
 
+/// A size function that asks for more points than a face without one may have: 0.2 mm sides over
+/// the top of a 100 x 100 x 1 mm plate, whose even triangles would be 100 x 100 / (0.2 x 0.2 x sqrt(3) / 4),
+/// about 577,000, on half as many points. No limit is named, and no side is longer than the 1.5
+/// times the side asked at which refinement splits it. Stopped at `MAX_MESH_REFINE` points, the
+/// top was left with sides several times that.
+#[test]
+fn a_size_function_gets_the_points_it_asks_for_past_the_plain_limit() {
+    let b = record(&make_box([0.0; 3], [100.0, 100.0, 1.0]).expect("plate"));
+    let size = (2.0 * det::powi(100f64, 2) + 1.0).sqrt();
+    let spec = MeshSpec { chord: 0.01, size: None, min_angle: 25.0 };
+    let fine = |p: P| if p.z > 0.999 { 0.2 } else { f64::NAN };
+    let (plan, stats) = meshed(&b, &spec, size, Some(&fine));
+    let short = [crate::ShapeLimit::Points, crate::ShapeLimit::Seeds];
+    assert!(stats.unshaped.iter().all(|u| !short.iter().any(|l| u.limits.contains(l))), "{:?}", stats.unshaped);
+    let m = plan.evaluate().0;
+    let mut tops = 0usize;
+    for t in &m.triangles {
+        let c = corners(&m, t);
+        if c.iter().any(|p| p.z < 1.0 - 1e-9) {
+            continue;
+        }
+        tops += 1;
+        let longest = (0..3).map(|k| length(sub(c[k], c[(k + 1) % 3]))).fold(0.0, f64::max);
+        assert!(longest <= 1.5 * 0.2 + 1e-9, "a side of {longest} at {:?}", c[0]);
+    }
+    assert!(tops > 2 * super::MAX_MESH_REFINE, "{tops} triangles");
+}
+
 /// Faces are planned on as many threads as there are: one thread and eight give the same plan
 /// bit for bit (a plate with four holes, enough curved faces for the pool).
 #[cfg(not(target_arch = "wasm32"))]

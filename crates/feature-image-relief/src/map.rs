@@ -53,11 +53,39 @@ pub(crate) struct FaceMap<'a> {
     pub(crate) accept: f64,
     /// On a plane, the map as an affine one, worked out once ([`Affine`]).
     affine: Option<Affine>,
+    /// Where the surface is known not to be.
+    clear: Clear,
     /// The flat is the kernel's chart of a cylinder, which lays a turn round it straight.
     cylinder_chart: bool,
     /// The image's centre on the face, and the face's outward normal there.
     centre: Vec3,
     normal: Vec3,
+}
+
+/// The most spheres [`Clear`] keeps.
+const MOST_CLEAR: usize = 1024;
+
+/// Spheres the face's surface does not enter: round a point found off it, as wide as it is far
+/// from it. The mesher asks the size at points of the body's other faces too, and on a turned
+/// spline each of those is looked for from every start of the kernel's search before it is known to
+/// be off the surface; a point well inside a sphere already found is off it at once.
+#[derive(Default)]
+struct Clear(std::sync::RwLock<Vec<(Vec3, f64)>>);
+
+impl Clear {
+    /// Whether `p` is in a sphere found before, farther than `reach` from the surface.
+    fn holds(&self, p: Vec3, reach: f64) -> bool {
+        self.0.read().is_ok_and(|found| found.iter().any(|(c, r)| *r > reach && dot(p - *c, p - *c) < (r - reach) * (r - reach)))
+    }
+
+    /// Keeps the sphere round `p`, `far` from the surface.
+    fn add(&self, p: Vec3, far: f64) {
+        if let Ok(mut found) = self.0.write()
+            && found.len() < MOST_CLEAR
+        {
+            found.push((p, far));
+        }
+    }
 }
 
 /// A plane's map into the image, which is affine (a chart that keeps lengths, or a projection
@@ -196,6 +224,7 @@ impl<'a> FaceMap<'a> {
             ey: [-s * sn, c],
             accept,
             affine: None,
+            clear: Clear::default(),
             cylinder_chart: false,
             centre: p0,
             normal,
@@ -324,7 +353,16 @@ impl<'a> FaceMap<'a> {
     /// any face; on a plane, what [`Affine`] gives in a few products.
     pub(crate) fn image_xy_on_surface(&self, p: Vec3, reach: f64) -> Option<[f64; 2]> {
         let reach = reach.max(self.accept);
-        let uv = probe::surface_project(&self.eval, [p.x, p.y, p.z], reach)?;
+        if self.clear.holds(p, reach) {
+            return None;
+        }
+        let Some(uv) = probe::surface_project(&self.eval, [p.x, p.y, p.z], reach) else {
+            let nearest = probe::surface_project(&self.eval, [p.x, p.y, p.z], f64::INFINITY);
+            if let Some((q, _, _)) = nearest.and_then(|uv| probe::surface_derivs(&self.eval, uv[0], uv[1])) {
+                self.clear.add(p, dot(p - v3(q), p - v3(q)).sqrt());
+            }
+            return None;
+        };
         // The projection finds the nearest point of the surface however far off `p` is (the
         // bottom of a plate under an image on its top): only a point on the surface is the face's.
         let (q, _, _) = probe::surface_derivs(&self.eval, uv[0], uv[1])?;

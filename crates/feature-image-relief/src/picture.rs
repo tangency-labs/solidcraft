@@ -171,6 +171,11 @@ impl Level {
         if dark > ROUNDED { dark } else { 0.0 }
     }
 
+    /// Whether no relief moves the point: the image neither covers it nor is light there.
+    pub(crate) fn nothing(self) -> bool {
+        self.light == 0.0 && self.covered == 0.0
+    }
+
     /// How much of the point the image covers, in [0, 1].
     pub(crate) fn covered(self) -> f64 {
         self.covered

@@ -191,6 +191,14 @@ pub(super) fn moved<T: serde::Serialize + serde::de::DeserializeOwned>(item: &mu
     Ok(())
 }
 
+/// [`moved`] for a feature, which keeps the binary data its JSON leaves out.
+pub(super) fn moved_feature(f: &mut solidcraft_doc::Feature, rename: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+    let before = f.clone();
+    moved(f, rename)?;
+    f.keep_binary_data(&before);
+    Ok(())
+}
+
 fn value_mentions_import(v: &Value, fid_prefix: &str, body_prefix: &str, body_name: &str) -> bool {
     match v {
         Value::String(text) => text == body_name || text.contains(fid_prefix) || text.contains(body_prefix),
@@ -477,7 +485,7 @@ fn trial(
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
     let later: BTreeSet<u64> = doc.features.iter().skip(at.saturating_add(1)).map(|f| f.id).collect();
     for f in doc.features.iter_mut().filter(|f| later.contains(&f.id) && !gone.contains(&f.id)) {
-        moved(f, &rename)?;
+        moved_feature(f, &rename)?;
     }
     for joint in &mut doc.assembly.joints {
         moved(joint, &rename)?;

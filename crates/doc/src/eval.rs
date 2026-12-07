@@ -27445,6 +27445,7 @@ fn eval_feature_kind(
         FeatureKind::ImageRelief {
             body,
             face,
+            facing,
             image,
             width,
             angle,
@@ -27502,6 +27503,7 @@ fn eval_feature_kind(
             let relief = solidcraft_feature_image_relief::Relief {
                 face: index,
                 anchor: face.0,
+                facing: facing.map(|d| d.0).filter(|_| source.body.is_mesh()),
                 width,
                 angle,
                 height,

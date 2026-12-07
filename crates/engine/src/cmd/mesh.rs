@@ -559,17 +559,6 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
         return Err(bad(cmd, format!("activate component '{name}' first")));
     }
-    // On a mesh body the image's centre is the point of its triangles nearest the one given, and
-    // is kept as that, so an edit finds the body under it again.
-    let face = if source.body.is_mesh() {
-        let mapping = solidcraft_doc::image_relief::Mapping::Wrap;
-        crate::kernel::guard("image relief centre", || Ok(solidcraft_doc::image_relief::image_frame(&source.body, 0, face, 0.0, mapping, 0.0).ok()))
-            .ok()
-            .flatten()
-            .map_or(face, |f| f.centre)
-    } else {
-        face
-    };
     let image = relief_image(s, p, cmd)?;
     let length = |key: &str, default: &str| -> Result<solidcraft_doc::expr::Expr> {
         let e = expr(p, key).unwrap_or_else(|| default.into());
@@ -579,6 +568,21 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     let (width, height, resolution) = (length("width", "30 mm")?, length("height", "1 mm")?, length("resolution", "0.4 mm")?);
     let angle = expr(p, "angle").unwrap_or_else(|| "0 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+    // On a mesh body the image's centre is the point of its triangles nearest the one given, and
+    // is kept as that, with the way the image faces there: a later change of the body finds it
+    // again by them.
+    let (face, facing) = if source.body.is_mesh() {
+        let mapping = solidcraft_doc::image_relief::Mapping::Wrap;
+        let wide = s.doc.eval(&width, Kind::Length).unwrap_or(0.0);
+        crate::kernel::guard("image relief centre", || {
+            Ok(solidcraft_doc::image_relief::image_frame(&source.body, 0, face, 0.0, mapping, wide, None).ok())
+        })
+        .ok()
+        .flatten()
+        .map_or((face, None), |f| (f.centre, Some(solidcraft_doc::Dir(f.normal))))
+    } else {
+        (face, None)
+    };
     // What reads the image otherwise or moves all of it, left out where it changes nothing.
     let optional = |key: &str, kind: Kind, nothing: f64| -> Result<Option<solidcraft_doc::expr::Expr>> {
         let Some(e) = expr(p, key) else { return Ok(None) };
@@ -602,6 +606,7 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = FeatureKind::ImageRelief {
         body: body.clone().into(),
         face: FacePick(face),
+        facing,
         image,
         width,
         angle,
@@ -624,9 +629,14 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     s.active_occurrence_path = active_occurrence_path;
     // The relief stands where the body is, and an engraved one inside it: hidden, the body no
     // longer covers it. A mesh body takes the relief itself, and stays shown.
-    if hide_body && !on_mesh && result.is_ok() && !s.visibility.hidden_bodies.contains(&body) {
-        s.visibility.hidden_bodies.push(body);
-        s.refresh_display();
+    // Each placement of the body's component has both, so it is hidden in each.
+    if hide_body && !on_mesh && result.is_ok() {
+        let shown: Vec<String> = s.body_frames().iter().filter(|(_, own, _)| *own == body).map(|(world, ..)| world.clone()).collect();
+        let shown: Vec<String> = shown.into_iter().filter(|b| !s.visibility.hidden_bodies.contains(b)).collect();
+        if !shown.is_empty() {
+            s.visibility.hidden_bodies.extend(shown);
+            s.refresh_display();
+        }
     }
     result.map(|out| picked.warn(out))
 }

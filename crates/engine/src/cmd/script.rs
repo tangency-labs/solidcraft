@@ -176,6 +176,15 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<Feature> {
     let mut d = Document::from_json(&design.to_string()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     let mut f = d.features.pop().ok_or_else(|| bad(cmd, "invalid feature"))?;
     f.param_names = inputs;
+    // A design holding a relief without its image could not be saved.
+    if let FeatureKind::ImageRelief { image, .. } = &f.kind
+        && (image.data.is_empty() || !image.known_format() || !image.holds(image.data.as_bytes()))
+    {
+        return Err(bad(
+            cmd,
+            "an image relief's record does not hold its image; make it with mesh.image_relief, which takes the image file as `path`",
+        ));
+    }
     Ok(f)
 }
 
@@ -256,6 +265,10 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         || doc.features.iter().any(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. }))
     {
         return Err(not_supported("bodies moved between components"));
+    }
+    // A script is text, and the image is binary: without it the relief could not be built.
+    if let Some(f) = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::ImageRelief { .. })) {
+        return Err(not_supported(&format!("an image relief, whose image a script does not hold (`{}`)", f.name)));
     }
     let mut omitted = Vec::new();
     for (empty, what) in [

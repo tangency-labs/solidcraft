@@ -155,22 +155,71 @@ fn patch(triangles: &[[u32; 3]], sides: &HashMap<(u32, u32), Vec<usize>>, start:
     inside
 }
 
-/// The frame of an image `width` wide centred at the point of the mesh nearest `anchor`, turned by
-/// `angle`: the way it faces is the way most of the surface within half its width of the centre
-/// faces (of the triangles facing within a right angle of the one there, each by its area within
-/// it), so an earlier relief's walls under it do not tip it.
-pub(crate) fn mesh_frame(positions: &[Vec3], triangles: &[[u32; 3]], anchor: Vec3, angle: f64, width: f64) -> Result<MeshFrame, ReliefError> {
+/// A triangle off the line the image's centre is looked for along ([`centre_on`]) takes it only
+/// when it faces within 60° of the way the image did (cosine): never a box's side for its top.
+const STILL_FACING: f64 = 0.5;
+
+/// The point of the mesh an image is centred at, and its triangle. With no `facing`, the point
+/// nearest `anchor`. With one, the point nearest `anchor` on the line through it along `facing`
+/// where the mesh faces that way: a body grown taller or lower under the image keeps it in its
+/// place on the same side, however near another side has come to `anchor`. Where the line meets no
+/// such triangle (the body no longer reaches there), the nearest point of those that still face
+/// about that way.
+fn centre_on(positions: &[Vec3], triangles: &[[u32; 3]], anchor: Vec3, facing: Option<Vec3>) -> Option<(usize, Vec3)> {
+    let Some(way) = facing.and_then(unit) else {
+        return nearest(positions, triangles, anchor, |_| true);
+    };
+    let mut best: Option<(f64, usize, Vec3)> = None;
+    for (i, t) in triangles.iter().enumerate() {
+        let Some((a, b, c)) = corners(positions, t) else { continue };
+        let n = cross(b - a, c - a);
+        let lean = dot(n, way);
+        if !(lean > FACING * dot(n, n).sqrt()) {
+            continue;
+        }
+        // Which side of each of the triangle's sides the line passes, as a share of the triangle:
+        // on a shared side both its triangles take it.
+        let within = |p: Vec3, q: Vec3| dot(cross(q - p, anchor - p), way) >= -1e-9 * lean;
+        if !(within(a, b) && within(b, c) && within(c, a)) {
+            continue;
+        }
+        let along = dot(a - anchor, n) / lean;
+        if along.is_finite() && best.is_none_or(|(d, _, _)| along.abs() < d) {
+            best = Some((along.abs(), i, anchor + way * along));
+        }
+    }
+    best.map(|(_, i, p)| (i, p)).or_else(|| nearest(positions, triangles, anchor, |n| dot(n, way) > STILL_FACING))
+}
+
+/// The point nearest `anchor` of the triangles whose unit normal `takes` takes, and its triangle.
+fn nearest(positions: &[Vec3], triangles: &[[u32; 3]], anchor: Vec3, takes: impl Fn(Vec3) -> bool) -> Option<(usize, Vec3)> {
     let mut best: Option<(f64, usize, Vec3)> = None;
     for (i, t) in triangles.iter().enumerate() {
         let Some((a, b, c)) = corners(positions, t) else { continue };
         let q = nearest_on(anchor, a, b, c);
         let d = dot(q - anchor, q - anchor);
-        if d.is_finite() && best.is_none_or(|(bd, _, _)| d < bd) {
+        if d.is_finite() && best.is_none_or(|(bd, _, _)| d < bd) && unit(cross(b - a, c - a)).is_none_or(&takes) {
             best = Some((d, i, q));
         }
     }
-    let Some((_, start, centre)) = best else {
-        return Err(ReliefError::Input("the mesh body has no triangles to raise an image from".into()));
+    best.map(|(_, i, q)| (i, q))
+}
+
+/// The frame of an image `width` wide centred at the point of the mesh [`centre_on`] finds for
+/// `anchor` and `facing`, turned by
+/// `angle`: the way it faces is the way most of the surface within half its width of the centre
+/// faces (of the triangles facing within a right angle of the one there, each by its area within
+/// it), so an earlier relief's walls under it do not tip it.
+pub(crate) fn mesh_frame(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    anchor: Vec3,
+    angle: f64,
+    width: f64,
+    facing: Option<Vec3>,
+) -> Result<MeshFrame, ReliefError> {
+    let Some((start, centre)) = centre_on(positions, triangles, anchor, facing) else {
+        return Err(ReliefError::Input("no part of the mesh body faces the way the image did; pick its place again".into()));
     };
     let normal_of = |t: usize| -> Option<Vec3> {
         let (a, b, c) = corners(positions, triangles.get(t)?)?;
@@ -212,7 +261,7 @@ pub(crate) fn lay_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, finer: f
     let Some((positions, triangles)) = body.triangle_mesh() else {
         return Err(ReliefError::Input("the body has no triangles".into()));
     };
-    let frame = mesh_frame(positions, triangles, r.anchor, r.angle, r.width)?;
+    let frame = mesh_frame(positions, triangles, r.anchor, r.angle, r.width, r.facing)?;
     let (n0, x) = (frame.normal, frame.x);
     let y = cross(n0, x);
     let xy = |p: Vec3| [dot(p - frame.centre, x), dot(p - frame.centre, y)];
@@ -303,7 +352,7 @@ pub(crate) fn lay_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, finer: f
                 let (Some(&p), Some(&q)) = (positions.get(a as usize), positions.get(b as usize)) else { continue };
                 let n = (normals.get(a as usize).copied().and_then(unit), normals.get(b as usize).copied().and_then(unit));
                 let Ok(i) = u32::try_from(positions.len()) else {
-                    return Err(ReliefError::TooManyTriangles { count: triangles.len(), cap: r.max_triangles });
+                    return Err(ReliefError::TooFine);
                 };
                 positions.push((p + q) * 0.5);
                 normals.push(match n {

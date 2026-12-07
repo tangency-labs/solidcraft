@@ -418,6 +418,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "type": "image_relief",
                 "body": "B",
                 "face": [0.0, 0.0, 0.0],
+                "facing": [0.0, 0.0, 1.0],
                 "image": {"format": "png", "pixels": [1, 1], "hash": "0"},
                 "width": "image_relief.width",
                 "angle": "image_relief.angle",

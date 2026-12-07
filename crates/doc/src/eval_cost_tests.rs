@@ -12275,6 +12275,7 @@ fn an_image_relief_edited_without_moving_its_image_is_laid_once() {
     let r = Relief {
         face: 0,
         anchor: Vec3::new(5.0, 5.0, 10.0),
+        facing: None,
         width: 8.0,
         angle: 0.0,
         height: 1.5,

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use solidcore::eval::uv::Starts;
 use solidcore::eval::{EvalSurface, SurfaceEval};
 use solidcore::geom::tol::{brep_zone_tol_3d, size_estimate_to_zone_tol_3d, SmallTopoType};
 use solidcore::geom::vector3d::Point3;
@@ -192,9 +193,10 @@ pub struct SplineNet {
     pub ctrl: Vec<[f64; 4]>,
 }
 
-/// A record surface evaluated by its parameters, exactly ([`SurfaceEvaluator::new`]).
+/// A record surface evaluated by its parameters, exactly ([`SurfaceEvaluator::new`]), with the grid
+/// a spline's or revolution's points are searched from ([`SurfaceEvaluator::project`]), made once.
 #[derive(Clone, Debug)]
-pub struct SurfaceEvaluator(SurfaceEval);
+pub struct SurfaceEvaluator(SurfaceEval, Starts);
 
 impl SurfaceEvaluator {
     /// The evaluator of `surface`; `None` for one the kernel cannot read or evaluate (a blend's
@@ -202,7 +204,9 @@ impl SurfaceEvaluator {
     #[must_use]
     pub fn new(surface: &Surface) -> Option<Self> {
         let s = solidcore_convert::surface(surface).ok()?;
-        SurfaceEval::new(&s).ok().map(Self)
+        SurfaceEval::new(&s)
+            .ok()
+            .map(|s| Self(s, Starts::default()))
     }
 
     /// The point and its first derivatives along u and v at `(u, v)`.
@@ -215,7 +219,7 @@ impl SurfaceEvaluator {
     /// The parameters of the point of the surface nearest `p`, accepted within `accept` (mm).
     #[must_use]
     pub fn project(&self, p: [f64; 3], accept: f64) -> Option<[f64; 2]> {
-        self.0.project(p3(p), None, accept)
+        self.0.project_with(&self.1, p3(p), None, accept)
     }
 
     /// The control net when the surface evaluates as a B-spline, else `None`.

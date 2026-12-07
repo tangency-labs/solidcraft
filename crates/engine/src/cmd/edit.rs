@@ -1756,6 +1756,7 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("body_index", "the selected STEP body (choose it when importing)"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
+        FeatureKind::ImageRelief { .. } => &[("image", "the image (give another as `path` with timeline.redefine)")],
         _ => &[],
     }
 }
@@ -1873,6 +1874,11 @@ fn keeps_source(old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
         (FeatureKind::Import { body_index: before, .. }, FeatureKind::Import { body_index: after, .. }) if before != after => {
             Err(bad(cmd, "An Import keeps its `body_index`. Import the STEP file again to choose another body"))
         }
+        (FeatureKind::ImageRelief { image: before, .. }, FeatureKind::ImageRelief { image: after, .. })
+            if before != after && cmd == "timeline.edit" =>
+        {
+            Err(bad(cmd, "timeline.edit keeps an Image Relief's image. Give another as `path` with timeline.redefine"))
+        }
         _ => Ok(()),
     }
 }
@@ -1941,6 +1947,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
+    nf.keep_binary_data(&f);
+    // An image relief centred elsewhere on a mesh body no longer faces as it did where it was.
+    if let (FeatureKind::ImageRelief { face: old, .. }, FeatureKind::ImageRelief { face, facing, .. }) = (&f.kind, &mut nf.kind)
+        && old != face
+        && set.get("facing").is_none()
+    {
+        *facing = None;
+    }
     if set.get("body_names").is_some() {
         nf.requested_body_names = nf.body_names.clone();
         while nf.requested_body_names.last().is_some_and(String::is_empty) {

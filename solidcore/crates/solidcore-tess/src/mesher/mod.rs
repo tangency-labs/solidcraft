@@ -126,6 +126,11 @@ const MAX_REFINE: usize = 20_000;
 /// beyond its seeds ([`Purpose::Mesh`]; as many as its lattice may have): past it the face is
 /// named in [`PlanStats::unshaped`] ([`crate::ShapeLimit::Points`]).
 const MAX_MESH_REFINE: usize = 200_000;
+/// [`MAX_MESH_REFINE`], and most points of each of its lattices ([`graded_lattices`]), for a face
+/// with a size function: it asks for fine triangles where they are needed, so the points are those
+/// the caller wants, and stopped at the plain limit the face came out several times coarser than
+/// asked. About 3.2 million triangles.
+const MAX_SIZED_REFINE: usize = 1_600_000;
 
 /// What a plan is for: the display's planner ([`plan`]), which takes the cheapest layout that
 /// suits each face, or the mesh path ([`crate::mesh()`]), which sends every face to constrained
@@ -2969,7 +2974,7 @@ fn mesh_seeds(
     fixed: &[Vec3],
     size_at: Option<size::SizeAt<'_>>,
 ) -> (Vec<[f64; 2]>, bool) {
-    let (lattice, whole) = cdt::lattice_scanned(bbox, [h / fast[0], h / fast[1]], polys, fast);
+    let (lattice, whole) = cdt::lattice_scanned(bbox, [h / fast[0], h / fast[1]], polys, fast, cdt::MAX_SEEDS);
     if !(h.is_finite() && h > 0.0) {
         return (lattice, whole);
     }
@@ -3039,7 +3044,7 @@ const MOST_SIZE_PROBES: f64 = 4096.0;
 /// finest first: the face is looked at on a lattice of side `h /` [`SIZE_PROBES`] or coarser
 /// ([`MOST_SIZE_PROBES`]), and at its boundary nodes, and for each side from the least asked, doubled while it is less than `h`,
 /// a lattice of that side is laid over the part of the face (a box in (u, v)) that asks for no
-/// more than twice it. A lattice of more than [`cdt::lattice_scanned`] takes is left out: the next coarser one
+/// more than twice it. A lattice of more than [`MAX_SIZED_REFINE`] points is left out: the next coarser one
 /// and refinement fill its part. With the least side asked round each looked-at point.
 fn graded_lattices(
     s: &EvalSurface,
@@ -3088,7 +3093,7 @@ fn graded_lattices(
         });
         // A side asked only at the boundary nodes: the whole face.
         let part = part.unwrap_or(bbox);
-        let (lattice, whole) = cdt::lattice_scanned(part, [side / fast[0], side / fast[1]], polys, fast);
+        let (lattice, whole) = cdt::lattice_scanned(part, [side / fast[0], side / fast[1]], polys, fast, MAX_SIZED_REFINE);
         if whole {
             lattices.push((side, lattice));
         }
@@ -3369,7 +3374,8 @@ fn plan_face(
             turn: rules.turn,
             scale: fast,
         };
-        let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, MAX_MESH_REFINE)
+        let most = if shape.size_at.is_some() { MAX_SIZED_REFINE } else { MAX_MESH_REFINE };
+        let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, most)
             .ok_or_else(|| fail("boundary crosses itself"))?;
         let mut limits: Vec<crate::ShapeLimit> = Vec::new();
         if !whole {
@@ -3440,7 +3446,7 @@ fn plan_face(
             tol,
             h,
             size_at: shape.size_at,
-            budget: MAX_MESH_REFINE.saturating_sub(meshed.extra.len()),
+            budget: most.saturating_sub(meshed.extra.len()),
             whole: whole_sides,
             project: &project,
         };

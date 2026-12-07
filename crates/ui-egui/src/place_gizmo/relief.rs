@@ -75,7 +75,7 @@ fn frame(app: &SolveApp, d: &Dialog) -> Option<ImageFrame> {
         }
         let mapping = if *project { Mapping::Project } else { Mapping::Wrap };
         let made =
-            solidcraft_engine::kernel::guard("image relief frame", || Ok(image_frame(&model.body, *index, *point, angle, mapping, width).ok()))
+            solidcraft_engine::kernel::guard("image relief frame", || Ok(image_frame(&model.body, *index, *point, angle, mapping, width, None).ok()))
                 .ok()
                 .flatten();
         *kept = Some((key, made));

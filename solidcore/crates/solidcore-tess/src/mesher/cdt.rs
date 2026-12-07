@@ -1544,19 +1544,20 @@ pub(crate) fn lattice(
     polys: &[&[[f64; 2]]],
     scale: [f64; 2],
 ) -> Vec<[f64; 2]> {
-    lattice_scanned(bbox, step, polys, scale).0
+    lattice_scanned(bbox, step, polys, scale, MAX_SEEDS).0
 }
 
-/// [`lattice`], and whether it was looked through: `false` (and no seeds) when it is more than
-/// [`MAX_SEEDS`] points, or its box or step is not finite.
+/// [`lattice`] of at most `most` points, and whether it was looked through: `false` (and no seeds)
+/// when it is more, or its box or step is not finite.
 pub(crate) fn lattice_scanned(
     bbox: [(f64, f64); 2],
     step: [f64; 2],
     polys: &[&[[f64; 2]]],
     scale: [f64; 2],
+    most: usize,
 ) -> (Vec<[f64; 2]>, bool) {
     let mut out = Vec::new();
-    let whole = scan(bbox, step, polys, scale, &mut |q| {
+    let whole = scan(bbox, step, polys, scale, most, &mut |q| {
         out.push(q);
         true
     });
@@ -1574,7 +1575,7 @@ pub(crate) fn has_room(
     scale: [f64; 2],
 ) -> bool {
     let mut found = false;
-    let scanned = scan(bbox, step, polys, scale, &mut |_| {
+    let scanned = scan(bbox, step, polys, scale, MAX_SEEDS, &mut |_| {
         found = true;
         false
     });
@@ -1582,12 +1583,13 @@ pub(crate) fn has_room(
 }
 
 /// Visit the points of [`lattice`] in turn until `visit` returns `false`. Returns whether the
-/// lattice was looked through (it is not when it is too large or ill-formed).
+/// lattice was looked through (it is not when it is more than `most` points or ill-formed).
 fn scan(
     bbox: [(f64, f64); 2],
     step: [f64; 2],
     polys: &[&[[f64; 2]]],
     scale: [f64; 2],
+    most: usize,
     visit: &mut dyn FnMut([f64; 2]) -> bool,
 ) -> bool {
     if !step.iter().all(|s| s.is_finite() && *s > 0.0)
@@ -1602,7 +1604,7 @@ fn scan(
         ((bbox[1].1 - bbox[1].0) / row).ceil(),
         ((bbox[0].1 - bbox[0].0) / step[0]).ceil(),
     );
-    if !(rows * cols <= MAX_SEEDS as f64) {
+    if !(rows * cols <= most as f64) {
         return false;
     }
     let near = Clearance::new(polys, scale, CLEARANCE * step[0] * scale[0]);
@@ -1638,7 +1640,7 @@ fn scan(
 }
 
 /// Most lattice seeds of one face.
-const MAX_SEEDS: usize = 200_000;
+pub(crate) const MAX_SEEDS: usize = 200_000;
 
 /// Boundary segments bucketed on a square grid (cell = the clearance), for "is this point
 /// within the clearance of the boundary" in constant time per point.

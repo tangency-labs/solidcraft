@@ -55,6 +55,7 @@ fn top_relief() -> Relief {
     Relief {
         face: 0,
         anchor: v(10.0, 10.0, 10.0),
+        facing: None,
         width: 30.0,
         angle: 0.0,
         height: 1.0,
@@ -148,6 +149,7 @@ fn a_wrapped_image_keeps_its_width_round_a_cylinder_and_a_projected_one_does_not
     let r = Relief {
         face,
         anchor,
+        facing: None,
         width: 16.0,
         angle: 0.0,
         height: 0.5,
@@ -194,6 +196,7 @@ fn a_relief_taller_than_a_bore_is_refused_with_the_height_that_fits() {
     let r = Relief {
         face,
         anchor,
+        facing: None,
         width: 10.0,
         angle: 0.0,
         height: 5.0,
@@ -312,6 +315,7 @@ fn a_wrapped_image_on_a_sphere_stands_round_its_centre() {
     let r = Relief {
         face: face_at(&body, anchor),
         anchor,
+        facing: None,
         width: 16.0,
         angle: 0.3,
         height: 0.5,
@@ -588,8 +592,8 @@ fn the_image_frame_turns_with_the_angle_seen_from_outside() {
     for (body, at, out) in [(&block, v(10.0, 10.0, 10.0), v(0.0, 0.0, 1.0)), (&wall, v(-10.0, 0.0, 10.0), v(-1.0, 0.0, 0.0))] {
         let face = face_at(body, at);
         for mapping in [Mapping::Wrap, Mapping::Project] {
-            let f0 = image_frame(body, face, at, 0.0, mapping, 10.0).unwrap();
-            let f90 = image_frame(body, face, at, std::f64::consts::FRAC_PI_2, mapping, 10.0).unwrap();
+            let f0 = image_frame(body, face, at, 0.0, mapping, 10.0, None).unwrap();
+            let f90 = image_frame(body, face, at, std::f64::consts::FRAC_PI_2, mapping, 10.0, None).unwrap();
             assert!(len3(f0.normal - out) < 1e-9 && len3(f0.centre - at) < 1e-9, "{f0:?}");
             assert!(map_dot(f0.x, f0.normal).abs() < 1e-6 && (len3(f0.x) - 1.0).abs() < 1e-9, "{f0:?}");
             let turned = map_cross(f0.normal, f0.x);
@@ -620,7 +624,7 @@ fn an_unturned_image_reads_upright_seen_from_outside() {
         (&wall, v(-10.0, 0.0, 10.0), Mapping::Project, v(0.0, -1.0, 0.0)),
     ];
     for (body, at, mapping, x) in cases {
-        let f = image_frame(body, face_at(body, at), at, 0.0, mapping, 10.0).unwrap();
+        let f = image_frame(body, face_at(body, at), at, 0.0, mapping, 10.0, None).unwrap();
         assert!(len3(f.x - x) < 1e-6, "{at:?} {mapping:?}: {:?}", f.x);
     }
     let values: Vec<f32> = (0..20 * 20).map(|i| if i % 20 < 10 { 1.0 } else { 0.0 }).collect();
@@ -648,7 +652,7 @@ fn a_mesh_body_takes_a_relief_as_the_solid_does() {
     let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
     let body = as_mesh(&solid);
     assert!(body.is_mesh());
-    let f = image_frame(&body, 0, v(10.0, 10.0, 12.0), 0.0, Mapping::Wrap, 30.0).unwrap();
+    let f = image_frame(&body, 0, v(10.0, 10.0, 12.0), 0.0, Mapping::Wrap, 30.0, None).unwrap();
     assert!(len3(f.centre - v(10.0, 10.0, 10.0)) < 1e-9 && len3(f.normal - v(0.0, 0.0, 1.0)) < 1e-9, "{f:?}");
     assert!(len3(f.x - v(1.0, 0.0, 0.0)) < 1e-9, "{f:?}");
     let image = flat(30, 30, 1.0);
@@ -951,4 +955,100 @@ fn an_edge_raised_any_way_has_the_same_wall() {
     for (how, got) in [("dark high", added(&dark, Relief { invert: true, ..r })), ("lifted", added(&dark, Relief { height: 0.01, base: 1.0, ..r }))] {
         assert!((got - by_light).abs() < 1.0, "{how}: {got}, not {by_light}");
     }
+}
+
+/// A 3 mm engraving does not fit a 2 mm plate: it would come out through the bottom, which does not
+/// move. It is refused with the height that does (2 mm, found to a thousandth of the 3 asked, and to
+/// the thousandth of the resolution by which the two may pass), and that height less the same is
+/// made. The same on the plate as a mesh body. A raised relief of any height has nothing in its way.
+#[test]
+fn an_engraving_deeper_than_the_plate_is_refused_with_the_depth_that_fits() {
+    let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 2.0)).unwrap();
+    let at = v(10.0, 10.0, 2.0);
+    let image = flat(10, 10, 1.0);
+    for body in [solid.clone(), as_mesh(&solid)] {
+        let face = if body.is_mesh() { 0 } else { face_at(&body, at) };
+        let r = Relief { face, anchor: at, width: 8.0, height: 3.0, engrave: true, ..top_relief() };
+        let Err(ReliefError::Crosses { max_height, base }) = relief(&body, &image, &r) else { panic!("3 mm into 2 mm") };
+        let found = 3.0 / 1000.0 + 0.5e-3;
+        assert!((max_height - 2.0).abs() <= found && base == 0.0, "{max_height} {base}");
+        let made = relief(&body, &image, &Relief { height: 2.0 - 2.0 * found, ..r }).unwrap();
+        assert!(closed(&made) && made.positions.iter().all(|p| p.z >= 0.0));
+        assert!(closed(&relief(&body, &image, &Relief { engrave: false, height: 30.0, ..r }).unwrap()));
+    }
+}
+
+/// A pointed cone (10 mm in radius and height, so its sides lean 45°) takes an image. One on its
+/// side that does not reach the tip leaves the tip where it is. White tiles all over raise every
+/// side by the height along its normal, so the tip, where the raised sides meet, goes up by the
+/// height × √2. The tip's facets, a fan of n, stand a little steeper than the cone: each runs
+/// cos(π/n) as far out for its drop, so it asks for the height × √(1 + 1/cos²(π/n)), at most
+/// 1.4395 times it for the 30° (n = 12) or finer the mesher turns by.
+#[test]
+fn a_pointed_cone_takes_an_image_beside_its_tip_and_over_it() {
+    let body = solidcraft_kernel::revolve_about_axis(v(0.0, 0.0, 0.0), v(0.0, 0.0, -1.0), &[[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]]).remove(0);
+    let at = v(6.0, 0.0, 4.0);
+    let top = |m: &ReliefMesh| m.positions.iter().copied().fold(v(0.0, 0.0, f64::MIN), |a, b| if b.z > a.z { b } else { a });
+    let beside = Relief { face: face_at(&body, at), anchor: at, width: 3.0, height: 0.5, ..top_relief() };
+    let m = relief(&body, &flat(10, 10, 1.0), &beside).unwrap();
+    assert!(closed(&m) && m.moved > 0);
+    assert!(len3(top(&m) - v(0.0, 0.0, 10.0)) < 1e-6, "{:?}", top(&m));
+    let m = relief(&body, &flat(10, 10, 1.0), &Relief { tile: true, ..beside }).unwrap();
+    assert!(closed(&m));
+    let up = top(&m) - v(0.0, 0.0, 10.0);
+    let most = 0.5 * (1.0 + 1.0 / (std::f64::consts::PI / 12.0).cos().powi(2)).sqrt();
+    assert!(up.x.hypot(up.y) < 1e-9 && (0.5 * 2f64.sqrt() - 1e-9..=most + 1e-9).contains(&up.z), "{up:?}");
+}
+
+/// An image centred on the top of a 10 mm high block, as a mesh body, then found again on one 40 mm
+/// high and 8 mm wide from its middle: straight up on its top, though a side is nearer. Without the
+/// way it faced, the nearest side takes it. Where the block no longer reaches under the centre, the
+/// nearest point of its top does.
+#[test]
+fn an_image_on_a_mesh_body_stays_on_its_side_when_the_body_grows() {
+    let grown = as_mesh(&box_solid(v(6.0, 6.0, 0.0), v(14.0, 14.0, 40.0)).unwrap());
+    let up = Some(v(0.0, 0.0, 1.0));
+    let frame = |at: Vec3, facing: Option<Vec3>| image_frame(&grown, 0, at, 0.0, Mapping::Wrap, 4.0, facing).unwrap();
+    let f = frame(v(9.0, 10.0, 11.0), up);
+    assert!(len3(f.centre - v(9.0, 10.0, 40.0)) < 1e-9 && len3(f.normal - v(0.0, 0.0, 1.0)) < 1e-9, "{f:?}");
+    let f = frame(v(9.0, 10.0, 11.0), None);
+    assert!(len3(f.centre - v(6.0, 10.0, 11.0)) < 1e-9, "{f:?}");
+    let f = frame(v(2.0, 10.0, 11.0), up);
+    assert!(len3(f.centre - v(6.0, 10.0, 40.0)) < 1e-9, "{f:?}");
+}
+
+/// A vase: a cubic turned round the Z axis, so its side is a surface the points are searched for
+/// on. A wrapped white image raises the side by the height along its normal, so no point of the
+/// vase's mesh stands farther off the cubic (in the point's own half plane) than the height, and
+/// those under the image in full stand just that; the points of the cubic looked at are 0.0025 mm
+/// apart at most, and the mesh's points lie on the vase.
+#[test]
+fn a_wrapped_image_stands_the_height_off_a_turned_spline() {
+    use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let p = Vec2::new;
+    let c = [p(12.0, 0.0), p(20.0, 15.0), p(6.0, 30.0), p(12.0, 45.0)];
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let side = Seg2::Cubic { p0: c[0], p1: c[1], p2: c[2], p3: c[3] };
+    let outer = Loop2 { segs: vec![line(p(0.0, 0.0), c[0]), side, line(c[3], p(0.0, 45.0)), line(p(0.0, 45.0), p(0.0, 0.0))] };
+    let plane = Plane::new(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 0.0, 1.0)).unwrap();
+    let vase = Region2 { outer, holes: Vec::new() };
+    let body = solidcraft_kernel::revolve(&plane, &[vase], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().remove(0);
+    let curve: Vec<[f64; 2]> = (0..=20_000)
+        .map(|i| {
+            let t = f64::from(i) / 20_000.0;
+            let w = [(1.0 - t).powi(3), 3.0 * t * (1.0 - t).powi(2), 3.0 * t * t * (1.0 - t), t.powi(3)];
+            [0, 1].map(|k| c.iter().zip(w).map(|(q, w)| w * if k == 0 { q.x } else { q.y }).sum())
+        })
+        .collect();
+    let at = curve.get(6000).map(|q| v(q[0], 0.0, q[1])).unwrap();
+    let started = std::time::Instant::now();
+    let r = Relief { face: face_at(&body, at), anchor: at, width: 12.0, height: 0.5, ..top_relief() };
+    let m = relief(&body, &flat(24, 24, 1.0), &r).unwrap();
+    println!("VASE {} triangles in {:?}", m.triangles.len(), started.elapsed());
+    assert!(closed(&m));
+    let off = |q: &Vec3| curve.iter().map(|o| (q.x.hypot(q.y) - o[0]).hypot(q.z - o[1])).fold(f64::MAX, f64::min);
+    let most = m.positions.iter().filter(|q| q.z > 1.0 && q.z < 44.0).map(off).fold(0.0, f64::max);
+    assert!((most - 0.5).abs() < 2e-3, "{most}");
+    let full = m.positions.iter().filter(|q| (**q - at).x.abs() < 3.0 && q.y.abs() < 3.0 && (q.z - at.z).abs() < 3.0);
+    assert!(full.clone().count() > 0 && full.clone().all(|q| (off(q) - 0.5).abs() < 2e-3));
 }

@@ -3992,6 +3992,10 @@ pub enum FeatureKind {
     ImageRelief {
         body: BodyName,
         face: FacePick,
+        /// On a mesh body, which has no face to name, the way the image faced when `face` was
+        /// picked: its centre is found again along it when the body changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        facing: Option<Dir>,
         image: ReliefImage,
         #[walk(length = "Width")]
         width: Expr,
@@ -6063,6 +6067,18 @@ pub struct Feature {
 }
 
 impl Feature {
+    /// Take from `from` the bytes this feature's JSON leaves out (an image relief's image, a part
+    /// of its own in a design): for a feature read back from the JSON of `from`, changed or not.
+    /// Only the image the record names is taken, so another image's record stays without bytes.
+    pub fn keep_binary_data(&mut self, from: &Feature) {
+        if let (FeatureKind::ImageRelief { image, .. }, FeatureKind::ImageRelief { image: had, .. }) = (&mut self.kind, &from.kind)
+            && image.data.is_empty()
+            && image.hash == had.hash
+        {
+            image.data = had.data.clone();
+        }
+    }
+
     /// Record an explicit rename; an empty name clears the request.
     pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
         if !name.is_empty() && self.requested_body_names.len() <= slot {

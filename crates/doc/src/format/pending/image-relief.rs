@@ -5,6 +5,7 @@
 //! and `threshold` (percent) are omitted when they change nothing. The image is a PNG or a JPEG. A design container keeps the image's bytes in a part
 //! of their own, named by the feature's `image_blob`, as a canvas's are. On a solid the feature adds
 //! a mesh body, "<body> Relief"; on a mesh body (a relief's own among them) it changes that body.
-//! An older design has no
+//! There `facing` is the way the image faced when its centre was picked, a unit vector, along which the
+//! centre is found again when the body changes (omitted on a solid). An older design has no
 //! such feature and opens unchanged. The last release opens a design with one with a warning
 //! about the newer format, keeps the feature it cannot read as it was saved, and builds the rest.

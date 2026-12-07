@@ -1764,6 +1764,107 @@ fn an_image_reliefs_controls_read_the_image_and_lift_it() {
     assert!(top(&s).abs() < 1e-6, "cut above its level, nothing rises");
 }
 
+/// An image relief's image is not in its JSON, which `timeline.edit` and Remove History read a
+/// feature back from. An edit keeps it: one that changes the height, one that changes nothing, and
+/// one of a suppressed relief, which is not built again; the design saves after each. The edit
+/// cannot change the image, a script (text) refuses the relief rather than leave its image out, and
+/// `timeline.add` refuses a record without it.
+#[test]
+fn an_image_relief_keeps_its_image_through_edits_and_scripts() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    let path = grey_png(40, 40, 255);
+    run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": path, "width": 8, "resolution": 0.5, "name": "R"}));
+    let top = |s: &Session| {
+        let state = s.model.state();
+        let (p, _) = state.body("Block Relief").unwrap().body.triangle_mesh().unwrap();
+        p.iter().map(|p| p.z).fold(f64::MIN, f64::max)
+    };
+    let reopened = |s: &Session| Session::new(crate::io::read_design(&crate::io::write_design_container(&s.doc).unwrap()).unwrap());
+    run(&mut s, "timeline.edit", json!({"feature": "R", "set": {"height": "2 mm"}}));
+    assert!((top(&s) - 12.0).abs() < 1e-6 && (top(&reopened(&s)) - 12.0).abs() < 1e-6, "{}", top(&s));
+    run(&mut s, "timeline.edit", json!({"feature": "R", "set": {"height": "2 mm"}}));
+    assert!((top(&reopened(&s)) - 12.0).abs() < 1e-6);
+    run(&mut s, "timeline.suppress", json!({"feature": "R"}));
+    run(&mut s, "timeline.edit", json!({"feature": "R", "set": {"height": "3 mm"}}));
+    let mut opened = reopened(&s);
+    run(&mut opened, "timeline.suppress", json!({"feature": "R", "suppressed": false}));
+    assert!((top(&opened) - 13.0).abs() < 1e-6);
+    let before = s.doc.clone();
+    for set in [json!({"image": {"hash": "0"}}), json!({"image": {"data": "AAAA"}})] {
+        let refused = s.execute("timeline.edit", &json!({"feature": "R", "set": set})).unwrap_err().to_string();
+        assert!(refused.contains("timeline.redefine"), "{refused}");
+    }
+    let refused = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("image relief") && refused.contains("`R`"), "{refused}");
+    let record = run(&mut s, "timeline.inspect", json!({"feature": "R"}));
+    assert!(record["omitted"].to_string().contains("image"), "{record}");
+    let mut record = serde_json::to_value(s.doc.find_feature("R").unwrap()).unwrap();
+    record["name"] = json!("Copy");
+    let refused = s.execute("timeline.add", &json!({"feature": record})).unwrap_err().to_string();
+    assert!(refused.contains("mesh.image_relief"), "{refused}");
+    assert_eq!(s.doc, before);
+}
+
+/// In a component moved 100 mm along X, and placed again beside that, a relief is picked in the world
+/// and kept in the component, with its body named or found under the point; an edit that gives the
+/// same world point back changes nothing, and on the relief's own mesh body a second relief stands
+/// where it was picked. The relief stands at each placement, so its body is hidden at each.
+#[test]
+fn an_image_relief_in_a_moved_component_stands_where_it_is_picked() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    let white = grey_png(10, 10, 255);
+    // The x the raised points reach over, in the world and in the component.
+    let raised = |s: &Session, above: f64| {
+        let reach = |state: &solidcraft_doc::ModelState| {
+            let (p, _) = state.body("Block Relief").unwrap().body.triangle_mesh().unwrap();
+            p.iter().filter(|p| p.z > above).fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)))
+        };
+        (reach(&s.world_state().unwrap()), reach(&s.model.state()))
+    };
+    let near = |(lo, hi): (f64, f64), centre: f64, half: f64| ((lo + hi) / 2.0 - centre).abs() < 0.5 && ((hi - lo) / 2.0 - half).abs() < 0.5;
+    for named in [true, false] {
+        let mut params = json!({"face": [110, 20, 10], "path": white, "width": 8, "resolution": 0.5, "hide_body": true, "name": "R"});
+        if named {
+            params["body"] = json!("Block");
+        }
+        run(&mut s, "mesh.image_relief", params);
+        let (world, own) = raised(&s, 10.5);
+        assert!(near(world, 110.0, 4.0) && near(own, 10.0, 4.0), "named {named}: {world:?} {own:?}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    run(&mut s, "mesh.image_relief", json!({"face": [110, 20, 10], "path": white, "width": 8, "resolution": 0.5, "name": "R"}));
+    let kind = s.doc.find_feature("R").unwrap().kind.clone();
+    let same = json!({"face": [110, 20, 10], "body": "Block", "width": 8, "resolution": 0.5});
+    run(&mut s, "timeline.redefine", json!({"feature": "R", "command": "mesh.image_relief", "params": same}));
+    assert_eq!(s.doc.find_feature("R").unwrap().kind, kind);
+    run(
+        &mut s,
+        "mesh.image_relief",
+        json!({"face": [130, 20, 10], "body": "Block Relief", "path": white, "width": 8, "height": 3, "resolution": 0.5}),
+    );
+    let (world, own) = raised(&s, 12.0);
+    assert!(near(world, 130.0, 4.0) && near(own, 30.0, 4.0), "on the mesh body: {world:?} {own:?}");
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(s.doc.find_feature("R").is_none());
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 100, 0]}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    let second =
+        s.world_state().unwrap().bodies.iter().find(|b| b.name != "Block").map(|b| (b.name.clone(), b.body.exact_bounds().unwrap().min)).unwrap();
+    let (name, at) = second;
+    let face = json!([at.x + 10.0, at.y + 20.0, 10]);
+    run(&mut s, "mesh.image_relief", json!({"face": face, "body": name, "path": white, "width": 8, "resolution": 0.5, "hide_body": true}));
+    assert!(near(raised(&s, 10.5).1, 10.0, 4.0), "{:?}", raised(&s, 10.5));
+    let hidden = &s.visibility.hidden_bodies;
+    assert!(hidden.contains(&"Block".to_string()) && hidden.contains(&name), "{hidden:?}");
+}
+
 /// What Image Relief refuses, leaving the design as it was: no image file, a file that is not a
 /// PNG or JPEG, levels out of order or range, a base offset under tiles, a face point on no body, a mapping it does not know, and a relief that would fold into a
 /// bore narrower than its height (naming the height that fits).
@@ -1858,4 +1959,12 @@ fn an_image_relief_stands_on_a_mesh_body_and_on_another_relief() {
         assert!(s.model.state().body("Block Relief").unwrap().body.is_closed_mesh());
         assert!((top(&s, "Block Relief") - 12.0).abs() < 1e-6, "{side}: {}", top(&s, "Block Relief"));
     }
+    // Four times as high, the block's sides are nearer the second relief's saved centre than its
+    // top: both reliefs still stand on the top, and nothing on the sides.
+    let block = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": block, "set": {"height": "40"}}));
+    let state = s.model.state();
+    let (p, _) = state.body("Block Relief").unwrap().body.triangle_mesh().unwrap();
+    assert!((top(&s, "Block Relief") - 42.0).abs() < 1e-6, "{}", top(&s, "Block Relief"));
+    assert!(p.iter().all(|p| p.x.clamp(-1e-9, 24.0 + 1e-9) == p.x && p.y.clamp(-1e-9, 24.0 + 1e-9) == p.y));
 }
