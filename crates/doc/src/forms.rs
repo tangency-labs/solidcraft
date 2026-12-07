@@ -1263,7 +1263,7 @@ mod tests {
             symmetry: None,
             hierarchy: None,
         };
-        let guides = SelectionGuides::Native(native.clone());
+        let guides = SelectionGuides::Native(Box::new(native.clone()));
         let frames = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &guides);
         let normal = |u: f64, v: f64| Vec3::new(10.0, 0.0, 2.0 * v).cross(Vec3::new(0.0, 6.0, 2.0 * u)).normalized().unwrap();
         let on_cell = frames.faces[&0];
@@ -1286,7 +1286,7 @@ mod tests {
         assert_eq!(unowned.edges[&[4, 5]], routed);
         let mut kinked = native.clone();
         kinked.edges.last_mut().unwrap().pieces[0].points[2] = DisplayGuidePoint::Surface([0.5, 0.8]);
-        let refused = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &SelectionGuides::Native(kinked));
+        let refused = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &SelectionGuides::Native(Box::new(kinked)));
         assert!(!refused.edges.contains_key(&[4, 5]), "two incompatible sided tangents cannot define the central station");
         assert_eq!(refused.faces[&0], on_cell);
 
@@ -1295,7 +1295,7 @@ mod tests {
         let mut placed = definition;
         placed.placement = Placement::from_matrix(&matrix).unwrap();
         native.body = moved.clone();
-        let frames = SelectionFrames::from_profile(&placed, &moved, Some(&[0]), &SelectionGuides::Native(native));
+        let frames = SelectionFrames::from_profile(&placed, &moved, Some(&[0]), &SelectionGuides::Native(Box::new(native)));
         for (actual, original) in [(frames.faces[&0], on_cell), (frames.edges[&[0, 1]], on_edge), (frames.points[&0], at_point)] {
             for (actual, original) in actual.into_iter().zip(original) {
                 assert!(actual.dist(original) < 1e-10, "native world derivatives are stored in Form-local axes once");
