@@ -2476,9 +2476,9 @@ fn run_entities(app: &mut SolveApp, t: &Tool) -> bool {
 /// corrected. A spline with fewer than two points makes no curve and is left as it was.
 /// Cancel Sketch never comes here.
 pub(crate) fn commit_pending_spline(app: &mut SolveApp) -> bool {
-    let Some(mut tool) = app.tool.take_if(|tool| {
-        matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
-    }) else {
+    let Some(mut tool) =
+        app.tool.take_if(|tool| matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5"))
+    else {
         return true;
     };
     if tool.pts.len() < 2 {
