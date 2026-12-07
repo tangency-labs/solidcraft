@@ -41,6 +41,7 @@ pub mod curves;
 pub mod developables;
 pub mod dxf;
 pub mod error;
+pub mod eval;
 pub mod exact;
 pub mod exchange;
 pub mod face_sources;

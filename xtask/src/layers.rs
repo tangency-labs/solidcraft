@@ -161,13 +161,16 @@ pub const TABLE: &[(&str, Class)] = &[
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
-/// geom uses math and the kernel services; the kernel services use math. The GPU crate is used by the UI and the MCP server. The
+/// geom uses math, the kernel services and the kernel interface's eval traits; the kernel services use math and those traits. The GPU crate is used by the UI and the MCP server. The
 /// kernel adapter uses `step` and is used by sketch and by every feature crate. io is used by the
 /// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["math", "geom"],
     &["kernel-services", "geom"],
     &["math", "kernel-services"],
+    // geom and the kernel services evaluate records through the interface's read-only eval traits
+    &["kernel-api", "geom"],
+    &["kernel-api", "kernel-services"],
     &["gpu", "ui-egui"],
     &["gpu", "mcp"],
     // the adapter uses smlib and step; the router uses only the adapter
