@@ -17,6 +17,7 @@ use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, Pro
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
+use solidcore::query::brep::KeptFaceCaches;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -85,6 +86,10 @@ pub(crate) struct RayCache {
     settings: Settings,
     state: RayState,
     cache: BrepCache,
+    /// The face surface caches (each face's trimmed cache and its tree) the solves of the
+    /// B-rep in that state made, for the next ray's solves: made and dropped with `cache`.
+    /// Boxed: its key holds the kernel's settings, and a body is moved by value.
+    faces: Box<KeptFaceCaches>,
 }
 
 /// What of a B-rep a ray fire's solve may change and its B-rep cache reads: how many edge uses
@@ -134,6 +139,20 @@ impl RayCache {
         b: &Brep,
         keys: &dyn Fn(CacheObject) -> ObjectRef,
     ) -> solidcore::Result<&'c BrepCache> {
+        Ok(Self::kept_with_faces(slot, k, b, keys)?.0)
+    }
+
+    /// [`RayCache::kept`] with the face surface caches kept beside it: those the earlier
+    /// rays' solves made while the B-rep was in the state it is in now, else none.
+    ///
+    /// # Errors
+    /// As [`RayCache::kept`].
+    pub(crate) fn kept_with_faces<'c>(
+        slot: &'c mut Option<RayCache>,
+        k: &Kernel,
+        b: &Brep,
+        keys: &dyn Fn(CacheObject) -> ObjectRef,
+    ) -> solidcore::Result<(&'c BrepCache, &'c KeptFaceCaches)> {
         let settings = Settings::of(k);
         let state = RayState::of(b);
         let kept = match slot.take() {
@@ -142,9 +161,11 @@ impl RayCache {
                 settings,
                 state,
                 cache: make_brep_cache(k, CacheSource::Brep(b), keys)?,
+                faces: Box::new(KeptFaceCaches::new()),
             },
         };
-        Ok(&slot.insert(kept).cache)
+        let kept = slot.insert(kept);
+        Ok((&kept.cache, &kept.faces))
     }
 }
 
