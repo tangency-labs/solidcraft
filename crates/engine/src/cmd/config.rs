@@ -48,9 +48,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("config.row", "Configuration Row", crate::checked!("config.row", row))
         .icon("configuration_table")
         .contract(&ROW_EDIT_CONTRACT)
-        .output(output_schema_for::<ConfigRowReply>)
+        .output(output_schema_for::<crate::schema::config::ConfigRowOutput>)
         .params(
-        "name (a row's name, or its id from config.table); from? (row to copy, by name or id; default current values); values?: {column key: expression, suppression, material name, appearance name or Look object}; rename?; index? (move the row to this place, 0 = first); delete?: bool"
+        "name (a row's name, or its id from config.table); from? (row to copy, by name or id; default current values); values?: {column key: expression, suppression, material name, appearance name or Look object}; rename?; index? (move the row to this place, 0 = first); delete?: bool; reply?: full (default, the whole table) or short (the row only)"
     ),
     CommandSpec::new("config.activate", "Activate Configuration", crate::checked!("config.activate", activate))
         .icon("activate")
@@ -390,7 +390,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
         }
-        return row_reply(s, removed.id, removed.name.clone(), None, true);
+        return row_reply(s, p, removed.id, removed.name.clone(), None, true);
     }
     if p.get("index").is_some() {
         // Only moves the row: the others keep their order, and the active row stays active.
@@ -405,7 +405,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         let row = rows.remove(i);
         let (id, name) = (row.id, row.name.clone());
         rows.insert(position, row);
-        return row_reply(s, id, name, Some(position), false);
+        return row_reply(s, p, id, name, Some(position), false);
     }
     if idx.is_none() && s.doc.configs.rows.len() >= solidcraft_doc::config::MAX_ROWS {
         return Err(bad(cmd, format!("configuration table limit is {} rows", solidcraft_doc::config::MAX_ROWS)));
@@ -535,10 +535,14 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let index = s.doc.configs.rows.iter().position(|r| r.name == validated_name).ok_or_else(|| bad(cmd, "saved row missing"))?;
     let id = s.doc.configs.rows.get(index).ok_or_else(|| bad(cmd, "saved row missing"))?.id;
-    row_reply(s, id, validated_name, Some(index), false)
+    row_reply(s, p, id, validated_name, Some(index), false)
 }
 
-fn row_reply(s: &Session, id: u64, name: String, index: Option<usize>, deleted: bool) -> Result<Value> {
+/// `config.row`'s reply: the whole table unless the call asks for `reply: short`.
+fn row_reply(s: &mut Session, p: &Value, id: u64, name: String, index: Option<usize>, deleted: bool) -> Result<Value> {
+    if p.get("reply").and_then(Value::as_str) != Some("short") {
+        return show(s, p);
+    }
     to_reply(
         "config.row",
         ConfigRowReply {
@@ -1023,7 +1027,7 @@ mod tests {
         run(&mut s, "config.configure", json!({"params":names}));
         let mut tenth = 0;
         for i in 1..=300 {
-            let reply = run(&mut s, "config.row", json!({"name":format!("row{i:03}")}));
+            let reply = run(&mut s, "config.row", json!({"name":format!("row{i:03}"),"reply":"short"}));
             let size = serde_json::to_vec(&reply).unwrap().len();
             if i == 10 {
                 tenth = size;
@@ -1032,17 +1036,20 @@ mod tests {
                 assert!(size <= tenth + 4, "{size} versus {tenth}");
             }
         }
-        let moved = run(&mut s, "config.row", json!({"name":"row300","index":1}));
+        let moved = run(&mut s, "config.row", json!({"name":"row300","index":1,"reply":"short"}));
         assert_eq!(moved["index"], 1);
         assert_eq!(moved["row_count"], 301);
-        let renamed = run(&mut s, "config.row", json!({"name":"row300","rename":"Renamed"}));
+        let renamed = run(&mut s, "config.row", json!({"name":"row300","rename":"Renamed","reply":"short"}));
         assert_eq!(renamed["id"], moved["id"]);
         assert_eq!(renamed["name"], "Renamed");
-        let deleted = run(&mut s, "config.row", json!({"name":"Renamed","delete":true}));
+        let deleted = run(&mut s, "config.row", json!({"name":"Renamed","delete":true,"reply":"short"}));
         assert_eq!(deleted["id"], moved["id"]);
         assert_eq!(deleted["deleted"], true);
         assert_eq!(deleted["index"], Value::Null);
         assert_eq!(deleted["row_count"], 300);
+        // Without `reply`, an edit still replies with the whole table.
+        let full = run(&mut s, "config.row", json!({"name":"row001","values":{"p0":"11 mm"}}));
+        assert_eq!(full["rows"].as_array().map(Vec::len), Some(300), "{full}");
     }
 
     #[test]
@@ -1534,15 +1541,13 @@ mod tests {
         run(&mut s, "config.configure", json!({"params": ["W"]}));
         let id_of =
             |t: &Value, name: &str| t["rows"].as_array().and_then(|rows| rows.iter().find(|r| r["name"] == name)).and_then(|r| r["id"].as_u64());
-        run(&mut s, "config.row", json!({"name": "Long", "values": {"W": "30 mm"}}));
-        let t = run(&mut s, "config.table", json!({}));
+        let t = run(&mut s, "config.row", json!({"name": "Long", "values": {"W": "30 mm"}}));
         let (default, long) = (id_of(&t, "Default").unwrap(), id_of(&t, "Long").unwrap());
         assert_ne!(default, long);
         run(&mut s, "config.activate", json!({"row": long}));
         assert!((volume(&mut s) - 3000.0).abs() < 1e-6, "{}", volume(&mut s));
         assert_eq!(run(&mut s, "config.table", json!({}))["active"], json!("Long"));
-        run(&mut s, "config.row", json!({"name": long, "rename": "Longer"}));
-        let t = run(&mut s, "config.table", json!({}));
+        let t = run(&mut s, "config.row", json!({"name": long, "rename": "Longer"}));
         assert_eq!((id_of(&t, "Longer"), &t["active"]), (Some(long), &json!("Longer")));
         assert_eq!(run(&mut s, "config.preview", json!({"row": long}))["preview"], true);
         // A row named after Longer's id, a copy of Default: the text is its name, the number Longer's id.
@@ -1563,8 +1568,7 @@ mod tests {
         }
         run(&mut s, "config.row", json!({"name": long, "delete": true}));
         assert_eq!(run(&mut s, "config.table", json!({}))["active"], Value::Null);
-        run(&mut s, "config.row", json!({"name": "Again"}));
-        let t = run(&mut s, "config.table", json!({}));
+        let t = run(&mut s, "config.row", json!({"name": "Again"}));
         assert!(id_of(&t, "Again").unwrap() > long, "{t}");
     }
 
@@ -1673,8 +1677,7 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(names(&mut s), ["10 mm", "12 mm", "20 mm", "16 mm"]);
-        run(&mut s, "config.row", json!({"name": "16 mm", "index": 2}));
-        let t = run(&mut s, "config.table", json!({}));
+        let t = run(&mut s, "config.row", json!({"name": "16 mm", "index": 2}));
         assert_eq!(names(&mut s), ["10 mm", "12 mm", "16 mm", "20 mm"], "16 mm goes above 20 mm");
         assert_eq!(t["active"], json!("20 mm"), "the active row stays active");
         run(&mut s, "config.row", json!({"name": "10 mm", "index": 3}));

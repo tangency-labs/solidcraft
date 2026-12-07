@@ -248,20 +248,18 @@ fn configuration_commands_reply_with_their_schemas() {
 }
 
 /// #11895: configuring, a column added and deleted, a row added, edited, renamed and deleted,
-/// and rules added, moved and deleted, each reply matching its schema, in Warn without
+/// and rules added, moved and deleted, each reply as `config.table` does, in Warn without
 /// warnings; a misspelt key gets one.
 #[test]
-fn table_edits_reply_with_their_schema() {
+fn table_edits_reply_with_the_table() {
     let table = output_schema_for::<ConfigTableReply>();
     let schema = table.as_value();
-    let row = output_schema_for::<crate::schema::config::ConfigRowReply>();
     let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "10 mm"}));
     run(&mut s, "parameters.add", json!({"name": "H", "expression": "5 mm"}));
     run(&mut s, "solid.box", json!({"length": "W", "width": 10, "height": "H", "body_name": "A", "name": "Block"}));
     let mut edit = |id: &str, p: Value, warned: bool| {
         let r = run(&mut s, id, p);
-        let schema = if id == "config.row" { row.as_value() } else { schema };
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
         assert_eq!(r.get("param_warnings").is_some(), warned, "{r}");
         r
@@ -275,7 +273,19 @@ fn table_edits_reply_with_their_schema() {
     edit("config.row", json!({"name": "Big", "values": {"W": "20 mm", "suppress:Block": false}}), false);
     edit("config.row", json!({"name": "Bigger", "from": "Big", "values": {"param:H": "8 mm"}}), false);
     let r = edit("config.row", json!({"name": "Big", "rename": "Large"}), false);
-    assert_eq!((r["name"].as_str(), r["row_count"].as_u64()), (Some("Large"), Some(3)), "{r}");
+    let rows: Vec<&str> = r["rows"].as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()).collect();
+    assert_eq!(rows, ["Default", "Large", "Bigger"], "{r}");
+    // `reply: short` answers with the row alone, as its own schema says.
+    let short = output_schema_for::<crate::schema::config::ConfigRowReply>();
+    let r = run(&mut s, "config.row", json!({"name": "Large", "values": {"W": "21 mm"}, "reply": "short"}));
+    assert!(conforms(short.as_value(), short.as_value(), &r), "{r} doesn't match {}", short.as_value());
+    assert_eq!((r["name"].as_str(), r["row_count"].as_u64(), r.get("rows")), (Some("Large"), Some(3), None), "{r}");
+    let mut edit = |id: &str, p: Value, warned: bool| {
+        let r = run(&mut s, id, p);
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert_eq!(r.get("param_warnings").is_some(), warned, "{r}");
+        r
+    };
     edit("config.row", json!({"name": "Bigger", "delete": true}), false);
     edit("config.rule", json!({"rules": [always("r1", "H", "6 mm"), always("r2", "H", "7 mm")]}), false);
     let r = edit("config.rule", json!({"id": "r2", "index": 0}), false);
