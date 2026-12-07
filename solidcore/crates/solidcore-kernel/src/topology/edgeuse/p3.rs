@@ -1984,7 +1984,18 @@ fn brute_force(
             }
 
             // save the first sample Point and subsequent ones that are far enough apart
-            if points.last().is_none_or(|l| pnt.distance(*l) > uv_tol) {
+            let far = points.last().is_none_or(|l| pnt.distance(*l) > uv_tol);
+            // Not upstream (tangency-labs/solidcore#3370): the edge's last sample is kept, in
+            // place of the sample before it when the two are within `uv_tol`, so the trim
+            // ends where its edge ends (a pcurve shares its edge's interval). Dropped, the
+            // trim stopped a hundredth of the edge short of it: a mitre edge whose last two
+            // samples both drop onto a round's rail, a ten-millionth apart (Edgeuse test 25).
+            let ends_edge = ii == 100 && points.len() > 1;
+            if far || ends_edge {
+                if !far {
+                    points.pop();
+                    params.pop();
+                }
                 points.push(pnt);
                 params.push(param);
 
