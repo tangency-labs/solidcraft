@@ -192,6 +192,40 @@ fn materials_carry_density_and_card_properties() {
     assert_eq!(one.materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Steel"]);
 }
 
+/// A card schema 3 value that holds for one product form or thickness range exports as a kind the
+/// snapshot doesn't know, never as a strength that seems to hold for every form and thickness
+/// (#27576). An unqualified value of the same card keeps its typed kind.
+#[test]
+fn schema_3_values_for_one_form_or_thickness_export_as_other() {
+    let mut doc = box_doc("20 mm");
+    let card = serde_json::json!({
+        "schema_version": 3,
+        "designation": "Test sheet",
+        "family": "metal",
+        "sources": [{"id": "s1", "title": "Made up for a test", "kind": "illustrative", "license": null, "reference": null}],
+        "properties": [
+            {"data": {"kind": "density", "kg_m3": 2700.0}, "source_id": "s1"},
+            {"data": {"kind": "yield_strength", "pa": 2.4e8}, "source_id": "s1", "conditions": {"product_form": "sheet"}},
+            {"data": {"kind": "tensile_strength", "pa": 2.9e8}, "source_id": "s1", "conditions": {"thickness_max_m": 0.0063}},
+            {"data": {"kind": "bearing_yield_strength", "pa": 3.4e8, "edge_distance_ratio": 1.5}, "source_id": "s1"}
+        ]
+    });
+    doc.user_materials.push(UserMaterial {
+        name: "Sheet X".into(),
+        density: 2.7,
+        origin: None,
+        appearance: None,
+        physical_card: Some(solidcraft_doc::physical_material::ValidatedCard::from_value(&card).unwrap()),
+    });
+    doc.materials.insert("Body1".into(), "Sheet X".into());
+    let s = snap(&doc);
+    let sheet = s.materials.iter().find(|m| m.name.as_str() == "Sheet X").unwrap();
+    assert_eq!(
+        sheet.properties.iter().map(|p| &p.property).collect::<Vec<_>>(),
+        [&Property::Density { kg_m3: 2700.0 }, &Property::Other, &Property::Other, &Property::Other]
+    );
+}
+
 #[test]
 fn a_parameter_keeps_its_value_in_its_kinds_unit_whatever_unit_it_shows() {
     let mut doc = box_doc("20 mm");

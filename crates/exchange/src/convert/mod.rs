@@ -82,10 +82,13 @@ fn card_properties(card: &ValidatedCard) -> Vec<MaterialProperty> {
         .properties
         .iter()
         .map(|p| {
-            // The snapshot's kinds and conditions are card schema 1's. A schema 2 kind, or a value
-            // measured in one direction (which the snapshot's conditions can't say), is a kind this
-            // version doesn't know: `Other`, never the value without its direction.
-            let property = if p.conditions.direction.is_some() {
+            // The snapshot's kinds and conditions are card schema 1's. A schema 2 or 3 kind, or a
+            // value the snapshot's conditions can't qualify (one direction, or one product form or
+            // thickness range), is a kind this version doesn't know: `Other`, never the value
+            // without what it holds for.
+            let c = &p.conditions;
+            let qualified = c.direction.is_some() || c.product_form.is_some() || c.thickness_min_m.is_some() || c.thickness_max_m.is_some();
+            let property = if qualified {
                 Property::Other
             } else {
                 match &p.data {
