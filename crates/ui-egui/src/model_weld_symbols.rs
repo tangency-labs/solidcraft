@@ -12,6 +12,8 @@
 //! - Dragging a symbol moves its elbow (`weld.symbol.place {offset}`), on the plane of the joint's
 //!   frame that faces the screen most, so the place saved stays in the joint's frame and the symbol
 //!   moves and turns with the parts; one undo step for the whole drag.
+//! - Dragging the leader's arrowhead slides it along the joint (`weld.symbol.place {along}`), its
+//!   ends the run's ends.
 //! - The Annotations folder's Weld Symbols kind (its menu, and the group's eye) shows or hides
 //!   them all; they stay out of the way while a sketch is edited.
 
@@ -51,6 +53,8 @@ pub(crate) struct Shown {
     /// Where it stands now, and the joint's frame there (along the run, toward the leader's side,
     /// across both); None: its joint is no longer found between its parts.
     place: Option<(Resolved, [[f64; 3]; 3])>,
+    /// The joint's run now: its start and end.
+    run: [[f64; 3]; 2],
     /// The offset saved on the weld, in that frame; None: the default place.
     offset: Option<[f64; 3]>,
 }
@@ -69,6 +73,8 @@ struct Drawn {
     /// The symbol's own ink, what a press picks.
     ink: egui::Rect,
     elbow: egui::Pos2,
+    /// Where the leader's arrowhead touches the joint.
+    arrow: egui::Pos2,
 }
 
 /// The convention a weld's settings name, with ISO 2553 A's identification line below for a weld on
@@ -106,9 +112,11 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 .filter_map(|name| state.body(name).map(|b| (name, &b.body)))
                 .collect();
             let saved = record.symbol_place.unwrap_or_default();
-            let place = weld_tie(&record.settings, &parts).ok().flatten().map(|tie| (tie.resolve(&saved), tie.frame()));
+            let tie = weld_tie(&record.settings, &parts).ok().flatten();
+            let place = tie.map(|tie| (tie.resolve(&saved), tie.frame()));
+            let run = tie.map_or([[0.0; 3]; 2], |tie| tie.run);
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
-            Some(Shown { id: record.id, name, symbol, convention: convention(record), place, offset: saved.offset })
+            Some(Shown { id: record.id, name, symbol, convention: convention(record), place, run, offset: saved.offset })
         })
         .collect();
     let shown = Arc::new(shown);
@@ -132,6 +140,37 @@ pub(crate) fn drawn_rect(id: u64) -> Option<egui::Rect> {
 /// The weld whose symbol was drawn last under `at` (screen), the top one where symbols overlap.
 pub(crate) fn hit(at: egui::Pos2) -> Option<u64> {
     DRAWN.with(|d| d.borrow().iter().rev().find(|drawn| drawn.ink.expand(3.0).contains(at)).map(|drawn| drawn.id))
+}
+
+/// Where weld `id`'s leader's arrowhead was drawn last (screen).
+#[cfg(test)]
+pub(crate) fn drawn_arrow(id: u64) -> Option<egui::Pos2> {
+    DRAWN.with(|d| d.borrow().iter().find(|drawn| drawn.id == id).map(|drawn| drawn.arrow))
+}
+
+/// The weld whose leader's arrowhead was drawn last under `at` (screen), within a few points.
+pub(crate) fn arrow_hit(at: egui::Pos2) -> Option<u64> {
+    DRAWN.with(|d| {
+        d.borrow().iter().rev().find(|drawn| egui::Rect::from_center_size(drawn.arrow, egui::vec2(12.0, 12.0)).contains(at)).map(|drawn| drawn.id)
+    })
+}
+
+/// What dragging weld `id`'s arrowhead slides on: the plane through the run's start spanned by
+/// the run (its x) and whichever of the joint's other two axes faces the screen more, where the
+/// arrow is now in it, and the run's length. None for a weld at a point, whose arrow has nowhere
+/// to slide.
+pub(crate) fn arrow_plane(app: &SolveApp, proj: &Proj, id: u64) -> Option<(cad_values::Plane, cad_values::Vec2, f64)> {
+    let shown = worked(app);
+    let w = shown.iter().find(|w| w.id == id)?;
+    let (place, frame) = w.place?;
+    let length = solidcraft_feature_weld::symbol_place::length([0, 1, 2].map(|i| w.run[1][i] - w.run[0][i]));
+    if length.is_nan() || length <= 1e-9 {
+        return None;
+    }
+    let facing = |i: usize| solidcraft_kernel::direction_cosine(proj.cam.back().into(), frame[i]).map_or(0.0, f64::abs);
+    let y = if facing(2) >= facing(1) { 1 } else { 2 };
+    let plane = cad_values::Plane { origin: Vec3::from(w.run[0]), x: Vec3::from(frame[0]), y: Vec3::from(frame[y]) };
+    Some((plane, plane.to_local(Vec3::from(place.arrow)), length))
 }
 
 /// What dragging weld `id`'s symbol moves on: the plane through its elbow spanned by the two axes
@@ -191,7 +230,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.arrow(elbow, arrow - elbow, Stroke::new(1.2, ink));
         let ink_box =
             crate::weld_symbol_paint::paint(&drawing, |p| elbow + vec2(p[0] as f32, -p[1] as f32) * pixels_per_mm, pixels_per_mm, ink, 1.0, painter);
-        DRAWN.with(|d| d.borrow_mut().push(Drawn { id: w.id, ink: ink_box, elbow }));
+        DRAWN.with(|d| d.borrow_mut().push(Drawn { id: w.id, ink: ink_box, elbow, arrow }));
         // Its handle is the symbol itself, what a press picks.
         crate::scenario::publish_target(&format!("weld_symbol:{}", w.id), ink_box);
     }
