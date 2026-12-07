@@ -780,7 +780,7 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
                     },
                 )
             })
-            .filter(|t| t.as_ref().map_or(true, |(_, d)| d.rem_euclid(360.0) != 0.0))
+            .filter(|t| !matches!(t, Ok((_, d)) if d.rem_euclid(360.0) == 0.0))
             .collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, format!("`turns` must map up to {} line or pair ids to degrees", frame::MAX_MEMBERS))),
     };
