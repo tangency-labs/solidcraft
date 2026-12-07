@@ -14,6 +14,14 @@ pub struct RayFrame {
     s: [f64; 3],
 }
 
+fn comp(v: [f64; 3], k: usize) -> f64 {
+    match k {
+        0 => v[0],
+        1 => v[1],
+        _ => v[2],
+    }
+}
+
 impl RayFrame {
     /// Prepare a ray with a finite nonzero dominant direction; `None` for a direction that is
     /// zero or not finite.
@@ -27,7 +35,7 @@ impl RayFrame {
         } else {
             2
         };
-        let dz = dir[kz];
+        let dz = comp(dir, kz);
         if !(dz.is_finite() && dz != 0.0) {
             return None;
         }
@@ -40,17 +48,17 @@ impl RayFrame {
             kx,
             ky,
             kz,
-            s: [dir[kx] / dz, dir[ky] / dz, 1.0 / dz],
+            s: [comp(dir, kx) / dz, comp(dir, ky) / dz, 1.0 / dz],
         })
     }
 
     /// A vertex in the ray's frame: (x, y) across the ray, z scaled along it.
     fn frame(&self, p: [f64; 3]) -> (f64, f64, f64) {
         let q = crate::vector::sub(p, self.o);
-        let z = q[self.kz];
+        let z = comp(q, self.kz);
         (
-            q[self.kx] - self.s[0] * z,
-            q[self.ky] - self.s[1] * z,
+            comp(q, self.kx) - self.s[0] * z,
+            comp(q, self.ky) - self.s[1] * z,
             self.s[2] * z,
         )
     }
