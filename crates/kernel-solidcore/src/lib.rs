@@ -320,6 +320,8 @@ pub use build::PathSeg;
 pub use build::canonical_revolve_axis;
 pub use build::level_on_plane;
 pub use build::offset_loop;
+pub use build::path_nearest;
+pub use build::path_plane_normal;
 pub use build::path_polyline;
 pub use build::planar_face_record;
 pub use build::plane_gap;

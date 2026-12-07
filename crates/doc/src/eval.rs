@@ -21737,7 +21737,7 @@ fn source_pattern_transforms(
                 Some(body) => {
                     let start = path_edges.first().map(|p| p.0).unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
                     let segs = kernel::PathSeg::flattened(&edge_path_segments(st, body, path_edges, start, None)?);
-                    let normal = kernel::PathSeg::plane_normal(&segs, 1e-6);
+                    let normal = kernel::path_plane_normal(&segs, 1e-6);
                     if *orient && normal.is_none() {
                         return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
                     }
@@ -21987,7 +21987,7 @@ fn wrap_along(d: f64, total: f64) -> f64 {
 
 /// How far along `segs` the point nearest `q` is (#22097).
 fn nearest_along(segs: &[kernel::PathSeg], q: Vec3) -> f64 {
-    let Some((i, f)) = kernel::PathSeg::nearest(segs, q) else { return 0.0 };
+    let Some((i, f)) = kernel::path_nearest(segs, q) else { return 0.0 };
     let before: f64 = segs.iter().take(i).map(seg_len).sum();
     let at = before + f.clamp(0.0, 1.0) * segs.get(i).map_or(0.0, seg_len);
     if at.is_finite() { at } else { 0.0 }
