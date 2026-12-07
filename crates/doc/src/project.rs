@@ -4210,59 +4210,6 @@ fn as_spline(pts: &[Vec2], tol: f64) -> Option<LinkGeom> {
             return Some(LinkGeom::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None });
         }
     }
-    refined_spline(pts, tol)
-}
-
-/// A spline through some of `pts` within `tol` of all of them, its points added where it
-/// strays: a span that misses a point between its ends gets the point halfway along them, until
-/// every span fits or the spline reaches the sketch's point limit. A long free-form silhouette
-/// (a revolved spline's, #27331) needs more points than an even spread of 64, and more where it
-/// bends than where it runs straight. `None` when a span with no point between its ends misses.
-fn refined_spline(pts: &[Vec2], tol: f64) -> Option<LinkGeom> {
-    let n = pts.len();
-    let last = n.checked_sub(1)?;
-    let mut idx: Vec<usize> = (0..=64).map(|i| ((i * last) as f64 / 64.0).round() as usize).collect();
-    idx.dedup();
-    let near = |q: Vec2, chain: &[Vec2]| {
-        chain
-            .windows(2)
-            .map(|w| {
-                let (a, b) = (w[0], w[1]);
-                let d = b - a;
-                let t = if d.len2() > 0.0 { ((q - a).dot(d) / d.len2()).clamp(0.0, 1.0) } else { 0.0 };
-                q.dist(a + d * t)
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
-    while idx.len() <= solidcraft_sketch::MAX_SPLINE_POINTS {
-        let fit: Vec<Vec2> = idx.iter().filter_map(|i| pts.get(*i).copied()).collect();
-        if fit.windows(2).any(|w| w[0].dist(w[1]) < 1e-12) {
-            return None;
-        }
-        let poly = solidcraft_sketch::spline_polyline(&fit, false, 3);
-        let spans = fit.len().checked_sub(1).filter(|s| *s > 0)?;
-        let per = poly.len().checked_sub(1)? / spans;
-        if per == 0 || per * spans + 1 != poly.len() {
-            return None;
-        }
-        let mut add = Vec::new();
-        for (s, w) in idx.windows(2).enumerate() {
-            let chain = poly.get(s * per..=(s + 1) * per)?;
-            let misses = pts.get(w[0]..=w[1])?.iter().any(|q| near(*q, chain) > tol);
-            if misses {
-                if w[1] - w[0] < 2 {
-                    return None;
-                }
-                add.push((w[0] + w[1]) / 2);
-            }
-        }
-        if add.is_empty() {
-            return Some(LinkGeom::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None });
-        }
-        idx.extend(add);
-        idx.sort_unstable();
-        idx.dedup();
-    }
     None
 }
 
@@ -4568,9 +4515,10 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     // over, its outline is its edges, which the stretches above already hold. Falling back to the
     // mesh for it fitted arcs that missed each other by thousandths of a millimetre, so a
     // letter's outline made no profile and could not be offset (#14987).
-    // Any other free-form face (a revolved or lofted spline) has its silhouette contoured by
-    // the kernel and fitted with splines here. The mesh's outline was lines between its
-    // vertices: a revolved spline's outline came out as hundreds of short lines (#27331).
+    // Any other free-form face has its silhouette contoured by the kernel, and where that is an
+    // exact spline (a revolved spline's turned profile) it is read exactly. The mesh's outline
+    // was lines between its vertices: a revolved spline's outline came out as hundreds of short
+    // lines (#27331).
     let freeform_matters = def.report.freeform_faces.iter().any(|f| !extruded_along(rec, *f, n));
     if !def.report.unsupported_trims.is_empty() {
         return None;
@@ -4579,16 +4527,20 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     let view = hlr::View { x: plane.x, y: plane.y, d: n };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
     let mut sils = Vec::new();
-    let mut traced = Vec::new();
     let mut exact = Vec::new();
     for s in hlr::silhouettes(def, &placed, &view, &opts).ok()? {
-        if let Some(e) = s.exact.clone() {
-            exact.push((e, s));
+        if let Some(e) = s.exact {
+            exact.push(e);
             continue;
         }
         if matches!(s.accuracy, solidcraft_geom::section::CurveAccuracy::Analytic) {
             sils.extend(silhouette_pieces(&s, size, plane, body.body.planar_edges_tolerance())?);
             continue;
+        }
+        // A free-form face's silhouette the kernel could only trace: the outline comes from the
+        // mesh, as for any free-form face before.
+        if freeform_matters && def.report.freeform_faces.contains(&s.face) {
+            return None;
         }
         let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
         // A traced silhouette along an edge already in the outline (a round's end, where the
@@ -4596,22 +4548,13 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
         if pts.iter().all(|p| edges.iter().any(|g| solidcraft_kernel::projection::near(g, *p, size * 1e-6))) {
             continue;
         }
-        traced.push(pts);
+        sils.extend(fitted_run(&pts, size).into_iter().map(outline_piece));
     }
     // Exact spline silhouettes (a revolved spline's profile turned onto its outline), one per face
     // of its surface, read exactly in the plane and one curve again where they run on into each
-    // other. Should one of them not be read exactly, all of them are traced and fitted as before.
+    // other. Should one of them not be read exactly, the outline comes from the mesh.
     if !exact.is_empty() {
-        let curves: Vec<&ExactSilhouette> = exact.iter().map(|(e, _)| e).collect();
-        match exact_spline_outline(&curves, size, plane, body.body.planar_edges_tolerance()) {
-            Some(read) => sils.extend(read),
-            None => traced.extend(exact.iter().map(|(_, s)| s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>())),
-        }
-    }
-    // One surface split into faces (a revolved spline's spans) has its silhouette traced on
-    // each: the pieces that run on into each other are fitted as one curve.
-    for run in joined_runs(traced, 8.0 * def.report.max_trim_chord + size * 1e-6) {
-        sils.extend(fitted_run(&run, size).into_iter().map(outline_piece));
+        sils.extend(exact_spline_outline(&exact.iter().collect::<Vec<_>>(), size, plane, body.body.planar_edges_tolerance())?);
     }
     // A silhouette ends where it meets an edge, on the face's trim: within its chords of the
     // edge's own end there. Edges come first, so their exact ends are the ones kept.
@@ -4622,10 +4565,9 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
 }
 
 /// The pieces of silhouette `s` of a body of size `size`, as outline pieces: an exact spline as
-/// its exact image in `plane` ([`exact_spline_silhouette`], read to `tol`); an analytic one as its lines
-/// and conic arcs, tidied by the kernel; a contoured one (a free-form face's)
-/// fitted through its points, one spline where they allow it. `None` when an analytic piece is
-/// not a sketch curve.
+/// its exact image in `plane` ([`exact_spline_silhouette`], read to `tol`); an analytic one as its
+/// lines and conic arcs, tidied by the kernel. `None` for a traced one, or when an analytic piece
+/// is not a sketch curve.
 fn silhouette_pieces(
     s: &solidcraft_kernel::hlr::Silhouette,
     size: f64,
@@ -4639,8 +4581,7 @@ fn silhouette_pieces(
         let pieces: Vec<LinkGeom> = s.geometry.iter().map(LinkGeom::from_seg).collect::<Option<_>>()?;
         return Some(solidcraft_kernel::projection::tidy_silhouette(pieces.into_iter().map(outline_piece).collect()));
     }
-    let pts: Vec<Vec2> = s.points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
-    Some(fitted_run(&pts, size).into_iter().map(outline_piece).collect())
+    None
 }
 
 /// A silhouette that is an exact spline in space ([`solidcraft_kernel::hlr::Silhouette::exact`]):
@@ -4684,17 +4625,17 @@ fn exact_spline_outline(exact: &[&ExactSilhouette], size: f64, plane: &Plane, to
 }
 
 /// `pieces` read in a plane, with the runs of cubic Bézier pieces that run on into each other one
-/// spline: pieces chained where one ends within `tol` of where another starts or ends and leaves
-/// it the same way (within about a microradian, so not round a corner), turned to run on, and
-/// joined by the kernel ([`solidcraft_kernel::curves::join_bezier_pieces`]: the spans given the
-/// widths that keep the speed across each joint, then the knots the curve does not need taken
-/// out, the certified moves within `tol`). A spline whose every interior knot is held three
-/// times is its Bézier pieces. Other pieces, and a run the kernel does not join, stay as they are.
+/// spline: the pieces handed to the kernel loose, which sorts them into the chains that run on
+/// smoothly (ends within `tol`, never round a corner) and joins each
+/// ([`solidcraft_kernel::curves::join_bezier_chains`]: the spans given the widths that keep the
+/// speed across each joint, then the knots the curve does not need taken out, the certified
+/// moves within `tol`). A spline whose every interior knot is held three times is its Bézier
+/// pieces. Other pieces stay as they are; a chain of one piece, or one the kernel does not join,
+/// stays its Bézier pieces.
 fn joined_cubic_runs(pieces: Vec<solidcraft_kernel::projection::PlanarPiece>, tol: f64) -> Vec<solidcraft_kernel::projection::PlanarPiece> {
     use solidcraft_kernel::projection::{PlanarPiece, PlanarSpline};
-    type Bezier = [Vec2; 4];
     // A piece as its cubic Bézier pieces, when it is one or a chain of them.
-    let beziers = |p: &PlanarPiece| -> Option<Vec<Bezier>> {
+    let beziers = |p: &PlanarPiece| -> Option<Vec<[Vec2; 4]>> {
         match p {
             PlanarPiece::Seg(Seg2::Cubic { p0, p1, p2, p3 }) => Some(vec![[*p0, *p1, *p2, *p3]]),
             PlanarPiece::Spline(sp) => {
@@ -4716,63 +4657,32 @@ fn joined_cubic_runs(pieces: Vec<solidcraft_kernel::projection::PlanarPiece>, to
             _ => None,
         }
     };
-    let way = |a: Vec2, b: Vec2| (b - a).normalized();
-    let on = |v: Option<Vec2>, w: Option<Vec2>| v.zip(w).is_some_and(|(v, w)| v.dot(w) >= 1. - 5e-13);
-    let reversed = |run: Vec<Bezier>| -> Vec<Bezier> { run.into_iter().rev().map(|b| [b[3], b[2], b[1], b[0]]).collect() };
     let mut out = Vec::new();
-    let mut open: Vec<(Vec<Bezier>, PlanarPiece)> = Vec::new();
+    let mut loose: Vec<[Vec2; 4]> = Vec::new();
     for p in pieces {
         match beziers(&p) {
-            Some(run) => open.push((run, p)),
+            Some(run) => loose.extend(run),
             None => out.push(p),
         }
     }
-    while let Some((first, original)) = open.pop() {
-        let mut chain = first;
-        let mut originals = vec![original];
-        loop {
-            let (Some(head), Some(tail)) = (chain.first().copied(), chain.last().copied()) else { break };
-            let (start, end) = (head[0], tail[3]);
-            // The way the chain leaves its start (backwards) and its end.
-            let (out_start, out_end) = (way(head[1], head[0]), way(tail[2], tail[3]));
-            let fits = |run: &[Bezier]| -> Option<(bool, bool)> {
-                let (h, t) = (run.first()?, run.last()?);
-                let (leave_a, leave_b) = (way(h[0], h[1]), way(t[3], t[2]));
-                if h[0].dist(end) <= tol && on(out_end, leave_a) {
-                    Some((true, false))
-                } else if t[3].dist(end) <= tol && on(out_end, leave_b) {
-                    Some((true, true))
-                } else if t[3].dist(start) <= tol && on(out_start, leave_b) {
-                    Some((false, false))
-                } else if h[0].dist(start) <= tol && on(out_start, leave_a) {
-                    Some((false, true))
-                } else {
-                    None
-                }
-            };
-            let Some((i, (after, turn))) = open.iter().enumerate().find_map(|(i, (run, _))| fits(run).map(|f| (i, f))) else { break };
-            let (run, original) = open.swap_remove(i);
-            let run = if turn { reversed(run) } else { run };
-            originals.push(original);
-            if after {
-                chain.extend(run);
-            } else {
-                chain.splice(0..0, run);
+    let given: Vec<Vec<[f64; 2]>> = loose.iter().map(|b| b.iter().map(|p| [p.x, p.y]).collect()).collect();
+    for chain in solidcraft_kernel::curves::join_bezier_chains(&given, tol) {
+        match chain.curve {
+            Ok(solidcraft_kernel::api::record::brep::Curve::Spline { knots, points }) if chain.pieces.len() > 1 => {
+                out.push(PlanarPiece::Spline(PlanarSpline {
+                    degree: 3,
+                    knots,
+                    points: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(),
+                    weights: Vec::new(),
+                }));
             }
-        }
-        if originals.len() == 1 && chain.len() == 1 {
-            out.extend(originals);
-            continue;
-        }
-        let points: Vec<Vec<[f64; 2]>> = chain.iter().map(|b| b.iter().map(|p| [p.x, p.y]).collect()).collect();
-        match solidcraft_kernel::curves::join_bezier_pieces(&points, tol) {
-            Ok(solidcraft_kernel::api::record::brep::Curve::Spline { knots, points }) => out.push(PlanarPiece::Spline(PlanarSpline {
-                degree: 3,
-                knots,
-                points: points.iter().map(|p| Vec2::new(p[0], p[1])).collect(),
-                weights: Vec::new(),
-            })),
-            _ => out.extend(originals),
+            _ => out.extend(
+                chain
+                    .pieces
+                    .iter()
+                    .filter_map(|(i, _)| loose.get(*i))
+                    .map(|b| PlanarPiece::Seg(Seg2::Cubic { p0: b[0], p1: b[1], p2: b[2], p3: b[3] })),
+            ),
         }
     }
     out
@@ -4788,48 +4698,6 @@ fn fitted_run(pts: &[Vec2], size: f64) -> Vec<LinkGeom> {
         None => fit_chain(pts, Some(tol), &mut fitted),
     }
     fitted
-}
-
-/// `runs` of points joined where one ends within `tol` of where another starts or ends and
-/// runs on the same way (within 10 degrees): one run each.
-fn joined_runs(mut runs: Vec<Vec<Vec2>>, tol: f64) -> Vec<Vec<Vec2>> {
-    // The way a run leaves its end `at_end` (or its start), from a few points in.
-    let heading = |run: &[Vec2], at_end: bool| -> Option<Vec2> {
-        let k = run.len().checked_sub(1)?.min(3);
-        if at_end { (run[run.len() - 1] - run[run.len() - 1 - k]).normalized() } else { (run[0] - run[k]).normalized() }
-    };
-    let straight = 10f64.to_radians().cos();
-    let mut out = Vec::new();
-    while let Some(mut chain) = runs.pop() {
-        for at_end in [true, false] {
-            while let (Some(&end), Some(out_way)) = (if at_end { chain.last() } else { chain.first() }, heading(&chain, at_end)) {
-                // A run whose start (or end) is here and that leaves it the way the chain goes.
-                let next = runs.iter().enumerate().find_map(|(i, run)| {
-                    [false, true].into_iter().find_map(|from_end| {
-                        let start = if from_end { *run.last()? } else { *run.first()? };
-                        let way = heading(run, from_end).map(|w| -w)?;
-                        (start.dist(end) <= tol && way.dot(out_way) >= straight).then_some((i, from_end))
-                    })
-                });
-                let Some((i, from_end)) = next else { break };
-                let mut run = runs.swap_remove(i);
-                if from_end {
-                    run.reverse();
-                }
-                // `run` now leaves the chain's end it meets.
-                if at_end {
-                    chain.extend(run.into_iter().skip(1));
-                } else {
-                    run.reverse();
-                    run.pop();
-                    run.extend(chain);
-                    chain = run;
-                }
-            }
-        }
-        out.push(chain);
-    }
-    out
 }
 
 /// The ends of `g` (none for a closed curve or a point).
