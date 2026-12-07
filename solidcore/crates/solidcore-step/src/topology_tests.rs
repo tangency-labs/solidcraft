@@ -8427,6 +8427,41 @@ fn a_solid_is_turned_outward_only_within_a_work_budget() {
     }
 }
 
+/// #24948: a solid without voids that the file writes consistently is kept facing as written on a
+/// quadrature estimate of its volume when that agrees with the file; only an estimate that
+/// disagrees (or is near 0) asks for the certified sign, and only a certified negative sign turns
+/// it. The estimate of the 10 x 20 x 30 cube is its 6000 mm³, negated with its faces turned. The
+/// outward spline-lid block's certified sign runs out of its work budget (on a coil or a twisted
+/// fluted rod that took some 0.5 s per solid and still kept the file's sides); its estimate keeps
+/// it facing out with no enclosure. The inward one is still certified, and turned only within the
+/// budget (`a_solid_is_turned_outward_only_within_a_work_budget`).
+#[test]
+fn a_consistent_solid_facing_out_is_kept_on_its_volume_estimate() {
+    let s = one_solid(&cube(BoxStyle::default()));
+    let (volume, flux) = crate::kernel::shell_volume_estimate(&s.brep, 0).unwrap();
+    assert!((volume - 6000.0).abs() < 1e-6 * 6000.0, "{volume}");
+    assert!(flux >= volume, "{flux} {volume}");
+    assert_eq!(crate::kernel::solid_faces_out(&s.brep, 0), Ok(true));
+
+    let mut turned = s.brep.clone();
+    let Shell::Faces { faces, .. } = &mut turned.shells[0] else { panic!("expected a closed shell of faces") };
+    for side in faces {
+        side.forward = !side.forward;
+    }
+    let (volume, _) = crate::kernel::shell_volume_estimate(&turned, 0).unwrap();
+    assert!((volume + 6000.0).abs() < 1e-6 * 6000.0, "{volume}");
+    assert_eq!(crate::kernel::solid_faces_out(&turned, 0), Ok(false), "a cube facing in is proved to");
+
+    let lid = one_solid(&spline_lid_block_with_orientation(3_500, true));
+    let Shell::Faces { faces, .. } = &lid.brep.shells[0] else { panic!("expected a closed shell of faces") };
+    assert!(faces.iter().all(|face| face.forward));
+    // its starting cells alone pass the budget
+    assert!(crate::kernel::shell_volume_positive_within_budget(&lid.brep, 0).is_err());
+    let (volume, flux) = crate::kernel::shell_volume_estimate(&lid.brep, 0).unwrap();
+    assert!(volume > flux / 16.0, "{volume} {flux}");
+    assert_eq!(crate::kernel::solid_faces_out(&lid.brep, 0), Ok(true));
+}
+
 /// A 40 × 30 × 10 mm block with a pocket `depth` deep over x 10..30, y 10..20, its corners
 /// rounded at `round` (0 for sharp), written as some writers write a step they find too shallow
 /// to matter: the pocket's side walls left out, its floor (the plane z = 10 − depth) bounded by

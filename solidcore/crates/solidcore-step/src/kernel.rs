@@ -546,6 +546,98 @@ pub(crate) fn shell_volume_positive_within_budget(record: &solidcore_record::bre
     shell_sign(record, shell, true)
 }
 
+/// The least share of its faces' summed |flux| a solid's estimated volume must reach before
+/// [`solid_faces_out`] keeps the file's sides on the estimate alone. A body whose faces' fluxes
+/// mostly cancel (a thin wall about the estimate's centre) falls below it and is certified.
+const ESTIMATE_SHARE: f64 = 1.0 / 16.0;
+
+/// Most edge uses a shell may have for [`solid_faces_out`] to estimate its volume first: the
+/// estimate takes 512 surface evaluations per use, some 0.1 ms. A bigger shell goes straight to
+/// the certified check, as it did before the estimate.
+const ESTIMATE_USES: usize = 4_096;
+
+/// Whether the one shell `shell` of a solid without voids, whose faces the file writes
+/// consistently, faces out (`Ok(true)`: the file's sides are kept) or is proved to face in
+/// (`Ok(false)`: the caller turns it outward, #21738).
+///
+/// A quadrature estimate of the volume ([`shell_volume_estimate`]) is tried first: positive by
+/// at least [`ESTIMATE_SHARE`] of the faces' summed |flux|, it keeps the file's sides with no
+/// enclosure. The estimate never turns a shell. Otherwise (an estimate that is negative, near 0
+/// or not made) the sign is certified as before ([`shell_volume_positive_within_budget`]): only a
+/// certified negative sign turns the shell, and a sign not certified is refused, which keeps the
+/// file's sides as well.
+///
+/// The estimate takes milliseconds. The enclosure of a body whose faces' fluxes cancel over a
+/// long trim (a 40-turn coil, a fluted rod with a 720° twist) spends its whole budget, some 0.5 s
+/// per solid, and still ends undecided, keeping the file's sides; on such solids the estimate
+/// gives the same answer without that cost (#24948).
+pub(crate) fn solid_faces_out(record: &solidcore_record::brep::Brep, shell: usize) -> Result<bool, Error> {
+    if shell_volume_estimate(record, shell).is_some_and(|(volume, flux)| volume > ESTIMATE_SHARE * flux) {
+        return Ok(true);
+    }
+    shell_volume_positive_within_budget(record, shell)
+}
+
+/// An estimate of the volume `shell` of `record` encloses, and the sum of its faces' |flux|: the
+/// flux of `(p - c) / 3` out through its faces ([`k::face_flux`], the divergence theorem), `c` the
+/// middle of the record's vertices' box, so a body far from the world origin is estimated as
+/// well as one at it (#23913). Each face is integrated on the surface its pcurves are in, with its
+/// side in the shell. `None` for a shell with a face bounded by no edge loop (the sweep down to
+/// the base does not cover a whole closed surface), with more than [`ESTIMATE_USES`] edge uses, or
+/// one the quadrature cannot evaluate.
+///
+/// No bound comes with it: it may decide to keep a file's sides ([`solid_faces_out`]), never to
+/// turn one.
+pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell: usize) -> Option<(f64, f64)> {
+    use solidcore_record::brep::{Loop, Shell};
+    let Some(Shell::Faces { faces, .. }) = record.shells.get(shell) else { return None };
+    let mut uses = 0usize;
+    for side in faces {
+        let face = record.faces.get(side.face as usize)?;
+        let mut edge_loops = 0;
+        for lp in &face.loops {
+            if let Loop::Edges { edges } = lp {
+                edge_loops += 1;
+                uses = uses.saturating_add(edges.len());
+            }
+        }
+        if edge_loops == 0 || uses > ESTIMATE_USES {
+            return None;
+        }
+    }
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in &record.vertices {
+        for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip(v.point) {
+            *l = l.min(x);
+            *h = h.max(x);
+        }
+    }
+    let centre = solidcore::math::Vec3::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2]));
+    if !(centre.x.is_finite() && centre.y.is_finite() && centre.z.is_finite()) {
+        return None;
+    }
+    let (mut volume, mut flux_sum) = (0.0, 0.0);
+    for side in faces {
+        let face = record.faces.get(side.face as usize)?;
+        let on = face.nurbs.as_ref().unwrap_or(&face.surface);
+        let eval = k::SurfaceEval::new(&c::surface(on).ok()?).ok()?;
+        let curves: Vec<Vec<(k::Curve2, bool)>> = face
+            .loops
+            .iter()
+            .filter_map(|lp| match lp {
+                Loop::Edges { edges } => Some(edges.iter().map(|used| (c::curve2(&used.pcurve), used.forward)).collect()),
+                _ => None,
+            })
+            .collect();
+        let loops: Vec<Vec<(&k::Curve2, bool)>> = curves.iter().map(|lp| lp.iter().map(|(pc, forward)| (pc, *forward)).collect()).collect();
+        let v0 = face.domain.get(1)?.first().copied()?;
+        let flux = k::face_flux(&eval, v0, &loops, &|p| (p - centre) * (1.0 / 3.0))?;
+        volume += if side.forward { flux } else { -flux };
+        flux_sum += flux.abs();
+    }
+    (volume.is_finite() && flux_sum.is_finite()).then_some((volume, flux_sum))
+}
+
 fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_nets: bool) -> Result<bool, Error> {
     use solidcore::mass::enclosure::{EnclosureStop, VolumeSign, volume_sign, volume_sign_within_cells};
     use solidcore_record::brep::Region;
