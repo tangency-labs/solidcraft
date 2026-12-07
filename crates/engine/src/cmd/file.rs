@@ -3135,6 +3135,32 @@ fn host_saving(s: &Session) -> bool {
     HOST_SAVE.with(|slot| slot.borrow().as_ref().is_some_and(|save| save.uid == s.uid))
 }
 
+/// The files a save of the design to `path` writes, so that the digests cached for the other
+/// linked files can stay ([`super::component_link::forget_file_digests`]): the drawings kept in
+/// files of their own and the design, each also where a symbolic link at its path leads, and the
+/// version the design replaces (its `.bak`). Worked out before anything is written, since the
+/// `.bak` can replace a link one of them is. `None` when a link can't be followed.
+pub(super) fn files_to_write(s: &Session, path: &str) -> Option<Vec<std::path::PathBuf>> {
+    let drawings = s.drawing_files.iter().filter(|(id, _)| s.doc.drawing(**id).is_some()).map(|(_, file)| file.as_str());
+    let mut files = Vec::new();
+    for given in drawings.chain([path]) {
+        let given = std::path::Path::new(given);
+        files.push(given.to_path_buf());
+        files.push(solidcraft_io::safe_write::atomic_write_path(given).ok()?);
+    }
+    // The design's own file came last.
+    let backup = solidcraft_io::safe_write::backup_path(files.last()?);
+    files.push(backup);
+    Some(files)
+}
+
+/// `files` ([`files_to_write`]) with their lengths now that the save wrote them. `None` when one
+/// can't be measured, as for the first save of a new file, which has no `.bak` yet: then every
+/// digest is forgotten.
+pub(super) fn measure_written(files: Option<Vec<std::path::PathBuf>>) -> Option<Vec<(std::path::PathBuf, u64)>> {
+    files?.into_iter().map(|file| solidcraft_io::vfs::len(&file.to_string_lossy()).ok().map(|len| (file, len))).collect()
+}
+
 fn write_bytes(
     s: &mut Session,
     path: &str,
@@ -3208,6 +3234,8 @@ fn write_bytes(
     // Atomic, keeping the version being replaced as `<file>.bak`; a watched save reports how far
     // the write is and stops on Cancel until the file is replaced.
     let host_save = host_saving(s);
+    // What a host writes later is not known here: every cached digest is forgotten.
+    let to_write = if host_save { None } else { files_to_write(s, path) };
     // The drawings kept in files of their own go first: a drawing file that can't be written
     // stops the save, so the design's file never leaves out a drawing that is nowhere.
     if !host_save {
@@ -3225,7 +3253,7 @@ fn write_bytes(
             }
         })?
     };
-    super::component_link::forget_file_digests();
+    super::component_link::forget_file_digests(measure_written(to_write).as_deref());
     s.path = Some(path.to_string());
     s.disk = disk;
     s.read_only = false;
