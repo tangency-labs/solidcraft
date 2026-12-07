@@ -74,7 +74,7 @@ pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// `v * d`, component by component.
 #[must_use]
 #[inline]
-pub(crate) fn scaled(v: [f64; 3], d: f64) -> [f64; 3] {
+pub fn scaled(v: [f64; 3], d: f64) -> [f64; 3] {
     [v[0] * d, v[1] * d, v[2] * d]
 }
 
@@ -202,4 +202,100 @@ pub fn signed_unit_angle(normal: [f64; 3], start: [f64; 3], end: [f64; 3]) -> Op
     } else {
         crate::det::atan2(sin, cos)
     })
+}
+
+/// Arc cosine clamped to `0` / `PI` for arguments outside `(-1, 1)`.
+#[must_use]
+pub fn clamped_acos(x: f64) -> f64 {
+    if x >= 1.0 {
+        return 0.0;
+    }
+    if x <= -1.0 {
+        return core::f64::consts::PI;
+    }
+    crate::det::acos(x)
+}
+
+/// Arc sine clamped to `±PI/2` for arguments outside `(-1, 1)`.
+#[must_use]
+pub fn clamped_asin(x: f64) -> f64 {
+    if x >= 1.0 {
+        return core::f64::consts::PI / 2.0;
+    }
+    if x <= -1.0 {
+        return -core::f64::consts::PI / 2.0;
+    }
+    crate::det::asin(x)
+}
+
+/// The angle between `a` and `o` in `[0, PI]`, by the arc cosine of their cosine, or for near
+/// parallel vectors (cosine squared at least 0.81) the arc sine of their sine. `zero_sq` is the
+/// caller's tolerance: a vector whose squared length is within it of zero has no direction
+/// (`None`). A kernel passes its own tolerance context's squared zero.
+#[must_use]
+pub fn angle_between(a: [f64; 3], o: [f64; 3], zero_sq: f64) -> Option<f64> {
+    let v1_len_sq = length_squared(a);
+    let v2_len_sq = length_squared(o);
+    if v1_len_sq.abs() <= zero_sq || v2_len_sq.abs() <= zero_sq {
+        return None;
+    }
+    let dot_prep = dot(a, o);
+    let dot_sign = if dot_prep < 0.0 { -1.0 } else { 1.0 };
+    let dot_squared = (dot_prep * dot_prep) / v1_len_sq / v2_len_sq;
+    let cosine = dot_sign * non_negative_sqrt(dot_squared);
+    Some(if dot_squared < 0.81 {
+        clamped_acos(cosine)
+    } else {
+        let crs = cross(a, o);
+        let crs_norm = length_squared(crs);
+        let mag = non_negative_sqrt(crs_norm / v1_len_sq / v2_len_sq);
+        if cosine < 0.0 {
+            core::f64::consts::PI - clamped_asin(mag)
+        } else {
+            clamped_asin(mag)
+        }
+    })
+}
+
+/// Whether `a` and `o` are parallel to within `ang_tol_deg` degrees either way, and whether they
+/// point against each other (`Some(true)` past a right angle, `None` when either has no length).
+/// `zero_sq` as for [`angle_between`]; an angle it cannot give counts as 0.
+#[must_use]
+pub fn parallel_sense(
+    a: [f64; 3],
+    o: [f64; 3],
+    ang_tol_deg: f64,
+    zero_sq: f64,
+) -> (bool, Option<bool>) {
+    let mut parallel = false;
+    let mut anti = None;
+    if length_squared(a) > EFF_ZERO_SQ && length_squared(o) > EFF_ZERO_SQ {
+        let mut ang = angle_between(a, o, zero_sq).unwrap_or(0.0);
+        if ang > core::f64::consts::PI / 2.0 {
+            ang = core::f64::consts::PI - ang;
+            anti = Some(true);
+        } else {
+            anti = Some(false);
+        }
+        if ang < ang_tol_deg * (core::f64::consts::PI / 180.0) {
+            parallel = true;
+        }
+    }
+    (parallel, anti)
+}
+
+/// `v` with the sense of `like`: itself, or reversed when they point against each other. `None`
+/// for numbers that are not finite or either of no length. `zero_sq` as for [`angle_between`].
+#[must_use]
+pub fn with_sense_of(v: [f64; 3], like: [f64; 3], zero_sq: f64) -> Option<[f64; 3]> {
+    let finite = |v: [f64; 3]| v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+    if !finite(v) || !finite(like) {
+        return None;
+    }
+    if length_squared(v) <= EFF_ZERO_SQ || length_squared(like) <= EFF_ZERO_SQ {
+        return None;
+    }
+    let scale = |v: [f64; 3]| scaled(v, 1.0 / v[0].abs().max(v[1].abs()).max(v[2].abs()));
+    let anti = parallel_sense(scale(v), scale(like), 0.0, zero_sq).1?;
+    Some(if anti { [-v[0], -v[1], -v[2]] } else { v })
 }

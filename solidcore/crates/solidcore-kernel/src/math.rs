@@ -3915,6 +3915,148 @@ mod cad_geom_pins {
         }
     }
 
+    /// Slice 6's kernel code from before it called cad-geom, verbatim on free functions.
+    mod before6 {
+        use crate::geom::tol;
+        use crate::math::{det, Vec3, EFF_ZERO_SQ, PI};
+
+        fn sqrt(x: f64) -> f64 {
+            if x <= 0.0 {
+                0.0
+            } else {
+                det::sqrt(x)
+            }
+        }
+
+        pub fn acos(x: f64) -> f64 {
+            if x >= 1.0 {
+                return 0.0;
+            }
+            if x <= -1.0 {
+                return PI;
+            }
+            det::acos(x)
+        }
+
+        pub fn asin(x: f64) -> f64 {
+            if x >= 1.0 {
+                return PI / 2.0;
+            }
+            if x <= -1.0 {
+                return -PI / 2.0;
+            }
+            det::asin(x)
+        }
+
+        pub fn angle_between(a: Vec3, o: Vec3) -> Option<f64> {
+            let v1_len_sq = a.length_squared();
+            let v2_len_sq = o.length_squared();
+            if tol::is_zero_squared(v1_len_sq) || tol::is_zero_squared(v2_len_sq) {
+                return None;
+            }
+            let dot_prep = a.dot(o);
+            let dot_sign = if dot_prep < 0.0 { -1.0 } else { 1.0 };
+            let dot_squared = (dot_prep * dot_prep) / v1_len_sq / v2_len_sq;
+            let dot = dot_sign * sqrt(dot_squared);
+            if dot_squared < 0.81 {
+                Some(acos(dot))
+            } else {
+                let crs = a.cross(o);
+                let crs_norm = crs.length_squared();
+                let mag = sqrt(crs_norm / v1_len_sq / v2_len_sq);
+                Some(if dot < 0.0 { PI - asin(mag) } else { asin(mag) })
+            }
+        }
+
+        pub fn parallel_sense(a: Vec3, o: Vec3, ang_tol_deg: f64) -> (bool, Option<bool>) {
+            let mut parallel = false;
+            let mut anti = None;
+            if a.length_squared() > EFF_ZERO_SQ && o.length_squared() > EFF_ZERO_SQ {
+                let mut ang = angle_between(a, o).unwrap_or(0.0);
+                if ang > PI / 2.0 {
+                    ang = PI - ang;
+                    anti = Some(true);
+                } else {
+                    anti = Some(false);
+                }
+                if ang < ang_tol_deg * (PI / 180.0) {
+                    parallel = true;
+                }
+            }
+            (parallel, anti)
+        }
+
+        pub fn with_sense_of(v: Vec3, like: Vec3) -> Option<Vec3> {
+            let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+            if !finite(v) || !finite(like) {
+                return None;
+            }
+            if v.length_squared() <= EFF_ZERO_SQ || like.length_squared() <= EFF_ZERO_SQ {
+                return None;
+            }
+            let scaled = |v: Vec3| v * (1.0 / v.x.abs().max(v.y.abs()).max(v.z.abs()));
+            let anti = parallel_sense(scaled(v), scaled(like), 0.0).1?;
+            Some(if anti { -v } else { v })
+        }
+    }
+
+    /// Slice 6: angles between vectors and their sense, with the kernel's tolerance passed in.
+    #[test]
+    fn cad_geom_angles_and_senses_are_bit_identical_to_the_kernels() {
+        let mut g = Gen(0x0006_CAD6);
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let zero_sq = crate::geom::tol::scaled_zero_sq();
+        for _ in 0..N {
+            let (a, b) = (g.v(), g.v());
+            // near parallel and near antiparallel pairs, and tiny vectors
+            let b = match g.next() % 5 {
+                0 => [a[0] * (1.0 + 1e-12), a[1], -a[2] * 1e-13 + a[2]],
+                1 => [-a[0], -a[1] * (1.0 - 1e-12), -a[2]],
+                2 => [b[0] * 1e-13, b[1] * 1e-13, b[2] * 1e-13],
+                _ => b,
+            };
+            let x = g.f();
+            assert_eq!(
+                cad_geom::vector::clamped_acos(x).canon(),
+                before6::acos(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                cad_geom::vector::clamped_asin(x).canon(),
+                before6::asin(x).canon(),
+                "{x}"
+            );
+            assert_eq!(
+                cad_geom::vector::angle_between(a, b, zero_sq).map(Canon::canon),
+                before6::angle_between(v(a), v(b)).map(Canon::canon),
+                "{a:?} {b:?}"
+            );
+            assert_eq!(
+                v(a).angle_between(v(b)).ok().map(Canon::canon),
+                before6::angle_between(v(a), v(b)).map(Canon::canon)
+            );
+            let tol_deg = g.f().abs() % 10.0;
+            assert_eq!(
+                cad_geom::vector::parallel_sense(a, b, tol_deg, zero_sq),
+                before6::parallel_sense(v(a), v(b), tol_deg),
+                "{a:?} {b:?} {tol_deg}"
+            );
+            assert_eq!(
+                v(a).parallel_sense(v(b), tol_deg),
+                before6::parallel_sense(v(a), v(b), tol_deg)
+            );
+            assert_eq!(
+                cad_geom::vector::with_sense_of(a, b, zero_sq).map(bits3),
+                before6::with_sense_of(v(a), v(b)).map(|p| bits3(p.to_array())),
+                "{a:?} {b:?}"
+            );
+            assert_eq!(
+                v(a).with_sense_of(v(b)).map(|p| bits3(p.to_array())),
+                before6::with_sense_of(v(a), v(b)).map(|p| bits3(p.to_array()))
+            );
+        }
+    }
+
     /// cad-geom's refusal reads as the kernel interface's refusal of the same input did.
     #[test]
     fn a_refusal_reads_invalid_argument() {

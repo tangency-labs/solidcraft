@@ -113,26 +113,14 @@ pub fn cbrt(x: f64) -> f64 {
 /// outside `(-1, 1)` (upstream also flags an error beyond `1 + SM_EFF_ZERO`).
 #[must_use]
 pub fn acos(x: f64) -> f64 {
-    if x >= 1.0 {
-        return 0.0;
-    }
-    if x <= -1.0 {
-        return PI;
-    }
-    det::acos(x)
+    cad_geom::vector::clamped_acos(x)
 }
 
 /// `sm_asin` (`smos_ArcSine`): arc sine clamped to `±PI/2` for arguments outside
 /// `(-1, 1)` (upstream also flags an error beyond `1 + SM_EFF_ZERO`).
 #[must_use]
 pub fn asin(x: f64) -> f64 {
-    if x >= 1.0 {
-        return PI / 2.0;
-    }
-    if x <= -1.0 {
-        return -PI / 2.0;
-    }
-    det::asin(x)
+    cad_geom::vector::clamped_asin(x)
 }
 
 /// `SM_DEG2RAD(a)` = `a * (SM_PI / 180.0)`.
@@ -404,22 +392,12 @@ impl Vec3 {
     /// upstream) when either vector has zero length.
     #[must_use]
     pub fn parallel_sense(self, o: Self, ang_tol_deg: f64) -> (bool, Option<bool>) {
-        let mut parallel = false;
-        let mut anti = None;
-        if self.length_squared() > EFF_ZERO_SQ && o.length_squared() > EFF_ZERO_SQ {
-            // SE(): a failed AngleBetween leaves 0.0.
-            let mut ang = self.angle_between(o).unwrap_or(0.0);
-            if ang > PI / 2.0 {
-                ang = PI - ang;
-                anti = Some(true);
-            } else {
-                anti = Some(false);
-            }
-            if ang < deg_to_rad(ang_tol_deg) {
-                parallel = true;
-            }
-        }
-        (parallel, anti)
+        cad_geom::vector::parallel_sense(
+            self.to_array(),
+            o.to_array(),
+            ang_tol_deg,
+            tol::scaled_zero_sq(),
+        )
     }
 
     /// Not upstream: this direction, reversed when it points more than a right angle away from
@@ -430,16 +408,8 @@ impl Vec3 {
     /// still has its sense.
     #[must_use]
     pub fn with_sense_of(self, like: Self) -> Option<Self> {
-        let finite = |v: Self| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
-        if !finite(self) || !finite(like) {
-            return None;
-        }
-        if self.length_squared() <= EFF_ZERO_SQ || like.length_squared() <= EFF_ZERO_SQ {
-            return None;
-        }
-        let scaled = |v: Self| v * (1.0 / v.x.abs().max(v.y.abs()).max(v.z.abs()));
-        let anti = scaled(self).parallel_sense(scaled(like), 0.0).1?;
-        Some(if anti { -self } else { self })
+        cad_geom::vector::with_sense_of(self.to_array(), like.to_array(), tol::scaled_zero_sq())
+            .map(Self::from_array)
     }
 
     /// True when `self` and `o` are perpendicular within `ang_tol_deg` degrees
@@ -834,28 +804,12 @@ impl Vec3 {
     /// [`SolidError::InvalidInput`] when either squared length is within the scaled
     /// zero (`SM_IS_ZERO_SQUARED`); upstream then also reports an angle of `0`.
     pub fn angle_between(self, o: Self) -> Result<f64> {
-        let v1_len_sq = self.length_squared();
-        let v2_len_sq = o.length_squared();
-
-        if tol::is_zero_squared(v1_len_sq) || tol::is_zero_squared(v2_len_sq) {
-            return Err(SolidError::InvalidInput {
+        cad_geom::vector::angle_between(self.to_array(), o.to_array(), tol::scaled_zero_sq()).ok_or(
+            SolidError::InvalidInput {
                 operation: "geom::vector3d::Vec3::angle_between",
                 reason: "zero-length vector",
-            });
-        }
-        let dot_prep = self.dot(o);
-        let dot_sign = if dot_prep < 0.0 { -1.0 } else { 1.0 };
-        let dot_squared = (dot_prep * dot_prep) / v1_len_sq / v2_len_sq;
-        let dot = dot_sign * sqrt(dot_squared);
-
-        if dot_squared < 0.81 {
-            Ok(acos(dot))
-        } else {
-            let crs = self.cross(o);
-            let crs_norm = crs.length_squared();
-            let mag = sqrt(crs_norm / v1_len_sq / v2_len_sq);
-            Ok(if dot < 0.0 { PI - asin(mag) } else { asin(mag) })
-        }
+            },
+        )
     }
 
     /// Signed angle in radians about the unit normal `self`, from unit `start` to unit `end`.
