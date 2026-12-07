@@ -19,9 +19,9 @@ pub(crate) const LABELS: [&str; NEW_COMPONENT + 1] = ["New Body", "Join", "Cut",
 /// The dialog's draft of the component's name, kept in [`Dialog::extra`].
 pub(crate) const NAME: &str = "component_name";
 
-/// Whether the primitive command `cmd` offers New Component: the five solids, not Coil.
+/// Whether the primitive command `cmd` offers New Component: the five solids and Coil.
 pub(crate) fn primitive_offers(cmd: &str) -> bool {
-    matches!(cmd, "solid.box" | "solid.cylinder" | "solid.sphere" | "solid.torus" | "solid.cone")
+    matches!(cmd, "solid.box" | "solid.cylinder" | "solid.sphere" | "solid.torus" | "solid.cone" | "solid.coil")
 }
 
 /// Whether the window is of a feature that offers New Component.

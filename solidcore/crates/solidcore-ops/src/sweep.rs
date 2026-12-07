@@ -4200,6 +4200,39 @@ mod tests {
         assert!((body.volume(1.0e-3).expect("volume") - 96.0).abs() < 1.0e-6);
     }
 
+    /// A whole circle touching the revolve axis must not depend on the position of its seam.
+    #[test]
+    fn full_tangent_circle_revolve_is_independent_of_profile_seam() {
+        let radius = 10.0;
+        for (centre, reference) in [
+            (-10.0, [1.0, 0.0, 0.0]),
+            (10.01, [1.0, 0.0, 0.0]),
+            (10.0, [-1.0, 0.0, 0.0]),
+            (10.0, [1.0, 0.0, 0.0]),
+            (10.0, [0.0, 0.0, 1.0]),
+            (10.0000000001, [1.0, 0.0, 0.0]),
+        ] {
+            let circle = [Curve::Arc {
+                center: [centre, 0.0, 15.91],
+                axis: [0.0, -1.0, 0.0],
+                reference,
+                radius,
+                start: 0.0,
+                end: 2.0 * PI,
+            }];
+            let body = revolve(&circle, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap_or_else(
+                |error| panic!("centre {centre}, reference {reference:?}: {error}"),
+            );
+            body.check_solid().unwrap_or_else(|error| {
+                panic!("centre {centre}, reference {reference:?}: {error}")
+            });
+            assert_eq!(body.solid_count().expect("solid count"), 1);
+            let volume = body.volume(1.0e-3).expect("volume");
+            let expected = 2.0 * PI * PI * centre.abs() * radius * radius;
+            assert!((volume - expected).abs() < 1.0e-3, "{volume} vs {expected}");
+        }
+    }
+
     /// #22655: a sweep's plain call tests its solid for closure only ([`finish_closed`],
     /// `Contract::Closed`), so it decides no volume sign. Since #21968 every extrusion and
     /// revolution SolidCraft made, a cut's tools among them, was proved valid and facing out,
