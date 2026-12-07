@@ -934,3 +934,31 @@ fn a_sweep_makes_one_wall_over_a_spline_in_its_profile() {
     let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(faces(&cold, "Whole"), 1 + 3 + 2);
 }
+
+/// A feature after the sweep that picked an edge of the spline's wall (a fillet of the edge where
+/// it meets the first line) still finds that edge when the spline changes shape: the wall is named
+/// after its curve, not after a span.
+#[test]
+fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SP"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-5, 4], [0, -2], [5, 3], [10, 0]], "ids": ["s1"]}));
+    run(&mut s, "sketch.line", json!({"points": ["s1.end", [10, -8], [-10, -8], "s1.start"], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    sweep(&mut s, "SP", "Swept", json!({})).unwrap();
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20]], "radius": 1, "body": "Swept", "name": "Round1"}));
+    let round = s.doc.find_feature("Round1").unwrap().id;
+    let ok = |s: &Session| s.model.results.iter().find(|r| r.id == round).is_some_and(|r| r.error.is_none());
+    assert!(ok(&s));
+    let before = s.world_state().unwrap().body("Swept").unwrap().body.face_count();
+    // Move the middle fit point: the spline changes shape, its spans with it.
+    let sketch = s.doc.find_feature("SP").unwrap().id;
+    let sk = s.model.state().sketch(sketch).unwrap().sketch.clone();
+    let solidcraft_sketch::CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!("a spline") };
+    let middle = sk.points[pts[2]].id.clone();
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.move_point", json!({"point": middle, "to": [0, -5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(ok(&s), "the fillet still finds its edge");
+    assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
+}
