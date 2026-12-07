@@ -891,6 +891,11 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     rows.push(Item::sep());
     rows.push(row("document.metadata", &format!("{}…", app.tr_label("Design Properties")), "", "settings", shown));
+    // The open drawing's own settings, beside the design's: only while a drawing is open in Drawing.
+    if crate::drawing_workspace::drawing_settings::available(app) {
+        let id = crate::drawing_workspace::drawing_settings::COMMAND;
+        rows.push(row(id, &format!("{}…", tr!(app, "cmd.drawing_set")), "", "settings", shown));
+    }
     rows.push(row("file.verify", tr!(app, "cmd.file.verify"), &key("file.verify"), "shield", shown && app.session.path.is_some()));
     rows.push(Item::sep());
     let mut settings = vec![
@@ -994,6 +999,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "file.export_sdf" => FileAction::Command("file.export_sdf").run(app),
         "document.metadata" => FileAction::Command("document.metadata").run(app),
         "drawing.export" | "drawing.print" => app.start(id),
+        "drawing.set" => FileAction::Command("drawing.set").run(app),
         "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
@@ -3508,7 +3514,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         // Alt+1 to Alt+9 show the shown design's first to ninth view (Ctrl+1 to Ctrl+7 keep
-        // turning the view cube).
+        // turning the view).
         if shown
             && mods.alt
             && !mods.command

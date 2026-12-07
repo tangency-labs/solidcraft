@@ -396,6 +396,8 @@ fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<us
             if pts.len() < 2 {
                 return Err(bad(cmd, "a circle needs two points to split at"));
             }
+            // An arc has no radius of its own for a pattern relation to follow (#27474).
+            sk.release_pattern_radius(ci);
             let mut chain = pts.clone();
             if let Some(f) = pts.first() {
                 chain.push(*f);
