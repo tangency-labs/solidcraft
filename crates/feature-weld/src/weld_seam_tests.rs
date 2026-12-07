@@ -256,6 +256,12 @@ fn bad_seams_are_refused_as_invalid_input() {
         assert!(bad(SeamWeld { shows: nugget(depth), ..ok.clone() }), "depth {depth}");
         assert!(bad(SeamWeld { shows: SeamShows::Nugget { depth }, ..ok.clone() }), "depth {depth}");
     }
+    // a 2 mm seam half into two 4 mm sheets would reach 2 mm, past its 1 mm half width: a quarter
+    // fits, and builds as half circles
+    let deep = |depth: f64| SeamWeld { width: 2.0, thicknesses: vec![4.0, 4.0], shows: nugget(depth), ..ok.clone() };
+    let refused = seam_weld(&deep(0.5));
+    assert!(matches!(refused, Err(SeamRefusal::NuggetDeeperThanWide { fits }) if (fits - 0.25).abs() < 1e-12), "{refused:?}");
+    assert!(seam_weld(&deep(0.25)).is_ok());
     // centre 5e8 out, but the long way round over the top reaches y = 1.01e9, past the size limit
     let bulge = SeamPiece::Arc { center: [0.0, 5e8, 0.0], to: [1e8, 0.0, 0.0], turn: Turn::Right };
     assert!(bad(SeamWeld { start: [-1e8, 0.0, 0.0], path: vec![bulge], ..ok }));
@@ -478,6 +484,9 @@ fn a_seam_along_a_tube_s_axis_has_each_zone_its_closed_form() {
     // the nugget is not built on curved sheets yet
     let nugget = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::MarksAndNugget { depth: 0.5 });
     assert!(matches!(nugget, Err(SeamRefusal::NotBuiltOnCurved(_))), "{nugget:?}");
+    // an end picked 10 mm off the picked face is refused, not seen along the line onto it
+    let (_, _, off) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(62.5, phi, 10.0) }], W);
+    assert!(matches!(off, Err(SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::PointOffFace })), "{off:?}");
 }
 
 /// T343: a seam ending near the shells' end (z = 15): its band past the edge is refused; with the
@@ -492,6 +501,27 @@ fn a_seam_near_a_tube_s_end_is_refused_or_drawn_without_its_edge_zone() {
     assert_eq!(site.room, R[1]);
     let got = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::Marks).unwrap();
     assert_eq!(got.pieces.len(), 4, "{:?}", got.pieces.iter().map(|p| (p.side, p.zone)).collect::<Vec<_>>());
+}
+
+/// T343: an upper sheet whose inside is a cone touches the lower shell at the seam's start
+/// (z = -10) and lifts 0.01 per mm along it: 0.2 apart at the end, refused there.
+#[test]
+fn a_seam_whose_sheets_part_along_it_is_refused() {
+    let l = |a: [f64; 3], b: [f64; 3]| profiles::ProfileCurve::Line { start: a, end: b };
+    let inside = |z: f64| 51.5 + 0.01 * (z + 10.0);
+    let p = [
+        l([inside(-15.0), 0.0, -15.0], [52.5, 0.0, -15.0]),
+        l([52.5, 0.0, -15.0], [52.5, 0.0, 15.0]),
+        l([52.5, 0.0, 15.0], [inside(15.0), 0.0, 15.0]),
+        l([inside(15.0), 0.0, 15.0], [inside(-15.0), 0.0, -15.0]),
+    ];
+    let upper = profiles::revolve_curves(&p, [0.0; 3], [0.0, 0.0, 1.0], 1.0, true, None).unwrap();
+    let lower = shell(50.0, 51.5, 1.0);
+    let (phi, start) = (0.5, at(52.5, 0.5, -10.0));
+    let out = at(1.0, phi, 0.0);
+    let face = upper.face_hits_by_ray(add(start, scale(out, 5.0)), scale(out, -1.0)).unwrap()[0].face;
+    let got = seam_site_curved(&[&lower, &upper], 1, face, start, &[SeamPiece::Line { to: at(52.5, phi, 10.0) }], W);
+    assert!(matches!(got, Err(SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::SheetsApart { gap, .. } }) if (gap - 0.2).abs() < 1e-6), "{got:?}");
 }
 
 /// T343: a seam round two radians of the tube turns past a quarter turn from its start's line:

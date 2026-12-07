@@ -65,7 +65,8 @@ use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, thicken};
 
 use crate::weld_spot::{
-    MARKS, MarkTop, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotZone, check_sheets, positive, reach as sheet_reach, spot_site, spot_site_curved,
+    MARKS, MarkTop, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotZone, check_sheets, crossed_sheets, positive, reach as sheet_reach, spot_site,
+    spot_site_curved,
 };
 
 /// Why a seam is refused.
@@ -103,6 +104,10 @@ pub enum SeamRefusal {
     /// seam's width of its path, or the face does not reach under all of it.
     #[error("an edge of face {face} of sheet {sheet} lies within half the seam's width of its path")]
     EdgeInsideSeam { sheet: usize, face: usize },
+    /// The nugget would reach deeper into a sheet than half the seam's width, where its circular
+    /// sides would bulge past the band. `fits` is the largest depth fraction that fits.
+    #[error("a seam nugget this deep is deeper than half the seam's width; at most {fits} of each sheet fits")]
+    NuggetDeeperThanWide { fits: f64 },
     /// Something not built on curved sheets yet, named.
     #[error("{0} on curved sheets is not built yet")]
     NotBuiltOnCurved(&'static str),
@@ -266,6 +271,11 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
             }
             if f * lower.min(upper) < tol {
                 return bad("a seam nugget so shallow that it is thinner than the zone tolerance");
+            }
+            // a circular side deeper than half the width would pass its widest point before
+            // the rim and bulge past the band
+            if f * lower.max(upper) > radii[1] {
+                return Err(SeamRefusal::NuggetDeeperThanWide { fits: radii[1] / lower.max(upper) });
             }
             Some([f * lower, f * upper])
         }
@@ -524,8 +534,9 @@ pub fn site(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path:
 ///
 /// # Errors
 /// [`SeamRefusal::Invalid`] for an empty path or a path point that is not finite;
-/// [`SeamRefusal::AtJoint`] with [`spot_site_curved`]'s refusal at the start;
-/// [`SeamRefusal::ArcTighterThanSeam`]; [`SeamRefusal::FaceNotSingleValued`] and
+/// [`SeamRefusal::AtJoint`] with [`spot_site_curved`]'s refusal at the start, and at a later
+/// joint [`SpotRefusal::PointOffFace`] off the picked face or the sheets apart or overlapping
+/// along the line there; [`SeamRefusal::ArcTighterThanSeam`]; [`SeamRefusal::FaceNotSingleValued`] and
 /// [`SeamRefusal::EdgeInsideSeam`] where the stack does not take the seam. The errors of the
 /// kernel calls otherwise.
 pub fn seam_site_curved(sheets: &[&Body], picked: usize, face: usize, start: [f64; 3], path: &[SeamPiece], width: f64) -> Result<SeamSite> {
@@ -537,6 +548,18 @@ pub fn seam_site_curved(sheets: &[&Body], picked: usize, face: usize, start: [f6
     }
     let first = spot_site_curved(sheets, picked, face, start, width).map_err(|why| SeamRefusal::AtJoint { joint: 0, why })?;
     let u = first.normal;
+    let tol = profiles::zone_tolerance()?;
+    // every joint picked on the picked face, as the start is: a point off it would be seen along
+    // the line as if it were on it
+    let Some(&on) = sheets.get(picked) else {
+        return bad("a picked sheet not in the list");
+    };
+    for (i, piece) in path.iter().enumerate() {
+        let to = piece.to();
+        if on.face_normal_at(face, solidcraft_kernel::api::record::Vec3::new(to[0], to[1], to[2]))?.is_none() {
+            return Err(SeamRefusal::AtJoint { joint: i + 1, why: SpotRefusal::PointOffFace });
+        }
+    }
     // the path seen along the line: each point taken onto the plane square to it at the start
     let onto = |p: [f64; 3]| sub(p, scale(u, dot(sub(p, start), u)));
     let seen: Vec<SeamPiece> = path
@@ -546,7 +569,6 @@ pub fn seam_site_curved(sheets: &[&Body], picked: usize, face: usize, start: [f6
             SeamPiece::Arc { center, to, turn } => SeamPiece::Arc { center: onto(center), to: onto(to), turn },
         })
         .collect();
-    let tol = profiles::zone_tolerance()?;
     let laid = lay(start, &seen, u, tol)?;
     let (band, edge) = (width / 2.0, MARKS.edge * width / 2.0);
     for (i, piece) in laid.iter().enumerate() {
@@ -583,6 +605,12 @@ pub fn seam_site_curved(sheets: &[&Body], picked: usize, face: usize, start: [f6
                 Under::NotSingleValued => return Err(SeamRefusal::FaceNotSingleValued { sheet: s.sheet, face: f }),
             }
         }
+    }
+    // the sheets touching along the line at every joint, as at the start (each face crossed is
+    // single-valued over the column now): a curved sheet that lifts away from the next one along
+    // the seam is refused
+    for (i, piece) in path.iter().enumerate() {
+        crossed_sheets(sheets, on, face, piece.to(), u, scale(u, -1.0), tol, true).map_err(|why| SeamRefusal::AtJoint { joint: i + 1, why })?;
     }
     let shift = sub(first.at, start);
     Ok(SeamSite { start: first.at, path: seen.iter().map(|p| p.moved(shift)).collect(), normal: u, sheets: first.sheets, room })

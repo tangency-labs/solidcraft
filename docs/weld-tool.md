@@ -114,7 +114,9 @@ Choices are saved as names: `side` is `arrow` or `other`; `ends` is `square`,
 `pin` or `dent` (a resistance seam reads `ball` as its nugget alone, `marks_ball`
 as its marks and nugget, anything else as its marks); `nugget_depth`, a seam's only,
 is the fraction of each sheet its nugget reaches into, over 0 and under 1, half when
-left out; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
+left out. The nugget is built only for a resistance seam through two flat sheets: on
+curved sheets `ball` and `marks_ball` are refused (pick `marks` there), and a fusion
+seam keeps `nugget_depth` but does not draw it; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
 `concave`. Butt and plug open flat; the others open convex.
 `field_weld` and `all_around` remain saved settings for the future symbol editor
 and closed-path detection; they have no panel controls. Tack is a type.

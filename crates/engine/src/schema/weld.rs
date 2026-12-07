@@ -57,9 +57,15 @@ mod tests {
             json!({"weld_type":"fillet","ndt":{"methods":{"XR":10}}}),
             json!({"weld_type":"fillet","ndt":{"methods":{"UT":0}}}),
             json!({"weld_type":"fillet","wps":"two\nlines"}),
+            json!({"weld_type":"fillet","nugget_depth":0.3}),
+            json!({"weld_type":"seam","nugget_depth":1}),
+            json!({"weld_type":"seam","nugget_depth":0}),
         ] {
             assert!(s.execute("weld.create", &invalid).is_err(), "{invalid}");
         }
+        s.execute("weld.create", &json!({"weld_type":"seam","spot_look":"marks_ball","nugget_depth":0.3})).unwrap();
+        let seam = &s.doc.welds.last().unwrap().settings;
+        assert_eq!((seam.spot_look.as_str(), seam.nugget_depth), ("marks_ball", Some(0.3)));
         s.execute("weld.create", &json!({"weld_type":"fillet","spans":{"count":2,"length_mm":"1 cm","pitch_mm":"40 mm"}})).unwrap();
         let spans = s.doc.welds.last().unwrap().settings.spans.as_ref().unwrap();
         assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (2, 10., 40.));
