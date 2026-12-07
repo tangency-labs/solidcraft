@@ -285,7 +285,7 @@ fn data_rows(rows: &mut Vec<Report>, data: &PropertyData) {
         }
         PropertyData::BearingUltimateStrength { pa, edge_distance_ratio } | PropertyData::BearingYieldStrength { pa, edge_distance_ratio } => {
             numbers(rows, "σ", &[*pa], "Pa");
-            numbers(rows, "e/D", &[*edge_distance_ratio], "");
+            value(rows, "e/D", Some(edge_distance_ratio.to_string()), "");
         }
         PropertyData::Hardness { scale, value: number } => value(rows, &schema_id(scale), Some(number.to_string()), ""),
         PropertyData::HeatDeflection { k, load_pa } => {
