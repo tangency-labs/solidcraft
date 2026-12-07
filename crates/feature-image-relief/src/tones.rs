@@ -67,6 +67,19 @@ fn along(i: i64, len: usize, tiled: bool) -> usize {
     (if tiled { i.rem_euclid(n) } else { i.clamp(0, n - 1) }) as usize
 }
 
+/// The sum of a line's pixels from `l` before its first to `l` after it, as [`along`] reads them past
+/// its ends: in a step for each pixel of the line, however far past them `l` reaches.
+fn first_sum(line: &[f64], l: i64, tiled: bool) -> f64 {
+    let n = line.len().max(1) as i64;
+    let at = |i: i64| line.get(along(i, line.len(), tiled)).copied().unwrap_or(0.0);
+    if tiled {
+        // Whole rounds of the line, and the part of one left over.
+        let (rounds, left) = ((2 * l + 1) / n, (2 * l + 1) % n);
+        return rounds as f64 * line.iter().sum::<f64>() + (-l..left - l).map(at).sum::<f64>();
+    }
+    l as f64 * at(0) + (0..=l.min(n - 1)).map(at).sum::<f64>() + (l - n + 1).max(0) as f64 * at(n - 1)
+}
+
 /// `values` (`w` × `h`) blurred by a Gaussian of `sigma` pixels, as three box averages each way: a
 /// box of `2 l + 1` whole pixels and a share `a` of one more at each end, which has exactly a
 /// third of the variance. An image light to its edge stays so: past it the edge's pixels go on.
@@ -85,7 +98,7 @@ fn blurred(values: &[f32], w: usize, h: usize, sigma: f64, tiled: bool) -> Vec<f
                 line.clear();
                 line.extend((0..len).map(|i| f64::from(values.get(start + i * step).copied().unwrap_or(0.0))));
                 let at = |i: i64| line.get(along(i, len, tiled)).copied().unwrap_or(0.0);
-                let mut sum: f64 = (-l..=l).map(at).sum();
+                let mut sum = first_sum(&line, l, tiled);
                 for i in 0..len {
                     let c = i as i64;
                     if let Some(v) = values.get_mut(start + i * step) {
@@ -142,6 +155,25 @@ mod tests {
         let round = blurred(&corner, 20, 20, 2.0, true);
         assert!((round[1] - round[19]).abs() < 1e-6 && round[19] > 0.01, "{} {}", round[1], round[19]);
         assert!(blurred(&[0.7; 400], 20, 20, 3.0, false).iter().all(|v| (v - 0.7).abs() < 1e-5));
+    }
+
+    /// A line's first sum is that of the pixels one by one, for a reach within the line and for one
+    /// many times as long. A blur as wide as an image a million pixels long and one high (its
+    /// columns' sums once took a million steps each, hours in all) leaves an even image as it is.
+    #[test]
+    fn a_blur_far_wider_than_a_line_is_summed_at_once() {
+        let line = [0.2, 0.9, 0.4, 0.7, 0.1];
+        for n in 1..=line.len() {
+            for (l, tiled) in (0..23).flat_map(|l| [(l, false), (l, true)]) {
+                let one_by_one: f64 = (-l..=l).map(|i| line[along(i, n, tiled)]).sum();
+                let sum = first_sum(&line[..n], l, tiled);
+                assert!((sum - one_by_one).abs() < 1e-12, "{n} pixels, {l} each way, tiled {tiled}: {sum}, not {one_by_one}");
+            }
+        }
+        let long = 1_000_000;
+        for (w, h) in [(long, 1), (1, long)] {
+            assert!(blurred(&vec![0.7; long], w, h, long as f64, false).iter().all(|v| (v - 0.7).abs() < 1e-5));
+        }
     }
 
     /// Levels spread evenly from black to white, cut off past them; a threshold leaves two, and the

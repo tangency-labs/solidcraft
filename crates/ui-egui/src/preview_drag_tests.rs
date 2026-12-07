@@ -378,3 +378,18 @@ fn an_image_relief_shows_coarse_until_the_one_asked_is_made() {
     pv.poll(key, stream);
     assert!(tall(&pv, 6.0) && pv.running.is_none() && progress.is_cancelled() && pv.shown_key.is_none());
 }
+
+/// An image saved anew under the same name is another preview, for a new relief and an edited one;
+/// the same file is the same.
+#[test]
+fn a_file_changed_under_the_same_name_is_another_preview() {
+    let path = crate::scenario::image_file(b"one image");
+    let new = vec![("mesh.image_relief".to_string(), json!({"face":[1, 5, 8], "path":path}))];
+    let edit = vec![("timeline.redefine".to_string(), json!({"feature":3, "command":"mesh.image_relief", "params":{"path":path}}))];
+    let keys = || [&new, &edit].map(|c| job_key(c, 1, colors()));
+    let before = keys();
+    assert_eq!(keys(), before);
+    std::fs::write(&path, b"another, longer image").unwrap();
+    let after = keys();
+    assert!(before[0] != after[0] && before[1] != after[1]);
+}

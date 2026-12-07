@@ -35,6 +35,7 @@ use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::{FaceSurface, MESH_MIN_ANGLE, MeshSpec, ShapeLimit, face_surface, probe, watch};
+use solidcraft_math::Vec3Geom;
 
 use border::Border;
 use map::FaceMap;
@@ -139,7 +140,7 @@ pub struct Relief {
     pub tile: bool,
     /// The longest triangle side asked where the image has a slope (mm).
     pub resolution: f64,
-    /// The most triangles the result may have.
+    /// The most triangles the result may have; on a mesh body, besides as many as the body has.
     pub max_triangles: usize,
 }
 
@@ -193,6 +194,9 @@ pub struct Laid {
     under: Vec<Option<Under>>,
     /// How many of the first points are a mesh body's own (none of a solid's mesh).
     bodys_own: usize,
+    /// How many triangles a mesh body has of its own, which do not count as the relief's (0 for a
+    /// solid).
+    bodys_triangles: usize,
     /// The one direction every point moves along, when the surface faces it all over.
     along: Option<Vec3>,
 }
@@ -297,7 +301,7 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
     if stats.unshaped.iter().any(|u| u.face == r.face && u.limits.contains(&ShapeLimit::Points)) {
         return Err(ReliefError::TooFine);
     }
-    within(mesh.triangles.len(), r, true)?;
+    within(mesh.triangles.len(), 0, r, true)?;
     // The points inside the face: on its triangles and on no other face's.
     let n = mesh.positions.len();
     let (mut on_face, mut elsewhere) = (vec![false; n], vec![false; n]);
@@ -326,7 +330,7 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
     let mut under = vec![None; n];
     for (i, normal) in normals.into_iter().enumerate() {
         let normal = match normal {
-            Ok(Some(v)) => map::unit(v),
+            Ok(Some(v)) => v.normalized(),
             Ok(None) => continue,
             Err(_) => None,
         };
@@ -345,7 +349,7 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
         }
     }
     let part = mesh.tri_face.iter().map(|&f| u32::from(f as usize != r.face)).collect();
-    Ok(Laid { positions: mesh.positions, triangles: mesh.triangles, part, under, bodys_own: 0, along: None })
+    Ok(Laid { positions: mesh.positions, triangles: mesh.triangles, part, under, bodys_own: 0, bodys_triangles: 0, along: None })
 }
 
 /// How far a tip moves at most, in heights of the relief ([`tip_way`]): a needle's would shoot off.
@@ -364,13 +368,13 @@ fn tip_way(positions: &[Vec3], triangles: &[[u32; 3]], tri_face: &[u32], face: u
             let k = t.iter().position(|&i| i as usize == tip)?;
             let at = |j: usize| positions.get(t[(k + j) % 3] as usize).copied();
             let (p, a, b) = (at(0)?, at(1)?, at(2)?);
-            let normal = map_cross(a - p, b - p);
-            let angle = map_dot(normal, normal).sqrt().atan2(map_dot(a - p, b - p));
-            Some((map::unit(normal)?, angle))
+            let normal = (a - p).cross(b - p);
+            let angle = normal.len().atan2((a - p).dot(b - p));
+            Some((normal.normalized()?, angle))
         })
         .collect();
-    let middle = map::unit(round.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, (n, w)| s + *n * *w))?;
-    let (lean, all) = round.iter().fold((0.0, 0.0), |(s, all), (n, w)| (s + map_dot(*n, middle) * w, all + w));
+    let middle = (round.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, (n, w)| s + *n * *w)).normalized()?;
+    let (lean, all) = round.iter().fold((0.0, 0.0), |(s, all), (n, w)| (s + (*n).dot(middle) * w, all + w));
     let lean = lean / all;
     (lean > 0.0).then(|| middle * (1.0 / lean).min(TIP_MOST))
 }
@@ -404,7 +408,7 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
     // patch (which faces that way all over) still does, and cannot fold, however steeply an
     // earlier relief's walls under it are lifted into new ones. Otherwise a point moves along its
     // own normal, and a triangle that turns over on the way is a fold.
-    let faces = |[a, b, c]: [Vec3; 3], n: Vec3| map_dot(map_cross(b - a, c - a), n) > 0.0;
+    let faces = |[a, b, c]: [Vec3; 3], n: Vec3| (b - a).cross(c - a).dot(n) > 0.0;
     let corners = |t: &[u32; 3]| Some([*positions.get(t[0] as usize)?, *positions.get(t[1] as usize)?, *positions.get(t[2] as usize)?]);
     let unfolded = |tris: &[[u32; 3]]| -> f64 {
         match laid.along {
@@ -441,7 +445,7 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
         triangles = thin::thin(from, &positions, &triangles, &on, r.resolution, may_go, unfolded);
         go_on()?;
     }
-    within(triangles.len(), r, false)?;
+    within(triangles.len(), laid.bodys_triangles, r, false)?;
     let fits = passes(from, &positions, &triangles, r.resolution);
     if fits < 1.0 {
         return Err(ReliefError::Crosses { max_height: r.height * fits, base: r.base * fits });
@@ -452,9 +456,11 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
     Ok(ReliefMesh { positions, triangles, moved })
 }
 
-/// Refuses `count` triangles when the result `r` asks may not have as many; `raw`: they are still
-/// to be thinned, and may be [`BEFORE_THINNING`] times more.
-pub(crate) fn within(count: usize, r: &Relief, raw: bool) -> Result<(), ReliefError> {
+/// Refuses `count` triangles when the result `r` asks may not have as many besides `own`, the mesh
+/// body's before the relief; `raw`: they are still to be thinned, and may be [`BEFORE_THINNING`]
+/// times more.
+pub(crate) fn within(count: usize, own: usize, r: &Relief, raw: bool) -> Result<(), ReliefError> {
+    let count = count.saturating_sub(own);
     if raw {
         return if count > r.max_triangles.saturating_mul(BEFORE_THINNING) { Err(ReliefError::TooFine) } else { Ok(()) };
     }
@@ -588,13 +594,13 @@ fn folds_at([a, b, c]: [Vec3; 3], [a1, b1, c1]: [Vec3; 3]) -> f64 {
     // its dot with the normal before the move: q(s) = k0 + k1 s + k2 s².
     let (e1, e2) = (b - a, c - a);
     let (d1, d2) = ((b1 - a1) - e1, (c1 - a1) - e2);
-    let n0 = map_cross(e1, e2);
-    let k0 = map_dot(n0, n0);
+    let n0 = e1.cross(e2);
+    let k0 = n0.dot(n0);
     if !(k0 > 0.0) {
         return f64::INFINITY;
     }
-    let k1 = map_dot(map_cross(e1, d2) + map_cross(d1, e2), n0);
-    let k2 = map_dot(map_cross(d1, d2), n0);
+    let k1 = (e1.cross(d2) + d1.cross(e2)).dot(n0);
+    let k2 = d1.cross(d2).dot(n0);
     first_root(k0, k1, k2)
 }
 
@@ -609,14 +615,6 @@ fn first_root(k0: f64, k1: f64, k2: f64) -> f64 {
     }
     let r = disc.sqrt();
     [(-k1 - r) / (2.0 * k2), (-k1 + r) / (2.0 * k2)].into_iter().filter(|s| *s > 0.0).fold(f64::INFINITY, f64::min)
-}
-
-fn map_dot(a: Vec3, b: Vec3) -> f64 {
-    a.x * b.x + a.y * b.y + a.z * b.z
-}
-
-fn map_cross(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
 }
 
 #[cfg(test)]

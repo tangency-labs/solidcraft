@@ -16,3 +16,4 @@ image = { workspace = true, features = ["jpeg"] }
 cad-values = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
+solidcraft-math = { workspace = true }

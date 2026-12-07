@@ -1171,14 +1171,29 @@ fn joined_ahead(app: &SolveApp, cmds: &[(String, Value)]) -> Option<(Vec<(String
     Some((ok, evaluated))
 }
 
-/// What tells one preview computation from another: its commands, the document revision they
-/// run on and the colours.
+/// What tells one preview computation from another: its commands, the files they read as they are
+/// now, the document revision they run on and the colours.
 fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_string(cmds).unwrap_or_default().hash(&mut h);
+    for (_, params) in cmds {
+        hash_files(params, &mut h);
+    }
     revision.hash(&mut h);
     format!("{colors:?}").hash(&mut h);
     h.finish()
+}
+
+/// Hashes when the file each `path` in `params` names was last changed, and its size: another image
+/// saved under the same name is another preview.
+fn hash_files(params: &Value, h: &mut impl Hasher) {
+    for (key, value) in params.as_object().into_iter().flatten() {
+        match value {
+            Value::String(path) if key == "path" && !path.trim().is_empty() => solidcraft_engine::io::vfs::stamp(path).hash(h),
+            Value::Object(_) => hash_files(value, h),
+            _ => {}
+        }
+    }
 }
 
 /// The commands for a quick, coarse preview of `cmds`, shown until theirs is computed: an image
@@ -2113,9 +2128,10 @@ fn mark_grown(sc: &mut GpuScene, before: &ModelState, grown: &solidcraft_engine:
 }
 
 /// Does the triangle lie on the surface `index` holds: its corners, the middles of its sides
-/// and its centroid all on it?
+/// and its centroid all on it? One of the surface's own triangles is, with nothing to measure:
+/// nearly all of a dense mesh body where a feature changed a part of it.
 fn on_surface(index: &SurfaceIndex, [a, b, c]: [Vec3; 3]) -> bool {
-    [a, b, c, (a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0, (a + b + c) / 3.0].into_iter().all(|p| index.contains(p))
+    index.has([a, b, c]) || [a, b, c, (a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0, (a + b + c) / 3.0].into_iter().all(|p| index.contains(p))
 }
 
 /// Points of one face the vote in [`new_faces`] asks about: every centroid of a face with no
@@ -2226,6 +2242,16 @@ struct SurfaceIndex {
     cell: [f64; 3],
     res: usize,
     cells: Vec<Vec<u32>>,
+    /// The triangles by their corners ([`corners_key`]), once asked for.
+    own: std::cell::OnceCell<std::collections::HashSet<[[u64; 3]; 3]>>,
+}
+
+/// A triangle by its corners alone, whichever of them it starts from.
+fn corners_key(t: &[Vec3; 3]) -> [[u64; 3]; 3] {
+    // Adding zero makes a -0 the 0 it equals.
+    let mut key = t.map(|p| [p.x, p.y, p.z].map(|v| (v + 0.0).to_bits()));
+    key.sort_unstable();
+    key
 }
 
 impl SurfaceIndex {
@@ -2245,7 +2271,7 @@ impl SurfaceIndex {
         let mut res = ((tris.len() as f64).cbrt().round() as usize).clamp(1, 48);
         loop {
             let cell = [ext[0] / res as f64, ext[1] / res as f64, ext[2] / res as f64];
-            let mut index = SurfaceIndex { tris: Vec::new(), tol, lo, cell, res, cells: vec![Vec::new(); res * res * res] };
+            let mut index = SurfaceIndex { tris: Vec::new(), tol, lo, cell, res, cells: vec![Vec::new(); res * res * res], own: Default::default() };
             let mut entries = 0usize;
             'fill: for (i, t) in tris.iter().enumerate() {
                 let (a, b) = index.range(t);
@@ -2289,6 +2315,11 @@ impl SurfaceIndex {
         (a, b)
     }
 
+    /// Is the triangle one of the surface's own?
+    fn has(&self, corners: [Vec3; 3]) -> bool {
+        self.own.get_or_init(|| self.tris.iter().map(corners_key).collect()).contains(&corners_key(&corners))
+    }
+
     /// Does `p` lie on the surface?
     fn contains(&self, p: Vec3) -> bool {
         let (x, y, z) = (self.cell_of(p.x, 0), self.cell_of(p.y, 1), self.cell_of(p.z, 2));
@@ -2296,7 +2327,10 @@ impl SurfaceIndex {
         cell.iter().filter_map(|i| self.tris.get(*i as usize)).any(|[a, b, c]| {
             #[cfg(test)]
             TRIANGLES_MEASURED.with(|n| n.set(n.get() + 1));
-            point_triangle_dist(p, *a, *b, *c) < self.tol
+            // Farther than the tolerance from the triangle's box is farther from the triangle: most of
+            // a dense mesh's in the cell, told without measuring them.
+            let off = (a.min(*b).min(*c) - p).max(p - a.max(*b).max(*c));
+            off.x < self.tol && off.y < self.tol && off.z < self.tol && point_triangle_dist(p, *a, *b, *c) < self.tol
         })
     }
 }
@@ -3528,6 +3562,19 @@ mod tests {
             assert_eq!(index.contains(p), brute_force_on_surface(&m, p), "{p:?}");
         }
         assert!(SurfaceIndex::new(&Mesh::default()).is_none());
+    }
+
+    /// A surface's own triangle is on it with nothing measured, whichever corner it starts from; a
+    /// triangle lifted off it is not on it.
+    #[test]
+    fn a_surfaces_own_triangles_are_on_it_unmeasured() {
+        let m = sheet(40, 0.0);
+        let index = SurfaceIndex::new(&m).unwrap();
+        let before = TRIANGLES_MEASURED.with(std::cell::Cell::get);
+        assert!(m.triangles.iter().filter_map(|t| m.tri(t)).all(|[a, b, c]| on_surface(&index, [b, c, a])));
+        assert_eq!(TRIANGLES_MEASURED.with(std::cell::Cell::get), before);
+        let lifted = m.tri(&m.triangles[0]).unwrap().map(|p| p + Vec3::Z);
+        assert!(!on_surface(&index, lifted));
     }
 
     /// How many triangles classifying the faces of a sheet of `n × n` squares, against an old

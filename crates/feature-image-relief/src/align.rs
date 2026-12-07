@@ -7,19 +7,13 @@
 use std::collections::HashMap;
 
 use cad_values::Vec3;
-
-use crate::{map_cross, map_dot};
+use solidcraft_math::Vec3Geom;
 
 /// The most passes over the face's sides: each pass turns a side at most once per triangle.
 const PASSES: usize = 12;
 
 /// A turn must flatten the pair by at least this much (cosine of the angle between normals).
 const GAIN: f64 = 1e-6;
-
-fn unit(v: Vec3) -> Option<Vec3> {
-    let l = map_dot(v, v).sqrt();
-    (l > 0.0 && l.is_finite()).then(|| v * (1.0 / l))
-}
 
 /// Turns sides of `face`'s triangles (as in [`fold_limit`](crate)) whose pair meets flatter
 /// across the other diagonal at the moved points `to`, keeping every triangle facing as it did
@@ -35,7 +29,7 @@ pub(crate) fn align_edges(from: &[Vec3], to: &[Vec3], triangles: &mut [[u32; 3]]
     let at = |ps: &[Vec3], i: u32| ps.get(i as usize).copied();
     let normal = |ps: &[Vec3], a: u32, b: u32, c: u32| -> Option<Vec3> {
         let (a, b, c) = (at(ps, a)?, at(ps, b)?, at(ps, c)?);
-        Some(map_cross(b - a, c - a))
+        Some((b - a).cross(c - a))
     };
     let mut turned = 0;
     for _ in 0..PASSES {
@@ -65,20 +59,20 @@ pub(crate) fn align_edges(from: &[Vec3], to: &[Vec3], triangles: &mut [[u32; 3]]
                     let (o1, o2) = (normal(from, a, b, c)?, normal(from, b, a, d)?);
                     let (p1, p2) = (normal(from, a, d, c)?, normal(from, d, b, c)?);
                     let o = o1 + o2;
-                    let tiny = 1e-9 * map_dot(o, o);
-                    if !(map_dot(p1, o) > tiny && map_dot(p2, o) > tiny) {
+                    let tiny = 1e-9 * o.dot(o);
+                    if !(p1.dot(o) > tiny && p2.dot(o) > tiny) {
                         return Some(false);
                     }
                     // After it: the same, and the pair flatter across the new diagonal.
                     let (n1, n2) = (normal(to, a, b, c)?, normal(to, b, a, d)?);
                     let (m1, m2) = (normal(to, a, d, c)?, normal(to, d, b, c)?);
                     let n = n1 + n2;
-                    let tiny = 1e-9 * map_dot(n, n);
-                    if !(map_dot(m1, o) > tiny && map_dot(m2, o) > tiny && map_dot(m1, n) > tiny && map_dot(m2, n) > tiny) {
+                    let tiny = 1e-9 * n.dot(n);
+                    if !(m1.dot(o) > tiny && m2.dot(o) > tiny && m1.dot(n) > tiny && m2.dot(n) > tiny) {
                         return Some(false);
                     }
-                    let before = map_dot(unit(n1)?, unit(n2)?);
-                    let after = map_dot(unit(m1)?, unit(m2)?);
+                    let before = (n1.normalized()?).dot(n2.normalized()?);
+                    let after = (m1.normalized()?).dot(m2.normalized()?);
                     Some(after > before + GAIN)
                 })()
                 .unwrap_or(false);

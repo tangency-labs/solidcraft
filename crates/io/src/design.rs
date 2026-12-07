@@ -5424,9 +5424,26 @@ mod tests {
         assert_eq!(crate::read_design(&package(&entries)).unwrap(), doc);
         let refused = crate::write_design(&doc).unwrap_err().to_string();
         assert!(refused.contains("image relief images"), "{refused}");
+        // Another image of the same size, in a part under its own hash, is whole as a part: the
+        // record refuses it.
+        let mut dark = doc.clone();
+        const BLACK: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73,
+            68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0, 1, 72, 175, 164, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let FeatureKind::ImageRelief { image, .. } = &mut dark.features[0].kind else { panic!("{:?}", dark.features[0].kind) };
+        *image = solidcraft_doc::ReliefImage::new(BLACK.to_vec()).unwrap();
+        let dark = parts(&write_design_container(&dark).unwrap());
+        let dark_metadata: Value = serde_json::from_slice(&dark["document.json"]).unwrap();
+        let dark_name = dark_metadata["features"][0]["image_blob"].as_str().unwrap();
+        assert_ne!(dark_name, name);
         let mut other = entries.clone();
-        other.insert(name, b"other bytes".to_vec());
-        assert!(crate::read_design(&package(&other)).map_or(true, |d| d != doc), "another image does not open as this one");
+        other.insert(dark_name.to_string(), dark[dark_name].clone());
+        let mut metadata = metadata;
+        metadata["features"][0]["image_blob"] = dark_name.into();
+        other.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let refused = crate::read_design(&package(&other)).unwrap_err().to_string();
+        assert!(refused.contains("image does not match its record"), "{refused}");
     }
 
     /// A newer build's point cloud with numbers, an edge and a face (#14572): a field this build

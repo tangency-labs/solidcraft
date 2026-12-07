@@ -14,12 +14,14 @@ use std::sync::Arc;
 
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::doc::canvas::MAX_CANVAS_BYTES;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::image_relief::{ImageFrame, Mapping, image_frame, image_info};
 use solidcraft_engine::geom::Mesh;
+use solidcraft_engine::io::vfs;
 use solidcraft_kernel::api::record::Vec3;
 
-use super::{Place, PlaceSource, Spec, Turn, angle_of, face_pick, len, rect, stepped};
+use super::{Place, PlaceSource, Spec, Turn, angle_of, face_pick, rect, stepped};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
@@ -48,12 +50,16 @@ const STILL_DEG: f64 = 0.005;
 /// frame looks round).
 type FrameKey = (Arc<Mesh>, usize, [u64; 3], u64, bool, u64);
 
+/// An image file by its path, when it was last changed and how long it is: another image saved
+/// under the same name is read again. A browser keeps no times, only the length.
+type FileKey = (String, Option<(std::time::SystemTime, u64)>, Option<u64>);
+
 thread_local! {
     /// The last frame worked out, by what it was asked: each frame's hooks ask for it several
     /// times, and the map behind it asks the kernel for the face's normal.
     static FRAME: RefCell<Option<(FrameKey, Option<ImageFrame>)>> = const { RefCell::new(None) };
-    /// The pixel size of the last image file read, by its path.
-    static PIXELS: RefCell<Option<(String, Option<[u32; 2]>)>> = const { RefCell::new(None) };
+    /// The pixel size of the last image file read, by its path and the file's state when read.
+    static PIXELS: RefCell<Option<(FileKey, Option<[u32; 2]>)>> = const { RefCell::new(None) };
 }
 
 /// The image's frame as the dialog stands: its centre on the picked face, the outward normal
@@ -64,7 +70,7 @@ fn frame(app: &SolveApp, d: &Dialog) -> Option<ImageFrame> {
     let world = crate::open_meshing::session_world(&app.session);
     let model = world.body(body)?;
     let angle = read(app, angle, ValueKind::Angle);
-    let width = len(app, width);
+    let width = wide(app, width);
     let key: FrameKey = (model.mesh(), *index, [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()], angle.to_bits(), *project, width.to_bits());
     FRAME.with_borrow_mut(|kept| {
         if let Some((k, f)) = kept.as_ref()
@@ -109,14 +115,15 @@ fn size(app: &SolveApp, d: &Dialog) -> Option<(f64, f64)> {
         image.pixels
     } else {
         PIXELS.with_borrow_mut(|kept| {
-            if !kept.as_ref().is_some_and(|(path, _)| path == image) {
-                let pixels = std::fs::read(image).ok().and_then(|bytes| image_info(&bytes).ok()).map(|(_, w, h)| [w, h]);
-                *kept = Some((image.clone(), pixels));
+            let key: FileKey = (image.clone(), vfs::stamp(image), vfs::len(image).ok());
+            if !kept.as_ref().is_some_and(|(k, _)| *k == key) {
+                let pixels = vfs::read(image, MAX_CANVAS_BYTES).ok().and_then(|bytes| image_info(&bytes).ok()).map(|(_, w, h)| [w, h]);
+                *kept = Some((key, pixels));
             }
             kept.as_ref().and_then(|(_, pixels)| *pixels)
         })?
     };
-    let width = len(app, width);
+    let width = wide(app, width);
     (w > 0 && width > 0.0).then(|| (width, width * f64::from(h) / f64::from(w)))
 }
 
@@ -130,7 +137,7 @@ fn footprint(app: &SolveApp, d: &Dialog, _: Vec3, _: Vec3) -> Vec<Vec3> {
 fn reach(app: &SolveApp, d: &Dialog) -> Option<f64> {
     let Kind::ImageRelief { width, .. } = &d.kind else { return None };
     frame(app, d)?;
-    Some(len(app, width) * 0.5)
+    Some(wide(app, width) * 0.5)
 }
 
 /// Where the grip stands: the way the image's width runs, about `n`.
@@ -170,6 +177,11 @@ fn nearer(turn: f64) -> f64 {
 /// be read.
 fn read(app: &SolveApp, text: &str, kind: ValueKind) -> f64 {
     crate::length_input::eval(&app.session.doc, text, kind).ok().filter(|v| v.is_finite()).unwrap_or(0.0)
+}
+
+/// The image's width (mm) as the command reads its field, a bare number in the design's unit.
+fn wide(app: &SolveApp, width: &str) -> f64 {
+    read(app, width, ValueKind::Length).abs()
 }
 
 #[cfg(test)]

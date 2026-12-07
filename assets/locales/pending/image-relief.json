@@ -1,8 +1,10 @@
 {
   "en": {
+    "Drag to move the image across the model.": "Drag to move the image across the model.",
+    "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.": "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.",
     "IMAGE RELIEF": "IMAGE RELIEF",
     "cmd.mesh_image_relief": "Image Relief",
-    "help.mesh.image_relief": "Raises a grayscale picture from a face of a solid as a new mesh body, light parts highest. The solid stays as it is.",
+    "help.mesh.image_relief": "Raises a grayscale picture from a face, light parts highest. A solid is kept, hidden, beside a new mesh body with the relief; a mesh body is changed itself.",
     "ui.feature_kind.image_relief": "Image Relief",
     "ui.image_relief.adjust": "Adjust image",
     "ui.image_relief.base": "Base offset",
@@ -29,15 +31,17 @@
     "ui.image_relief.wrap": "Wrap"
   },
   "en-GB": {
-    "help.mesh.image_relief": "Raises a greyscale picture from a face of a solid as a new mesh body, light parts highest. The solid stays as it is.",
+    "help.mesh.image_relief": "Raises a greyscale picture from a face, light parts highest. A solid is kept, hidden, beside a new mesh body with the relief; a mesh body is changed itself.",
     "ui.image_relief.grays": "Greys",
     "ui.image_relief.note": "Light parts of the image rise by the height; dark parts stay on the face. The picked point is the image's centre.",
     "ui.image_relief.tones_help": "Greys spreads the levels from black to white. Black and white cuts the image in two at the threshold."
   },
   "ar": {
+    "Drag to move the image across the model.": "اسحب لتحريك الصورة على النموذج.",
+    "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.": "اسحب لتدوير الصورة بخطوات 5°. اضغط Alt أو Ctrl لتدويرها بحرية.",
     "IMAGE RELIEF": "نقش بارز من صورة",
     "cmd.mesh_image_relief": "نقش بارز من صورة",
-    "help.mesh.image_relief": "يرفع صورة بتدرج الرمادي من وجه جسم صلب كجسم شبكي جديد، وتكون الأجزاء الفاتحة هي الأعلى. يبقى الجسم الصلب كما هو.",
+    "help.mesh.image_relief": "يرفع صورة بتدرج الرمادي من وجه، وتكون الأجزاء الفاتحة هي الأعلى. يُحتفظ بالجسم الصلب مخفيًا إلى جانب جسم شبكي جديد يحمل النقش، أما الجسم الشبكي فيتغيّر هو نفسه.",
     "ui.feature_kind.image_relief": "نقش بارز من صورة",
     "ui.image_relief.adjust": "ضبط الصورة",
     "ui.image_relief.base": "إزاحة القاعدة",
@@ -64,9 +68,11 @@
     "ui.image_relief.wrap": "التفاف"
   },
   "de": {
+    "Drag to move the image across the model.": "Ziehen, um das Bild über das Modell zu verschieben.",
+    "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.": "Ziehen, um das Bild in 5°-Schritten zu drehen. Alt oder Strg gedrückt halten, um es stufenlos zu drehen.",
     "IMAGE RELIEF": "BILDRELIEF",
     "cmd.mesh_image_relief": "Bildrelief",
-    "help.mesh.image_relief": "Hebt ein Graustufenbild von einer Fläche eines Volumenkörpers als neuen Netzkörper an, helle Stellen am höchsten. Der Volumenkörper bleibt unverändert.",
+    "help.mesh.image_relief": "Hebt ein Graustufenbild von einer Fläche an, helle Stellen am höchsten. Ein Volumenkörper bleibt ausgeblendet neben einem neuen Netzkörper mit dem Relief erhalten; ein Netzkörper wird selbst geändert.",
     "ui.feature_kind.image_relief": "Bildrelief",
     "ui.image_relief.adjust": "Bild anpassen",
     "ui.image_relief.base": "Basisversatz",
@@ -93,9 +99,11 @@
     "ui.image_relief.wrap": "Aufwickeln"
   },
   "fr": {
+    "Drag to move the image across the model.": "Faire glisser pour déplacer l’image sur le modèle.",
+    "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.": "Faire glisser pour tourner l’image par pas de 5°. Maintenir Alt ou Ctrl pour la tourner librement.",
     "IMAGE RELIEF": "RELIEF D'IMAGE",
     "cmd.mesh_image_relief": "Relief d'image",
-    "help.mesh.image_relief": "Élève une image en niveaux de gris depuis une face d'un solide, sous forme d'un nouveau corps maillé, les parties claires le plus haut. Le solide reste tel quel.",
+    "help.mesh.image_relief": "Élève une image en niveaux de gris depuis une face, les parties claires le plus haut. Un solide est conservé, masqué, à côté d'un nouveau corps maillé portant le relief ; un corps maillé est modifié lui-même.",
     "ui.feature_kind.image_relief": "Relief d'image",
     "ui.image_relief.adjust": "Régler l'image",
     "ui.image_relief.base": "Décalage de base",
@@ -122,9 +130,11 @@
     "ui.image_relief.wrap": "Envelopper"
   },
   "he": {
+    "Drag to move the image across the model.": "יש לגרור כדי להזיז את התמונה על פני המודל.",
+    "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.": "יש לגרור כדי לסובב את התמונה בצעדים של 5°. יש להחזיק Alt או Ctrl לסיבוב חופשי.",
     "IMAGE RELIEF": "תבליט מתמונה",
     "cmd.mesh_image_relief": "תבליט מתמונה",
-    "help.mesh.image_relief": "הגבהת תמונה בגווני אפור מפאה של גוף מוצק כגוף רשת משולשים חדש, כשהחלקים הבהירים הגבוהים ביותר. הגוף המוצק נשאר כפי שהוא.",
+    "help.mesh.image_relief": "הגבהת תמונה בגווני אפור מפאה, כשהחלקים הבהירים הגבוהים ביותר. גוף מוצק נשמר, מוסתר, לצד גוף רשת משולשים חדש עם התבליט; גוף רשת משולשים משתנה בעצמו.",
     "ui.feature_kind.image_relief": "תבליט מתמונה",
     "ui.image_relief.adjust": "התאמת התמונה",
     "ui.image_relief.base": "היסט בסיס",
@@ -151,9 +161,11 @@
     "ui.image_relief.wrap": "כריכה"
   },
   "ja": {
+    "Drag to move the image across the model.": "ドラッグして画像をモデル上で移動します。",
+    "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.": "ドラッグして画像を 5° 刻みで回転します。Alt または Ctrl を押したままにすると自由に回転します。",
     "IMAGE RELIEF": "画像レリーフ",
     "cmd.mesh_image_relief": "画像レリーフ",
-    "help.mesh.image_relief": "グレースケール画像をソリッドの面から新しいメッシュボディとして盛り上げます。明るい部分ほど高くなります。ソリッドはそのまま残ります。",
+    "help.mesh.image_relief": "グレースケール画像を面から盛り上げます。明るい部分ほど高くなります。ソリッドは非表示で残り、レリーフ付きの新しいメッシュボディが作成されます。メッシュボディの場合は、そのボディ自体が変更されます。",
     "ui.feature_kind.image_relief": "画像レリーフ",
     "ui.image_relief.adjust": "画像の調整",
     "ui.image_relief.base": "ベースオフセット",
@@ -180,9 +192,11 @@
     "ui.image_relief.wrap": "巻き付け"
   },
   "ko": {
+    "Drag to move the image across the model.": "드래그하여 이미지를 모델 위에서 이동합니다.",
+    "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.": "드래그하여 이미지를 5° 단위로 회전합니다. Alt 또는 Ctrl을 누르고 있으면 자유롭게 회전합니다.",
     "IMAGE RELIEF": "이미지 릴리프",
     "cmd.mesh_image_relief": "이미지 릴리프",
-    "help.mesh.image_relief": "회색조 이미지를 솔리드의 면에서 새 메시 바디로 돋웁니다. 밝은 부분이 가장 높습니다. 솔리드는 그대로 유지됩니다.",
+    "help.mesh.image_relief": "회색조 이미지를 면에서 돋웁니다. 밝은 부분이 가장 높습니다. 솔리드는 숨겨진 채 유지되고 릴리프가 있는 새 메시 바디가 만들어집니다. 메시 바디는 그 바디 자체가 변경됩니다.",
     "ui.feature_kind.image_relief": "이미지 릴리프",
     "ui.image_relief.adjust": "이미지 조정",
     "ui.image_relief.base": "베이스 간격띄우기",
@@ -209,9 +223,11 @@
     "ui.image_relief.wrap": "감싸기"
   },
   "vi": {
+    "Drag to move the image across the model.": "Kéo để di chuyển ảnh trên mô hình.",
+    "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.": "Kéo để xoay ảnh theo từng bước 5°. Giữ phím Alt hoặc Ctrl để xoay tự do.",
     "IMAGE RELIEF": "PHÙ ĐIÊU TỪ ẢNH",
     "cmd.mesh_image_relief": "Phù điêu từ ảnh",
-    "help.mesh.image_relief": "Nâng một ảnh thang độ xám lên từ một mặt của khối đặc thành một khối lưới mới, phần sáng cao nhất. Khối đặc vẫn giữ nguyên.",
+    "help.mesh.image_relief": "Nâng một ảnh thang độ xám lên từ một mặt, phần sáng cao nhất. Khối đặc được giữ lại và ẩn đi, bên cạnh một khối lưới mới mang hình nổi; với khối lưới thì chính khối đó thay đổi.",
     "ui.feature_kind.image_relief": "Phù điêu từ ảnh",
     "ui.image_relief.adjust": "Chỉnh ảnh",
     "ui.image_relief.base": "Độ lệch nền",
@@ -238,9 +254,11 @@
     "ui.image_relief.wrap": "Quấn"
   },
   "zh": {
+    "Drag to move the image across the model.": "拖动以在模型上移动图像。",
+    "Drag to turn the image in 5° steps. Hold Alt or Ctrl to turn it freely.": "拖动以 5° 为步长旋转图像。按住 Alt 或 Ctrl 可自由旋转。",
     "IMAGE RELIEF": "图像浮雕",
     "cmd.mesh_image_relief": "图像浮雕",
-    "help.mesh.image_relief": "将灰度图像从实体的一个面上凸起，生成新的网格实体，亮部最高。实体保持不变。",
+    "help.mesh.image_relief": "将灰度图像从一个面上凸起，亮部最高。实体会保留并隐藏，同时生成带浮雕的新网格实体；若选的是网格实体，则直接修改该实体。",
     "ui.feature_kind.image_relief": "图像浮雕",
     "ui.image_relief.adjust": "调整图像",
     "ui.image_relief.base": "基底偏移",

@@ -23,7 +23,7 @@ fn face_at(body: &Body, p: Vec3) -> usize {
 
 fn volume(m: &ReliefMesh) -> f64 {
     let p = |i: u32| m.positions[i as usize];
-    m.triangles.iter().map(|t| map_dot(p(t[0]), map_cross(p(t[1]), p(t[2]))) / 6.0).sum()
+    m.triangles.iter().map(|t| p(t[0]).dot(p(t[1]).cross(p(t[2]))) / 6.0).sum()
 }
 
 /// Every side run by exactly two triangles, once each way.
@@ -43,7 +43,7 @@ fn top_at(m: &ReliefMesh, x: f64, y: f64) -> f64 {
     for t in &m.triangles {
         let [a, b, c] = t.map(|i| m.positions[i as usize]);
         let side = |p: Vec3, q: Vec3| (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
-        let n = map_cross(b - a, c - a);
+        let n = (b - a).cross(c - a);
         if n.z > 0.0 && side(a, b) >= -1e-12 && side(b, c) >= -1e-12 && side(c, a) >= -1e-12 {
             top = top.max(a.z - (n.x * (x - a.x) + n.y * (y - a.y)) / n.z);
         }
@@ -395,8 +395,8 @@ fn a_steep_wall_takes_finer_triangles_turned_along_it() {
     let sharp = |m: &ReliefMesh, deg: f64| {
         let p = |i: u32| m.positions[i as usize];
         let normal = |t: &[u32; 3]| {
-            let c = map_cross(p(t[1]) - p(t[0]), p(t[2]) - p(t[0]));
-            c * (1.0 / map_dot(c, c).sqrt())
+            let c = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
+            c * (1.0 / c.len())
         };
         let mut pairs = std::collections::HashMap::new();
         for (k, t) in m.triangles.iter().enumerate() {
@@ -409,7 +409,7 @@ fn a_steep_wall_takes_finer_triangles_turned_along_it() {
         pairs
             .iter()
             .filter(|((a, b), ts)| p(*a).z > 8.0 + 1e-9 && p(*b).z > 8.0 + 1e-9 && ts.len() == 2)
-            .filter(|(_, ts)| map_dot(normal(&m.triangles[ts[0]]), normal(&m.triangles[ts[1]])) < deg.to_radians().cos())
+            .filter(|(_, ts)| normal(&m.triangles[ts[0]]).dot(normal(&m.triangles[ts[1]])) < deg.to_radians().cos())
             .count()
     };
     let (sharp_turned, sharp_kept) = (sharp(&turned, 15.0), sharp(&kept, 15.0));
@@ -428,8 +428,8 @@ fn a_steep_wall_takes_finer_triangles_turned_along_it() {
             .iter()
             .filter(|t| t.iter().all(|&i| p(i).z > 8.0 - 1e-9) && t.iter().any(|&i| p(i).z > 8.0 + 1e-9))
             .filter(|t| {
-                let c = map_cross(p(t[1]) - p(t[0]), p(t[2]) - p(t[0]));
-                c.z.abs() < 45f64.to_radians().cos() * map_dot(c, c).sqrt()
+                let c = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
+                c.z.abs() < 45f64.to_radians().cos() * c.len()
             })
             .flat_map(|t| (0..3).map(move |k| (t[k], t[(k + 1) % 3])))
             .map(|(a, b)| (p(a).x - p(b).x).hypot(p(a).y - p(b).y))
@@ -607,15 +607,15 @@ fn the_image_frame_turns_with_the_angle_seen_from_outside() {
             let f0 = image_frame(body, face, at, 0.0, mapping, 10.0, None).unwrap();
             let f90 = image_frame(body, face, at, std::f64::consts::FRAC_PI_2, mapping, 10.0, None).unwrap();
             assert!(len3(f0.normal - out) < 1e-9 && len3(f0.centre - at) < 1e-9, "{f0:?}");
-            assert!(map_dot(f0.x, f0.normal).abs() < 1e-6 && (len3(f0.x) - 1.0).abs() < 1e-9, "{f0:?}");
-            let turned = map_cross(f0.normal, f0.x);
+            assert!(f0.x.dot(f0.normal).abs() < 1e-6 && (len3(f0.x) - 1.0).abs() < 1e-9, "{f0:?}");
+            let turned = f0.normal.cross(f0.x);
             assert!(len3(f90.x - turned) < 1e-6, "{mapping:?}: {:?} then {:?}", f0.x, f90.x);
         }
     }
 }
 
 fn len3(a: Vec3) -> f64 {
-    map_dot(a, a).sqrt()
+    a.len()
 }
 
 /// Unturned, an image reads upright seen from outside: on the top of a box its width runs along
@@ -737,7 +737,7 @@ fn points_the_shape_does_not_need_go_and_the_surface_stays() {
         for p in &raw.positions {
             let off = m.triangles.iter().map(|t| {
                 let [a, b, c] = t.map(|i| m.positions[i as usize]);
-                len3(on_mesh::nearest_on(*p, a, b, c) - *p)
+                len3(solidcraft_geom::compare::closest_on_triangle(*p, a, b, c) - *p)
             });
             let off = off.fold(f64::MAX, f64::min);
             assert!(off <= 0.05 * r.resolution + 1e-12, "{off} mm off {p:?}");
@@ -765,7 +765,7 @@ fn a_soft_hill_keeps_its_softness() {
     assert!(closed(&m) && m.triangles.len() * 3 <= raw.triangles.len(), "{} of {} left", m.triangles.len(), raw.triangles.len());
     let normal = |t: &[u32; 3]| {
         let [a, b, c] = t.map(|i| m.positions[i as usize]);
-        let n = map_cross(b - a, c - a);
+        let n = (b - a).cross(c - a);
         n * (1.0 / len3(n))
     };
     let sides: std::collections::HashMap<(u32, u32), usize> =
@@ -775,7 +775,7 @@ fn a_soft_hill_keeps_its_softness() {
         let (p, q) = (m.positions[a as usize], m.positions[b as usize]);
         // On the hill: not the plate's own edges.
         if p.z > 5.0 + 1e-9 || q.z > 5.0 + 1e-9 {
-            widest = widest.max(map_dot(normal(&m.triangles[i]), normal(&m.triangles[sides[&(b, a)]])).clamp(-1.0, 1.0).acos().to_degrees());
+            widest = widest.max(normal(&m.triangles[i]).dot(normal(&m.triangles[sides[&(b, a)]])).clamp(-1.0, 1.0).acos().to_degrees());
         }
     }
     assert!(widest <= 2.0 + 1e-6, "two triangles meet at {widest}°");
@@ -1113,4 +1113,32 @@ fn an_image_raised_up_to_the_border_climbs_from_it_in_a_wall() {
     };
     assert!(border(&small, &white).is_level() && border(&r, &black).is_level());
     assert!((border(&r, &white).size(v(20.0, 8.0, 10.0)) - (0.2 + GRADE * 8.0)).abs() < 1e-9);
+}
+
+/// A mesh body of any size takes a relief: only what the relief adds counts against the most
+/// triangles it may have. The top of a 10 × 10 × 5 box in 50 × 50 squares, a fan of 200 below it
+/// and no sides, is 5200 triangles, and an image 2 mm wide on it is made with at most 1000 more. Its
+/// walls, 8 mm long, take triangles a tenth of a millimetre long: more than 10.
+#[test]
+fn a_mesh_bodys_own_triangles_do_not_count_as_the_reliefs() {
+    let n = 50u32;
+    let id = |i: u32, j: u32| j * (n + 1) + i;
+    let mut points: Vec<Vec3> = (0..=n).flat_map(|j| (0..=n).map(move |i| v(f64::from(i) / 5.0, f64::from(j) / 5.0, 5.0))).collect();
+    let mut triangles: Vec<[u32; 3]> = (0..n)
+        .flat_map(|j| (0..n).map(move |i| (i, j)))
+        .flat_map(|(i, j)| [[id(i, j), id(i + 1, j), id(i + 1, j + 1)], [id(i, j), id(i + 1, j + 1), id(i, j + 1)]])
+        .collect();
+    let rim: Vec<u32> =
+        (0..n).map(|k| id(k, 0)).chain((0..n).map(|k| id(n, k))).chain((0..n).map(|k| id(n - k, n))).chain((0..n).map(|k| id(0, n - k))).collect();
+    let tip = u32::try_from(points.len()).unwrap();
+    points.push(v(5.0, 5.0, 0.0));
+    triangles.extend((0..rim.len()).map(|k| [rim[(k + 1) % rim.len()], rim[k], tip]));
+    assert_eq!(triangles.len(), 5200);
+    let body = solidcraft_kernel::mesh_body(&points, &triangles).unwrap();
+    let r = Relief { anchor: v(5.0, 5.0, 5.0), width: 2.0, height: 0.2, resolution: 0.2, max_triangles: 1000, ..top_relief() };
+    let m = relief(&body, &flat(10, 10, 1.0), &r).unwrap();
+    assert!(closed(&m) && m.triangles.len() > 1000, "{}", m.triangles.len());
+    assert!((top_at(&m, 5.01, 5.02) - 5.2).abs() < 1e-9 && (top_at(&m, 1.01, 1.02) - 5.0).abs() < 1e-9);
+    let refused = relief(&body, &flat(10, 10, 1.0), &Relief { max_triangles: 10, ..r });
+    assert!(matches!(refused, Err(ReliefError::TooManyTriangles { .. } | ReliefError::TooFine)), "{refused:?}");
 }

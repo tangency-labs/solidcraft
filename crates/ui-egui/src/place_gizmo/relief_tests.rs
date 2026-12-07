@@ -9,6 +9,13 @@ use solidcraft_kernel::api::record::Vec3;
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
 
+/// A PNG image of one level all over.
+fn even(w: u32, h: u32, level: u8) -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(w, h, image::Luma([level]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
 /// An 80 × 50 × 10 plate seen from the top, with the handles on, and the Image Relief dialog
 /// open on its top at (20, 15) with a white image 16 × 8 pixels.
 fn plate() -> Harness {
@@ -19,9 +26,7 @@ fn plate() -> Harness {
     h.app.run("solid.box", json!({"length": 80, "width": 50, "height": 10, "body_name": "Plate"})).unwrap();
     h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
     h.settle();
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(16, 8, image::Luma([255u8]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let path = crate::scenario::image_file(png.get_ref());
+    let path = crate::scenario::image_file(&even(16, 8, 255));
     h.app.start("mesh.image_relief");
     h.frames(3);
     let point = Vec3::new(20.0, 15.0, 10.0);
@@ -83,4 +88,24 @@ fn the_marker_moves_an_edited_image_across_the_body_it_hid() {
     h.settle();
     assert!(centre(&h).dist(Vec3::new(50.0, 30.0, 10.0)) < 0.5, "dragged across the face: {:?}", centre(&h));
     assert!(!h.app.session.body_visible("Plate"));
+}
+
+/// Another image saved under the same name while the dialog is open: the outline takes its shape
+/// and the preview its level. White 16 × 8 pixels at 20 mm wide is 10 mm high and rises 1 mm above
+/// the plate's 10; a grey of 51 in 255, 16 × 32, is 40 mm high and rises a fifth of that.
+#[test]
+fn an_image_changed_under_the_same_name_shows_at_once() {
+    let mut h = plate();
+    h.frames_after_preview(4);
+    let seen = |h: &Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        (super::size(&h.app, d).unwrap(), h.app.preview.bounds.max.z)
+    };
+    let (size, top) = seen(&h);
+    assert!(size == (20.0, 10.0) && (top - 11.0).abs() < 1e-6, "{size:?} {top}");
+    let Kind::ImageRelief { image, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    std::fs::write(image, even(16, 32, 51)).unwrap();
+    h.frames_after_preview(4);
+    let (size, top) = seen(&h);
+    assert!(size == (20.0, 40.0) && (top - 10.2).abs() < 1e-6, "{size:?} {top}");
 }

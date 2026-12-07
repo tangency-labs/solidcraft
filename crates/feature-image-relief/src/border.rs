@@ -7,6 +7,7 @@
 use cad_values::Vec3;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::compare::TriangleTree;
+use solidcraft_math::Vec3Geom;
 
 use crate::picture::Level;
 use crate::{GRADE, Relief};
@@ -30,10 +31,7 @@ impl Border {
     /// walls' triangles at most `finer` times finer than the resolution; `level` is what the image
     /// has at a point of it.
     pub(crate) fn new(lines: &[[Vec3; 2]], r: &Relief, finer: f64, level: impl Fn(Vec3) -> Option<Level>) -> Border {
-        let long = |[a, b]: &[Vec3; 2]| {
-            let d = *b - *a;
-            (d.x * d.x + d.y * d.y + d.z * d.z).sqrt()
-        };
+        let long = |[a, b]: &[Vec3; 2]| a.dist(*b);
         let step = r.resolution.max(lines.iter().map(long).sum::<f64>() / MOST_PIECES);
         let climb = |p: Vec3| level(p).map_or(0.0, |l| l.climb(r));
         let (mut mesh, mut sides) = (Mesh::default(), Vec::new());

@@ -535,14 +535,15 @@ features are computed.
 
 ### image relief
 
-A copy of a solid with a grayscale picture raised from, or sunk into, one of its faces, each
-point's height following how light the picture is there.
+A grayscale picture raised from, or sunk into, a face of a solid or a mesh body, each point's
+height following how light the picture is there.
 
 - **In SolidCraft:** `mesh.image_relief` and its `face`, `path`, `image_from`, `width`, `angle`,
-  `height`, `resolution`, `mapping` (`wrap`, `project`), `engrave`, `invert`, `base`, `blur`,
-  `black`, `white` and `threshold` keys; the
-  `ImageReliefFeature` design-file type, whose picture is kept in its `image_blob` part. The result
-  is a mesh body named "<body> Relief".
+  `height`, `resolution`, `mapping` (`wrap`, `project`), `engrave`, `invert`, `tile`, `base`,
+  `blur`, `black`, `white`, `threshold`, `body` and `hide_body` keys; the
+  `ImageReliefFeature` design-file type, whose picture is kept in its `image_blob` part. On a solid
+  the result is a mesh body named "<body> Relief" and the solid is kept; on a mesh body, that body
+  itself changes.
 - **Don't use:** lithophane (a relief made to be lit from behind), displacement map, heightmap
   (for the feature).
 - **Elsewhere:** image emboss, displacement, heightmap relief, lithophane.

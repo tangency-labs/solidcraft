@@ -14,9 +14,8 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use cad_values::Vec3;
-
-use crate::map::{cross, dot, unit};
-use crate::on_mesh::nearest_on;
+use solidcraft_geom::compare::closest_on_triangle;
+use solidcraft_math::Vec3Geom;
 
 /// How far the surface left may lie from a point taken out, as a share of the resolution: what the
 /// mesh of a curved face may lie off it.
@@ -51,13 +50,13 @@ struct Quadric([f64; 10]);
 
 impl Quadric {
     fn of(a: Vec3, b: Vec3, c: Vec3) -> Quadric {
-        let n = cross(b - a, c - a);
-        let l = dot(n, n).sqrt();
+        let n = (b - a).cross(c - a);
+        let l = n.len();
         if !(l > 0.0) {
             return Quadric::default();
         }
         let (u, area) = (n * (1.0 / l), l / 2.0);
-        let d = -dot(u, a);
+        let d = -u.dot(a);
         let v = [u.x, u.y, u.z, d];
         Quadric([
             v[0] * v[0] * area,
@@ -126,9 +125,9 @@ struct Going {
 
 /// A triangle's height over its longest side.
 fn shape([a, b, c]: [Vec3; 3]) -> f64 {
-    let n = cross(b - a, c - a);
-    let longest = [b - a, c - b, a - c].iter().map(|s| dot(*s, *s)).fold(0.0, f64::max);
-    if longest > 0.0 { dot(n, n).sqrt() / longest } else { 0.0 }
+    let n = (b - a).cross(c - a);
+    let longest = [b - a, c - b, a - c].iter().map(|s| (*s).dot(*s)).fold(0.0, f64::max);
+    if longest > 0.0 { n.len() / longest } else { 0.0 }
 }
 
 impl<F: Fn([Vec3; 3], [Vec3; 3]) -> bool> Thinner<'_, F> {
@@ -155,14 +154,14 @@ impl<F: Fn([Vec3; 3], [Vec3; 3]) -> bool> Thinner<'_, F> {
             .into_iter()
             .filter_map(|w| {
                 let o = *self.to.get(w as usize)?;
-                Some((q.at(o - self.origin) + short * dot(o - p, o - p), w))
+                Some((q.at(o - self.origin) + short * (o - p).len2(), w))
             })
             .collect()
     }
 
     /// Whether a triangle of unit normal `u` leans little enough from the surface at point `i`.
     fn leans(&self, i: u32, u: Vec3) -> bool {
-        self.normals.get(i as usize).is_some_and(|(n, least)| dot(*n, u) >= *least)
+        self.normals.get(i as usize).is_some_and(|(n, least)| (*n).dot(u) >= *least)
     }
 
     /// What [`Thinner::draw`] needs of `v`, whichever point it is drawn into.
@@ -172,7 +171,7 @@ impl<F: Fn([Vec3; 3], [Vec3; 3]) -> bool> Thinner<'_, F> {
             let [a, b, c] = self.corners(self.from, t)?;
             g.narrowest = g.narrowest.min(shape(self.corners(self.to, t)?));
             g.gone.extend(self.gone.get(id as usize)?);
-            g.star.push((id, t, cross(b - a, c - a)));
+            g.star.push((id, t, (b - a).cross(c - a)));
         }
         Some(g)
     }
@@ -190,12 +189,12 @@ impl<F: Fn([Vec3; 3], [Vec3; 3]) -> bool> Thinner<'_, F> {
             let (Some(flat), Some(up)) = (self.corners(self.from, new), self.corners(self.to, new)) else { return false };
             // It faces as the one it takes the place of did before the move, leans little, is no
             // splinter, and does not fold.
-            let square = |[a, b, c]: [Vec3; 3]| cross(b - a, c - a);
+            let square = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a);
             let m = square(flat);
-            if !(dot(n, m) > 1e-6 * (dot(n, n) * dot(m, m)).sqrt()) {
+            if !(n.dot(m) > 1e-6 * (n.dot(n) * m.dot(m)).sqrt()) {
                 return false;
             }
-            let Some(u) = unit(square(up)) else { return false };
+            let Some(u) = square(up).normalized() else { return false };
             if !new.iter().all(|&i| self.leans(i, u)) || shape(up) < *narrowest || !(self.unfolded)(flat, up) {
                 return false;
             }
@@ -214,8 +213,8 @@ impl<F: Fn([Vec3; 3], [Vec3; 3]) -> bool> Thinner<'_, F> {
             let Some(&p) = self.to.get(i as usize) else { return false };
             let mut best = (f64::INFINITY, 0usize);
             for (k, (_, _, [a, b, c], _)) in kept.iter().enumerate() {
-                let q = nearest_on(p, *a, *b, *c);
-                let d = dot(q - p, q - p);
+                let q = closest_on_triangle(p, *a, *b, *c);
+                let d = (q - p).len2();
                 if d < best.0 {
                     best = (d, k);
                 }
@@ -296,7 +295,7 @@ pub(crate) fn thin(
     };
     let mut free: Vec<bool> = (0..to.len()).map(may_go).collect();
     for (i, (t, &on)) in (0u32..).zip(triangles.iter().zip(on)) {
-        let square = s.corners(to, *t).map(|[a, b, c]| (cross(b - a, c - a), Quadric::of(a - s.origin, b - s.origin, c - s.origin)));
+        let square = s.corners(to, *t).map(|[a, b, c]| ((b - a).cross(c - a), Quadric::of(a - s.origin, b - s.origin, c - s.origin)));
         for v in t.map(|v| v as usize) {
             if !on {
                 if let Some(f) = free.get_mut(v) {
@@ -315,13 +314,13 @@ pub(crate) fn thin(
     }
     // How far the mesh as it was leans from each point's normal, and so how far it may now.
     for n in &mut s.normals {
-        n.0 = unit(n.0).unwrap_or(n.0);
+        n.0 = n.0.normalized().unwrap_or(n.0);
     }
     for (t, _) in triangles.iter().zip(on).filter(|(_, on)| **on) {
-        let Some(u) = s.corners(to, *t).and_then(|[a, b, c]| unit(cross(b - a, c - a))) else { continue };
+        let Some(u) = s.corners(to, *t).and_then(|[a, b, c]| (b - a).cross(c - a).normalized()) else { continue };
         for v in t {
             if let Some(n) = s.normals.get_mut(*v as usize) {
-                n.1 = n.1.max(ROUGHER * dot(n.0, u).clamp(-1.0, 1.0).acos());
+                n.1 = n.1.max(ROUGHER * n.0.dot(u).clamp(-1.0, 1.0).acos());
             }
         }
     }

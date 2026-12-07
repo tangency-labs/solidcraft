@@ -708,6 +708,28 @@ fn operation_length_defaults_keep_the_fillet_radius_at_the_shipped_size() {
     assert_eq!(values, vec!["0.07874 in".to_string(), "0.07874 in".to_string()], "a new Solid Fillet in an inch design");
 }
 
+/// #26741: a new Image Relief opens at the size it ships with, in the design's unit, and a bare
+/// number or sum typed into one of its lengths is in that unit: 1 + 1/2 in is 38.1 mm. The coarse
+/// preview's resolution, 4 times the one sent, is then 4 times 0.02 in: 2.032 mm.
+#[test]
+fn an_image_reliefs_lengths_are_in_the_designs_unit() {
+    let mut h = design("in");
+    h.app.run("solid.box", json!({"length": "4 in", "width": "4 in", "height": "1 in", "body_name": "Plate"})).unwrap();
+    let mut d = crate::dialogs::Dialog::for_command(&h.app, "mesh.image_relief").unwrap();
+    let values: Vec<_> = crate::length_input::fields(&h.app.session.doc, &mut d.kind).into_iter().map(|v| v.clone()).collect();
+    assert_eq!(values, ["1.181102 in", "0.03937 in", "0.015748 in", "0 in", "0 in"]);
+    let point = solidcraft_kernel::api::record::Vec3::new(50.0, 50.0, 25.4);
+    let index = crate::open_meshing::session_world(&h.app.session).body("Plate").unwrap().body.face_at_point(point).unwrap().unwrap();
+    d.inputs[0].items = vec![solidcraft_engine::Sel::Face { body: "Plate".into(), index, point }];
+    let Kind::ImageRelief { image, width, resolution, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    (*image, *width, *resolution) = ("logo.png".into(), "1 + 1/2".into(), "0.02".into());
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let (_, params) = commands.iter().find(|(id, _)| id == "mesh.image_relief").unwrap();
+    let mm = |text: String| h.app.session.doc.eval(&text, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((mm(params["width"].as_str().unwrap().into()) - 38.1).abs() < 1e-9, "{params}");
+    assert!((mm(format!("({}) * 4", params["resolution"].as_str().unwrap())) - 2.032).abs() < 1e-9, "{params}");
+}
+
 /// #12418: only the Solid Fillet's radius changes. Every other operation keeps the number the
 /// design's unit reads, and the preference brings the old Fillet default back.
 #[test]
