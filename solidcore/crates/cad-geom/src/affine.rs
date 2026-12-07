@@ -339,3 +339,50 @@ pub fn plane_onto_line(
         y,
     ))
 }
+
+/// `direction` with the sense that makes its largest coordinate (the first within a billionth of
+/// the largest) positive: one sign for an axis however it was drawn.
+#[must_use]
+pub fn canonical_axis_direction(direction: [f64; 3]) -> [f64; 3] {
+    let largest = direction
+        .iter()
+        .fold(0.0_f64, |size, coordinate| size.max(coordinate.abs()));
+    match direction
+        .iter()
+        .find(|coordinate| coordinate.abs() >= largest * (1.0 - 1e-9))
+    {
+        Some(coordinate) if *coordinate < 0.0 => [-direction[0], -direction[1], -direction[2]],
+        _ => direction,
+    }
+}
+
+/// `direction` made unit and given its canonical sense ([`canonical_axis_direction`]); `None` for
+/// a length not above `min_length` or not finite.
+#[must_use]
+pub fn unit_axis_direction(direction: [f64; 3], min_length: f64) -> Option<[f64; 3]> {
+    let length = vector::length(direction);
+    (length > min_length && length.is_finite()).then(|| {
+        canonical_axis_direction([
+            direction[0] / length,
+            direction[1] / length,
+            direction[2] / length,
+        ])
+    })
+}
+
+/// A plane's axes `x` and `y` with the coordinates smaller than `noise` dropped, each unit again:
+/// a flat face's plane tilted only by rounding made exactly square to the world axes it lies
+/// along. `None` for axes not finite, of no length or parallel once cleaned, or a bad `noise`.
+#[must_use]
+pub fn axis_squared_axes(x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 3]; 2]> {
+    if !(finite3(x) && finite3(y) && noise.is_finite() && noise >= 0.0) {
+        return None;
+    }
+    let clean = |v: [f64; 3]| {
+        let c = |a: f64| if a.abs() < noise { 0.0 } else { a };
+        vector::unit([c(v[0]), c(v[1]), c(v[2])])
+    };
+    let (x, y) = (clean(x)?, clean(y)?);
+    vector::unit(vector::cross(x, y))?;
+    Some([x, y])
+}
