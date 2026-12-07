@@ -167,6 +167,8 @@ drop-down. The button and the family's shortcut start the variant you picked las
 shortcut such as L can start a Midpoint Line; pick the variant you want from the drop-down to
 change it ([Keyboard shortcuts](shortcuts.md)).
 
+While you draw a spline in a flat sketch, a second click on the point just placed is ignored.
+
 Once a shape's first point is down, value boxes (a line's length and angle, a rectangle's width
 and height, a circle's diameter, an ellipse's major and minor radius…) follow the cursor. Typing goes into the first box, Tab moves to
 the next and Enter places the shape; each typed value becomes a dimension. A value is an
@@ -437,6 +439,13 @@ offset cannot retire. Creating another offset from an already sharp retired boun
 requires breaking its association first. Open, nonconvex and mixed free-form chains keep
 their existing behavior. Break Offset Association freezes the current boundary, including
 private arc centres and construction flags, for independent editing.
+
+An offset's distance dimension can be made driven, as any other dimension
+(`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
+distance for the whole offset, and other constraints set that distance: a dimension to
+another line, or a tangency. The dimension shows the distance they set. This works for
+offsets of lines, arcs and circles. A rounded convex outline whose corners can retire, and an
+offset of a spline, ellipse or conic, keep a driving distance.
 
 Offsets of smooth ellipses, conics and splines follow their source after dimension changes,
 dragging and reopening a design. Their stored cubic spline has a whole-span normal-distance

@@ -57,6 +57,13 @@ pub(crate) fn mapping_rows(app: &SolveApp) -> Vec<(Vec<String>, String)> {
             names.push(button_label(*other));
             (names, action)
         }));
+        // CATIA: tapping that second button with the middle one still down switches the drag
+        // (#14589).
+        if let Some(mode) = nav_chord_release(app) {
+            let (mut names, action) = row(NavButton::Middle, NavKeys::default(), mode);
+            names.extend([tr!("nav.chord.side").to_owned(), tr!("nav.chord.tap").to_owned()]);
+            gestures.push((names, action));
+        }
     }
     gestures.extend(NavButton::ALL.into_iter().chain(NavButton::mapped_numbered(&app.preferences)).filter_map(|button| {
         let choice = chosen(button)?;
@@ -230,6 +237,12 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                     }
                 }
             });
+        });
+        let arcball = setting::arcball_orbit(app, ui).backing_on_hover_text(tr!("nav.arcball_orbit.help"));
+        crate::scenario::publish_target("prefs:arcball_orbit", arcball.rect);
+        ui.add_enabled_ui(app.preferences.arcball_orbit, |ui| {
+            let response = setting::arcball_sensitivity(app, ui);
+            crate::scenario::publish_target("prefs:arcball_sensitivity", response.rect);
         });
         ui.add_enabled_ui(app.preferences.free_orbit, |ui| {
             let response = setting::free_orbit_upright(app, ui).backing_on_hover_text(tr!("nav.free_orbit_upright.help"));

@@ -1521,7 +1521,7 @@ mod tests {
         let motion = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [7.0, -4.0, 9.0, 1.0]];
         let old_body = state.bodies[0].clone();
         state.bodies[0] = state.body_in_frame(&old_body, &motion).unwrap();
-        assert_eq!(state.bodies[0].source_transform, motion);
+        assert_eq!(*state.bodies[0].source_transform, motion);
         let (rotated, rotated_cage) = changed.recompute(&rebased, &state).unwrap();
         for id in 0..changed_cage.points.len() {
             assert!(rotated.rest[id].dist(crate::apply_point(&motion, changed.rest[id])) < 1e-9);
@@ -1637,8 +1637,8 @@ mod tests {
         for parameter in &mut rewritten.interval {
             *parameter *= 2.0;
         }
-        let original_curve = solidcraft_geom::brep::eval::CurveEval::new(patch_edge.parameters()).unwrap();
-        let rewritten_curve = solidcraft_geom::brep::eval::CurveEval::new(rewritten.parameters()).unwrap();
+        let original_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(patch_edge.parameters()).unwrap();
+        let rewritten_curve = solidcraft_kernel::services::brep::eval::CurveEval::new(rewritten.parameters()).unwrap();
         for t in [0.17, 0.43, 0.81] {
             let parameter = patch_edge.interval[0] * (1.0 - t) + patch_edge.interval[1] * t;
             assert!(original_curve.point(parameter).unwrap().dist(rewritten_curve.point(2.0 * parameter).unwrap()) < 1e-12);

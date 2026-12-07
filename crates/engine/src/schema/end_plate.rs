@@ -151,11 +151,13 @@ pub struct InspectParams {
     pub feature: FeatureRef,
 }
 
-/// One end of the type: its number and the end plate's body (none while the end is skipped).
+/// One end of the type: its number, the end plate's body (none while the end is skipped) and
+/// the face plate's (none without one).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct InspectEnd {
     pub number: u32,
     pub body: Option<String>,
+    pub face_body: Option<String>,
 }
 
 /// One line of the type's checks; `level`: ok, info, warn or err.

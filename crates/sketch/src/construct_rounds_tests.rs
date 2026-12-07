@@ -5,8 +5,8 @@
 //! and its sweep, every line its direction, every point its side of its lines.
 //! Deterministic (fixed LCG seeds), no timing.
 
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::construct::{Placement, seed};
 use crate::decompose::Budget;
@@ -665,7 +665,17 @@ fn a_dimensioned_radius_is_seeded() {
 fn hostile_lines_and_rounds_neither_panic_nor_change_the_report() {
     let base = || tangent_chain(&mut Lcg(21), 0.5, 2.0).unwrap();
     let raw = |sk: &mut Sketch, kind: ConstraintKind| {
-        sk.constraints.push(Constraint { id: format!("h{}", sk.constraints.len()), kind, param: None, driven: false, driven_param: None, text: None })
+        sk.constraints.push(Constraint {
+            id: format!("h{}", sk.constraints.len()),
+            kind,
+            param: None,
+            driven: false,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
+        })
     };
     let cases: Vec<Box<dyn Fn(&mut Sketch)>> = vec![
         Box::new(|sk| raw(sk, ConstraintKind::Midpoint { p: 1, l: 999 })),

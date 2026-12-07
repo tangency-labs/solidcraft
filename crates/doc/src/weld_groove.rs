@@ -52,7 +52,7 @@
 //!
 //! A groove on a backing strip ([`groove_weld_on_backing`], T50) is filled through to the strip's
 //! face and stops there: the strip's fusion zone is not modelled, and the strip is the same whether
-//! it stays on or comes off. Flare-V and flare-bevel grooves come later.
+//! it stays on or comes off. Flare-bevel and flare-V grooves are [`crate::weld_flare`]'s.
 //!
 //! A groove face whose end is not square to the joint (a plate end cut at an angle) is read where
 //! its whole section is present ([`groove_weld`]): past that the section shrinks, so the joint is
@@ -61,7 +61,7 @@
 //! plate's end comes later. A J or U face reads its arc from an end square to the joint: one whose
 //! ends are both cut at an angle gives no section.
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
 use solidcraft_kernel::{

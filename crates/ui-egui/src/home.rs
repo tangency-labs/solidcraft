@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use solidcraft_engine::Session;
+use solidcraft_engine::io::vfs::same_path_text;
 
 use crate::SolveApp;
 use crate::start_page;
@@ -144,7 +145,9 @@ impl HomeState {
         // Opened or saved just now, so reachable: the Mac App Store build keeps a bookmark to
         // reopen it after a relaunch (#26091). A no-op in every other build.
         solidcraft_bookmarks::remember(std::path::Path::new(path));
-        self.recent.retain(|p| p != path);
+        // The same file spelt another way (`D:/a.sc` and `D:\a.sc` on Windows) is one entry (#27583).
+        // Text only: the list is kept on the window thread, and a recent design may be on a slow share.
+        self.recent.retain(|p| !same_path_text(p, path));
         self.recent.insert(0, path.to_string());
         self.recent.truncate(MAX_RECENT);
         self.opened_at.insert(path.to_string(), web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
@@ -156,7 +159,7 @@ impl HomeState {
         #[cfg(not(target_arch = "wasm32"))]
         self.present_asked.remove(path);
         // Opening or saving a design undoes an earlier removal from the list.
-        self.forgotten.remove(path);
+        self.forgotten.retain(|p| !same_path_text(p, path));
         // A fresh open or save earns another attempt at the picture.
         self.failed.remove(path);
     }
@@ -165,8 +168,8 @@ impl HomeState {
     /// rebuilds the list from its stored designs (the web build) does not add it back.
     pub fn forget(&mut self, path: &str) {
         solidcraft_bookmarks::forget(std::path::Path::new(path));
-        self.recent.retain(|p| p != path);
-        self.opened_at.remove(path);
+        self.recent.retain(|p| !same_path_text(p, path));
+        self.opened_at.retain(|p, _| !same_path_text(p, path));
         self.thumbs.remove(path);
         self.signed.remove(path);
         *self.generation.entry(path.to_string()).or_default() += 1;
@@ -754,6 +757,10 @@ enum FileAction {
     Back,
     Section(Section),
     New(&'static str),
+    /// A Linked design's part, assembly or drawing file (`new_linked`), after MisterMakerNL's #26746.
+    NewPart,
+    NewAssembly,
+    NewDrawingFile,
     Open,
     Import,
     Save,
@@ -982,8 +989,20 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
     let shortcut = if cfg!(target_os = "macos") { "⌘O" } else { "Ctrl+O" };
     let open_hint = tr!("home.open_hint", shortcut = shortcut);
     let tiles = [
-        ("home:new_mm", "new", tr!(app, "home.new_mm"), start_page::Label::from(tr!(app, "home.new_mm_hint")), true, FileAction::New("mm")),
-        ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_inches_hint").into(), false, FileAction::New("in")),
+        // A Unified design: everything in one .sc, as ever, first.
+        ("home:new_mm", "new", tr!(app, "home.new_mm"), start_page::Label::from(tr!(app, "home.new_unified_hint")), true, FileAction::New("mm")),
+        ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_unified_inches_hint").into(), false, FileAction::New("in")),
+        // A Linked design: parts, assemblies and drawings in files of their own that link.
+        ("home:new_part", "box", tr!(app, "home.new_part"), tr!(app, "home.new_part_hint").into(), false, FileAction::NewPart),
+        ("home:new_assembly", "component", tr!(app, "home.new_assembly"), tr!(app, "home.new_assembly_hint").into(), false, FileAction::NewAssembly),
+        (
+            "home:new_drawing_file",
+            "drawing_base_view",
+            tr!(app, "home.new_drawing_file"),
+            tr!(app, "home.new_drawing_file_hint").into(),
+            false,
+            FileAction::NewDrawingFile,
+        ),
         ("home:open_tile", "open", tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
         ("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
     ]
@@ -1090,6 +1109,16 @@ fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
 /// Kind column for a recent file: Design for `.sc`/legacy, else STEP, STL, … (#9081).
 fn recent_kind(app: &SolveApp, path: &str) -> String {
     let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    // The Linked design file types say which they are; each is a design all the same.
+    if ext.eq_ignore_ascii_case(solidcraft_engine::io::PART_EXT) {
+        return tr!(app, "home.kind_part").to_string();
+    }
+    if ext.eq_ignore_ascii_case(solidcraft_engine::io::ASSEMBLY_EXT) {
+        return tr!(app, "home.kind_assembly").to_string();
+    }
+    if ext.eq_ignore_ascii_case(solidcraft_engine::io::DRAWING_EXT) {
+        return tr!(app, "home.kind_drawing").to_string();
+    }
     if solidcraft_engine::io::is_design_ext(ext) || ext.eq_ignore_ascii_case("json") {
         return tr!(app, "home.design_workspace").to_string();
     }
@@ -1224,6 +1253,9 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
                 crate::prefs::apply_new_design_units(app, units);
             }
         }
+        FileAction::NewPart => crate::new_linked::new_part(app),
+        FileAction::NewAssembly => crate::new_linked::new_assembly(app),
+        FileAction::NewDrawingFile => crate::new_linked::new_drawing_file(app),
         FileAction::Open => app.pick_open(|app, path| {
             if let Some(path) = path {
                 app.open_chosen_file(&path);
@@ -1914,6 +1946,39 @@ mod tests {
         assert_eq!(app.home.recent.len(), MAX_RECENT);
     }
 
+    /// One file spelt two ways is one entry (#27583): saving it again moves its entry to the top,
+    /// removing it removes both spellings, and saved preferences that hold both show it once.
+    /// Redundant separators and `.` count on every desktop; `/` against `\` and the drive
+    /// letter's case count on Windows only, where they name the same file.
+    #[test]
+    fn one_design_spelt_two_ways_is_listed_once() {
+        let spellings: Vec<(&str, &str)> = if cfg!(windows) {
+            vec![(r"D:\d\a.sc", "D:/d/a.sc"), (r"D:\d\a.sc", r"d:\d\a.sc"), (r"D:\d\a.sc", r"D:\d\.\a.sc")]
+        } else {
+            vec![("/d/a.sc", "/d/./a.sc"), ("/d/a.sc", "/d//a.sc")]
+        };
+        for (one, other) in spellings {
+            let mut h = HomeState::default();
+            h.add_recent(one);
+            h.add_recent("/d/b.sc");
+            h.add_recent(other);
+            assert_eq!(h.recent, [other, "/d/b.sc"], "{one} and {other}");
+            assert_eq!(h.opened_at.len(), 2, "{one} and {other}");
+            h.forget(one);
+            assert_eq!(h.recent, ["/d/b.sc"], "{one} and {other}");
+            assert!(h.opened_at.keys().all(|p| p == "/d/b.sc"), "{one} and {other}");
+
+            let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            app.load_prefs(&serde_json::json!({ "recent": [one, "/d/b.sc", other] }).to_string());
+            assert_eq!(app.home.recent, [one, "/d/b.sc"], "{one} and {other}");
+        }
+        // Different files stay apart, and case beyond the drive letter is never folded.
+        assert!(!same_path_text("/d/a.sc", "/d/b.sc"));
+        assert!(!same_path_text("/d/A.sc", "/d/a.sc"));
+        #[cfg(not(windows))]
+        assert!(!same_path_text("/d/a\\b.sc", "/d/a/b.sc"), "a backslash is part of a Unix file name");
+    }
+
     /// Samples build in the background and make a picture; picking one opens its design.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -2009,8 +2074,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let asked: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>> = Default::default();
         let log = asked.clone();
-        h.app.services.pick_open = Some(Box::new(move |extensions| {
-            log.borrow_mut().push(extensions.iter().map(|e| e.to_string()).collect());
+        h.app.services.pick_open = Some(Box::new(move |filters: &[crate::OpenFilter]| {
+            log.borrow_mut().push(filters.first().map(|filter| filter.extensions.clone()).unwrap_or_default());
             Box::pin(std::future::ready(None))
         }));
         h.app.home.show(0);
@@ -2197,11 +2262,19 @@ mod tests {
         h.app.home.show(0);
         h.frames(5);
         let page = crate::scenario::rect_of("home:page").unwrap();
-        let first = crate::scenario::rect_of("home:new_mm").unwrap();
-        for id in ["home:new_mm", "home:new_inches", "home:open_tile", "home:import"] {
+        // The New tiles (a Unified design's two, then a Linked design's part, assembly and
+        // drawing), Open and Import, in reading order: rows of tiles that share their top.
+        let tiles =
+            ["home:new_mm", "home:new_inches", "home:new_part", "home:new_assembly", "home:new_drawing_file", "home:open_tile", "home:import"];
+        let mut previous: Option<egui::Rect> = None;
+        for id in tiles {
             let rect = crate::scenario::rect_of(id).unwrap();
-            assert!((rect.top() - first.top()).abs() < 0.5, "{id}: action tiles must share a row");
             assert!(page.contains_rect(rect), "{id}: card is off screen");
+            if let Some(before) = previous {
+                let same_row = (rect.top() - before.top()).abs() < 0.5;
+                assert!(if same_row { rect.left() > before.right() } else { rect.top() >= before.bottom() }, "{id}: action tiles must read in rows");
+            }
+            previous = Some(rect);
         }
         let first = crate::scenario::rect_of("home:sample:0").unwrap();
         for i in 0..6 {

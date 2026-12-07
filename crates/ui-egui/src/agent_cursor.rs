@@ -24,10 +24,10 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::control::ControlResponse;
@@ -407,6 +407,8 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     let ticket = &req.ticket;
     let s = app.ui.agent_cursor;
     if !s.show
+        || app.agent.busy()
+        || crate::control_job::is_read_only_request(req)
         || req.design_guard.is_some()
         || params.get("animate").and_then(Value::as_bool) == Some(false)
         || crate::control::request_scope_for_control(&app.session, req).is_err()

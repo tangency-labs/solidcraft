@@ -3,11 +3,11 @@
 //! the tool is `sketch.arc.tangent`, so the arc is that command's and whatever asks which tool is
 //! out gets the true answer; [`LineChain`] is what makes it part of the chain.
 
+use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::Sketch;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::SolveApp;
 use crate::tools::Tool;
