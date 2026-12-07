@@ -468,8 +468,8 @@ mod tests {
     use super::*;
     use crate::blend::Faces;
     use crate::{box_solid, fillet, measure};
-    use solidcraft_geom::brep::eval::CurveEval;
     use solidcraft_geom::prelude::*;
+    use solidcraft_kernel_services::brep::eval::CurveEval;
 
     /// The 20 mm box and the three edges at its corner (20, 0, 20): `a` along y, `b` along x,
     /// `c` up.
