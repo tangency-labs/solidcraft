@@ -1606,3 +1606,32 @@ fn a_fillet_of_a_circle_mostly_inside_another_notches_the_large_one() {
     assert!(e.contains("that radius does not fit the corner"), "{e}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+/// A circle projected from the model is the model's edge (#2379): Fillet refuses to cut it until
+/// Break Link, as Trim does, and changes nothing; after Break Link the crossing is rounded.
+#[test]
+fn a_fillet_refuses_a_projected_circle_until_break_link() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10}));
+    let link = run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 10]}}))["projected"].as_str().unwrap().to_string();
+    let k = sk(&s);
+    let (a, c) = k
+        .curves
+        .iter()
+        .enumerate()
+        .find_map(|(i, cv)| match cv.kind {
+            CurveKind::Circle { c, .. } if k.is_linked_curve(i) => Some((cv.id.clone(), c)),
+            _ => None,
+        })
+        .expect("the top edge is projected as a circle");
+    let p = k.point(c).unwrap();
+    let (x, y) = (p.x + 15.0, p.y);
+    let b = curves(&run(&mut s, "sketch.circle.center", json!({"center": [x, y], "radius": 10})))[0].clone();
+    let before = sk(&s).curves.len();
+    let err = s.execute("sketch.fillet", &json!({"a": a, "b": b, "radius": "3 mm"})).unwrap_err().to_string();
+    assert!(err.contains("projected") && err.contains("Break Link"), "{err}");
+    assert_eq!(sk(&s).curves.len(), before, "nothing was cut");
+    run(&mut s, "sketch.break_link", json!({"link": link}));
+    let r = run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": "3 mm"}));
+    assert_eq!(curves(&r).len(), 2, "a round at each crossing: {r}");
+}

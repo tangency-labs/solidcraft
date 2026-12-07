@@ -7,6 +7,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use cad_values::{Plane, Vec2};
 use serde_json::{Value, json};
 use solidcraft_doc::ProfileSel;
+use solidcraft_kernel::planar;
 use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within};
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, solve_current};
@@ -3026,7 +3027,7 @@ fn twin_sides(sk: &Sketch, corner: usize, twin: usize, la: usize, lb: usize, axi
 /// joint outline with both waists rounded; a small circle that lies mostly inside a large one
 /// keeps its inner piece instead, so the large circle comes out notched by the small one. Circles that don't cross or only touch have no
 /// corner; another curve crossing a piece that would go is refused, as the cut would leave
-/// pieces of it.
+/// pieces of it. A projected circle is refused until Break Link, as Trim refuses it.
 fn cut_crossing_circles(sk: &mut Sketch, corners: Vec<Value>, cmd: &str) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(corners.len());
     for q in corners {
@@ -3049,6 +3050,10 @@ fn cut_crossing_circles(sk: &mut Sketch, corners: Vec<Value>, cmd: &str) -> Resu
             out.push(q);
             continue;
         }
+        if let Some(c) = [a, b].into_iter().find(|c| sk.is_linked_curve(*c)) {
+            let id = sk.curves.get(c).map(|c| c.id.clone()).unwrap_or_default();
+            return Err(bad(cmd, format!("`{id}` is projected from the model — use Break Link on it, then Fillet again")));
+        }
         let tol = TOL * 10.0 * (1.0 + ra.max(rb));
         let [x0, x1] = intersections(&sa, &sb)[..] else {
             return Err(bad(cmd, "the circles don't cross: there is no corner to round"));
@@ -3057,11 +3062,9 @@ fn cut_crossing_circles(sk: &mut Sketch, corners: Vec<Value>, cmd: &str) -> Resu
             return Err(bad(cmd, "the circles only touch: there is no corner to round"));
         }
         for (c, centre, r, other) in [(a, ca, ra, cb), (b, cb, rb, ca)] {
-            let Some(toward) = (other - centre).normalized() else { return Err(bad(cmd, "the circles don't cross: there is no corner to round")) };
-            // The piece inside the other circle is centred on the point nearest that circle's
-            // centre: it is the shorter one when the crossings lie within a right angle of it.
-            let inside = (x0 - centre).dot(toward) >= 0.0;
-            let pick = centre + toward * if inside { r } else { -r };
+            let Some(pick) = planar::shorter_piece_middle(centre.into(), r, other.into(), x0.into()).map(Vec2::from) else {
+                return Err(bad(cmd, "the circles don't cross: there is no corner to round"));
+            };
             let shape = sk.shape(c).ok_or_else(|| bad(cmd, "curve"))?;
             let (cuts, _) = trim_cuts(sk, c, cmd)?.around(shape.param(shape.project(pick)));
             if cuts.len() != 2 || !cuts.iter().all(|k| k.position.dist(x0) <= tol || k.position.dist(x1) <= tol) {
