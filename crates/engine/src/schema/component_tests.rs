@@ -8,10 +8,10 @@ use super::{
     ActivateParams, ActivateResult, CapturePositionParams, CapturePositionResult, CopyParams, CopyResult, CreateParams, CreateResult,
     CycleColorParams, CycleColorResult, DeleteParams, DeleteResult, DragParams, DragResult, EditInPlaceParams, FinishEditParams, FromBodiesParams,
     FromBodiesResult, GroundParams, GroundResult, HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MirrorComponentsParams,
-    MirrorComponentsResult, MoveBodiesParams, MoveBodiesResult, MoveFeaturesParams, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult, MoveSketchesToPartsParams,
-    OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams, OccurrencePropertiesResult, PasteNewParams, PasteNewResult,
-    PropertiesParams, PropertiesResult, RenameParams, RenameResult, ReparentItemsParams, RevertPositionParams, RevertPositionResult, SetColorParams,
-    SetColorResult, UnlockParams, UnlockResult,
+    MirrorComponentsResult, MoveBodiesParams, MoveBodiesResult, MoveFeaturesParams, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult,
+    MoveSketchesToPartsParams, OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams, OccurrencePropertiesResult, PasteNewParams,
+    PasteNewResult, PropertiesParams, PropertiesResult, RenameParams, RenameResult, ReparentItemsParams, RevertPositionParams, RevertPositionResult,
+    SetColorParams, SetColorResult, UnlockParams, UnlockResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};

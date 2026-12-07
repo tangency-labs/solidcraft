@@ -1480,8 +1480,7 @@ fn mirror_components_rows(host: &mut impl ToolBody, d: &mut Dialog) {
     let labels = HOW.map(|(label, _)| label);
     render(
         host,
-        [Field::segments_picked("mirror_as", "Mirror as", &mut selected, &labels, &mut picked)
-            .with_help(tr!("ui.mirror_components_as_tip"))],
+        [Field::segments_picked("mirror_as", "Mirror as", &mut selected, &labels, &mut picked).with_help(tr!("ui.mirror_components_as_tip"))],
     );
     if picked && let Some((_, key)) = HOW.get(selected) {
         d.extra.insert("as".into(), json!(key));
