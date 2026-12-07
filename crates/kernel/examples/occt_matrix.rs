@@ -1,8 +1,9 @@
 //! The OCCT adapter's row of the kernel support matrix (`docs/kernel-support.md`): every case of
-//! the operations it takes, built through the router on solidcore and on Open CASCADE, graded
+//! the operations it takes, built through the router on solidcore and on Open CASCADE (the
+//! router's choice, `solidcraft_kernel::foreign`), graded
 //! against its closed-form volume and area and by the shared check.
 //!
-//! `cargo run --release -p solidcraft-kernel-solidcore --features backend-occt --example occt_matrix`
+//! `cargo run --release -p solidcraft-kernel --features backend-occt --example occt_matrix`
 //! (add `-- --json <file>` for the full results). Only builds with the feature have it.
 //!
 //! A case passes on a kernel when the kernel builds it, the shared check passes the result, and
@@ -15,13 +16,10 @@
 //! looser when one of them is larger on Open CASCADE than on solidcore by more than 1e-15 (the
 //! last bits of a double), and is counted again when it is also above 1e-12.
 
-// The adapter's own tests and examples, written against the router's name for it.
-extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
-
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::foreign::{self, Kernel};
 use solidcraft_kernel::{Body, BoolOp, Result};
 

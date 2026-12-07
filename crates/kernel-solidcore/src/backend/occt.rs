@@ -600,7 +600,8 @@ mod tests {
         set_kernel(Kernel::Occt);
         let a = crate::box_solid(v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0)).unwrap();
         let b = crate::box_solid(v(1.0, 1.0, 1.0), v(3.0, 3.0, 3.0)).unwrap();
-        let cut = (if chosen() { crate::occt_exchange::boolean(&a, &b, BoolOp::Cut) } else { None }).expect("Open CASCADE makes it").unwrap().unwrap();
+        let cut =
+            (if chosen() { crate::occt_exchange::boolean(&a, &b, BoolOp::Cut) } else { None }).expect("Open CASCADE makes it").unwrap().unwrap();
         assert!((volume(&cut) - 7.0).abs() < 1e-9);
         assert!(cut.history().is_none(), "the STEP exchange carries no history yet");
     }
@@ -845,7 +846,9 @@ mod tests {
         let one = |b: crate::Result<Body>| b.map(|b| vec![b]);
         // The router's order for a primitive (crates/kernel's modelling.rs): Open CASCADE when
         // chosen, else solidcore.
-        let routed = |p: Primitive| (if chosen() { crate::occt_exchange::primitive(&p) } else { None }).unwrap_or_else(|| crate::backend::Solidcore.primitive(&p));
+        let routed = |p: Primitive| {
+            (if chosen() { crate::occt_exchange::primitive(&p) } else { None }).unwrap_or_else(|| crate::backend::Solidcore.primitive(&p))
+        };
         let cylinder = |base, axis, radius, height| routed(Primitive::Cylinder { base, axis, radius, height });
         parity("a cylinder along z", Some(12.0 * PI), || one(cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 2.0, 3.0)));
         parity("a cylinder along (1, 1, 1)", Some(9.0 * PI), || one(cylinder(v(1.0, -2.0, 0.5), v(1.0, 1.0, 1.0), 1.5, 4.0)));
