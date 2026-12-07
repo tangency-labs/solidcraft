@@ -156,3 +156,26 @@ pub fn basis_bezier(knots: &[f64], a: f64, b: f64) -> Result<Vec<f64>> {
     }
     Ok(output)
 }
+
+/// One homogeneous control row of degree `p` restricted exactly to `[a, b]`, with clamped
+/// knots there: the authored-row restriction of solidcore's `eval::pcurve` (its `segment_guide`), for
+/// the app's spline charts. A refusal reads as the kernel's error did
+/// (`eval::pcurve::segment_guide: <kind>: <reason>`).
+///
+/// # Errors
+/// Malformed knots or controls, or `[a, b]` not a nonempty interval inside the domain.
+pub fn restrict_row(
+    p: usize,
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    [a, b]: [f64; 2],
+) -> Result<(Vec<f64>, Vec<[f64; 4]>)> {
+    check_knots(knots)?;
+    crate::knot_cut::segment_guide_data(p, knots, ctrl, a, b).map_err(|error| {
+        let (kind, reason) = error.kernel_reason();
+        Error::Invalid(format!(
+            "eval::pcurve::segment_guide: {}: {reason}",
+            kind.words()
+        ))
+    })
+}

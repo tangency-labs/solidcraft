@@ -9,7 +9,7 @@ use crate::Vec3;
 use cad_nurbs::basis::{binomial, local_basis, Side};
 use cad_nurbs::parameter_line::check_knots;
 /// The knot-vector half (moved to the neutral `cad-nurbs`, re-exported here).
-pub use cad_nurbs::parameter_line::{basis_bezier, split_basis, Error};
+pub use cad_nurbs::parameter_line::{basis_bezier, restrict_row, split_basis, Error};
 
 const MAX_SPLINE_DEGREE: usize = crate::eval::plan::MAX_SPLINE_DEGREE;
 const MAX_SURFACE_POINTS: usize = 1 << 20;
@@ -114,23 +114,6 @@ fn charge(remaining: &mut usize, work: usize) -> Result<()> {
         Error::TooLarge("parameter-line extraction exceeded its shared work budget".into())
     })?;
     Ok(())
-}
-
-/// One homogeneous control row of degree `p` restricted exactly to `[a, b]`, with clamped
-/// knots there: the authored-row restriction of [`crate::eval::pcurve`], for the app's spline
-/// charts.
-///
-/// # Errors
-/// Malformed knots or controls, or `[a, b]` not a nonempty interval inside the domain.
-pub fn restrict_row(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    [a, b]: [f64; 2],
-) -> Result<(Vec<f64>, Vec<[f64; 4]>)> {
-    check_knots(knots)?;
-    crate::eval::pcurve::segment_guide(p, knots, ctrl, a, b)
-        .map_err(|error| Error::Invalid(error.to_string()))
 }
 
 /// Borrow an authoritative tensor and restrict it to one straight UV segment.
@@ -419,6 +402,21 @@ pub fn extract<C>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restricted_row_refuses_with_the_kernel_cut_s_words() {
+        let knots = [0., 0., 1., 1.];
+        let ctrl = [[0., 0., 0., 1.], [1., 0., 0., 1.]];
+        for (ctrl, range) in [(&ctrl[..1], [0., 1.]), (&ctrl[..], [0.5, 2.])] {
+            let kernel = crate::eval::pcurve::segment_guide(1, &knots, ctrl, range[0], range[1])
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                restrict_row(1, &knots, ctrl, range),
+                Err(Error::Invalid(kernel))
+            );
+        }
+    }
 
     #[test]
     fn diagonal_and_isoparametric_lines_have_the_analytic_controls_and_exact_work_debits() {

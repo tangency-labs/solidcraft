@@ -38,6 +38,7 @@ mod knot_span;
 pub use knot_span::{find_span, DOMAIN_ROUNDING};
 
 pub mod interpolation;
+pub mod knot_cut;
 pub mod ordered_solve;
 pub mod parameter_line;
 pub mod rim_coincidence;
