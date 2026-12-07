@@ -305,6 +305,18 @@ mod tests {
         assert_eq!(active_name(), None);
     }
 
+    /// A failure solidcore refuses too takes its fallback back and is counted as that.
+    #[test]
+    fn a_failure_refused_too_is_no_fallback() {
+        let (op, what) = ("asked::tests refused", "asked::tests refused: probe failed");
+        counted(op, "probe", Outcome::Failed);
+        assert!(fell_back(what));
+        refused_too(op, "probe", what);
+        assert!(!fallbacks().iter().any(|(k, _)| k == what), "the fallback is taken back");
+        let got = counts().into_iter().find(|((o, _), _)| o == op).map(|(_, c)| (c.failed, c.refused_too));
+        assert_eq!(got, Some((1, 1)));
+    }
+
     /// The first fallback of a kind says so (the caller logs it once); all are counted.
     #[test]
     fn fallbacks_count_every_one_and_flag_the_first() {
@@ -354,8 +366,8 @@ mod tests {
         assert_eq!(
             got,
             [
-                ((op.to_owned(), "alt".to_owned()), Counts { made: 0, declined: 0, failed: 1, not_held: 1, imported: 1, import_nanos: 7000 }),
-                ((op.to_owned(), "probe".to_owned()), Counts { made: 2, declined: 1, failed: 0, not_held: 0, imported: 0, import_nanos: 0 })
+                ((op.to_owned(), "alt".to_owned()), Counts { made: 0, declined: 0, failed: 1, refused_too: 0, not_held: 1, imported: 1, import_nanos: 7000 }),
+                ((op.to_owned(), "probe".to_owned()), Counts { made: 2, declined: 1, failed: 0, refused_too: 0, not_held: 0, imported: 0, import_nanos: 0 })
             ]
         );
     }
