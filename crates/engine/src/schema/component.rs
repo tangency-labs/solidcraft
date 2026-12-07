@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
@@ -2444,6 +2444,34 @@ pub struct BodyEdgeLinesResult {
     /// The bodies set.
     pub bodies: Vec<String>,
     /// Whether they now draw their edge lines.
+    pub show: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Draw mesh bodies with or without their triangles' sides as faint lines.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyTriangleEdgesParams {
+    /// The mesh body, by name. Give this or `bodies`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several mesh bodies, by name. Give this or `body`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// `true` (the default) draws each side of the bodies' triangles as a faint line, in every
+    /// visual style and with their edge lines hidden too; `false` draws only their outlines.
+    #[serde(default)]
+    pub show: Option<bool>,
+}
+
+/// What `body.triangle_edges` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyTriangleEdgesResult {
+    /// The bodies set.
+    pub bodies: Vec<String>,
+    /// Whether they now draw their triangle edges.
     pub show: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

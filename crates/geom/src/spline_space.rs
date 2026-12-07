@@ -16,7 +16,7 @@
 //! function here panics.
 
 use crate::bspline::{HPoint, SplineError, SplineResult};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// Most basis functions a space used for interpolation may have (its systems are solved densely).
 pub const MAX_SPACE_DIMENSION: usize = solidcraft_kernel_services::spline_space::MAX_SPACE_DIMENSION;

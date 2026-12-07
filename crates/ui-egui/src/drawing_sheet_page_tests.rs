@@ -1,5 +1,5 @@
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_engine::geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
 use solidcraft_engine::{Sel, geom::Loop2Geom};
 
@@ -1615,7 +1615,7 @@ fn the_overall_size_option_makes_the_dimension_the_parts_width() {
 #[test]
 fn the_overall_option_is_offered_only_for_an_edge_across_or_up_the_sheet() {
     use crate::drawing_workspace::dimension::overall_direction;
-    let at = |x, y| solidcore_record::Vec2::new(x, y);
+    let at = |x, y| cad_values::Vec2::new(x, y);
     assert_eq!(overall_direction(at(0.0, 0.0), at(10.0, 0.0)), Some("horizontal"));
     assert_eq!(overall_direction(at(10.0, 5.0), at(0.0, 5.0)), Some("horizontal"), "either way along");
     assert_eq!(overall_direction(at(3.0, 0.0), at(3.0, -7.0)), Some("vertical"));

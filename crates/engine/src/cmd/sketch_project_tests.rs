@@ -49,7 +49,7 @@ fn linked_sketch_points_keep_separate_capture_poses_through_copy_and_component_m
             })
             .collect::<Vec<_>>()
     };
-    let expected = [solidcore_record::Vec3::new(22., 13., 0.), solidcore_record::Vec3::new(22., 8., 0.)];
+    let expected = [cad_values::Vec3::new(22., 13., 0.), cad_values::Vec3::new(22., 8., 0.)];
     let check = |s: &Session, id| {
         let actual = points(s, id);
         assert_eq!(actual.len(), expected.len());
@@ -102,7 +102,7 @@ fn moving_or_pasting_a_root_sketch_into_a_part_captures_new_foreign_references()
             for (curve, y) in ss.sketch.curves.iter().zip([10., 5.]) {
                 let solidcraft_sketch::CurveKind::Circle { c, .. } = curve.kind else { panic!("expected circle") };
                 let center = solidcraft_doc::apply_point(&frame, ss.plane.to_world(ss.sketch.points[c].pos));
-                assert!(center.dist(solidcore_record::Vec3::new(0., y, 0.)) < 1e-6, "paste={paste}: {center:?}");
+                assert!(center.dist(cad_values::Vec3::new(0., y, 0.)) < 1e-6, "paste={paste}: {center:?}");
             }
         };
         check(&s);
@@ -131,7 +131,7 @@ fn pasted_sketch_reference_uses_a_sources_pending_placement() {
     let ss = state.sketch(id).unwrap();
     let link = &ss.sketch.links[0];
     let point = ss.plane.to_world(ss.sketch.points[ss.sketch.link_points(&link.id)[0]].pos);
-    assert!(point.dist(solidcore_record::Vec3::new(9., 3., 0.)) < 1e-6, "{point:?}");
+    assert!(point.dist(cad_values::Vec3::new(9., 3., 0.)) < 1e-6, "{point:?}");
 }
 
 #[test]
@@ -265,12 +265,12 @@ fn initial_projection_retains_selected_face_when_closest_point_lands_on_shared_e
     run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Target"}));
     let state = s.model.state();
     let body = state.body("Target").unwrap();
-    let source = solidcraft_sketch::LinkSource::Face { body: "Target".into(), at: solidcore_record::Vec3::new(-0.1, 5., 10.5) };
+    let source = solidcraft_sketch::LinkSource::Face { body: "Target".into(), at: cad_values::Vec3::new(-0.1, 5., 10.5) };
     let resolved = solidcraft_doc::project::resolve(
         &s.doc,
         &std::collections::BTreeMap::new(),
         &state,
-        &solidcore_record::Plane::XY,
+        &cad_values::Plane::XY,
         solidcraft_sketch::LinkKind::Project,
         &source,
     )
@@ -647,7 +647,7 @@ fn a_construction_point_projects_and_stays_linked() {
     let projected = r["links"][0]["points"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.finish", json!({}));
     // Where the projected point is, against where the construction point projects in 3D.
-    let check = |s: &mut Session, world: solidcore_record::Vec3| {
+    let check = |s: &mut Session, world: cad_values::Vec3| {
         let plane = s.model.state().sketch(sketch).unwrap().plane;
         let want = plane.to_local(world);
         run(s, "sketch.edit", json!({"sketch": sketch}));
@@ -658,9 +658,9 @@ fn a_construction_point_projects_and_stays_linked() {
         let at = (p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap());
         assert!((at.0 - want.x).abs() < 1e-9 && (at.1 - want.y).abs() < 1e-9, "{at:?} {want:?}");
     };
-    check(&mut s, solidcore_record::Vec3::new(10.0, 5.0, 20.0));
+    check(&mut s, cad_values::Vec3::new(10.0, 5.0, 20.0));
     run(&mut s, "timeline.redefine", json!({"feature": "Point1", "command": "construct.point.vertex", "params": point(10.0, 35.0)}));
-    check(&mut s, solidcore_record::Vec3::new(10.0, 5.0, 35.0));
+    check(&mut s, cad_values::Vec3::new(10.0, 5.0, 35.0));
     run(&mut s, "timeline.rename", json!({"feature": "Point1", "name": "Pivot"}));
     let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     for session in [&s, &opened] {
@@ -839,7 +839,7 @@ fn intersecting_where_two_cylinders_meet_puts_the_points_on_both() {
         .record()
         .edges
         .iter()
-        .filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Spline { .. }))
+        .filter(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Spline { .. }))
         .map(|e| e.tolerance)
         .collect();
     assert_eq!(meeting.len(), 2, "the cylinders meet along two splines");
@@ -1093,6 +1093,7 @@ fn mesh_design(positions: Vec<f64>, triangles: Vec<u32>) -> Session {
         triangles: triangles.into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     doc.add_feature(solidcraft_doc::FeatureKind::MeshImport { file: "shapes.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
     Session::new(doc)
@@ -1210,7 +1211,7 @@ fn noisy_mount(amp: f64) -> Session {
     let mut src = Session::default();
     mount(&mut src);
     let mesh = src.model.state().bodies[0].body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
-    let jitter = |p: solidcore_record::Vec3, axis: f64| {
+    let jitter = |p: cad_values::Vec3, axis: f64| {
         let x = (p.x * 12.9898 + p.y * 78.233 + p.z * 37.719 + axis * 4.581).sin() * 43758.5453;
         (x - x.floor()) * 2.0 - 1.0
     };
@@ -1411,7 +1412,7 @@ fn three_d_sketch_curves() {
 /// B-rep piece under the pick; a fit-point spline's wall is one face per span joined by hidden seams.
 #[test]
 fn intersection_curve_of_picked_faces_spans_the_whole_surface() {
-    use solidcore_record::Plane;
+    use cad_values::Plane;
     use solidcraft_doc::project::resolve;
     use solidcraft_sketch::{LinkKind, LinkSource};
     use std::collections::BTreeMap;
@@ -1540,7 +1541,7 @@ fn intersection_curve_of_two_sketch_curves_is_one_curve_at_any_scale() {
 
 #[test]
 fn intersection_curve_of_two_sketch_curves() {
-    use solidcore_record::{Vec2, Vec3};
+    use cad_values::{Vec2, Vec3};
 
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Top"}));
@@ -1675,7 +1676,7 @@ fn projection_fidelity_keeps_a_large_fit_spline_exact() {
     let mut distance = 0.0;
     for (i, [x, y]) in points.iter().enumerate() {
         let actual = nurbs.point(&controls, *degree, distance / total).unwrap();
-        let expected = solidcore_record::Vec2::new(0.8 * x, *y);
+        let expected = cad_values::Vec2::new(0.8 * x, *y);
         assert!(actual.dist(expected) < 1e-8, "fit point {i}: {actual:?} != {expected:?}");
         distance += h.get(i).copied().unwrap_or(0.0);
     }
@@ -2005,7 +2006,7 @@ fn sweeps_and_pipes_follow_3d_sketch_curves() {
     // A sweep of a square profile drawn square to the curve at its start.
     let (a, b) = (pts[0], pts[1]);
     let t = (b - a).normalized().unwrap();
-    let x = t.cross(solidcore_record::Vec3::Z).normalized().unwrap();
+    let x = t.cross(cad_values::Vec3::Z).normalized().unwrap();
     let y = t.cross(x);
     run(&mut s, "sketch.create", json!({"plane": {"origin": [a.x, a.y, a.z], "x_dir": [x.x, x.y, x.z], "y_dir": [y.x, y.y, y.z]}}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, -1], "p1": [1, 1]}));
@@ -2536,7 +2537,7 @@ fn intersect_through_a_torus_axis_at_an_angle_gives_the_profile_circle() {
 /// it (`None`) and Intersect cuts the face as it did, which finds the wall (#17496).
 #[test]
 fn intersect_leaves_a_plane_near_the_axis_far_from_its_origin_to_the_section() {
-    use solidcore_record::{Plane, Vec3};
+    use cad_values::{Plane, Vec3};
     let mut s = Session::default();
     // Standing on z = 0 and a million tall, so the stored axis origin is at the base and the face
     // the point below picks lies a million from it.
@@ -2588,13 +2589,13 @@ fn intersect_keeps_its_exact_cuts() {
     let curves = intersect_curves(&tilted, json!({"plane": "XY", "offset": 10})).unwrap();
     let ends = line_ends(&curves);
     assert!(ends.len() == curves.len() && ends.len() >= 16, "{curves:?}");
-    let axis = solidcore_record::Vec3::new(1.0, 0.0, 1.0).normalized().unwrap();
+    let axis = cad_values::Vec3::new(1.0, 0.0, 1.0).normalized().unwrap();
     // The cylinder's box: its axis 40 along (1, 0, 1)/√2 and its ends' discs of radius 5 span
     // (40 + 2·5)/√2 in x and z and 10 in y.
     let span = 50.0 * std::f64::consts::FRAC_1_SQRT_2;
     let reach = 1e-3 * (2.0 * span * span + 100.0).sqrt();
     for e in &ends {
-        for p in [solidcore_record::Vec3::new(e[0], e[1], 10.0), solidcore_record::Vec3::new(e[2], e[3], 10.0)] {
+        for p in [cad_values::Vec3::new(e[0], e[1], 10.0), cad_values::Vec3::new(e[2], e[3], 10.0)] {
             assert!(((p - axis * p.dot(axis)).len() - 5.0).abs() < reach, "{p:?}");
         }
     }
@@ -2666,7 +2667,7 @@ fn a_free_form_edge_projects_as_one_spline_with_its_own_knots() {
 /// An imported rational cubic keeps its degree, weights and shape on both sides of a cut.
 #[test]
 fn break_and_trim_preserve_the_intervals_of_a_weighted_cubic() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{CurveKind, Nurbs};
 
     let controls = [Vec2::new(0., 0.), Vec2::new(4., 8.), Vec2::new(8., 8.), Vec2::new(12., 0.)];
@@ -2720,7 +2721,7 @@ fn break_and_trim_preserve_the_intervals_of_a_weighted_cubic() {
 /// A piece straddling the old seam of a closed, weighted spline is still a single spline.
 #[test]
 fn break_keeps_a_weighted_spline_piece_that_wraps_across_its_seam() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::{CurveKind, Nurbs};
 
     let mut s = Session::default();
@@ -2828,7 +2829,7 @@ fn whole_body_project_stays_on_the_body_outline_after_a_late_chamfer() {
                     }
                     for i in 0..=16 {
                         let t = t0 + sweep * f64::from(i) / 16.0;
-                        let q = solidcore_record::Vec2::new(c.x + r * t.cos(), c.y + r * t.sin());
+                        let q = cad_values::Vec2::new(c.x + r * t.cos(), c.y + r * t.sin());
                         worst = worst.max((x0 - q.x).max(q.x - x1).max(y0 - q.y).max(q.y - y1));
                     }
                     assert!(sweep < std::f64::consts::PI + 0.01, "{plane} {chamfer:?}: arc sweeps {sweep} rad, not a rounded corner");
@@ -2892,7 +2893,7 @@ fn whole_body_project_of_a_filleted_plate_keeps_exact_lines_and_arcs() {
 /// The 0.45.0 form uses a single clamped rational spline for that same inner edge;
 /// its literal quadratic spans cover precisely the old arc's complete extent.
 fn saved_shelled_cap_projection(through: f64, spline: bool) -> (Session, u64, solidcraft_sketch::Sketch, Vec<solidcraft_sketch::LinkGeom>) {
-    use solidcore_record::{Plane, Vec2, Vec3};
+    use cad_values::{Plane, Vec2, Vec3};
     use solidcraft_sketch::{LinkGeom, LinkKind, Nurbs, Sketch};
 
     let (center, right, left, points, weights, knots) = if through == 55. {
@@ -3069,7 +3070,7 @@ fn a_rounded_slot_rim_projects_as_an_arc_of_its_circle() {
     run(&mut s, "sketch.finish", json!({}));
 
     let state = s.model.state();
-    let center = solidcore_record::Vec2::new(20., 2.);
+    let center = cad_values::Vec2::new(20., 2.);
     for id in [edge, face] {
         let sk = &state.sketch(id).unwrap().sketch;
         let pos = |i: usize| sk.points[i].pos;
@@ -3117,9 +3118,9 @@ fn a_hole_rim_on_a_round_wall_projects_along_the_hole_as_its_circle() {
     {
         let state = s.model.state();
         let sk = &state.sketch(id).unwrap().sketch;
-        let center = solidcore_record::Vec2::new(0., 10.);
+        let center = cad_values::Vec2::new(0., 10.);
         // One circle, as the rim fitted came in, so the sketch's curves and profiles keep their order.
-        let rims: Vec<(solidcore_record::Vec2, f64)> = sk
+        let rims: Vec<(cad_values::Vec2, f64)> = sk
             .curves
             .iter()
             .filter_map(|c| match c.kind {
@@ -3150,7 +3151,7 @@ fn a_hole_rim_on_a_round_wall_projects_along_the_hole_as_its_circle() {
 /// circle as the edge covers.
 #[test]
 fn an_open_hole_rim_on_a_round_wall_projects_along_the_hole_as_an_arc_of_its_circle() {
-    use solidcore_record::{Seg2, Vec2, Vec3};
+    use cad_values::{Seg2, Vec2, Vec3};
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 11, "height": 20, "body_name": "Bar"}));
     run(&mut s, "solid.cylinder", json!({"radius": 1.7, "height": 30, "base": [-15, 0, 19], "axis": "X", "operation": "cut", "targets": ["Bar"]}));
@@ -3169,7 +3170,7 @@ fn an_open_hole_rim_on_a_round_wall_projects_along_the_hole_as_an_arc_of_its_cir
     let vertex = |v: u32| Vec3::from(record.vertices[v as usize].point);
     let [v0, v1] = record.edges[rim.index].vertices;
     assert!(v0 != v1, "the rim edge closes on itself");
-    let plane = solidcore_record::Plane { origin: Vec3::new(-20., 0., 0.), x: Vec3::Y, y: Vec3::Z };
+    let plane = cad_values::Plane { origin: Vec3::new(-20., 0., 0.), x: Vec3::Y, y: Vec3::Z };
     let pieces = body.planar_edges(&plane, &[rim.index]).remove(0);
     let Some([solidcraft_kernel::PlanarPiece::Seg(Seg2::Arc { center, radius, start, sweep })]) = pieces.as_deref() else {
         panic!("the open rim projects as {pieces:?}")
@@ -3194,13 +3195,13 @@ fn an_open_hole_rim_on_a_round_wall_projects_along_the_hole_as_an_arc_of_its_cir
 /// be short of the edge by a whole turn.
 #[test]
 fn an_edge_winding_a_full_turn_projects_as_no_arc_of_its_remainder() {
-    use solidcore_record::{Seg2, Vec3};
+    use cad_values::{Seg2, Vec3};
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
     run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "designation": "M8", "modeled": true}));
     let state = s.model.state();
     let body = &state.body("Shaft").unwrap().body;
-    let plane = solidcore_record::Plane { origin: Vec3::new(0., 0., -5.), x: Vec3::X, y: Vec3::Y };
+    let plane = cad_values::Plane { origin: Vec3::new(0., 0., -5.), x: Vec3::X, y: Vec3::Y };
     // how far round the z axis an edge's polyline winds
     let winding = |e: &solidcraft_kernel::EdgeInfo| {
         e.points
@@ -3263,7 +3264,7 @@ fn whole_body_project_of_a_chamfered_hook_keeps_its_arcs() {
         match curve.kind {
             CurveKind::Line { .. } => {}
             CurveKind::Arc { c, a, b } => {
-                assert!(pos(c).dist(solidcore_record::Vec2::new(-15., 0.)) < 1e-3, "arc centre {:?}", pos(c));
+                assert!(pos(c).dist(cad_values::Vec2::new(-15., 0.)) < 1e-3, "arc centre {:?}", pos(c));
                 assert!((pos(a).dist(pos(c)) - pos(b).dist(pos(c))).abs() < 1e-6);
                 radii.push(pos(a).dist(pos(c)));
             }
@@ -3426,8 +3427,8 @@ fn a_thicker_angle_moves_the_projected_face_of_the_sketch_on_it() {
         let st = s.model.state();
         let ss = st.sketch(sketch).unwrap();
         assert!(ss.sketch.links.iter().all(|l| !l.lost));
-        let world = |p: solidcore_record::Vec2| ss.plane.to_world(p);
-        let at = |x: f64, y: f64| ss.sketch.points.iter().any(|p| world(p.pos).dist(solidcore_record::Vec3::new(x, y, 30.)) < 1e-6);
+        let world = |p: cad_values::Vec2| ss.plane.to_world(p);
+        let at = |x: f64, y: f64| ss.sketch.points.iter().any(|p| world(p.pos).dist(cad_values::Vec3::new(x, y, 30.)) < 1e-6);
         // The inner corner is at (30, 30) now, and the hole 10 from the wall that moved.
         assert!(at(30., 30.) && !at(20., 20.));
         let center = ss.sketch.points.iter().find(|p| p.id == format!("{hole}.center")).unwrap();
@@ -3470,9 +3471,9 @@ fn leaning_panel(s: &mut Session) -> (u64, String) {
 
 /// The top corner of [`leaning_panel`]'s side away from the origin: the foot's end and a side of
 /// 300 at `degrees`.
-fn panel_corner(degrees: f64) -> solidcore_record::Vec3 {
+fn panel_corner(degrees: f64) -> cad_values::Vec3 {
     let a = degrees.to_radians();
-    solidcore_record::Vec3::new(18. + 300. * a.cos(), 300. * a.sin(), 118.)
+    cad_values::Vec3::new(18. + 300. * a.cos(), 300. * a.sin(), 118.)
 }
 
 /// #18711: turning [`leaning_panel`] from 95 to 92, 90 or 85 degrees moves its corner past the
@@ -3554,11 +3555,11 @@ fn a_picked_panels_named_edges_survive_parameter_moves_freeze_and_repair() {
     assert_eq!(names.len(), 4);
     assert!(names.iter().all(|n| !n.is_empty()));
     let curve_ids: Vec<_> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
-    let corner = panel_corner(95.) + solidcore_record::Vec3::new(1000., 0., 0.);
+    let corner = panel_corner(95.) + cad_values::Vec3::new(1000., 0., 0.);
     let corner = sk
         .points
         .iter()
-        .find(|p| p.link.as_deref() == Some(&link) && p.pos.dist(solidcore_record::Vec2::new(corner.x, corner.y)) < 1e-6)
+        .find(|p| p.link.as_deref() == Some(&link) && p.pos.dist(cad_values::Vec2::new(corner.x, corner.y)) < 1e-6)
         .unwrap()
         .id
         .clone();
@@ -3577,7 +3578,7 @@ fn a_picked_panels_named_edges_survive_parameter_moves_freeze_and_repair() {
         assert_eq!(sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>(), curve_ids);
         assert_eq!(sk.constraints.len(), 2);
         let center = sk.points.iter().find(|p| p.id == format!("{circle}.center")).unwrap();
-        let expected = panel_corner(degrees) + solidcore_record::Vec3::new(x, 0., 0.);
+        let expected = panel_corner(degrees) + cad_values::Vec3::new(x, 0., 0.);
         let actual = ss.plane.to_world(center.pos);
         assert!((actual.x - expected.x).abs() < 1e-6 && (actual.y - expected.y).abs() < 1e-6, "{actual:?} != {expected:?}");
         assert!(s.model.result(sketch).and_then(|r| r.warning.clone()).is_none());
@@ -3649,9 +3650,9 @@ fn against_true_outline(s: &Session, sketch: u64) -> (f64, f64) {
     let body = state.body("Plate").unwrap();
     let record = body.body.record();
     let q = solidcraft_kernel::query::Query::new(record);
-    let mut truth: Vec<(solidcore_record::Vec2, solidcore_record::Vec2)> = Vec::new();
+    let mut truth: Vec<(cad_values::Vec2, cad_values::Vec2)> = Vec::new();
     // Each face's edge points, for the axial reach of its round wall.
-    let mut on_face: Vec<Vec<solidcore_record::Vec3>> = vec![Vec::new(); record.faces.len()];
+    let mut on_face: Vec<Vec<cad_values::Vec3>> = vec![Vec::new(); record.faces.len()];
     for e in 0..record.edges.len() {
         let [t0, t1] = q.edge_interval(e).unwrap();
         let world: Vec<_> = (0..=4000).map(|k| q.edge_at(e, t0 + (t1 - t0) * f64::from(k) / 4000.0).unwrap().0).collect();
@@ -3678,7 +3679,7 @@ fn against_true_outline(s: &Session, sketch: u64) -> (f64, f64) {
             }
         }
     }
-    let to_segment = |p: solidcore_record::Vec2, (a, b): (solidcore_record::Vec2, solidcore_record::Vec2)| {
+    let to_segment = |p: cad_values::Vec2, (a, b): (cad_values::Vec2, cad_values::Vec2)| {
         let d = b - a;
         let t = ((p - a).dot(d) / d.len2().max(1e-300)).clamp(0.0, 1.0);
         p.dist(a + d * t)
@@ -3689,8 +3690,8 @@ fn against_true_outline(s: &Session, sketch: u64) -> (f64, f64) {
     let off = got.iter().map(|p| truth.iter().map(|seg| to_segment(*p, *seg)).fold(f64::MAX, f64::min)).fold(0.0, f64::max);
     let short = (0..16)
         .map(|k| {
-            let u = solidcore_record::Vec2::new((f64::from(k) * std::f64::consts::PI / 8.0).cos(), (f64::from(k) * std::f64::consts::PI / 8.0).sin());
-            let reach = |pts: &mut dyn Iterator<Item = solidcore_record::Vec2>| pts.map(|p| p.dot(u)).fold(f64::MIN, f64::max);
+            let u = cad_values::Vec2::new((f64::from(k) * std::f64::consts::PI / 8.0).cos(), (f64::from(k) * std::f64::consts::PI / 8.0).sin());
+            let reach = |pts: &mut dyn Iterator<Item = cad_values::Vec2>| pts.map(|p| p.dot(u)).fold(f64::MIN, f64::max);
             reach(&mut truth.iter().flat_map(|(a, b)| [*a, *b])) - reach(&mut got.iter().copied())
         })
         .fold(0.0, f64::max);
@@ -3729,8 +3730,8 @@ fn a_tilted_whole_body_projection_is_the_exact_outline() {
         // spans, and a stretch over its seam is two stretches: at most five conics per round
         // edge; at most one line per straight edge and two per round wall.
         let record = state.body("Plate").unwrap().body.record();
-        let rounds = record.edges.iter().filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Circle { .. })).count();
-        let straight = record.edges.iter().filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Line { .. })).count();
+        let rounds = record.edges.iter().filter(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. })).count();
+        let straight = record.edges.iter().filter(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })).count();
         let walls = (0..record.faces.len())
             .filter(|f| {
                 matches!(
@@ -3908,7 +3909,7 @@ fn saved_traced_cylinder_projection() -> (Value, u64, f64) {
         [10.000000000000, -20.000440014521],
         [10.000000000000, -5.000110003630],
     ]
-    .map(|[x, y]| solidcore_record::Vec2::new(x, y));
+    .map(|[x, y]| cad_values::Vec2::new(x, y));
     let geometry: Vec<_> = points.windows(2).map(|pair| LinkGeom::Line(pair[0], pair[1])).collect();
     let mut traced = Sketch::new();
     let link = traced.add_link(LinkKind::Project, LinkSource::Body { body: "Cylinder".into() }, &geometry).unwrap();
@@ -3979,7 +3980,7 @@ fn a_saved_projection_profile_that_is_split_is_not_guessed() {
     // neither can stand for the old outline (nor may lenient curve matching choose their union).
     let sk = doc.sketch_mut(sketch).unwrap();
     assert!(!sk.links[0].profile_boundary.is_empty());
-    sk.add_line(solidcore_record::Vec2::new(-20., -12.5), solidcore_record::Vec2::new(20., -12.5), None, None, None).unwrap();
+    sk.add_line(cad_values::Vec2::new(-20., -12.5), cad_values::Vec2::new(20., -12.5), None, None, None).unwrap();
     let s = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
     assert_eq!(s.model.state().sketch(sketch).unwrap().profiles.len(), 2);
     let pad = s.doc.find_feature("Pad").unwrap();
@@ -4522,26 +4523,21 @@ fn a_ray_through_a_hole_opening_projects_its_rim() {
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 10, "depth": 20}));
     let st = s.model.state();
-    let down = solidcore_record::Vec3::new(0.0, 0.0, -1.0);
-    let rim = solidcraft_doc::project::hole_rim_along_ray(&st, solidcore_record::Vec3::new(20.0, 15.0, 80.0), down, |_| true)
+    let down = cad_values::Vec3::new(0.0, 0.0, -1.0);
+    let rim = solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(20.0, 15.0, 80.0), down, |_| true)
         .expect("the ray through the opening names the rim");
     // SMLib holds a full round rim as one edge; a kernel that splits it holds two halves.
     assert!(matches!(rim.edges.len(), 1 | 2), "{rim:?}");
-    assert!(rim.at.dist(solidcore_record::Vec3::new(20.0, 15.0, 20.0)) < 1e-4, "{rim:?}");
-    let angled = solidcore_record::Vec3::new(0.0, 45.0, -30.0);
-    let from_side = solidcraft_doc::project::hole_rim_along_ray(&st, solidcore_record::Vec3::new(20.0, -30.0, 50.0), angled, |_| true);
+    assert!(rim.at.dist(cad_values::Vec3::new(20.0, 15.0, 20.0)) < 1e-4, "{rim:?}");
+    let angled = cad_values::Vec3::new(0.0, 45.0, -30.0);
+    let from_side = solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(20.0, -30.0, 50.0), angled, |_| true);
     assert!(from_side.as_ref().is_some_and(|r| matches!(r.edges.len(), 1 | 2)), "{from_side:?}");
-    assert!(solidcraft_doc::project::hole_rim_along_ray(&st, solidcore_record::Vec3::new(5.0, 5.0, 80.0), down, |_| true).is_none());
+    assert!(solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(5.0, 5.0, 80.0), down, |_| true).is_none());
     assert!(
-        solidcraft_doc::project::hole_rim_along_ray(
-            &st,
-            solidcore_record::Vec3::new(20.0, 15.0, 80.0),
-            solidcore_record::Vec3::new(0.0, 0.0, 1.0),
-            |_| true
-        )
-        .is_none()
+        solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(20.0, 15.0, 80.0), cad_values::Vec3::new(0.0, 0.0, 1.0), |_| true)
+            .is_none()
     );
-    assert!(solidcraft_doc::project::hole_rim_along_ray(&st, solidcore_record::Vec3::new(20.0, 15.0, 80.0), down, |_| false).is_none());
+    assert!(solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(20.0, 15.0, 80.0), down, |_| false).is_none());
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30}));
     let refs: Vec<Value> = rim.edges.iter().map(|p| json!({"edge": [p.x, p.y, p.z], "body": rim.body})).collect();
     let projected = run(&mut s, "sketch.project", json!({"refs": refs}));
@@ -4559,7 +4555,7 @@ fn a_ray_through_a_hole_opening_projects_its_rim() {
     let msg = err.to_string();
     assert!(msg.contains("the face no longer exists"), "{msg}");
     assert!(!msg.contains("no sketch is being edited"), "{msg}");
-    let rim = solidcraft_doc::project::hole_rim_along_ray(&st, solidcore_record::Vec3::new(50.0, 50.0, 40.0), down, |_| true).expect("large opening");
+    let rim = solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(50.0, 50.0, 40.0), down, |_| true).expect("large opening");
     // SMLib holds a full round rim as one edge; a kernel that splits it holds two halves.
     assert!(matches!(rim.edges.len(), 1 | 2), "{rim:?}");
     let refs: Vec<Value> = rim.edges.iter().map(|p| json!({"edge": [p.x, p.y, p.z], "body": rim.body})).collect();
@@ -4585,10 +4581,10 @@ fn a_ray_through_a_hole_opening_projects_its_rim() {
     );
     let st = placed.world_state().unwrap();
     let body = st.bodies.first().expect("the placed part");
-    let rim = solidcraft_doc::project::hole_rim_along_ray(&st, solidcore_record::Vec3::new(85.0, 270.0, 180.0), down, |_| true);
+    let rim = solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(85.0, 270.0, 180.0), down, |_| true);
     let rim = rim.expect("a ray through the moved opening names its rim");
     assert_eq!(rim.body, body.name);
-    assert!(rim.at.dist(solidcore_record::Vec3::new(85.0, 270.0, 60.0)) < 1e-4, "{rim:?}");
+    assert!(rim.at.dist(cad_values::Vec3::new(85.0, 270.0, 60.0)) < 1e-4, "{rim:?}");
     assert!(rim.edges.iter().all(|p| (p.z - 60.0).abs() < 1e-4 && (p.z - 60.0).abs() + rim.at.dist(*p) > 0.0), "{rim:?}");
 }
 
@@ -4967,8 +4963,9 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     let ss = st.sketches.last().unwrap();
     let body = st.bodies.iter().find(|b| b.name == "Blob").unwrap();
     let record = body.body.record();
-    let on_top = |e: &solidcore_record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
-    let rim = record.edges.iter().find(|e| on_top(e) && !matches!(e.curve, solidcore_record::brep::Curve::Line { .. })).unwrap();
+    let on_top =
+        |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
+    let rim = record.edges.iter().find(|e| on_top(e) && !matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })).unwrap();
     let curve = solidcraft_geom::brep::eval::CurveEval::new(rim.parameters()).unwrap();
     let [t0, t1] = rim.interval;
     let line: Vec<_> = (0..=200_000).map(|i| curve.point(t0 + (t1 - t0) * f64::from(i) / 200_000.0).unwrap()).collect();

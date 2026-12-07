@@ -1443,6 +1443,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.fillet", "Fillet"));
+        // Measure opens with nothing picked and asks for what to measure; the face and edge menus
+        // carry the same entry (#27137).
+        v.push(cmd(app, "inspect.measure", "Measure"));
         v.push(Item::sep());
         v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
         v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty()));
@@ -1535,6 +1538,19 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         && let Some(at) = v.iter().position(|i| i.id == "ui.rename")
     {
         v.insert(at + 1, act("ui.rename", "Rename Selected Bodies", "rename").key("F2").with(json!({ "bodies": list })));
+    }
+    // Under Edge Lines, a mesh body's triangle edges: each side of its triangles as a faint line,
+    // to inspect how it is triangulated.
+    if let [b] = bodies
+        && crate::open_meshing::session_world(&app.session).body(b).is_some_and(|m| m.body.is_mesh())
+        && let Some(at) = v.iter().position(|i| i.id == "body.edge_lines")
+    {
+        let shown = app.session.doc.triangle_edge_bodies.contains(b);
+        v.insert(
+            at + 1,
+            cmd(app, "body.triangle_edges", if shown { "Hide Triangle Edges" } else { "Show Triangle Edges" })
+                .with(json!({ "body": b, "show": !shown })),
+        );
     }
     // Beside Remove, which adds a step hiding the bodies: this takes them out of their Frame Member.
     if let Some(item) = remove_tube_item(app, bodies)
@@ -2741,7 +2757,7 @@ fn legacy_constraint_order(l: usize, r: usize, p: usize, curves: usize, n: usize
 }
 
 /// Where on the active sketch's plane the viewport menu was opened (sketch coordinates).
-fn menu_sketch_point(app: &SolveApp, plane: &solidcore_record::Plane) -> Option<solidcore_record::Vec2> {
+fn menu_sketch_point(app: &SolveApp, plane: &cad_values::Plane) -> Option<cad_values::Vec2> {
     let (at, _) = app.menu.opened?;
     let proj = crate::viewport::projection(app, app.viewport.rect?);
     let (o, d) = proj.ray(at);
@@ -4891,7 +4907,7 @@ mod tests {
 
     #[test]
     fn line_offset_context_menu_breaks_association_and_allows_trim() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
         use solidcraft_engine::sketch::Shape;
 
         let mut h = crate::scenario::Harness::new();
@@ -4940,7 +4956,7 @@ mod tests {
     /// sketch geometry that Trim then cuts. A line drawn in the sketch is offered no Break Link.
     #[test]
     fn projected_geometry_context_menu_breaks_its_link_and_allows_trim() {
-        use solidcore_record::Vec2;
+        use cad_values::Vec2;
 
         for enhanced in [false, true] {
             let mut h = crate::scenario::Harness::new();
@@ -5068,7 +5084,7 @@ mod tests {
         assert!(item.enabled);
         let p = item.params.clone().unwrap();
         assert_eq!(p["curve"], json!(fit));
-        let clicked = solidcore_record::Vec2::new(p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap());
+        let clicked = cad_values::Vec2::new(p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap());
         assert!(clicked.dist(at) < 0.5, "the item carries the clicked spot: {clicked:?} for {at:?}");
         h.step(&json!({"click":{"handle":"menu:sketch.spline.insert_point"}})).unwrap();
         assert_eq!(count(&h, &fit), 5);
@@ -5619,7 +5635,7 @@ mod tests {
     fn a_member_face_has_remove_tube() {
         let mut h = framed();
         let (rail, bodies) = made_by(&h, "Rail");
-        let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: solidcore_record::Vec3::new(0.0, 0.0, 0.0) };
+        let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
         h.app.session.selection = vec![face(&bodies[1]), face(&bodies[1]), face(&bodies[2])];
         let item = remove_tube(&items(&h.app, &Target::Viewport)).cloned().expect("the face menu offers Remove Tube");
         assert_eq!(item.label, "Remove 2 Tubes");
@@ -5720,7 +5736,7 @@ mod tests {
         let c_bodies = h.app.session.occurrence_bodies(&[occ_c], true).unwrap();
         assert_eq!((a_bodies.len(), b_bodies.len(), c_bodies.len()), (2, 2, 1));
 
-        let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: solidcore_record::Vec3::new(0.0, 0.0, 0.0) };
+        let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
         h.app.session.selection = vec![face(&a_bodies[0]), face(&b_bodies[0])];
 
         let menu = items(&h.app, &Target::Viewport);
@@ -5743,8 +5759,8 @@ mod tests {
     #[test]
     fn viewport_face_and_edge_isolate_uses_bodies_for_root_selection() {
         let mut h = three_root_boxes();
-        let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: solidcore_record::Vec3::new(0.0, 0.0, 0.0) };
-        let edge = |body: &str| Sel::Edge { body: body.into(), index: 0, point: solidcore_record::Vec3::new(0.0, 0.0, 0.0) };
+        let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
+        let edge = |body: &str| Sel::Edge { body: body.into(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
 
         h.app.session.selection = vec![face("BoxA"), face("BoxB")];
         let menu = items(&h.app, &Target::Viewport);
@@ -5870,6 +5886,34 @@ mod tests {
         let other =
             items(&h.app, &Target::Body { name: "BoxC".into() }).into_iter().find(|i| i.label == "Isolate").expect("other body menu offers Isolate");
         assert_eq!(other.params, Some(json!({ "bodies": ["BoxC"] })));
+    }
+
+    /// A mesh body's menu turns its triangle edges on and off (`body.triangle_edges`); a solid's
+    /// menu has no such row, as a solid has no triangles of its own.
+    #[test]
+    fn a_mesh_body_menu_shows_and_hides_its_triangle_edges() {
+        let mut h = crate::preselect_tests::mesh_conversion_harness();
+        h.app
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [40, 0, 5], "body_name": "Block", "operation": "new"}))
+            .unwrap();
+        let item = |h: &Harness| items(&h.app, &Target::Body { name: "Mesh".into() }).into_iter().find(|i| i.id == "body.triangle_edges");
+        let ids: Vec<String> = items(&h.app, &Target::Body { name: "Mesh".into() }).into_iter().map(|i| i.id).collect();
+        let edge_lines = ids.iter().position(|id| id == "body.edge_lines").expect("Edge Lines");
+        assert_eq!(ids.get(edge_lines + 1).map(String::as_str), Some("body.triangle_edges"), "right under Edge Lines");
+        let show = item(&h).expect("a mesh body's menu offers its triangle edges");
+        assert_eq!(show.label, "Show Triangle Edges");
+        assert_eq!(show.params, Some(json!({ "body": "Mesh", "show": true })));
+        run_item(&mut h.app, &show, Pos2::ZERO);
+        assert!(h.app.session.doc.triangle_edge_bodies.contains("Mesh"));
+        let hide = item(&h).expect("still offered once shown");
+        assert_eq!(hide.label, "Hide Triangle Edges");
+        assert_eq!(hide.params, Some(json!({ "body": "Mesh", "show": false })));
+        run_item(&mut h.app, &hide, Pos2::ZERO);
+        assert!(h.app.session.doc.triangle_edge_bodies.is_empty());
+        assert!(
+            items(&h.app, &Target::Body { name: "Block".into() }).iter().all(|i| i.id != "body.triangle_edges"),
+            "a solid's menu has no triangle edges"
+        );
     }
 
     #[test]

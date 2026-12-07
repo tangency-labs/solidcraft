@@ -24,6 +24,10 @@
 //! | plug      | `hole`: the hole's wall in the top part; `area`: the part below, else it is found under the hole |
 //! | tack      | `line` / `area`: faces of the two parts (the joint is found between them); `point`: fixed points (points mode) |
 //! | edge      | `area` / `line`: faces of the two plates (the flush joint is found between them)          |
+//!
+//! A butt or edge weld whose two picks are the tops of a tab through a slot, flush with the plate
+//! (T264), runs all round the slot ([`crate::weld_tab_slot`]): the butt weld fills the clearance
+//! through the plate (with none, a flat mark round the tab), the edge weld caps it on top.
 //! | surfacing | `area`: face picks on the one part surfaced                                              |
 //! | stud      | `ring`: the stud's foot edge or side face (none: a stud of size `d` at the point); `point` / `area`: the face it stands on |
 
@@ -33,7 +37,7 @@ use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 use crate::weld::{WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
-use crate::weld_fillet_apart::fillet_weld_between;
+use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld, groove_weld_on_backing};
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
@@ -47,6 +51,7 @@ use crate::weld_spot::{SpotLook, SpotRefusal, SpotSide, spot_site, spot_site_cur
 use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
 use crate::weld_surfacing::{LayerEdges, Rows, SurfacingNotice, SurfacingRefusal, SurfacingStyle, surfacing};
+use crate::weld_tab_slot::{SlotRefusal, TabInSlot, slot_cap, slot_groove, tab_in_slot};
 use crate::weld_tack::{TackJoint, TackNotice, TackPlacement, TackRefusal, tack_weld};
 use crate::weld_tolerance::{Family, Level};
 
@@ -136,6 +141,9 @@ pub enum WeldBuildRefusal {
     Surfacing(#[from] SurfacingRefusal),
     #[error(transparent)]
     Stud(#[from] StudRefusal),
+    /// A weld round a tab in a slot (T264).
+    #[error(transparent)]
+    Slot(#[from] SlotRefusal),
     #[error(transparent)]
     Kernel(#[from] KernelError),
 }
@@ -341,13 +349,21 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
     }
     let line = picked(s, "line", parts)?;
     let mut picks = Vec::new();
+    // each pick's entries in `line`, to find its joint by when the parts stand apart
+    let mut groups = Vec::new();
     let mut first_face = None;
-    for p in &line {
+    for (i, p) in line.iter().enumerate() {
         let point = at(p)?;
         match (p.edge, first_face.take()) {
-            (true, None) => picks.push(FilletPick::Edge(point)),
+            (true, None) => {
+                picks.push(FilletPick::Edge(point));
+                groups.push(i..i + 1);
+            }
             (false, None) => first_face = Some(point),
-            (false, Some(first)) => picks.push(FilletPick::Faces([first, point])),
+            (false, Some(first)) => {
+                picks.push(FilletPick::Faces([first, point]));
+                groups.push(i - 1..i + 1);
+            }
             (true, Some(_)) => return Err(WeldBuildRefusal::Picks("a fillet's face picks come in pairs")),
         }
     }
@@ -355,7 +371,6 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
         return Err(WeldBuildRefusal::Picks("a fillet needs edge picks or pairs of face picks in `line`"));
     }
     let order = named(&[&line]);
-    let one_pick = picks.len() == 1;
     // the size the weld is given by (`size_by_leg`: z, else a), the other one when only it is saved
     let (z, a) = (s.size.get("z").map(|&z| FilletSize::Legs([z, z])), s.size.get("a").map(|&a| FilletSize::Throat(a)));
     let size = match (s.size.get("z1"), s.size.get("z2")) {
@@ -391,9 +406,9 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
         Ok(f) => Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }),
-        // two parts apart, one joint picked: the fillet across the gap between them (flat faces
-        // only for now); the gap builder takes one joint, so more picks keep the refusal
-        Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 && one_pick => {
+        // two parts apart: the fillet across the gap between them along each joint picked (flat
+        // faces only for now), the joints' beads one body wrapped round the corners they meet at
+        Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 => {
             let pair = [parts[order[0]].1, parts[order[1]].1];
             let legs = match size {
                 FilletSize::Legs([z1, z2]) if z1 == z2 => z1,
@@ -402,11 +417,20 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Bui
                 FilletSize::Legs(_) => return Err(e.into()),
             };
             let joints = find_joints(pair, DEFAULT_REACH_MM)?;
-            let Some(joint) = nearest(&joints, Some(JointKind::InsideCorner), &line, order[0]) else {
-                return Err(e.into());
-            };
+            let mut chosen: Vec<FoundJoint> = Vec::new();
+            for g in &groups {
+                let Some(joint) = nearest(&joints, Some(JointKind::InsideCorner), &line[g.clone()], order[0]) else {
+                    return Err(e.into());
+                };
+                if !chosen.contains(joint) {
+                    chosen.push(joint.clone());
+                }
+            }
             let options = FillOptions { face: contour(s), second_face: None, depth: None };
-            let f = fillet_weld_between(pair, joint, legs, &options, s, level)?;
+            let f = match chosen.as_slice() {
+                [joint] => fillet_weld_between(pair, joint, legs, &options, s, level)?,
+                _ => fillet_weld_between_joints(pair, &chosen, legs, &options, s, level)?,
+            };
             Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::FilletApart).collect() })
         }
         Err(e) => Err(e.into()),
@@ -438,8 +462,38 @@ fn to_segment(q: [f64; 3], [a, b]: [[f64; 3]; 2]) -> f64 {
     (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt()
 }
 
+/// The tab through a slot, its top flush with the plate's, that two top faces picked name (T264),
+/// and which part is the plate; None for any other picks. A read that fails is not a tab in a slot:
+/// the weld builds as it would anyway.
+fn slot_of(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<(TabInSlot, usize)> {
+    let faces: Vec<&Picked> = picks.iter().filter(|p| !p.edge).collect();
+    let [a, b] = faces[..] else {
+        return None;
+    };
+    if a.part == b.part {
+        return None;
+    }
+    [(a, b), (b, a)].into_iter().find_map(|(plate, tab)| {
+        let slot = tab_in_slot(parts[plate.part].1, plate.index, plate.at?, parts[tab.part].1, tab.index).ok()??;
+        Some((slot, plate.part))
+    })
+}
+
 fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let groove = picked(s, "groove", parts)?;
+    let passes_not_shown = || if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
+    // a flush tab in a slot: the clearance filled all round, or with none a flat mark round it
+    if let Some((slot, plate)) = slot_of(parts, &groove) {
+        if s.add_fillet {
+            return Err(WeldBuildRefusal::NotBuiltYet("a butt weld's added fillet from the saved weld"));
+        }
+        let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
+        let body = match slot_groove(&slot, depth)? {
+            Some(body) => body,
+            None => slot_cap(&slot, parts[plate].1, None, true)?,
+        };
+        return Ok(BuiltWeld { bodies: vec![body], notices: passes_not_shown() });
+    }
     let area = picked(s, "area", parts)?;
     let order = named(&[&groove]);
     let [a, b] = order[..] else {
@@ -452,7 +506,6 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     }
     let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
     let options = FillOptions { face: contour(s), second_face: None, depth };
-    let passes_not_shown = || if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
     let groove_notes = |notes: Vec<WeldNote>| notes.into_iter().map(WeldNotice::Groove).chain(passes_not_shown()).collect();
     // a joint with no groove (square ends touching): its flat mark on each side it has
     let unmarked = |ng: Box<NoGroove>| -> Result<BuiltWeld> {
@@ -886,6 +939,12 @@ fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 
 fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
     let what = "an edge weld from the saved weld joins two plates: faces of both in `area`";
+    // a flush tab in a slot: a cap round it on top
+    let tops: Vec<Picked> = picked(s, "line", parts)?.into_iter().chain(picked(s, "area", parts)?).collect();
+    if let Some((slot, plate)) = slot_of(parts, &tops) {
+        let body = slot_cap(&slot, parts[plate].1, s.size.get("w").copied(), s.face == "flat")?;
+        return Ok(BuiltWeld { bodies: vec![body], notices: Vec::new() });
+    }
     let (pair, joint) = joint_between(s, parts, Some(JointKind::Flush), what)?;
     let face = if s.face == "flat" { Some(EdgeFace::Flush) } else { None };
     let e = edge_weld_found(pair, &joint, face, s, level)?;

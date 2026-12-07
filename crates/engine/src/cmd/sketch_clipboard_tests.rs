@@ -1,5 +1,5 @@
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, Sketch};
@@ -877,6 +877,9 @@ fn copy_paste_of_a_driving_constraint_with_a_suppressed_twin_stays_driving() {
             driven_param: None,
             suppressed: false,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         };
         let mut twin = driving.clone();
         twin.id = "kt".into();
@@ -945,6 +948,9 @@ fn copy_paste_of_two_suppressed_twins_stays_suppressed() {
                 driven_param: None,
                 suppressed: true,
                 text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
             });
         }
     }
@@ -977,6 +983,9 @@ fn copy_paste_of_a_suppressed_twin_listed_before_its_driving_one_stays_driving()
                 driven_param: None,
                 suppressed,
                 text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
             });
         }
     }
@@ -1035,6 +1044,9 @@ fn paste_of_a_geometric_constraint_carrying_a_parameter_leaves_no_orphan() {
             driven: false,
             suppressed: false,
             text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
         });
     }
     run(&mut s, "sketch.paste", json!({"at": [100, 50]}));

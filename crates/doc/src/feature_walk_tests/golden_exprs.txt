@@ -183,6 +183,16 @@ cone_references
     Reference distance = cone.reference1 (Length)
     Reference distance = cone.reference2 (Length)
   expressions: cone.radius, cone.top_radius, cone.height, cone.reference1, cone.reference2, 0, 0, 0, 0, 0, 1
+wedge
+  inputs:
+    Length = wdg.length (Length)
+    Width = wdg.width (Length)
+    Height = wdg.height (Length)
+    Top x min = wdg.x0 (Length)
+    Top x max = wdg.x1 (Length)
+    Top z min = wdg.z0 (Length)
+    Top z max = wdg.z1 (Length)
+  expressions: wdg.length, wdg.width, wdg.height, wdg.x0, wdg.x1, wdg.z0, wdg.z1, wdg.x, wdg.y, wdg.z
 combine
 finger_joint
   inputs:

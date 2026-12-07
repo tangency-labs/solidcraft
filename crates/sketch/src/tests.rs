@@ -3044,7 +3044,18 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
     let (point, curve) = (sk.points[a].clone(), sk.curves[line].clone());
     sk.points.extend((0..n).map(|i| SPoint { id: format!("q{i}"), ..point.clone() }));
     sk.curves.extend((0..n).map(|i| Curve { id: format!("c{i}"), ..curve.clone() }));
-    let constraint = |id: String, kind| Constraint { id, kind, param: None, driven: false, driven_param: None, suppressed: false, text: None };
+    let constraint = |id: String, kind| Constraint {
+        id,
+        kind,
+        param: None,
+        driven: false,
+        driven_param: None,
+        suppressed: false,
+        text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
+    };
     sk.constraints.extend((0..2 * n - 1).map(|i| constraint(format!("k{i}"), ConstraintKind::Fix { p: a })));
     let relation = ConstraintKind::PatternPoint { p: 0, q: a, center: Some(0), angle: PI, offset: Vec2::ZERO, directions: [None, None] };
     sk.constraints.push(constraint("kz".into(), relation));
@@ -3206,6 +3217,9 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
         driven_param: None,
         suppressed: false,
         text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
     }));
     sk.patterns.extend((0..m).map(|i| SketchPattern {
         id: format!("pat{i}"),
@@ -5623,6 +5637,9 @@ fn suppressed_constraints_keep_their_order_after_a_pattern_prune() {
         driven_param: None,
         suppressed,
         text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
     };
     sk.constraints.extend([
         mk("s0", Horizontal { l: line }, true),
@@ -5860,6 +5877,9 @@ fn adding_what_a_suppressed_constraint_says_brings_it_back() {
         driven_param: None,
         suppressed: true,
         text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
     };
     sk.constraints.insert(0, extra);
     assert_eq!(sk.same_constraint(&ConstraintKind::Horizontal { l }), Some(k.as_str()));
@@ -5920,4 +5940,63 @@ fn a_suppressed_arc_sweep_does_not_change_whether_a_move_keeps_the_fillet() {
         after
     };
     assert_eq!(fillets_kept(&swept, &moved(&swept)), fillets_kept(&plain, &moved(&plain)));
+}
+
+#[test]
+fn a_dimension_keeps_its_tolerance_role_and_count_and_an_older_one_reads_with_none() {
+    // RFC 0025: one tolerance record for sketch, model and drawing dimensions, saved as drawings
+    // always saved it.
+    let mut c = Constraint {
+        id: "c1".into(),
+        kind: ConstraintKind::Radius { c: 0, value: 5.0 },
+        param: Some("d1".into()),
+        driven: false,
+        driven_param: None,
+        suppressed: false,
+        text: None,
+        tolerance: Some(DimensionTolerance::PlusMinus { plus: 0.05, minus: 0.05 }),
+        role: DimensionRole::Normal,
+        count: Some(4),
+    };
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["tolerance"], serde_json::json!({"plus": 0.05, "minus": 0.05}));
+    assert_eq!(json["count"], 4);
+    assert!(json.get("role").is_none(), "a normal role is not written: {json}");
+    assert_eq!(serde_json::from_value::<Constraint>(json).unwrap(), c);
+    c.role = DimensionRole::Exact;
+    c.tolerance = None;
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["role"], "exact");
+    assert_eq!(serde_json::from_value::<Constraint>(json).unwrap(), c);
+    // A constraint an older build saved has none of them.
+    let old: Constraint = serde_json::from_value(serde_json::json!({"id": "c2", "type": "radius", "c": 0, "value": 5.0})).unwrap();
+    assert_eq!((old.tolerance, old.role, old.count), (None, DimensionRole::Normal, None));
+    // Limits and fits write the drawing's shapes.
+    for (t, shape) in [
+        (DimensionTolerance::Limits { upper: 20.1, lower: 19.9 }, serde_json::json!({"upper": 20.1, "lower": 19.9})),
+        (DimensionTolerance::Fit { fit: "H7".into() }, serde_json::json!({"fit": "H7"})),
+    ] {
+        assert_eq!(serde_json::to_value(&t).unwrap(), shape);
+        assert_eq!(serde_json::from_value::<DimensionTolerance>(shape).unwrap(), t);
+    }
+}
+
+#[test]
+fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
+    use crate::tolerance::check_annotation;
+    let pm = |plus, minus| DimensionTolerance::PlusMinus { plus, minus };
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(0.1, 0.1)), None, false).is_ok());
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(0.1, -0.2)), None, false).unwrap_err().contains("greater than"));
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(2e6, 0.0)), None, false).unwrap_err().contains("at most 1e6"));
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(f64::NAN, 0.1)), None, false).is_err());
+    assert!(check_annotation(DimensionRole::Exact, Some(&pm(0.1, 0.1)), None, false).unwrap_err().contains("no tolerance"));
+    assert!(check_annotation(DimensionRole::Auxiliary, None, None, false).is_ok());
+    let fit = DimensionTolerance::Fit { fit: "H7".into() };
+    assert!(check_annotation(DimensionRole::Normal, Some(&fit), None, false).is_ok());
+    assert!(check_annotation(DimensionRole::Normal, Some(&fit), None, true).unwrap_err().contains("angle"));
+    assert!(check_annotation(DimensionRole::Normal, Some(&DimensionTolerance::Fit { fit: "Hq7".into() }), None, false).is_err());
+    let limits = DimensionTolerance::Limits { upper: 19.9, lower: 20.1 };
+    assert!(check_annotation(DimensionRole::Normal, Some(&limits), None, false).unwrap_err().contains("upper limit"));
+    assert!(check_annotation(DimensionRole::Normal, None, Some(1), false).is_err());
+    assert!(check_annotation(DimensionRole::Normal, None, Some(4), false).is_ok());
 }
