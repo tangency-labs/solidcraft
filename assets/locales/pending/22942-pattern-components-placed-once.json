@@ -1,26 +1,26 @@
 {
   "en": {
-    "pattern.components_placed_once": "These placements are placed once and are not kept in the timeline. To get a pattern you can edit later, pick each component's first placement."
+    "pattern.components_placed_once": "These placements are placed once and are not kept in the timeline. Only a component's first placement, outside any subassembly, gives a pattern you can edit later."
   },
   "de": {
-    "pattern.components_placed_once": "Diese Platzierungen werden einmal gesetzt und nicht in der Zeitleiste behalten. Für ein Muster, das Sie später bearbeiten können, wählen Sie die erste Platzierung jeder Komponente."
+    "pattern.components_placed_once": "Diese Platzierungen werden einmal gesetzt und nicht in der Zeitleiste behalten. Nur die erste Platzierung einer Komponente außerhalb jeder Unterbaugruppe ergibt ein Muster, das Sie später bearbeiten können."
   },
   "ko": {
-    "pattern.components_placed_once": "이 배치는 한 번만 배치되며 타임라인에 유지되지 않습니다. 나중에 편집할 수 있는 패턴이 필요하면 각 구성 요소의 첫 번째 배치를 선택하세요."
+    "pattern.components_placed_once": "이 배치는 한 번만 배치되며 타임라인에 유지되지 않습니다. 하위 어셈블리 밖에 있는 구성 요소의 첫 번째 배치만 나중에 편집할 수 있는 패턴이 됩니다."
   },
   "ar": {
-    "pattern.components_placed_once": "توضع هذه المواضع مرة واحدة ولا تُحفظ في الخط الزمني. للحصول على نمط يمكنك تعديله لاحقًا، حدد أول موضع لكل مكوّن."
+    "pattern.components_placed_once": "توضع هذه المواضع مرة واحدة ولا تُحفظ في الخط الزمني. وحده أول موضع للمكوّن، خارج أي تجميع فرعي، يعطي نمطًا يمكنك تعديله لاحقًا."
   },
   "he": {
-    "pattern.components_placed_once": "ההצבות האלה מוצבות פעם אחת ואינן נשמרות בציר הזמן. כדי לקבל תבנית שאפשר לערוך מאוחר יותר, יש לבחור את ההצבה הראשונה של כל רכיב."
+    "pattern.components_placed_once": "ההצבות האלה מוצבות פעם אחת ואינן נשמרות בציר הזמן. רק ההצבה הראשונה של רכיב, מחוץ לכל תת-הרכבה, יוצרת תבנית שאפשר לערוך מאוחר יותר."
   },
   "ja": {
-    "pattern.components_placed_once": "これらの配置は一度だけ配置され、タイムラインには残りません。後で編集できるパターンにするには、各コンポーネントの最初の配置を選択してください。"
+    "pattern.components_placed_once": "これらの配置は一度だけ配置され、タイムラインには残りません。後で編集できるパターンになるのは、サブアセンブリの外にあるコンポーネントの最初の配置だけです。"
   },
   "vi": {
-    "pattern.components_placed_once": "Các vị trí đặt này chỉ được đặt một lần và không được giữ trong dòng lịch sử thiết kế. Để có mẫu mà bạn có thể chỉnh sửa sau, hãy chọn vị trí đặt đầu tiên của mỗi thành phần."
+    "pattern.components_placed_once": "Các vị trí đặt này chỉ được đặt một lần và không được giữ trong dòng lịch sử thiết kế. Chỉ vị trí đặt đầu tiên của một thành phần, nằm ngoài mọi cụm lắp phụ, mới tạo ra mẫu mà bạn có thể chỉnh sửa sau."
   },
   "zh": {
-    "pattern.components_placed_once": "这些放置只会放置一次，不会保留在时间轴中。若要得到之后可编辑的阵列，请选择每个组件的第一个放置。"
+    "pattern.components_placed_once": "这些放置只会放置一次，不会保留在时间轴中。只有组件位于所有子装配体之外的第一个放置，才能生成之后可编辑的阵列。"
   }
 }
