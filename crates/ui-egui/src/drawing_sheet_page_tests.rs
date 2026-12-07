@@ -1576,8 +1576,8 @@ fn centre_line_tool_makes_a_pitch_circle_from_four_picked_holes() {
     assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes it all back");
 }
 
-/// Two holes make one centre line between their centres, and nothing else: a mark is the Center
-/// Mark tool's. One hole makes nothing. A click on a picked hole drops it (a double-click picks it
+/// Two holes make a centre mark on each and one centre line between their centres, in one undo
+/// step (#19942). One hole makes nothing. A click on a picked hole drops it (a double-click picks it
 /// once), and a hole in another view is not taken.
 #[test]
 fn centre_line_tool_joins_two_holes_and_drops_a_hole_clicked_again() {
@@ -1598,12 +1598,42 @@ fn centre_line_tool_joins_two_holes_and_drops_a_hole_clicked_again() {
     apply(&mut h.app);
     assert_eq!(centre_records(&h), (0, 0, 0), "one hole makes nothing");
     click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    assert_eq!(result(&h.app).as_deref(), Some("2 holes: a center mark on each and a center line between them."));
     apply(&mut h.app);
-    assert_eq!(centre_records(&h), (0, 1, 0), "two holes: one centre line and no marks");
+    assert_eq!(centre_records(&h), (2, 1, 0), "two holes: a mark on each and one centre line");
     let line = h.app.session.drawing("drawing.inspect").unwrap().centre_lines[0].id;
     let read = h.app.run("drawing.center_line.inspect", json!({"line": solidcraft_engine::doc::ids::encode(line)})).unwrap();
     assert_eq!(read["view"], json!(front), "on the front view: {read}");
     assert_eq!(read["status"], json!("ok"), "both ends name a hole's centre: {read}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes the marks and the line back");
+}
+
+/// Picks stand only for the sheet and design revision they were made on: after an undo or on
+/// another sheet, OK makes nothing from them. A refusal is cleared by the next OK that works.
+#[test]
+fn centre_line_tool_drops_stale_picks_and_clears_an_old_refusal() {
+    use crate::drawing_workspace::centre_line::{apply, picked, result, set_overshoot};
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    assert_eq!(picked(&h.app), 2);
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0]})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    apply(&mut h.app);
+    assert_eq!((picked(&h.app), centre_records(&h)), (0, (0, 0, 0)), "picks from before the undo make nothing");
+
+    h.frames(30);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    set_overshoot(&mut h.app, "-1 mm");
+    apply(&mut h.app);
+    let refused = result(&h.app).unwrap_or_default();
+    assert_eq!((picked(&h.app), centre_records(&h)), (2, (0, 0, 0)), "a refusal keeps the picks: {refused}");
+    set_overshoot(&mut h.app, "2 mm");
+    apply(&mut h.app);
+    assert_eq!(centre_records(&h), (2, 1, 0));
+    assert_eq!(result(&h.app).as_deref(), Some("No holes picked yet."), "the old refusal is gone");
 }
 
 /// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.

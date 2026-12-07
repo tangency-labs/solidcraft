@@ -200,6 +200,15 @@ impl NewerDrawing {
         plan.read(value, "datum_features", "datum feature", super::gdt::MAX_DATUM_FEATURES, |d: super::gdt::DatumFeature| {
             [Some(d.view), d.controls.dimension()]
         })?;
+        plan.read(value, "centre_marks", "centre mark", super::centre_mark::MAX_CENTRE_MARKS, |m: super::centre_mark::CentreMark| {
+            [Some(m.view), None]
+        })?;
+        plan.read(value, "centre_lines", "centre line", super::centre_line::MAX_CENTRE_LINES, |l: super::centre_line::CentreLine| {
+            [Some(l.view), None]
+        })?;
+        plan.read(value, "centre_circles", "pitch circle", super::centre_circle::MAX_CENTRE_CIRCLES, |c: super::centre_circle::CentreCircle| {
+            [Some(c.view), None]
+        })?;
         plan.read(value, image::FILES, "image", image::MAX_IMAGES, |_: ImageFile| [None, None])?;
         plan.read(value, image::PLACED, "placed image", image::MAX_SHEET_IMAGES, |image: SheetImage| [Some(image.sheet), Some(image.image)])?;
         plan.read(value, image::LOGOS, "title block logo", super::MAX_SHEETS * solidcraft_geom::title_block::MAX_CELLS, |logo: image::LogoCell| {

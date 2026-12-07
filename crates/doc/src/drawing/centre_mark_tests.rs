@@ -204,3 +204,30 @@ fn centre_circle_records_round_trip_and_follow_sheet_lifecycle() {
     d.remove_sheet(sheet);
     assert!(d.centre_circles.is_empty());
 }
+
+/// A newer build's field on one centre mark, centre line or pitch circle sets that record aside: the
+/// drawing still opens, says what it couldn't read, and saves the record back as it was.
+#[test]
+fn a_newer_centre_annotation_is_set_aside_and_kept() {
+    use crate::drawing::centre_circle::CentreCircle;
+    use crate::format::DRAWING;
+    use serde_json::{Value, json};
+
+    let (mut d, _) = with_symbols_and_centres();
+    let mut ids = IdSource::seeded(19943);
+    let id = d.allocate_id(&mut ids).unwrap();
+    let hole = |name: &str| ModelEdge { body: "Part".into(), origin_feature: 1, name: name.into(), path: vec![7] };
+    d.add_centre_circles([Arc::new(CentreCircle { id, view: d.views[0].id, holes: vec![hole("a"), hole("b"), hole("c")], overshoot_mm: 2.0 })]);
+    let original: Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+    for (key, kind) in [("centre_marks", "centre mark"), ("centre_lines", "centre line"), ("centre_circles", "pitch circle")] {
+        let mut future = original.clone();
+        future[key][0]["future_field"] = json!({"style": "v2"});
+        assert!(Drawing::from_value(future.clone()).is_err(), "{key}: this build's own file refuses an unknown field");
+        future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+        let opened = Drawing::from_value(future.clone()).unwrap_or_else(|why| panic!("{key}: {why}"));
+        let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+        assert!(notice.iter().any(|entry| entry.starts_with(kind)), "{key}: {notice:?}");
+        let saved: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
+        assert_eq!(saved[key], future[key], "{key}: the record goes back as it was");
+    }
+}

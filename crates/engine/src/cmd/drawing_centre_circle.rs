@@ -30,7 +30,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ADD, "Add Center Circle", crate::checked!("drawing.center_circle.add", add))
         .icon("new")
         .in_drawing()
-        .doc_only()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<CircleResult>)
         .params("view: saved view id; holes: 3 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: how far each radial line runs past its hole on paper. The hole centres must lie on one circle within the bodies' tolerance: never a best fit. The view must draw the parts and show the assembled design. One undo step."),
@@ -45,7 +44,6 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("inspect")
         .in_drawing()
         .noundo()
-        .doc_only()
         .contract(&CIRCLE_CONTRACT)
         .output(output_schema_for::<CircleResult>)
         .params("circle: id → saved record and the current circle and holes or reference status, with a warning if its view no longer draws a part or draws another configuration or position."),
@@ -59,7 +57,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(FROM_HOLES, "Add Center Marks from Holes", crate::checked!("drawing.center_marks.from_holes", from_holes))
         .icon("new")
         .in_drawing()
-        .doc_only()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<MadeResult>)
         .params("view: saved view id; holes: 1 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: how far each centre line runs past its hole on paper → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),

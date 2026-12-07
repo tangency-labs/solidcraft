@@ -14,7 +14,7 @@ use super::close_panel;
 use super::edge_pick::{self, Picked, Shape};
 use crate::{
     SolveApp,
-    drawing_sheet_page::OnScreen,
+    drawing_sheet_page::{OnScreen, active_sheet},
     ui_kit::{self, Button},
 };
 
@@ -49,7 +49,7 @@ struct Picks {
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
     let revision = app.session.revision;
     let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_default();
-    if draft.picks.as_ref().is_some_and(|picks| picks.sheet != sheet || picks.revision != revision) {
+    if draft.picks.as_ref().is_some_and(|picks| !current(picks, sheet, revision)) {
         draft.picks = None;
     }
     if clicked {
@@ -102,30 +102,47 @@ fn toggle(app: &mut SolveApp, draft: &mut Draft, (sheet, revision, view): (u64, 
     draft.refused = None;
 }
 
-/// OK: adds what the picked holes make, in one step, and the tool starts again: a centre line
-/// between the centres of two, a pitch circle through three or more. A refusal stays in the panel,
-/// with the picks, so a hole can be dropped or the overshoot changed. One hole makes nothing.
+/// Whether picks still stand: made on `sheet` at this `revision` of the design. Picks from another
+/// sheet, or from before an edit or undo, name holes that may have moved.
+fn current(picks: &Picks, sheet: u64, revision: u64) -> bool {
+    picks.sheet == sheet && picks.revision == revision
+}
+
+/// Drops picks that no longer stand ([`current`]) on the sheet shown now.
+fn drop_stale(app: &mut SolveApp) {
+    let (sheet, revision) = (active_sheet(app), app.session.revision);
+    if let Some(draft) = app.drawing_workspace.centre_line.as_mut()
+        && draft.picks.as_ref().is_some_and(|picks| sheet.is_none_or(|sheet| !current(picks, sheet, revision)))
+    {
+        draft.picks = None;
+    }
+}
+
+/// OK: adds what the picked holes make, in one step, and the tool starts again: a centre mark on
+/// each of two and a centre line between them, a pitch circle through three or more
+/// (`drawing.center_marks.from_holes`). A refusal stays in the panel, with the picks, so a hole can
+/// be dropped or the overshoot changed. One hole makes nothing; stale picks make nothing.
 pub(crate) fn apply(app: &mut SolveApp) {
+    drop_stale(app);
     let command = {
         let Some(Draft { overshoot, picks: Some(picks), .. }) = &app.drawing_workspace.centre_line else { return };
         let view = ids::encode(picks.view);
         overshoot_mm(&app.session.doc, overshoot).map(|overshoot_mm| match picks.holes.as_slice() {
             [] | [_] => None,
-            [a, b] => Some(("drawing.center_line.add", json!({"view": view, "a": a.centre(), "b": b.centre(), "overshoot_mm": overshoot_mm}))),
             holes => {
                 let holes: Vec<_> = holes.iter().map(Picked::edge).collect();
-                Some(("drawing.center_marks.from_holes", json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm})))
+                Some(json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm}))
             }
         })
     };
     let made = match command {
-        Ok(Some((id, params))) => app.run(id, params),
+        Ok(Some(params)) => app.run("drawing.center_marks.from_holes", params),
         Ok(None) => return,
         Err(why) => Err(why),
     };
     let Some(draft) = app.drawing_workspace.centre_line.as_mut() else { return };
     match made {
-        Ok(_) => draft.picks = None,
+        Ok(_) => (draft.picks, draft.refused) = (None, None),
         Err(why) => draft.refused = Some(why),
     }
 }
@@ -151,6 +168,7 @@ fn result_line(draft: &Draft) -> String {
 }
 
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
+    drop_stale(app);
     let draft = app.drawing_workspace.centre_line.get_or_insert_with(Draft::default);
     let count = draft.picks.as_ref().map_or(0, |picks| picks.holes.len());
     let (line, refused, ready) = (result_line(draft), draft.refused.is_some(), count >= 2);
@@ -193,4 +211,12 @@ pub(crate) fn picked(app: &SolveApp) -> usize {
 #[cfg(test)]
 pub(crate) fn result(app: &SolveApp) -> Option<String> {
     app.drawing_workspace.centre_line.as_ref().map(result_line)
+}
+
+/// Types `text` into the Overshoot field, for tests.
+#[cfg(test)]
+pub(crate) fn set_overshoot(app: &mut SolveApp, text: &str) {
+    if let Some(draft) = app.drawing_workspace.centre_line.as_mut() {
+        draft.overshoot = text.into();
+    }
 }

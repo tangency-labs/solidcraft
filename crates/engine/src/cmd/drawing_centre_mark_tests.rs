@@ -725,6 +725,34 @@ fn copying_a_view_copies_its_pitch_circle() {
 
 const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 
+/// Adding, inspecting and making pitch circles read the model, so a stale one is brought up to date
+/// first, as a centre line's do.
+#[test]
+fn pitch_circle_add_inspect_and_from_holes_refresh_a_stale_model() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 15.0));
+    s.model.results[0].stale = true;
+    let added = run(&mut s, CIRCLE_ADD, circle_params(view, &rims));
+    assert!(!s.model.is_stale());
+    assert_eq!(added["status"], "ok", "{added}");
+    s.model.results[0].stale = true;
+    assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": added["circle"]}))["status"], "ok");
+    assert!(!s.model.is_stale());
+    s.model.results[0].stale = true;
+    assert_eq!(run(&mut s, FROM_HOLES, circle_params(view, &rims[..1]))["made"], "mark");
+    assert!(!s.model.is_stale());
+}
+
+/// A pitch circle picked with its view, as a box selection takes both, moves with the view: the
+/// move goes ahead and says the circle stays on its holes.
+#[test]
+fn a_pitch_circle_moves_with_its_view() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 15.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let reply = run(&mut s, "drawing.object.move", json!({"objects": [ids::encode(view), circle], "by_mm": [10, 0]}));
+    assert_eq!(reply["moved"], json!([ids::encode(view)]), "{reply}");
+    assert_eq!(reply["not_moved"][0]["object"], circle, "{reply}");
+}
+
 /// The centre mark tool's one command: holes picked in one view make a centre mark (1 hole), a
 /// centre mark on each and a centre line between them (2), or a pitch circle (3 or more), each as
 /// one undo step. One hole a pitch circle already holds still gets its own mark.
