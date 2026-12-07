@@ -1,0 +1,34 @@
+{
+  "en": {
+    "sketch.hint.line3d_plane": "3D Line: plane {plane}. Click points at any angle in the plane; Tab changes the plane; right-click or Esc to finish",
+    "sketch.hint.line3d_sketch_plane": "3D Line: sketch plane. Click points at any angle in the plane; Tab changes the plane to XY, YZ or ZX; right-click or Esc to finish"
+  },
+  "ar": {
+    "sketch.hint.line3d_plane": "خط ثلاثي الأبعاد: المستوى {plane}. انقر نقاطًا بأي زاوية في المستوى؛ اضغط Tab لتغيير المستوى؛ انقر بالزر الأيمن أو اضغط Esc للإنهاء",
+    "sketch.hint.line3d_sketch_plane": "خط ثلاثي الأبعاد: مستوى الرسم. انقر نقاطًا بأي زاوية في المستوى؛ اضغط Tab لتغيير المستوى إلى XY أو YZ أو ZX؛ انقر بالزر الأيمن أو اضغط Esc للإنهاء"
+  },
+  "he": {
+    "sketch.hint.line3d_plane": "קו תלת־ממדי: מישור {plane}. לחצו על נקודות בכל זווית במישור; Tab מחליף את המישור; לחיצה ימנית או Esc לסיום",
+    "sketch.hint.line3d_sketch_plane": "קו תלת־ממדי: מישור הסקיצה. לחצו על נקודות בכל זווית במישור; Tab מחליף את המישור ל־XY, YZ או ZX; לחיצה ימנית או Esc לסיום"
+  },
+  "ja": {
+    "sketch.hint.line3d_plane": "3D 線分: 平面 {plane}。平面内の任意の角度で点をクリックします。Tab で平面を切り替えます。右クリックまたは Esc で終了します",
+    "sketch.hint.line3d_sketch_plane": "3D 線分: スケッチ平面。平面内の任意の角度で点をクリックします。Tab で平面を XY、YZ、ZX に切り替えます。右クリックまたは Esc で終了します"
+  },
+  "vi": {
+    "sketch.hint.line3d_plane": "Đường thẳng 3D: mặt phẳng {plane}. Nhấp các điểm theo góc bất kỳ trong mặt phẳng; nhấn Tab để đổi mặt phẳng; nhấp chuột phải hoặc nhấn Esc để kết thúc",
+    "sketch.hint.line3d_sketch_plane": "Đường thẳng 3D: mặt phẳng phác thảo. Nhấp các điểm theo góc bất kỳ trong mặt phẳng; nhấn Tab để đổi sang mặt phẳng XY, YZ hoặc ZX; nhấp chuột phải hoặc nhấn Esc để kết thúc"
+  },
+  "zh": {
+    "sketch.hint.line3d_plane": "三维直线：平面 {plane}。在该平面内以任意角度单击各点；按 Tab 切换平面；右键单击或按 Esc 结束",
+    "sketch.hint.line3d_sketch_plane": "三维直线：草图平面。在该平面内以任意角度单击各点；按 Tab 将平面切换为 XY、YZ 或 ZX；右键单击或按 Esc 结束"
+  },
+  "de": {
+    "sketch.hint.line3d_plane": "3D-Linie: Ebene {plane}. Punkte in beliebigem Winkel in der Ebene anklicken; Tab wechselt die Ebene; Rechtsklick oder Esc zum Beenden",
+    "sketch.hint.line3d_sketch_plane": "3D-Linie: Skizzenebene. Punkte in beliebigem Winkel in der Ebene anklicken; Tab wechselt die Ebene zu XY, YZ oder ZX; Rechtsklick oder Esc zum Beenden"
+  },
+  "ko": {
+    "sketch.hint.line3d_plane": "3D 선: 평면 {plane}. 평면 안에서 원하는 각도로 점을 클릭하세요. Tab으로 평면을 바꿉니다. 끝내려면 오른쪽 클릭하거나 Esc를 누르세요",
+    "sketch.hint.line3d_sketch_plane": "3D 선: 스케치 평면. 평면 안에서 원하는 각도로 점을 클릭하세요. Tab으로 평면을 XY, YZ 또는 ZX로 바꿉니다. 끝내려면 오른쪽 클릭하거나 Esc를 누르세요"
+  }
+}
