@@ -302,7 +302,8 @@ fn each_placement_of_a_linked_subassembly_moves_as_the_design_moves_it() {
 
     // The first flexible and turned, the second rigid: one hinge, the first's; the second is fixed
     // at its own pose, not the first's.
-    run(&mut s, "joint.drive", json!({"joint": own(&s, first), "value": 40}));
+    let first_joint = own(&s, first);
+    run(&mut s, "joint.drive", json!({"joint": first_joint, "value": 40}));
     let (r, revolute) = export(&mut s, "rigid");
     assert_eq!(revolute, [clean(&own(&s, first))], "{r}");
     assert!(r["warnings"].to_string().contains("copy of a jointed"), "the rigid copy is held fixed: {r}");
@@ -310,7 +311,8 @@ fn each_placement_of_a_linked_subassembly_moves_as_the_design_moves_it() {
     // Both flexible, at their own angles: each turns on its own joint, the second under its own
     // name.
     run(&mut s, "component.link_mode", json!({"component": top, "occurrence": second, "flexible": true}));
-    run(&mut s, "joint.drive", json!({"joint": own(&s, second), "value": -25}));
+    let second_joint = own(&s, second);
+    run(&mut s, "joint.drive", json!({"joint": second_joint, "value": -25}));
     let (r, revolute) = export(&mut s, "flexible");
     let mut want = [clean(&own(&s, first)), clean(&own(&s, second))];
     want.sort();
