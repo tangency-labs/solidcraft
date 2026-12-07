@@ -29,6 +29,7 @@ pub use solidcraft_kernel_solidcore::*;
 pub mod affine;
 #[cfg(feature = "solidcore")]
 pub mod assemble;
+pub mod continuity;
 pub mod curves;
 pub mod developables;
 #[cfg(feature = "solidcore")]
@@ -63,6 +64,7 @@ pub mod tessellate;
 #[cfg(feature = "solidcore")]
 pub mod threads;
 
+pub use continuity::{Builds, built_by, continuity_levels};
 pub use runtime::stop_token;
 
 use solidcraft_kernel_api::OpKind;
