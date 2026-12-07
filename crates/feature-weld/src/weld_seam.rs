@@ -10,6 +10,7 @@
 //! | [`SeamWeld`]      | One seam: its path, which way, the sheets, the width, the look     |
 //! | [`SeamPiece`]     | One piece of the path: a line, or an arc turning left or right     |
 //! | [`SeamLook`]      | A continuous band, or spots at a pitch along the path              |
+//! | [`SeamShows`]     | The marks, the nugget inside the sheets, or both                   |
 //! | [`seam_weld`]     | The seam's bodies, and a notice for every corner of its path        |
 //! | [`seam_site`]     | The seam's frame and sheets, from a path drawn on a face           |
 //! | [`SeamRefusal`]   | Why a seam is refused                                              |
@@ -28,6 +29,14 @@
 //! inside them taken away. [`SeamLook::Spots`] puts discs of the same zones at a pitch along the
 //! path instead, overlapping where the pitch is under the width. Every body is for display only,
 //! as a spot's are; the bodies of one seam must never be united.
+//!
+//! The nugget ([`SeamShows`], T353) is the weld's penetration: a lens across the path, as wide as
+//! the band, centred on the faying face and reaching `depth` of each sheet's thickness into it,
+//! its two sides circular arcs through the band's rims. Along a line it is that lens extruded,
+//! along an arc turned about the arc's centre; its ends are the half lens turned half round, and
+//! the outer side of a corner the half lens turned through the corner's angle, so it is round
+//! where the marks are. With [`SeamLook::Spots`] it is the lens turned whole round each spot. It
+//! never reaches an outer face (`depth` under 1), so the marks are drawn as they are.
 //!
 //! # Not covered
 //!
@@ -113,6 +122,25 @@ pub enum SeamLook {
     Spots { pitch: f64 },
 }
 
+/// The nugget's depth when nothing else is given: half of each sheet.
+///
+/// Provisional: penetration into each sheet of 20–80 % of its thickness is the usual acceptance
+/// range for resistance spot and seam nuggets; the middle is drawn until the clause it comes from
+/// is checked.
+pub const NUGGET_DEPTH: f64 = 0.5;
+
+/// What a seam shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SeamShows {
+    /// The marks on both outer faces (the default).
+    Marks,
+    /// The marks and the nugget, reaching `depth` (a fraction, over 0 and under 1) of each of the
+    /// two sheets' thickness from the faying face.
+    MarksAndNugget { depth: f64 },
+    /// The nugget alone.
+    Nugget { depth: f64 },
+}
+
 /// One seam weld.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeamWeld {
@@ -127,6 +155,7 @@ pub struct SeamWeld {
     /// The seam's width: the band's, or each spot's diameter.
     pub width: f64,
     pub look: SeamLook,
+    pub shows: SeamShows,
     /// How far the marks' edge zone may reach from the path: the site's room to the faces' edges
     /// ([`SeamSite::room`]), so it is drawn on the faces; left no wider than the band, it is not
     /// drawn. `f64::INFINITY` draws it whole (`1.05` times half the width).
@@ -154,8 +183,9 @@ pub struct Seam {
 /// [`SeamRefusal::Invalid`] for a start, path point or normal that is not finite, a zero normal,
 /// fewer than two sheets, a thickness, width or pitch that is not finite and positive, an empty
 /// path, a line of no length, an arc whose ends are not as far from its centre, or of a whole
-/// circle, and sizes the model cannot hold; [`SeamRefusal::ArcTighterThanSeam`] for an arc tighter
-/// than the band. The errors of the kernel calls otherwise.
+/// circle, and sizes the model cannot hold, and a nugget on more than two sheets or with a depth
+/// not over 0 and under 1; [`SeamRefusal::ArcTighterThanSeam`] for an arc tighter than the band.
+/// The errors of the kernel calls otherwise.
 pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
     let (first, _) =
         check_sheets(&seam.thicknesses).map_err(|_| SeamRefusal::Invalid("fewer than two sheets, or a thickness that is not finite and positive"))?;
@@ -189,6 +219,26 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
         return bad("a seam so narrow that its marks are thinner than the zone tolerance");
     }
     let notices = corners(&laid, n, tol / w)?;
+    let (marks, depth) = match seam.shows {
+        SeamShows::Marks => (true, None),
+        SeamShows::MarksAndNugget { depth } => (true, Some(depth)),
+        SeamShows::Nugget { depth } => (false, Some(depth)),
+    };
+    let depths = match depth {
+        None => None,
+        Some(f) => {
+            let [lower, upper] = seam.thicknesses[..] else {
+                return bad("a seam nugget on more than two sheets");
+            };
+            if !(f.is_finite() && f > 0.0 && f < 1.0) {
+                return bad("a seam nugget depth that is not over 0 and under 1");
+            }
+            if f * lower.min(upper) < tol {
+                return bad("a seam nugget so shallow that it is thinner than the zone tolerance");
+            }
+            Some([f * lower, f * upper])
+        }
+    };
     let quarter = affine::rotation([0.0; 3], n, FRAC_PI_2)?;
     let loops = |r: f64, lift: [f64; 3]| -> Result<Vec<Vec<Curve>>> {
         match seam.look {
@@ -200,7 +250,8 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
         }
     };
     let mut pieces = Vec::new();
-    for (side, level, sense) in [(SpotSide::Upper, t_u, 1.0), (SpotSide::Lower, -first, -1.0)] {
+    let sides = [(SpotSide::Upper, t_u, 1.0), (SpotSide::Lower, -first, -1.0)];
+    for (side, level, sense) in sides.into_iter().filter(|_| marks) {
         let lift = scale(n, level);
         let up = scale(n, sense);
         let mut solids = Vec::new();
@@ -220,7 +271,102 @@ pub fn seam_weld(seam: &SeamWeld) -> Result<Seam> {
             pieces.push(SpotPiece { body: less(&edge, &band)?, zone: SpotZone::Edge, side });
         }
     }
+    if let Some(depths) = depths {
+        let lens = Lens { n, quarter, a: radii[1], depths };
+        let bodies = match seam.look {
+            SeamLook::Band => lens.along(&laid, &notices)?,
+            SeamLook::Spots { pitch } => {
+                let [_, x] = affine::orthonormal_axes(n, [1.0, 0.0, 0.0])?;
+                stations(&laid, pitch, tol)?.into_iter().map(|q| lens.turned(q, x, n, TAU)).collect::<Result<Vec<_>>>()?
+            }
+        };
+        let body = solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?;
+        pieces.push(SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through });
+    }
     Ok(Seam { pieces, notices })
+}
+
+/// The nugget's section across the path: half width `a`, reaching `depths` (against `n`, along
+/// it) from the faying face; `quarter` turns a quarter about unit `n`.
+struct Lens {
+    n: [f64; 3],
+    quarter: affine::Matrix,
+    a: f64,
+    depths: [f64; 2],
+}
+
+impl Lens {
+    /// The arc of one side of the lens from its rim at `p + a e` over to the far rim (`whole`), or
+    /// to the line through `p` along `n` (half), on the side `sense` of the faying face: centred on
+    /// that line, through the rims and the depth there. `e` is a unit vector square to `n`.
+    fn side(&self, p: [f64; 3], e: [f64; 3], sense: f64, whole: bool) -> Result<Curve> {
+        let h = self.depths[usize::from(sense > 0.0)];
+        let r = (self.a * self.a + h * h) / (2.0 * h);
+        let toward = scale(self.n, sense);
+        let center = add(p, scale(toward, h - r));
+        let half = self.a.atan2(r - h);
+        // about n x e, from the rim at -e over the depth to the rim at e, so the depth side is
+        // reached from the reference turning towards e
+        let axis = affine::apply_point(&self.quarter, e);
+        let axis = if sense > 0.0 { axis } else { scale(axis, -1.0) };
+        let rim = |e: [f64; 3]| scale(add(scale(e, self.a), scale(toward, r - h)), 1.0 / r);
+        Ok(if whole {
+            Curve::Arc { center, axis, reference: rim(scale(e, -1.0)), radius: r, start: 0.0, end: 2.0 * half }
+        } else {
+            Curve::Arc { center, axis, reference: toward, radius: r, start: 0.0, end: half }
+        })
+    }
+
+    /// The whole lens at `p`, across `e`.
+    fn section(&self, p: [f64; 3], e: [f64; 3]) -> Result<Vec<Curve>> {
+        Ok(vec![self.side(p, e, 1.0, true)?, self.side(p, scale(e, -1.0), -1.0, true)?])
+    }
+
+    /// The half lens at `p` on the side `e`, turned `angle` about the line through `p` along
+    /// `axis` (`n` or `-n`).
+    fn turned(&self, p: [f64; 3], e: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Body> {
+        let [down, up] = self.depths;
+        let (bottom, top) = (add(p, scale(self.n, -down)), add(p, scale(self.n, up)));
+        // the upper side runs from the top to the rim; the lower one is turned back to run from
+        // the rim to the bottom
+        let upper = self.side(p, e, 1.0, false)?;
+        let Curve::Arc { center, axis: ax, radius, end, .. } = self.side(p, e, -1.0, false)? else {
+            return bad("a seam nugget side that is not an arc");
+        };
+        let rim = scale(add(scale(e, self.a), scale(self.n, down - radius)), 1.0 / radius);
+        let lower = Curve::Arc { center, axis: scale(ax, -1.0), reference: rim, radius, start: 0.0, end };
+        let curves = [line(bottom, top), upper, lower];
+        Ok(profiles::revolve_curves(&curves, p, axis, angle, angle < TAU, None)?)
+    }
+
+    /// The nugget's bodies along `laid`: each piece's lens swept along it, the round ends, and the
+    /// outer side of every corner `notices` names.
+    fn along(&self, laid: &[Laid], notices: &[SeamNotice]) -> Result<Vec<Body>> {
+        let left = |t: [f64; 3]| affine::apply_point(&self.quarter, t);
+        let mut out = Vec::new();
+        for piece in laid {
+            out.push(match *piece {
+                Laid::Line { a, t, length, .. } => profiles::extrude_curves(&self.section(a, left(t))?, t, length, true)?,
+                Laid::Arc { a, c, axis, u, sweep, .. } => profiles::revolve_curves(&self.section(a, u[0])?, c, axis, sweep, true, None)?,
+            });
+        }
+        let (Some(first), Some(last)) = (laid.first(), laid.last()) else {
+            return bad("a seam with no path");
+        };
+        // the start's half turn behind it from its left, the end's ahead of it from its right
+        out.push(self.turned(first.ends().0, left(first.tangents().0), self.n, PI)?);
+        out.push(self.turned(last.ends().1, scale(left(last.tangents().1), -1.0), self.n, PI)?);
+        for notice in notices {
+            let SeamNotice::Corner { joint, angle } = *notice;
+            let Some(before) = joint.checked_sub(1).and_then(|i| laid.get(i)) else {
+                continue;
+            };
+            let (at, s) = (before.ends().1, left(before.tangents().1));
+            // a left turn opens on the right, a right turn on the left
+            out.push(if angle > 0.0 { self.turned(at, scale(s, -1.0), self.n, angle)? } else { self.turned(at, s, scale(self.n, -1.0), -angle)? });
+        }
+        Ok(out)
+    }
 }
 
 /// `a` less `b`, which lies inside it: never empty.

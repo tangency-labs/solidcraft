@@ -48,7 +48,7 @@ use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, find_joints};
 use crate::weld_passes::{PassRefusal, weld_passes};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, ProjectionWeld, projection_site, projection_weld};
-use crate::weld_seam::{SeamLook, SeamNotice, SeamPiece, SeamRefusal, SeamWeld, seam_site, seam_weld};
+use crate::weld_seam::{NUGGET_DEPTH, SeamLook, SeamNotice, SeamPiece, SeamRefusal, SeamShows, SeamWeld, seam_site, seam_weld};
 use crate::weld_spot::{SpotLook, SpotRefusal, SpotSide, spot_site, spot_site_curved, spot_weld_on};
 use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
@@ -849,6 +849,18 @@ fn spot_look(s: &WeldSettings) -> SpotLook {
     }
 }
 
+/// What a resistance seam shows, from the look saved for spots and seams alike (T353): `ball` the
+/// nugget alone, `marks_ball` the marks and the nugget, anything else the marks; the nugget's depth
+/// is `nugget_depth`, else [`NUGGET_DEPTH`].
+fn seam_shows(s: &WeldSettings) -> SeamShows {
+    let depth = s.nugget_depth.unwrap_or(NUGGET_DEPTH);
+    match s.spot_look.as_str() {
+        "ball" => SeamShows::Nugget { depth },
+        "marks_ball" => SeamShows::MarksAndNugget { depth },
+        _ => SeamShows::Marks,
+    }
+}
+
 /// The sheets a spot or a seam goes through, from its picks in `own` and `area`, and where each
 /// part is among them.
 fn stack<'a>(own: &[Picked], area: &[Picked], parts: &[(&str, &'a Body)]) -> (Vec<usize>, Vec<&'a Body>) {
@@ -1011,6 +1023,7 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                 thicknesses: site.sheets.iter().map(|x| x.thickness).collect(),
                 width: w,
                 look: SeamLook::Band,
+                shows: seam_shows(s),
                 room: site.room,
             };
             let seam = seam_weld(&weld)?;

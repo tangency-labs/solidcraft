@@ -467,6 +467,30 @@ fn a_resistance_seam_builds_from_its_record() {
     same_moved(&build(false), &build(true), "seam");
 }
 
+/// T353: a resistance seam's nugget is saved with it: `marks_ball` adds the nugget to the six
+/// marks, `ball` draws it alone, and its depth follows `nugget_depth` (a deeper nugget is larger).
+#[test]
+fn a_resistance_seam_s_nugget_builds_from_its_record() {
+    let [lower, upper] = sheets(false);
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, SEAM[0]);
+    let build = |look: &str, depth: Option<f64>| {
+        let picks = SEAM.iter().map(|&p| face("upper", top, p)).collect();
+        let area = vec![face("lower", face_at(&lower, UP, [0.0; 3]), [0.0; 3])];
+        let s = saved("seam", &[("w", 5.0)], vec![("line", picks), ("area", area)], |s| {
+            s.spot_look = look.into();
+            s.nugget_depth = depth;
+        });
+        built(&s, &parts)
+    };
+    assert_eq!(build("marks", None).len(), 6);
+    assert_eq!(build("marks_ball", None).len(), 7);
+    let (half, deeper) = (build("ball", None), build("ball", Some(0.8)));
+    let ([half], [deeper]) = (&half[..], &deeper[..]) else { panic!("the nugget alone is one body") };
+    let volume = |b: &Body| b.volume_at(1e-9).unwrap();
+    assert!(volume(deeper) > volume(half), "{} <= {}", volume(deeper), volume(half));
+}
+
 #[test]
 fn a_fusion_seam_builds_from_its_record() {
     let build = |there| on_sheets("seam", Some("52"), &[("w", 3.0)], "line", &SEAM, there);
@@ -684,4 +708,17 @@ fn a_plug_weld_from_its_wall_alone_takes_the_part_down_its_hole_not_the_part_nea
     let built = build_weld(&s, &[("top", &top), ("beside", &beside), ("below", &below)]).unwrap();
     assert_eq!(built.bodies.len(), 1);
     assert!(matches!(built.notices[..], [WeldNotice::PlugGap { gap }] if (gap - 1.5).abs() < 1e-6), "{:?}", built.notices);
+}
+
+/// T353: a resistance seam on two lapped sheets, built from its record with no process picked,
+/// is marked on both outer faces: the upper sheet's top and the lower sheet's underside.
+#[test]
+fn a_resistance_seam_is_marked_on_both_outer_faces() {
+    use solidcraft_kernel::PointClass;
+    let bodies = on_sheets("seam", None, &[("w", 5.0)], "line", &SEAM, false);
+    // the marks are 0.006 w = 0.03 thick; probe half that off each outer face, under the path
+    for (p, what) in [([-5.0, 0.0, 2.5 + 0.015], "on the top"), ([-5.0, 0.0, -0.015], "under the lower sheet")] {
+        let hit = bodies.iter().any(|b| b.classify_point(p.into()).unwrap() == PointClass::Inside);
+        assert!(hit, "no seam mark {what} at {p:?}");
+    }
 }

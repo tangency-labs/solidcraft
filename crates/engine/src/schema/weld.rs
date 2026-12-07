@@ -87,6 +87,7 @@ mod tests {
                 "groove",
                 "merge_crossing",
                 "ndt",
+                "nugget_depth",
                 "overlap",
                 "passes_shown",
                 "penetration",
@@ -312,6 +313,10 @@ pub struct WeldCreateParams {
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
     #[serde(default)]
     pub spot_look: Option<String>,
+    /// A seam weld's nugget depth: the fraction, over 0 and under 1, of each sheet it reaches
+    /// into. Omitted: half. Drawn when spot_look is ball (the nugget alone) or marks_ball.
+    #[serde(default)]
+    pub nugget_depth: Option<f64>,
     /// Reference plane: sketch.
     #[serde(default)]
     pub reference_plane: Option<String>,
