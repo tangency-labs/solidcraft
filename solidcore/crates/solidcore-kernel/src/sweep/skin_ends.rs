@@ -418,7 +418,7 @@ fn prepared(
 ) -> Result<Vec<f64>> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
     let sections = cur.len();
-    let mut all: Vec<Curve> = cur.iter().cloned().chain(riders.drain(..)).collect();
+    let mut all: Vec<Curve> = cur.iter().cloned().chain(std::mem::take(riders)).collect();
     for c in &mut all {
         if !c.is_3d() {
             c.to_3d();
@@ -1387,7 +1387,7 @@ fn drafted_rider(section: &Curve, direction: Vec3, angle: f64) -> Result<Curve> 
     #[allow(clippy::cast_precision_loss)] // the degree
     let over = 1.0 / p.max(1) as f64;
     let last_piece = pieces.len().saturating_sub(1);
-    let mut moved = Vec::with_capacity(cpts.len());
+    let mut moved = Vec::new();
     for (j, cp) in cpts.iter().enumerate() {
         let window = knots
             .get(j + 1..=j + p)
