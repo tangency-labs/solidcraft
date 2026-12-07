@@ -487,6 +487,9 @@ pub struct ViewportState {
     /// The finished sketch whose dimensions Edit Dimensions shows for now (#6642): view state
     /// only, never saved. Esc, a click on empty space or the start of a command hides them.
     pub edit_dimensions: Option<u64>,
+    /// The feature whose own values Edit Dimensions shows beside its sketch's dimensions
+    /// (`crate::feature_dims`): view state only, never saved, hidden with them.
+    pub edit_feature: Option<u64>,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
@@ -11478,6 +11481,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                     app.dialog = Some(dialog);
                 }
+            } else if !add && crate::feature_dims::click(app, p) {
+                // Edit Dimensions: a feature's value, its arrowhead or one of its sketch's
+                // dimensions opens the box to type the value in; the selection stays.
             } else if picks_joint_glyphs(app)
                 && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&glyphs, p)
             {
@@ -11520,8 +11526,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             // A pen tap on geometry toggles it. A tap on empty space clears.
                             let (add, allow_toggle) = if pen_select { (picked.is_some(), true) } else { (add, allow_toggle) };
                             // Not the first click of a double-click on a shown dimension's value.
-                            if picked.is_none() && !add && !crate::dim_view::model_text_at(p) {
+                            if picked.is_none() && !add && !crate::dim_view::model_text_at(p) && !crate::feature_dims::at(p) {
                                 app.viewport.edit_dimensions = None;
+                                app.viewport.edit_feature = None;
                             }
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
                             select(app, sel.clone(), add, allow_toggle);
@@ -11993,6 +12000,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
             && !crate::joint_handles::start_drag(app, &proj, a)
+            && !crate::feature_dims::drag_start(app, &proj, a)
             && !crate::plane_resize::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
@@ -12004,6 +12012,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(p) = drag_at
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
+        }
+        if crate::feature_dims::dragging()
+            && resp.dragged_by(egui::PointerButton::Primary)
+            && let Some(p) = drag_at
+        {
+            crate::feature_dims::drag_to(&proj, p, mods.alt);
         }
         if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary))
             && let Some(p) = drag_at
@@ -12062,6 +12076,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::plane_resize::drag_end(app);
     }
+    if crate::feature_dims::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
+        // As for a plane's handle: a release in the frame of the last move lands where it was let go.
+        let released = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        if let Some(p) = released.filter(|p| p.is_finite()) {
+            crate::feature_dims::drag_to(&proj, p, ui.input(|i| i.modifiers.alt));
+        }
+        crate::feature_dims::drag_end(app);
+    }
     // Box selection: a primary drag on the model when no navigation mode is on, or a pen's or a
     // finger's moved on after a hold (in a tool too).
     if (hold_box || app.tool.is_none() && !ink_drag && !held)
@@ -12077,6 +12104,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
+        && !crate::feature_dims::dragging()
     {
         // The release frame (#26394) moves a running box to where the button went up, from the
         // press kept beside it; it never starts one, so a box dropped earlier stays dropped.
@@ -12143,6 +12171,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::dim_view::show(app, ui, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);
+    crate::feature_dims::show(app, ui, &painter, &proj, hover);
     crate::sketch3d::show(app, &painter, &proj);
     let tracking_cursor = hover.filter(|_| inside && !navigating && !app.esc_handled && !ui.input(|i| i.key_pressed(egui::Key::Escape)));
     crate::inference::track_and_show(app, &painter, &proj, tracking_cursor);

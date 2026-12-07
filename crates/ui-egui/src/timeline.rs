@@ -749,7 +749,12 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
         let item = Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
         v.push(rule.one(naming_profile_sketch(app, item, Some(sketch.0))));
-        v.push(rule.one(Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch.0 }))));
+    }
+    // Edit Dimensions shows the profile sketch's dimensions and the feature's own values (#6642).
+    let sketch = TimelineKind::of(&feature.kind).profile_sketch();
+    if sketch.is_some() || !crate::feature_dims::inputs(app, id).is_empty() {
+        let item = Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch.map(|s| s.0), "feature": id }));
+        v.push(rule.one(item));
     }
     // Its own message, not a literal: no catalog held the literal, so the item stayed English
     // in every language (#8301).

@@ -2491,6 +2491,126 @@ fn edit_dimensions_hide_on_a_click_on_empty_space_or_a_command() {
     assert!(h.app.session.visibility.shown_dimensions.is_empty());
 }
 
+/// The plate's height along z, to a thousandth of a millimetre.
+fn plate_height(h: &Harness) -> f64 {
+    let b = h.app.session.world_state().unwrap().body("Plate").unwrap().mesh().bounds();
+    ((b.max.z - b.min.z) * 1000.0).round() / 1000.0
+}
+
+/// Edit Dimensions on the plate's top face, seen from the iso view: the feature's own values
+/// show with its sketch's dimensions. Returns the Distance's parameter.
+fn plate_values_shown() -> (Harness, String) {
+    crate::feature_dims::cancel();
+    let (mut h, extrude) = plate_without_dimensions();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    edit_dimensions(&mut h, &items);
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the face's feature: {:?}", h.app.session.selection);
+    let distance = crate::feature_dims::inputs(&h.app, extrude).into_iter().find(|v| v.label == "Distance").unwrap().name;
+    (h, distance)
+}
+
+/// Edit Dimensions on a face shows the extrude's Distance on the model with its sketch's
+/// dimensions (#6642). Dragging its arrowhead up the extrude raises the plate in whole steps of
+/// the dimension step, one undo step; a click on the value opens a box whose Enter changes it,
+/// one more undo step, and Escape there leaves it as it was.
+#[test]
+fn edit_dimensions_shows_an_extrudes_distance_to_drag_or_type() {
+    let (mut h, distance) = plate_values_shown();
+    assert_eq!(crate::dim_view::model_drawn().len(), 2, "the sketch's dimensions show too");
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).expect("the Distance has an arrowhead to drag");
+    assert_eq!(plate_height(&h), 5.0);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[grip.x, grip.y], [grip.x, grip.y - 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let raised = plate_height(&h);
+    assert!(raised > 6.0, "dragging the arrowhead up the extrude raises the plate: {raised}");
+    assert_eq!(raised, raised.round(), "in whole steps of the 1 mm dimension step");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert!(h.app.viewport.edit_feature.is_some(), "the values stay shown");
+
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    assert!(crate::feature_dims::editing(), "a click on the value opens the box");
+    crate::feature_dims::set_text("30");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+    assert!(!crate::feature_dims::editing());
+    assert_eq!(plate_height(&h), raised, "Escape leaves it as it was");
+    assert!(h.app.viewport.edit_feature.is_some(), "Escape in the box keeps the values shown");
+
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    crate::feature_dims::set_text("8");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 8.0, "a bare number is in the design's unit");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one more undo step");
+    assert_eq!(h.app.session.active_sketch, None);
+    assert!(h.app.dialog.is_none(), "no window opens");
+
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "Esc hides the values");
+    assert_eq!(h.app.viewport.edit_feature, None);
+}
+
+/// A Distance that reads a parameter keeps it: the box takes a new expression, but there is no
+/// arrowhead to drag, which would replace the parameter with a number.
+#[test]
+fn an_extrude_distance_from_a_parameter_has_no_handle_to_drag() {
+    let (mut h, distance) = plate_values_shown();
+    h.app.run("parameters.add", json!({"name":"depth","expression":"6 mm"})).unwrap();
+    h.app.run("parameters.change", json!({"name": distance, "expression":"depth"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 6.0);
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "no handle for an expression");
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).expect("the value still shows");
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    assert!(crate::feature_dims::editing());
+    crate::feature_dims::set_text("depth + 1");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 7.0, "an expression is kept as typed");
+}
+
+/// A fillet has no sketch, but Edit Dimensions on it lists its radius by the edge it rounds, and
+/// a typed value changes it, one undo step.
+#[test]
+fn edit_dimensions_on_a_fillet_lists_its_radius_to_type() {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    let fillet = h.app.run("solid.fillet", json!({"edges":[[20,10,20]],"radius":2})).unwrap()["feature"].as_u64().unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    let items = crate::timeline::feature_items(&h.app, fillet);
+    edit_dimensions(&mut h, &items);
+    let radius = crate::feature_dims::inputs(&h.app, fillet).into_iter().find(|v| v.label == "Radius").expect("the fillet has a Radius").name;
+    assert!(crate::scenario::handle_at(&format!("feature_value:{radius}")).is_none(), "no line to drag along");
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{radius}")).expect("the radius is listed by its edge");
+    let volume = |h: &Harness| h.app.session.world_state().unwrap().body("Block").unwrap().volume().unwrap();
+    let before = volume(&h);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    assert!(crate::feature_dims::editing());
+    crate::feature_dims::set_text("4");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    // A round of radius r along a 20 mm edge takes (1 - π/4) r² × 20 off the block.
+    let cut = |r: f64| (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 20.0;
+    let after = volume(&h);
+    assert!(((before - after) - (cut(4.0) - cut(2.0))).abs() < 1e-6, "radius 2 to 4: {before} to {after}");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
 /// A sketch seen nearly edge-on, with one of its directions pointing at the eye, keeps its
 /// dimensions near the sketch: shown on a finished sketch (Show Dimensions) and on the sketch
 /// being edited. The text sizes in millimetres came from that foreshortened direction alone, so
