@@ -3,7 +3,7 @@ use crate::{EngineError, Result};
 use serde_json::{Value, json};
 use solidcraft_feature_forms::{Cage, SurfacePreview, primitives::Parameters};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

@@ -7,7 +7,7 @@ use solidcraft_feature_forms::{
 };
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::SurfaceJet;
-use solidcraft_kernel::api::record::{Plane, Vec3};
+use solidcraft_kernel::api::{Plane, Vec3};
 
 #[path = "support_binding.rs"]
 mod binding;

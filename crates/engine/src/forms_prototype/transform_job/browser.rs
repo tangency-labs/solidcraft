@@ -5,7 +5,7 @@ use crate::geom::{Mesh, MeshBufferLimits, MeshIndex, MeshIndexWire};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solidcraft_feature_forms::{Cage, SurfacePreview, hierarchy::MAX_DEPTH};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::io::Write;
 
 const VERSION: u32 = 1;

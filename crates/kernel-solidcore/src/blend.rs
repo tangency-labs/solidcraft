@@ -1609,8 +1609,7 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
 /// tangentially all along it, so a blend of it is refused (there is nothing to round).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    let rec = Faces::of(body)?;
-    edges.into_iter().map(|e| smooth_join(&rec, e)).collect()
+    smooth_joins(body, &edges)
 }
 
 /// The picked edges' tangent chains, for a blend that is to run along them: `picks` (each the
@@ -1645,10 +1644,17 @@ pub(crate) fn offset_round_edges(body: &Body, moved: &[usize], grown: bool) -> R
             *slot = true;
         }
     }
+    let between_moved: Vec<usize> = (0..rec.rec.edges.len())
+        .filter(|&e| {
+            let faces = rec.faces_of(e);
+            faces.len() == 2 && faces.iter().all(|f| is_moved.get(*f as usize).copied().unwrap_or(false))
+        })
+        .collect();
+    let smooth = smooth_joins(body, &between_moved)?;
     let mut out = Vec::new();
-    for (e, edge) in rec.rec.edges.iter().enumerate() {
-        let faces = rec.faces_of(e);
-        if faces.len() != 2 || !faces.iter().all(|f| is_moved.get(*f as usize).copied().unwrap_or(false)) || smooth_join(&rec, e)? {
+    for (&e, smooth) in between_moved.iter().zip(smooth) {
+        let Some(edge) = rec.rec.edges.get(e) else { continue };
+        if smooth {
             continue;
         }
         if convex_at(&rec, e, edge.vertices[0]) == Some(grown) {
@@ -1755,15 +1761,60 @@ fn normal_reach(rec: &Faces) -> f64 {
     rec.rec.tolerance.max(1e-7) * 10.0
 }
 
-/// Whether edge `e`'s two uses meet tangentially (within [`TANGENT`]) all along it: a
-/// smooth edge, with no corner to blend (a seam a face meets itself across is one). An edge
-/// whose faces are tangent at one end only (a round running into a wall it is tangent to where
-/// the wall meets its face) is a crease everywhere else, which is not smooth; nor is a cusp, its
-/// faces folded back on each other (outward normals opposite), which SMLib rounds like any other
-/// edge. Decided exactly from the faces' surfaces and the uses' pcurves
-/// ([`crate::tangent_edge`]).
+/// Whether each of `edges` (record edges of `body`) has its two uses meeting tangentially (within
+/// [`TANGENT`]) all along it: a smooth edge, with no corner to blend (a seam a face meets itself
+/// across is one). An edge whose faces are tangent at one end only (a round running into a wall
+/// it is tangent to where the wall meets its face) is a crease everywhere else, which is not
+/// smooth; nor is a cusp, its faces folded back on each other (outward normals opposite), which
+/// SMLib rounds like any other edge, nor an edge with other than two uses. Decided by
+/// solidcore's exact test ([`solidcore_ops::tangent::edges_smooth_ordered`]); an edge it leaves
+/// undecided is not smooth, as the tangent chain reads it ([`chain_of`]).
+pub(crate) fn smooth_joins(body: &Body, edges: &[usize]) -> Result<Vec<bool>> {
+    Ok(edges_within(body, edges, TANGENT)?.into_iter().map(|s| s == Some(true)).collect())
+}
+
+/// Whether each of `edges` (record edges of `body`) has its faces meeting within `angle`
+/// radians (in `(0, π/2)`) all along it: solidcore's exact test
+/// ([`solidcore_ops::tangent::edges_smooth_ordered`]), `None` for an edge it leaves undecided
+/// or will not decide (a pcurve it reads as leaving its face's net): such an edge is not
+/// taken as smooth, so the blend is tried rather than refused. A cancel or a spent budget
+/// stops the work.
+fn edges_within(body: &Body, edges: &[usize], angle: f64) -> Result<Vec<Option<bool>>> {
+    if edges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let form = body.ops_body_result("smooth edges", || KernelError::Invalid("a mesh body has no smooth edges".into()))?;
+    let (ops, order) = &*form;
+    let stops = |e: &solidcore_ops::Error| {
+        matches!(
+            e,
+            solidcore_ops::Error::Reentered
+                | solidcore_ops::Error::Cancelled
+                | solidcore_ops::Error::OutOfFuel { .. }
+                | solidcore_ops::Error::Argument
+        )
+    };
+    let failed = |e| crate::body::ops_failure("deciding which edges are smooth", e);
+    match solidcore_ops::tangent::edges_smooth_ordered(ops, order, edges, angle) {
+        Ok(all) => Ok(all),
+        Err(e) if stops(&e) => Err(failed(e)),
+        Err(_) if edges.len() == 1 => Ok(vec![None]),
+        // One edge the kernel will not decide: ask edge by edge, so the others keep theirs.
+        Err(_) => edges
+            .iter()
+            .map(|&e| match solidcore_ops::tangent::edges_smooth_ordered(ops, order, &[e], angle) {
+                Ok(one) => Ok(one.first().copied().flatten()),
+                Err(e) if stops(&e) => Err(failed(e)),
+                Err(_) => Ok(None),
+            })
+            .collect(),
+    }
+}
+
+/// [`smooth_joins`] of the one edge `e`.
+#[cfg(test)]
 fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
-    crate::tangent_edge::tangent_all_along(&rec.rec, |f| rec.side(f), e, TANGENT)
+    Ok(smooth_joins(&rec.body, &[e])?.first().copied().unwrap_or(false))
 }
 
 /// `seeds` (edges in the record's order, each once), then every other edge that continues one
@@ -2005,10 +2056,8 @@ fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
 pub(crate) fn unfinished_chain(body: &Body, picks: &[Vec3], edges: &[usize], hidden: &[bool]) -> Result<Option<Vec3>> {
     let rec = Faces::of(body)?;
     let at = |i: usize| picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-    for (i, &e) in edges.iter().enumerate() {
-        if smooth_join(&rec, e)? {
-            return Err(KernelError::Invalid(format!("the edge at {} is smooth: its faces meet tangentially, so there is nothing to round", at(i))));
-        }
+    if let Some(i) = smooth_joins(body, edges)?.iter().position(|smooth| *smooth) {
+        return Err(KernelError::Invalid(format!("the edge at {} is smooth: its faces meet tangentially, so there is nothing to round", at(i))));
     }
     let mut seeds: Vec<usize> = Vec::new();
     for &e in edges {
@@ -2023,17 +2072,46 @@ pub(crate) fn unfinished_chain(body: &Body, picks: &[Vec3], edges: &[usize], hid
 /// `radii[i]`: refuses a round too small to change the part. Across a crease whose faces' normals
 /// turn by δ, a round of radius r lies r·(sec(δ/2) − 1) (≈ r·δ²/8) inside the sharp edge at its
 /// middle, the farthest it moves the part; below the edge's tolerance the round is the edge
-/// itself to the model's accuracy (SMLib refuses to build it). δ is the least turn along the edge
-/// ([`crate::tangent_edge::least_angle_along`]); the message names the smallest radius that
-/// rounds it, tolerance / (sec(δ/2) − 1), rounded up to the micrometre.
+/// itself to the model's accuracy (SMLib refuses to build it). That is so all along the edge
+/// exactly when its faces meet within δ_r = 2·arccos(1 / (1 + tolerance / r)) all along it,
+/// solidcore's exact test at that angle ([`edges_within`]); only then is the round refused (an
+/// edge solidcore leaves undecided is not). The message names the faces' turn δ at the edge's
+/// middle (solidcore's outward normals there, [`solidcore_ops::Body::face_normal_at_edge`]) and
+/// the smallest radius that rounds it there, tolerance / (sec(δ/2) − 1), rounded up to the
+/// micrometre: at that radius δ_r is under δ, so the edge is not within it all along and this
+/// check passes it.
 pub(crate) fn rounds_too_small(body: &Body, picks: &[Vec3], edges: &[usize], radii: &[f64]) -> Result<()> {
     let rec = Faces::of(body)?;
+    let mut form = None;
     for (i, (&e, &r)) in edges.iter().zip(radii).enumerate() {
         let Some(edge) = rec.rec.edges.get(e) else { continue };
+        let [ua, ub] = edge.uses.as_slice() else { continue };
+        if ua.face == ub.face {
+            continue;
+        }
         let tolerance = edge.tolerance.max(rec.rec.tolerance);
-        let Some(turn) = crate::tangent_edge::least_angle_along(&rec.rec, |f| rec.side(f), e)? else { continue };
+        // The turn under which a round of radius r stays within the tolerance of its edge.
+        let within = 2.0 * (1.0 / (1.0 + tolerance / r)).acos();
+        if !(within > TANGENT && within < std::f64::consts::FRAC_PI_2) {
+            continue;
+        }
+        // The turn at the edge's middle first, which rules out every edge but a near-smooth one.
+        let form = match &form {
+            Some(form) => form,
+            None => match body.ops_body_result("a round's size", || KernelError::Invalid("a mesh body has no rounds".into())) {
+                Ok(f) => form.insert(f),
+                Err(_) => return Ok(()),
+            },
+        };
+        let (ops, order) = &**form;
+        let normal = |f: u32| ops.face_normal_at_edge(order, e, f as usize).ok().map(|n| n.value);
+        let (Some(na), Some(nb)) = (normal(ua.face), normal(ub.face)) else { continue };
+        let turn = crate::angle_between_deg(na, nb).to_radians();
         let reach = 1.0 / (0.5 * turn).cos() - 1.0;
-        if !(turn > TANGENT && reach.is_finite() && reach > 0.0) || r * reach >= tolerance {
+        if !(turn > TANGENT && turn < within && reach.is_finite() && reach > 0.0) {
+            continue;
+        }
+        if edges_within(body, &[e], within)?.first() != Some(&Some(true)) {
             continue;
         }
         let at = picks.get(i).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
@@ -2044,275 +2122,6 @@ pub(crate) fn rounds_too_small(body: &Body, picks: &[Vec3], edges: &[usize], rad
         )));
     }
     Ok(())
-}
-
-/// Refuses a round whose section would cut through the material into a hollow behind its edge,
-/// opening the part (a slit into the hollow, or a cut through the part): the owner's rule of
-/// 2026-10-30, as [`KernelError::TooLarge`], so a fillet feature names the largest radius that
-/// fits. A round running past a rim of its faces into open air is left to the blend (tangent
-/// where it has room, cut where it runs out).
-///
-/// Decided exactly in the section square to a picked straight edge between two planar faces
-/// (A and B, convex): the round's circle of radius r has its centre at E + r k, the point at
-/// depth r below both planes (k = −(n_A + n_B)/(1 + n_A·n_B)), and removes the region between the
-/// edge E and its arc. That region grows with r. Material behind the faces first opens into a
-/// hollow where the arc, moving away from E, uncovers a point q of the body's boundary strictly
-/// inside the wedge with no material just beyond it (toward the centre): q lies on the circle,
-/// |q − E − r k| = r, whose larger root in r is where it opens ([`opening_radius`]). Where the
-/// strips of faces A and B themselves leave their faces, the round runs out past a rim into the
-/// air, which is not a point of this kind (it lies on a face's plane, not inside the wedge).
-///
-/// The boundary points looked at run along the edge, so their section is the same all along the
-/// stretch they share with it: straight edges parallel to it (a hollow's corner), cylindrical
-/// faces about axes parallel to it (a hollow's rounded corner), and a picked concave edge parallel
-/// to it, rounded in the same fillet (the arc of its round, which fills the hollow's corner).
-/// Whether the point uncovered is material is the body's exact point classification.
-pub(crate) fn rounds_into_hollow(body: &Body, picks: &[Vec3], edges: &[usize], radii: &[f64]) -> Result<()> {
-    let rec = Faces::of(body)?;
-    // The refused edge that opens at the smallest radius: that radius is the largest that keeps
-    // every refused edge's round out of its hollow, and the refusal names it, so a fillet feature
-    // searches for the largest radius that fits from there (`named_fit`).
-    let mut first: Option<(f64, usize, f64, Vec3)> = None;
-    for (i, (&e, &r)) in edges.iter().zip(radii).enumerate() {
-        let Some(section) = Section::of(&rec, e) else { continue };
-        // Only an opening under the round's radius (less the tolerance) refuses it.
-        let Some((opens, at)) = section.opening(body, &rec, edges, radii, r - section.tolerance)? else { continue };
-        if first.is_none_or(|(least, ..)| opens < least) {
-            first = Some((opens, i, r, at));
-        }
-    }
-    let Some((opens, i, r, at)) = first else { return Ok(()) };
-    let pick = picks.get(i).map(|p| format!(" at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).unwrap_or_default();
-    Err(KernelError::TooLarge(format!(
-        "the round of radius {r} mm on the edge{pick} would cut through the material behind it into the hollow at ({:.3}, {:.3}, \
-         {:.3}) and open the part; {}",
-        at.x,
-        at.y,
-        at.z,
-        largest_fit_note("radius", opens)
-    )))
-}
-
-/// The section of a round of a straight, convex edge between two planar faces, as
-/// [`rounds_into_hollow`] reads it.
-struct Section {
-    /// The edge's start, its unit direction and its length.
-    start: Vec3,
-    dir: Vec3,
-    length: f64,
-    /// The faces' outward unit normals.
-    na: Vec3,
-    nb: Vec3,
-    /// The centre of the round of radius r is at `start + r k` in the section through `start`.
-    k: Vec3,
-    tolerance: f64,
-}
-
-impl Section {
-    fn of(rec: &Faces, e: usize) -> Option<Section> {
-        if !rec.straight(e) {
-            return None;
-        }
-        let [fa, fb] = <[u32; 2]>::try_from(rec.faces_of(e).into_iter().collect::<Vec<_>>()).ok()?;
-        let (na, nb) = (rec.plane_normal(fa as usize)?, rec.plane_normal(fb as usize)?);
-        let (start, end) = rec.ends(e)?;
-        let length = start.dist(end);
-        let dir = (end - start).normalized()?;
-        let g = na.dot(nb);
-        if !(g.is_finite() && g.abs() < 1.0 - 1e-9) {
-            return None;
-        }
-        // Convex: going into face A from the edge goes below face B's plane.
-        let use_a = rec.uses(fa as usize).find(|u| u.edge as usize == e)?;
-        let into_a = rec.direction_into_face(fa as usize, use_a)?;
-        if into_a.dot(nb) >= 0.0 {
-            return None;
-        }
-        let tolerance = rec.rec.edges.get(e)?.tolerance.max(rec.rec.tolerance).max(1e-9);
-        let k = (na + nb) * (-1.0 / (1.0 + g));
-        Some(Section { start, dir, length, na, nb, k, tolerance })
-    }
-
-    /// `p − start` without its part along the edge: its place in the section.
-    fn flat(&self, p: Vec3) -> Vec3 {
-        let w = p - self.start;
-        w - self.dir * w.dot(self.dir)
-    }
-
-    /// Whether `p` (in the section) runs along the edge: a direction parallel to it.
-    fn parallel(&self, d: Vec3) -> bool {
-        d.normalized().is_some_and(|d| d.cross(self.dir).len() <= 1e-9)
-    }
-
-    /// The stretch `[lo, hi]` along the edge (from its start) that `[a, b]` (points' places along
-    /// it) shares with it, its middle; `None` where they share none.
-    fn shared(&self, a: f64, b: f64) -> Option<f64> {
-        let (lo, hi) = (a.min(b).max(0.0), a.max(b).min(self.length));
-        (hi - lo > self.tolerance).then_some(0.5 * (lo + hi))
-    }
-
-    /// The smallest radius under `below` at which the round opens into a hollow behind it and
-    /// the point where it does (at the middle of the stretch the opening runs along); `None`
-    /// where it never does through the boundary looked at ([`rounds_into_hollow`]). `edges` and
-    /// `radii`: the fillet's.
-    ///
-    /// Where each boundary point would open is plain arithmetic; only the ones that would open
-    /// under `below` (the round's own radius, less the tolerance) can refuse it, so only theirs
-    /// are classified, all in one classification of the body ([`Body::classify_points`]): on a
-    /// large body most of a classification is setting it up, and a body with many edges
-    /// parallel to the round's has many such points, nearly all far beyond a small round.
-    fn opening(&self, body: &Body, rec: &Faces, edges: &[usize], radii: &[f64], below: f64) -> Result<Option<(f64, Vec3)>> {
-        let mut found: Vec<Opening> = Vec::new();
-        // Straight edges parallel to the round's: a hollow's corner, or a picked concave edge whose
-        // round of its own fills it.
-        for (j, edge) in rec.rec.edges.iter().enumerate() {
-            if !matches!(edge.curve, Curve::Line { .. }) {
-                continue;
-            }
-            let Some((a, b)) = rec.ends(j) else { continue };
-            if !self.parallel(b - a) {
-                continue;
-            }
-            let Some(middle) = self.shared((a - self.start).dot(self.dir), (b - self.start).dot(self.dir)) else { continue };
-            // The round's own edge, and edges on its line, lie at the section's origin.
-            let q = self.flat(a);
-            if q.len() <= self.tolerance {
-                continue;
-            }
-            let opening = match edges.iter().position(|&p| p == j) {
-                Some(at) => match (concave_round_centre(rec, j, radii.get(at).copied()), radii.get(at)) {
-                    (Some((o, arc)), Some(&rho)) => self.through_circle(self.flat(o), rho, middle, Some(arc), below),
-                    _ => None,
-                },
-                None => self.through_point(q, middle, below),
-            };
-            found.extend(opening);
-        }
-        // Cylindrical faces about axes parallel to the edge: a hollow's rounded corner.
-        for (f, face) in rec.rec.faces.iter().enumerate() {
-            let Surface::Cylinder { frame, radius } = &face.surface else { continue };
-            if !self.parallel(v3(frame.x_axis).cross(v3(frame.y_axis))) {
-                continue;
-            }
-            let along: Vec<f64> =
-                rec.uses(f).filter_map(|u| rec.ends(u.edge as usize)).flat_map(|(a, b)| [a, b]).map(|p| (p - self.start).dot(self.dir)).collect();
-            let (lo, hi) = along.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(*t), hi.max(*t)));
-            let Some(middle) = self.shared(lo, hi) else { continue };
-            found.extend(self.through_circle(self.flat(v3(frame.origin)), *radius, middle, None, below));
-        }
-        if found.is_empty() {
-            return Ok(None);
-        }
-        let points: Vec<Vec3> = found.iter().flat_map(|o| o.probes.iter().map(|&(p, _)| p)).collect();
-        let mut classes = body.classify_points(&points)?.into_iter();
-        let mut best: Option<(f64, Vec3)> = None;
-        for o in found {
-            // Every probe is read, so each opening takes its own classes from the list.
-            let opens = o.probes.iter().fold(true, |all, &(_, want)| classes.next() == Some(want) && all);
-            if opens && best.is_none_or(|(r, _)| o.r < r) {
-                best = Some((o.r, o.at));
-            }
-        }
-        Ok(best)
-    }
-
-    /// Where the round opens through the section point `q` (a boundary point running along the
-    /// edge): its larger radius on the circle through `q`, when `q` then lies on the round's arc
-    /// strictly inside the wedge and no material lies just beyond it, toward the centre.
-    fn through_point(&self, q: Vec3, middle: f64, below: f64) -> Option<Opening> {
-        // |q − r k|² = r²: (|k|² − 1) r² − 2 (q·k) r + |q|² = 0.
-        let r = larger_root(self.k.len2() - 1.0, q.dot(self.k), q.len2())?;
-        self.opens_at(r, q, middle, below, None)
-    }
-
-    /// Where the round opens through a circle of the section, centre `o`, radius `rho`, with the
-    /// hollow inside it: where the circle's far point from the round's centre reaches the round's
-    /// arc (|o − r k| + rho = r). `arc`: the directions from `o` the circle is the boundary
-    /// along, when it is a picked concave edge's round, not yet built.
-    fn through_circle(&self, o: Vec3, rho: f64, middle: f64, arc: Option<(Vec3, Vec3)>, below: f64) -> Option<Opening> {
-        // |o − r k|² = (r − rho)²: (|k|² − 1) r² − 2 (o·k − rho) r + |o|² − rho² = 0.
-        let r = larger_root(self.k.len2() - 1.0, o.dot(self.k) - rho, o.len2() - rho * rho)?;
-        let out = (o - self.k * r).normalized()?;
-        let q = o + out * rho;
-        match arc {
-            // On the concave round's own arc: between its two contacts, seen from its centre.
-            Some((m1, m2)) => within(out, m1, m2, self.tolerance / rho.max(1.0)).then(|| self.opens_at(r, q, middle, below, None)).flatten(),
-            // On the face itself.
-            None => self.opens_at(r, q, middle, below, Some(self.place(q, middle))),
-        }
-    }
-
-    /// The section point `q` at `middle` along the edge.
-    fn place(&self, q: Vec3, middle: f64) -> Vec3 {
-        self.start + self.dir * middle + q
-    }
-
-    /// The opening at radius `r` through `q`, when `r` is under `below` and `q` lies on the
-    /// round's arc strictly inside the wedge: it opens when the body has no material just beyond
-    /// `q` toward the centre, and `on` (a point that must be on the body's boundary) is on it.
-    fn opens_at(&self, r: f64, q: Vec3, middle: f64, below: f64, on: Option<Vec3>) -> Option<Opening> {
-        if !(r.is_finite() && r > self.tolerance && r < below) {
-            return None;
-        }
-        let centre = self.k * r;
-        // q − centre = α n_A + β n_B with α, β > 0: on the arc between the contacts.
-        if !within(q - centre, self.na, self.nb, self.tolerance) {
-            return None;
-        }
-        let inward = (centre - q).normalized()?;
-        let step = (r * 1e-3).max(self.tolerance * 10.0);
-        let at = self.place(q, middle);
-        let mut probes = vec![(at + inward * step, crate::body::PointClass::Outside)];
-        probes.extend(on.map(|p| (p, crate::body::PointClass::OnBoundary)));
-        Some(Opening { r, at, probes })
-    }
-}
-
-/// Where a round may open into a hollow ([`Section::opening`]): at radius `r`, through `at`,
-/// when each probe point lies as it says.
-struct Opening {
-    r: f64,
-    at: Vec3,
-    probes: Vec<(Vec3, crate::body::PointClass)>,
-}
-
-/// Whether `w` = α a + β b with α, β > `margin` (a, b unit, not parallel).
-fn within(w: Vec3, a: Vec3, b: Vec3, margin: f64) -> bool {
-    let g = a.dot(b);
-    let det = 1.0 - g * g;
-    if !(det > 1e-12) {
-        return false;
-    }
-    let (wa, wb) = (w.dot(a), w.dot(b));
-    let alpha = (wa - g * wb) / det;
-    let beta = (wb - g * wa) / det;
-    alpha > margin && beta > margin
-}
-
-/// The larger root of a x² − 2 b x + c = 0 (a > 0).
-fn larger_root(a: f64, b: f64, c: f64) -> Option<f64> {
-    let disc = b * b - a * c;
-    (a > 1e-12 && disc >= 0.0).then(|| (b + disc.sqrt()) / a).filter(|r| r.is_finite())
-}
-
-/// The centre of the round of radius `r` of concave straight edge `e` between planar faces, and
-/// the directions from it to the round's two contacts: the circle tangent to both faces' planes
-/// on the side away from the material.
-fn concave_round_centre(rec: &Faces, e: usize, r: Option<f64>) -> Option<(Vec3, (Vec3, Vec3))> {
-    let r = r?;
-    let [f1, f2] = <[u32; 2]>::try_from(rec.faces_of(e).into_iter().collect::<Vec<_>>()).ok()?;
-    let (n1, n2) = (rec.plane_normal(f1 as usize)?, rec.plane_normal(f2 as usize)?);
-    let use1 = rec.uses(f1 as usize).find(|u| u.edge as usize == e)?;
-    // Concave: going into face 1 from the edge goes above face 2's plane.
-    if rec.direction_into_face(f1 as usize, use1)?.dot(n2) <= 0.0 {
-        return None;
-    }
-    let g = n1.dot(n2);
-    if !(g.is_finite() && g.abs() < 1.0 - 1e-9) {
-        return None;
-    }
-    let (a, _) = rec.ends(e)?;
-    Some((a + (n1 + n2) * (r / (1.0 + g)), (-n1, -n2)))
 }
 
 /// A blend's failure where a picked edge continues tangentially into `next`, an edge left out
@@ -4666,11 +4475,15 @@ mod tests {
         let e = fillet(&case, &[top], 7.0).unwrap_err();
         assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
         let e = e.to_string();
-        assert!(e.contains("into the hollow at (0.000, 30.000, 40.000) and open the part"), "{e}");
-        // The refusal names the radius it opens at, 4 + 2 sqrt2 to the micrometre, so a fillet
-        // feature searches for the largest that fits from there.
+        // solidcore's own refusal (the adapter's copy of this check is gone): the wall it breaks
+        // through, and a radius it built, its estimate 6.818444 just under the 4 + 2 sqrt2 the
+        // wall opens at (less its fit margin); that radius builds.
+        assert!(e.contains("the blend would break through a wall into the hollow behind it"), "{e}");
+        assert!(e.contains("at the edge at (0.000, 32.000, 42.000)"), "{e}");
         let named = named_fit(&e).unwrap();
-        assert!((named - (4.0 + 2.0 * std::f64::consts::SQRT_2)).abs() <= 5e-7, "{e}");
+        assert!(e.contains("it builds at a radius of "), "{e}");
+        assert!((named - 6.818444).abs() <= 5e-7 && named < 4.0 + 2.0 * std::f64::consts::SQRT_2, "{e}");
+        fillet(&case, &[top], named).unwrap_or_else(|e| panic!("{named}: {e}"));
         let (largest, _) = fillet_max(&case, &[top], 7.0, FilletTurn::Mitre).unwrap().unwrap();
         assert!((largest - 6.828).abs() < 1e-9, "{largest}");
 
@@ -4687,7 +4500,7 @@ mod tests {
         assert!(fillet(&case, &[top, inside], 7.0).is_ok());
         assert!(fillet_each(&case, &[top, inside], &[13.8, 7.0], FilletTurn::Mitre).is_ok());
         let e = fillet_each(&case, &[top, inside], &[13.9, 7.0], FilletTurn::Mitre).unwrap_err().to_string();
-        assert!(e.contains("into the hollow at"), "{e}");
+        assert!(e.contains("into the hollow behind it"), "{e}");
     }
 
     #[test]

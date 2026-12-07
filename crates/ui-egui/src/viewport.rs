@@ -10759,6 +10759,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !sketch_dragging(app)
             && !crate::joint_drag::active(app)
             && !crate::dialogs_motion::playing(app)
+            && !joint_motions::playing_preview(app)
             && !joint_handle_pointer
             && !navigating
             && !dragging_layer
@@ -12002,6 +12003,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
     crate::model_annotations::draw(app, &painter, &proj);
+    crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
@@ -14318,6 +14320,8 @@ pub(crate) fn show_host_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
             crate::view_angles::show(app, ui, rect);
         }
     }
+    crate::review_pins::poll(app, ui.ctx());
+    crate::review_pins::show(app, ui, rect);
     crate::navigation_bar_view::show(app, ui, rect);
 }
 

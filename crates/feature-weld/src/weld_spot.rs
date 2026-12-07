@@ -365,9 +365,10 @@ impl SpotLook {
 
 /// The spot diameter a weld tool proposes: `5 √t`, `t` the thinnest sheet in mm.
 ///
-/// A sizing rule, not a shape: TWI's FAQ on interface failures in resistance spot welds gives
-/// `5 √t` as the typical target diameter; the AWS C1.1 guidelines take the thinner sheet's
-/// parameters for sheets of different thickness. The user can always set another diameter.
+/// A sizing rule, not a shape: BS EN 1090-2:2008+A1:2011 7.5.14.2 asks for a spot diameter as
+/// close as practicable to the electrode tip diameter `5 √t`, its `t` the sheet the electrode
+/// touches; the AWS C1.1 guidelines take the thinner sheet's parameters for sheets of different
+/// thickness, and this takes the thinnest sheet. The user can always set another diameter.
 ///
 /// # Errors
 /// [`SpotRefusal::Invalid`] for fewer than two sheets, or a thickness not finite and positive.
