@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::{KernelError, Result};

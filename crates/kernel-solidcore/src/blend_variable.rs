@@ -6,8 +6,8 @@
 //! first, which also gives a [`taper`] its room along the edge.
 
 use solidcore_record::Vec3;
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::blend::{Faces, too_large, unsupported};
 use crate::body::Body;

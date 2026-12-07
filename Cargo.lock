@@ -759,6 +759,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-nurbs"
+version = "0.1.0"
+
+[[package]]
+name = "cad-refusals"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cad-values"
 version = "0.1.0"
 dependencies = [
@@ -6156,6 +6167,8 @@ version = "0.1.0"
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-nurbs",
+ "cad-refusals",
  "serde",
  "solidcore-failure",
  "spade",
@@ -6175,6 +6188,7 @@ dependencies = [
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-refusals",
  "serde",
  "solidcore",
  "solidcore-convert",
@@ -6962,6 +6976,7 @@ dependencies = [
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-services",
  "solidcraft-profile",
 ]
 
