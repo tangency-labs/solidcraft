@@ -12302,7 +12302,13 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
                 let body = body.as_ref().map(ToString::to_string).unwrap_or_default();
-                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: p.0 }).collect();
+                // The corners are kept in the body's own frame; the window shows and sends them
+                // where the body is placed (a moved component), as the edge and face picks are.
+                let st = crate::open_meshing::session_world(s);
+                let placed = st.bodies.iter().find(|b| b.name == body).or_else(|| st.bodies.iter().find(|b| b.definition_name() == body));
+                let frames = stored_frames(s);
+                let world = |p: Vec3| placed.map_or(p, |b| stored_on(&frames, &b.name, p));
+                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: world(p.0) }).collect();
             }
             d
         }
