@@ -41,11 +41,12 @@ pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Resu
 
 fn primitive(p: &Primitive) -> Result<Body> {
     if let Some(held) = super::held_kernel::ask(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
+        // Named as solidcore names its own, as another kernel's primitive is.
         let body = Body::held(held?);
-        return Ok(match *p {
-            Primitive::Box { a, b } => with_box_sources(body, a, b),
-            _ => body,
-        });
+        return match *p {
+            Primitive::Box { a, b } => Ok(with_box_sources(body, a, b)),
+            _ => named_primitive(p, body),
+        };
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::of_primitive(p), &[], |k, _| k.primitive(p).map(Some)) {
@@ -99,7 +100,6 @@ fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
 /// Another kernel's primitive with the history and construction sources solidcore gives its own:
 /// a cylinder's wall and caps, a sphere's or torus's faces swept from its one profile segment. A
 /// box or a wedge keeps what came back.
-#[cfg(feature = "backend-occt")]
 fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
     match *p {
         Primitive::Cylinder { base, axis, radius, height } => {

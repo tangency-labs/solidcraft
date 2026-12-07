@@ -157,6 +157,11 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         solidcraft_kernel_api::BackendId(NAME)
     }
 
+    fn primitive(&self, p: &solidcraft_kernel_api::Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.primitive(p))
+    }
+
     fn fillet(
         &self,
         body: &dyn HeldBody,
