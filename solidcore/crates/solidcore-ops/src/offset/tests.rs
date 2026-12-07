@@ -2709,6 +2709,44 @@ fn a_thin_rim_moves_in() {
     );
 }
 
+/// The wall of a hole through the block moved 0.0175 into the material, as a modelled thread
+/// sizes its hole (#27064). The block comes from a cut, which keeps no proof, so the call
+/// proves it once (`Expect::of_held`); the room test behind the wall takes that proof and does
+/// not prove the block again. Counted on the kernel: the volume's sign is decided three times,
+/// for the block's proof, the local operation's final gate and the result's proof.
+#[test]
+fn a_hole_wall_moved_in_proves_the_block_once() {
+    use solidcore::kernel::WorkCounters;
+    all_fixes();
+    let hole = make_cylinder([15.0, 10.0, -1.0], 2.5, 12.0).unwrap();
+    let b = crate::boolean::boolean(block(), hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let wall = through(&b, &o, [12.5, 10.0, 5.0]);
+    // moving the hole's wall changes its radius only: the same faces, edges and vertices
+    let before = b.counts().unwrap();
+    let (moved, decided) = session::counted(WorkCounters::volume_sign_decisions, || {
+        offset_faces(&b, &o, &[wall], -0.0175)
+    });
+    moved.unwrap_or_else(|e| panic!("hole wall moved in: {e:?}"));
+    assert_eq!(decided, 3, "volume signs decided");
+    // the hole's radius grows from 2.5 to 2.5175 through the block's 10, the wall within
+    // the body's tolerance of its cylinder
+    let expected = ABC - PI * 2.5175 * 2.5175 * 10.0;
+    let slack = b.tolerance().unwrap() * 2.0 * PI * 2.5175 * 10.0;
+    let measured = volume(&b);
+    assert!(
+        (measured - expected).abs() <= slack + 1e-9 * expected,
+        "{measured} vs {expected} within {slack}"
+    );
+    assert_eq!(b.counts().unwrap(), before);
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+}
+
 /// #27064's plate, 60 x 40 x 5, with its four holes of diameter 5, on one kernel: each hole cut
 /// and then its wall moved 0.0175 into the material, as a modelled thread sizes its hole before
 /// it cuts the groove. A face move copies every face of the body back from its working copy
