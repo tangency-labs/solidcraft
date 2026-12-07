@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use egui::Pos2;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::sketch::FitSplineIntervalPreview;
+use solidcraft_engine::sketch::{FitSplineCursorHit, FitSplineIntervalPreview};
 use solidcraft_kernel::api::{Plane, Seg2, Vec2};
 use solidcraft_kernel::curves::{FitSplineSpanHits, FitSplineSpanProgress};
 use web_time::Instant;
 
-use super::{Proj, span_control_points_within_drag_bounds, spline_span_controls};
+use super::{Proj, span_control_points_within_drag_bounds};
 
 const CURSOR_TOLERANCE: f64 = 0.25;
 const FRAME_BUDGET: Duration = Duration::from_millis(4);
@@ -78,7 +78,7 @@ impl IntervalSearch {
         }
         let original = geometry.segments(None)?;
         let collinear = geometry.stays_on_chord_line();
-        let straight = collinear && original.iter().all(forward_on_chord);
+        let straight = collinear && original.iter().copied().all(FitSplineIntervalPreview::segment_is_forward_on_chord);
         let mut coarse = vec![min, max];
         // Explore both scales. A log grid reaches tiny intervals, while a linear grid gives
         // comparable coverage to the ordinary intervals when the bounds span many decades.
@@ -266,7 +266,7 @@ impl IntervalSearch {
             }
             // When continuity changes other spans, the straight shortcut must preserve their
             // shortest (chord-length) traversal as well.
-            let straight = self.collinear && segments.iter().all(forward_on_chord);
+            let straight = self.collinear && segments.iter().copied().all(FitSplineIntervalPreview::segment_is_forward_on_chord);
             Some(Trial { segments, straight, length_delta: 0.0, spans_measured: 0 })
         });
     }
@@ -288,7 +288,7 @@ impl IntervalSearch {
         }
         let dx = (a[0] / a[3] - b[0] / b[3]) * f64::from(self.projection.rect.width()) * 0.5;
         let dy = (a[1] / a[3] - b[1] / b[3]) * f64::from(self.projection.rect.height()) * 0.5;
-        let distance = dx.hypot(dy);
+        let distance = solidcraft_kernel::curves::point_distance(Vec2::new(dx, dy), Vec2::ZERO)?;
         distance.is_finite().then_some(distance)
     }
 
@@ -298,47 +298,26 @@ impl IntervalSearch {
         let (h, t) = (solve.interval, solve.parameter);
         self.sample(h);
         let key = h.to_bits();
-        let Some(span) = self.trials.get(&key).and_then(Option::as_ref).and_then(|trial| trial.segments.get(self.span)).copied() else {
+        if self.trials.get(&key).and_then(Option::as_ref).is_none() {
             return false;
-        };
-        let point = span.point_at(t);
-        let error = local - point;
-        if error.len() <= 1e-8 * (1.0 + span.start().dist(span.end())) {
-            if let Some(distance) = self.cursor_distance(point, local) {
-                cursor.samples.insert(key, distance);
-                cursor.near_hits.insert(key);
+        }
+        match self.geometry.refine_cursor_hit(h, t, local, [self.min, self.max]) {
+            FitSplineCursorHit::Reached(point) => {
+                if let Some(distance) = self.cursor_distance(point, local) {
+                    cursor.samples.insert(key, distance);
+                    cursor.near_hits.insert(key);
+                }
+                false
             }
-            return false;
+            FitSplineCursorHit::Stop => false,
+            FitSplineCursorHit::Step { interval, parameter } if solve.remaining > 0 => {
+                solve.interval = interval;
+                solve.parameter = parameter;
+                solve.remaining -= 1;
+                true
+            }
+            FitSplineCursorHit::Step { .. } => false,
         }
-        if solve.remaining == 0 {
-            return false;
-        }
-        // The Hermite derivative in t is exact. A nearby interval gives the other Jacobian
-        // column, including movement of the continuity-controlled derivative handles.
-        let nearby = if h < self.max * (1.0 - 1e-5) { (h * (1.0 + 1e-5)).min(self.max) } else { (h * (1.0 - 1e-5)).max(self.min) };
-        if nearby == h {
-            return false;
-        }
-        let Some(trial) = self.geometry.segments(Some(nearby)) else { return false };
-        let Some(span_nearby) = trial.get(self.span) else { return false };
-        let along_h = (span_nearby.point_at(t) - point) / (nearby - h);
-        let along_t = span.derivative(t);
-        let determinant = along_h.cross(along_t);
-        if !determinant.is_finite() || determinant.abs() <= 1e-12 * along_h.len() * along_t.len() {
-            return false;
-        }
-        let step_h = error.cross(along_t) / determinant;
-        let step_t = along_h.cross(error) / determinant;
-        let damping = (0.25 * h / step_h.abs()).min(0.25 / step_t.abs()).min(1.0);
-        let next_h = (h + damping * step_h).clamp(self.min, self.max);
-        let next_t = (t + damping * step_t).clamp(0.0, 1.0);
-        if !next_h.is_finite() || !next_t.is_finite() || (next_h == h && next_t == t) {
-            return false;
-        }
-        solve.interval = next_h;
-        solve.parameter = next_t;
-        solve.remaining -= 1;
-        true
     }
 
     fn straight_trial(&self, cursor: &CursorSearch) -> Option<u64> {
@@ -444,29 +423,4 @@ impl CursorSearch {
         let limit = self.samples.values().copied().fold(f64::INFINITY, f64::min) + CURSOR_TOLERANCE;
         self.samples.iter().filter(move |&(key, &d)| d.is_finite() && if self.hits.is_empty() { d <= limit } else { self.hits.contains(key) })
     }
-}
-
-/// The projection of a Bézier advances when its derivative in the chord direction is
-/// nonnegative. Ordered projected control points certify that on each subdivision.
-fn forward_on_chord(segment: &Seg2) -> bool {
-    fn check(segment: Seg2, origin: Vec2, axis: Vec2, tolerance: f64, depth: usize) -> bool {
-        let Some(controls) = spline_span_controls(segment) else { return false };
-        let along = |p: Vec2| (p - origin).dot(axis);
-        if controls.iter().any(|p| (*p - origin).cross(axis).abs() > tolerance) {
-            return false;
-        }
-        if controls.windows(2).all(|p| along(p[0]) <= along(p[1]) + tolerance) {
-            return true;
-        }
-        if depth == 0 || along(segment.start()) > along(segment.end()) + tolerance {
-            return false;
-        }
-        let (left, right) = segment.split_half();
-        check(left, origin, axis, tolerance, depth - 1) && check(right, origin, axis, tolerance, depth - 1)
-    }
-
-    let chord = segment.end() - segment.start();
-    let Some(axis) = chord.normalized() else { return false };
-    let tolerance = 32.0 * f64::EPSILON * (1.0 + chord.len());
-    check(*segment, segment.start(), axis, tolerance, 12)
 }

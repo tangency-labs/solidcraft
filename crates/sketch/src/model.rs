@@ -360,6 +360,16 @@ pub struct FitSplineIntervalPreview {
     span: usize,
 }
 
+/// One bounded refinement step for a fit-spline interval that should pass through the cursor.
+pub enum FitSplineCursorHit {
+    /// The span passes through the target within the spline solver's geometric tolerance.
+    Reached(Vec2),
+    /// A nearby interval and span parameter for the next refinement step.
+    Step { interval: f64, parameter: f64 },
+    /// The local solve cannot make a bounded, well-conditioned step.
+    Stop,
+}
+
 impl FitSplineIntervalPreview {
     /// Start a bounded root search for intervals whose span contains `target`.
     pub fn span_hits(&self, bounds: [f64; 2], target: Vec2) -> Option<Box<dyn solidcraft_kernel::curves::FitSplineSpanHits>> {
@@ -404,6 +414,79 @@ impl FitSplineIntervalPreview {
                 let count = if i == 0 || i + 1 == self.points.len() { order } else { visible };
                 row.iter().take(count).copied().all(on_line)
             })
+    }
+
+    /// Whether a span remains on its endpoint chord and travels forward along it.
+    pub fn segment_is_forward_on_chord(segment: Seg2) -> bool {
+        fn controls(segment: Seg2) -> Option<Vec<Vec2>> {
+            Some(match segment {
+                Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
+                Seg2::Bezier { n, p } => p.get(..=usize::from(n))?.to_vec(),
+                _ => return None,
+            })
+        }
+        fn check(segment: Seg2, origin: Vec2, axis: Vec2, tolerance: f64, depth: usize) -> bool {
+            let Some(controls) = controls(segment) else { return false };
+            let along = |p: Vec2| (p - origin).dot(axis);
+            if controls.iter().any(|p| (*p - origin).cross(axis).abs() > tolerance) {
+                return false;
+            }
+            if controls.windows(2).all(|p| along(p[0]) <= along(p[1]) + tolerance) {
+                return true;
+            }
+            if depth == 0 || along(segment.start()) > along(segment.end()) + tolerance {
+                return false;
+            }
+            let (left, right) = segment.split_half();
+            check(left, origin, axis, tolerance, depth - 1) && check(right, origin, axis, tolerance, depth - 1)
+        }
+
+        let chord = segment.end() - segment.start();
+        let Some(axis) = chord.normalized() else { return false };
+        let tolerance = 32.0 * f64::EPSILON * (1.0 + chord.len());
+        check(segment, segment.start(), axis, tolerance, 12)
+    }
+
+    /// Refine the interval and span parameter together for a target in sketch coordinates.
+    pub fn refine_cursor_hit(&self, interval: f64, parameter: f64, target: Vec2, bounds: [f64; 2]) -> FitSplineCursorHit {
+        if !interval.is_finite() || interval <= 0.0 || !parameter.is_finite() || !target.x.is_finite() || !target.y.is_finite() {
+            return FitSplineCursorHit::Stop;
+        }
+        let Some(span) = self.segments(Some(interval)).and_then(|segments| segments.get(self.span).copied()) else {
+            return FitSplineCursorHit::Stop;
+        };
+        let point = span.point_at(parameter);
+        let error = target - point;
+        if error.len() <= 1e-8 * (1.0 + span.start().dist(span.end())) {
+            return FitSplineCursorHit::Reached(point);
+        }
+        if !bounds[0].is_finite() || bounds[0] <= 0.0 || !bounds[1].is_finite() || bounds[1] <= bounds[0] {
+            return FitSplineCursorHit::Stop;
+        }
+        let nearby =
+            if interval < bounds[1] * (1.0 - 1e-5) { (interval * (1.0 + 1e-5)).min(bounds[1]) } else { (interval * (1.0 - 1e-5)).max(bounds[0]) };
+        if nearby == interval {
+            return FitSplineCursorHit::Stop;
+        }
+        let Some(nearby_span) = self.segments(Some(nearby)).and_then(|segments| segments.get(self.span).copied()) else {
+            return FitSplineCursorHit::Stop;
+        };
+        let along_interval = (nearby_span.point_at(parameter) - point) / (nearby - interval);
+        let along_parameter = span.derivative(parameter);
+        let determinant = along_interval.cross(along_parameter);
+        if !determinant.is_finite() || determinant.abs() <= 1e-12 * along_interval.len() * along_parameter.len() {
+            return FitSplineCursorHit::Stop;
+        }
+        let step_interval = error.cross(along_parameter) / determinant;
+        let step_parameter = along_interval.cross(error) / determinant;
+        let damping = (0.25 * interval / step_interval.abs()).min(0.25 / step_parameter.abs()).min(1.0);
+        let next_interval = (interval + damping * step_interval).clamp(bounds[0], bounds[1]);
+        let next_parameter = (parameter + damping * step_parameter).clamp(0.0, 1.0);
+        if !next_interval.is_finite() || !next_parameter.is_finite() || (next_interval == interval && next_parameter == parameter) {
+            FitSplineCursorHit::Stop
+        } else {
+            FitSplineCursorHit::Step { interval: next_interval, parameter: next_parameter }
+        }
     }
 }
 

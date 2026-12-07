@@ -5210,7 +5210,7 @@ fn alt_spline_target_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<AltSpli
             }
             let Some((span, point)) = nearest_spline_span(&ss.sketch, &curve_data.id, pointer_local) else { continue };
             let Some(screen) = proj.to_screen(ss.plane.to_world(point)) else { continue };
-            let distance = screen.distance(at);
+            let distance = screen_point_distance(screen, at);
             if distance < 9.0 && closest.as_ref().is_none_or(|prior| distance < prior.0) {
                 let Some(parameters) = ss.sketch.fit_point_parameters(curve) else { continue };
                 let (Some(start), Some(end)) = (parameters.get(span), parameters.get(span + 1)) else { continue };
@@ -5434,10 +5434,17 @@ fn span_control_points_within_drag_bounds(
     }
     // The control polygon length bounds the arc length. Use the drag-start chord as the normal
     // allowance, with room to edit or shorten an already long span with nearly coincident ends.
-    let polygon_length = |points: &[Vec2]| points.windows(2).map(|pair| pair[0].dist(pair[1])).sum::<f64>();
-    let original_length = polygon_length(&previous_controls);
-    let reference = previous.start().dist(previous.end()).max(original_length * 0.25);
-    if polygon_length(&controls) > original_length + MAX_ALT_SPLINE_EXTRA_CHORDS * reference {
+    let polygon_length = |points: &[Vec2]| {
+        points.windows(2).try_fold(0.0, |length, pair| {
+            let segment = solidcraft_kernel::curves::point_distance(pair[0], pair[1])?;
+            Some(length + segment)
+        })
+    };
+    let Some(original_length) = polygon_length(&previous_controls) else { return false };
+    let Some(chord_length) = solidcraft_kernel::curves::point_distance(previous.start(), previous.end()) else { return false };
+    let reference = chord_length.max(original_length * 0.25);
+    let Some(candidate_length) = polygon_length(&controls) else { return false };
+    if candidate_length > original_length + MAX_ALT_SPLINE_EXTRA_CHORDS * reference {
         return false;
     }
     let margin_x = proj.rect.width().max(1.0) * ALT_SPLINE_DRAG_VIEW_MARGIN;
@@ -5459,7 +5466,13 @@ fn span_control_points_within_drag_bounds(
         } else {
             0.0
         };
-        dx.hypot(dy)
+        match solidcraft_kernel::curves::point_distance(
+            solidcraft_kernel::api::Vec2::new(f64::from(dx), f64::from(dy)),
+            solidcraft_kernel::api::Vec2::ZERO,
+        ) {
+            Some(distance) => distance as f32,
+            None => f32::INFINITY,
+        }
     };
     controls.iter().zip(&previous_controls).skip(1).take(controls.len().saturating_sub(2)).all(|(point, previous)| {
         let Some(screen) = proj.to_screen(plane.to_world(*point)) else { return false };
