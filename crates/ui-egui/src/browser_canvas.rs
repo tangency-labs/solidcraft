@@ -669,7 +669,15 @@ pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::G
 fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<crate::gpu::GpuImage> {
     let (vals, _) = app.session.doc.param_values();
     let corners = app.session.doc.canvas_corners(&vals, c, &app.session.model.state()).ok()?.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
-    Some(crate::gpu::GpuImage { id: u64::MAX, version: overlay.version, size: overlay.size, rgba: overlay.rgba.clone(), corners, opacity: 1.0 })
+    Some(crate::gpu::GpuImage {
+        id: u64::MAX,
+        version: overlay.version,
+        size: overlay.size,
+        rgba: overlay.rgba.clone(),
+        corners,
+        opacity: 1.0,
+        region: None,
+    })
 }
 
 fn tracing(panel: &crate::browser::CanvasPanel) -> bool {

@@ -2,8 +2,8 @@
 //! moves the hole moves with it, and when the face no longer reaches the place the hole stays
 //! where it was put and says so instead of sliding to the face's nearest point.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
@@ -2366,14 +2366,10 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
     );
     {
         let state = s.model.state();
-        let has_outer_radius = state
-            .body("SectorBody")
-            .unwrap()
-            .body
-            .record()
-            .faces
-            .iter()
-            .any(|f| matches!(f.surface, solidcore_record::brep::Surface::Cylinder { radius, .. } if (radius - r_out).abs() < 1e-10));
+        let has_outer_radius =
+            state.body("SectorBody").unwrap().body.record().faces.iter().any(
+                |f| matches!(f.surface, solidcraft_kernel::api::record::brep::Surface::Cylinder { radius, .. } if (radius - r_out).abs() < 1e-10),
+            );
         assert!(has_outer_radius, "eps = {eps:e}: outer cylindrical face did not keep radius {r_out}");
     }
     let base_vol = body_volume(&mut s, "SectorBody");

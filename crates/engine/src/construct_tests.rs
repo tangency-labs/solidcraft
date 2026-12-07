@@ -1,8 +1,8 @@
 //! Construction axes, points and planes (SOLID ▸ CONSTRUCT), one test per type, against a
 //! 40 × 30 × 20 box at the origin, a cylinder, a sphere and a torus.
 
+use cad_values::{Plane, Vec3};
 use serde_json::Value;
-use solidcore_record::{Plane, Vec3};
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 

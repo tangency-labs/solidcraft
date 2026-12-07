@@ -463,6 +463,83 @@ fn a_screw_swept_wall_checked_clean_is_skipped_the_next_time() {
     );
 }
 
+/// The check lines at `level` of a fresh body from `make`: in full (memo off) when `k` is
+/// `None`, else on `k` with its memo.
+fn at(k: Option<&mut Kernel>, make: &dyn Fn() -> Brep, level: CheckLevel) -> Vec<String> {
+    let mut b = make();
+    let out = match k {
+        Some(k) => check_brep(k, &mut b, level),
+        None => check_brep_full(&mut Kernel::default(), &mut b, level, ValidityScope::Body),
+    };
+    match out {
+        Ok(check) => check.lines(),
+        Err(e) => vec![format!("error: {e}")],
+    }
+}
+
+/// A level-2 check that passes leaves the body clean for a level-0 check (every level-0 test
+/// runs at level 2 with the same predicate), which then reports what the full level-0 check
+/// reports and skips every face, edge and vertex; a level-0 pass leaves nothing clean for
+/// level 2, whose tests are more.
+#[test]
+fn a_level_2_pass_is_clean_at_level_0_and_not_the_other_way() {
+    let make = || plate(3);
+    let b = make();
+    let all = [
+        b.face_list().len(),
+        b.edge_list().len(),
+        b.vertex_list().len(),
+    ];
+    let want0 = at(None, &make, CheckLevel::Level0);
+    let want2 = at(None, &make, CheckLevel::Level2);
+    assert!(want2.is_empty(), "the plate is valid: {want2:?}");
+    let mut k = Kernel::default();
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level2), want2);
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level0), want0);
+    assert_eq!(
+        k.check_memo.borrow().last_clean(),
+        all,
+        "level 0 after level 2"
+    );
+
+    let mut k = Kernel::default();
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level0), want0);
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level2), want2);
+    assert_eq!(
+        k.check_memo.borrow().last_clean(),
+        [0, 0, 0],
+        "level 2 after level 0"
+    );
+}
+
+/// Every vendored body checked at level 2 and then at level 0 on one kernel reports at level 0
+/// what the full level-0 check reports.
+#[test]
+fn every_vendored_body_checks_the_same_at_level_0_after_level_2() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut read = 0;
+    for dir in [root.join("tests/data"), root.join("../../fixtures")] {
+        for path in smb_files(&dir) {
+            let bytes = std::fs::read(&path).unwrap();
+            if read_smb(bytes.clone()).is_none() {
+                continue;
+            }
+            read += 1;
+            let make = || read_smb(bytes.clone()).unwrap();
+            let want = at(None, &make, CheckLevel::Level0);
+            let mut k = Kernel::default();
+            let _ = at(Some(&mut k), &make, CheckLevel::Level2);
+            assert_eq!(
+                at(Some(&mut k), &make, CheckLevel::Level0),
+                want,
+                "{}",
+                path.display()
+            );
+        }
+    }
+    assert!(read >= 20, "only {read} bodies read");
+}
+
 #[test]
 fn every_vendored_body_checks_the_same_incrementally() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

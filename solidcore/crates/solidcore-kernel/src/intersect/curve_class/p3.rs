@@ -275,15 +275,17 @@ pub(super) fn classify_crv_loc_by_index<O: ClassObject>(
 }
 
 /// `SmCurveClassification::AreCoincidentMaybe(other, index, endOfCoincidentMaybe)`
-/// (`bReportProb` at its default `TRUE`).
+/// (`bReportProb` at its default `TRUE`), with the seam runs already proved over the same
+/// geometry (`proofs`, not upstream, #27212: [`super::p7::SeamProofs`]).
 pub(super) fn are_coincident_maybe<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
     cc: &CurveClassification<O>,
     other: &CurveClassification<O>,
     index: usize,
+    proofs: Option<&mut super::p7::SeamProofs<O>>,
 ) -> Result<(Coincident, IntervalPosition)> {
-    let (coin, position) = cc.are_coincident_maybe(k, geometry, other, index, true)?;
+    let (coin, position) = cc.are_coincident_maybe_with(k, geometry, other, index, true, proofs)?;
     let coin = match coin {
         CoincidentMaybe::No => Coincident::No,
         CoincidentMaybe::Fixable => Coincident::Yes,
@@ -1839,6 +1841,10 @@ impl<O: ClassObject> CurveClassification<O> {
         let src_zone_tol_3d = self.src_zone_tol_3d();
         let xsect_tol_3d = xsect_tol_3d_from_zones(k, src_zone_tol_3d, src_zone_tol_3d);
 
+        // Not upstream (#27212): the seam runs proved so far, in this pass and the earlier
+        // ones (`geometry` is read only, so each handle names one curve throughout)
+        let mut proofs = super::p7::SeamProofs::default();
+
         // iterate until all intervals fail the AreCoincidentMaybe() test
         let mut done = false;
         while !done {
@@ -1846,7 +1852,8 @@ impl<O: ClassObject> CurveClassification<O> {
             // for every interval
             for ii in 0..self.size() {
                 // if interval passes AreCoincidentMaybe() test
-                let (mut coin, mut end_of_cm) = are_coincident_maybe(k, geometry, self, other, ii)?;
+                let (mut coin, mut end_of_cm) =
+                    are_coincident_maybe(k, geometry, self, other, ii, Some(&mut proofs))?;
                 if coin == Coincident::Unsure {
                     // This signals an unrecoverable error: unsure only for an end classified
                     // to an edge whose object is not an edge, the classification's object
@@ -4039,7 +4046,8 @@ const TOUCH_GAP_RATIO: f64 = 0.125;
 /// parabola's), so a solution nearer the edge than [`TOUCH_GAP_RATIO`] of that product
 /// stays (the crossing: 5e-4 of it; the touches of #26813: 0.26 and 0.30). And an end at
 /// a vertex of the edge is that vertex's, by the vertex's own classification: only an end
-/// inside the edge, farther than `tol` from both its vertices, takes the solution. The
+/// inside the edge, farther than `tol` and the vertex's own tolerance together from each
+/// of its vertices, takes the solution. The
 /// solution moves
 /// only when all of this holds: the tangents at it are within upstream's tangency angle
 /// (five times the angle tolerance, as its `ignore_tangency` test below), it is farther
@@ -4143,7 +4151,9 @@ pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
         .into_iter()
         .flatten()
         {
-            clear = clear && topo_vertex::point(eb, v)?.distance(p_end) > tol;
+            // (a tolerant vertex reaches as far as its own tolerance beyond `tol`)
+            let reach = tol + topo_vertex::tolerance(eb, v)?;
+            clear = clear && topo_vertex::point(eb, v)?.distance(p_end) > reach;
         }
         let on_edge = d < tol;
         if !(clear && on_edge) || within(t0, other)?.is_none() {
@@ -5045,6 +5055,32 @@ mod tests {
         let mut sol = touch_at(&k, &geo, edge, t);
         snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
         assert_eq!(sol.start.param(0).expect("param"), t);
+    }
+
+    /// The same touch on a curve that ends 5e-4 before the edge's vertex (1, 0, 1): the end
+    /// takes the solution while the vertex is exact, and not once the vertex's tolerance
+    /// (1e-3) reaches the end, which is then the vertex's.
+    #[test]
+    fn a_tangent_touch_before_an_end_inside_a_tolerant_vertex_stays_where_it_is() {
+        let len = 0.2;
+        for (vertex_tol, moved) in [(0.0, true), (1e-3, false)] {
+            let (k, mut geo, mut cc, edge) =
+                along_top_edge_by(parabola_onto_top_edge(1.0 - 5e-4, len, 0.25));
+            let corner = geo.vertex_at(Point3::new(1.0, 0.0, 1.0));
+            topo_vertex::set_tolerance(&mut geo.brep, corner, vertex_tol, true, true)
+                .expect("tolerance");
+            cc.set_interval(&Extent1d::from_min_max(0.0, 1.0))
+                .expect("interval");
+            let t = 1.0 - 2.6e-4 / len;
+            let mut sol = touch_at(&k, &geo, edge, t);
+            snap_tangent_touch_to_end(&k, &geo, &cc, &mut sol, edge, 1e-5).expect("snap");
+            let at = sol.start.param(0).expect("param");
+            assert_eq!(
+                at,
+                if moved { 1.0 } else { t },
+                "vertex tolerance {vertex_tol}"
+            );
+        }
     }
 
     /// The same touch on a curve of nearly the edge's curvature (0.01: still 5e-10 off the

@@ -67,6 +67,11 @@ pub struct SplitBodyParams {
     /// body through.
     #[serde(default, deserialize_with = "extend")]
     pub extend: Option<bool>,
+    /// With `sketch`: true (the default) cuts with each run of spans of one spline or ellipse as
+    /// one face, so each side holds one face where the curve cut it; false a face per span, as
+    /// splits saved before it keep.
+    #[serde(default, deserialize_with = "whole_curves")]
+    pub whole_curves: Option<bool>,
     /// The plane to split across. Read when none of `tool`, `sketch`, `line` and `curves` is given;
     /// then it is required.
     #[serde(default)]
@@ -155,6 +160,16 @@ fn extend<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
         Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(b)),
         _ => Err(D::Error::custom(whole("`extend` must be true or false"))),
+    }
+}
+
+/// Split Body's `whole_curves`, with the handler's message for anything that isn't true or false.
+/// `null` is the default, as the handler reads it.
+fn whole_curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`whole_curves` must be true or false"))),
     }
 }
 

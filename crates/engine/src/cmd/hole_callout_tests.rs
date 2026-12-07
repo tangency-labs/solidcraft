@@ -4,8 +4,8 @@
 //! flange with 6 Ø9 holes at sketch points; an M8 tapped blind hole; plates moved, edited, in
 //! sheet metal and in a part placed twice.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_kernel::PointClass;
 
@@ -392,7 +392,7 @@ fn hostile_callout_input_is_refused_without_a_panic() {
     let doc = std::sync::Arc::make_mut(&mut s.doc);
     let (group, row) = (doc.allocate_id().unwrap_or_default(), doc.allocate_id().unwrap_or_default());
     doc.assembly.rigid_groups.push(solidcraft_doc::joints::RigidGroup { id: group, name: "Kit".into(), component, members: vec![occurrence] });
-    doc.configs.rows.push(solidcraft_doc::config::ConfigRow { id: row, name: "Short".into(), cells: Vec::new() });
+    doc.configs.rows.push(std::sync::Arc::new(solidcraft_doc::config::ConfigRow { id: row, name: "Short".into(), cells: Vec::new() }));
     // Ids: unknown, malformed, of another kind of feature or of an item that is no feature; each
     // refused for its own reason.
     for (p, why) in [
@@ -766,8 +766,8 @@ fn a_later_edit_that_widens_or_narrows_a_holes_wall_reads_failed() {
     }
     // Each wall moved 0.5 one way or the other (a hole's wall faces into the hole): it keeps its
     // faces' names, but no longer is Ø5. ThruB's widen goes first: after any other wall's offset the
-    // kernel refuses it ("the face moves in too far: it leaves no room inside the body"), though the
-    // walls stay 8 mm apart (tangency-labs/solidcore#3449).
+    // kernel refuses it ("the face may move in too far: no room could be shown inside the body
+    // behind it"), though the walls stay 8 mm apart (tangency-labs/solidcore#3449).
     for (x, distance) in [(51.5, -0.5), (12.5, 0.5), (25.5, -0.5), (38.5, 0.5)] {
         run(&mut s, "solid.offset_face", json!({"faces": [[x, 15, 6]], "body": "Plate", "distance": distance}));
     }

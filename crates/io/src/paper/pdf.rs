@@ -43,6 +43,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 use std::io::Write as _;
 
+use cad_values::{Seg2, Vec2};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use pdf_writer::{Date, Filter, Name, Pdf, Rect, Ref, TextStr};
@@ -52,7 +53,6 @@ use solidcraft_geom::paper::{
 };
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use self::text::{PageFonts, RunText, TextBook};
 use super::TEN_NANOMETRES;
