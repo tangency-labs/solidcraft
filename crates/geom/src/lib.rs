@@ -83,6 +83,7 @@ pub use grid::Grid;
 pub use mesh::Aabb3;
 pub use mesh::BoxedTriangle;
 pub use mesh::InsideIndex;
+pub use mesh::InsideTree;
 pub use mesh::MassProperties;
 pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;

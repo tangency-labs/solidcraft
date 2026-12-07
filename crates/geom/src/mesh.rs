@@ -1089,6 +1089,96 @@ impl InsideIndex<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The triangles [`InsideTree::contains`] tested against a ray, on this thread (#28136).
+    pub(crate) static TREE_TRIANGLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The boxes of its hierarchy it tested a ray against, on this thread.
+    pub(crate) static TREE_BOXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Point-in-mesh queries in bulk, with [`MeshGeom::contains`]'s answer bit for bit: the same three
+/// rays and the same count of crossings, each ray testing only the triangles in the boxes it may
+/// meet of a hierarchy over the triangles' coordinate boxes (#28136).
+///
+/// Why a triangle left out is never one [`ray_crosses`] counts: `ray_crosses` first refuses a
+/// triangle by `cad_geom::interval::ray_bounds` on its coordinate box (the exact minimum and
+/// maximum of its corners' coordinates), from 0 to infinity along the ray, and a box here is tested
+/// with that same function, so no tolerance is left to add. Each box of the hierarchy is the exact
+/// minimum and maximum of the boxes below it, so it holds the box of every triangle under it. For a
+/// finite origin and direction the test passes a box whenever it passes a box that box holds: per
+/// axis, a zero direction compares the origin with the box's sides; otherwise the slab is the sides
+/// less the origin, divided by the direction, each step rounded outward to the next float and taken
+/// as the whole line on an overflow, and every branch of those steps gives a larger interval for a
+/// larger one; the slabs are then intersected. So a box the test refuses holds no triangle it
+/// passes. Huge coordinates need no special case: an overflow gives the whole line, which refuses
+/// nothing. A triangle with a corner that is not finite, which that argument does not cover, is
+/// tested on every ray; a point that is not finite, or a mesh whose hierarchy could not be built,
+/// is answered by the plain scan.
+pub struct InsideTree<'a> {
+    mesh: &'a Mesh,
+    /// The hierarchy over the triangles with finite corners; `None`: the plain scan answers.
+    tree: Option<crate::Bvh>,
+    /// The triangles with a corner that is not finite, which the hierarchy leaves out.
+    loose: Vec<u32>,
+}
+
+impl<'a> InsideTree<'a> {
+    /// The index of `mesh`.
+    pub fn new(mesh: &'a Mesh) -> InsideTree<'a> {
+        let triangles = mesh.triangle_indices();
+        // The hierarchy numbers its items in `u32`.
+        if u32::try_from(triangles.len()).is_err() {
+            return InsideTree { mesh, tree: None, loose: Vec::new() };
+        }
+        let mut loose = Vec::new();
+        let boxes: Vec<Aabb3> = triangles
+            .iter()
+            .zip(0u32..)
+            .map(|(t, i)| match mesh.tri(t) {
+                Some(corners) if corners.iter().all(|p| p.is_finite()) => corners.into_iter().collect(),
+                Some(_) => {
+                    loose.push(i);
+                    Aabb3::EMPTY
+                }
+                // `ray_crossings` skips a triangle whose corners are not all in the mesh.
+                None => Aabb3::EMPTY,
+            })
+            .collect();
+        InsideTree { mesh, tree: crate::Bvh::try_new(&boxes).ok(), loose }
+    }
+
+    /// [`MeshGeom::contains`]: whether `p` is inside the mesh.
+    pub fn contains(&self, p: Vec3) -> bool {
+        let Some(tree) = self.tree.as_ref().filter(|_| p.is_finite()) else { return self.mesh.contains(p) };
+        RAY_DIRS.iter().filter(|d| self.crossings(tree, p, **d) % 2 == 1).count() >= 2
+    }
+
+    /// [`MeshGeom::ray_crossings`] from `o` along `dir`, both finite, through the hierarchy.
+    fn crossings(&self, tree: &crate::Bvh, o: Vec3, dir: Vec3) -> usize {
+        let triangles = self.mesh.triangle_indices();
+        let crosses = |i: u32| {
+            #[cfg(test)]
+            TREE_TRIANGLES.with(|n| n.set(n.get() + 1));
+            triangles.get(i as usize).and_then(|t| self.mesh.tri(t)).is_some_and(|[a, b, c]| ray_crosses(a, b, c, o, dir))
+        };
+        let mut count = self.loose.iter().filter(|&&i| crosses(i)).count();
+        tree.visit(|bounds| ray_may_meet(bounds, o, dir), |i| count += usize::from(crosses(i)));
+        count
+    }
+}
+
+/// Whether the ray from `o` along `dir` may meet `bounds`: the certified slab test [`ray_crosses`]
+/// starts with, on a box ([`InsideTree`] says why it passes every box holding one it passes).
+fn ray_may_meet(bounds: &Aabb3, o: Vec3, dir: Vec3) -> bool {
+    use cad_geom::interval::{Interval, ray_bounds};
+    #[cfg(test)]
+    TREE_BOXES.with(|n| n.set(n.get() + 1));
+    let side = |lo: f64, hi: f64| Interval { lo, hi };
+    let slabs = [side(bounds.min.x, bounds.max.x), side(bounds.min.y, bounds.max.y), side(bounds.min.z, bounds.max.z)];
+    ray_bounds(slabs, [o.x, o.y, o.z], [dir.x, dir.y, dir.z], Interval { lo: 0.0, hi: f64::INFINITY }).is_some()
+}
+
 /// Whether the ray from `o` along `dir` crosses the triangle `a b c` in front of `o`. Watertight:
 /// a ray through an edge two triangles share crosses exactly one of them. Each edge's side of the
 /// ray is the signed volume `dir · ((p - o) × (q - o))`, exactly antisymmetric in floating point
@@ -1122,3 +1212,7 @@ fn ray_meets_triangle_bounds(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> b
     let coordinates = |p: Vec3| [p.x, p.y, p.z];
     cad_geom::interval::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
 }
+
+#[cfg(test)]
+#[path = "inside_tree_tests.rs"]
+mod inside_tree_tests;
