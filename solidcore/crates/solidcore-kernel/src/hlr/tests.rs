@@ -5098,6 +5098,206 @@ fn holed_plate(n: usize, pitch: f64, r: f64, h: f64) -> Brep {
     b
 }
 
+/// A block on the XY plane with a blind hole of radius `r` from its top down to z = `floor`.
+fn blind_hole_block(size: [f64; 3], at: [f64; 2], r: f64, floor: f64) -> Brep {
+    let mut b = cuboid([0.; 3], size);
+    let shell = &mut b.shells[0];
+    let ([cx, cy], h) = (at, size[2]);
+    let v = shell.vertices.len() as u32;
+    shell.vertices.push([cx + r, cy, floor]);
+    shell.vertices.push([cx + r, cy, h]);
+    let e = shell.edges.len() as u32;
+    shell.edges.push(circle([cx, cy, floor], r, v));
+    shell.edges.push(circle([cx, cy, h], r, v + 1));
+    shell.edges.push(Edge {
+        vertices: [v, v + 1],
+        curve: Curve::Line {
+            start: [cx + r, cy, floor],
+            end: [cx + r, cy, h],
+        },
+    });
+    shell.faces[1].loops.push(vec![uses(e + 1, false)]);
+    // The floor faces up, out of the material.
+    shell.faces.push(Face {
+        loops: vec![vec![uses(e, true)]],
+        surface: Surface::Plane {
+            origin: [cx, cy, floor],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 1., 0.],
+        },
+        forward: true,
+    });
+    shell.faces.push(Face {
+        loops: vec![vec![
+            uses(e, true),
+            uses(e + 2, true),
+            uses(e + 1, false),
+            uses(e + 2, false),
+        ]],
+        surface: Surface::Cylinder {
+            frame: frame_at([cx, cy, floor]),
+            radius: r,
+            angle: [0., std::f64::consts::TAU],
+            height: [0., h - floor],
+        },
+        forward: false,
+    });
+    b
+}
+
+/// The distance between the two farthest ends of the drawn pieces of a straight line.
+fn drawn_reach(line: &Line) -> f64 {
+    let ends: Vec<_> = line
+        .pieces
+        .iter()
+        .filter(|p| !p.covered)
+        .flat_map(|p| p.geometry.iter())
+        .flat_map(|g| [g.point_at(0.), g.point_at(1.)])
+        .collect();
+    let mut reach = 0f64;
+    for a in &ends {
+        for b in &ends {
+            reach = reach.max(det::hypot(a.x - b.x, a.y - b.y));
+        }
+    }
+    reach
+}
+
+#[test]
+fn the_flat_bottom_of_a_blind_hole_is_hidden_in_the_front_and_side_views() {
+    let up = Vec3::new(0., 0., 1.);
+    for (size, at, floor) in [
+        ([40., 30., 20.], [20., 15.], 8.),
+        ([40., 30., 20.], [13.7, 11.3], 5.1),
+        ([15.5, 15.5, 20.], [7.75, 7.75], 10.),
+    ] {
+        let def = prepare(&blind_hole_block(size, at, 7.5, floor), &Options::default()).unwrap();
+        for (d, offset) in [
+            (Vec3::new(0., 1., 0.), [0.; 3]),
+            (Vec3::new(0., 1., 0.), [12345.6, -9876.5, 3456.7]),
+            (Vec3::new(0., -1., 0.), [0.; 3]),
+            (Vec3::new(1., 0., 0.), [0.; 3]),
+            (Vec3::new(-1., 0., 0.), [0.; 3]),
+            (Vec3::new(0.6, 0.8, 0.), [0.; 3]),
+            (Vec3::new(0.6, 0.8, 0.), [-7654.3, 8765.4, 23456.7]),
+            (Vec3::new(-0.28, 0.96, 0.), [0.; 3]),
+        ] {
+            let view = View::new(d, up).unwrap();
+            let drawing = hidden_lines(
+                std::slice::from_ref(&def),
+                &[identity(0, offset)],
+                &view,
+                &Options::default(),
+                &never,
+            )
+            .unwrap();
+            let bottom = edge_line(&drawing, 0, 12);
+            assert!(
+                bottom
+                    .pieces
+                    .iter()
+                    .all(|p| p.visibility == Visibility::Hidden),
+                "{size:?} {at:?} seen along {d:?}: {:?}",
+                bottom.pieces
+            );
+            let drawn: f64 = bottom
+                .pieces
+                .iter()
+                .filter(|p| !p.covered)
+                .flat_map(|p| p.geometry.iter())
+                .map(|g| (g.point_at(0.).x - g.point_at(1.).x).abs())
+                .sum();
+            assert!(
+                (drawn - 15.).abs() < 1e-6,
+                "{size:?} {at:?} seen along {d:?}: {drawn} mm drawn of a 15 mm floor"
+            );
+            let reach = drawn_reach(bottom);
+            assert!(
+                (reach - 15.).abs() < 1e-6,
+                "{size:?} {at:?} seen along {d:?}: the floor reaches over {reach} mm, not 15"
+            );
+        }
+    }
+}
+
+/// Turned in the view's plane and far from another block, the floor still folds onto one line: its
+/// directions come from the rotation alone, which the translation cannot round.
+#[test]
+fn a_far_turned_blind_holes_flat_bottom_is_drawn_once() {
+    let block = blind_hole_block([40., 30., 20.], [20., 15.], 7.5, 8.);
+    let def = prepare(&block, &Options::default()).unwrap();
+    // A turn (0.6, 0.8) about Z, then one (0.8, 0.6) about Y, which the view looks along.
+    let far = |sign: f64| Placement {
+        body: 0,
+        rotation: [
+            Vec3::new(0.48, 0.8, -0.36),
+            Vec3::new(-0.64, 0.6, 0.48),
+            Vec3::new(0.6, 0., 0.8),
+        ],
+        translation: Vec3::new(234567.8, 5., -345678.9) * sign,
+    };
+    let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let drawing = hidden_lines(
+        std::slice::from_ref(&def),
+        &[far(1.), far(-1.)],
+        &view,
+        &Options::default(),
+        &never,
+    )
+    .unwrap();
+    let bottom = edge_line(&drawing, 0, 12);
+    let drawn: f64 = bottom
+        .pieces
+        .iter()
+        .filter(|p| !p.covered)
+        .flat_map(|p| p.geometry.iter())
+        .map(|g| {
+            let (a, b) = (g.point_at(0.), g.point_at(1.));
+            det::hypot(a.x - b.x, a.y - b.y)
+        })
+        .sum();
+    assert!(
+        (drawn - 15.).abs() < 1e-6,
+        "{drawn} mm drawn of a 15 mm floor: {:?}",
+        bottom.pieces
+    );
+    let reach = drawn_reach(bottom);
+    assert!(
+        (reach - 15.).abs() < 1e-6,
+        "the floor reaches over {reach} mm, not 15"
+    );
+}
+
+/// Tilted 1e-9 off edge-on the floor is no longer exactly a folded line: it may be drawn twice,
+/// but none of its length may go missing.
+#[test]
+fn a_blind_holes_flat_bottom_seen_a_hair_off_edge_on_loses_no_length() {
+    let block = blind_hole_block([40., 30., 20.], [20., 15.], 7.5, 8.);
+    let def = prepare(&block, &Options::default()).unwrap();
+    for tilt in [1e-9, -1e-9] {
+        let view = View::new(Vec3::new(0., 1., tilt), Vec3::new(0., 0., 1.)).unwrap();
+        let drawing = hidden_lines(
+            std::slice::from_ref(&def),
+            &[identity(0, [0.; 3])],
+            &view,
+            &Options::default(),
+            &never,
+        )
+        .unwrap();
+        let drawn: f64 = edge_line(&drawing, 0, 12)
+            .pieces
+            .iter()
+            .filter(|p| !p.covered)
+            .flat_map(|p| p.geometry.iter())
+            .map(|g| (g.point_at(0.).x - g.point_at(1.).x).abs())
+            .sum();
+        assert!(
+            drawn > 15. - 1e-6,
+            "tilt {tilt}: {drawn} mm drawn of a 15 mm floor"
+        );
+    }
+}
+
 #[test]
 fn trim_samples_and_scene_extents_beyond_their_limits_are_refused() {
     for trim_samples in [0, MAX_TRIM_SAMPLES + 1] {
@@ -6398,6 +6598,32 @@ fn serial_and_parallel_work_draw_the_same_bits() {
 }
 
 #[test]
+fn silhouettes_serial_and_parallel_draw_the_same_bits() {
+    let view = View::new(Vec3::new(-1., -0.8, -0.6), Vec3::new(0., 0., 1.)).unwrap();
+    let placed = turned_about_z(0, 0.3, [0.; 3]);
+    let def = prepare(&torus(5., 1.5), &Options::default()).unwrap();
+    let run = |threads: usize| {
+        let sils = silhouettes_on(
+            &def,
+            &placed,
+            &view,
+            &Options {
+                threads,
+                ..Options::default()
+            },
+            &Threads,
+        )
+        .unwrap();
+        format!("{sils:?}")
+    };
+    let serial = run(1);
+    assert_ne!(serial, "[]");
+    for threads in [2, 4, 8, 0] {
+        assert_eq!(run(threads), serial, "{threads} threads differ from one");
+    }
+}
+
+#[test]
 fn placements_sharing_a_body_and_turn_draw_as_unshared_ones() {
     // The second placement shares the first one's silhouettes; with its own copy of the body
     // it traces them again. The drawings are the same.
@@ -6735,12 +6961,17 @@ fn long_items_poll_cancellation_inside_them() {
     )
     .unwrap();
     let ctx = context(&[], &[], &view, &o, &never).unwrap();
-    assert_eq!(body_silhouettes(&two, view.d, &o, &ctx).unwrap().len(), 2);
+    assert_eq!(
+        body_silhouettes(&two, view.d, &o, &ctx, false)
+            .unwrap()
+            .len(),
+        2
+    );
     let polls = AtomicUsize::new(0);
     let second = || polls.fetch_add(1, Ordering::Relaxed) >= 1;
     let ctx = context(&[], &[], &view, &o, &second).unwrap();
     assert!(matches!(
-        body_silhouettes(&two, view.d, &o, &ctx),
+        body_silhouettes(&two, view.d, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One surface in two faces: it asks again before each face its curves are trimmed to, and
@@ -6753,7 +6984,9 @@ fn long_items_poll_cancellation_inside_them() {
     };
     let ctx = context(&[], &[], &view, &o, &counting).unwrap();
     assert_eq!(
-        body_silhouettes(&halves, view.d, &o, &ctx).unwrap().len(),
+        body_silhouettes(&halves, view.d, &o, &ctx, false)
+            .unwrap()
+            .len(),
         1
     );
     assert!(polls.load(Ordering::Relaxed) >= 3, "{polls:?} polls");
@@ -6761,7 +6994,7 @@ fn long_items_poll_cancellation_inside_them() {
     let once = || polls.fetch_add(1, Ordering::Relaxed) == 1;
     let ctx = context(&[], &[], &view, &o, &once).unwrap();
     assert!(matches!(
-        body_silhouettes(&halves, view.d, &o, &ctx),
+        body_silhouettes(&halves, view.d, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // Many faces: forming the sets asks too, before any surface is traced.
@@ -6775,7 +7008,7 @@ fn long_items_poll_cancellation_inside_them() {
     let boxes = prepare(&Brep { shells }, &o).unwrap();
     let ctx = context(&[], &[], &view, &o, &|| true).unwrap();
     assert!(matches!(
-        body_silhouettes(&boxes, view.d, &o, &ctx),
+        body_silhouettes(&boxes, view.d, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One chord across the boxes of many left-out faces: it asks every 1024 boxes.

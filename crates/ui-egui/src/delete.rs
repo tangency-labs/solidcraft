@@ -86,7 +86,7 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::dialogs_frame::remove_picked(app) {
         return;
     }
-    if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) {
+    if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
         return;
     }
     let mut params = selection_params(app);
@@ -101,7 +101,7 @@ pub fn delete_selection(app: &mut SolveApp) {
 
 /// Whether Delete has nothing to act on: nothing selected, and no joint open in Edit Joint.
 pub fn nothing_to_delete(app: &SolveApp) -> bool {
-    is_empty(&selection_params(app)) && edited_joint(app).is_none()
+    is_empty(&selection_params(app)) && edited_joint(app).is_none() && app.viewport.notes.selected.is_none()
 }
 
 /// The joint the open Edit Joint dialog edits.

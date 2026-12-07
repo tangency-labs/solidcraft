@@ -64,7 +64,8 @@ section then shows two jobs in each key's row, under **Press** and **Held**; a k
 is **As a short press** does its short job when held, and one that holds Shift, Ctrl or Alt has no
 held job, since the modifier stays held for as long as the key is down. On the devices we have
 measured (SpaceMouse Pro and SpaceMouse Enterprise) each row is named by the key printed on it
-(**T**, its held job **T, held**), and every key is listed from the start, also one without a job;
+(**T**, its held job **T, held**), and every key is listed from the start, also one without a job,
+in the order the keys are printed in groups (views, V1–V3, 1–12, keyboard keys, the lock key);
 others show **Button N** once it is pressed. The SpaceMouse Enterprise starts with
 the jobs printed on its keys, and T, R and F held give the bottom, left and back views. Its keys
 1–12 start with SolidCraft's commands: Create Sketch, Line, Rectangle, Circle, Dimension and
@@ -82,6 +83,9 @@ with the command's icon where it has one, while SolidCraft's window has the focu
 Buttons section shows there straight away. When the window loses the focus, smed shows its own page
 again. The display only shows the jobs: the keys run them as before. While the keys do nothing
 (Preferences, a dialog, a menu or a text field is open), its header reads "Buttons · paused".
+A key with a held job of its own shows that job's icon small in its tile's corner (a dot when the
+job has none), and a command its key would not run now, such as a sketch tool with no sketch open,
+is greyed out; nothing is greyed while the keys are paused.
 
 Older SpaceNavigators use Logitech's vendor id `046d`, so add a rule with their product id (see
 `lsusb`) instead of matching every Logitech device. A homemade device needs a rule with its own

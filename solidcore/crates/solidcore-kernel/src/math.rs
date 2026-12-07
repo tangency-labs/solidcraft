@@ -1007,6 +1007,206 @@ pub fn parallelogram_point(corner: Point3, u: Vec3, v: Vec3, s: f64, t: f64) -> 
     corner + u * s + v * t
 }
 
+/// Not upstream: the most turns [`nearest_in_plane`] takes to slide a surface's point back onto
+/// the plane: one settles a flat face; the rest are for curved ones.
+pub const NEAREST_IN_PLANE_TURNS: usize = 8;
+
+/// Not upstream: the most turns [`nearest_in_plane`] takes each surface's point nearest the
+/// other's before it calls their distance unsettled: two settle two flat faces whose sections
+/// are parallel; the rest are for points that close in slowly and steadily (a pipe over a plate
+/// closes in by R / (R + gap) a turn, a 5° vee by cos² 5° = 0.992: about 2000 turns to 1e-6).
+pub const NEAREST_IN_PLANE_GAP_TURNS: u32 = 4096;
+
+/// Not upstream: what [`nearest_in_plane`] finds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NearestInPlane {
+    /// Each surface's point, within `tol` of the plane, and their distance. The points have
+    /// stopped moving, or move so much less each turn that what they still have to go, at the
+    /// slower of the last two turns' rates, is no more than `tol`.
+    Found {
+        /// Surface 0's point, then surface 1's.
+        points: [Point3; 2],
+        /// Their distance.
+        gap: f64,
+    },
+    /// A surface with no nearest point, or no normal where one is needed.
+    NoAnswer,
+    /// A surface whose point does not come within `tol` of the plane: the surface does not reach
+    /// the plane there (it lies parallel to the plane off it, or is trimmed short of it).
+    OffPlane,
+    /// The points not settled, and not closing in fast enough to settle within
+    /// [`NEAREST_IN_PLANE_GAP_TURNS`] turns: the nearest distance is not established (the
+    /// surfaces' sections may meet farther off). A distance that only shrinks slowly is not
+    /// taken for settled: two sections at a shallow angle shrink it slowly.
+    Unsettled,
+    /// An input it cannot take: `origin` or `along` not finite, `along` zero, `tol` not finite
+    /// and positive.
+    Invalid,
+}
+
+/// Not upstream: the nearest points of two surfaces held to a plane, and their distance. The
+/// plane runs through `origin` square to `along`, any length but zero (it is made a unit
+/// direction first). Surface `k` (0 or 1) is read through `nearest(k, p)`, its point nearest `p`,
+/// and `normal(k, p)`, its unit normal at its point `p`; either answers `None` where it has none.
+///
+/// A surface's point nearest `p` in the plane is its nearest point, slid along the surface (to
+/// first order: `along` laid in the surface's tangent plane) back onto the plane until it lies
+/// within `tol` of it; on a flat face that is the nearest point of the face's line in the plane.
+/// A point that does not come within `tol` of the plane (a surface parallel to the plane, or
+/// trimmed short of it) is [`NearestInPlane::OffPlane`], never projected onto the plane, which
+/// could take it off its surface. From `origin`, each surface's point is taken so, then by turns
+/// surface 1's point nearest surface 0's and 0's nearest 1's, until the points stop moving (to
+/// within rounding of their coordinates), or move less each turn by a rate at which what they still have to go is no more than `tol`
+/// (`moved * rate / (1 - rate)`, `rate` the slower of the last two turns' rates; the first
+/// turn's move, from anywhere, gives none). A small change of their distance is not enough: at
+/// a shallow angle the sections close slowly and far.
+///
+/// That bound holds where each turn shrinks the points' move by a rate that does not grow as they
+/// close in: two lines (a constant rate, cos² of their angle), a circle and a line or two
+/// circles (a rate falling to R / (R + gap)): the sections of planes, of spheres, and of
+/// cylinders cut square to their axis. A section whose curvature changes along it (an ellipse
+/// from a cylinder cut aslant, a spline, a blend, a corner) can speed up and then slow down
+/// again; there the two rates are a check, not a proof. Points that stop closing in, or close in too slowly
+/// to settle within twice the turns left of [`NEAREST_IN_PLANE_GAP_TURNS`], are
+/// [`NearestInPlane::Unsettled`] at once; not settled when the turns run out is too, never the
+/// last distance.
+///
+/// # Errors
+/// The first error `nearest` or `normal` gives. Inputs it cannot take (a direction or point that
+/// is not finite or a zero direction, a NaN or non-positive `tol`) are
+/// [`NearestInPlane::Invalid`], read before any call.
+pub fn nearest_in_plane<E>(
+    origin: Point3,
+    along: Vec3,
+    tol: f64,
+    mut nearest: impl FnMut(usize, Point3) -> Result<Option<Point3>, E>,
+    mut normal: impl FnMut(usize, Point3) -> Result<Option<Vec3>, E>,
+) -> Result<NearestInPlane, E> {
+    let finite = origin
+        .to_array()
+        .into_iter()
+        .chain(along.to_array())
+        .all(f64::is_finite);
+    if !finite || !tol.is_finite() || tol <= 0.0 {
+        return Ok(NearestInPlane::Invalid);
+    }
+    // a unit direction: as it is when it is one already, else made one; a direction too short or
+    // too long for its squared length is divided by its largest component first (divided, not
+    // multiplied by its reciprocal, which overflows for a subnormal component)
+    let unit = |v: Vec3| {
+        v.unitize()
+            .ok()
+            .filter(|u| (u.length_squared() - 1.0).abs() <= 1e-9)
+    };
+    let big = along
+        .to_array()
+        .into_iter()
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let scaled = || {
+        if big > 0.0 {
+            unit(Vec3::new(along.x / big, along.y / big, along.z / big))
+        } else {
+            None
+        }
+    };
+    let Some(along) = unit(along).or_else(scaled) else {
+        return Ok(NearestInPlane::Invalid);
+    };
+    // a surface's point in the plane, or why there is none
+    let mut in_plane = |k: usize, p: Point3| -> Result<Result<Point3, NearestInPlane>, E> {
+        let Some(mut foot) = nearest(k, p)? else {
+            return Ok(Err(NearestInPlane::NoAnswer));
+        };
+        for turn in 0..=NEAREST_IN_PLANE_TURNS {
+            let off = foot.distance_along(origin, along);
+            if off.abs() <= tol {
+                return Ok(Ok(foot));
+            }
+            if turn == NEAREST_IN_PLANE_TURNS {
+                break;
+            }
+            let Some(n) = normal(k, foot)? else {
+                return Ok(Err(NearestInPlane::NoAnswer));
+            };
+            let laid = along - n * along.dot(n);
+            let rate = along.dot(laid);
+            if rate <= tol {
+                // the surface lies parallel to the plane here: sliding along it does not reach it
+                return Ok(Err(NearestInPlane::OffPlane));
+            }
+            let Some(next) = nearest(k, foot - laid * (off / rate))? else {
+                return Ok(Err(NearestInPlane::NoAnswer));
+            };
+            foot = next;
+        }
+        Ok(Err(NearestInPlane::OffPlane))
+    };
+    let mut a = match in_plane(0, origin)? {
+        Ok(a) => a,
+        Err(why) => return Ok(why),
+    };
+    let mut b = match in_plane(1, origin)? {
+        Ok(b) => b,
+        Err(why) => return Ok(why),
+    };
+    // how far the points moved the turn before, and the turn before that; none yet
+    let mut moves_before: [Option<f64>; 2] = [None, None];
+    for turn in 0..NEAREST_IN_PLANE_GAP_TURNS {
+        let b_next = match in_plane(1, a)? {
+            Ok(b) => b,
+            Err(why) => return Ok(why),
+        };
+        let a_next = match in_plane(0, b_next)? {
+            Ok(a) => a,
+            Err(why) => return Ok(why),
+        };
+        let moved = a.distance(a_next).max(b.distance(b_next));
+        (a, b) = (a_next, b_next);
+        // A small change of the distance bounds nothing: at a shallow angle the sections close
+        // slowly and far. The points' moves do: shrinking by `rate` a turn, they have at most
+        // `moved * rate / (1 - rate)` still to go. Unmoved, they are each other's nearest (a
+        // point on a face's edge too, where the line between them need not be square to it).
+        let found = NearestInPlane::Found {
+            points: [a, b],
+            gap: a.distance(b),
+        };
+        // a move within rounding of the points' coordinates is none: on parts turned off the
+        // axes the points shake by that much at their nearest, now further, now nearer
+        let size = a
+            .to_array()
+            .into_iter()
+            .chain(b.to_array())
+            .fold(1.0_f64, |m, v| m.max(v.abs()));
+        if moved <= 64.0 * f64::EPSILON * size {
+            return Ok(found);
+        }
+        if let [Some(before), earlier] = moves_before {
+            let rate = moved / before;
+            // Settled by the slower of the last two rates, never by one alone: a jump onto a
+            // corner of a section followed by a slow drift along it reads as a fast rate once.
+            let slower = earlier.map(|earlier| rate.max(before / earlier));
+            if slower.is_some_and(|r| r < 1.0 && moved * r <= tol * (1.0 - r)) {
+                return Ok(found);
+            }
+            // Points that stop closing in, or close in too slowly to settle in twice the turns
+            // left, are refused now: at a shallow angle far off, the rate is all but 1. A slow
+            // but steady rate (a pipe over a plate, R / (R + gap); a narrow vee, cos² of its
+            // angle) runs on.
+            let left = f64::from(NEAREST_IN_PLANE_GAP_TURNS - turn);
+            let needed = || det::ln(tol * (1.0 - rate) / (moved * rate)) / det::ln(rate);
+            if rate >= 1.0 || needed() > 2.0 * left {
+                return Ok(NearestInPlane::Unsettled);
+            }
+        }
+        // the first turn's move starts from each surface's point nearest `origin`, anywhere:
+        // no rate is read from it
+        if turn > 0 {
+            moves_before = [Some(moved), moves_before[0]];
+        }
+    }
+    Ok(NearestInPlane::Unsettled)
+}
+
 /// Why [`box_extent_along`], [`axis_along_own_axes`] and [`plane_offset_square_to`] refuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AxisRefusal {
@@ -1667,6 +1867,220 @@ mod tests {
         assert!(
             Transform::translation_between(Vec3::ZERO, Vec3::new(f64::INFINITY, 0.0, 0.0)).is_err()
         );
+    }
+
+    #[test]
+    fn nearest_points_held_to_a_plane_stay_in_it_where_a_face_slopes() {
+        // surface 0: the plane z = 0; surface 1: the plane z = 8 + x / 4, sloping along X; held
+        // to the plane x = 0, their nearest points are (0, 0, 0) and (0, 0, 8), not the
+        // unconstrained pair that drifts to negative x
+        let m = Vec3::new(-0.25, 0.0, 1.0) * (1.0 / 1.0625_f64.sqrt());
+        let on_one = Point3::new(0.0, 0.0, 8.0);
+        let nearest = |k: usize, p: Point3| -> Result<Option<Point3>, ()> {
+            Ok(Some(match k {
+                0 => Point3::new(p.x, p.y, 0.0),
+                _ => p - m * p.distance_along(on_one, m),
+            }))
+        };
+        let normal = |k: usize, _: Point3| -> Result<Option<Vec3>, ()> {
+            Ok(Some(if k == 0 { Vec3::Z } else { m }))
+        };
+        let origin = Point3::new(0.0, 0.0, 4.0);
+        // `along` of any length but zero is the same plane: 1e-12 X, 1e12 X and the smallest
+        // subnormal X are X
+        let subnormal = Vec3::new(f64::from_bits(1), 0.0, 0.0);
+        for along in [Vec3::X, Vec3::X * 1e-12, Vec3::X * 1e12, subnormal] {
+            let Ok(NearestInPlane::Found {
+                points: [a, b],
+                gap,
+            }) = nearest_in_plane(origin, along, 1e-9, nearest, normal)
+            else {
+                panic!("{along:?}: no points found");
+            };
+            assert!((a - Point3::ZERO).length() < 1e-9, "{along:?}: {a:?}");
+            assert!((b - on_one).length() < 1e-9, "{along:?}: {b:?}");
+            assert!((gap - 8.0).abs() < 1e-9, "{along:?}: {gap}");
+        }
+        // a surface with no normal where one is needed gives no answer
+        let none = |_: usize, _: Point3| -> Result<Option<Vec3>, ()> { Ok(None) };
+        assert_eq!(
+            nearest_in_plane(origin, Vec3::X, 1e-9, nearest, none),
+            Ok(NearestInPlane::NoAnswer)
+        );
+    }
+
+    #[test]
+    fn nearest_points_held_to_a_plane_close_in_on_slow_steady_joints() {
+        let flat = |z: f64| move |p: Point3| Point3::new(p.x, p.y, z);
+        // an R10 pipe along X under the plane z = 10.5, from y = 1: closing in by 10 / 10.5 a
+        // turn, its points settle at the top of the pipe, 0.5 under the plane
+        let pipe = |k: usize, p: Point3| -> Result<Option<Point3>, ()> {
+            let r = Vec3::new(0.0, p.y, p.z).length();
+            Ok(match k {
+                0 if r > 0.0 => Some(Point3::new(p.x, 10.0 * p.y / r, 10.0 * p.z / r)),
+                0 => None,
+                _ => Some(flat(10.5)(p)),
+            })
+        };
+        let radial = |k: usize, p: Point3| -> Result<Option<Vec3>, ()> {
+            Ok(Some(if k == 0 {
+                Vec3::new(0.0, p.y / 10.0, p.z / 10.0)
+            } else {
+                Vec3::new(0.0, 0.0, -1.0)
+            }))
+        };
+        let origin = Point3::new(0.0, 1.0, 10.25);
+        let Ok(NearestInPlane::Found {
+            points: [a, b],
+            gap,
+        }) = nearest_in_plane(origin, Vec3::X, 1e-6, pipe, radial)
+        else {
+            panic!("the pipe's gap is not found");
+        };
+        assert!((gap - 0.5).abs() < 1e-6, "{gap}");
+        assert!((a - Point3::new(0.0, 0.0, 10.0)).length() < 1e-5, "{a:?}");
+        assert!((b - Point3::new(0.0, 0.0, 10.5)).length() < 1e-5, "{b:?}");
+        // a 10° vee (z = 0 and z = y tan 10°), from 0.5 off its root: closing in by cos² 10° a
+        // turn, its points settle at the root
+        // sin 10°, cos 10°
+        let m = Vec3::new(0.0, -0.173_648_177_666_930_3, 0.984_807_753_012_208);
+        let vee = |k: usize, p: Point3| -> Result<Option<Point3>, ()> {
+            Ok(Some(if k == 0 {
+                flat(0.0)(p)
+            } else {
+                p - m * p.dot(m)
+            }))
+        };
+        let up = |k: usize, _: Point3| -> Result<Option<Vec3>, ()> {
+            Ok(Some(if k == 0 { Vec3::Z } else { m }))
+        };
+        let Ok(NearestInPlane::Found {
+            points: [a, b],
+            gap,
+        }) = nearest_in_plane(Point3::new(0.0, 0.5, 0.0), Vec3::X, 1e-6, vee, up)
+        else {
+            panic!("the vee's root is not found");
+        };
+        assert!(gap < 1e-5, "{gap}");
+        assert!(a.length() < 1e-5 && b.length() < 1e-5, "{a:?} {b:?}");
+        // z = 0 and z = 1 + y / 4, from the origin: closing in by 16 / 17 a turn, they settle
+        // where they meet, (0, -4, 0)
+        let m = Vec3::new(0.0, -0.25, 1.0) * (1.0 / 1.0625_f64.sqrt());
+        let on_one = Point3::new(0.0, 0.0, 1.0);
+        let meeting = |k: usize, p: Point3| -> Result<Option<Point3>, ()> {
+            Ok(Some(match k {
+                0 => flat(0.0)(p),
+                _ => p - m * p.distance_along(on_one, m),
+            }))
+        };
+        let up = |k: usize, _: Point3| -> Result<Option<Vec3>, ()> {
+            Ok(Some(if k == 0 { Vec3::Z } else { m }))
+        };
+        let Ok(NearestInPlane::Found {
+            points: [a, _],
+            gap,
+        }) = nearest_in_plane(Point3::ZERO, Vec3::X, 1e-9, meeting, up)
+        else {
+            panic!("where the planes meet is not found");
+        };
+        assert!(gap < 1e-8, "{gap}");
+        assert!((a - Point3::new(0.0, -4.0, 0.0)).length() < 1e-8, "{a:?}");
+    }
+
+    #[test]
+    fn nearest_points_held_to_a_plane_refuse_what_they_cannot_establish() {
+        // surfaces parallel to the plane x = 0 and off it (x = 1, x = 2): neither reaches it
+        let parallel = |k: usize, p: Point3| -> Result<Option<Point3>, ()> {
+            let x = if k == 0 { 1.0 } else { 2.0 };
+            Ok(Some(Point3::new(x, p.y, p.z)))
+        };
+        let across = |k: usize, _: Point3| -> Result<Option<Vec3>, ()> {
+            Ok(Some(Vec3::new(if k == 0 { 1.0 } else { -1.0 }, 0.0, 0.0)))
+        };
+        assert_eq!(
+            nearest_in_plane(Point3::ZERO, Vec3::X, 1e-9, parallel, across),
+            Ok(NearestInPlane::OffPlane)
+        );
+        let on_one = Point3::new(0.0, 0.0, 1.0);
+        // z = 0 and z = 1 + y / 100000 meet at (0, -100000, 0); each turn shrinks the distance by
+        // about 1e-10 only, less than `tol`, yet the sections close to nothing far off: no
+        // distance is reported rather than about 1
+        let s = Vec3::new(0.0, -1e-5, 1.0);
+        let m = s * (1.0 / s.length());
+        let shallow = |k: usize, p: Point3| -> Result<Option<Point3>, ()> {
+            Ok(Some(match k {
+                0 => Point3::new(p.x, p.y, 0.0),
+                _ => p - m * p.distance_along(on_one, m),
+            }))
+        };
+        let up = |k: usize, _: Point3| -> Result<Option<Vec3>, ()> {
+            Ok(Some(if k == 0 { Vec3::Z } else { m }))
+        };
+        assert_eq!(
+            nearest_in_plane(Point3::ZERO, Vec3::X, 1e-9, shallow, up),
+            Ok(NearestInPlane::Unsettled)
+        );
+        // CodeRabbit's corner on #27176: z = 0 and z = f(y), a section steep for y > 0 and shallow
+        // for y < 0, rounded over 1e-9 at (0, 0.001); they meet near y = -1. From (0, 0.011,
+        // 100) the points jump onto the corner, then drift along the shallow side by about 1e-6
+        // a turn: read from those two turns alone, the rate (about 0.1) settled a gap of 0.001
+        let f = |y: f64| 0.001 + 0.001 * y + 4.9995 * (y + det::sqrt(y * y + 1e-18));
+        let df = |y: f64| 0.001 + 4.9995 * (1.0 + y / det::sqrt(y * y + 1e-18));
+        let cornered = |k: usize, p: Point3| -> Result<Option<Point3>, ()> {
+            if k == 0 {
+                return Ok(Some(Point3::new(p.x, p.y, 0.0)));
+            }
+            // f is convex: below it, the distance's slope along y rises through one zero
+            let (mut lo, mut hi) = (-10.0, 10.0);
+            for _ in 0..200 {
+                let y = 0.5 * (lo + hi);
+                if (y - p.y) + (f(y) - p.z) * df(y) > 0.0 {
+                    hi = y;
+                } else {
+                    lo = y;
+                }
+            }
+            let y = 0.5 * (lo + hi);
+            Ok(Some(Point3::new(p.x, y, f(y))))
+        };
+        let across = |k: usize, p: Point3| -> Result<Option<Vec3>, ()> {
+            Ok(Some(if k == 0 {
+                Vec3::Z
+            } else {
+                Vec3::new(0.0, -df(p.y), 1.0) * (1.0 / det::sqrt(1.0 + df(p.y) * df(p.y)))
+            }))
+        };
+        let got = nearest_in_plane(
+            Point3::new(0.0, 0.011, 100.0),
+            Vec3::X,
+            1e-6,
+            cornered,
+            across,
+        );
+        assert!(
+            !matches!(got, Ok(NearestInPlane::Found { gap, .. }) if gap > 1e-4),
+            "{got:?}"
+        );
+        // a zero or not finite direction, a point that is not finite, and a tolerance that is not
+        // finite and positive are refused before any surface is read
+        let unread = |_: usize, _: Point3| -> Result<Option<Point3>, ()> { Err(()) };
+        let no_normal = |_: usize, _: Point3| -> Result<Option<Vec3>, ()> { Err(()) };
+        for (origin, along, tol) in [
+            (Point3::ZERO, Vec3::ZERO, 1e-9),
+            (Point3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0), 1e-9),
+            (Point3::ZERO, Vec3::new(f64::INFINITY, 0.0, 0.0), 1e-9),
+            (Point3::new(0.0, f64::NAN, 0.0), Vec3::X, 1e-9),
+            (Point3::ZERO, Vec3::X, f64::INFINITY),
+            (Point3::ZERO, Vec3::X, f64::NAN),
+            (Point3::ZERO, Vec3::X, 0.0),
+            (Point3::ZERO, Vec3::X, -1e-9),
+        ] {
+            assert_eq!(
+                nearest_in_plane(origin, along, tol, unread, no_normal),
+                Ok(NearestInPlane::Invalid),
+                "{origin:?} {along:?} {tol}"
+            );
+        }
     }
 
     #[test]
