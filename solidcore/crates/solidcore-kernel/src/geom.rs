@@ -12,6 +12,7 @@ pub mod assert_array;
 pub mod attribute;
 pub mod axial_section;
 pub mod axis2_placement;
+pub mod certificates;
 pub mod certified;
 pub mod check_memo;
 pub mod content;
@@ -56,7 +57,8 @@ pub mod polyline;
 pub mod polynomial;
 pub mod pseudo_box;
 pub mod regularized_fit;
-pub mod rim_coincidence;
+/// Outward-rounded gap bounds between rational rims: `cad-nurbs`, shared with the applications.
+pub use cad_nurbs::rim_coincidence;
 pub mod segment_band;
 pub mod solution_array;
 pub mod spline_interpolation;

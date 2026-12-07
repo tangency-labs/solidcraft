@@ -176,6 +176,16 @@ fn parse(o: &OptionSpec, v: &Value) -> Option<Choice> {
     }
 }
 
+/// Hover text for a row: what the option does. Text fields already hover their hint.
+fn option_hover_help(param: &str) -> Option<&'static str> {
+    Some(match param {
+        "names" => tr!("import_options.names_help"),
+        "split_to_files" => tr!("import_options.split_to_files_help"),
+        "structure" => tr!("import_options.structure_help"),
+        _ => return None,
+    })
+}
+
 /// The command parameter for a row's value.
 fn to_json(o: &OptionSpec, v: &Choice) -> Option<Value> {
     match (&o.kind, v) {
@@ -198,11 +208,16 @@ pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
             continue;
         };
         let handle = format!("import_options:{}", field.param);
-        let response = match (&spec.kind, &mut field.value) {
+        let help = option_hover_help(field.param);
+        let mut response = match (&spec.kind, &mut field.value) {
             (OptionKind::Bool { .. }, Choice::Bool(on)) => ui_kit::checkbox(ui, solidcraft_ui_text::tr_label(spec.label), on),
             (OptionKind::Choice { choices, .. }, Choice::Choice(index)) => {
                 let labels: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
-                ui_kit::choice_row(ui, spec.label, &handle, index, &labels)
+                let mut add = |ui: &mut egui::Ui| ui_kit::choice_row(ui, spec.label, &handle, index, &labels);
+                match help {
+                    Some(help) => ui_kit::with_row_label_tooltip(ui, help, add),
+                    None => add(ui),
+                }
             }
             (OptionKind::Text { hint, .. }, Choice::Text(text)) => {
                 ui_kit::row(ui, spec.label, |ui| ui_kit::text_field_reserving(ui, text, hint, 0.0).1)
@@ -215,6 +230,10 @@ pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
             (OptionKind::Color { .. }, Choice::Color(rgb)) => ui_kit::row(ui, spec.label, |ui| ui_kit::color_field(ui, rgb)),
             _ => continue,
         };
+        if let Some(help) = help {
+            use ui_kit::BackingTooltipExt as _;
+            response = response.backing_on_hover_text(help);
+        }
         crate::scenario::publish_handle(&handle, response.rect.center());
     }
 }
@@ -371,7 +390,7 @@ mod tests {
         let none = Map::new();
         let step = Values::for_path("part.STEP", &[], &none).expect("STEP imports");
         let params: Vec<&str> = step.fields.iter().map(|f| f.param).collect();
-        assert_eq!(params, ["names", "split_to_files", "split_folder"], "the up axis stays with the stand-up offer");
+        assert_eq!(params, ["names", "split_to_files", "split_folder", "structure"], "the up axis stays with the stand-up offer");
         assert!(step.params().is_empty(), "untouched, the import is as before");
 
         let mut solids = Map::new();
@@ -394,6 +413,7 @@ mod tests {
             let v = Values::for_path(path, &[], &none).expect("imports");
             assert!(v.fields.iter().all(|f| f.param != "up"), "{path}: its up axis is the stand-up offer's");
             assert!(v.fields.iter().all(|f| f.param != "split_to_files"), "{path}: split is STEP only");
+            assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
         let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color"], &none).unwrap();
         assert_eq!(board.fields.iter().map(|f| f.param).collect::<Vec<_>>(), ["thickness", "representation"], "`skip` leaves options out");
@@ -420,6 +440,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Hover help on STEP split rows is in the catalogs, so the tooltip is translated.
+    #[test]
+    fn step_import_options_have_translated_hover_help() {
+        crate::i18n::install();
+        let mut english = std::collections::HashSet::new();
+        solidcraft_ui_text::each_english_message(|_, text| {
+            english.insert(text.to_string());
+        });
+        for param in ["names", "split_to_files", "structure"] {
+            let help = super::option_hover_help(param);
+            assert!(help.is_some_and(|h| english.contains(h)), "{param} hover help missing from catalogs: {help:?}");
+        }
+        assert!(super::option_hover_help("split_folder").is_none(), "the folder row already hovers its hint");
     }
 
     #[test]

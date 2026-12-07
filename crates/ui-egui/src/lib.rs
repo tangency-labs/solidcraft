@@ -25,6 +25,9 @@ pub mod agent_cursor;
 pub mod agent_label;
 pub mod ai_connect;
 pub use solidcraft_ui_kit::app_bar;
+#[cfg(feature = "bench-support")]
+#[doc(hidden)]
+pub mod bench_support;
 pub use solidcraft_ui_kit::blur;
 pub mod bom_panel;
 mod boundary_curves;
@@ -48,6 +51,7 @@ mod colour_vision_tests;
 pub mod command_help;
 pub mod command_sketch;
 pub mod context_menu;
+mod context_menu_browser;
 mod context_menu_view;
 pub mod control;
 mod control_click;
@@ -196,7 +200,10 @@ mod menu_tests;
 pub(crate) mod mesh_lod;
 pub mod mesh_units;
 pub mod messages;
+pub(crate) mod model_annotations;
+pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
+pub(crate) mod model_weld_symbols;
 pub(crate) mod motion;
 pub mod occurrence_drag;
 #[cfg(test)]
@@ -290,6 +297,8 @@ mod file_load_ui_tests;
 #[cfg(test)]
 mod fillet_spline_handle_tests;
 pub(crate) mod import_report;
+mod module_host;
+mod modules;
 pub mod mouse_gesture;
 use solidcraft_ui_kit::nav_bar;
 pub(crate) mod navigation;
@@ -366,6 +375,7 @@ pub(crate) mod refused_part;
 mod render_ui;
 pub mod render_workspace;
 pub mod resume_ui;
+mod review_pins;
 #[cfg(test)]
 mod revolve_edit_tests;
 #[cfg(test)]
@@ -478,6 +488,7 @@ pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
+use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
@@ -511,6 +522,7 @@ pub mod weld_symbol_paint;
 pub mod wheel_hint;
 pub use solidcraft_ui_kit::window_chrome;
 mod wireframe_silhouettes;
+pub(crate) mod worker;
 pub mod workshop;
 pub mod workspace;
 
@@ -552,6 +564,10 @@ pub struct UiState {
     /// while the row holds text that is no degree (#12323). Not saved.
     #[serde(skip)]
     pub spline_degree_last: u8,
+    /// The Continuity row of the sketch palette while Blend Curve runs: the level, 1 (Tangent,
+    /// G1, the command's default) to 4, kept for the next blend curve. Not saved.
+    #[serde(skip)]
+    pub blend_curve_continuity: usize,
     /// Last contextual body/sketch, only used to select on entry.
     #[serde(skip)]
     pub ribbon_context: Option<String>,
@@ -621,6 +637,7 @@ impl Default for UiState {
             ribbon_open: false,
             spline_degree: "3".into(),
             spline_degree_last: 3,
+            blend_curve_continuity: 1,
             show_browser: true,
             show_timeline: true,
             show_grid: true,
@@ -868,6 +885,8 @@ pub struct GraphicsRecovery {
 }
 
 pub struct SolveApp {
+    ui_runtime: ui_intent::Runtime<SolveApp>,
+    module_presentation: module_host::DesktopState,
     /// Common panel foundation, internal opt-in; stays on the app across document tabs.
     pub(crate) panel_runtime: Option<panel_runtime::AppPanelRuntime>,
     /// Current immutable geometry while production content borrows the app.
@@ -1004,6 +1023,8 @@ pub struct SolveApp {
     pub messages: messages::Messages,
     /// An editable local issue draft and optional captured app frame.
     pub issue_report: issue_report::ReportState,
+    /// Review pins over the view (`view.review`); window state, never saved in the design.
+    pub(crate) review: review_pins::State,
     /// Problem reports on the ticket server: sign-in, sending, the offline queue.
     pub tickets: tickets::Tickets,
     /// The Crash Reports window.
@@ -1035,7 +1056,7 @@ pub struct SolveApp {
     pub edit_in_place: edit_in_place::EditInPlace,
     pub(crate) pending_feature_edit: Option<feature_edit::PendingFeatureEdit>,
     /// The feature being reopened from a click and where, until its dialog opens (UI state only).
-    edit_anchor_hint: Option<(u64, solidcore_record::Vec3)>,
+    edit_anchor_hint: Option<(u64, cad_values::Vec3)>,
     /// The open feature window's check of what its material does (#6901).
     pub op_check: op_auto::OpCheck,
     /// A command recomputing the history (the marker moved, undo) computing off the window
@@ -1411,6 +1432,8 @@ impl SolveApp {
         let tree = browser::TreeState::for_session(session.uid);
         let mut app = SolveApp {
             panel_runtime: None,
+            ui_runtime: modules::runtime(),
+            module_presentation: Default::default(),
             panel_content_frame: None,
             panel_layout_preferences: panel_runtime::PanelLayoutPreferences::default(),
             viewport_status: Default::default(),
@@ -1487,6 +1510,7 @@ impl SolveApp {
             help: help::HelpState::default(),
             messages: messages::Messages::default(),
             issue_report: issue_report::ReportState::default(),
+            review: review_pins::State::default(),
             tickets: tickets::Tickets::new(),
             crashes: crash_ui::CrashUi::default(),
             updater: update::Updater::default(),
@@ -2010,10 +2034,10 @@ impl SolveApp {
             .and_then(Value::as_array)
             .map(|a| {
                 // A path listed twice (saved by an older version, or written by two pages) is
-                // shown once (#23033).
+                // shown once (#23033), also when it is spelt two ways (#27583).
                 let mut recent: Vec<String> = Vec::new();
                 for p in a.iter().filter_map(Value::as_str) {
-                    if recent.len() < home::MAX_RECENT && !recent.iter().any(|r| r == p) {
+                    if recent.len() < home::MAX_RECENT && !recent.iter().any(|r| solidcraft_engine::io::vfs::same_path_text(r, p)) {
                         recent.push(p.to_string());
                     }
                 }
@@ -2180,10 +2204,13 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
-        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() {
+        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
+            if id == "edit.undo" && forms_prototype::undo_insert_point(self) {
+                return self.session.execute("form.prototype.inspect", &params).map_err(|e| e.to_string());
+            }
             let prototype_command = match id {
                 "edit.undo" => Some("form.prototype.undo"),
                 "edit.redo" => Some("form.prototype.redo"),
@@ -2565,6 +2592,7 @@ impl SolveApp {
                         browser::close_shared_panel(self, "browser");
                     }
                 }
+                "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
                 "view.next_tab" | "view.previous_tab" => documents::cycle(self, id == "view.next_tab"),
                 "view.toolbar_reset_all" => toolbar_custom::reset_all(self),
                 "view.ribbon_tabs_only" => {
@@ -2794,6 +2822,16 @@ impl SolveApp {
     /// What follows a command's run, whether it ran here or on a worker (a save): its echo,
     /// the status line when it failed, what opening and saving update, and the toolbar tab.
     pub(crate) fn finish_command(&mut self, id: &str, r: &Result<Value, String>) {
+        self.finish_command_inner(id, r, true);
+    }
+
+    /// Host-save variant of [`finish_command`]: `save_job::finish_host` already reported the
+    /// exact saved snapshot to `edit_in_place`, so do not overwrite it with the live document.
+    pub(crate) fn finish_host_command(&mut self, id: &str, r: &Result<Value, String>) {
+        self.finish_command_inner(id, r, false);
+    }
+
+    fn finish_command_inner(&mut self, id: &str, r: &Result<Value, String>, notify_live_save: bool) {
         let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
         issue_report::ticket::record_step(self, id, r);
         match r {
@@ -2884,6 +2922,9 @@ impl SolveApp {
                 {
                     self.home.add_recent(&p);
                     if matches!(id, "file.save" | "file.save_as") {
+                        if id == "file.save" && notify_live_save {
+                            edit_in_place::on_file_saved(self, &p, &self.session.doc.clone());
+                        }
                         home::remember_session(&mut self.home, &self.session);
                         // Say where it went, as an export does (#8693), who signed it, and when
                         // an earlier signature is in the file but does not cover this save.
@@ -2903,6 +2944,7 @@ impl SolveApp {
                             None => tr!(self, "ui.design_saved", path = shown),
                         };
                         self.set_localized_status(saved, false);
+                        self.say_link_open_warning(v);
                     }
                 }
             }
@@ -3242,10 +3284,19 @@ impl SolveApp {
             self.repeat_last();
             return;
         }
-        // Modify ▸ Delete deletes what is selected, as the Delete key does (#9079); with nothing
-        // selected it says what to pick instead of running with no features.
+        // Modify ▸ Delete deletes what is selected, as the Delete key does (#9079). With nothing
+        // selected it opens Delete in its Bodies mode, beside Faces (#22513), or with no body to
+        // pick says what to pick instead of running with no features.
         if id == "timeline.delete" {
             if delete::nothing_to_delete(self) && self.tree.picked_timeline_groups.is_empty() {
+                if self.session.active_sketch.is_none()
+                    && self.dialog.is_none()
+                    && self.tool.is_none()
+                    && !crate::open_meshing::session_world(&self.session).bodies.is_empty()
+                {
+                    self.start("solid.remove");
+                    return;
+                }
                 self.set_status(tr!(self, "ui.delete_select_first"), false);
             } else if !timeline_left::delete_selected_folders(self) {
                 delete::delete_selection(self);
@@ -3346,6 +3397,17 @@ impl SolveApp {
             }
             return;
         }
+        // In Annotate mode, Dimension (its Annotate button, its key) dimensions on an annotation
+        // plane (RFC 0025): one Dimension command, as the shared controls have it.
+        if id == model_gdt::DIMENSION && model_gdt::dimensions_on_a_plane(self) {
+            // An open editor puts its timeline back first, then the mode begins.
+            if self.editing_state.is_some() || self.applying.is_some() {
+                dialogs::cancel(self);
+            }
+            model_gdt::enter_mode_for(self, id);
+            model_gdt::start_dimension(self);
+            return;
+        }
         // A drawing tool on the SKETCH tab kept shown outside a sketch (#7904) starts Create
         // Sketch, on the selected plane or planar face or else on the plane picked next, and then
         // the tool, as the tool's shortcut does outside a sketch (`keymap::press`).
@@ -3422,6 +3484,7 @@ impl SolveApp {
                 | "view.browser"
                 | "view.timeline"
                 | "view.parts_library"
+                | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
                 | "tab.view.open"
@@ -3801,6 +3864,9 @@ impl SolveApp {
         if interactive && (self.editing_state.is_some() || self.applying.is_some()) {
             dialogs::cancel(self);
         }
+        // The Annotate tab's tools enter Annotate mode first, as a sketch tool opens its sketch;
+        // after an open editor is cancelled, so it puts its timeline back first.
+        model_gdt::enter_mode_for(self, id);
         let starts_edit = solidcraft_engine::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
@@ -3808,6 +3874,15 @@ impl SolveApp {
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
                     *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.clone() };
+                }
+            }
+        }
+        // A curve selected in the open sketch names no sketch. Once the sketch is finished, another
+        // sketch's curve can have the same id, so a construction command gets it with its sketch.
+        if let Some(sketch) = previous_sketch.filter(|_| id.starts_with("construct.")) {
+            for sel in &mut self.session.selection {
+                if let solidcraft_engine::Sel::SketchCurve { sketch: owner @ None, .. } = sel {
+                    *owner = Some(sketch);
                 }
             }
         }
@@ -3915,6 +3990,10 @@ impl SolveApp {
             if t.kind == tools::Kind::Brush3d {
                 let Some(sketch) = self.session.active_sketch else { return };
                 self.ink_sketches.insert(self.session.uid, sketch);
+                // Started from the Annotate tab, it stays there: its panel has Done.
+                if self.ui.tab == "SKETCH" && self.ui.sketch_return_tab.as_deref() == Some("ANNOTATE") {
+                    self.ui.tab = "ANNOTATE".into();
+                }
             }
             t.classic = self.preferences.construction_line_classic;
             t.arc_modes = self.preferences.sketch_arc_tangent_snap;
@@ -3996,6 +4075,7 @@ impl SolveApp {
             if self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchModify(_))) {
                 dialogs::cancel(self);
             }
+            sketch_tools::clear_snap();
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
             self.set_tool_hint(tools::hint(id));
@@ -4152,7 +4232,7 @@ impl SolveApp {
 
     /// [`Self::edit_feature`] opened from a click at `at` on what the feature made: the dialog's
     /// arrow sits by that point (a fillet's or chamfer's edge nearest it).
-    pub(crate) fn edit_feature_at(&mut self, id: u64, at: Option<solidcore_record::Vec3>) {
+    pub(crate) fn edit_feature_at(&mut self, id: u64, at: Option<cad_values::Vec3>) {
         use solidcraft_engine::doc::FeatureKind;
         // A non-finite point (over the control channel) keeps the first edge.
         self.edit_anchor_hint = at.filter(|p| p.is_finite()).map(|p| (id, p));
@@ -4745,7 +4825,8 @@ impl SolveApp {
         }
     }
 
-    /// Say why an opened design kept its saved linked bodies.
+    /// Say why an opened design kept its saved linked bodies, or that the link check for an
+    /// opened or newly saved design stopped at its limit.
     pub(crate) fn say_link_open_warning(&mut self, result: &Value) {
         if let Some(warning) = result.get("link_warning").and_then(Value::as_str) {
             let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
@@ -5060,7 +5141,7 @@ impl SolveApp {
     pub fn fitted(&self, mut cam: Camera) -> Camera {
         let b = viewport::view_bounds(self);
         if b.is_empty() {
-            cam.target = solidcore_record::Vec3::ZERO;
+            cam.target = cad_values::Vec3::ZERO;
             cam.distance = 150.0;
         } else {
             cam = self.fitted_bounds(cam, &b);
@@ -5107,7 +5188,7 @@ impl SolveApp {
         let radius = (bounds.diagonal() * 0.5).max(0.5);
         // A cube around the sphere, seen square-on from any axis, projects to the sphere's own
         // square, so the layout fit of that cube is the sphere's.
-        let offset = solidcore_record::Vec3::new(radius, radius, radius);
+        let offset = cad_values::Vec3::new(radius, radius, radius);
         let sphere = solidcraft_engine::geom::Aabb3 { min: centre - offset, max: centre + offset };
         let mut probe = cam;
         probe.set_view(StandardView::Front);
@@ -5603,6 +5684,7 @@ impl SolveApp {
     /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
     /// for navigation and tools. The web app calls this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        select_other::area_chip_input(self, raw);
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
@@ -5636,6 +5718,7 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        select_other::area_chip_input(self, raw);
         pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
         self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
@@ -5647,6 +5730,7 @@ impl SolveApp {
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
     /// down): Pencil mode first keeps a finger in the view from clicking there.
     pub fn raw_input_hook_with_taps(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, taps: pencil::PlatformTaps) {
+        select_other::area_chip_input(self, raw);
         pencil::filter(self, ctx, raw, &taps);
         pencil::pen_hold_menu(self, ctx, raw);
         self.raw_input_hook_with_pen(raw, taps.pen_release);
@@ -5654,6 +5738,7 @@ impl SolveApp {
 
     /// Process a frame with a platform-identified pen-tip release in egui coordinates.
     pub fn raw_input_hook_with_pen(&mut self, raw: &mut egui::RawInput, pen_release: Option<egui::Pos2>) {
+        select_other::area_chip_input(self, raw);
         self.pen_release = pen_release;
         let later = self.control_click.remap(&mut raw.events);
         self.synthetic_input(raw);
@@ -6404,9 +6489,10 @@ impl SolveApp {
 
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
         self.refuse_out_of_scope_shots();
-        let report = issue_report::pending(self);
+        let report = issue_report::pending(self) || review_pins::pending(self);
         let shots = self.shots.collect(ctx, now_ms(), report, control::save_screenshot);
         for (token, image) in shots {
+            review_pins::receive(self, token, image.clone());
             issue_report::receive(self, token, image);
         }
     }

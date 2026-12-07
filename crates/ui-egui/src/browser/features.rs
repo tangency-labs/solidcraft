@@ -556,8 +556,13 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
     let icon = crate::timeline::folder_kind_icon(app, folder.id).unwrap_or("feature_group");
     let key = format!("{}{}", crate::timeline_folders::KEY, folder.id);
     // Closed, it carries the worst mark of its features, as in the vertical History (#8592).
-    let (status, tip) =
-        if open { (None, None) } else { crate::timeline::worst_status(app, &crate::timeline_left::folder_features(app, &[folder.id])) };
+    let (status, tip) = if open {
+        (None, None)
+    } else {
+        let features = crate::timeline::worst_status(app, &crate::timeline_left::folder_features(app, &[folder.id]));
+        let joints = crate::dialogs_assembly::worst_joint_status(app, &crate::timeline_folders::joints_within(&app.session.doc, folder.id));
+        crate::dialogs_assembly::worse_status(features, joints)
+    };
     let r = node_row(
         rows,
         Spec { key: &key, ..Default::default() },
@@ -1446,7 +1451,7 @@ mod tests {
         let state = h.app.session.world_state().unwrap();
         let faces = solidcraft_engine::doc::naming::face_names(state.body("Plate").unwrap());
         let index = faces.iter().position(|name| name.starts_with(&format!("F{base}:"))).unwrap();
-        h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index, point: solidcore_record::Vec3::ZERO }];
+        h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index, point: cad_values::Vec3::ZERO }];
         h.frames(2);
         let passes = h.ctx.cumulative_pass_nr();
         FROM_VIEW_WORKED_OUT.with(|n| n.set(0));
@@ -1465,7 +1470,7 @@ mod tests {
         let model_body = state.body(body).unwrap();
         let names = solidcraft_engine::doc::naming::face_names(model_body);
         let index = names.iter().position(|name| name.starts_with(&format!("F{feature}:"))).unwrap();
-        app.session.selection = vec![Sel::Face { body: body.into(), index, point: solidcore_record::Vec3::ZERO }];
+        app.session.selection = vec![Sel::Face { body: body.into(), index, point: cad_values::Vec3::ZERO }];
         let item = crate::context_menu::items(app, &Target::Viewport).into_iter().find(|item| item.id == "ui.findTimeline").unwrap();
         assert!(item.enabled);
         crate::context_menu::run_item(app, &item, pos2(0.0, 0.0));
@@ -1608,7 +1613,7 @@ mod tests {
     fn browser_find_from_a_body_or_its_face_reveals_the_body() {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
-        for pick in [Sel::Body { name: "Plate".into() }, Sel::Face { body: "Plate".into(), index: 0, point: solidcore_record::Vec3::ZERO }] {
+        for pick in [Sel::Body { name: "Plate".into() }, Sel::Face { body: "Plate".into(), index: 0, point: cad_values::Vec3::ZERO }] {
             h.app.tree.reveal = None;
             h.app.session.selection = vec![pick.clone()];
             let item = crate::context_menu::items(&h.app, &Target::Viewport).into_iter().find(|item| item.id == "ui.findBrowser").unwrap();
@@ -1626,7 +1631,7 @@ mod tests {
     }
 
     fn face(body: &str) -> Sel {
-        Sel::Face { body: body.into(), index: 0, point: solidcore_record::Vec3::ZERO }
+        Sel::Face { body: body.into(), index: 0, point: cad_values::Vec3::ZERO }
     }
 
     fn browser_section_collapsed(app: &SolveApp) -> bool {
@@ -1936,7 +1941,7 @@ mod tests {
         let state = h.app.session.world_state().unwrap();
         let owner = state.body(&name).unwrap().feature;
         assert_ne!(owner, base);
-        h.app.session.selection = vec![Sel::Face { body: name, index: 0, point: solidcore_record::Vec3::ZERO }];
+        h.app.session.selection = vec![Sel::Face { body: name, index: 0, point: cad_values::Vec3::ZERO }];
         for id in ["ui.findTimeline", "ui.editFeature"] {
             let item = crate::context_menu::items(&h.app, &Target::Viewport).into_iter().find(|item| item.id == id).unwrap();
             assert!(!item.enabled || item.params.as_ref().unwrap()["feature"] == json!(owner), "{id}: {item:?}");

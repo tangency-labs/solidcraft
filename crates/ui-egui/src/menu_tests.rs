@@ -1,9 +1,9 @@
 //! Context menu tests: what the menus offer for each target, and that their items act.
 
 use crate::test_support::sample_app;
+use cad_values::Vec3;
 use egui::pos2;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::geom::prelude::*;
 
@@ -108,6 +108,24 @@ fn empty_space_offers_view_items_and_greys_out_undo() {
     // Hide Origin toggles.
     context_menu::run_item(&mut app, &find(&items, "Hide Origin"), pos2(0.0, 0.0));
     assert!(!app.origin_shown());
+}
+
+/// Measure sits at the top level of the empty-space menu too (#27137), as it does on a face or
+/// an edge: it opens Measure, which asks for what to measure, one right-click away.
+#[test]
+fn the_empty_space_menu_offers_measure() {
+    let mut app = sample_app();
+    let items = context_menu::items(&app, &Target::Viewport);
+    let measure = find(&items, "Measure");
+    assert_eq!(measure.id, "inspect.measure");
+    assert!(measure.enabled, "Measure is offered on empty space");
+    // Beside the modelling entries it joins: after Fillet, before Undo.
+    let at = |label: &str| items.iter().position(|i| i.label == label).unwrap_or_else(|| panic!("no `{label}`"));
+    assert!(at("Fillet") < at("Measure") && at("Measure") < at("Undo"), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    // A plane under the cursor gets this same menu (#3032), so it offers Measure too.
+    app.menu.plane = Some("XY".into());
+    let on_plane = context_menu::items(&app, &Target::Viewport);
+    assert!(on_plane.iter().any(|i| i.id == "inspect.measure"), "a plane under the cursor offers Measure too");
 }
 
 #[test]
@@ -1086,18 +1104,26 @@ fn delete_key_handles_every_kind_and_asks_about_dependents() {
 
 /// #9079: Modify ▸ Delete with nothing selected says what to pick, not the command's parameter
 /// error, and changes nothing; with something selected it deletes it, as the Delete key does.
+/// With a body to pick it opens Delete in its Bodies mode instead, Faces beside it (#22513).
 #[test]
 fn modify_delete_with_nothing_selected_asks_for_a_pick() {
     let mut app = SolveApp::new(Session::default(), Services::default());
-    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
     app.run("construct.plane.offset", json!({"base": "XY", "offset": 10})).unwrap();
-    let n = app.session.doc.features.len();
     app.run("select.clear", json!({})).unwrap();
+    let n = app.session.doc.features.len();
     app.start("timeline.delete");
+    assert!(app.dialog.is_none(), "no body to pick");
     let (message, _, error) = app.status.clone().expect("a hint");
     assert!(!error && message == app.tr_by_id("ui.delete_select_first"), "{message:?} error: {error}");
     assert!(!message.contains('`'), "no parameter names: {message}");
     assert_eq!(app.session.doc.features.len(), n, "nothing deleted");
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+    app.run("select.clear", json!({})).unwrap();
+    let n = app.session.doc.features.len();
+    app.start("timeline.delete");
+    assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Remove)), "Delete opens in its Bodies mode");
+    assert_eq!(app.session.doc.features.len(), n, "nothing deleted");
+    app.dialog = None;
     app.run("select.set", json!({"items": [{"type": "plane", "name": "Plane1"}]})).unwrap();
     app.start("timeline.delete");
     assert!(app.session.doc.find_feature("Plane1").is_none(), "the selection goes");
@@ -1392,7 +1418,7 @@ fn menu_delete_items_use_the_same_path() {
     let plate = restored.body(&b).unwrap();
     assert_eq!(plate.component, 0);
     assert!((solidcraft_engine::kernel::measure(&plate.body).unwrap().volume - original_volume).abs() < 1e-6);
-    assert!(plate.mesh().contains(solidcore_record::Vec3::new(40.0, 35.0, 12.0)));
+    assert!(plate.mesh().contains(cad_values::Vec3::new(40.0, 35.0, 12.0)));
     let mut reopened = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
     reopened.refresh();
     let reopened_state = reopened.world_state().unwrap();
@@ -1753,7 +1779,7 @@ fn v_on_selected_origin_plane_axis_or_point_toggles_visibility() {
 
     // Toggle origin point O
     h.step(&json!({"click": {"handle": "row:O"}})).unwrap();
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Vertex { body: String::new(), point: solidcore_record::Vec3::ZERO }]);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }]);
     h.step(&json!({"key": "V"})).unwrap();
     assert!(h.app.session.visibility.hidden_origin.iter().any(|h| h == "O"), "V hides origin point O");
     h.step(&json!({"key": "V"})).unwrap();
@@ -1790,7 +1816,7 @@ fn origin_point_in_browser_picks_into_snap_points_input() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(
         d.inputs[1].items,
-        vec![solidcraft_engine::Sel::Vertex { body: String::new(), point: solidcore_record::Vec3::ZERO }],
+        vec![solidcraft_engine::Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }],
         "Through point input (SNAP_POINTS) takes the origin point O"
     );
 }
@@ -2225,7 +2251,7 @@ fn construction_plane_row_opens_its_menu() {
 /// starts the sketch on that plane.
 #[test]
 fn right_click_on_a_plane_offers_a_sketch_on_it() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let normal = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().sketches.first().map(|s| s.plane.normal()).unwrap_or_default();
     for (plane, axis) in [("XY", Vec3::Z), ("XZ", Vec3::Y), ("YZ", Vec3::X)] {
         let mut h = crate::scenario::Harness::new();
@@ -2327,7 +2353,7 @@ fn empty_space_leads_with_create_sketch() {
 /// Create Sketch from a right-click on empty space sketches on the next plane clicked (#3032).
 #[test]
 fn create_sketch_from_empty_space_sketches_on_the_plane_clicked_next() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
     h.settle();
@@ -2419,7 +2445,7 @@ fn typing_a_new_body_name_and_enter_renames_it() {
 
 #[test]
 fn contribution_picked_faces_open_their_own_feature_after_later_modifiers() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     for expected in [1, 2, 3] {
         let mut app = SolveApp::new(Session::default(), Services::default());
@@ -2464,7 +2490,7 @@ fn contribution_picked_faces_open_their_own_feature_after_later_modifiers() {
 fn contribution_unresolvable_face_does_not_edit_the_body_creator() {
     let mut app = SolveApp::new(Session::default(), Services::default());
     app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
-    app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Plate".into(), index: usize::MAX, point: solidcore_record::Vec3::ZERO }];
+    app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Plate".into(), index: usize::MAX, point: cad_values::Vec3::ZERO }];
     let items = context_menu::items(&app, &Target::Viewport);
     assert!(!items.iter().any(|i| i.label == "Edit Feature" || i.label == "Find in Timeline"));
     assert!(find(&items, "Find in Browser").enabled, "the body is still known");
@@ -3705,6 +3731,28 @@ fn drawn_control_polygon_uses_the_palette_checkbox() {
         h.step(&json!({"click":{"handle":"sketch_palette:toggle:show_control_polygons"}})).unwrap();
         h.settle();
         check(&h, shown);
+    }
+}
+
+/// Opening More in the sketch palette leaves the Line Type buttons as wide as they were: the
+/// long label of the "When opening an existing sketch" row no longer widens the label column
+/// the Line Type row shares (#27973).
+#[test]
+fn opening_more_keeps_the_line_type_buttons_their_width() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.settle();
+    h.frames(3);
+    let buttons = || ["normal", "infinite"].map(|key| crate::scenario::rect_of(key).unwrap());
+    let closed = buttons();
+    h.step(&json!({"click":{"handle":"sketch_palette:options_fold"}})).unwrap();
+    h.settle();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("sketch_palette:open_view").is_some(), "More is open");
+    let open = buttons();
+    for (closed, open) in closed.iter().zip(open) {
+        assert!((closed.left() - open.left()).abs() < 0.5 && (closed.width() - open.width()).abs() < 0.5, "{closed:?} became {open:?}");
     }
 }
 

@@ -287,6 +287,17 @@ impl std::ops::DerefMut for BodyGuard<'_> {
 }
 
 impl BodyGuard<'_> {
+    /// A copy of the proof and template the body holds beside its B-rep, for an operation that
+    /// works on a copy of the B-rep (the same content, so the same proof stands for it, as
+    /// [`Body::copy_counted`]'s copy keeps it): [`Expect::of_held`] then reads it instead of
+    /// proving the copy again.
+    pub(crate) fn proof(&self) -> Proof {
+        Proof {
+            outward: self.0.outward.clone(),
+            primitive: self.0.primitive,
+        }
+    }
+
     /// The B-rep for a ray fire, with the slot of its kept search structure ([`RayCache`]): the
     /// proof and the template dropped, as any mutable access drops them, the kept structure
     /// kept (#24499).
@@ -1005,6 +1016,36 @@ impl Expect {
     /// # Errors
     /// The kernel's, from the solid test.
     pub(crate) fn of(k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
+        Self::of_unless_held(k, input, None)
+    }
+
+    /// [`Expect::of`], read from `proof` instead where it holds under `k`'s settings (a proof
+    /// the input's body holds beside the B-rep `input` copies: [`BodyGuard::proof`]); a
+    /// template or no proof proves as [`Expect::of`] does. Only a held proof stands for a new
+    /// one: the solid test's result is the same, and nothing is proved again (check-once). A
+    /// solid input still gets its missing trims, as [`Expect::of`] gives them, so the B-rep an
+    /// edit then works on is the one it would be.
+    ///
+    /// # Errors
+    /// As [`Expect::of`].
+    pub(crate) fn of_unless_held(
+        k: &mut Kernel,
+        input: &mut Brep,
+        proof: Option<&Proof>,
+    ) -> solidcore::Result<Expect> {
+        if proof
+            .and_then(|p| p.outward.as_ref())
+            .is_some_and(|o| o.holds(k))
+        {
+            let solid = is_manifold_solid(input)?;
+            if solid {
+                give_missing_trims(k, input)?;
+            }
+            return Ok(Expect {
+                solid,
+                touching: false,
+            });
+        }
         // (the trims only for a body the solid test will check: past its topology test)
         let solid = is_manifold_solid(input)? && {
             give_missing_trims(k, input)?;
@@ -1356,6 +1397,26 @@ pub fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
     let [x, y, z] = size;
     run("create_box", |k| primitives::create_box(k, o, x, y, z))
         .map(|b| Body::primitive(b, Template::Block { origin: o, size }))
+}
+
+/// The wedge of the box `size` = (dx, dy, dz) from `origin`: its face at y = dy spans x in
+/// `top_x` and z in `top_z` (`[low, high]` each, measured from `origin`); a span past the box
+/// flares that face outward, and a collapsed span makes it an edge.
+///
+/// # Errors
+/// [`Error::Refused`] for a size not above zero, a span not ordered, or both spans collapsed (an
+/// apex, which is a pyramid); [`Error::Argument`] for an origin that is not finite.
+pub fn make_wedge(
+    origin: [f64; 3],
+    size: [f64; 3],
+    top_x: [f64; 2],
+    top_z: [f64; 2],
+) -> Result<Body> {
+    let o = point(origin)?;
+    run("create_wedge", |k| {
+        primitives::create_wedge(k, o, size, top_x, top_z)
+    })
+    .map(Body::new)
 }
 
 /// A cylinder about +Z from its base centre, radius and height positive (`SmApiCreateCylinder`).

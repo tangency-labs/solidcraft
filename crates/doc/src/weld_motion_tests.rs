@@ -10,7 +10,7 @@
 
 use std::f64::consts::TAU;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp, Contour, FillOptions, affine, box_solid, transform};
 
@@ -289,6 +289,8 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
             face: FilletFace::Convex { height: 1.0 },
             other_side: false,
             spans: Vec::new(),
+            row: None,
+            start: None,
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
@@ -314,6 +316,8 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
             face: FilletFace::Flat,
             other_side: false,
             spans: Vec::new(),
+            row: None,
+            start: None,
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
@@ -341,6 +345,8 @@ fn a_fillet_weld_follows_its_part() {
             face: FilletFace::Convex { height: 1.0 },
             other_side: false,
             spans: Vec::new(),
+            row: None,
+            start: None,
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
