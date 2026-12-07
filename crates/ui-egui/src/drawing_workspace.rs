@@ -2369,7 +2369,8 @@ mod tests {
     }
 
     /// A sheet added from the Add Sheet window documents what the sheet it follows does, so its
-    /// title block shows the same design (#19009); after a sheet that documents nothing, nothing.
+    /// title block shows the same design (#19009); after a sheet that documents nothing or a linked
+    /// design, nothing.
     #[test]
     fn an_added_sheet_documents_what_the_sheet_it_follows_does() {
         let mut h = Harness::new();
@@ -2393,6 +2394,23 @@ mod tests {
         h.app.run("drawing.sheet.set", serde_json::json!({"sheet": "Sheet 2", "documents": null})).unwrap();
         let (_, added, count) = add(&mut h);
         assert_eq!((added, count), (None, 3), "after a sheet that documents nothing");
+        // A sheet a file made may document a linked design, whose file can't be read yet: the sheet
+        // added after it documents nothing, as a new drawing of that design does, and is still added.
+        let dir = std::env::temp_dir().join(format!("solidcraft-add-sheet-linked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        h.app.run("file.save", serde_json::json!({"path": path("plate.solidcraft")})).unwrap();
+        h.app.run("file.save", serde_json::json!({"path": path("case.solidcraft")})).unwrap();
+        h.app.run("drawing.close", serde_json::json!({})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({"source": path("plate.solidcraft")})).unwrap();
+        let mut linked = (**h.app.session.drawing("test").unwrap()).clone();
+        let source = linked.sources[0].id;
+        std::sync::Arc::make_mut(&mut linked.sheets[0]).documents = Some(solidcraft_engine::doc::drawing::SheetComponent { source, component: 0 });
+        h.app.session.doc_mut().put_drawing(std::sync::Arc::new(linked));
+        let (first, added, count) = add(&mut h);
+        assert!(first.is_some(), "the sheet a file made documents the linked design");
+        assert_eq!((added, count), (None, 2), "after a sheet that documents a linked design");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The preview beside a view, on a diagonal, looks the way the pictorial view a click there
