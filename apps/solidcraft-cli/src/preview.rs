@@ -54,13 +54,10 @@ fn is_key_list(tail: &str) -> bool {
 pub fn parse_body(spec: &str) -> Result<BodyLook, String> {
     // The name is everything before the last colon that keys follow. A spec with no keys after
     // any colon is split at the first one, which is how it has always been read and reported.
-    let at = spec
-        .match_indices(':')
-        .rev()
-        .find(|&(at, _)| is_key_list(&spec[at + 1..]))
-        .map(|(at, _)| at)
-        .or_else(|| spec.find(':'))
-        .ok_or_else(|| format!("--body `{spec}` must be NAME:key=value (`Target:opacity=0.3`, `Tool:color=#cc3333`, keys separated by commas)"))?;
+    let at =
+        spec.match_indices(':').rev().find(|&(at, _)| is_key_list(&spec[at + 1..])).map(|(at, _)| at).or_else(|| spec.find(':')).ok_or_else(
+            || format!("--body `{spec}` must be NAME:key=value (`Target:opacity=0.3`, `Tool:color=#cc3333`, keys separated by commas)"),
+        )?;
     let (name, rest) = (&spec[..at], &spec[at + 1..]);
     let name = name.trim();
     if name.is_empty() {
@@ -344,7 +341,10 @@ mod tests {
         assert_eq!(look("Bracket:2:opacity=0.35"), BodyLook { name: "Bracket:2".into(), opacity: Some(0.35), color: None });
         // The name without a colon keeps reading as it always did.
         assert_eq!(look("Plain:opacity=0.35"), BodyLook { name: "Plain".into(), opacity: Some(0.35), color: None });
-        assert_eq!(look("Bracket:2:color=#CC3333,opacity=0"), BodyLook { name: "Bracket:2".into(), opacity: Some(0.0), color: Some("#cc3333".into()) });
+        assert_eq!(
+            look("Bracket:2:color=#CC3333,opacity=0"),
+            BodyLook { name: "Bracket:2".into(), opacity: Some(0.0), color: Some("#cc3333".into()) }
+        );
         // A name that ends in something shaped like a key is a name when keys follow it.
         assert_eq!(look("A:opacity=0.5:color=#cc3333"), BodyLook { name: "A:opacity=0.5".into(), opacity: None, color: Some("#cc3333".into()) });
 
