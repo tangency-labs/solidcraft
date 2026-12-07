@@ -1276,7 +1276,8 @@ fn bevel_pair(app: &mut SolveApp) -> crate::dialogs_gears_links::GearItem {
 
 /// The tab row: the dialog opens on Gears with its type list and New gear; each tab clicked shows
 /// its own groups and none of the others'; the choice stays while the dialog is open. Without a
-/// differential there is no Differential tab, and a tab that goes away falls back to Gears.
+/// differential there is no Differential tab, and a tab that goes away falls back to Gears. The
+/// design is empty, so the test leaves the dimensions form for the sketch workflow first.
 #[test]
 fn tabs_switch_and_show_their_own_groups() {
     use crate::scenario::handle_at;
@@ -1285,6 +1286,8 @@ fn tabs_switch_and_show_their_own_groups() {
     let mut h = crate::scenario::Harness::new();
     h.app.start("gear.create");
     h.frames(3);
+    // An empty design opens on the form for gears from dimensions; the tabs belong to the sketch workflow.
+    tap(&mut h, "dialog:button::Use sketch geometry");
     assert_eq!(drawn(&h).tab, Tab::Gears);
     for t in [Tab::Gears, Tab::Teeth, Tab::Shafts, Tab::Motion, Tab::Housing, Tab::Results] {
         assert!(handle_at(crate::dialogs_gears_view::tab_handle(t)).is_some(), "{t:?} is in the tab row");
