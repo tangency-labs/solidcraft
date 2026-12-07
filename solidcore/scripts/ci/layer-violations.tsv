@@ -56,7 +56,6 @@ crates/solidcore-kernel/src/geom/form_curves.rs	eval::pcurve	1
 crates/solidcore-kernel/src/geom/form_curves.rs	eval::plan	1
 crates/solidcore-kernel/src/geom/form_curves.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_curves/sampling.rs	eval::ray_tensor	3
-crates/solidcore-kernel/src/geom/form_fill/basis.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::plan::partials	2
 crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::surface	1
 crates/solidcore-kernel/src/geom/form_fill/linkage.rs	eval::vec	1
@@ -101,9 +100,6 @@ crates/solidcore-kernel/src/geom/object.rs	topology::brep::p1	1
 crates/solidcore-kernel/src/geom/object.rs	topology::edge	1
 crates/solidcore-kernel/src/geom/object.rs	topology::topology_traverser	1
 crates/solidcore-kernel/src/geom/object.rs	topology::vertex	1
-crates/solidcore-kernel/src/geom/parameter_line.rs	eval::pcurve	2
-crates/solidcore-kernel/src/geom/parameter_line.rs	eval::plan	1
-crates/solidcore-kernel/src/geom/parameter_line.rs	eval::vec	1
 crates/solidcore-kernel/src/geom/spline_interpolation.rs	eval::plan	3
 crates/solidcore-kernel/src/geom/tol.rs	curve::curve::p2	1
 crates/solidcore-kernel/src/geom/tol.rs	nurbs::math	1
