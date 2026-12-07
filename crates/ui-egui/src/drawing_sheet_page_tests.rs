@@ -1129,18 +1129,18 @@ fn dimension_tool_measures_a_nested_component_cylinder_outline() {
     assert_eq!(read["record"]["kind"]["cylinder"]["face"]["path"], json!([assembly, part]), "{read}");
 }
 
-/// A click at paper millimetres (`x`, `y`) of the A3 sheet, a frame drawn after it.
-/// A placing tool's panel ends with Cancel, as Dimension's and Detail View's do (@Nathan-Dane on #25430),
-/// and Cancel leaves the tool.
-fn cancel_leaves(h: &mut Harness, placing: fn(&crate::SolveApp) -> bool) {
+/// A placing tool's panel ends with Finish, as D08 says and Base View's placement does, and Finish
+/// leaves the tool.
+fn finish_leaves(h: &mut Harness, placing: fn(&crate::SolveApp) -> bool) {
     assert!(placing(&h.app), "the tool is in hand");
-    assert!(h.widget("Finish").is_none(), "no Finish: the panel ends as Dimension's does");
-    let cancel = h.widget("Cancel").expect("the panel's Cancel");
-    h.step(&json!({"click": cancel})).unwrap();
+    assert!(h.widget("Cancel").is_none(), "no Cancel: a placing tool ends with Finish (D08)");
+    let finish = h.widget("Finish").expect("the panel's Finish");
+    h.step(&json!({"click": finish})).unwrap();
     h.frames(2);
-    assert!(!placing(&h.app), "Cancel leaves the tool");
+    assert!(!placing(&h.app), "Finish leaves the tool");
 }
 
+/// A click at paper millimetres (`x`, `y`) of the A3 sheet, a frame drawn after it.
 fn click_paper(h: &mut Harness, x: f32, y: f32) {
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
     let at = [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0];
@@ -1671,7 +1671,7 @@ fn ballooned_plate() -> (Harness, u64) {
 /// The Balloon tool points a balloon at the part whose edge is clicked: the first click picks the
 /// edge, the next places the balloon there in one undo step, numbered by its part's row in the parts
 /// list. The tool stays in hand for the next one; Esc drops a pick first, then leaves the tool, as
-/// the Dimension tool's does. Its panel's Cancel leaves the tool too.
+/// the Dimension tool's does. Its panel's Finish leaves the tool too.
 #[test]
 fn balloon_tool_points_a_balloon_at_the_part_clicked_and_stays_in_hand() {
     let (mut h, part) = ballooned_plate();
@@ -1709,14 +1709,13 @@ fn balloon_tool_points_a_balloon_at_the_part_clicked_and_stays_in_hand() {
     assert!(!crate::drawing_workspace::placing_balloon(&h.app), "the next Esc leaves the tool");
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.balloon"));
     h.frames(4);
-    cancel_leaves(&mut h, crate::drawing_workspace::placing_balloon);
+    finish_leaves(&mut h, crate::drawing_workspace::placing_balloon);
 }
 
 /// The Center Mark tool marks the centre of the circle or arc clicked (#25430): one mark in one undo
 /// step, on that edge of that view, with the automatic marks' overshoot, and the tool stays in hand
-/// for the next. A click on a straight edge adds nothing and says why. Its panel ends as
-/// Dimension's and Detail View's do, with Cancel, which leaves the tool (@Nathan-Dane on #25430);
-/// so does Esc.
+/// for the next. A click on a straight edge adds nothing and says why. Its panel ends with Finish
+/// (D08), which leaves the tool; so does Esc.
 #[test]
 fn center_mark_tool_marks_a_clicked_circle_and_stays_in_hand() {
     let (mut h, front) = holed_plate_dimensioning();
@@ -1735,7 +1734,7 @@ fn center_mark_tool_marks_a_clicked_circle_and_stays_in_hand() {
     let view = solidcraft_engine::doc::ids::decode(&front).unwrap();
     assert_eq!((made[0].view, made[0].overshoot_mm), (view, solidcraft_engine::drawing_scene::CENTRE_MARK_OVERSHOOT_MM));
     assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
-    cancel_leaves(&mut h, crate::drawing_workspace::placing_centre_mark);
+    finish_leaves(&mut h, crate::drawing_workspace::placing_centre_mark);
     assert_eq!(marks(&h).len(), 1, "and keeps the mark it made");
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
     h.frames(4);
@@ -1761,7 +1760,7 @@ fn the_centre_mark_tool_passes_over_a_curve_with_no_model_centre() {
 
 /// Insert Image (#19031): the button asks for a picture, whose frame then follows the pointer at its
 /// own size, its pixels at the sheet's resolution. A click places it centred there in one undo step
-/// and ends the tool. Its panel's Cancel leaves the tool and places nothing. The scenario's picture is
+/// and ends the tool. Its panel's Finish leaves the tool and places nothing. The scenario's picture is
 /// 200 x 100 pixels.
 #[test]
 fn insert_image_places_a_chosen_picture_at_its_size_where_clicked() {
@@ -1787,8 +1786,8 @@ fn insert_image_places_a_chosen_picture_at_its_size_where_clicked() {
     h.step(&json!({"choose_file": "pic.png"})).unwrap();
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.image"));
     h.frames(4);
-    cancel_leaves(&mut h, crate::drawing_workspace::placing_image);
-    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheet_images.len(), 1, "Cancel places nothing");
+    finish_leaves(&mut h, crate::drawing_workspace::placing_image);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheet_images.len(), 1, "Finish places nothing");
 }
 
 /// A title block text cell's right-click menu (#19031): Logo... puts the chosen picture in that cell
@@ -2567,7 +2566,7 @@ fn tag_at(h: &mut Harness, row: u64, at: [f64; 2]) -> u64 {
 
 /// Revision Tag stays in hand: each click places a tag for the drawing's newest revision on the
 /// active sheet, where it was clicked, each its own undo step, until Esc puts the tool down. The
-/// tag is then hovered as a revision tag, and Ctrl+Z takes the last one back. The panel's Cancel puts
+/// tag is then hovered as a revision tag, and Ctrl+Z takes the last one back. The panel's Finish puts
 /// the tool down too.
 #[test]
 fn revision_tag_tool_places_the_newest_revision_until_escape() {
@@ -2603,7 +2602,7 @@ fn revision_tag_tool_places_the_newest_revision_until_escape() {
     assert_eq!(tags(&h).len(), 1, "Ctrl+Z takes the last tag back");
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.revision.tag.add.planned"));
     h.frames(4);
-    cancel_leaves(&mut h, crate::drawing_workspace::placing_revision_tag);
+    finish_leaves(&mut h, crate::drawing_workspace::placing_revision_tag);
 }
 
 /// With no revision row, the tool says so and a click places nothing.
