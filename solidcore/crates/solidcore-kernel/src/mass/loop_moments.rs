@@ -41,17 +41,19 @@
 //! The enclosure refines the cell of widest enclosure, one bisection at a time, until the
 //! caller's question is answered ([`projected_area_sign`]: the area's enclosure excludes 0;
 //! [`projected_centroid`]: the centroid's, the moments over the area, is as narrow as asked),
-//! or [`CELL_BUDGET`] cells are spent or no cell is left to cut: then there is no answer, and
-//! the caller decides another way.
+//! or the caller's bisections or [`CELL_BUDGET`] cells are spent or no cell is left to cut:
+//! then there is no answer, and the caller decides another way. An exact cell (above) is
+//! never cut: its halves would be no narrower, so a loop of such pieces whose enclosure does
+//! not answer has no answer at once.
 //!
 //! References: [1] G. F. Corliss, L. B. Rall, Adaptive, self-validating numerical
 //! quadrature, *SIAM J. Sci. Stat. Comput.* 8(5) (1987); [2] K. Makino, M. Berz, Taylor
 //! models and other validated functional inclusion methods, *Int. J. Pure Appl. Math.* 4
 //! (2003).
 //!
-//! Deviations: none (not upstream). Bounded work: at most [`CELL_BUDGET`] cells and
-//! [`MAX_DEPTH`] bisections of one cell, no recursion (a work list ordered by width, then by
-//! insertion), the kernel's cancel token polled every 64 cells.
+//! Deviations: none (not upstream). Bounded work: at most the caller's bisections,
+//! [`CELL_BUDGET`] cells and [`MAX_DEPTH`] bisections of one cell, no recursion (a work list
+//! ordered by width, then by insertion), the kernel's cancel token polled every 64 cells.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -76,6 +78,26 @@ pub const SIGN_ORDER: usize = 2;
 /// The cells past which an enclosure is no longer refined: a bound on the work of one
 /// answer, as [`super::loop_area::CELL_BUDGET`].
 pub const CELL_BUDGET: usize = 1 << 12;
+
+/// The bisections an area's sign may take for each starting cell (knot span within the
+/// loop), past [`SIGN_CUTS_MIN`], with [`sign_cuts`]: a sign that is not decided after its
+/// cells have been halved about this often is an area near its floor, or a curve whose
+/// weights put its turn in a sliver of its range, which more cells seldom decide soon, and a
+/// caller with another way is quicker taking it.
+pub const SIGN_CUTS_PER_CELL: usize = 2;
+
+/// The bisections an area's sign may always take with [`sign_cuts`], however few its
+/// starting cells.
+pub const SIGN_CUTS_MIN: usize = 16;
+
+/// The bisections for an area's sign on `start` starting cells: [`SIGN_CUTS_PER_CELL`] each
+/// and [`SIGN_CUTS_MIN`] more.
+#[must_use]
+pub fn sign_cuts(start: usize) -> usize {
+    start
+        .saturating_mul(SIGN_CUTS_PER_CELL)
+        .saturating_add(SIGN_CUTS_MIN)
+}
 
 /// The most bisections from a starting cell to one of its cells: past it a cell is kept as
 /// it is.
@@ -306,7 +328,9 @@ fn polynomial_span(cn: &NurbsCurve, span: usize) -> bool {
 }
 
 /// The enclosures of the three integrals over `[a, b]` on the curve's piece `span`, the
-/// curve taken about `about`, by Taylor models of order `n` (see the module).
+/// curve taken about `about`, by Taylor models of order `n` (see the module), and whether
+/// they are exact up to rounding (a polynomial piece of low degree: cutting the cell would
+/// not narrow them).
 fn cell_integrals(
     cn: &NurbsCurve,
     span: usize,
@@ -314,7 +338,7 @@ fn cell_integrals(
     about: [f64; 3],
     axes: (usize, usize),
     (first, n): (bool, usize),
-) -> Result<[Ivl; 3]> {
+) -> Result<([Ivl; 3], bool)> {
     let m = 0.5 * (a + b);
     let (xl, xh) = (Ivl::from(a) - Ivl::from(m), Ivl::from(b) - Ivl::from(m));
     // a polynomial piece whose integrands' degrees are below n: exact, no remainder
@@ -322,13 +346,14 @@ fn cell_integrals(
     if terms <= n && polynomial_span(cn, span) {
         let at_m = curve_derivs_over_about(cn, Ivl::from(m), cn.p + 1, Some(span), about)?;
         let fm = integrands(&at_m, axes, first, true, n);
-        return Ok(fm.map(|coefficients| {
+        let exact = fm.map(|coefficients| {
             let mut sum = Ivl::from(0.0);
             for (j, &f) in coefficients.iter().enumerate().take(terms) {
                 sum = sum + f * moment(xl, xh, j);
             }
             sum
-        }));
+        });
+        return Ok((exact, true));
     }
     let at_m = curve_derivs_over_about(cn, Ivl::from(m), n + 1, Some(span), about)?;
     let over = curve_derivs_over_about(cn, Ivl::new(a, b), n + 1, Some(span), about)?;
@@ -346,7 +371,7 @@ fn cell_integrals(
         let r = if r.hi.is_nan() { Ivl::whole() } else { r };
         *o = sum + Ivl::new(-r.hi, r.hi);
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 /// The polynomial pieces of a curve within `[lo, hi]`: `(span, start, end)` for every knot
@@ -361,6 +386,72 @@ fn spans_within(cn: &NurbsCurve, [lo, hi]: [f64; 2]) -> Vec<(usize, f64, f64)> {
         }
     }
     out
+}
+
+/// A bound on the length of the loops' pieces, each on its range: over a knot span inside
+/// the range, the length of the span's `p + 1` control points (over their weights), which
+/// bounds the span's own when its weights are positive (a curve with a control polygon it
+/// crosses no plane more often than, as such a NURBS curve's, is no longer than it, by
+/// Crofton's formula); over a span the range cuts, or one with a weight that is not positive,
+/// the part's width times its speed enclosed there. So a piece on a little of a long curve
+/// (a line held as a NURBS curve over a range of millions) counts what it covers. `None`
+/// when the bound is not finite or a piece is not on its curve's knots.
+///
+/// # Errors
+///
+/// A curve the derivatives refuse.
+pub fn pieces_length(loops: &[Vec<LoopPiece<'_>>]) -> Result<Option<f64>> {
+    let mut length = 0.0;
+    for piece in loops.iter().flatten() {
+        let cn = piece.curve;
+        let [lo, hi] = piece.range;
+        let spans = spans_within(cn, [lo, hi]);
+        if spans.is_empty() {
+            return Ok(None);
+        }
+        for (span, a, b) in spans {
+            let whole = a == knot(&cn.u, span as isize) && b == knot(&cn.u, span as isize + 1);
+            let points: Option<Vec<[f64; 4]>> = span.checked_sub(cn.p).map(|start| {
+                (start..=span)
+                    .map(|i| {
+                        let h = |j: usize| cn.pw.get(4 * i + j).copied().unwrap_or(f64::NAN);
+                        [h(0), h(1), h(2), h(3)]
+                    })
+                    .collect()
+            });
+            let Some(points) = points else {
+                return Ok(None);
+            };
+            if whole && points.iter().all(|h| h[3] > 0.0) {
+                for pair in points.windows(2) {
+                    if let [p, q] = pair {
+                        let d = [0, 1, 2].map(|j| {
+                            q.get(j).copied().unwrap_or(f64::NAN) / q[3]
+                                - p.get(j).copied().unwrap_or(f64::NAN) / p[3]
+                        });
+                        length += (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    }
+                }
+            } else {
+                let about = points
+                    .first()
+                    .map_or([0.0; 3], |h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]);
+                let about = if about.iter().all(|v| v.is_finite()) {
+                    about
+                } else {
+                    [0.0; 3]
+                };
+                let d = curve_derivs_over_about(cn, Ivl::new(a, b), 1, Some(span), about)?;
+                let Some(v) = d.get(1) else {
+                    return Ok(None);
+                };
+                let [x, y, z] = [v.x.mag(), v.y.mag(), v.z.mag()];
+                let speed = (x * x + y * y + z * z).sqrt();
+                length += (b - a) * speed;
+            }
+        }
+    }
+    Ok(length.is_finite().then_some(length))
 }
 
 /// The curve's point at `t` less `about`, in the plane's coordinates, enclosed.
@@ -398,10 +489,11 @@ fn width(a: Ivl) -> f64 {
 
 /// The enclosure of the area (and, with `first`, the first moments) of the region `loops`
 /// bound, in the coordinates of `plane`, by Taylor models of order `order` (at most
-/// [`ORDER`]), refined until `done` holds for it (see the module).
-/// `None` when the budget is spent, no cell is left to cut, or the loops are not pieces of
-/// their curves (an empty loop, a range out of order, outside its curve's knots or not
-/// finite).
+/// [`ORDER`]), refined until `done` holds for it (see the module), by at most
+/// `cuts(starting cells)` bisections.
+/// `None` when the bisections or [`CELL_BUDGET`] are spent, no cell is left to cut, or the
+/// loops are not pieces of their curves (an empty loop, a range out of order, outside its
+/// curve's knots or not finite).
 ///
 /// # Errors
 ///
@@ -412,6 +504,7 @@ pub fn enclose_loop_moments(
     loops: &[Vec<LoopPiece<'_>>],
     plane: CoordinatePlane,
     (first, order): (bool, usize),
+    cuts: impl Fn(usize) -> usize,
     done: impl Fn(&LoopMoments) -> bool,
 ) -> Result<Option<LoopMoments>> {
     let order = if (1..=ORDER).contains(&order) {
@@ -503,15 +596,18 @@ pub fn enclose_loop_moments(
         let Some(lp) = loops.get(piece.0).and_then(|l| l.get(piece.1)) else {
             return Ok(false);
         };
-        let mut enc = cell_integrals(lp.curve, span, [a, b], about, axes, (first, order))?;
+        let (mut enc, exact) = cell_integrals(lp.curve, span, [a, b], about, axes, (first, order))?;
         if !lp.forwards {
             enc = enc.map(|e| Ivl::new(-e.hi, -e.lo));
         }
-        let w = key(&enc);
-        heap.push((
-            if w >= 0.0 { w } else { f64::INFINITY }.to_bits(),
-            Reverse(cells.len()),
-        ));
+        // an exact cell is not a candidate to cut
+        if !exact {
+            let w = key(&enc);
+            heap.push((
+                if w >= 0.0 { w } else { f64::INFINITY }.to_bits(),
+                Reverse(cells.len()),
+            ));
+        }
         cells.push(Cell {
             piece,
             span,
@@ -534,6 +630,11 @@ pub fn enclose_loop_moments(
             }
         }
     }
+    // each bisection adds two cells
+    let budget = cells
+        .len()
+        .saturating_add(cuts(cells.len()).saturating_mul(2))
+        .min(CELL_BUDGET);
 
     loop {
         let mut total = fixed;
@@ -554,7 +655,7 @@ pub fn enclose_loop_moments(
         if total.iter().all(|v| v.is_finite()) && done(&moments) {
             return Ok(Some(moments));
         }
-        if cells.len() >= CELL_BUDGET {
+        if cells.len() >= budget {
             return Ok(None);
         }
         // cut the widest cell that can be cut
@@ -595,8 +696,9 @@ pub fn enclose_loop_moments(
 
 /// The sign of the signed area of the region `loops` bound, in the coordinates of `plane`:
 /// `Some(true)` above `floor`, `Some(false)` below `-floor`, once its enclosure lies there
-/// (`floor` 0: once it excludes 0); `None` when it does not within the budget
-/// ([`enclose_loop_moments`]), as for an area within `floor` of 0.
+/// (`floor` 0: once it excludes 0); `None` when it does not within `cuts(starting cells)`
+/// bisections ([`enclose_loop_moments`]; [`sign_cuts`] for a caller with a quicker way,
+/// `|_| CELL_BUDGET` for one without), as for an area within `floor` of 0.
 ///
 /// # Errors
 ///
@@ -606,8 +708,9 @@ pub fn projected_area_sign(
     loops: &[Vec<LoopPiece<'_>>],
     plane: CoordinatePlane,
     floor: f64,
+    cuts: impl Fn(usize) -> usize,
 ) -> Result<Option<bool>> {
-    let decided = enclose_loop_moments(k, loops, plane, (false, SIGN_ORDER), |m| {
+    let decided = enclose_loop_moments(k, loops, plane, (false, SIGN_ORDER), cuts, |m| {
         m.area.lo > floor || m.area.hi < -floor
     })?;
     Ok(decided.map(|m| m.area.lo > 0.0))
@@ -635,9 +738,14 @@ pub fn projected_centroid(
         Some([mx / m.area, my / m.area])
     };
     let narrow = |c: [Ivl; 2]| c.iter().all(|v| v.is_finite() && v.hi - v.lo <= width);
-    let done = enclose_loop_moments(k, loops, plane, (true, ORDER), |m| {
-        centroid(m).is_some_and(narrow)
-    })?;
+    let done = enclose_loop_moments(
+        k,
+        loops,
+        plane,
+        (true, ORDER),
+        |_| CELL_BUDGET,
+        |m| centroid(m).is_some_and(narrow),
+    )?;
     Ok(done.and_then(|m| {
         let [cx, cy] = centroid(&m)?;
         let [x0, y0] = m.about;
@@ -699,7 +807,7 @@ mod tests {
             let sides: Vec<NurbsCurve> = (0..4).map(|i| segment(c[i], c[(i + 1) % 4])).collect();
             let ccw = vec![sides.iter().map(whole).collect::<Vec<_>>()];
             assert_eq!(
-                projected_area_sign(&k, &ccw, CoordinatePlane::Xy, 0.0).unwrap(),
+                projected_area_sign(&k, &ccw, CoordinatePlane::Xy, 0.0, |_| CELL_BUDGET).unwrap(),
                 Some(true)
             );
             let cw = vec![sides
@@ -711,7 +819,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()];
             assert_eq!(
-                projected_area_sign(&k, &cw, CoordinatePlane::Xy, 0.0).unwrap(),
+                projected_area_sign(&k, &cw, CoordinatePlane::Xy, 0.0, |_| CELL_BUDGET).unwrap(),
                 Some(false)
             );
             // (its points' rounding counted, a centroid at 1e6 is enclosed to some 1e-9 of it)
@@ -723,7 +831,7 @@ mod tests {
                 "{centre:?}"
             );
             assert_eq!(
-                projected_area_sign(&k, &ccw, CoordinatePlane::Yz, 0.0).unwrap(),
+                projected_area_sign(&k, &ccw, CoordinatePlane::Yz, 0.0, |_| CELL_BUDGET).unwrap(),
                 None
             );
         }
@@ -745,9 +853,14 @@ mod tests {
             whole(&up),
             whole(&back),
         ]];
-        let m = enclose_loop_moments(&k, &tri, CoordinatePlane::Xy, (true, ORDER), |m| {
-            m.area.hi - m.area.lo < 1e-9
-        })
+        let m = enclose_loop_moments(
+            &k,
+            &tri,
+            CoordinatePlane::Xy,
+            (true, ORDER),
+            |_| CELL_BUDGET,
+            |m| m.area.hi - m.area.lo < 1e-9,
+        )
         .unwrap()
         .expect("an enclosure");
         assert!(m.area.lo <= 8.0 && 8.0 <= m.area.hi, "{m:?}");
@@ -786,7 +899,7 @@ mod tests {
         let area = std::f64::consts::FRAC_PI_2 - 0.5;
         let cy = (2.0 / 3.0 - 1.0 / 12.0) / area;
         assert_eq!(
-            projected_area_sign(&k, &region, CoordinatePlane::Xy, 0.0).unwrap(),
+            projected_area_sign(&k, &region, CoordinatePlane::Xy, 0.0, |_| CELL_BUDGET).unwrap(),
             Some(true)
         );
         let ([x, y], _) = projected_centroid(&k, &region, CoordinatePlane::Xy, 1e-9)
@@ -814,8 +927,13 @@ mod tests {
         let out = segment([0.7, 0.7], [1.0, 0.0]);
         let region = vec![vec![whole(&arc), whole(&back), whole(&out)]];
         assert_eq!(
-            projected_area_sign(&k, &region, CoordinatePlane::Xy, 0.0).unwrap(),
+            projected_area_sign(&k, &region, CoordinatePlane::Xy, 0.0, |_| CELL_BUDGET).unwrap(),
             Some(true)
+        );
+        // past the bisections a caller with a quicker way allows (61 cells from 3): left to it
+        assert_eq!(
+            projected_area_sign(&k, &region, CoordinatePlane::Xy, 0.0, sign_cuts).unwrap(),
+            None
         );
     }
 
@@ -828,13 +946,65 @@ mod tests {
         let sides: Vec<NurbsCurve> = (0..3).map(|i| segment(c[i], c[(i + 1) % 3])).collect();
         let sliver = vec![sides.iter().map(whole).collect::<Vec<_>>()];
         assert_eq!(
-            projected_area_sign(&k, &sliver, CoordinatePlane::Xy, 0.0).unwrap(),
+            projected_area_sign(&k, &sliver, CoordinatePlane::Xy, 0.0, |_| CELL_BUDGET).unwrap(),
             Some(true)
         );
         assert_eq!(
-            projected_area_sign(&k, &sliver, CoordinatePlane::Xy, 1e-6).unwrap(),
+            projected_area_sign(&k, &sliver, CoordinatePlane::Xy, 1e-6, |_| CELL_BUDGET).unwrap(),
             None
         );
+    }
+
+    /// A loop of lines is enclosed exactly on its first cells, so one whose area its floor
+    /// leaves undecided is given up at once, not cut until the budget is spent (#27489: a lid's
+    /// faces took 18 ms each).
+    #[test]
+    fn exact_cells_are_not_cut() {
+        let k = Kernel::default();
+        let c = [[0.0, 0.0], [1.0, 0.0], [1.0, 1e-6]];
+        let sides: Vec<NurbsCurve> = (0..3).map(|i| segment(c[i], c[(i + 1) % 3])).collect();
+        let sliver = vec![sides.iter().map(whole).collect::<Vec<_>>()];
+        let asked = std::cell::Cell::new(0);
+        let m = enclose_loop_moments(
+            &k,
+            &sliver,
+            CoordinatePlane::Xy,
+            (false, SIGN_ORDER),
+            |_| CELL_BUDGET,
+            |m| {
+                asked.set(asked.get() + 1);
+                m.area.lo > 1e-6
+            },
+        )
+        .unwrap();
+        assert!(m.is_none());
+        assert_eq!(asked.get(), 1);
+    }
+
+    /// A piece's length is bounded on its range: the segment of a line held over
+    /// `[-1e6, 1e6]` (its points 1e6 out) on `[0, 1]` is 1 long, not 2e6.
+    #[test]
+    fn a_piece_on_little_of_a_long_curve_counts_what_it_covers() {
+        let line = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![-1e6, -1e6, 1e6, 1e6],
+            pw: vec![-1e6, 0.0, 0.0, 1.0, 1e6, 0.0, 0.0, 1.0],
+        };
+        let piece = LoopPiece {
+            curve: &line,
+            forwards: true,
+            range: [0.0, 1.0],
+        };
+        let length = pieces_length(&[vec![piece]]).unwrap().expect("a length");
+        assert!((length - 1.0).abs() < 1e-9, "{length}");
+        // the whole curve, by its control polygon
+        let all = LoopPiece {
+            range: [-1e6, 1e6],
+            ..piece
+        };
+        let length = pieces_length(&[vec![all]]).unwrap().expect("a length");
+        assert!((length - 2e6).abs() < 1e-3, "{length}");
     }
 
     /// The plane a normal faces.

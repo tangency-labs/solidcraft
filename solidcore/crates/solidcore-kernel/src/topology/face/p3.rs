@@ -111,7 +111,7 @@
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CRV_ON_SURF_TYPE;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignore_status, ignored, EntityRef, Result, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
@@ -129,7 +129,9 @@ use crate::intersect::point_class::{
 };
 use crate::kernel::Kernel;
 use crate::mass::loop_area::{loop_area_sign, LoopAreaSign};
-use crate::mass::loop_moments::{projected_area_sign, CoordinatePlane, LoopPiece};
+use crate::mass::loop_moments::{
+    pieces_length, projected_area_sign, sign_cuts, CoordinatePlane, LoopPiece,
+};
 use crate::math::{Point3, Vec3, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -1077,13 +1079,15 @@ pub fn compute_loop_orientation_3d(
 /// coordinate is rotated or rounded. A planar loop seen along an axis has its area times the
 /// normal's component along it, so the sign there, times that component's, is the sign about
 /// the normal, which the plane's linear UV map keeps. The side is taken only when the area
-/// clears `2 tol L` (`tol` the B-rep's tolerance, `L` the length of the curves' control
-/// polygons, which bounds theirs): edges within their tolerance of where they are, and out of
-/// the plane by as much, can move the area by about that, so a thinner loop (a sliver whose
-/// side is not defined at the tolerance) is the walk's to decide, as before. `None` (the walk
-/// decides) for that, a face that is not a plane, an edge with no B-spline form, or an
-/// enclosure that does not decide within its budget. A loop of a skin's section face (a few
-/// dozen lines and arcs) took the walk a millisecond and more.
+/// clears `2 tol L` (`tol` the B-rep's tolerance, `L` a bound on the length of the edges on
+/// their ranges, [`pieces_length`]): edges within their tolerance of where they are, and out
+/// of the plane by as much, can move the area by about that, so a thinner loop (a sliver
+/// whose side is not defined at the tolerance) is the walk's to decide, as before. `None`
+/// (the walk decides) for that, a face that is not a plane, a loop of lines only (a polygon,
+/// which the walk takes at its corners, more cheaply), an edge with no B-spline form, or an
+/// enclosure that does not decide within [`sign_cuts`] bisections, so that the sign costs
+/// about what the walk does or less. A loop of a skin's section face (a few dozen lines and
+/// arcs) took the walk a millisecond and more.
 fn planar_loop_orientation(
     k: &Kernel,
     b: &Brep,
@@ -1108,6 +1112,20 @@ fn planar_loop_orientation(
         return Ok(None);
     };
     let (_, along) = plane.split(n);
+    // a polygon: the walk's
+    let mut all_lines = true;
+    for &eu in edgeuses {
+        let Some(edge) = eu1::edge(b, eu)? else {
+            return Ok(None);
+        };
+        if !matches!(edge_curve(b, edge)?.kind(), CurveKind::Line(_)) {
+            all_lines = false;
+            break;
+        }
+    }
+    if all_lines {
+        return Ok(None);
+    }
     let mut curves = Vec::new();
     for &eu in edgeuses {
         let Some(edge) = eu1::edge(b, eu)? else {
@@ -1125,27 +1143,6 @@ fn planar_loop_orientation(
         let forwards = eu1::orientation(b, eu)? == OrientType::Same;
         curves.push((curve, forwards, [interval.min(), interval.max()]));
     }
-    // the control polygons' length: the homogeneous points over their weights, in turn
-    let mut reach = 0.0;
-    for (curve, _, _) in &curves {
-        let points: Vec<[f64; 3]> = curve
-            .pw
-            .chunks_exact(4)
-            .map(|h| match h {
-                [x, y, z, w] => [x / w, y / w, z / w],
-                _ => [f64::NAN; 3],
-            })
-            .collect();
-        for pair in points.windows(2) {
-            if let [p, q] = pair {
-                reach += Vec3::new(q[0] - p[0], q[1] - p[1], q[2] - p[2]).length();
-            }
-        }
-    }
-    let floor = 2.0 * b.tolerance() * reach;
-    if !floor.is_finite() {
-        return Ok(None);
-    }
     let pieces: Vec<LoopPiece<'_>> = curves
         .iter()
         .map(|(curve, forwards, range)| LoopPiece {
@@ -1154,8 +1151,16 @@ fn planar_loop_orientation(
             range: *range,
         })
         .collect();
+    let loops = [pieces];
+    let Some(length) = pieces_length(&loops)? else {
+        return Ok(None);
+    };
+    let floor = 2.0 * b.tolerance() * length;
+    if !floor.is_finite() {
+        return Ok(None);
+    }
     Ok(
-        projected_area_sign(k, &[pieces], plane, floor)?.map(|positive| {
+        projected_area_sign(k, &loops, plane, floor, sign_cuts)?.map(|positive| {
             if positive == (along > 0.0) {
                 OrientType::Same
             } else {
@@ -1596,10 +1601,7 @@ fn create_uv_trim_curves_body(
             // A tangent field has no positional endpoint to compare with a vertex.
             let e = eu1::edge(b, eu)?
                 .ok_or_else(|| null("CreateUVTrimCurves: edge use without edge"))?;
-            if !matches!(
-                edge_curve(b, e)?.kind(),
-                crate::curve::curve::CurveKind::TangentField(_)
-            ) {
+            if !matches!(edge_curve(b, e)?.kind(), CurveKind::TangentField(_)) {
                 let pnt_3d0 = normalized_evaluate(k, b, eu, 0.0, false, false)?.0;
                 let gap_3d = pnt_3d0.distance(b.vertex(v)?.point);
                 mean_3d_gap += gap_3d;
