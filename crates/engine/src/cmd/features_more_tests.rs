@@ -681,9 +681,12 @@ fn a_rib_along_a_spline_follows_it_exactly() {
     // kept with the box as a separate piece of the same body).
     let counts = faces(&floating);
     assert_eq!(counts.iter().sum::<usize>(), 6 + 6, "{counts:?}");
-    // 2 thick, 2 deep, about the spline's length (over 30) long.
+    // The wall's outline is the spline and the spline moved 2 down, closed by two vertical
+    // ends 30 apart (the spline runs from x = 5 to 35): its area is 2 x 30 whatever the curve
+    // between (the strip between a curve and its copy moved straight across the chord), times
+    // the thickness 2.
     let v = volume(&mut floating) - 40.0 * 20.0 * 10.0;
-    assert!(v > 4.0 * 30.0 && v < 4.0 * 40.0, "{v}");
+    assert!(rel(v, 2.0 * 30.0 * 2.0) < 1e-9, "{v}");
     // A design saved before the field: its rib has none, and keeps the sampled outline.
     let mut old: Value = serde_json::from_str(&exact.doc.to_json()).unwrap();
     for feature in old["features"].as_array_mut().unwrap() {
