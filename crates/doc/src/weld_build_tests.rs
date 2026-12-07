@@ -26,7 +26,7 @@ fn saved(weld_type: &str, size: &[(&str, f64)], picks: Vec<(&str, Vec<WeldPick>)
         ..WeldSettings::default()
     };
     edit(&mut settings);
-    let record = WeldRecord { id: 1, number: 1, label: None, settings, symbol: None };
+    let record = WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None };
     let back: WeldRecord = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
     back.settings
 }
@@ -45,7 +45,7 @@ fn placed<const N: usize>(parts: [Body; N], there: bool) -> [Body; N] {
 /// and in its symbol, made from its settings, alike.
 fn marked(s: WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let symbol = s.symbol().ok();
-    let mut record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol };
+    let mut record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol, symbol_place: None };
     super::build_record(&mut record, parts).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(record.symbol.as_ref().map(|w| w.all_round), Some(record.settings.all_around), "the symbol and the settings agree");
     record.settings.all_around
@@ -91,6 +91,97 @@ fn a_weld_that_runs_closed_round_its_joint_gets_the_all_around_mark() {
     let line = vec![face("web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
     let along_foot = saved("fillet", &[("z", 4.0)], vec![("line", line)], legs);
     assert!(!marked(along_foot, &[("web", &web), ("base", &base)]), "along a web's straight foot");
+}
+
+/// T350 (Q277): a butt weld with groove `flare_bevel` and a face pick on a round bar lying on a
+/// plate and one on the plate builds the flush flare-bevel on the side the bar was picked (Q275):
+/// r² (1 − π/4) along the bar's 60, here and on the parts moved and read back.
+#[test]
+fn a_flare_bevel_groove_weld_builds_from_its_record() {
+    let build = |there: bool| {
+        let rod = solidcraft_kernel::cylinder([0.0, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+        let [rod, plate] = placed([rod, block([-30.0, -40.0, 0.0], [30.0, 40.0, 8.0])], there);
+        let side = rod.face_hits_by_ray(at([30.0, 0.0, 13.0], there), dir([-1.0, 0.0, 0.0], there)).unwrap()[0];
+        let top = at([20.0, 0.0, 8.0], there);
+        let groove = vec![face("plate", face_at(&plate, dir(UP, there), top), top), face("rod", side.face, side.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            s.groove = "flare_bevel".into();
+            s.face = "flat".into();
+        });
+        let weld = build_weld(&s, &[("rod", &rod), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(weld.notices.is_empty(), "{:?}", weld.notices);
+        weld.bodies
+    };
+    let here = build(false);
+    let want = 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 60.0;
+    let got = here[0].volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
+    assert!(here[0].exact_bounds().unwrap().min.x > -1e-6, "the side picked, +x");
+    same_moved(&here, &build(true), "flare-bevel");
+}
+
+/// CodeRabbit on #27469: a flare groove does not drop what it cannot build. With an added fillet,
+/// or with a backing strip (its root and its pick), it is refused; without them it builds.
+#[test]
+fn a_flare_groove_weld_with_an_added_fillet_or_a_backing_strip_is_refused() {
+    let rod = solidcraft_kernel::cylinder([0.0, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+    let plate = block([-30.0, -40.0, 0.0], [30.0, 40.0, 8.0]);
+    let side = rod.face_hits_by_ray([30.0, 0.0, 13.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [20.0, 0.0, 8.0];
+    let bottom = [0.0, 0.0, 0.0];
+    let weld = |edit: &dyn Fn(&mut WeldSettings)| {
+        let groove = vec![face("plate", face_at(&plate, UP, top), top), face("rod", side.face, side.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            s.groove = "flare_bevel".into();
+            s.face = "flat".into();
+            edit(s);
+        });
+        build_weld(&s, &[("rod", &rod), ("plate", &plate)])
+    };
+    assert!(weld(&|_| {}).is_ok(), "no fillet, no backing");
+    assert!(weld(&|s| s.add_fillet = false).is_ok(), "the fillet left off");
+    let fillet = weld(&|s| s.add_fillet = true).err();
+    assert!(matches!(fillet, Some(WeldBuildRefusal::NotBuiltYet(_))), "{fillet:?}");
+    let backing = weld(&|s| {
+        s.root = "backing_permanent".into();
+        s.picks.insert("backing".into(), vec![face("plate", face_at(&plate, [0.0, 0.0, -1.0], bottom), bottom)]);
+    })
+    .err();
+    assert!(matches!(backing, Some(WeldBuildRefusal::NotBuiltYet(_))), "{backing:?}");
+}
+
+/// T350 (Q277, Q276): a butt weld with groove `flare_v` and a face pick on each of two round bars
+/// 1 mm apart builds the flare-V on the side picked, filled to where they come nearest and closed
+/// flat across the gap: 11 × 5 between their axes and their tops less two quarter discs, along
+/// 60. Within the gap band it builds silent; with the user's gap band at 0.5 mm it says so.
+#[test]
+fn a_flare_v_groove_weld_builds_from_its_record() {
+    let build = |there: bool, band: Option<f64>| {
+        let rod = |x: f64| solidcraft_kernel::cylinder([x, -30.0, 13.0].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+        let [a, b] = placed([rod(-5.5), rod(5.5)], there);
+        let hit = |r: &Body, x: f64| r.face_hits_by_ray(at([x, 0.0, 40.0], there), dir([0.0, 0.0, -1.0], there)).unwrap()[0];
+        let (ha, hb) = (hit(&a, -5.5), hit(&b, 5.5));
+        let groove = vec![face("a", ha.face, ha.point), face("b", hb.face, hb.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            s.groove = "flare_v".into();
+            s.face = "flat".into();
+            if let Some(g) = band {
+                s.tolerances.insert("gap".into(), g);
+            }
+        });
+        let weld = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{e}"));
+        (weld.bodies, weld.notices)
+    };
+    let (here, notices) = build(false, None);
+    assert!(notices.is_empty(), "{notices:?}");
+    let want = (55.0 - 2.0 * 25.0 * std::f64::consts::FRAC_PI_4) * 60.0;
+    let got = here[0].volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
+    let b = here[0].exact_bounds().unwrap();
+    assert!((b.min.z - 13.0).abs() < 1e-6 && (b.max.z - 18.0).abs() < 1e-6, "the side picked, above: {b:?}");
+    same_moved(&here, &build(true, None).0, "flare-V");
+    let (_, notices) = build(false, Some(0.5));
+    assert!(matches!(notices.as_slice(), [WeldNotice::Groove(n)] if n.text.contains("1.00 mm apart") && !n.warning), "{notices:?}");
 }
 
 #[test]
@@ -371,6 +462,46 @@ fn an_edge_weld_builds_from_its_record() {
         built(&s, &[("a", &a), ("b", &b)])
     };
     same_moved(&build(false), &build(true), "edge");
+}
+
+/// T344: an edge weld's saved face size, ends and side reach the build: a convex cap `h` high, a
+/// concave face on both sides (the joint's own ends at z 0 and the plates' far ends at z -15), and
+/// a rounded end, which keeps the cap within the path.
+#[test]
+fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
+    let [a, b] = [block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0])];
+    let (p, q) = ([1.5, 15.0, 0.0], [4.5, 15.0, 0.0]);
+    let area = || vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+    let parts = [("a", &a), ("b", &b)];
+    let volume = |b: &Body| b.volume_at(1e-9).unwrap();
+    // a circular segment 6 wide and h high, 30 long
+    let segment = |h: f64| {
+        let r = (9.0 + h * h) / (2.0 * h);
+        let th = 2.0 * (3.0 / r).asin();
+        r * r / 2.0 * (th - th.sin()) * 30.0
+    };
+    let convex = built(&saved("edge", &[("w", 6.0), ("h", 1.0)], vec![("area", area())], |s| s.face = "convex".into()), &parts);
+    assert_eq!(convex.len(), 1);
+    assert!((volume(&convex[0]) - segment(1.0)).abs() < 1e-6 * segment(1.0), "convex h 1: {}", volume(&convex[0]));
+    let both = built(
+        &saved("edge", &[("w", 6.0), ("h", 0.5)], vec![("area", area())], |s| {
+            s.face = "concave".into();
+            s.both_sides = true;
+        }),
+        &parts,
+    );
+    assert_eq!(both.len(), 2, "one weld on each side");
+    let want = (6.0 * 0.7 - segment(0.5) / 30.0) * 30.0;
+    for (body, (lo, hi)) in both.iter().zip([(0.0, 0.7), (-15.7, -15.0)]) {
+        let bb = body.exact_bounds().unwrap();
+        assert!((bb.min.z - lo).abs() < 1e-6 && (bb.max.z - hi).abs() < 1e-6, "{bb:?}");
+        assert!((volume(body) - want).abs() < 1e-6 * want, "concave: {} against {want}", volume(body));
+    }
+    let other = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.side = "other".into()), &parts);
+    assert!(other.len() == 1 && other[0].exact_bounds().unwrap().max.z < -15.0 + 1e-6, "the other side only");
+    let rounded = built(&saved("edge", &[("w", 6.0)], vec![("area", area())], |s| s.ends = "rounded".into()), &parts);
+    let bb = rounded[0].exact_bounds().unwrap();
+    assert!(bb.min.y > -1e-6 && bb.max.y < 30.0 + 1e-6 && volume(&rounded[0]) < segment(1.5), "rounded ends within the path: {bb:?}");
 }
 
 #[test]

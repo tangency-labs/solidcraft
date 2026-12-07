@@ -6678,6 +6678,7 @@ dependencies = [
 name = "solidcraft-geom"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "serde",
  "serde_json",
@@ -6802,7 +6803,12 @@ dependencies = [
 name = "solidcraft-kernel-services"
 version = "0.57.0"
 dependencies = [
+ "cad-values",
  "solidcore-ops",
+ "solidcore-record",
+ "solidcore-tess",
+ "solidcraft-math",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7123,11 +7129,11 @@ dependencies = [
 name = "solidcraft-viewport"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "image",
  "serde",
  "serde_json",
- "solidcore-tess",
  "solidcraft-color",
 ]
 
@@ -7146,6 +7152,7 @@ dependencies = [
 name = "solidcraft-viewport-gpu"
 version = "0.57.0"
 dependencies = [
+ "cad-mesh",
  "cad-values",
  "log",
  "naga",
