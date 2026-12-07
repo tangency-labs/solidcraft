@@ -500,6 +500,11 @@ What moves, one landable pull request each, with no path change for any caller:
 5. **kernel-api drops solidcore-record.** Once the feature modules have left (step 3), its only
    geometry dependency is `cad-values`, and a `cargo xtask layers` rule keeps it that way:
    kernel-api may depend on no `solidcore*` crate.
+6. **kernel-api drops the shipped kernel's continuity table.** `continuity::shipped_levels` is
+   solidcore's data, kept in kernel-api only so an order check written as `g.built_by(..)`
+   compiles on both sides of #27577. It is the fallback when no registered kernel answers. Once
+   the router always answers (solidcore registered like any other kernel), the table moves to
+   solidcore's adapter, and kernel-api holds no single kernel's data.
 
 Steps 1 and 2 change no type and no behaviour, so they need no rig or ladder run (gates: the
 naming corpus on solidcore and through the loopback, the app tests of the crates touched).

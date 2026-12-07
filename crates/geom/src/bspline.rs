@@ -825,8 +825,7 @@ impl NurbsSurface {
 
 fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> SplineResult<(Vec<f64>, Vec<HPoint>)> {
     let row: Vec<[f64; 4]> = ctrl.iter().map(|c| [c.x, c.y, c.z, c.w]).collect();
-    let (knots, row) =
-        solidcraft_kernel_services::parameter_line::restrict_row(p, knots, &row, range).map_err(|e| SplineError::Invalid(e.to_string()))?;
+    let (knots, row) = cad_nurbs::parameter_line::restrict_row(p, knots, &row, range).map_err(|e| SplineError::Invalid(e.to_string()))?;
     Ok((knots, row.into_iter().map(|[x, y, z, w]| HPoint { x, y, z, w }).collect()))
 }
 

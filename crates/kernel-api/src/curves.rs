@@ -4,7 +4,7 @@
 //! values are the record's (`solidcore_record::brep`, `solidcore_record::curve_query`,
 //! `solidcore_record::projection`), so the application holds no kernel type.
 
-use cad_values::{Plane, Seg2, Vec2};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 pub use solidcore_record::brep::Curve;
 use solidcore_record::brep::Curve2;
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
@@ -50,6 +50,50 @@ pub struct CurveSample {
     pub tangent: Option<[f64; 3]>,
     /// `true` when the requested distance reached past the interval's end.
     pub past_end: bool,
+}
+
+/// How far [`Curves::curve_at`] differentiates a curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveOrder {
+    /// The point only.
+    Point,
+    /// The point and the first derivative along the curve's own parameter.
+    Velocity,
+    /// The point, unit tangent and curvature vector ([`CurveAt::Jet`]).
+    Jet,
+}
+
+/// A curve at one parameter ([`Curves::curve_at`]), as far as the [`CurveOrder`] asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CurveAt {
+    /// The point.
+    Point(Vec3),
+    /// The point and the first derivative along the curve's parameter.
+    Velocity {
+        /// The point.
+        point: Vec3,
+        /// The first derivative.
+        first: Vec3,
+    },
+    /// The curve's differential geometry.
+    Jet {
+        /// The point.
+        point: Vec3,
+        /// The unit tangent, along the curve's parameter.
+        tangent: Vec3,
+        /// The curvature vector `κ N`, 1/mm: towards the centre of curvature, its length the
+        /// curvature; zero where the curve is straight.
+        curvature: Vec3,
+    },
+}
+
+impl CurveAt {
+    /// The point, whatever the order.
+    pub fn point(&self) -> Vec3 {
+        match *self {
+            CurveAt::Point(point) | CurveAt::Velocity { point, .. } | CurveAt::Jet { point, .. } => point,
+        }
+    }
 }
 
 /// The curves and fitting of one kernel ([`crate::OpKind::Curves`]).
@@ -102,6 +146,12 @@ pub trait Curves: Backend {
     /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length
     /// from its start (or from its end when `from_end` is `true`).
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused>;
+    /// `curve` at the parameter `t`, differentiated as far as `order` asks, exactly: closed form
+    /// on a line or conic, the basis functions' own on a spline (weights divided out), the
+    /// segment's on a polyline. `None` where it has no such value there: `t` not finite, a
+    /// vanishing tangent ([`CurveOrder::Jet`]), a traced intersection's derivative
+    /// ([`CurveOrder::Velocity`]). Refused where the kernel cannot evaluate the record.
+    fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused>;
     /// What a fit spline of cubic `pieces` certifies against the points `near` its fit points.
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused>;
     /// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their

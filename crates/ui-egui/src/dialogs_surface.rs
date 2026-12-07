@@ -12,7 +12,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::kernel::{Construction, Continuity};
+use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_panel_layout::continuity::{self, Levels};
 
 use crate::SolveApp;
@@ -245,6 +245,17 @@ pub(crate) fn levels(allowed: &[Continuity]) -> Levels {
     Levels::new(order(allowed.first()), order(allowed.last()))
 }
 
+/// The levels the active kernel builds for `by` (`Construction::offered`), for the shared
+/// continuity picker, keeping `saved`: a saved level it does not build stays shown and kept, never
+/// lowered, as in [`continuity_row`].
+pub(crate) fn offered_keeping(by: Construction, saved: Option<usize>) -> Levels {
+    let offered = levels(&by.offered());
+    match saved {
+        Some(saved) if !offered.contains(saved) => Levels::new(offered.lowest().min(saved), offered.highest().max(saved)),
+        _ => offered,
+    }
+}
+
 /// The continuity picker's hover text in the user's language: a line per level, then `note`.
 pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
     levels.help(|id| solidcraft_ui_text::tr_by_id(id).to_string(), note)
@@ -253,8 +264,8 @@ pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
 /// The one control that chooses a continuity order, wherever one is chosen: the shared
 /// continuity picker (`solidcraft_panel_layout::continuity`, also `ui_kit::continuity`) over
 /// `allowed` (what the construction builds, `Construction::offered`). Its labels name the order
-/// and its code, "Curvature (G2)", and its hover text has a line per order; a value not in
-/// `allowed` shows the first. Tokens: `row, dropdown`.
+/// and its code, "Curvature (G2)", and its hover text has a line per order. A saved value not in
+/// `allowed` (one the active kernel does not build) stays shown and kept. Tokens: `row, dropdown`.
 pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
     continuity_row_noted(host, label, id, value, allowed, None)
 }
@@ -278,11 +289,26 @@ pub(crate) fn continuity_row_noted(
     allowed: &[Continuity],
     note: Option<&str>,
 ) {
-    let mut level = value.order();
     let levels = levels(allowed);
     let help = continuity_help(levels, note);
-    continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
-    if let Some(chosen) = Continuity::from_order(level) {
+    let saved = value.order();
+    if levels.contains(saved) {
+        let mut level = saved;
+        continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
+        if let Some(chosen) = Continuity::from_order(level) {
+            *value = chosen;
+        }
+        return;
+    }
+    // A saved level the active kernel does not offer stays shown and kept, never lowered: the
+    // router hands it to solidcore (counted) or refuses it, naming the kernel.
+    let mut options: Vec<usize> = levels.iter().collect();
+    options.push(saved);
+    options.sort_unstable();
+    let labels: Vec<&str> = options.iter().map(|level| continuity::label(*level)).collect();
+    let mut index = options.iter().position(|level| *level == saved).unwrap_or_default();
+    render(host, [Field::choice(id, label, &mut index, &labels).with_help(&help)]);
+    if let Some(chosen) = options.get(index).copied().and_then(Continuity::from_order) {
         *value = chosen;
     }
 }
@@ -422,8 +448,11 @@ const EXTENTS: [&str; 2] = ["Distance", "To Object"];
 const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
 const EXTEND_LAW: usize = 3;
 
-/// The levels an extension builds beside Natural: Tangent (G1) and Curvature (G2).
-const EXTEND_LEVELS: Levels = Levels::new(1, 2);
+/// The levels an extension offers beside Natural, as the active kernel builds them
+/// (`Construction::Extend`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays shown.
+fn extend_levels(saved: Option<usize>) -> Levels {
+    offered_keeping(Construction::Extend, saved)
+}
 
 /// A stored extension's mode as an index into [`EXTEND_MODES`].
 fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode) -> usize {
@@ -637,10 +666,9 @@ pub(crate) fn rows(
             if *mode != EXTEND_LAW {
                 let mut level = (*mode > 0).then_some(*mode);
                 // Natural's own hover line first, then a line per level.
-                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(EXTEND_LEVELS, None));
-                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, EXTEND_LEVELS, &help, |field| {
-                    render(host, [field])
-                });
+                let levels = extend_levels(level);
+                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(levels, None));
+                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, levels, &help, |field| render(host, [field]));
                 *mode = level.unwrap_or(0);
             }
         }
@@ -1676,7 +1704,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rails, s.active_sketch)).collect();
             (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit), continuity: *continuity }, fill)
         }
-        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next } => {
+        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, .. } => {
             let sels = sheet_sels(app, sketch.0, profiles.as_ref(), curves);
             let direction = match extent.direction {
                 Direction::Positive => 0,
@@ -2054,6 +2082,39 @@ mod tests {
     /// their construction builds. Every level reads as its friendly name with its code after it
     /// ("Curvature (G2)", owner's decision of 2026-12-06) in each complete catalogue and the RTL
     /// ones, its hover line names the code, and the kit's word for it is the kernel's.
+    /// A saved level the construction does not offer (one another kernel left out, or that a
+    /// design kept) stays shown in the row and kept, never lowered to the lowest offered: Match
+    /// offers G1 to G3, and a G4 stays G4 until another level is chosen.
+    #[test]
+    fn a_saved_level_that_is_not_offered_stays_shown_and_kept() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.start", json!({"command": "surface.match"}));
+        h.frames(3);
+        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(Surf::Match { order }), .. }) = h.app.dialog.as_mut() {
+            *order = Continuity::G4;
+        }
+        h.frames(3);
+        assert!(h.widget("Smooth curvature change (G4)").is_some(), "the saved level shows");
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G4 })), "and is kept");
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
+        h.frames(2);
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G2 })), "an offered level is chosen");
+    }
+
+    /// A row that asks the kernel for its levels keeps a saved level outside them shown: Match
+    /// builds G1 to G3, and a saved G4 widens the run to it; nothing saved, or a level inside,
+    /// leaves the kernel's run.
+    #[test]
+    fn offered_levels_keep_a_saved_level_shown() {
+        assert_eq!(offered_keeping(Construction::Match, None), Levels::new(1, 3));
+        assert_eq!(offered_keeping(Construction::Match, Some(2)), Levels::new(1, 3));
+        assert_eq!(offered_keeping(Construction::Match, Some(4)), Levels::new(1, 4));
+        assert_eq!(offered_keeping(Construction::Extend, None), Levels::new(1, 2), "Tangent and Curvature beside Natural");
+    }
+
     #[test]
     fn continuity_rows_name_the_level_then_its_code() {
         crate::i18n::install();
