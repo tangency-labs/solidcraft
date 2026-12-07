@@ -147,6 +147,8 @@ mod tests {
         with(Arc::new(Named("probe")), || {
             assert_eq!(Construction::Bridge.offered(), [Continuity::G0, Continuity::G1]);
             assert_eq!(Construction::Match.offered(), [Continuity::G1]);
+            assert_eq!(Construction::Fillet.offered(), [Continuity::G1], "a fillet's G2 round is solidcore's");
+            assert_eq!(Construction::Extend.offered(), [Continuity::G1]);
             assert!(Continuity::G1.built_by(Construction::Bridge).is_ok());
             assert!(Continuity::G3.built_by(Construction::Bridge).is_ok(), "solidcore builds it");
             assert!(fallbacks().iter().any(|(what, _)| what.contains("at g3: probe does not build it")), "{:?}", fallbacks());
