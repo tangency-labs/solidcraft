@@ -3100,7 +3100,7 @@ mod cad_geom_pins {
         }
     }
 
-    /// A small deterministic generator (SplitMix64).
+    /// A small deterministic generator (`SplitMix64`).
     struct Gen(u64);
 
     impl Gen {
@@ -3137,8 +3137,10 @@ mod cad_geom_pins {
                 1 => f64::from_bits(self.next()),
                 2 => 1.0 + ((r >> 11) as f64 / (1u64 << 53) as f64) * 1e-12,
                 _ => {
-                    ((r >> 11) as f64 / (1u64 << 53) as f64 - 0.5)
-                        * 10f64.powi(((r >> 3) % 13) as i32 - 6)
+                    const SCALE: [f64; 13] = [
+                        1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6,
+                    ];
+                    ((r >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * SCALE[((r >> 3) % 13) as usize]
                 }
             }
         }
