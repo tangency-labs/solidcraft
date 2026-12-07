@@ -608,7 +608,8 @@ impl Brep {
 
     /// Hollowed to a wall of `thickness` (negative: inside the original surface, positive:
     /// outside), open at the faces nearest to `open_faces` (each within `tolerance`); none gives
-    /// a closed hollow body. An inward wall that leaves no room inside is [`Error::NoRoom`]; one
+    /// a closed hollow body. An inward wall that leaves no room inside is
+    /// [`Error::WallLeavesNoRoom`]; one
     /// whose walls would just meet (a hole exactly twice the wall from a side) is
     /// [`Error::WallsTouch`]. A shell that fails on a body with a face whose outline touches
     /// itself (a pad's corner on its face's edge) is [`Error::OutlineTouches`].
