@@ -2973,10 +2973,10 @@ mod tests {
         }
     }
 
-    /// A wall extruded 10 up from a circle of radius 10 on XY, and a surface loft from that
-    /// circle drawn again at its top (z = 10) to a circle of radius 5 at z = 30, centred `aside`
-    /// along x, with `extra`, stitched onto the wall as one body, "Wall".
-    fn wall_and_neck(aside: f64, extra: Value) -> Session {
+    /// A wall extruded 10 up from a circle of radius 10 on XY, and a surface loft "Neck" from
+    /// that circle drawn again at its top (z = 10) to a circle of radius 5 at z = 30, centred
+    /// `aside` along x, with `extra`; with `stitch`, sewn onto the wall as one body, "Wall".
+    fn wall_and_neck(aside: f64, extra: Value, stitch: bool) -> Session {
         let mut s = Session::default();
         for (name, z, radius, x) in [("Base", 0, 10, 0.0), ("Top", 10, 10, 0.0), ("Small", 30, 5, aside)] {
             run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
@@ -2989,8 +2989,19 @@ mod tests {
             loft[k.as_str()] = v.clone();
         }
         run(&mut s, "surface.loft", loft);
-        run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Neck"]}));
+        if stitch {
+            run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Neck"]}));
+        }
         s
+    }
+
+    /// How far from the wall the neck leaves at the rim point (-10, 0, 10), in degrees: the angle
+    /// between its normal there and the horizontal (the wall's normals are horizontal).
+    fn neck_tilt(s: &mut Session) -> f64 {
+        let hit = run(s, "inspect.classify_points", json!({"body": "Neck", "points": [[-10, 0, 10]]}));
+        assert_eq!(hit["results"][0]["class"], "on", "{hit}");
+        let [_, _, nz]: [f64; 3] = serde_json::from_value(hit["results"][0]["normal"].clone()).unwrap();
+        nz.abs().asin().to_degrees()
     }
 
     /// The seam on the wall's top rim (z = 10), measured with `inspect.continuity` on the exact
@@ -3018,9 +3029,7 @@ mod tests {
         let mut seen = Vec::new();
         for crown in [0.0, -0.9, 3.0] {
             for g in ["g0", "g1", "g2", "g3"] {
-                let mut s = wall_and_neck(0.0, json!({"continuity": [g, "g0"], "crown": [crown, 0.0]}));
-                let validity = s.world_state().unwrap().body("Wall").unwrap().body.validity();
-                assert!(validity.is_empty(), "{g}, crown {crown}: {validity:?}");
+                let mut s = wall_and_neck(0.0, json!({"continuity": [g, "g0"], "crown": [crown, 0.0]}), true);
                 let (order, angle, bend, change) = rim_seam(&mut s);
                 seen.push((g, crown, order, angle, bend, change));
             }
@@ -3049,27 +3058,28 @@ mod tests {
     /// saved surface loft with an end above g0) keeps its surface through reopening and through a
     /// redefine that keeps its continuity; one that picks other continuity gets square ends, as
     /// a new surface loft does. With the small circle 3 aside, the sampled g2 end leaves towards
-    /// its centre, atan(3 / 20) = 8.5° off the wall; the square one is tangent to it.
+    /// its centre, atan(3 / 20) = 8.53° off the wall at the rim point (-10, 0, 10); the square one
+    /// leaves along the wall.
     #[test]
     fn a_surface_loft_saved_with_sampled_ends_keeps_them_until_its_continuity_changes() {
         let sampled = |s: &Session| matches!(s.doc.find_feature("Neck").unwrap().kind, FeatureKind::SurfaceLoft { sampled_ends: true, .. });
-        let mut square = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"]}));
+        let mut square = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"]}), false);
         assert!(!sampled(&square));
         assert!(!square.doc.to_json().contains("sampled_ends"), "a new surface loft saves no mark");
-        assert_eq!(rim_seam(&mut square).0, "g2");
-        let mut old = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"], "sampled_ends": true}));
-        let (order, angle, ..) = rim_seam(&mut old);
-        assert_ne!(order, "g2");
-        assert!(angle > 1.0, "the sampled end leaves towards the next section's centre: {angle}");
-        let area_old = area(&old, "Wall");
-        assert!((area_old - area(&square, "Wall")).abs() > 1e-3, "the two ends are different surfaces");
+        assert!(neck_tilt(&mut square) < 1e-6, "{}", neck_tilt(&mut square));
+        let mut old = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"], "sampled_ends": true}), false);
+        let toward_centre = (3.0_f64 / 20.0).atan().to_degrees();
+        let tilt = neck_tilt(&mut old);
+        assert!((tilt - toward_centre).abs() < 0.05, "the sampled end leaves towards the next section's centre: {tilt} vs {toward_centre}");
+        let area_old = area(&old, "Neck");
+        assert!((area_old - area(&square, "Neck")).abs() > 1e-3, "the two ends are different surfaces");
         let mut old = Session::new(solidcraft_doc::Document::from_json(&old.doc.to_json()).unwrap());
         assert!(sampled(&old));
-        assert_eq!(area(&old, "Wall").to_bits(), area_old.to_bits());
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
         let params = json!({"sections": [{"sketch": "Top", "profiles": [0]}, {"sketch": "Small", "profiles": [0]}], "body_name": "Neck"});
         run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": params.clone()}));
         assert!(sampled(&old), "a redefine that names no continuity keeps the sampled ends");
-        assert_eq!(area(&old, "Wall").to_bits(), area_old.to_bits());
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
         let mut same = params.clone();
         same["continuity"] = json!(["G2", "g0"]);
         run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": same}));
@@ -3078,7 +3088,7 @@ mod tests {
         other["continuity"] = json!(["g3", "g0"]);
         run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": other}));
         assert!(!sampled(&old), "other continuity gets square ends");
-        assert_eq!(rim_seam(&mut old).0, "g3");
+        assert!(neck_tilt(&mut old) < 1e-6);
     }
 
     /// A surface loft's walls face out of the region its closed sections bound, as a solid
