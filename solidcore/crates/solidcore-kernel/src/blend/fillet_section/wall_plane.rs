@@ -20,6 +20,12 @@
 //! offset row, by at most the fit's bound (a rational quadratic arc's point is a convex
 //! combination of its control points, the plane foot's weight at most the whole).
 //!
+//! Its certificate on reload ([`super::recertify`] with "Certify geometry" on) is the same
+//! closed form read from the definition alone ([`closed_form_distance`]): the faces read as
+//! the build reads them ([`ClosedForm`]), the leader proved the profile, and the net's plane
+//! row proved against the exact offset by the fit's own certificate
+//! ([`certify_offset_piece`]); a traced net between such faces is proved as before.
+//!
 //! Anything else is left to the traced build (`None`): a law, another section, a face that is
 //! not such a pair, a profile that is not a closed polynomial cubic, a loop that does not run
 //! from the profile's start, an offset the fit cannot prove (one that folds), or a result
@@ -30,6 +36,7 @@
 //! | Rust                       | Upstream |
 //! |----------------------------|----------|
 //! | [`wall_and_plane_round`]   | none     |
+//! | [`closed_form_distance`]   | none     |
 //!
 //! Deviations: none (no upstream counterpart).
 
@@ -41,7 +48,8 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::nurbs::planar_offset::{
-    bezier_pieces, fit_planar_offset, profile_on_knots, PlanarSpline,
+    bezier_pieces, certify_offset_piece, fit_planar_offset, profile_on_knots, restrict,
+    PlanarSpline, ProfilePiece,
 };
 use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -224,6 +232,106 @@ fn curve_like(
     Ok(c)
 }
 
+/// A definition of one radius between such a pair, in closed form: the plane and its frame,
+/// the wall, which support is the plane, the ball centre's height off the plane and the
+/// plane foot's offset from the profile along the profile's right normal, and the profile
+/// as its Bezier pieces in the plane's frame. One reading of the faces, for the build and
+/// for the certificate ([`closed_form_distance`]).
+struct ClosedForm {
+    plane: PlaneFrame,
+    wall: Wall,
+    /// The plane's index among the supports.
+    ip: usize,
+    ex: Vec3,
+    ey: Vec3,
+    /// The ball centre's height off the plane, along its normal.
+    h: f64,
+    /// The plane foot's offset from the profile, along its right normal.
+    d: f64,
+    /// The wall's linear parameter at the centre's height.
+    lin: f64,
+    profile: Vec<ProfilePiece>,
+}
+
+impl ClosedForm {
+    /// The closed form of a ball of `radius` on `sides` of `faces` (each +-1 along its
+    /// face's normal, as the station's system reads them: the centre is the foot plus the
+    /// side times the radius times the unit `S_u x S_v`). `None` where the faces are not a
+    /// plane and a wall that is its profile pushed straight out of it, or the centre's
+    /// height is off the wall.
+    ///
+    /// The plane's `S_u x S_v` is its frame's normal `n`, so the centre is at height
+    /// `side_plane r`. The wall is `base(t) + lambda push`, `push = along n`, so its
+    /// `S_u x S_v` is `base' x push = along (base' x n)`, and `base' x n` is the profile's
+    /// right normal in the frame `(ex, ey, n)`; reversed where the wall's u is the push.
+    fn of(k: &Kernel, faces: [&Surface; 2], sides: [f64; 2], radius: f64) -> Result<Option<Self>> {
+        if !(radius > 0.0 && radius.is_finite()) || sides.iter().any(|s| s.abs() != 1.0) {
+            return Ok(None);
+        }
+        let [f0, f1] = faces;
+        let (ip, plane) = match (PlaneFrame::of(k, f0)?, PlaneFrame::of(k, f1)?) {
+            (Some(p), None) => (0usize, p),
+            (None, Some(p)) => (1usize, p),
+            _ => return Ok(None),
+        };
+        let iw = 1 - ip;
+        let Some(wall) = Wall::of(if iw == 0 { f0 } else { f1 }, plane.n)? else {
+            return Ok(None);
+        };
+        let along = wall.push.dot(plane.n);
+        let Some(ex) = unit(plane.u) else {
+            return Ok(None);
+        };
+        let ey = plane.n.cross(ex);
+        let (Some(&b0), Some(&s_p), Some(&s_w)) = (wall.base.first(), sides.get(ip), sides.get(iw))
+        else {
+            return Ok(None);
+        };
+        if along == 0.0 || !along.is_finite() {
+            return Ok(None);
+        }
+        let h = s_p * radius;
+        // the wall's linear parameter there: on the wall
+        let share = (h - (b0 - plane.o).dot(plane.n)) / along;
+        if !(-SHAPE_REL..=1.0 + SHAPE_REL).contains(&share) {
+            return Ok(None);
+        }
+        let lin = wall.lin[0] + share * (wall.lin[1] - wall.lin[0]);
+        let flip = if wall.swapped { -1.0 } else { 1.0 };
+        let d = s_w * radius * along.signum() * flip;
+        let to2 = |x: Point3| Point2::new((x - plane.o).dot(ex), (x - plane.o).dot(ey));
+        let profile = PlanarSpline {
+            knots: wall.knots.clone(),
+            points: wall.base.iter().map(|&b| to2(b)).collect(),
+        };
+        let Some(profile) = bezier_pieces(&profile) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            plane,
+            wall,
+            ip,
+            ex,
+            ey,
+            h,
+            d,
+            lin,
+            profile,
+        }))
+    }
+
+    /// A point's coordinates in the plane's frame.
+    fn to2(&self, x: Point3) -> Point2 {
+        let r = x - self.plane.o;
+        Point2::new(r.dot(self.ex), r.dot(self.ey))
+    }
+
+    /// The point of the frame's `p` at `height` off the plane.
+    fn at(&self, p: Point2, height: f64) -> Point3 {
+        self.plane.o + self.ex * p.x + self.ey * p.y + self.plane.n * height
+    }
+}
+
 /// The round of `radius` between the plane and the wall among `faces` (the surfaces the
 /// ball rolls on), on the profile's parameter mapped onto the traced rails' interval: the
 /// net by its definition, and the rails, uv curves and centre line replaced by the net's
@@ -233,7 +341,7 @@ fn curve_like(
 /// # Errors
 ///
 /// Those of the evaluations; a failure of the closed form itself is `None`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn wall_and_plane_round(
     k: &Kernel,
     tol: f64,
@@ -247,53 +355,40 @@ pub fn wall_and_plane_round(
         return Ok(None);
     }
     let [f0, f1] = faces;
-    let (ip, plane) = match (PlaneFrame::of(k, f0)?, PlaneFrame::of(k, f1)?) {
-        (Some(p), None) => (0usize, p),
-        (None, Some(p)) => (1usize, p),
-        _ => return Ok(None),
-    };
-    let iw = 1 - ip;
-    let wall_face = if iw == 0 { f0 } else { f1 };
-    let Some(wall) = Wall::of(wall_face, plane.n)? else {
-        return Ok(None);
-    };
     let [rail0, rail1] = rails;
+    let [uv0, uv1] = uvs;
     let ivl = rail0.natural_interval();
     let (c0, c1) = (ivl.min(), ivl.max());
     if c1 <= c0 || c1.is_nan() || c0.is_nan() {
         return Ok(None);
     }
-    let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
-    // the ball's centre at the start: its height off the plane is the radius
+    // the ball's sides, as the traced build reads them: from its centre to each foot
+    // against the face's normal there
     let centre0 = center.evaluate_point(c0)?;
-    let h = (centre0 - plane.o).dot(plane.n);
-    if (h.abs() - radius).abs() > tol {
-        return Ok(None);
+    let mut sides = [0.0_f64; 2];
+    for (sd, (face, (uv, rail))) in sides.iter_mut().zip(
+        [f0, f1]
+            .into_iter()
+            .zip([&*uv0, &*uv1].into_iter().zip([&*rail0, &*rail1])),
+    ) {
+        let q = uv.evaluate_point(c0)?;
+        let nrm = face
+            .evaluate_normal(k, Point2::new(q.x, q.y), Side::Left, Side::Left)?
+            .unitize()?;
+        *sd = if (centre0 - rail.evaluate_point(c0)?).dot(nrm) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
     }
-    // the profile at the centre's height (the wall's foot) and in the plane (the corner)
-    let along = wall.push.dot(plane.n);
-    if along == 0.0 {
-        return Ok(None);
-    }
-    let Some(&b0) = wall.base.first() else {
+    let Some(cf) = ClosedForm::of(k, faces, sides, radius)? else {
         return Ok(None);
     };
-    let base_h = (b0 - plane.o).dot(plane.n);
-    let lam_c = (h - base_h) / along; // the wall's linear parameter's share at the centre
-                                      // the plane's frame: 2D coordinates of the profile
-    let Some(ex) = unit(plane.u) else {
-        return Ok(None);
-    };
-    let ey = plane.n.cross(ex);
-    let to2 = |x: Point3| Point2::new((x - plane.o).dot(ex), (x - plane.o).dot(ey));
-    let at = |p: Point2, height: f64| plane.o + ex * p.x + ey * p.y + plane.n * height;
-    let profile = PlanarSpline {
-        knots: wall.knots.clone(),
-        points: wall.base.iter().map(|&b| to2(b)).collect(),
-    };
-    let Some(pieces) = bezier_pieces(&profile) else {
-        return Ok(None);
-    };
+    let (ip, iw) = (cf.ip, 1 - cf.ip);
+    let wall_face = if iw == 0 { f0 } else { f1 };
+    let rail_w: &BSplineCurve = if iw == 0 { rail0 } else { rail1 };
+    let (h, d) = (cf.h, cf.d);
+    let pieces = &cf.profile;
     let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
         return Ok(None);
     };
@@ -310,7 +405,7 @@ pub fn wall_and_plane_round(
     if (rw1 - rw0).length() > tol {
         return Ok(None);
     }
-    if (rw0 - at(p_start, h)).length() > tol {
+    if (rw0 - cf.at(p_start, h)).length() > tol {
         return Ok(None);
     }
     let dr = rail_w.evaluate(c0, 1, false, false)?;
@@ -321,28 +416,28 @@ pub fn wall_and_plane_round(
     let Some(dr) = dr.get(1).copied() else {
         return Ok(None);
     };
-    let d3 = ex * d_prof.x + ey * d_prof.y;
+    let d3 = cf.ex * d_prof.x + cf.ey * d_prof.y;
     if dr.dot(d3) <= 0.0 {
         return Ok(None);
     }
-    // the side of the profile the ball is on: its right normal's sign
+    // the traced ball's centre at the start is the closed form's
     let len = (d_prof.x * d_prof.x + d_prof.y * d_prof.y).sqrt();
     if len <= 0.0 {
         return Ok(None);
     }
     let n_right = Point2::new(d_prof.y / len, -d_prof.x / len);
-    let c2 = to2(centre0);
-    let off = Point2::new(c2.x - p_start.x, c2.y - p_start.y);
-    let across = off.x * n_right.x + off.y * n_right.y;
-    if (across.abs() - radius).abs() > tol {
+    let centre_cf = cf.at(
+        Point2::new(p_start.x + d * n_right.x, p_start.y + d * n_right.y),
+        h,
+    );
+    if (centre_cf - centre0).length() > tol {
         return Ok(None);
     }
-    let d = if across > 0.0 { radius } else { -radius };
     // the offset, and the profile on its knots
-    let Some(fit) = fit_planar_offset(&pieces, d, FIT_SHARE * tol) else {
+    let Some(fit) = fit_planar_offset(pieces, d, FIT_SHARE * tol) else {
         return Ok(None);
     };
-    let Some(prof) = profile_on_knots(&pieces, &fit.curve.knots) else {
+    let Some(prof) = profile_on_knots(pieces, &fit.curve.knots) else {
         return Ok(None);
     };
     if prof.points.len() != fit.curve.points.len() {
@@ -362,10 +457,10 @@ pub fn wall_and_plane_round(
         }
     }
     // the rows: the wall's foot, the corner, the plane's foot; the centre line
-    let wall_row: Vec<Point3> = prof.points.iter().map(|&p| at(p, h)).collect();
-    let corner_row: Vec<Point3> = prof.points.iter().map(|&p| at(p, 0.0)).collect();
-    let plane_row: Vec<Point3> = fit.curve.points.iter().map(|&p| at(p, 0.0)).collect();
-    let centre_row: Vec<Point3> = fit.curve.points.iter().map(|&p| at(p, h)).collect();
+    let wall_row: Vec<Point3> = prof.points.iter().map(|&p| cf.at(p, h)).collect();
+    let corner_row: Vec<Point3> = prof.points.iter().map(|&p| cf.at(p, 0.0)).collect();
+    let plane_row: Vec<Point3> = fit.curve.points.iter().map(|&p| cf.at(p, 0.0)).collect();
+    let centre_row: Vec<Point3> = fit.curve.points.iter().map(|&p| cf.at(p, h)).collect();
     let (row0, row1) = if iw == 0 {
         (&wall_row, &plane_row)
     } else {
@@ -396,7 +491,7 @@ pub fn wall_and_plane_round(
     // the uv curves: the wall's an iso line (its curved parameter t is linear in s: the
     // Greville abscissae of t's knots), the plane's the plane foot's own (u, v)
     let full_t: Vec<f64> = fit.curve.knots.clone();
-    let lin = wall.lin[0] + lam_c * (wall.lin[1] - wall.lin[0]);
+    let lin = cf.lin;
     let greville: Vec<f64> = (0..prof.points.len())
         .map(|i| {
             let s: f64 = full_t.iter().skip(i + 1).take(3).sum();
@@ -406,7 +501,7 @@ pub fn wall_and_plane_round(
     let wall_uv: Vec<Point3> = greville
         .iter()
         .map(|&t| {
-            if wall.swapped {
+            if cf.wall.swapped {
                 Point3::new(lin, t, 0.0)
             } else {
                 Point3::new(t, lin, 0.0)
@@ -416,11 +511,10 @@ pub fn wall_and_plane_round(
     let plane_uv: Vec<Point3> = plane_row
         .iter()
         .map(|&x| {
-            let q = plane.uv(x);
+            let q = cf.plane.uv(x);
             Point3::new(q.x, q.y, 0.0)
         })
         .collect();
-    let [uv0, uv1] = uvs;
     let (wall_uv_model, plane_uv_model) = if iw == 0 {
         (&*uv0, &*uv1)
     } else {
@@ -456,27 +550,11 @@ pub fn wall_and_plane_round(
             }
         }
     }
-    // the sides, as the traced build reads them: from the centre to each foot against the
-    // face's normal there
-    let (new_uv0, new_uv1, new_rail0, new_rail1) = if iw == 0 {
-        (&new_wall_uv, &new_plane_uv, &new_wall_rail, &new_plane_rail)
+    let (new_uv0, new_uv1) = if iw == 0 {
+        (&new_wall_uv, &new_plane_uv)
     } else {
-        (&new_plane_uv, &new_wall_uv, &new_plane_rail, &new_wall_rail)
+        (&new_plane_uv, &new_wall_uv)
     };
-    let mut sides = [0.0_f64; 2];
-    let c_start = new_centre.evaluate_point(c0)?;
-    for (sd, (face, (uv, rail))) in sides.iter_mut().zip(
-        [f0, f1]
-            .into_iter()
-            .zip([new_uv0, new_uv1].into_iter().zip([new_rail0, new_rail1])),
-    ) {
-        let q = uv.evaluate_point(c0)?;
-        let nrm = face
-            .evaluate_normal(k, Point2::new(q.x, q.y), Side::Left, Side::Left)?
-            .unitize()?;
-        let off = c_start - rail.evaluate_point(c0)?;
-        *sd = if off.dot(nrm) >= 0.0 { 1.0 } else { -1.0 };
-    }
     let rounding = 3.0 * super::recertify::precision_floor(k, faces, 1, &net)?;
     let input = BlendDefinitionInput {
         supports: faces,
@@ -528,4 +606,441 @@ pub fn wall_and_plane_round(
     *uv1 = u1;
     *center = new_centre;
     Ok(Some(Surface::from(blend)))
+}
+
+/// Whether `x` is above zero (false for NaN).
+fn positive(x: f64) -> bool {
+    x.partial_cmp(&0.0) == Some(core::cmp::Ordering::Greater)
+}
+
+/// How far, relative to the profile's size, the leader may be from the wall's profile at
+/// the centre's height for its definition to be the closed form: rounding of the build's
+/// blossoms and maps (a few units in the last place), far below the bound's floor.
+const LEADER_REL: f64 = 1.0e3 * f64::EPSILON;
+
+/// The certified distance of a blend's net from its definition where the definition is a
+/// round of one radius between such a pair, its leader the wall's profile at the centre's
+/// height on an increasing affine map of the profile's parameter (the closed form's build);
+/// `None` where it is not, or where the net is not proved within `bound` this way (the
+/// caller then proves it as a traced net). The blend is in its own frame
+/// ([`super::recertify`]); `shift` is that move's rounding.
+///
+/// There the definition's rows at s are exact: the wall's foot is the leader `L(s)` (the
+/// ball's section is square to it, and the wall's normal there is the profile's), the
+/// corner is `L(s)` in the plane, the plane's foot the offset `O(s)` of `L(s)` in the plane
+/// by `d` along its right normal, with the quarter circle's weights `[1, cos 45, 1]`. For
+/// each Bezier piece of the net, over `[s0, s1] x [t0, t1]` of the definition's (s, t):
+///
+/// - the reference H: the exact rows on `[s0, s1]` (the leader's piece cut there, at the
+///   two heights), the plane's row the net's own (its piece re-expressed over the whole
+///   section), on the arc's weights, re-expressed over `[t0, t1]`;
+/// - `|B - H|` by the two control nets ([`super::recertify::net_distance`]), with the
+///   rounding of that re-expression;
+/// - `|H - S|`: H and S differ only in the plane's row, by `F(s) - O(s)`, so at t by
+///   `N_j(t) w_j / W(t)` times it, at most `|F - O|` on `[0, 1]` and, past it, the largest of
+///   `N_j(t)^2`-type numerators at the ends over `W` at the point nearest `1/2` (each is
+///   convex in t, `W` a convex parabola); `|F - O|` is the offset's certificate
+///   ([`certify_offset_piece`], the build's) plus the row's height off the plane.
+///
+/// The bound is the largest over the pieces of those, the floor
+/// ([`super::recertify::precision_floor`], above the rows' rounding) and `shift`.
+///
+/// # Errors
+///
+/// Those of the evaluations; a net that is not this form is `None`, never an error.
+pub(super) fn closed_form_distance(
+    k: &Kernel,
+    pb: &ProceduralBlend,
+    bound: f64,
+    shift: f64,
+) -> Result<Option<f64>> {
+    use super::recertify::{extrapolate_curve, net_distance, pieces, precision_floor, Hpt};
+    let def = pb.definition();
+    if def.order != 1
+        || def.law.is_some()
+        || def.chamfer.is_some()
+        || def.offsets[0] != def.offsets[1]
+        || !positive(bound)
+    {
+        return Ok(None);
+    }
+    let radius = def.offsets[0];
+    let supports = pb.supports();
+    let Some(cf) = ClosedForm::of(k, supports, def.sides, radius)? else {
+        return Ok(None);
+    };
+    // the leader: the profile at the centre's height, on an increasing affine map of its
+    // parameter (each of its pieces the profile's cut to its range, to rounding)
+    let lc = def.leader.canonical()?;
+    if lc.degree != 3 || lc.knots.len() != lc.knot_multiplicities.len() {
+        return Ok(None);
+    }
+    if let Some(&w0) = lc.weights.first() {
+        if lc.weights.iter().any(|&w| w != w0) {
+            return Ok(None);
+        }
+    }
+    let full: Vec<f64> = lc
+        .knots
+        .iter()
+        .zip(&lc.knot_multiplicities)
+        .flat_map(|(&x, &m)| core::iter::repeat_n(x, m))
+        .collect();
+    let mut size = radius.max(1.0);
+    let mut off = 0.0_f64;
+    let mut pts = Vec::with_capacity(lc.control_points.len());
+    for &x in &lc.control_points {
+        let p = cf.to2(x);
+        size = size.max(p.x.abs()).max(p.y.abs());
+        off = off.max(((x - cf.plane.o).dot(cf.plane.n) - cf.h).abs());
+        pts.push(p);
+    }
+    let Some(leader) = bezier_pieces(&PlanarSpline {
+        knots: full,
+        points: pts,
+    }) else {
+        return Ok(None);
+    };
+    let (Some(l_first), Some(l_last), Some(p_first), Some(p_last)) = (
+        leader.first(),
+        leader.last(),
+        cf.profile.first(),
+        cf.profile.last(),
+    ) else {
+        return Ok(None);
+    };
+    let (la, lb, ta, tb) = (l_first.a, l_last.b, p_first.a, p_last.b);
+    if !(positive(lb - la) && positive(tb - ta)) {
+        return Ok(None);
+    }
+    let to_t = |s: f64| ta + (s - la) * (tb - ta) / (lb - la);
+    let room = |a: f64, b: f64| LEADER_REL * (a.abs() + b.abs()).max(1.0);
+    let mut apart = off;
+    for lp in &leader {
+        let (ua, ub) = (to_t(lp.a), to_t(lp.b));
+        let mid = 0.5 * (ua + ub);
+        let Some(pc) = cf.profile.iter().find(|p| p.a <= mid && mid <= p.b) else {
+            return Ok(None);
+        };
+        if ua < pc.a - room(pc.a, pc.b) || ub > pc.b + room(pc.a, pc.b) {
+            return Ok(None);
+        }
+        let span = pc.b - pc.a;
+        let cut = restrict(
+            &pc.cps,
+            ((ua - pc.a) / span).clamp(0.0, 1.0),
+            ((ub - pc.a) / span).clamp(0.0, 1.0),
+        );
+        for (p, q) in cut.iter().zip(&lp.cps) {
+            apart = apart.max(crate::math::det::hypot(p.x - q.x, p.y - q.y));
+        }
+    }
+    if apart > LEADER_REL * size {
+        return Ok(None);
+    }
+    // the net, piece by piece
+    let floor = precision_floor(k, supports, 1, pb.net())?;
+    let Ok(net_pieces) = pieces(pb, 3) else {
+        return Ok(None);
+    };
+    let c = core::f64::consts::FRAC_1_SQRT_2;
+    let arc_w = [1.0, c, 1.0];
+    // the plane's foot is the row of the plane's support
+    let jf = if cf.ip == 0 { 0 } else { 2 };
+    let jw = 2 - jf;
+    let weight = |t: f64| 1.0 - 2.0 * (1.0 - c) * t * (1.0 - t);
+    let mut achieved = 0.0_f64;
+    for piece in &net_pieces {
+        k.check_cancelled("blend::fillet_section::wall_plane")?;
+        let ([s0, s1], [t0, t1]) = (piece.s, piece.t);
+        if !(positive(s1 - s0) && positive(t1 - t0) && t0.is_finite() && t1.is_finite()) {
+            return Ok(None);
+        }
+        let mid = 0.5 * (s0 + s1);
+        let Some(lp) = leader.iter().find(|p| p.a <= mid && mid <= p.b) else {
+            return Ok(None);
+        };
+        if s0 < lp.a - room(lp.a, lp.b) || s1 > lp.b + room(lp.a, lp.b) {
+            return Ok(None);
+        }
+        let span = lp.b - lp.a;
+        let exact = restrict(
+            &lp.cps,
+            ((s0 - lp.a) / span).clamp(0.0, 1.0),
+            ((s1 - lp.a) / span).clamp(0.0, 1.0),
+        );
+        // the net's plane row over the whole section: the piece re-expressed (a reference
+        // curve only: its own rounding is not the bound's)
+        let (q0, q1) = ((0.0 - t0) / (t1 - t0), (1.0 - t0) / (t1 - t0));
+        let mut free = Vec::with_capacity(4);
+        for row in &piece.net {
+            let (whole, _) = extrapolate_curve(row, q0, q1)?;
+            let Some(&(p, w)) = whole.get(jf) else {
+                return Ok(None);
+            };
+            if !positive(w) {
+                return Ok(None);
+            }
+            free.push(p * (1.0 / w));
+        }
+        if free.len() != 4 || exact.len() != 4 {
+            return Ok(None);
+        }
+        // H over the section, then over the piece's range across
+        let mut h_net: Vec<Vec<Hpt>> = Vec::with_capacity(4);
+        let mut rounding = 0.0_f64;
+        for (&e, &f) in exact.iter().zip(&free) {
+            let row: Vec<Hpt> = (0..3)
+                .map(|j| {
+                    let x = if j == jf {
+                        f
+                    } else if j == jw {
+                        cf.at(e, cf.h)
+                    } else {
+                        cf.at(e, 0.0)
+                    };
+                    {
+                        let w = arc_w.get(j).copied().unwrap_or(f64::NAN);
+                        (x * w, w)
+                    }
+                })
+                .collect();
+            if t0 == 0.0 && t1 == 1.0 {
+                h_net.push(row);
+            } else {
+                let (cut, err) = extrapolate_curve(&row, t0, t1)?;
+                rounding = rounding.max(err);
+                h_net.push(cut);
+            }
+        }
+        let mut dist = net_distance(&piece.net, &h_net)?;
+        if rounding > 0.0 {
+            // (as `recertify` counts a re-expression's rounding)
+            let flat: Vec<Hpt> = h_net.iter().flatten().copied().collect();
+            let w_min = flat.iter().fold(f64::INFINITY, |m, q| m.min(q.1)) - rounding;
+            let reach = flat
+                .iter()
+                .fold(0.0_f64, |m, &(p, w)| m.max(p.length() / w));
+            if !positive(w_min) {
+                return Ok(None);
+            }
+            dist += rounding * (2.0 + reach) / w_min;
+        }
+        // the plane row's share of H at t: N_j w_j / W
+        let num = |t: f64| {
+            let b = if jf == 0 { 1.0 - t } else { t };
+            b * b
+        };
+        let mut share = num(t0).max(num(t1)) / weight(0.5_f64.clamp(t0, t1));
+        if t0 >= 0.0 && t1 <= 1.0 {
+            share = share.min(1.0);
+        }
+        let height = free.iter().fold(0.0_f64, |m, &x| {
+            m.max((x - cf.plane.o).dot(cf.plane.n).abs())
+        });
+        let target = (bound - dist - shift - floor) / share - height;
+        if !positive(target) {
+            return Ok(None);
+        }
+        let fz: Vec<Point2> = free.iter().map(|&x| cf.to2(x)).collect();
+        let Some(cert) = certify_offset_piece(&exact, &fz, cf.d, target) else {
+            return Ok(None);
+        };
+        let total = dist + share * (cert + height) + shift + floor;
+        if total.partial_cmp(&bound) == Some(core::cmp::Ordering::Greater) || total.is_nan() {
+            return Ok(None);
+        }
+        achieved = achieved.max(total);
+    }
+    // (the closed form read as the definition reads it: its ball at one station, within the
+    // bound; a check of the signs above, not the proof)
+    if let Some(lp) = leader.first() {
+        let s = 0.5 * (lp.a + lp.b);
+        let cut = restrict(&lp.cps, 0.0, 0.5);
+        let (Some(&p), Some(&q)) = (cut.last(), cut.get(2)) else {
+            return Ok(None);
+        };
+        let (vx, vy) = (p.x - q.x, p.y - q.y);
+        let len = crate::math::det::hypot(vx, vy);
+        if !positive(len) {
+            return Ok(None);
+        }
+        let o = Point2::new(p.x + cf.d * vy / len, p.y - cf.d * vx / len);
+        let (foot_w, corner, foot_p) = (cf.at(p, cf.h), cf.at(p, 0.0), cf.at(o, 0.0));
+        let rows = if jf == 0 {
+            [foot_p, corner, foot_w]
+        } else {
+            [foot_w, corner, foot_p]
+        };
+        let expect =
+            (rows[0] * 0.25 + rows[1] * (0.5 * c) + rows[2] * 0.25) * (1.0 / (0.5 + 0.5 * c));
+        let Ok(at) = super::definition::evaluate_definition(k, pb, s, 0.5, 0, 0, false) else {
+            return Ok(None);
+        };
+        let Some(e) = at.first().and_then(|r| r.first()).copied() else {
+            return Ok(None);
+        };
+        if !matches!(
+            (e - expect).length().partial_cmp(&bound),
+            Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+        ) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(achieved))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surface::plane::Plane;
+
+    fn curve(dim: u64, cps: &[Point3], knots: &[f64], mults: &[usize]) -> BSplineCurve {
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim,
+            degree: if cps.len() == 2 { 1 } else { 3 },
+            control_points: cps,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: mults,
+            knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap()
+    }
+
+    /// A closed cubic profile (a rounded blob, counter-clockwise seen from +z, its seam a
+    /// C0 joint) pushed from z = -5 to the plane z = 0, and the traced inputs the build reads:
+    /// a ball of radius 1 inside it under the plane (the top edge of a boss rounded).
+    #[allow(clippy::type_complexity)]
+    fn blob_round() -> (Kernel, [Surface; 2], [BSplineCurve; 5]) {
+        let k = Kernel::default();
+        let pts = [
+            (10.0, 0.0),
+            (10.0, 6.0),
+            (4.0, 9.0),
+            (-6.0, 8.0),
+            (-10.0, 0.0),
+            (-7.0, -8.0),
+            (3.0, -9.0),
+            (10.0, -6.0),
+            (10.0, 0.0),
+        ];
+        let knots = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mults = [4, 1, 1, 1, 1, 1, 4];
+        let mut cps = Vec::new();
+        for &(x, y) in &pts {
+            cps.push(Point3::new(x, y, -5.0));
+            cps.push(Point3::new(x, y, 0.0));
+        }
+        let wall = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 3,
+            v_degree: 1,
+            control_points: &cps,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &mults,
+            v_multiplicities: &[2, 2],
+            u_knots: &knots,
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap();
+        // (bounded round the blob: its NURBS form is what the station solves read)
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            crate::math::Vec2::new(1.0, 1.0),
+            &crate::geom::extent2d::Extent2d::from_bounds(-30.0, -30.0, 30.0, 30.0),
+        ));
+        let at_z =
+            |z: f64| -> Vec<Point3> { pts.iter().map(|&(x, y)| Point3::new(x, y, z)).collect() };
+        // the traced rails on [0, 1]: the wall's at the centre's height, the plane's in it
+        let unit_knots: Vec<f64> = knots.iter().map(|t| t / 6.0).collect();
+        let rail_w = curve(3, &at_z(-1.0), &unit_knots, &mults);
+        let rail_p = curve(3, &at_z(0.0), &unit_knots, &mults);
+        // the centre at the start: inside, left of the profile's tangent (0, 1)
+        let c0 = Point3::new(9.0, 0.0, -1.0);
+        let center = curve(3, &[c0, Point3::new(9.0, 1.0, -1.0)], &[0.0, 1.0], &[2, 2]);
+        let uv_w = curve(
+            2,
+            &[Point3::new(0.0, 0.8, 0.0), Point3::new(6.0, 0.8, 0.0)],
+            &[0.0, 1.0],
+            &[2, 2],
+        );
+        let uv_p = curve(
+            2,
+            &[Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)],
+            &[0.0, 1.0],
+            &[2, 2],
+        );
+        (
+            k,
+            [Surface::from(wall), plane],
+            [center, rail_w, rail_p, uv_w, uv_p],
+        )
+    }
+
+    fn built(k: &Kernel, faces: &[Surface; 2], inputs: &[BSplineCurve; 5]) -> ProceduralBlend {
+        let [mut center, mut rail_w, mut rail_p, mut uv_w, mut uv_p] = inputs.clone();
+        let s = wall_and_plane_round(
+            k,
+            1.0e-3,
+            &mut center,
+            [&mut rail_w, &mut rail_p],
+            [&faces[0], &faces[1]],
+            [&mut uv_w, &mut uv_p],
+            1.0,
+        )
+        .unwrap()
+        .expect("the closed form takes a plane and a wall pushed out of it");
+        match s.kind() {
+            SurfaceKind::ProceduralBlend(pb) => pb.as_ref().clone(),
+            _ => panic!("the closed form is a blend by its definition"),
+        }
+    }
+
+    #[test]
+    fn a_closed_form_round_is_proved_again_by_its_own_certificate() {
+        let (k, faces, inputs) = blob_round();
+        let pb = built(&k, &faces, &inputs);
+        let bound = pb.bound();
+        let proved = super::super::recertify::recertify(&k, &pb).expect("proved");
+        assert!(proved <= bound, "proved {proved} over the bound {bound}");
+        // the same round far from the origin (its own frame)
+        let far = pb.translated(&k, Vec3::new(4.0e3, -2.5e3, 7.0e2)).unwrap();
+        let proved_far = super::super::recertify::recertify(&k, &far).expect("proved far");
+        assert!(proved_far <= far.bound());
+    }
+
+    #[test]
+    fn a_closed_form_net_moved_off_its_definition_is_refused() {
+        let (k, faces, inputs) = blob_round();
+        let pb = built(&k, &faces, &inputs);
+        let c = pb.net.canonical().unwrap();
+        let mut moved = c.control_points.clone();
+        // a control point of the plane's row, in the plane, by ten bounds
+        let i = 3 * (moved.len() / 6) + 2;
+        moved[i] += Vec3::new(10.0 * pb.bound(), 0.0, 0.0);
+        let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: c.u_degree,
+            v_degree: c.v_degree,
+            control_points: &moved,
+            form: c.form,
+            u_multiplicities: &c.u_multiplicities,
+            v_multiplicities: &c.v_multiplicities,
+            u_knots: &c.u_knots,
+            v_knots: &c.v_knots,
+            knot_type: c.knot_type,
+            weights: (!c.weights.is_empty()).then_some(c.weights.as_slice()),
+            uv_domain: None,
+        })
+        .unwrap();
+        let mut off = pb.clone();
+        off.net = net;
+        assert!(super::super::recertify::recertify(&k, &off).is_err());
+    }
 }

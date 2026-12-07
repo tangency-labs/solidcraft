@@ -9,6 +9,7 @@
 //! | [`profile_on_knots`]    | none     |
 //! | [`bezier_pieces`]       | none     |
 //! | [`split_profile_at`]    | none     |
+//! | [`certify_offset_piece`] | none    |
 //!
 //! Deviations: none (no upstream counterpart). The bound's subdivision recursion is capped at
 //! `MAX_BOUND_SPLITS` (6) levels, the spans at [`MAX_OFFSET_SPANS`].
@@ -180,7 +181,7 @@ fn split_points(c: &[Point2], t: f64) -> (Vec<Point2>, Vec<Point2>) {
 }
 
 /// The Bezier restricted to `[t0, t1]` of its own `[0, 1]`.
-fn restrict(c: &[Point2], t0: f64, t1: f64) -> Vec<Point2> {
+pub(crate) fn restrict(c: &[Point2], t0: f64, t1: f64) -> Vec<Point2> {
     let (_, right) = split_points(c, t0);
     if t0 >= 1.0 {
         return right;
@@ -285,6 +286,18 @@ fn piece_bound(
         }
     }
     Some(bound)
+}
+
+/// The proved bound of `|F - O|` (module notes) for the profile's cubic Bezier piece `bz`
+/// and a cubic Bezier `fz` on the same span (their own `[0, 1]`), offset `d`: split while
+/// over `tol`, as a fit's pieces are proved. `None` where `F` is not proved on the offset's
+/// side or the offset regular ([`MIN_SPEED_RATIO`]) within the splits.
+#[must_use]
+pub fn certify_offset_piece(bz: &[Point2], fz: &[Point2], d: f64, tol: f64) -> Option<f64> {
+    if bz.len() != 4 || fz.len() != 4 || !d.is_finite() || d == 0.0 || tol.is_nan() {
+        return None;
+    }
+    piece_bound(bz, fz, d, tol, 0, MAX_BOUND_SPLITS)
 }
 
 /// The exact offset point and its derivative at the start (`end = false`) or end of the
