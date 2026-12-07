@@ -2438,6 +2438,7 @@ fn errors_are_reported_not_fatal() {
             symmetric: false,
             convention: Default::default(),
             join_profile_arcs: false,
+            join_profile_curves: false,
             to: None,
         },
         None,
@@ -4300,11 +4301,11 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
 
 /// A spline in a revolved profile turns into one face named by its sketch curve alone, as an
 /// extruded one is one wall (#27291): not a face (and a ring of edges) for each span between its
-/// fit points. A Revolve saved before `join_profile_arcs` keeps its face per span, so the names
-/// its design stored still resolve.
+/// fit points. A Revolve saved before `join_profile_curves` (with `join_profile_arcs` or without)
+/// keeps its face per span and their names, so the names its design stored still resolve.
 #[test]
 fn a_revolved_spline_is_one_face_named_by_its_curve() {
-    for join_profile_arcs in [true, false] {
+    for (join_profile_arcs, join_profile_curves) in [(true, true), (true, false), (false, false)] {
         let mut sk = Sketch::new();
         // The spline from (5, 0) to (5, 30) through two points between (three spans), closed by
         // lines over the axis.
@@ -4343,6 +4344,7 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
                     symmetric: false,
                     convention: Default::default(),
                     join_profile_arcs,
+                    join_profile_curves,
                     to: None,
                 },
                 None,
@@ -4360,7 +4362,7 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
         };
         let first = names(&doc);
         let wall = format!("F{f}:side:{id}");
-        if join_profile_arcs {
+        if join_profile_curves {
             assert_eq!(first.iter().filter(|n| **n == wall).count(), 1, "{first:?}");
             // The spline's face and the two discs the lines to the axis turn into.
             assert_eq!(first.len(), 3, "{first:?}");
@@ -4368,6 +4370,9 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
         } else {
             // As saved before: a face for each of the spline's three spans, and the two discs.
             assert_eq!(first.len(), 5, "{first:?}");
+            // Named as before: the spline's curve, told apart by the faces next to them.
+            assert_eq!(first.iter().filter(|n| n.starts_with(&wall)).count(), 3, "{first:?}");
+            assert_eq!(first.iter().filter(|n| n.starts_with(&format!("{wall}#"))).count(), 2, "{first:?}");
         }
         assert_eq!(names(&doc), first, "a second build");
         assert_eq!(names(&Document::from_json(&doc.to_json()).unwrap()), first, "reopened");

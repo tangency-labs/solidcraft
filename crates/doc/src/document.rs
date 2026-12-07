@@ -1340,11 +1340,15 @@ pub enum FeatureKind {
         /// Missing fields retain the angular placement of existing designs.
         #[serde(default)]
         convention: RevolveConvention,
-        /// Join pieces of a circular profile before turning it, and turn the pieces of one ellipse
-        /// or spline as that curve into one face (#27291). Older designs retain their separate
-        /// faces and edges so their stored references still resolve.
+        /// Join pieces of a circular profile before turning it. Older designs retain their
+        /// separate faces and edges so their stored references still resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join_profile_arcs: bool,
+        /// Also turn the pieces of one ellipse or spline as that curve into one face (#27291),
+        /// with `join_profile_arcs`. Designs saved before keep a face per span, so the names their
+        /// later features stored still resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        join_profile_curves: bool,
         /// To Object: turn until the face, vertex or point here.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<FacePick>,
