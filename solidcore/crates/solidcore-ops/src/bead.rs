@@ -704,11 +704,7 @@ fn other_past_foot(
     if !material_at(body, inside)? {
         return Ok(false);
     }
-    let Some(hit) = body
-        .face_hit_by_ray(order, inside, array_of(across.away))
-        .ok()
-        .flatten()
-    else {
+    let Some(hit) = body.face_hit_by_ray(order, inside, array_of(across.away))? else {
         return Ok(false);
     };
     let Some(n) = body.face_normal_at_point(order, hit.face, hit.point)? else {
