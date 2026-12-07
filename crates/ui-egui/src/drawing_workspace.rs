@@ -1968,10 +1968,9 @@ mod tests {
         assert!(h.app.session.drawing("drawing.inspect").unwrap().view(id).is_some(), "and Ctrl+Z brings it back");
     }
 
-    /// A view's panel offers every visual style, the shaded ones too: picking Shaded with visible
-    /// edges and OK saves the view in it.
+    /// The view editor saves both ways of drawing faces under visible edges.
     #[test]
-    fn a_views_panel_shades_it() {
+    fn a_views_panel_saves_shaded_and_unlit_styles_with_edges() {
         use serde_json::json;
         use solidcraft_engine::render::VisualStyle;
         let mut h = Harness::new();
@@ -1983,18 +1982,21 @@ mod tests {
         let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
         let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
         h.frames(4);
-        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
-        h.frames(4);
-        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))));
-        h.step(&json!({"click": {"handle": "drawing:edit:style"}})).unwrap();
-        h.frames(2);
-        h.step(&json!({"widget": "Shaded with visible edges"})).unwrap();
-        h.frames(2);
-        h.step(&json!({"widget": "OK"})).unwrap();
-        h.frames(2);
-        let style = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap().visual_style.value;
-        assert_eq!(style, VisualStyle::ShadedVisible);
-        assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        let styles = [("Shaded with visible edges", VisualStyle::ShadedVisible), ("Unlit with visible edges", VisualStyle::UnlitVisible)];
+        for (label, expected) in styles {
+            edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))));
+            h.step(&json!({"click": {"handle": "drawing:edit:style"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": label})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(2);
+            let style = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap().visual_style.value;
+            assert_eq!(style, expected);
+            assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        }
     }
 
     /// A view's panel has a Tangent edges tick (#26524). It shows the view's value, which a projected
@@ -2424,6 +2426,51 @@ mod tests {
         assert!(matches!(projected.kind, ViewKind::Projected { side: ProjectedSide::Right, .. }));
         assert!(matches!(projected.place, ViewPlace::Aligned(_)));
         assert_eq!(drawing.view_centre(base.id).unwrap().y, drawing.view_centre(projected.id).unwrap().y);
+    }
+
+    /// A sheet added from the Add Sheet window documents what the sheet it follows does, so its
+    /// title block shows the same design (#19009); after a sheet that documents nothing or a linked
+    /// design, nothing.
+    #[test]
+    fn an_added_sheet_documents_what_the_sheet_it_follows_does() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        let add = |h: &mut Harness| {
+            h.frames(4);
+            assert!(start(&mut h.app, "drawing.sheet.add"));
+            h.frames(4);
+            h.step(&serde_json::json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(4);
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            (drawing.sheets.first().unwrap().documents, drawing.sheets.last().unwrap().documents, drawing.sheets.len())
+        };
+        let (first, added, count) = add(&mut h);
+        assert_eq!(count, 2);
+        assert!(first.is_some(), "a new drawing's sheet documents the design");
+        assert_eq!(added, first);
+        h.app.run("drawing.sheet.set", serde_json::json!({"sheet": "Sheet 2", "documents": null})).unwrap();
+        let (_, added, count) = add(&mut h);
+        assert_eq!((added, count), (None, 3), "after a sheet that documents nothing");
+        // A sheet a file made may document a linked design, whose file can't be read yet: the sheet
+        // added after it documents nothing, as a new drawing of that design does, and is still added.
+        let dir = std::env::temp_dir().join(format!("solidcraft-add-sheet-linked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        h.app.run("file.save", serde_json::json!({"path": path("plate.solidcraft")})).unwrap();
+        h.app.run("file.save", serde_json::json!({"path": path("case.solidcraft")})).unwrap();
+        h.app.run("drawing.close", serde_json::json!({})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({"source": path("plate.solidcraft")})).unwrap();
+        let mut linked = (**h.app.session.drawing("test").unwrap()).clone();
+        let source = linked.sources[0].id;
+        std::sync::Arc::make_mut(&mut linked.sheets[0]).documents = Some(solidcraft_engine::doc::drawing::SheetComponent { source, component: 0 });
+        h.app.session.doc_mut().put_drawing(std::sync::Arc::new(linked));
+        let (first, added, count) = add(&mut h);
+        assert!(first.is_some(), "the sheet a file made documents the linked design");
+        assert_eq!((added, count), (None, 2), "after a sheet that documents a linked design");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The preview beside a view, on a diagonal, looks the way the pictorial view a click there

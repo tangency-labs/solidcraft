@@ -463,7 +463,7 @@ impl JsonSchema for SurfaceDirectionParam {
         json_schema!({
             "description": "sketch (any case, the default): along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in.",
             "type": "string",
-            "enum": ["sketch", "curve", "Sketch", "Curve", "SKETCH", "CURVE"]
+            "pattern": "^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE])$"
         })
     }
 }
