@@ -26,6 +26,7 @@ mod weld_tests {
                 field: true,
                 tail: None,
             }),
+            symbol_place: None,
         }
     }
     #[test]
@@ -38,6 +39,18 @@ mod weld_tests {
         assert!(back.next_item_id().unwrap() > 42);
         let old = crate::format::read(&serde_json::to_string(&Document::new("Old")).unwrap()).unwrap();
         assert!(old.welds.is_empty());
+    }
+    /// A symbol moved in the 3D view (T309) is saved with its weld and read back; one never moved
+    /// saves nothing; a place out of range is refused when read.
+    #[test]
+    fn a_weld_symbol_s_place_round_trips_and_is_checked() {
+        let mut doc = Document::new("Placed");
+        doc.welds.push(record());
+        assert!(!serde_json::to_string(&doc).unwrap().contains("symbol_place"));
+        doc.welds[0].symbol_place = Some(crate::weld_symbol_place::Placement { offset: Some([4.0, 25.0, -3.5]), along: Some(0.3) });
+        let text = serde_json::to_string(&doc).unwrap();
+        assert_eq!(crate::format::read(&text).unwrap().welds, doc.welds);
+        assert!(crate::format::read(&text.replace(r#""along":0.3"#, r#""along":1.3"#)).is_err());
     }
     #[test]
     fn weld_butt_full_penetration_round_trip() {
@@ -3722,6 +3735,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 line: None,
                 curves: Vec::new(),
                 extend: true,
+                whole_curves: false,
             },
             None,
         )

@@ -2212,8 +2212,8 @@ mod tests {
         let st = ModelState::default().with_bodies(vec![plate, pin]);
         assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()));
         let inputs = [
-            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a },
-            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b },
+            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a, issues: Vec::new() },
+            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b, issues: Vec::new() },
         ];
         let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
         let carried = carried_face_names(&st, &imp.bodies);

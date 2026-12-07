@@ -1017,7 +1017,7 @@ fn background_pipeline(device: &wgpu::Device, samples: u32, depth: wgpu::Texture
 mod tests {
     use super::*;
     use crate::view::{TRI_COLOR_AT, TRI_SIZE};
-    use solidcore_tess::Mesh;
+    use cad_mesh::Mesh;
     use std::sync::Arc;
 
     /// One triangle facing the camera.

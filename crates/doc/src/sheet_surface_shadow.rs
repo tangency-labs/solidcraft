@@ -28,8 +28,8 @@ use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
+use solidcraft_kernel::services::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use crate::Result as DocResult;
@@ -1247,7 +1247,7 @@ mod tests {
         let slab = Slab::new(&surface, Rigid3::IDENTITY, 2.0);
         let rec = body.record();
         let first = rec.edges.first().expect("a box has edges");
-        let curve = solidcraft_geom::brep::eval::CurveEval::new(first.parameters()).expect("a box's edge");
+        let curve = solidcraft_kernel::services::brep::eval::CurveEval::new(first.parameters()).expect("a box's edge");
         let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), tol: 1e-6, sag: 1e-3, step: 0.1, name: "the panel" };
         let stale = Edge { e: rec.edges.len() + 3, kind: Kind::Rim { far: false, wall: 0 }, curve, span: first.interval, corners: Vec::new() };
         assert_eq!(r.crossing(&stale, 0, Vec3::ZERO), Err("an edge of the cut on the panel can't be read".to_string()));

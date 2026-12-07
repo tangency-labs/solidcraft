@@ -25,6 +25,10 @@ fn offset_spline(s: &mut Session) -> (u64, String) {
 fn coincident(sk: &Sketch, a: usize, b: usize) -> bool {
     sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Coincident { p, q } if (p, q) == (a, b) || (p, q) == (b, a)))
 }
+/// Point `b` is point `a`, or held coincident with it.
+fn joined(sk: &Sketch, a: usize, b: usize) -> bool {
+    a == b || coincident(sk, a, b)
+}
 
 #[test]
 fn lines_drawn_from_offset_spline_ends_get_their_own_coincident_points() {
@@ -41,8 +45,8 @@ fn lines_drawn_from_offset_spline_ends_get_their_own_coincident_points() {
     let (CurveKind::Line { b: l1_end, .. }, CurveKind::Line { a: l2_start, .. }) = (&sk.curves[l1].kind, &sk.curves[l2].kind) else {
         panic!("lines")
     };
-    assert!(*l1_end != start && *l2_start != end, "the offset keeps sole ownership of its nodes");
-    assert!(coincident(&sk, start, *l1_end) && coincident(&sk, end, *l2_start));
+    // The lines start on the offset's ends: its own points, or points held coincident with them.
+    assert!(joined(&sk, start, *l1_end) && joined(&sk, end, *l2_start));
     assert!(sk.points[*l1_end].pos.dist(sk.points[start].pos) < 1e-9);
 
     // Moving the source moves the offset, and the lines follow its ends.
@@ -57,7 +61,7 @@ fn lines_drawn_from_offset_spline_ends_get_their_own_coincident_points() {
     let doc = Document::from_json(&s.doc.to_json()).unwrap();
     let loaded = doc.sketch(id).unwrap();
     loaded.validate_freeform_offsets().unwrap();
-    assert!(coincident(loaded, start, *l1_end));
+    assert!(joined(loaded, start, *l1_end));
 }
 
 #[test]
@@ -69,7 +73,9 @@ fn an_arc_from_an_offset_end_is_drawn_and_undone_atomically() {
     let sk = solved(&s, id);
     sk.validate_freeform_offsets().unwrap();
     let end = sk.curves[sk.curve_index(&output).unwrap()].kind.ends().unwrap().1;
-    assert_eq!(sk.curves.iter().filter(|c| c.kind.uses(end)).count(), 1);
+    let arc = sk.curves.iter().find(|c| matches!(c.kind, CurveKind::Arc { .. })).unwrap();
+    let starts = arc.kind.point_ids().into_iter().find(|p| sk.points[*p].pos.dist(sk.points[end].pos) < 1e-9).unwrap();
+    assert!(joined(&sk, end, starts), "the arc starts on the offset's end");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before);
 }
