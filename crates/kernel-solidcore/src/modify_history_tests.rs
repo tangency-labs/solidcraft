@@ -752,16 +752,18 @@ mod smlib {
         );
     }
 
-    /// The wall a fold refusal names is strictly under the face's least radius (a wall of the
-    /// radius itself collapses), rounded down to a hundredth of a millimetre, or to two
-    /// significant figures under 0.1 mm.
+    /// The bound a fold refusal names is the face's least radius rounded up to a hundredth of a
+    /// millimetre (two significant figures under 0.1 mm). Every wall at or past the radius folds,
+    /// and the bound is at or over the radius, so "the wall must be thinner than" it is true.
     #[test]
-    fn a_fold_names_a_wall_strictly_under_the_radius() {
-        use crate::wall_under_fold;
-        for (radius, wall) in [(0.6747217659156589, 0.67), (0.25, 0.24), (1.457435, 1.45), (2.0, 1.99), (0.0834, 0.083), (0.005, 0.0049)] {
-            let named = wall_under_fold(radius);
-            assert!((named - wall).abs() < 1e-12, "{radius}: {named}");
-            assert!(named < radius && named > 0.0, "{radius}: {named}");
+    fn a_fold_names_a_bound_at_or_over_the_radius() {
+        use crate::fold_wall_bound;
+        for (radius, bound) in
+            [(0.668634, 0.67), (0.6747217659156589, 0.68), (0.25, 0.25), (1.457435, 1.46), (2.0, 2.0), (0.0834, 0.084), (0.005, 0.005)]
+        {
+            let named = fold_wall_bound(radius);
+            assert!((named - bound).abs() < 1e-12, "{radius}: {named}");
+            assert!(named >= radius * (1.0 - 1e-12), "{radius}: {named}");
         }
     }
 
@@ -773,7 +775,7 @@ mod smlib {
         let folds = |largest, at| crate::KernelError::WallFolds { op: "thicken".into(), largest, at }.to_string();
         assert_eq!(
             folds(Some(0.25), Some([1.0, -2.5, 3.0])),
-            "invalid input: thicken: the wall is thicker than the face curves at (1, -2.5, 3), so the face's offset would fold there; the largest wall that works on that side is 0.24 mm"
+            "invalid input: thicken: the wall is thicker than the face curves at (1, -2.5, 3), so the face's offset would fold there; on that side the wall must be thinner than 0.25 mm"
         );
         let crease = folds(Some(1e-9), Some([1.0, 2.0, 3.0]));
         assert!(crease.contains("comes to a sharp crease or point at (1, 2, 3)") && crease.contains("at any wall on that side"), "{crease}");
