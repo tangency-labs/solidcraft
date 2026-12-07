@@ -2772,6 +2772,38 @@ impl FilletSolver {
         if !sol.found {
             return Ok(None);
         }
+        // `RailUvCurveIntersectEnfo` equates `side_eu`'s trim curve (on its face's surface) with
+        // the rail surface's UV coordinates. After a rollover onto a sharp edge (`onto_edge`),
+        // the rail sits on `EdgeSupport` (whose UV is fan angle x spine parameter, unrelated to
+        // any face's UV), so a UV match can sit arbitrarily far from `side_eu` in 3D; reject
+        // any solution where the 3D points on the side edge and rail surface do not meet within
+        // `tol` so the end corner handles the vertex `NoIntRailEu`.
+        if ops
+            .solver()
+            .rolled_edges
+            .get(rail_index)
+            .and_then(Option::as_ref)
+            .is_some()
+        {
+            let side_id = side_edge.ok_or_else(|| invalid("edge use without edge"))?;
+            let side_pt = edge::curve(b, side_id)?
+                .ok_or_else(|| invalid("edge without curve"))?
+                .evaluate_point(k, sol_at(&sol.x, 0)?)?;
+            let rail_pt = ops
+                .solver_surface(rail_index)?
+                .ok_or_else(|| invalid("no offset surface"))?
+                .base_surface()
+                .evaluate_point(
+                    k,
+                    Point2::new(
+                        sol_at(&sol.x, surf1_index)?,
+                        sol_at(&sol.x, surf1_index + 1)?,
+                    ),
+                )?;
+            if side_pt.distance(rail_pt) > tol {
+                return Ok(None);
+            }
+        }
 
         // lSurf2Index is set by LoadInitialValues (uninitialised otherwise)
         let surf2_index = loaded

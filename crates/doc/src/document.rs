@@ -1,5 +1,5 @@
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Continuity;
 pub use solidcraft_kernel::SharedRecords;
@@ -172,7 +172,20 @@ pub enum PlaneRef {
         angle: Option<Expr>,
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
-    AlongPath { path: Box<GeoRef>, t: Expr },
+    /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along
+    /// all of them (#26900).
+    AlongPath {
+        path: Box<GeoRef>,
+        t: Expr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chain: bool,
+        /// The plane lies along the path instead of across it: it holds the path's tangent and
+        /// stands square to the path's own plane (#26900), facing out of the way the path turns.
+        /// On a body's edge beside an upright wall it touches the wall and faces out of the
+        /// material, as the wall does.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lie_along: bool,
+    },
     /// Through a straight edge (or line, axis) and square to a plane (or planar face).
     Perpendicular { plane: Box<GeoRef>, line: Box<GeoRef> },
     /// Through a picked point, square to a straight edge (or line, axis): with the point on the
@@ -304,8 +317,18 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// Whether `s` spells New Component: a New Body that goes into a component of its own, which
+    /// `solid.extrude` makes. [`Self::parse`] reads it as New Body.
+    pub fn names_new_component(s: &str) -> bool {
+        Self::spelling(s) == "newcomponent"
+    }
+
+    fn spelling(s: &str) -> String {
+        s.to_ascii_lowercase().replace([' ', '_', '-'], "")
+    }
+
     pub fn parse(s: &str) -> Option<Operation> {
-        Some(match s.to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        Some(match Self::spelling(s).as_str() {
             "new" | "newbody" | "newcomponent" => Operation::NewBody,
             "join" | "union" | "add" => Operation::Join,
             "cut" | "subtract" | "difference" => Operation::Cut,
@@ -1350,11 +1373,12 @@ pub enum FeatureKind {
         /// from the vertex instead of where the rounds meet (a constant-radius fillet only).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         setbacks: Vec<CornerSetback>,
-        /// How two rounds turn where they meet at a sharp side edge: in a mitre, swept round it
-        /// (a constant-radius, exact, rolling-corner fillet without setbacks only), or each turn
-        /// swept where the swept turn builds and mitred where not (`auto`, what `solid.fillet`
-        /// gives a new fillet). A fillet saved without it, as every fillet before `auto` was
-        /// (`format/pending/fillet-auto-turn.rs`), is mitred.
+        /// How two rounds turn where they meet at a sharp side edge: in a mitre; mitred, and swept
+        /// round it only where the mitre does not build (`auto`, what `solid.fillet` gives a new
+        /// fillet); or swept round it where the swept turn builds and mitred where not (`swept`,
+        /// what `auto` was before `format/pending/fillet-auto-mitres-first.rs`, which saves
+        /// `swept` on each older `auto` fillet). A fillet saved without it, as every fillet before
+        /// `auto` was (`format/v68/fillet-auto-turn.rs`), is mitred.
         #[serde(default, skip_serializing_if = "FilletTurn::is_mitre")]
         turn: FilletTurn,
         /// Round each picked edge's tangent chain with it (the default: edges continuing it
@@ -1530,6 +1554,36 @@ pub enum FeatureKind {
         /// it was placed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         references: Vec<HoleReference>,
+    },
+    /// A wedge (#23228): the box `length` × `width` × `height` (along x, y, z) from `corner`, its
+    /// face at y = `width` spanning x from `top_x_min` to `top_x_max` and z from `top_z_min` to
+    /// `top_z_max` (measured from `corner`). A span past the box flares that face outward; a span
+    /// of no length makes it an edge.
+    Wedge {
+        #[serde(with = "point_expr")]
+        #[walk(placement)]
+        corner: PointExpr,
+        #[walk(length = "Length")]
+        length: Expr,
+        #[walk(length = "Width")]
+        width: Expr,
+        #[walk(length = "Height")]
+        height: Expr,
+        #[walk(length = "Top x min")]
+        top_x_min: Expr,
+        #[walk(length = "Top x max")]
+        top_x_max: Expr,
+        #[walk(length = "Top z min")]
+        top_z_min: Expr,
+        #[walk(length = "Top z max")]
+        top_z_max: Expr,
+        #[serde(default)]
+        operation: Operation,
+        /// The wedge turned about its `corner` by this rotation, as a box's `turn`: `None` leaves
+        /// it square to the component's axes; moving or pasting it into a component placed turned
+        /// sets it, so the wedge keeps its place in the world.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_box_turn")]
+        turn: Option<crate::Mat>,
     },
     Combine {
         target: BodyName,
@@ -1871,6 +1925,12 @@ pub enum FeatureKind {
         /// loft without it.
         #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
         leave: [Option<LoftEndLeave>; 2],
+        /// How smoothly the loft meets the straight extrusion of its first and last section,
+        /// square to the section's plane (#20545; `format/pending/loft-end-continuity.rs`): g0
+        /// passes through the section, as lofts saved before it; g1 tangent, g2 curvature, g3
+        /// change of curvature.
+        #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
+        continuity: [Continuity; 2],
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -2030,6 +2090,12 @@ pub enum FeatureKind {
         /// faces at it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction: Option<Dir>,
+        /// With `sketch`, each curve on its own (no `loops`, no `wires`): its splines, ellipses
+        /// and conics split along the polylines they are drawn with. Only designs saved before
+        /// curves split as their exact shapes set it, so they rebuild as they were saved; new
+        /// splits leave it off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drawn_polylines: bool,
     },
     /// Scale bodies about a point (uniform, or per axis).
     Scale {
@@ -2165,6 +2231,25 @@ pub enum FeatureKind {
         ratio: Option<Expr>,
         #[walk(length = "Corner Chamfer")]
         chamfer: Expr,
+        #[serde(default)]
+        direction: crate::end_cap::Direction,
+    },
+    /// An Endplate Connector: one end plate type (`mark`, `EP-n`) fitted to many frame member
+    /// ends of one variant, each end getting an end plate and, with `face`, a face plate, both
+    /// drilled with the shared `holes`.
+    FrameEndPlate {
+        mark: String,
+        variant: crate::end_plate::Variant,
+        ends: Vec<crate::end_plate::End>,
+        plate: crate::end_plate::Plate,
+        holes: Vec<crate::end_plate::Hole>,
+        #[walk(length = "Bolt")]
+        bolt: Expr,
+        /// The end plate's slot length, centre to centre; 0 = round holes.
+        #[walk(length = "Slot")]
+        slot: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<crate::end_plate::FacePlate>,
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },
@@ -2981,6 +3066,42 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
+    /// Jog a sheet along a line on its base face: it bends by `angle`, runs straight for a short
+    /// wall and bends back, so the far side lies `offset` from where it was (a sketch line,
+    /// followed when the sketch changes, else the points `a`, `b`).
+    SheetJog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sketch: Option<SketchId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curve: Option<String>,
+        a: Position,
+        b: Position,
+        #[walk(length = "Offset")]
+        offset: Expr,
+        /// outside | inside | faces: what the offset is measured between.
+        measure: String,
+        #[walk(angle = "Angle")]
+        angle: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Bend radius")]
+        radius: Option<Expr>,
+        /// start | middle | end: where the line sits in the jog.
+        position: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
+        /// The point the side that stays was picked by, kept as it was given: the jog made with
+        /// it stores that side in `stays`, so the point no longer decides; a point off the sheet
+        /// is still said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed: Option<Position>,
+        /// The side of the line that stays put (see [`FoldSide`]), decided once when the jog is
+        /// made, as a fold's is: by `fixed`, else the side with more of the sheet joined to it.
+        /// Every rebuild keeps it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stays: Option<FoldSide>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<BodyName>,
+    },
     /// Tab: the closed profiles of a sketch on a flat face of a sheet (either side, or in a plane
     /// level with one) join that panel through the sheet's thickness, part of its outline
     /// (`SurfaceSheet::add_tab`).
@@ -3468,6 +3589,14 @@ pub enum FeatureKind {
         /// loft's; only where both ends are g0.
         #[serde(default, skip_serializing_if = "loft_leave_is_plain")]
         leave: [Option<LoftEndLeave>; 2],
+        /// Ends above g0 through planar sketch sections leave towards the next section's centre,
+        /// sampled at stations (or, for one g1 end between two closed sections, along the centre
+        /// connector), as designs saved before #20545's square ends built them, so their result
+        /// stays as it was (`format/pending/surface-loft-square-ends.rs`). Off for a new surface
+        /// loft, and for a redefine that changes the continuity: its ends are square to their
+        /// sections' planes, exactly, as a solid loft's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sampled_ends: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -3961,37 +4090,42 @@ pub enum FilletTurn {
     /// The rounds run on to where they cross and meet in a mitre.
     #[default]
     Mitre,
-    /// The rounds end at the side edge and the corner is their section revolved about it, a
-    /// torus tangent to both (`solidcraft_kernel::FilletTurn::Swept`).
+    /// Each turn swept where the swept turn builds (the rolling ball can pass the side edge: the
+    /// rounds end at it and the corner is their section revolved about it, a torus tangent to
+    /// both) and mitred where it does not, decided per corner
+    /// (`solidcraft_kernel::FilletTurn::Auto`): never refused where the mitre builds, and taking
+    /// every option the mitre takes. Designs saved before Auto mitred first keep their `auto`
+    /// fillets as this (`format/pending/fillet-auto-mitres-first.rs`).
     Swept,
-    /// Each turn swept where the swept turn builds (the rolling ball can pass the side edge) and
-    /// mitred where it does not, decided per corner (`solidcraft_kernel::FilletTurn::Auto`):
-    /// never refused where the mitre builds, and taking every option the mitre takes.
+    /// Every turn mitred; only where that blend does not build, each turn as [`FilletTurn::Swept`]
+    /// turns it (`solidcraft_kernel::FilletTurn::MitreFirst`). What `solid.fillet` gives a new
+    /// fillet.
     Auto,
 }
-
-/// Why a swept turn is refused with a fillet's other options: the kernel sweeps the turn of two
-/// constant rounds of one radius, at its own corners only.
-pub const SWEPT_TAKES: &str = "a swept corner turns two constant rounds of one radius: `turn: swept` takes `type: constant`, \
-`corner: rolling`, no `setbacks` and `fit: exact` or `reduce`";
 
 /// Why per-edge radii are refused with a fillet's other options: the kernel rounds each picked
 /// edge at its own constant radius, exactly, rolling and mitred at the corners, and the radii
 /// follow the picks one for one.
 pub const EDGE_RADII_TAKE: &str = "each edge at its own radius (`edge_radii`) is a constant round of the picked edges alone: \
-it takes `type: constant`, `fit: exact`, `corner: rolling`, no `setbacks`, `turn: mitre` and `tangent_chain: false`";
+it takes `type: constant`, `fit: exact`, `corner: rolling`, no `setbacks`, `turn: mitre` or `auto` and `tangent_chain: false`";
 
 impl FilletTurn {
     pub fn is_mitre(&self) -> bool {
         *self == FilletTurn::Mitre
     }
 
+    /// Whether a fillet at per-edge radii takes it: each such round is built mitred, which is
+    /// what both the mitre and Auto build.
+    pub fn takes_edge_radii(self) -> bool {
+        matches!(self, FilletTurn::Mitre | FilletTurn::Auto)
+    }
+
     /// The kernel's turn.
     pub fn kernel(self) -> solidcraft_kernel::FilletTurn {
         match self {
             FilletTurn::Mitre => solidcraft_kernel::FilletTurn::Mitre,
-            FilletTurn::Swept => solidcraft_kernel::FilletTurn::Swept,
-            FilletTurn::Auto => solidcraft_kernel::FilletTurn::Auto,
+            FilletTurn::Swept => solidcraft_kernel::FilletTurn::Auto,
+            FilletTurn::Auto => solidcraft_kernel::FilletTurn::MitreFirst,
         }
     }
 }
@@ -4103,18 +4237,17 @@ pub enum FilletStyle {
 /// A fillet radius too large for the geometry around its edges: refused (`Exact`, the default),
 /// reduced to the largest that works for all of them (`Reduce`), or tapered along each edge it
 /// doesn't fit to the room there, down to zero where a face closes to a point (`Taper`); a
-/// warning says what was done. `KeepEdge` is for a concave round taller than the wall it rises
-/// on: it ends on the wall's top edge, tangent to the floor only, so the top face and its edge
-/// stay as they are, instead of carrying the wall's plane on and growing the top face to meet
-/// the round; every other edge is rounded as usual.
+/// warning says what was done. `keep_edge`, which an earlier release wrote for a concave round
+/// taller than the wall it rises on, reads as `Exact`: the default fit now builds that round
+/// (ending on the wall's top edge, tangent to the floor only), so nothing else is saved for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilletFit {
     #[default]
+    #[serde(alias = "keep_edge")]
     Exact,
     Reduce,
     Taper,
-    KeepEdge,
 }
 
 impl FilletFit {
@@ -4307,6 +4440,11 @@ pub struct MeshData {
     /// Independent of the welded positions and the geometric boundary certificate.
     #[serde(default, skip_serializing_if = "<[f64]>::is_empty")]
     pub corner_normals: std::sync::Arc<[f64]>,
+    /// Two vertex indices per fan diagonal: a side a polygon fan split added inside a face
+    /// (an OBJ's `f` with more than three corners), which the viewport does not draw as an
+    /// edge. Empty when the source had none; older designs have none and draw as they did.
+    #[serde(default, skip_serializing_if = "<[u32]>::is_empty")]
+    pub fan_diagonals: std::sync::Arc<[u32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[f32; 3]>,
 }
@@ -4323,6 +4461,7 @@ impl PartialEq for MeshData {
             && (Arc::ptr_eq(&self.triangles, &other.triangles) || self.triangles == other.triangles)
             && (Arc::ptr_eq(&self.positions, &other.positions) || self.positions == other.positions)
             && (Arc::ptr_eq(&self.corner_normals, &other.corner_normals) || self.corner_normals == other.corner_normals)
+            && (Arc::ptr_eq(&self.fan_diagonals, &other.fan_diagonals) || self.fan_diagonals == other.fan_diagonals)
     }
 }
 
@@ -4340,7 +4479,7 @@ impl MeshData {
         let allocation = |_| crate::DocError::Invalid("could not reserve mesh normal generation".into());
         let mut positions = Vec::new();
         positions.try_reserve_exact(self.positions.len() / 3).map_err(allocation)?;
-        positions.extend(self.positions.as_chunks::<3>().0.iter().map(|p| solidcore_record::Vec3::new(p[0], p[1], p[2])));
+        positions.extend(self.positions.as_chunks::<3>().0.iter().map(|p| cad_values::Vec3::new(p[0], p[1], p[2])));
         let mut triangles = Vec::new();
         triangles.try_reserve_exact(self.triangles.len() / 3).map_err(allocation)?;
         triangles.extend_from_slice(self.triangles.as_chunks::<3>().0);
@@ -5151,6 +5290,7 @@ impl FeatureKind {
                 | FeatureKind::SheetPerforate { .. }
                 | FeatureKind::SheetFold { .. }
                 | FeatureKind::SheetPath { .. }
+                | FeatureKind::SheetJog { .. }
                 | FeatureKind::SheetTab { .. }
                 | FeatureKind::SheetBead { .. }
                 | FeatureKind::SheetUnfold { .. }
@@ -5190,6 +5330,7 @@ impl FeatureKind {
             FeatureKind::Sphere { .. } => "SphereFeature",
             FeatureKind::Torus { .. } => "TorusFeature",
             FeatureKind::Cone { .. } => "ConeFeature",
+            FeatureKind::Wedge { .. } => "WedgeFeature",
             FeatureKind::Combine { .. } => "CombineFeature",
             FeatureKind::FingerJoint { .. } => "FingerJointFeature",
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => "RectangularPatternFeature",
@@ -5218,6 +5359,7 @@ impl FeatureKind {
             FeatureKind::BoundingSolid { .. } => "BoundingSolidFeature",
             FeatureKind::Pipe { .. } => "PipeFeature",
             FeatureKind::FrameEndCap { .. } => "EndCapFeature",
+            FeatureKind::FrameEndPlate { .. } => "EndPlateFeature",
             FeatureKind::FrameMemberTurn { .. } => "MemberTurnFeature",
             FeatureKind::FrameGusset { .. } => "GussetFeature",
             FeatureKind::FrameMember { .. } => "FrameMemberFeature",
@@ -5239,6 +5381,7 @@ impl FeatureKind {
             FeatureKind::SheetPerforate { .. } => "PerforateFeature",
             FeatureKind::SheetFold { .. } => "FoldFeature",
             FeatureKind::SheetPath { .. } => "PathFlangeFeature",
+            FeatureKind::SheetJog { .. } => "JogFeature",
             FeatureKind::SheetTab { .. } => "TabFeature",
             FeatureKind::SheetBead { .. } => "BeadFeature",
             FeatureKind::SheetUnfold { refold: false, .. } => "UnfoldFeature",
@@ -5302,6 +5445,7 @@ impl FeatureKind {
             FeatureKind::Sphere { .. } => "sphere",
             FeatureKind::Torus { .. } => "torus",
             FeatureKind::Cone { .. } => "cone",
+            FeatureKind::Wedge { .. } => "wedge",
             FeatureKind::Combine { .. } => "combine",
             FeatureKind::FingerJoint { .. } => "finger_joint",
             FeatureKind::Pattern { .. } => "pattern",
@@ -5325,6 +5469,7 @@ impl FeatureKind {
             FeatureKind::BoundingSolid { .. } => "bounding_solid",
             FeatureKind::Pipe { .. } => "pipe",
             FeatureKind::FrameEndCap { .. } => "frame_end_cap",
+            FeatureKind::FrameEndPlate { .. } => "frame_end_plate",
             FeatureKind::FrameMemberTurn { .. } => "frame_member_turn",
             FeatureKind::FrameGusset { .. } => "frame_gusset",
             FeatureKind::FrameMember { .. } => "frame_member",
@@ -5347,6 +5492,7 @@ impl FeatureKind {
             FeatureKind::SheetPerforate { .. } => "sheet_perforate",
             FeatureKind::SheetFold { .. } => "sheet_fold",
             FeatureKind::SheetPath { .. } => "sheet_path",
+            FeatureKind::SheetJog { .. } => "sheet_jog",
             FeatureKind::SheetTab { .. } => "sheet_tab",
             FeatureKind::SheetBead { .. } => "sheet_bead",
             FeatureKind::SheetUnfold { .. } => "sheet_unfold",
@@ -5410,6 +5556,7 @@ impl FeatureKind {
             "SphereFeature" => "sphere",
             "TorusFeature" => "torus",
             "ConeFeature" => "cone",
+            "WedgeFeature" => "wedge",
             "CombineFeature" => "combine",
             "FingerJointFeature" => "finger_joint",
             "RectangularPatternFeature" | "PathPatternFeature" | "CircularPatternFeature" => "pattern",
@@ -5436,6 +5583,7 @@ impl FeatureKind {
             "BoundingSolidFeature" => "bounding_solid",
             "PipeFeature" => "pipe",
             "EndCapFeature" => "frame_end_cap",
+            "EndPlateFeature" => "frame_end_plate",
             "MemberTurnFeature" => "frame_member_turn",
             "FrameMemberFeature" => "frame_member",
             "FrameTrimFeature" => "frame_trim",
@@ -5456,6 +5604,7 @@ impl FeatureKind {
             "PerforateFeature" => "sheet_perforate",
             "FoldFeature" => "sheet_fold",
             "PathFlangeFeature" => "sheet_path",
+            "JogFeature" => "sheet_jog",
             "TabFeature" => "sheet_tab",
             "BeadFeature" => "sheet_bead",
             "UnfoldFeature" | "RefoldFeature" => "sheet_unfold",
@@ -5527,6 +5676,7 @@ impl FeatureKind {
             FeatureKind::Sphere { .. } => DefaultFeatureKind::Sphere,
             FeatureKind::Torus { .. } => DefaultFeatureKind::Torus,
             FeatureKind::Cone { .. } => DefaultFeatureKind::Cone,
+            FeatureKind::Wedge { .. } => DefaultFeatureKind::Wedge,
             FeatureKind::Combine { .. } => DefaultFeatureKind::Combine,
             FeatureKind::FingerJoint { .. } => DefaultFeatureKind::FingerJoint,
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => DefaultFeatureKind::RectangularPattern,
@@ -5555,6 +5705,7 @@ impl FeatureKind {
             FeatureKind::BoundingSolid { .. } => DefaultFeatureKind::BoundingSolid,
             FeatureKind::Pipe { .. } => DefaultFeatureKind::Pipe,
             FeatureKind::FrameEndCap { .. } => DefaultFeatureKind::EndCap,
+            FeatureKind::FrameEndPlate { .. } => DefaultFeatureKind::EndPlate,
             FeatureKind::FrameMemberTurn { .. } => DefaultFeatureKind::Rotate,
             FeatureKind::FrameGusset { .. } => DefaultFeatureKind::Gusset,
             FeatureKind::FrameMember { .. } => DefaultFeatureKind::Member,
@@ -5576,6 +5727,7 @@ impl FeatureKind {
             FeatureKind::SheetPerforate { .. } => DefaultFeatureKind::Perforate,
             FeatureKind::SheetFold { .. } => DefaultFeatureKind::Fold,
             FeatureKind::SheetPath { .. } => DefaultFeatureKind::PathFlange,
+            FeatureKind::SheetJog { .. } => DefaultFeatureKind::Jog,
             FeatureKind::SheetTab { .. } => DefaultFeatureKind::Tab,
             FeatureKind::SheetBead { .. } => DefaultFeatureKind::Bead,
             FeatureKind::SheetUnfold { refold: false, .. } => DefaultFeatureKind::Unfold,
@@ -5678,6 +5830,7 @@ define_default_feature_kinds!(
     Sphere => ("Sphere", "feature_name.Sphere", Some("ui.sphere")),
     Torus => ("Torus", "feature_name.Torus", Some("ui.torus")),
     Cone => ("Cone", "feature_name.Cone", Some("ui.cone")),
+    Wedge => ("Wedge", "feature_name.Wedge", Some("ui.wedge")),
     Combine => ("Combine", "feature_name.Combine", Some("ui.combine")),
     FingerJoint => ("FingerJoint", "feature_name.FingerJoint", Some("cmd.solid.finger_joint")),
     RectangularPattern => ("RectangularPattern", "feature_name.RectangularPattern", Some("ui.rectangular_pattern")),
@@ -5706,6 +5859,7 @@ define_default_feature_kinds!(
     BoundingSolid => ("BoundingSolid", "feature_name.BoundingSolid", Some("cmd.solid_bounding_solid")),
     Pipe => ("Pipe", "feature_name.Pipe", Some("ui.pipe")),
     EndCap => ("EndCap", "feature_name.EndCap", Some("cmd.frame_end_cap")),
+    EndPlate => ("EndPlate", "feature_name.EndPlate", Some("cmd.frame.end_plate")),
     Rotate => ("Rotate", "feature_name.Rotate", Some("cmd.frame_rotate_member")),
     Gusset => ("Gusset", "feature_name.Gusset", Some("cmd.frame.gusset")),
     Member => ("Member", "feature_name.Member", Some("ui.rotate_member.member")),
@@ -5727,6 +5881,7 @@ define_default_feature_kinds!(
     Perforate => ("Perforate", "feature_name.Perforate", Some("cmd.sheet_perforate")),
     Fold => ("Fold", "feature_name.Fold", Some("cmd.sheet_fold")),
     PathFlange => ("PathFlange", "feature_name.PathFlange", Some("cmd.sheet_path_flange")),
+    Jog => ("Jog", "feature_name.Jog", None),
     Tab => ("Tab", "feature_name.Tab", Some("cmd.sheet_tab")),
     Bead => ("Bead", "feature_name.Bead", Some("cmd.sheet_bead")),
     Unfold => ("Unfold", "feature_name.Unfold", Some("cmd.sheet_unfold")),
@@ -5791,6 +5946,10 @@ pub struct Feature {
     /// The component the feature (and what it makes) belongs to; 0 = the root.
     #[serde(default, skip_serializing_if = "is_root")]
     pub component: u64,
+    /// The component this Extrude was made with by its New Component operation; 0 = none. Only
+    /// meaningful while it is also `component` (see `Document::component_started_by`).
+    #[serde(default, skip_serializing_if = "is_root")]
+    pub started_component: u64,
     /// For each picked edge (fillets, chamfers): where it sat in its body when picked, so it
     /// is found again when earlier edits move or resize the body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5839,6 +5998,11 @@ pub struct Feature {
     /// feature with face names stored by an older build) keeps the names older builds gave.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_face_order: bool,
+    /// A Tab and Slot's plates keep the face history of the cuts that made them (#26957), so a
+    /// face it only notches keeps its name. Set on a Tab and Slot when it is made; one without it
+    /// (saved before then) names its changed plates' faces from geometry, as older builds did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plate_face_history: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -5894,10 +6058,20 @@ impl Feature {
     /// Where in `body_names` the names of the first `count` bodies the feature builds are kept,
     /// in the order it builds them. The same index for most features. An Import keeps its names
     /// by the file's body index, and builds no body for the file bodies it skips, so its built
-    /// bodies pass their slots by (#2175).
+    /// bodies pass their slots by (#2175). [`Self::body_name_slots_left_out`] for a feature
+    /// whose evaluation leaves slots empty.
     pub fn body_name_slots(&self, count: usize) -> Vec<usize> {
+        self.body_name_slots_left_out(count, &[])
+    }
+
+    /// [`Self::body_name_slots`], given the slots this feature's evaluation left empty
+    /// (`ModelState::pattern_left_out`): an Endplate Connector keeps slot `2·i` for end `i`'s
+    /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
+    /// its slots empty, so the later ends keep their names.
+    pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
+            FeatureKind::FrameEndPlate { .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -5920,9 +6094,12 @@ impl Feature {
             }
             return;
         }
-        let slots = self.body_name_slots(made.len());
+        let slots = self.body_name_slots_left_out(made.len(), left_out);
         let len = slots.last().map_or(0, |s| s + 1);
-        let len = if matches!(self.kind, FeatureKind::Import { .. }) { len.max(self.body_names.len()) } else { len };
+        // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
+        // drops removed ends' names.
+        let len =
+            if matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. }) { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
             if let Some(stored) = self.body_names.get_mut(*slot) {
@@ -6069,6 +6246,64 @@ pub struct StandardPart {
     /// recorded on the face, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
+}
+
+/// An involute spur gear inserted as a component: what to rebuild its teeth from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpurGear {
+    /// Module (mm).
+    pub module: f64,
+    /// Number of teeth.
+    pub teeth: u32,
+    /// Pressure angle (degrees).
+    pub pressure_angle: f64,
+    /// Thickness along +Z (mm).
+    pub face_width: f64,
+    /// Profile shift coefficient.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub profile_shift: f64,
+    /// Backlash (mm).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub backlash: f64,
+    /// Points along each flank.
+    pub flank_points: u32,
+    /// Clearance coefficient (0.25 unless saved otherwise).
+    #[serde(default = "default_gear_clearance", skip_serializing_if = "is_default_gear_clearance")]
+    pub clearance: f64,
+    /// The backlash thickens the teeth instead of thinning them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backlash_thicker: bool,
+    /// An internal gear: a ring with its teeth pointing inward.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
+    /// Ring thickness outside the tooth roots of an internal gear (mm).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub rim_thickness: f64,
+    /// Diameter of the axle hole through an external gear (mm); 0 for none.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bore_diameter: f64,
+    /// How far the axle hole's centre is from the gear's along +X (mm).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bore_offset: f64,
+    /// Helix angle on the pitch circle (degrees); 0 for straight teeth, positive for right-hand.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub helix_angle: f64,
+    /// Two mirrored helical halves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double_helical: bool,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// The clearance every gear saved before it could be set was built with.
+fn default_gear_clearance() -> f64 {
+    0.25
+}
+
+fn is_default_gear_clearance(v: &f64) -> bool {
+    *v == 0.25
 }
 
 /// A component whose contents come from a design or STEP source file: where that file
@@ -6245,6 +6480,11 @@ pub struct LinkedBodyProperties {
     /// inheritance; Some(empty) records that the source has no authored face overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faces: Option<Vec<crate::appearance::FaceLook>>,
+    /// Last inherited browser body-group path from the source design (top-down group names).
+    /// Empty when the source body was ungrouped or the link was saved before body-group
+    /// inheritance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_path: Vec<String>,
 }
 
 impl LinkedBodyProperties {
@@ -6325,6 +6565,10 @@ pub struct Document {
     /// Joints between occurrences, joint origins and motion links.
     #[serde(default, skip_serializing_if = "crate::joints::Assembly::is_empty")]
     pub assembly: crate::joints::Assembly,
+    /// Routes of the root assembly. Keep them as a separate file field so older builds that
+    /// cannot read routes preserve them even when they add the first joint or origin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cable_routes: Vec<crate::routes::CableRoute>,
     /// Sheet metal rules.
     #[serde(default, skip_serializing_if = "crate::sheet::SheetSettings::is_empty")]
     pub sheet: crate::sheet::SheetSettings,
@@ -6334,6 +6578,9 @@ pub struct Document {
     /// Components that are standard parts (by component id): what to rebuild them from.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parts: std::collections::BTreeMap<u64, StandardPart>,
+    /// Components that are spur gears (by component id): what to rebuild their teeth from.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub gears: std::collections::BTreeMap<u64, SpurGear>,
     /// Components linked to another design file (by component id).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub links: std::collections::BTreeMap<u64, DesignLink>,
@@ -6377,6 +6624,11 @@ pub struct Document {
     /// overlay such as a thin label on a plate. Every other body draws them as the style says.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub edgeless_bodies: std::collections::BTreeSet<String>,
+    /// Mesh bodies drawn with each side of their triangles as a faint line (by body name), in
+    /// every visual style and with their edge lines hidden too: turned on for a mesh being
+    /// inspected. Every other mesh body draws only its outlines.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub triangle_edge_bodies: std::collections::BTreeSet<String>,
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
@@ -6405,6 +6657,9 @@ pub struct Document {
     /// Named views: saved cameras.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_views: Vec<NamedView>,
+    /// Named selections: saved selections to select again in one click (#18716).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_selections: Vec<NamedSelection>,
     /// The camera Home goes to, set with `view.set_home` (#19972); none: the iso view framing
     /// the model. Its name is not used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6423,6 +6678,11 @@ pub struct Document {
     /// Notes: text anchored to points in model space, drawn as screen-facing callouts (#1631).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::notes::Note>,
+    /// Model annotations (RFC 0025): annotation planes with their dimensions, feature control
+    /// frames and datum features, by component, and each component's ISO or ASME choice. Browser
+    /// items, never timeline features.
+    #[serde(default, skip_serializing_if = "crate::annotations::Annotations::is_empty", deserialize_with = "crate::annotations::deserialize")]
+    pub annotations: crate::annotations::Annotations,
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
@@ -6554,7 +6814,7 @@ impl Visibility {
 pub struct NamedView {
     #[serde(default)]
     pub name: String,
-    pub target: solidcore_record::Vec3,
+    pub target: cad_values::Vec3,
     pub yaw: f64,
     pub pitch: f64,
     pub distance: f64,
@@ -6568,6 +6828,21 @@ pub struct NamedView {
     /// saved them. A view applied in another frame turns into the design's own frame.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "solidcraft_viewport::frame_or_none")]
     pub frame: Option<solidcraft_viewport::ViewFrame>,
+}
+
+/// A named selection (#18716): what was selected, kept under a name to select again in one
+/// click. Each item is a selection entry as `select.set` takes it (`{"type": "occurrence",
+/// "path": […]}`, `{"type": "body", "name": …}`, `{"type": "feature", "id": …}`…); an item
+/// that no longer exists is skipped when the selection is applied.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NamedSelection {
+    pub name: String,
+    #[serde(default)]
+    pub items: Vec<serde_json::Value>,
+    /// The name was made by SolidCraft ("Selection3 – 4 faces"), so it follows an update; a
+    /// name the user typed or renamed to stays, whatever it looks like.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generated: bool,
 }
 
 /// A browser group: items of one folder (`bodies`, `sketches` or `construction`) of a
@@ -6733,12 +7008,14 @@ impl Document {
             .chain(self.canvases.iter().map(|c| c.id))
             .chain(self.point_clouds.iter().map(|c| c.id))
             .chain(self.notes.iter().map(|n| n.id))
+            .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
             .chain(a.joints.iter().map(|j| j.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
             .chain(a.studies.iter().map(|s| s.id))
             .chain(a.exploded.iter().map(|v| v.id))
             .chain(a.rigid_groups.iter().map(|g| g.id))
+            .chain(self.cable_routes.iter().map(|r| r.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
             .max()
             .unwrap_or(0);
@@ -6775,10 +7052,12 @@ impl Document {
             next_component_color_index: 0,
             occurrences: Vec::new(),
             assembly: Default::default(),
+            cable_routes: Vec::new(),
             sheet: Default::default(),
             plastic: Default::default(),
             configs: Default::default(),
             parts: Default::default(),
+            gears: Default::default(),
             links: Default::default(),
             linked_bodies_left_out: false,
             body_components: Default::default(),
@@ -6786,6 +7065,7 @@ impl Document {
             materials: Default::default(),
             collision_shapes: Default::default(),
             edgeless_bodies: Default::default(),
+            triangle_edge_bodies: Default::default(),
             print_faces: Default::default(),
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
@@ -6798,11 +7078,13 @@ impl Document {
             timeline_groups: Vec::new(),
             browser_order: Default::default(),
             named_views: Vec::new(),
+            named_selections: Vec::new(),
             home_view: None,
             saved_sections: Vec::new(),
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
             notes: Vec::new(),
+            annotations: Default::default(),
             welds: Vec::new(),
             visibility: Visibility::default(),
             drawings: Vec::new(),
@@ -6832,6 +7114,9 @@ impl Document {
         }
         if self.edgeless_bodies.remove(old) {
             self.edgeless_bodies.insert(new.to_string());
+        }
+        if self.triangle_edge_bodies.remove(old) {
+            self.triangle_edge_bodies.insert(new.to_string());
         }
         if let Some(mut face) = self.print_faces.remove(old) {
             face.body = new.to_string();
@@ -6871,6 +7156,25 @@ impl Document {
         for g in self.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {
             g.items.iter_mut().for_each(rename);
         }
+        // Saved selections keep pointing at the renamed body (its faces and edges too), so a
+        // body given the old name later is not selected in its place (#18716). No body has the
+        // new name yet, so an item saved under it names a body that is gone (a pattern copy a
+        // lower count removed, say): it stays gone rather than selecting this body, which may
+        // have been made by the same feature.
+        for item in self.named_selections.iter_mut().flat_map(|x| x.items.iter_mut()) {
+            let key = match item.get("type").and_then(serde_json::Value::as_str) {
+                Some("body") => "name",
+                Some("face" | "edge") => "body",
+                _ => continue,
+            };
+            let Some(o) = item.as_object_mut() else { continue };
+            let named = o.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
+            if named.as_deref() == Some(old) {
+                o.insert(key.into(), serde_json::Value::from(new));
+            } else if named.as_deref() == Some(new) {
+                o.insert("gone".into(), serde_json::Value::Bool(true));
+            }
+        }
         for (_, v) in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")) {
             v.iter_mut().for_each(rename);
         }
@@ -6878,9 +7182,10 @@ impl Document {
 
     /// The single body rename (old name, new name) that turns `previous` into this design,
     /// when that is all that changed: the features' stored body names (`made` gives the names
-    /// each feature's bodies have now, by feature id), typed body references, participants and
-    /// what [`Document::rename_body_keys`] renames. `None` for any other change.
-    pub fn body_rename_from(&self, previous: &Document, made: impl Fn(u64) -> Vec<String>) -> Option<(String, String)> {
+    /// each feature's bodies have now, by feature id, and the name slots its evaluation left
+    /// empty, `ModelState::pattern_left_out`), typed body references, participants and what
+    /// [`Document::rename_body_keys`] renames. `None` for any other change.
+    pub fn body_rename_from(&self, previous: &Document, made: impl Fn(u64) -> (Vec<String>, Vec<usize>)) -> Option<(String, String)> {
         if self.features.len() != previous.features.len() {
             return None;
         }
@@ -6892,9 +7197,10 @@ impl Document {
             if a.body_names == b.body_names {
                 continue;
             }
-            let now = made(a.id);
-            // The stored slot of each body built now (an Import's pass its skipped bodies by).
-            let at: std::collections::HashMap<usize, &String> = b.body_name_slots(now.len()).into_iter().zip(&now).collect();
+            let (now, left_out) = made(a.id);
+            // The stored slot of each body built now (an Import's pass its skipped bodies by, an
+            // Endplate Connector's the slots its evaluation left empty).
+            let at: std::collections::HashMap<usize, &String> = b.body_name_slots_left_out(now.len(), &left_out).into_iter().zip(&now).collect();
             for (k, name) in b.body_names.iter().enumerate() {
                 let current = at.get(&k).copied();
                 // Slots the rename left alone, and the ones it set to the names they have now.
@@ -7041,6 +7347,26 @@ impl Document {
         }
         let mut normalized = previous.clone();
         normalized.appearances = self.appearances.clone();
+        *self == normalized
+    }
+
+    /// Only sketches' own colours (#18115) changed: evaluation leaves them out of the sketch's
+    /// fingerprint and display reads them from the design, so the model stays valid. The same
+    /// whole-Document proof as [`Document::differs_only_in_render`].
+    pub fn differs_only_in_sketch_colors(&self, previous: &Document) -> bool {
+        fn colors(doc: &Document) -> Vec<Option<[u8; 3]>> {
+            doc.features.iter().map(|f| if let FeatureKind::Sketch { sketch, .. } = &f.kind { sketch.view.color } else { None }).collect()
+        }
+        let now = colors(self);
+        if self.features.len() != previous.features.len() || now == colors(previous) {
+            return false;
+        }
+        let mut normalized = previous.clone();
+        for (f, color) in normalized.features.iter_mut().zip(now) {
+            if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                sketch.view.color = color;
+            }
+        }
         *self == normalized
     }
 
@@ -7356,7 +7682,7 @@ impl Document {
     /// or placed from a source, keeps the component it was given; any other is
     /// [`Document::legacy_body_component`]'s. `feature_component` finds a feature's component:
     /// the timeline for one body, a map built once for many ([`Document::body_owners`]).
-    fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
+    pub(crate) fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
         if body.transferred || body.source_name.is_some() {
             body.component
         } else {
@@ -7686,6 +8012,7 @@ impl Document {
             requested_body_names: Vec::new(),
             param_names: Vec::new(),
             component,
+            started_component: 0,
             edge_refs: Vec::new(),
             edge_names: Vec::new(),
             face_names: Vec::new(),
@@ -7695,6 +8022,7 @@ impl Document {
             kernel_piece_order: false,
             least_face_piece_order: false,
             section_face_order: false,
+            plate_face_history: false,
             pattern_names_in_order: false,
             inserted: false,
             link_faces: Vec::new(),
@@ -8251,8 +8579,12 @@ impl Document {
         }
     }
 
-    /// Mutable access to a sketch feature's sketch.
+    /// Mutable access to a sketch feature's sketch, or an annotation plane's (RFC 0025: a plane's
+    /// id is a sketch id to every sketch command).
     pub fn sketch_mut(&mut self, id: u64) -> Result<&mut Sketch> {
+        if self.feature(id).is_none() {
+            return self.annotations.plane_mut(id).map(|plane| &mut plane.sketch).ok_or_else(|| DocError::Unknown(format!("sketch {id}")));
+        }
         match self.feature_mut(id).map(|f| &mut f.kind) {
             Some(FeatureKind::Sketch { sketch, .. }) => Ok(sketch),
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
@@ -8263,8 +8595,24 @@ impl Document {
         match self.feature(id).map(|f| &f.kind) {
             Some(FeatureKind::Sketch { sketch, .. }) => Ok(sketch),
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
-            None => Err(DocError::Unknown(format!("sketch {id}"))),
+            None => self.annotations.plane(id).map(|plane| &plane.sketch).ok_or_else(|| DocError::Unknown(format!("sketch {id}"))),
         }
+    }
+
+    /// The component sketch `id` belongs to: its feature's, or its annotation plane's; 0 (the
+    /// root) for neither.
+    pub fn sketch_component(&self, id: u64) -> u64 {
+        match self.feature(id) {
+            Some(f) => f.component,
+            None => self.annotations.plane(id).map_or(0, |plane| plane.component),
+        }
+    }
+
+    /// The colour sketch `id` was given (#18115), if it is a sketch and has one. Display reads
+    /// it from the design, not from the model's solved copy: evaluation leaves the colour out of
+    /// the sketch's fingerprint, so the solved copy may still hold the colour it had before.
+    pub fn sketch_color(&self, id: u64) -> Option<[u8; 3]> {
+        self.sketch(id).ok().and_then(|sketch| sketch.view.color)
     }
 
     /// Apply parameter values to every dimension in a sketch, to its points placed by parameters
@@ -8283,6 +8631,7 @@ impl Document {
         for c in &sk.constraints {
             sk.validate(&c.kind)?;
         }
+        sk.refresh_pattern_spacings()?;
         self.apply_wire_values(vals, sk)
     }
 
@@ -8308,7 +8657,7 @@ impl Document {
                             None => Ok(keep),
                         }
                     };
-                    *at = solidcore_record::Vec3::new(value(x, at.x)?, value(y, at.y)?, value(z, at.z)?);
+                    *at = cad_values::Vec3::new(value(x, at.x)?, value(y, at.y)?, value(z, at.z)?);
                 }
             }
             Ok(())

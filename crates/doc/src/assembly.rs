@@ -8,8 +8,8 @@
 //! gathered for display, measuring and export (`world_bodies`). Commands take world coordinates
 //! and the engine maps a new feature's geometry into the active component's frame.
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
@@ -18,6 +18,37 @@ use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
 pub type Mat = [[f64; 4]; 4];
 
 pub const IDENTITY: Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// A [`Mat`] kept behind one shared pointer, the exact identity behind none: what a model body
+/// keeps of its frame (#27041). Every step of a timeline keeps its own copy of every body, so a
+/// 128-byte matrix inline in each was copied into every body of every step, and most bodies are
+/// in their definition's frame. It reads as the matrix it holds (`*m`, `&m` as `&Mat`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SharedMat(Option<std::sync::Arc<Mat>>);
+
+impl SharedMat {
+    /// The identity, which holds no matrix.
+    pub const IDENTITY: Self = Self(None);
+
+    /// `m`, holding nothing when it is exactly the identity.
+    #[must_use]
+    pub fn new(m: Mat) -> Self {
+        if m == IDENTITY { Self(None) } else { Self(Some(std::sync::Arc::new(m))) }
+    }
+}
+
+impl From<Mat> for SharedMat {
+    fn from(m: Mat) -> Self {
+        Self::new(m)
+    }
+}
+
+impl std::ops::Deref for SharedMat {
+    type Target = Mat;
+    fn deref(&self) -> &Mat {
+        self.0.as_deref().unwrap_or(&IDENTITY)
+    }
+}
 
 pub fn mat_mul(a: &Mat, b: &Mat) -> Mat {
     let mut r = [[0.0; 4]; 4];
@@ -219,7 +250,7 @@ const TURN_MESSAGE: &str =
 /// replaced by the nearest exact one; anything else (a scale, a mirror, a shear, NaN, a
 /// translation) is refused in words that name `turn`.
 pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
-    let FeatureKind::Box { turn: Some(t), .. } = kind else { return Ok(()) };
+    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. }) = kind else { return Ok(()) };
     if !is_turn(t) {
         return Err(DocError::Invalid(TURN_MESSAGE.into()));
     }
@@ -730,6 +761,43 @@ impl FeatureKind {
                 *turn = if is_identity(&flipped) { None } else { Some(flipped) };
             }
         }
+        // A wedge turns as a box does, about its corner. A reflection flips its own x axis: the
+        // corner moves to the far end of x and the x span of its narrowed face is measured back
+        // from there, `[length - max, length - min]`.
+        if let FeatureKind::Wedge { corner, length, top_x_min, top_x_max, turn, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            let mut rotation = *m;
+            rotation[3] = [0.0, 0.0, 0.0, 1.0];
+            let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+            let turned = nearest_rotation(&product).unwrap_or(product);
+            if linear_determinant(m) > 0.0 {
+                *turn = if is_identity(&turned) { None } else { Some(turned) };
+            } else {
+                let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                let along = turned[0];
+                for (axis, e) in corner.iter_mut().enumerate() {
+                    let c = along[axis];
+                    if c.abs() < 1e-12 {
+                        continue;
+                    }
+                    *e = match (num(e), num(length)) {
+                        (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
+                        _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                    };
+                }
+                let back = |e: &crate::Expr| match (num(length), num(e)) {
+                    (Some(l), Some(v)) => crate::Expr::new(format!("{}", l - v)),
+                    _ => crate::Expr::new(format!("({length}) - ({e})")),
+                };
+                let (lo, hi) = (back(top_x_max), back(top_x_min));
+                *top_x_min = lo;
+                *top_x_max = hi;
+                let mut flipped = turned;
+                flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
+                *turn = if is_identity(&flipped) { None } else { Some(flipped) };
+            }
+        }
         // A transform copied or transferred with its body carries its displacement as a
         // vector, not a position. Reflecting its rotation reverses the sense of its axis.
         if let FeatureKind::TransformFace { translate, rotate_axis, .. } = self
@@ -1132,6 +1200,14 @@ impl Document {
         self.body_frames_with_source(st).into_iter().map(|(world, _, component, path, matrix)| (world, component, path, matrix)).collect()
     }
 
+    /// World frame of `body` when its owning component is placed at `placement`.
+    pub fn placed_body_frame(&self, body: &crate::ModelBody, placement: &Mat) -> Mat {
+        match self.model_body_offset(body) {
+            Some(o) => mat_mul(placement, o),
+            None => *placement,
+        }
+    }
+
     /// Body frames with explicit definition names; callers must not infer them from labels.
     pub fn body_frames_with_source(&self, st: &crate::ModelState) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
         let mut out = Vec::new();
@@ -1144,10 +1220,7 @@ impl Document {
         for (comp, path, m) in self.placements() {
             for b in by_component.get(&comp).into_iter().flatten().copied() {
                 let name = names.name(&b.name, comp, &path);
-                let w = match self.model_body_offset(b) {
-                    Some(o) => mat_mul(&m, o),
-                    None => m,
-                };
+                let w = self.placed_body_frame(b, &m);
                 out.push((name, b.definition_name().to_string(), comp, path.clone(), w));
             }
         }
