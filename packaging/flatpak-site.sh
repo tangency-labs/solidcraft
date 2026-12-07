@@ -59,8 +59,18 @@ if curl --fail --silent --location --retry 3 --retry-delay 2 --retry-connrefused
     exit 1
   fi
 fi
+# A release can be published without a Flatpak bundle for an architecture (the release workflow
+# does not hold a release back for a failed Flatpak build, such as a Flathub outage). That
+# architecture keeps the build mirrored above from the previous deployment, if any, until a later
+# release carries one; the docs and web app still deploy.
+release_assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[].name')"
+imported=()
 for arch in x86_64 aarch64; do
   asset="solidcraft-$version-linux-$arch.flatpak"
+  if ! printf '%s\n' "$release_assets" | grep -Fxq "$asset"; then
+    echo "::warning title=No $arch Flatpak in $tag::$tag has no $asset; the Flatpak repository keeps its previous $arch build, if any, until a release carries one."
+    continue
+  fi
   gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$bundles"
   (
     cd "$bundles"
@@ -90,7 +100,13 @@ for arch in x86_64 aarch64; do
   published_id=$bundle_id
   echo "$asset: app/$bundle_id/$arch/stable"
   flatpak build-import-bundle "$repo_dir" "$bundles/$asset"
+  imported+=("$arch")
 done
+if [ "${#imported[@]}" = 0 ]; then
+  echo "::warning title=No Flatpak in $tag::$tag has no Flatpak bundles; the Flatpak repository keeps its previous builds."
+fi
+# The install instructions name the current id when no bundle of this release says otherwise.
+published_id="${published_id:-$app_id}"
 # `flatpak update` then offers existing installs of an old id the move to the new one, and
 # Flatpak moves their ~/.var/app data folder along. The mark is a new commit on the old ref (the
 # same app, so a skipped update changes nothing); it is made once and mirrored by later runs. A

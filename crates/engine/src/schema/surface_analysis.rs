@@ -1,4 +1,4 @@
-//! Contracts and result types for the view-only surface analyses, the commands in
+//! Contracts and result types for the surface analyses, the commands in
 //! `cmd/surface_analysis.rs`; the handlers validate domain ranges.
 use super::types::LengthExpr;
 use super::{AxisDir, Point3, present};
@@ -15,8 +15,8 @@ fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error
     }
 }
 
-/// Say which view analysis is on (zebra, draft, curvature map, environment map, accessibility,
-/// continuity, isocurves or curvature combs: one at a time), or turn it off.
+/// Say which view analysis is on (zebra, draft, overhang, curvature map, environment map,
+/// accessibility, continuity, isocurves or curvature combs: one at a time), or turn it off.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AnalysisParams {
@@ -49,6 +49,88 @@ pub struct DraftParams {
     /// Threshold in degrees, 0 inclusive to 90 exclusive. Default 1.
     pub angle: Option<f64>,
     pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OverhangParams {
+    /// Build axis or nonzero build direction. Default +Z.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxisDir")]
+    pub direction: Option<AxisDir>,
+    /// Overhang limit in degrees from vertical, 0…90 inclusive. Default 45.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle: Option<f64>,
+    /// Additional angle a region may reach above the limit before being highlighted. Default 0.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle_tolerance_deg: Option<f64>,
+    /// Turn Overhang Analysis off.
+    pub clear: Option<bool>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OverhangReportParams {
+    /// Placed body name. Omit to measure all visible bodies together on one build plate.
+    pub body: Option<String>,
+    /// Build axis or nonzero build direction. Default +Z.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AxisDir")]
+    pub direction: Option<AxisDir>,
+    /// Overhang limit in degrees from vertical, 0…90 inclusive. Default 45.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle: Option<f64>,
+    /// Additional angle a region may reach above the limit before being measured. Default 0.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle_tolerance_deg: Option<f64>,
+}
+/// The overhanging regions of the measured bodies, estimated from their trimmed B-rep faces.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OverhangReport {
+    /// The unit build direction in world coordinates.
+    pub direction: [f64; 3],
+    pub angle_deg: f64,
+    pub angle_tolerance_deg: f64,
+    /// The limit plus the tolerance, capped at 90°. A face exactly at this angle passes.
+    pub effective_angle_deg: f64,
+    /// The lowest body point projected along the build direction from the world origin.
+    pub plate_level_mm: Option<f64>,
+    /// Sum of the measured face areas. When incomplete, it describes only the measured faces.
+    pub total_area_mm2: f64,
+    /// Number of measured faces with a positive overhanging area.
+    pub face_count: usize,
+    pub steepest_angle_deg: Option<f64>,
+    /// Estimated point of the steepest overhang, in world mm.
+    pub steepest_point_mm: Option<[f64; 3]>,
+    /// Estimated lowest point along the build direction, in world mm.
+    pub lowest_point_mm: Option<[f64; 3]>,
+    pub faces: Vec<OverhangFace>,
+    /// Bodies or faces that could not be measured, with the reason.
+    pub unchecked: Vec<UncheckedOverhang>,
+    /// Whether all requested geometry was checked.
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OverhangFace {
+    /// The placed body name.
+    pub body: String,
+    /// Zero-based B-rep face index of this revision, as in `model.faces`.
+    pub face: usize,
+    /// Area of this face past the angle limit, in mm².
+    pub area_mm2: f64,
+    /// The steepest angle measured on this overhang in degrees from vertical.
+    pub steepest_angle_deg: f64,
+    /// Estimated point of the steepest overhang, in world mm.
+    pub steepest_point_mm: [f64; 3],
+    /// Estimated lowest point along the build direction, in world mm.
+    pub lowest_point_mm: [f64; 3],
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UncheckedOverhang {
+    pub body: String,
+    /// The face index, or null if the whole body could not be measured.
+    pub face: Option<usize>,
+    pub reason: String,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -139,6 +221,11 @@ pub enum Analysis {
         pull: [f64; 3],
         angle: f64,
     },
+    Overhang {
+        direction: [f64; 3],
+        angle: f64,
+        angle_tolerance_deg: f64,
+    },
     Curvature {
         radius: f64,
     },
@@ -183,7 +270,7 @@ pub struct BodyPlace {
 #[derive(Serialize, JsonSchema)]
 pub struct BodyThickness {
     pub body: String,
-    /// Points measured: the positions of the body's display mesh.
+    /// Points measured: positions of the body's display mesh, spread over every face.
     pub measured: usize,
     /// Points that could not be measured.
     pub unmeasured: usize,
@@ -191,6 +278,10 @@ pub struct BodyThickness {
     /// many points).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// Why some points were not measured, when it is not for want of a normal or a hit: the
+    /// analysis's work for the body was spent (a large or blended body), or it was stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_measured: Option<String>,
     /// The thinnest of the points measured.
     pub thinnest: Option<ThicknessPlace>,
     /// The thickest of the points measured.
@@ -212,6 +303,11 @@ pub struct ThicknessResult {
     /// (the viewport still shades them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
+    /// In the desktop app, the shown bodies still being measured beside the window, by name: not
+    /// in `bodies` or `thinnest` yet. The view colours each as it is done; run the command again
+    /// for their numbers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measuring: Vec<String>,
     /// The thinnest place of all the bodies measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinnest: Option<BodyPlace>,

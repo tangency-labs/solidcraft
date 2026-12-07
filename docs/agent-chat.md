@@ -227,8 +227,8 @@ file and folder by its path, up to 200 on one message, whatever their type:
 - Each path is a line in the message's text, which stops at 100,000 characters. A file or folder
   whose line falls past that isn't named to the agent and doesn't count as sent: shorten the
   message, or send the rest in another message.
-- Claude Code reads what you sent by path without asking (*Auto-allowed* in the chat), and the
-  chat declines any other read of its own (see [What it can't do](#what-it-cant-do)). Another
+- Claude Code reads what you sent by path without asking (and without a line in the chat), and
+  the chat declines any other read of its own (see [What it can't do](#what-it-cant-do)). Another
   coding agent reads with its own tools and asks as its own mode says.
 
 ## Typing while the agent works
@@ -642,14 +642,14 @@ Two of the agent's own modes change what SolidCraft's tools may do:
 These settings cover SolidCraft's tools. A coding agent's own tools (its shell, its file edits)
 follow the agent's own mode, which you pick in the panel's header. When an agent asks before
 using one of the chat's own SolidCraft tools and names it exactly as the Claude adapter does
-(`mcp__solidcraft-app__batch`), SolidCraft answers for you, since its own gate checks the call,
-and notes it in the chat as *Auto-allowed*. So it does when Claude Code reads something you sent
+(`mcp__solidcraft-app__batch`), SolidCraft answers for you, since its own gate checks the call;
+nothing shows in the chat for it. So it does when Claude Code reads something you sent
 by path in this conversation, or writes its plan or reads it back, and it declines any other
 read or write of Claude Code's whatever the mode (see below). Any other question appears in the
 panel, including a SolidCraft tool an agent words differently and a SolidCraft MCP server you
 added to an agent other than Claude Code yourself. With **Allow everything**, or after
 **Always allow**, those questions are answered the
-same way and noted too.
+same way, also without a line in the chat.
 
 What counts as "a command given a file name": a parameter that holds a file or folder (`file`,
 `dir`, `output`, …), or `path` and `source` when the value reads like a file name (a separator, `~`,

@@ -21,7 +21,7 @@ use crate::paper::{Clip, MAX_SIDE_MM};
 use crate::prelude::*;
 use crate::section::MAX_NUMBER;
 use crate::{Aabb2, Similarity2};
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 type Result<T> = std::result::Result<T, Invalid>;
 
