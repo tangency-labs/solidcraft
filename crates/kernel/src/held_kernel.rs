@@ -43,7 +43,9 @@ pub const ROUTE_ENV: &str = "SOLIDCRAFT_KERNEL_ROUTE";
 /// have (its operations run on solidcore), a kernel the router handles itself ([`BUILT_IN`]).
 pub fn route_of(kernel: Option<&str>, route: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> (Route, Vec<Arc<dyn HeldKernel>>, Vec<String>) {
     let mut notes = Vec::new();
-    let mut chosen = Route::first(kernel);
+    // A kernel the router handles itself (`SOLIDCRAFT_KERNEL=loopback`) is not registered: it
+    // asks no kernel first.
+    let mut chosen = Route::first(kernel.filter(|k| !BUILT_IN.contains(&k.trim())));
     if let Some(text) = route {
         let (over, ignored) = Route::parse(text);
         notes.extend(ignored.into_iter().map(|i| format!("{ROUTE_ENV}: `{}` left out: {}", i.part, i.why)));
@@ -88,7 +90,18 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
     }
     let kernel = kernel.map(str::to_owned).or_else(|| std::env::var(KERNEL_ENV).ok());
     let route = [std::env::var(ROUTE_ENV).ok(), route.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(",");
-    let (route, kernels, notes) = route_of(kernel.as_deref(), Some(&route), &compiled);
+    #[cfg_attr(not(feature = "backend-loopback"), expect(unused_mut))]
+    let (route, mut kernels, mut notes) = route_of(kernel.as_deref(), Some(&route), &compiled);
+    // The loopback's operations routed one by one (`SOLIDCRAFT_KERNEL_ROUTE=fillet=loopback`):
+    // a measurement that puts operations on a registered kernel's path one family at a time.
+    #[cfg(feature = "backend-loopback")]
+    if route.kernels().contains(&solidcraft_kernel_solidcore::loopback::NAME) {
+        if solidcraft_kernel_solidcore::loopback::on() {
+            kernels.push(Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel));
+        } else {
+            notes.push(format!("{ROUTE_ENV} names the loopback, whose operations run only with {KERNEL_ENV}=loopback; solidcore runs them"));
+        }
+    }
     for note in &notes {
         log::warn!("{note}");
     }
@@ -146,5 +159,10 @@ mod tests {
         assert!(notes[0].contains("`filet=probe` left out: no such operation") && notes[1].contains("no kernel missing"), "{notes:?}");
         let (route, kernels, _) = route_of(None, None, &compiled);
         assert!(route.is_all_solidcore() && kernels.is_empty());
+        let (route, kernels, notes) = route_of(Some("loopback"), None, &compiled);
+        assert!(route.is_all_solidcore() && kernels.is_empty() && notes.is_empty(), "the loopback alone registers no kernel");
+        let (route, kernels, notes) = route_of(Some("loopback"), Some("fillet=loopback"), &compiled);
+        assert!(kernels.is_empty() && notes.is_empty(), "the router registers the loopback itself: {notes:?}");
+        assert_eq!((route.kernel_for("fillet"), route.kernel_for("shell")), (Some("loopback"), None));
     }
 }
