@@ -170,9 +170,11 @@ fn standalone_points_of_other_components_fade_while_a_component_is_active() {
     assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), super::c4(full)));
 }
 
-/// Drawing on another component's body keeps that body lit: while a sketch of the active
-/// component is edited on a face of B's box, the box is not faded, though it lies outside the
-/// active component; once the sketch is finished, it fades again (#12896).
+/// Drawing on another component's body keeps that body lit (#12896, #27654). While a sketch of
+/// the active component is edited on a face of B's box, the box is not faded, though it lies
+/// outside the active component. After the sketch is finished it stays lit while that sketch is
+/// still drawn: the sketch fill is see-through, so a faded face under it would make the sketch
+/// look faded. Hiding the sketch lets the box fade with the rest of B.
 #[test]
 fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -195,10 +197,22 @@ fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
     assert!(!base(&app), "the body being drawn on stays lit");
     assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "and so does the sketch being edited");
 
-    app.run("sketch.line", json!({"points": [[2, 2], [8, 2]]})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
-    assert!(base(&app), "finished, the box fades with the rest of B");
+    assert!(!base(&app), "finished, the box the sketch sits on stays lit so the profile does not look faded");
     assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "A's own sketch never fades while A is active");
+    let body = app.session.world_state().unwrap().bodies.iter().find(|b| b.name == "Base").cloned().expect("B's box");
+    assert!(
+        super::body_out_of_scope(&app, &body, &super::active_body_names(&app)),
+        "a click or a drag still leaves the other part's box out of the selection"
+    );
+    let index = app.session.doc.feature_index(sketch).expect("the sketch is in the history");
+    app.run("timeline.roll_to", json!({"position": index})).unwrap();
+    assert!(base(&app), "rolled back before the sketch, the box fades because the sketch is not drawn");
+    app.run("timeline.roll_to", json!({})).unwrap();
+    assert!(!base(&app), "moving the history forward shows the sketch and lights the box again");
+    app.session.visibility.hidden_sketches.push(sketch);
+    assert!(base(&app), "hiding the sketch lets B's box fade again");
 }
 
 /// With two placements of B, drawing on the second one's box keeps that box lit and leaves the
@@ -229,6 +243,9 @@ fn only_the_placement_a_sketch_is_drawn_on_stays_lit() {
 
     app.run("sketch.create", json!({"plane": {"face": [50, 10, 10]}, "name": "On the copy", "project_edges": false})).unwrap();
     assert_eq!(boxes(&app), [true, false], "only the copy being drawn on is lit");
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(boxes(&app), [true, false], "the finished sketch keeps only its own copy lit");
 }
 
 #[test]
@@ -846,7 +863,7 @@ fn painted_in(shapes: &[egui::epaint::ClippedShape], colour: egui::Color32) -> u
 }
 
 #[test]
-fn projected_and_lost_point_colours_require_the_project_option() {
+fn projected_and_lost_point_colours_need_no_option() {
     fn points_in(shapes: &[egui::epaint::ClippedShape], colour: egui::Color32) -> usize {
         fn walk(shape: &egui::Shape, colour: egui::Color32) -> usize {
             match shape {
@@ -876,22 +893,19 @@ fn projected_and_lost_point_colours_require_the_project_option() {
             h.app.run("timeline.suppress", json!({"feature":source,"suppressed":true})).unwrap();
             h.app.edit_sketch(sketch);
         }
-        for enhanced in [false, true, false] {
-            h.call("ui.set", json!({"projectLinkTools":enhanced}));
-            h.settle();
-            let projected = egui::Color32::from_rgb(0x12, 0xab, 0x34);
-            let missing = egui::Color32::from_rgb(0xef, 0x12, 0x56);
-            if enhanced {
-                let expected = if lost { missing } else { projected };
-                assert!(points_in(&h.shapes, expected) >= 4, "lost={lost}: projected corners show their reference status");
-            } else {
-                assert_eq!(points_in(&h.shapes, projected), 0, "projected point colours are opt-in");
-                assert_eq!(points_in(&h.shapes, missing), 0, "lost point colours are opt-in");
-                let determined = egui::Color32::from_rgb(0xab, 0x34, 0x12);
-                let free = egui::Color32::from_rgb(0x34, 0x12, 0xab);
-                assert!(points_in(&h.shapes, determined) + points_in(&h.shapes, free) >= 4, "lost={lost}: main's point colours remain visible");
-            }
-        }
+        h.settle();
+        let projected = egui::Color32::from_rgb(0x12, 0xab, 0x34);
+        let missing = egui::Color32::from_rgb(0xef, 0x12, 0x56);
+        let expected = if lost { missing } else { projected };
+        assert!(points_in(&h.shapes, expected) >= 4, "lost={lost}: projected corners show their reference status");
+        assert_eq!(points_in(&h.shapes, if lost { projected } else { missing }), 0, "lost={lost}: only the current status colour shows");
+        let determined = egui::Color32::from_rgb(0xab, 0x34, 0x12);
+        let free = egui::Color32::from_rgb(0x34, 0x12, 0xab);
+        assert_eq!(
+            points_in(&h.shapes, determined) + points_in(&h.shapes, free),
+            0,
+            "lost={lost}: linked points no longer use the determined or free colours"
+        );
     }
 }
 

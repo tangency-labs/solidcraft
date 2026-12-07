@@ -1512,6 +1512,18 @@ fn verify_trimmed(fitted: &[Fitted]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the plain offset folds at one of a few points of each piece (32 per piece, evenly):
+/// the distance at least the radius of the bend there on the offset's side. A point found is a
+/// fold; a fold between the points is not looked for (the caller then goes on as if none).
+fn folds_at_a_sample(raw: &Raw) -> bool {
+    const PER: usize = 32;
+    let n = raw.pieces.len();
+    (0..=n * PER).any(|j| {
+        let u = (j as f64 / PER as f64).min(raw.span());
+        matches!(raw.local(u), Ok(Some((_, k))) if raw.d * k >= 1.0)
+    })
+}
+
 /// The tightest bend on the offset side (radius and the source point there), if the
 /// distance is larger than it.
 fn tightest_fold(raw: &Raw, us: &[f64]) -> Option<(f64, Vec2)> {
@@ -1593,8 +1605,12 @@ impl Sketch {
     pub fn offset_freeform(&mut self, source: usize, forward: bool, distance: f64) -> Result<FreeformOffsetOutput> {
         // A fold stops the compact fit's certificate and a crossing its proof that it is simple:
         // either leaves it to the offsets below.
+        // A plain offset that folds runs backwards there, which no compact fit certifies: it
+        // refined until it ran out of nodes (40-50 ms) before the offsets below made the result.
+        // Checked at a few points of each piece; a fold between them is left to the fit as before.
+        let folds = Raw::chain(self, &[(source, forward)], distance).is_ok_and(|raw| folds_at_a_sample(&raw));
         let mut compact = self.clone();
-        if let Ok(curves) = compact.add_smooth_offset(source, forward, distance) {
+        if !folds && let Ok(curves) = compact.add_smooth_offset(source, forward, distance) {
             *self = compact;
             return Ok(FreeformOffsetOutput::Unlinked(curves));
         }
