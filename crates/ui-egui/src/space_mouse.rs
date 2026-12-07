@@ -495,10 +495,20 @@ pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egu
         }
         ButtonJob::Key(_) => {}
         ButtonJob::Command(id) => {
-            if solidcraft_engine::find_command(id).is_some_and(|c| c.info(&app.session).enabled) {
+            if job_runs_now(app, job) {
                 app.start(id);
             }
         }
+    }
+}
+
+/// Whether a key with `job` would run it now: a command only when the engine lets it start in the
+/// current state (a sketch tool only in a sketch); views, keys and Settings always.
+/// The display greys what this is false for, so it shows what the keys do.
+pub fn job_runs_now(app: &SolveApp, job: &ButtonJob) -> bool {
+    match job {
+        ButtonJob::Command(id) => solidcraft_engine::find_command(id).is_some_and(|c| c.info(&app.session).enabled),
+        ButtonJob::Settings | ButtonJob::View(_) | ButtonJob::Key(_) => true,
     }
 }
 
@@ -1268,6 +1278,18 @@ mod tests {
     /// The button number of the Enterprise key printed `key`.
     fn smed_key(key: &str) -> u8 {
         (1..=u8::MAX).find(|&number| button_name("smed 256f:c633", number, false) == key).unwrap_or_else(|| panic!("no key {key}"))
+    }
+
+    /// A command job runs only when the engine lets its command start now; the other jobs always do.
+    #[test]
+    fn a_job_runs_now_unless_its_command_cannot_start() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        assert!(!job_runs_now(&app, &ButtonJob::Command("sketch.line".into())), "no sketch is open");
+        assert!(job_runs_now(&app, &ButtonJob::Command("edit.undo".into())), "the engine lets Undo start");
+        assert!(!job_runs_now(&app, &ButtonJob::Command("no.such.command".into())));
+        for job in [ButtonJob::Settings, ButtonJob::View("top".into()), ButtonJob::Key(ButtonKey::Esc)] {
+            assert!(job_runs_now(&app, &job), "{job:?}");
+        }
     }
 
     /// An Enterprise through smed: T, R and F held give the opposite views, its keys past 32 and the

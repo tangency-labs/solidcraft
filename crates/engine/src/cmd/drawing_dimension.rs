@@ -8,15 +8,15 @@
 
 use std::sync::Arc;
 
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
-    Candidate, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, ModelEdge, ModelFace, ModelPoint, Reference, Resolved, SetKind,
-    Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    Candidate, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, ModelEdge, ModelFace, ModelPoint, Reference, Resolved,
+    SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::line_maths::LineCoords;
-use solidcraft_doc::drawing::measure::{LinearDirection, Reading};
+use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::drawing::{ByNumber, Drawing, kept_by_number};
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
@@ -27,7 +27,7 @@ use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
-use crate::drawing_dimension_paper::{Drag, LineRole, NEAREST_SET_MM, NotDragged, SET_STEP_MM, dragged, paper_group};
+use crate::drawing_dimension_paper::{Drag, LineRole, NEAREST_SET_MM, NotDragged, SET_STEP_MM, TextDirection, dragged, paper_group};
 use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
@@ -131,6 +131,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
 ];
 
+/// Whether body `name`, placed through `path`, counts when a corner is named on `drawn`: every
+/// body when the view could not be resolved, otherwise the bodies that view draws (#25952).
+fn body_is_drawn(drawn: Option<&crate::drawing_view::DrawnView>, path: &[u64], name: &str) -> bool {
+    drawn.is_none_or(|view| crate::drawing_view::left_out(view, path, name).is_none())
+}
+
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     if request.dry_run == Some(true) {
@@ -154,9 +160,15 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         _ => None,
     };
     let is_overall = overall.is_some();
+    // Which bodies this view draws, before the picks borrow `s`. A corner two bodies share is the
+    // one the view draws (#25952). A view that can't be resolved keeps today's errors.
+    let drawn = crate::drawing_view::drawn_view(s, &record, view).ok();
     let (doc, model) = (&s.doc, &s.model);
     let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
-    let corner = |c: &CornerParam| doc.corner_reference(model, &c.pick, &c.path).map_err(|why| bad(ADD, why.to_string()));
+    let corner = |c: &CornerParam| {
+        doc.corner_reference_drawn(model, &c.pick, &c.path, |name| body_is_drawn(drawn.as_ref(), &c.path, name))
+            .map_err(|why| bad(ADD, why.to_string()))
+    };
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
     let kind = match request.kind {
@@ -374,7 +386,7 @@ fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Re
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).ok()?;
     let fonts = PaperFonts::new(&d.font, &d.language, false);
     let fits = |dimension: &Dimension| {
-        let paper = paper_group(dimension, resolved, &on.frame, on.rotation, on.line_group, &fonts, Default::default())?;
+        let paper = paper_group(dimension, resolved, &on.frame, on.rotation, on.line_group, TextDirection::of(d), &fonts, Default::default())?;
         let bounds = crate::drawing_scene::group_bounds(&paper.group, &paper.fonts);
         if paper.pending || bounds.is_empty() {
             return None;
@@ -419,8 +431,10 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(REPAIR, e.to_string()))?;
     let now = read.into_iter().next().map(|r| r.status).ok_or_else(unknown)?;
     repair_reference(s, REPAIR, now, |s, copy| {
+        let view = copy.dimension(id).map(|d| d.view).ok_or_else(unknown)?;
+        let drawn = crate::drawing_view::drawn_view(s, copy, view).ok();
         let record = copy.dimension_index(id).and_then(|at| copy.dimensions.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
-        slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick)?;
+        slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick, drawn.as_ref())?;
         // As add has it: two silhouettes of one cylinder are its diameter, a cylinder dimension.
         if let DimensionKind::Silhouettes { a, b, .. } = &record.kind
             && let Ok(DimensionKind::Cylinder { .. }) = s.doc.silhouettes_kind(&s.model, a.clone(), b.clone(), None)
@@ -449,8 +463,9 @@ pub(super) enum Slot<'a> {
 impl Slot<'_> {
     /// `pick` named as `add` names one, on the reference's own occurrence path, and put in its
     /// place. A reference that still finds the one thing it names is kept, and a pick of another
-    /// kind is refused, naming the kind it takes.
-    pub(super) fn take(self, s: &Session, cmd: &str, pick: &PickParam) -> Result<()> {
+    /// kind is refused, naming the kind it takes. `drawn` is the view as it draws, when the caller
+    /// has one: a corner is then the body that view draws (#25952). None counts every body.
+    pub(super) fn take(self, s: &Session, cmd: &str, pick: &PickParam, drawn: Option<&crate::drawing_view::DrawnView>) -> Result<()> {
         let (doc, model) = (&s.doc, &s.model);
         let reference = match &self {
             Slot::Edge(edge) => Reference::Edge(edge),
@@ -463,7 +478,10 @@ impl Slot<'_> {
         let named = |why: solidcraft_doc::DocError| bad(cmd, why.to_string());
         match (self, pick) {
             (Slot::Edge(edge), PickParam::Edge(p)) => *edge = doc.edge_reference(model, p, &edge.path).map_err(named)?,
-            (Slot::Point(point), PickParam::Corner(p)) => *point = doc.corner_reference(model, p, &point.path).map_err(named)?,
+            (Slot::Point(point), PickParam::Corner(p)) => {
+                let path = point.path.clone();
+                *point = doc.corner_reference_drawn(model, p, &path, |name| body_is_drawn(drawn, &path, name)).map_err(named)?;
+            }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
             (Slot::Edge(_), _) => return Err(bad(cmd, "this reference is an edge: give {edge: …}")),
             (Slot::Point(_), _) => return Err(bad(cmd, "this reference is a corner: give {corner: …}")),
@@ -564,17 +582,35 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             // A set's targets change what it measures. Their numbers and their count are checked
             // first, so a refused edit looks nothing up; then the added ones are named as add names
             // them.
-            let record = s.drawing(EDIT)?;
-            let kind = &record.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?.kind;
-            let Some(kind_of_set) = kind.set() else { return Err(bad(EDIT, "`targets` is a set's")) };
-            let kept = kept_by_number(targets_of(kind), &targets.remove, targets.add.len(), |n| check_set_targets(kind_of_set, n)).map_err(
-                |why| match why {
-                    ByNumber::Past { last } => bad(EDIT, format!("`targets.remove` numbers this set's targets, 0 to {}", last.unwrap_or_default())),
-                    ByNumber::Twice => bad(EDIT, "`targets.remove` names each target once"),
-                    ByNumber::Count(why) => bad(EDIT, why.to_string()),
-                },
-            )?;
-            let name = |c: &CornerParam| s.doc.corner_reference(&s.model, &c.pick, &c.path).map_err(|why| bad(EDIT, why.to_string()));
+            let (view, kept) = {
+                let record = s.drawing(EDIT)?;
+                let dimension = record.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
+                let kind = &dimension.kind;
+                let Some(kind_of_set) = kind.set() else { return Err(bad(EDIT, "`targets` is a set's")) };
+                let kept =
+                    kept_by_number(targets_of(kind), &targets.remove, targets.add.len(), |n| check_set_targets(kind_of_set, n)).map_err(|why| {
+                        match why {
+                            ByNumber::Past { last } => {
+                                bad(EDIT, format!("`targets.remove` numbers this set's targets, 0 to {}", last.unwrap_or_default()))
+                            }
+                            ByNumber::Twice => bad(EDIT, "`targets.remove` names each target once"),
+                            ByNumber::Count(why) => bad(EDIT, why.to_string()),
+                        }
+                    })?;
+                (dimension.view, kept)
+            };
+            // Named as add names them, among the bodies this view draws (#25952). The drawing
+            // borrow ended above, so the view can be resolved before the picks borrow `s`.
+            let drawn = {
+                let record = s.drawing(EDIT)?;
+                record.resolve_view(view).ok()
+            }
+            .map(|resolved| crate::drawing_view::DrawnView::new(s, resolved));
+            let name = |c: &CornerParam| {
+                s.doc
+                    .corner_reference_drawn(&s.model, &c.pick, &c.path, |body| body_is_drawn(drawn.as_ref(), &c.path, body))
+                    .map_err(|why| bad(EDIT, why.to_string()))
+            };
             let added = targets.add.iter().map(name).collect::<Result<Vec<_>>>()?;
             Some(kept.into_iter().chain(added).collect::<Vec<_>>())
         }
@@ -615,14 +651,20 @@ fn convert_tolerance(param: ToleranceParam, kind: &DimensionKind, units: &str, c
         return Err(bad(cmd, "a set shows each target's number, never a tolerance"));
     }
     let is_angle = kind.is_angle();
+    let tol = tolerance_in(param, is_angle, units);
+    tol.validate(is_angle).map_err(|why| bad(cmd, why))?;
+    Ok(tol)
+}
+
+/// `param` from `units` (or degrees for an angle) in internal units (mm, or radians): the one
+/// reading of a tolerance a drawing dimension and a sketch dimension share.
+pub(super) fn tolerance_in(param: ToleranceParam, is_angle: bool, units: &str) -> DimensionTolerance {
     let to_internal = |v: f64| if is_angle { v.to_radians() } else { v / unit_scale(units).0 };
-    let tol = match param {
+    match param {
         ToleranceParam::PlusMinus(p) => DimensionTolerance::PlusMinus { plus: to_internal(p.plus), minus: to_internal(p.minus) },
         ToleranceParam::Limits(l) => DimensionTolerance::Limits { upper: to_internal(l.upper), lower: to_internal(l.lower) },
         ToleranceParam::Fit(f) => DimensionTolerance::Fit { fit: f.fit },
-    };
-    tol.validate(is_angle).map_err(|why| bad(cmd, why.to_string()))?;
-    Ok(tol)
+    }
 }
 
 /// The drag `set` asks for, if any: one point, given without the `offset_mm` and `text` it sets.
@@ -651,7 +693,7 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
     let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).map_err(|why| bad(cmd, why))?;
     let lettering = PaperFonts::new(&d.font, &d.language, false);
-    dragged(dimension, &r, &on.frame, on.rotation, &lettering, drag.seen_from(on.centre)).map_err(|why| {
+    dragged(dimension, &r, &on.frame, on.rotation, TextDirection::of(d), &lettering, drag.seen_from(on.centre)).map_err(|why| {
         let words = match why {
             NotDragged::NoPlace => NO_PLACE,
             NotDragged::ChainText => "a chain's texts sit on its members: drag its line",
@@ -1017,7 +1059,7 @@ fn alone_on_sheet(
     let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
     let fonts = PaperFonts::new(&d.font, &d.language, false);
-    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, &fonts, shape) else {
+    let Some(paper) = paper_group(dimension, r, &on.frame, on.rotation, on.line_group, TextDirection::of(d), &fonts, shape) else {
         return Err((!r.points.is_empty()).then(|| NO_PLACE.to_string()));
     };
     let alone = alone_scene(&paper, centre, on.size).map_err(Some)?;
@@ -1054,6 +1096,74 @@ pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
         .map_err(|e| bad(ADD, e.to_string()))?;
     let r = resolved.into_iter().next().ok_or_else(|| bad(ADD, "the dimension wasn't read"))?;
     alone_on_sheet(&copy, &d, dimension, &r).map(|(.., scene)| scene).map_err(|why| bad(ADD, why.unwrap_or_else(|| NO_PLACE.to_string())))
+}
+
+/// A line a view draws as the outline (silhouette) of a curved face, read for a Dimension tool: the
+/// cylinder the face lies on as the view shows it, and which of its two silhouettes the line is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outline {
+    seen: SeenCylinder,
+    /// The way from the cylinder's axis to the silhouette picked.
+    way: Vec3,
+}
+
+impl Outline {
+    /// Whether the view shows both of the cylinder's silhouettes on the body's faces: a whole
+    /// cylinder, whose diameter one outline gives. A fillet's quarter round shows one.
+    pub fn whole(&self) -> bool {
+        self.seen.on == [true, true]
+    }
+
+    /// The sides `drawing.dimension.add`'s `silhouettes` takes for this outline and `other`, an
+    /// outline of another cylinder on the same view, as `between_silhouettes` reads them: near is
+    /// the silhouette toward the other cylinder's axis across the view. None when the axes are one
+    /// line across it; the add says why when the two make no distance otherwise.
+    pub fn sides(&self, other: &Outline) -> Option<[SilhouetteSide; 2]> {
+        let across = self.seen.way;
+        let gap = solidcraft_kernel::direction_cosine((other.seen.cylinder.origin - self.seen.cylinder.origin).into(), across.into())?;
+        let toward = if gap > 0.0 {
+            across
+        } else if gap < 0.0 {
+            -across
+        } else {
+            return None;
+        };
+        let side = |way: Vec3, toward: Vec3| match solidcraft_kernel::direction_cosine(way.into(), toward.into()) {
+            Some(cos) if cos > 0.0 => Some(SilhouetteSide::Near),
+            Some(_) => Some(SilhouetteSide::Far),
+            None => None,
+        };
+        Some([side(self.way, toward)?, side(other.way, -toward)?])
+    }
+}
+
+/// The outline of face `face` (its index among body `body`'s faces, placed through `path`) that view
+/// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner: of the
+/// silhouettes of the cylinder the face lies on that lie on the body's faces, the one on that side
+/// of the axis, or the only one. None for a face on no cylinder (a cone's), or a view that can't place it.
+pub fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<Outline> {
+    let d = s.drawing(ADD).ok()?;
+    let basis = d.resolve_view(view).ok()?.basis;
+    let on = crate::drawing_view::view_on_sheet(s, d, view, true, ADD).ok()?;
+    // Named as `drawing.dimension.add` names a picked face, then read on the session its view draws.
+    let face = s.doc.face_reference(&s.model, &EdgePick::Index { body: body.to_owned(), index: face }, path).ok()?;
+    let mut sessions = crate::drawing_view::ViewSessions::new(s);
+    let from = sessions.of_view(d, view);
+    let seen = from.doc.seen_cylinder(&from.model, &face, &basis).ok()?;
+    let c = seen.cylinder;
+    let way = match seen.on {
+        [true, false] => seen.way,
+        [false, true] => -seen.way,
+        [false, false] => return None,
+        // Both are drawn: the one on the side of the axis, as the sheet draws it, that `at_mm` is on.
+        // However close the two lines are on paper, the axis lies between them.
+        [true, true] => {
+            let axis = on.frame.to_paper(c.origin);
+            let (out, at) = (on.frame.to_paper(c.origin + seen.way * c.radius) - axis, at_mm - (on.centre + axis));
+            if solidcraft_kernel::direction_cosine([out.x, out.y, 0.0], [at.x, at.y, 0.0])? > 0.0 { seen.way } else { -seen.way }
+        }
+    };
+    Some(Outline { seen, way })
 }
 
 /// How a command's answer says where a reference stands with the model: the status's word, why

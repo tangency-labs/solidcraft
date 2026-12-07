@@ -9,6 +9,24 @@
 # folder stopped taking cases (tests/kernel-cases/CASES) is listed here too, its reason naming
 # where it is tested: its kernel case in solidcore's corpus, or its test in its area's test file.
 
+annotation.begin                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.datum.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.finish                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.frame.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.frame.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.frame.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.frame.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.list                   model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.plane.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.plane.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.plane.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.plane.list             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
@@ -31,6 +49,7 @@ body.edge_lines                   display only: which bodies draw their edge lin
 body.print_faces                  reports which bodies have a print face; crates/engine/src/cmd/print_face.rs tests
 body.remove_history               timeline bookkeeping: the body's B-rep kept as a base feature (crates/engine/src/cmd/edit_tests.rs)
 body.rename                       a body name
+body.triangle_edges               display only: which mesh bodies draw their triangle edges (crates/engine/src/cmd/component_properties_tests.rs)
 browser.collapse_all              the browser tree: order, groups and folding
 browser.expand_all                the browser tree: order, groups and folding
 browser.find                      the browser tree: search by name; crates/engine/src/browser_find_tests.rs
@@ -344,6 +363,15 @@ layout.workspace.select           application panel layout; no geometry (engine/
 library.apply                     material and appearance libraries
 library.export                    material and appearance libraries
 library.inspect                   material and appearance libraries
+markup.add                        review markups: crates/engine/src/cmd/markups_tests.rs
+markup.delete                     review markups: crates/engine/src/cmd/markups_tests.rs
+markup.edit                       review markups: crates/engine/src/cmd/markups_tests.rs
+markup.image                      review markups: crates/engine/src/cmd/markups_tests.rs
+markup.list                       review markups: crates/engine/src/cmd/markups_tests.rs
+markup.reject                     review markups: crates/engine/src/cmd/markups_tests.rs
+markup.reopen                     review markups: crates/engine/src/cmd/markups_tests.rs
+markup.reply                      review markups: crates/engine/src/cmd/markups_tests.rs
+markup.resolve                    review markups: crates/engine/src/cmd/markups_tests.rs
 material.delete                   materials and their properties
 material.edit                     materials and their properties
 material.inspect                  materials and their properties
@@ -589,6 +617,7 @@ sketch.cut                        2D sketch only (the sketch solver and engine t
 sketch.delete                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.detach_point               2D sketch only (crates/engine/src/cmd/sketch_constraints_tests.rs: detach_point_uses_real_curve_arc_length_and_propagates_mirror_symmetry and detach_point_on_circle_centre_respects_distance_and_explicit_offset); no kernel operation
 sketch.dimension_text             2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.dimension_tolerance        a sketch dimension's tolerance: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 sketch.drag                       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.drag_end                   2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.draw.dimensioned           2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -672,7 +701,8 @@ solid.finger_joint                finger-joint geometry and command behavior: cr
 solid.loft.handles                read-only query of what the app draws to edit a loft's shape (crates/engine/src/cmd/features_more_tests.rs: the_square_to_circle_loft_shows_four_connectors_on_both_sections); builds no body
 solid.tab_slot                    kernel cases in solidcore's corpus (booleans/17422-tab-slot-*), engine tests in crates/engine/src/cmd/tab_slot_tests.rs
 solid.transform_face              crates/engine/src/cmd/face_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/shell/transform-face-tilt.json (tilted top, exact corner positions and volume)
-solid.vertex_chamfer              crates/kernel/tests/vertex_chamfer.rs (closed-form volumes and areas) and crates/engine/src/cmd/vertex_chamfer_tests.rs
+solid.vertex_chamfer              crates/kernel-solidcore/tests/vertex_chamfer.rs (closed-form volumes and areas) and crates/engine/src/cmd/vertex_chamfer_tests.rs
+solid.wedge                       crates/engine/src/tests/primitive_points.rs: wedge_measures_its_prismatoid_and_follows_parameters (prismatoid volume, counts) and solidcore-ops tests/wedge.rs
 storage.delete_blob               plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.get                       plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.list                      plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
@@ -684,7 +714,7 @@ surface.loft.handles              read-only query of what the app draws to edit 
 surface.midsurface                tested in the engine: crates/engine/src/schema/surface_midsurface_tests.rs and crates/engine/src/midsurface_samples_tests.rs (the pairing and sheets in crates/doc/src/midsurface.rs tests)
 surface.midsurface_analyze        read-only analysis, no geometry made: crates/engine/src/schema/surface_midsurface_tests.rs (the analysis in crates/doc/src/midsurface.rs tests)
 surface.morph                     tested in the engine: crates/engine/src/cmd/surface_morph.rs (and solidcore deform:: unit tests in solidcore/crates/solidcore-kernel/src/deform/brep.rs)
-surface.offset_curve              a linked 3D sketch curve: crates/engine/src/cmd/surface_offset_curve_tests.rs (closed-form offsets) and the kernel's crates/kernel/src/offset_curve_tests.rs
+surface.offset_curve              a linked 3D sketch curve: crates/engine/src/cmd/surface_offset_curve_tests.rs (closed-form offsets) and the kernel's crates/kernel-solidcore/src/offset_curve_tests.rs
 tab.layout.apply                   manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.list                    manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.remove                  manages an application view layout; no geometry, tested in the engine and UI
@@ -775,6 +805,7 @@ view.render_live                  live-image pause state only: crates/ui-egui/sr
 view.render_select                the view: camera, layout, display
 view.render_stage                 the view: camera, layout, display
 view.reset_home                   the view: crates/engine/src/cmd/browser.rs and crates/ui-egui/src/view_gizmo.rs
+view.review                       the view: crates/ui-egui/src/review_pins_tests.rs
 view.ribbon_tabs_only             the view: camera, layout, display
 view.right                        the view: camera, layout, display
 view.save                         the view: camera, layout, display
@@ -794,6 +825,9 @@ view.visual_style                 the view: camera, layout, display
 view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_mode_tests.rs
 weld.create                       a weld graphic record, no geometry: crates/engine/src/tests.rs and crates/ui-egui/src/dialogs_weld_tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
+weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/doc/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
+weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
+weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
 
 # Commands that make or change geometry and have no case yet. This section only shrinks: the

@@ -1281,7 +1281,7 @@ mod tests {
     }
 
     /// A design with a selected flat face, on a ring holding `tools`, the first at the top (#12406).
-    fn view_ring(tools: [&str; 2]) -> (crate::scenario::Harness, solidcore_record::Vec3) {
+    fn view_ring(tools: [&str; 2]) -> (crate::scenario::Harness, cad_values::Vec3) {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.cylinder", serde_json::json!({"diameter": 30, "height": 20})).unwrap();

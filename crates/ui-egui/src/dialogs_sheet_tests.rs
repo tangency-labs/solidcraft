@@ -2000,14 +2000,14 @@ fn tab_dialog_joins_the_profile_to_the_sheet() {
         // From (30, 50) to (70, 90) on the top face: over its y = 60 edge by 30 mm.
         use solidcraft_engine::geom::prelude::*;
         let plane = app.session.model.state().sketches.last().map(|ss| ss.plane).unwrap();
-        let (p0, p1) = (plane.to_local(solidcore_record::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(solidcore_record::Vec3::new(70.0, 90.0, 2.5)));
+        let (p0, p1) = (plane.to_local(cad_values::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(cad_values::Vec3::new(70.0, 90.0, 2.5)));
         app.run("sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]})).unwrap();
         app.run("sketch.finish", json!({})).unwrap();
         let ear = app.session.model.state().sketches.last().map(|ss| ss.feature).unwrap();
         // The face's projected outline parts the profile: the region past the y = 60 edge.
-        let past = plane.to_local(solidcore_record::Vec3::new(50.0, 80.0, 2.5));
+        let past = plane.to_local(cad_values::Vec3::new(50.0, 80.0, 2.5));
         let ss = crate::open_meshing::session_world(&app.session).sketch(ear).unwrap().clone();
-        let index = ss.profiles.iter().position(|p| p.region.contains(solidcore_record::Vec2::new(past.x, past.y))).unwrap();
+        let index = ss.profiles.iter().position(|p| p.region.contains(cad_values::Vec2::new(past.x, past.y))).unwrap();
         app.start("sheet.tab");
         let mut d = app.dialog.clone().unwrap();
         assert!(matches!(&d.kind, Kind::Sheet(Sm::Tab {})));
@@ -2037,7 +2037,7 @@ fn an_unchanged_tab_edit_keeps_every_profile() {
     app.run("sketch.create", json!({"plane": {"face": [50, 30, 2.5]}, "name": "Ear"})).unwrap();
     use solidcraft_engine::geom::prelude::*;
     let plane = app.session.model.state().sketches.last().map(|ss| ss.plane).unwrap();
-    let (p0, p1) = (plane.to_local(solidcore_record::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(solidcore_record::Vec3::new(70.0, 90.0, 2.5)));
+    let (p0, p1) = (plane.to_local(cad_values::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(cad_values::Vec3::new(70.0, 90.0, 2.5)));
     app.run("sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
     app.run("sheet.tab", json!({"sketch": "Ear"})).unwrap();

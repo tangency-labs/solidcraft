@@ -108,6 +108,55 @@ use crate::topology::brep::p9::CurveIdentity;
 use crate::topology::brep::validation::lost_manifold;
 use crate::topology::proto_topology::p1::CopyBrepMap;
 
+/// Not upstream (#26520): the UV trim curves the face `f` holds on the edge uses `keep`
+/// accepts (an edge use of the face's upward face use, or the mate whose slot holds its
+/// trim), each with the edge use whose slot holds it.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the face's edge uses.
+fn face_trims(
+    b: &Brep,
+    f: FaceId,
+    keep: impl Fn(EdgeuseId) -> bool,
+) -> Result<Vec<(EdgeuseId, crate::curve::curve::Curve)>> {
+    let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<(EdgeuseId, crate::curve::curve::Curve)> = Vec::new();
+    for eu in crate::topology::edgeuse::p1::faceuse_edgeuses(b, fu, false, None)? {
+        if let (Some(curve), Some(slot)) = crate::topology::edgeuse::p1::uv_trim_curve(b, eu)? {
+            if !(keep(eu) || keep(slot)) {
+                continue;
+            }
+            if !out.iter().any(|(held, _)| *held == slot) {
+                out.push((slot, curve.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Not upstream (#26520): attaches each of `trims` ([`face_trims`]) to its edge use again,
+/// raising no tolerance: each was attached, and its edge raised for it, before.
+///
+/// # Errors
+///
+/// Those of [`crate::topology::edgeuse::p1::set_uv_trim_curve`].
+fn put_trims_back(b: &mut Brep, trims: &[(EdgeuseId, crate::curve::curve::Curve)]) -> Result<()> {
+    for (eu, curve) in trims {
+        crate::topology::edgeuse::p1::set_uv_trim_curve(
+            b,
+            *eu,
+            crate::topology::edgeuse::p1::UvTrimCurveArg::New(Box::new(curve.clone())),
+            0.0,
+            true,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
 use crate::offset::offset_geometry_creation::make_edges_on_analytics_exact;
@@ -287,10 +336,7 @@ fn refuse_singular_or_folding_offset(
     offset: &crate::surface::offset_surface::OffsetSurface,
     operation: &'static str,
 ) -> Result<()> {
-    use crate::offset::construction::sheets::{
-        certify_regular_knowing, certify_regular_on, check_reach, least_wall, singular_at,
-        Regularity,
-    };
+    use crate::offset::construction::sheets::{check_reach, least_wall, singular_at, Regularity};
     let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
         return Ok(());
     };
@@ -316,13 +362,7 @@ fn refuse_singular_or_folding_offset(
             .into_error());
         }
     }
-    // the fold over the face's own part of its parameter box (#20961), sized on the face;
-    // over the whole box, knowing its least radius, where its trims cannot be bounded
-    let regularity = match TrimmedFace::of(kernel, original, face, uv_box)? {
-        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), &region, None)?,
-        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least)?,
-    };
-    match regularity {
+    match face_regularity(kernel, original, face, base, distance, uv_box, least)? {
         Regularity::Regular => Ok(()),
         Regularity::Folds { largest, at } => Err(Failure::new(
             operation,
@@ -340,6 +380,26 @@ fn refuse_singular_or_folding_offset(
         )
         .into_error()),
     }
+}
+
+/// The fold test of [`refuse_singular_or_folding_offset`] for `face`, whose base `base` is
+/// offset by `distance` over `uv_box`: over the face's own part of its parameter box
+/// (#20961), sized on the face; over the whole box, knowing its least radius `least`, where
+/// its trims cannot be bounded.
+fn face_regularity(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    base: &crate::nurbs::srf_basic::Surface,
+    distance: f64,
+    uv_box: [f64; 4],
+    least: Option<f64>,
+) -> Result<crate::offset::construction::sheets::Regularity> {
+    use crate::offset::construction::sheets::{certify_regular_knowing, certify_regular_on};
+    Ok(match TrimmedFace::of(kernel, original, face, uv_box)? {
+        Some(region) => certify_regular_on(kernel, base, distance, Some(uv_box), &region, None)?,
+        None => certify_regular_knowing(kernel, base, distance, Some(uv_box), least)?,
+    })
 }
 
 /// Not upstream (#18239): refuses an inset of `wall` of the closed solid `original` (its
@@ -2933,6 +2993,16 @@ impl OffsetExecutive {
             if let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
                 surface.as_ref().map(crate::surface::surface::Surface::kind)
             {
+                // Not upstream (T-5017): the first face whose offset folds refuses, naming its own
+                // least radius as the bound the wall must be under (sampled at points of the face
+                // where its trims can be bounded, [`face_regularity`]; over its parameter box, as
+                // its fold test, where they cannot). That is a true necessary condition however
+                // loose: a sample on the face is the radius at a point of it, so it is at or over
+                // the least radius over every face, and every wall at or past that folds. The other
+                // faces are not
+                // searched for a smaller one (a pass over every face's fold test cost T-5017's
+                // vase 2.0 s for the same rounded bound): the refusal states a bound, not a wall
+                // that builds, and a looser bound is still true.
                 refuse_singular_or_folding_offset(kernel, original, id, offset, operation)?;
             }
         }
@@ -3453,6 +3523,22 @@ impl OffsetExecutive {
                     OFFSET_FACE_NO_SURFACE,
                 )?;
                 let original_domain = surface.natural_uv_domain_with_nurb(kernel)?;
+                // Not upstream (#26520): a plane's extension is a B-spline on the plane's own
+                // parameters, bit for bit over its box (`Surface::extended_sides_keeping_parameters`),
+                // so the UV trims of its unmoved edges (`keeps_edgeuse`: where both faces
+                // stay and the ends stay put) stay as they were on it. They are kept across
+                // the swap and put back, rather than dropped and fitted again on the
+                // B-spline, where a circle's fit lies within its tolerance but not within
+                // half of it, and its proved distance (`trim_raise_distance`) bisects to its
+                // limit. The trims of a moved face's edges are fitted again, as upstream.
+                let kept_trims = if matches!(
+                    surface.kind(),
+                    crate::surface::surface::SurfaceKind::Plane(_)
+                ) {
+                    face_trims(&temporary, id, |eu| self.keeps_offset_edgeuse(eu))?
+                } else {
+                    Vec::new()
+                };
                 // Face-owned surfaces use the caller's result-arena identities.
                 let margin = self.offset_extension_margin(id);
                 let extension = self
@@ -3482,6 +3568,7 @@ impl OffsetExecutive {
                             )
                         },
                     )??;
+                put_trims_back(&mut temporary, &kept_trims)?;
                 let trim_domain =
                     crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
                         kernel,
@@ -3521,7 +3608,7 @@ impl OffsetExecutive {
                             },
                         )?;
                         drop(restored);
-                        Ok(())
+                        put_trims_back(&mut temporary, &kept_trims)
                     },
                 )?;
             }
@@ -3529,6 +3616,13 @@ impl OffsetExecutive {
         })();
         self.set_offset_brep(temporary);
         status
+    }
+
+    /// Not upstream (#26520): whether offset edge use `edgeuse` comes only from original edge
+    /// uses whose offsets keep their face's own curves ([`OffsetExecutive::keeps_edgeuse`]).
+    fn keeps_offset_edgeuse(&self, edgeuse: EdgeuseId) -> bool {
+        let originals = self.edgeuse_to_edgeuses.firsts(edgeuse);
+        !originals.is_empty() && originals.iter().all(|&u| self.keeps_edgeuse(u))
     }
 }
 

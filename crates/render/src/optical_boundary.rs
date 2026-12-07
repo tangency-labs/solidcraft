@@ -1,8 +1,8 @@
 //! Exact optical boundary predicates and a cooperative conservative contact hierarchy.
 use crate::job;
+use cad_values::Vec3;
 use robust::{Coord, Coord3D, orient2d, orient3d};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 fn invalid(message: &str) -> job::JobError {
     job::JobError::new(job::ErrorCode::InvalidScene, message)
 }
