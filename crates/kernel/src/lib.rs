@@ -92,6 +92,9 @@ pub mod tessellate;
 pub mod threads;
 
 pub use runtime::stop_token;
+/// Progress and cancellation for long kernel work, kernel-api's in every build: the same watch the
+/// solidcore adapter's work checks.
+pub use solidcraft_kernel_api::watch;
 
 use solidcraft_kernel_api::OpKind;
 

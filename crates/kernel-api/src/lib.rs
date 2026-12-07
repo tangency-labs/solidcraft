@@ -76,6 +76,7 @@ pub mod tessellate;
 pub mod threads;
 pub mod topology;
 mod vec_maths;
+pub mod watch;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
 pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt};
