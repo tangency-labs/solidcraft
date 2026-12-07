@@ -109,7 +109,11 @@ impl Files {
         let share = self.clone();
         Services {
             graphics_backend: Some("metal"),
-            pick_open: Some(Box::new(move |extensions| open.pick_open(extensions))),
+            pick_open: Some(Box::new(move |filters| {
+                let extensions = solidcraft_ui_egui::OpenFilter::every(filters);
+                let extensions: Vec<_> = extensions.iter().map(String::as_str).collect();
+                open.pick_open(&extensions)
+            })),
             pick_file: Some(Box::new(move |_, extensions| file.pick_open(extensions))),
             pick_save: Some(Box::new(move |name, extensions| save.pick_save(name, extensions))),
             finish_saved_file: Some(Box::new(move |path| finish.publish(path))),

@@ -2839,7 +2839,14 @@ impl PanelHost for WorkspaceContentHost<'_> {
                                         | HostPointerTarget::HeaderAction { .. }
                                 ),
                                 attention: data.is_some_and(|value| value.attention),
-                                selected: matches!(target, HostPointerTarget::Tab { instance } if *instance == section.instance),
+                                selected: match target {
+                                    HostPointerTarget::Tab { instance } => *instance == section.instance,
+                                    HostPointerTarget::HeaderAction { action, .. } => data
+                                        .and_then(|presentation| presentation.actions.iter().find(|entry| entry.id == *action))
+                                        .and_then(|entry| entry.pressed)
+                                        .unwrap_or(false),
+                                    _ => false,
+                                },
                                 enabled: control.enabled,
                                 drag: matches!(target, HostPointerTarget::Header { .. } | HostPointerTarget::Tab { .. }),
                                 title: matches!(target, HostPointerTarget::Header { .. }),

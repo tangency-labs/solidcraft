@@ -480,10 +480,25 @@ fn shell_brep_full(
 }
 
 /// The kernel's room test for a wall of `wall` (> 0) inward from every face of `b` but `open`:
-/// a cavity shown (or nothing offset) goes on; none shown is [`Error::NoRoom`]; a face the
-/// test cannot measure is [`Error::Unsupported`].
+/// a cavity shown (or nothing offset) goes on; none shown is [`Error::WallLeavesNoRoom`],
+/// with the depth asked and the deepest found; a face the test cannot measure is
+/// [`Error::Unsupported`].
 fn room(k: &mut Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> solidcore::Result<Result<()>> {
-    Ok(room_answer(shell_wall_room(k, b, open, wall)?))
+    Ok(room_answer(shell_wall_room(k, b, open, wall)?, wall))
+}
+
+/// [`room`] for a call whose refusal stays the bare [`Error::NoRoom`] (faces moved in, a closed
+/// sheet thickened inward): its sizes are a shell wall's.
+fn bare_room(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> solidcore::Result<Result<()>> {
+    Ok(room(k, b, open, wall)?.map_err(|e| match e {
+        Error::WallLeavesNoRoom { .. } => Error::NoRoom,
+        e => e,
+    }))
 }
 
 /// [`room`] for a body the caller has just proved a valid solid facing out (an [`Expect`]
@@ -495,14 +510,26 @@ fn room_of_proved(
     open: &[FaceId],
     wall: f64,
 ) -> solidcore::Result<Result<()>> {
-    Ok(room_answer(shell_wall_room_of_proved(k, b, open, wall)?))
+    Ok(room_answer(
+        shell_wall_room_of_proved(k, b, open, wall)?,
+        wall,
+    ))
 }
 
-/// The room test's answer as an operation's.
-fn room_answer(room: WallRoom) -> Result<()> {
+/// The room test's answer for a wall of `wall` as an operation's.
+fn room_answer(room: WallRoom, wall: f64) -> Result<()> {
     match room {
         WallRoom::Room { .. } | WallRoom::NoWalls => Ok(()),
-        WallRoom::NotShown => Err(Error::NoRoom),
+        WallRoom::NotShown {
+            needs,
+            deepest,
+            unproved,
+        } => Err(Error::WallLeavesNoRoom {
+            wall,
+            needs,
+            deepest,
+            unproved,
+        }),
         WallRoom::Unmeasurable { .. } => Err(Error::Unsupported(
             "a face whose surface the room test cannot measure",
         )),
@@ -544,8 +571,11 @@ fn replace_closed(
 /// # Errors
 /// [`Error::Argument`] for a thickness not finite, zero or past 1e6, an index past the faces,
 /// repeated or naming a face the body does not have, or a closed manifold body that is not a
-/// valid solid facing out (facing in, or invalid); [`Error::NoRoom`] for an inward wall of a solid the kernel's room test shows no
-/// cavity for; the kernel's refusals; those of [`finish`].
+/// valid solid facing out (facing in, or invalid); [`Error::WallLeavesNoRoom`] for an inward
+/// wall of a solid the kernel's room test shows no cavity for (a cavity at least the kernel's
+/// resolution across, ten times its tolerance, is kept whatever the part's size, where the
+/// test's search reaches it; it is not a proof that there is none); the
+/// kernel's refusals; those of [`finish`].
 pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Result<()> {
     shell_with(body, order, open, thickness, Contract::Proved)
 }
@@ -645,7 +675,7 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
                 reason = "the asked distance's size: a sign, not geometry"
             )]
             let inward = -distance;
-            if let Err(e) = room(k, b, &others, inward)? {
+            if let Err(e) = bare_room(k, b, &others, inward)? {
                 return Ok(Err(e));
             }
         }
@@ -797,7 +827,7 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
                 reason = "half the asked thickness for each side of a symmetric closed thicken"
             )]
             let half = 0.5 * thickness.abs();
-            if let Err(e) = room(k, &mut work, &[], half)? {
+            if let Err(e) = bare_room(k, &mut work, &[], half)? {
                 return Ok(Err(e));
             }
             thicken_closed_symmetric(k, &work, half)
@@ -813,7 +843,7 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
                     reason = "inward wall thickness for the room test: a sign, not geometry"
                 )]
                 let inward = -effective;
-                if let Err(e) = room(k, &mut work, &[], inward)? {
+                if let Err(e) = bare_room(k, &mut work, &[], inward)? {
                     return Ok(Err(e));
                 }
             }
@@ -906,6 +936,33 @@ fn mark_moved(b: &mut Brep, picked: &[FaceId]) -> solidcore::Result<()> {
             EntityRef::Face(f),
             Attribute::long(ids::DRAFT_MOVED, 0, Behavior::Copy),
         )?;
+    }
+    Ok(())
+}
+
+/// Gives every face of `b` that has an edge use without a UV trim curve all its UV trim
+/// curves, made for the face at once (the kernel's `CreateUVTrimCurves`), so the drops of a
+/// loop's edge uses meet where its edges do; faces whose edge uses all have one are left as
+/// they are. Dropped one edge use at a time instead (`GetOrCreateUVTrimCurve`), the curves of a
+/// loop can end a few millionths apart in UV at a vertex they share, and the local operation
+/// widens that into a gap the body it builds fails (#26774).
+///
+/// # Errors
+/// The kernel's, from the topology queries and the curves' drops.
+fn complete_uv_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
+    use solidcore::topology::edgeuse::p1 as eu1;
+    for f in b.face_list().to_vec() {
+        let mut missing = false;
+        for e in solidcore::topology::face::p4::edges(b, f, None, false, None)? {
+            for u in solidcore::topology::edge::edgeuses(b, e, None, None)? {
+                if eu1::face(b, u)? == Some(f) && eu1::uv_trim_curve(b, u)?.0.is_none() {
+                    missing = true;
+                }
+            }
+        }
+        if missing {
+            solidcore::topology::face::p3::create_uv_trim_curves(k, b, f, true, None)?;
+        }
     }
     Ok(())
 }
@@ -1072,6 +1129,7 @@ pub fn draft_with(
         if !expect.solid() {
             return Ok(Err(Error::Argument));
         }
+        complete_uv_trims(k, b)?;
         let mut surfaces = Vec::new();
         for &f in &picked {
             match draft_surface(k, b, f, &the_draft) {
@@ -1111,7 +1169,7 @@ pub fn draft_with(
                 },
                 // a bare status once blends were found to follow the faces: the kernel failed
                 // moving the faces with those blends off (#25310), which names the reason
-                (Error::Status(_), None) if exec.followed_blends() > 0 => {
+                (e, None) if e.is_generic_kernel_failure() && exec.followed_blends() > 0 => {
                     Error::BlendsNotFollowed {
                         exact: false,
                         why: "the drafted faces could not be moved with their blends taken off"

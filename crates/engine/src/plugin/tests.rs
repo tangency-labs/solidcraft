@@ -192,7 +192,7 @@ fn edit_form_checks_pick_existence_in_selection_array_alternatives() {
 
 #[test]
 fn edit_form_accepts_approximate_pick_coordinates_without_substituting_indices() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     s.execute("solid.cylinder", &json!({"radius":10,"height":20,"body_name":"Stock"})).unwrap();
     let state = s.model.state();
@@ -4472,6 +4472,7 @@ fn evaluated_mesh_transfer_refuses_an_oversized_input_without_truncation() {
                 triangles: (0..2731).flat_map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Budget mesh"),
@@ -4507,6 +4508,7 @@ fn strip_of_unshared_triangles(triangles: u32, period: u32) -> Session {
                 triangles: (0..3 * triangles).collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Strip mesh"),

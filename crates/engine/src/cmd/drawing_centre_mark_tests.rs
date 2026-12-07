@@ -1,5 +1,5 @@
 use super::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};

@@ -91,6 +91,49 @@ fn a_sheet_exports_as_its_scenes_svg() {
     assert_ne!(other["svg"], reply["svg"]);
 }
 
+#[test]
+fn iso_projection_symbol_centre_lines_use_the_sheets_narrow_width() {
+    use solidcraft_geom::paper::{Item, ObjectKind, Scene};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "projection": "first"}));
+    let iso = s.drawing("test").unwrap().sheets[0].id;
+
+    let check = |s: &mut Session, sheet, width| {
+        let check_scene = |scene: &Scene| {
+            let group = scene.groups.iter().find(|g| g.kind == ObjectKind::TitleBlock).unwrap();
+            let strokes: Vec<_> = group
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Stroke { width_mm, pattern, .. } => Some((*width_mm, pattern.as_ref())),
+                    _ => None,
+                })
+                .collect();
+            // The symbol is the last five strokes of the title block.
+            let [axis, cross, outlines @ ..] = strokes.last_chunk::<5>().expect("missing projection symbol");
+            for (actual, pattern) in [axis, cross] {
+                assert_eq!(*actual, width, "projection centre line must use the expected paper width");
+                assert_eq!(pattern.unwrap().lengths_mm, [24.0 * width, 3.0 * width, width, 3.0 * width]);
+            }
+            assert_eq!(outlines, &[(0.35, None); 3]);
+        };
+        check_scene(&sheet_scene(s, sheet));
+        check_scene(&crate::drawing_scene::extract(s, sheet).unwrap().scene);
+    };
+
+    check(&mut s, iso, 0.25);
+    // With no views, a drawing-level change must still refresh the title block in the cached scene.
+    run(&mut s, "drawing.set", json!({"line_group": "0.25"}));
+    check(&mut s, iso, 0.13);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(iso), "line_group": "0.35"}));
+    check(&mut s, iso, 0.18);
+    let asme = run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "ansi_b"}, "title_block": "built-in", "line_group": "0.35"}));
+    let asme = ids::decode(asme["sheet"].as_str().unwrap()).unwrap();
+    check(&mut s, asme, 0.175);
+}
+
 /// A sheet with the built-in title block exports its labels and values as text: in SVG one path of
 /// filled outlines for each run of the scene, and in PNG its pixels (#4890 B3).
 #[test]

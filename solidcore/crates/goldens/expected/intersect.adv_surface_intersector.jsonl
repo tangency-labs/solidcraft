@@ -397,7 +397,7 @@
 {"case":"adv_sing_397","input_hash":"55ea28e5d1dfef13","values":{"rec":{"m":[2e+20,2e+20,1.7660819e+20,1941.3645,-24005.039,1e+20],"n":171}}}
 {"case":"adv_sing_398","input_hash":"63ca88bbada0ac9a","values":{"rec":{"m":[2e+20,2e+20,1.7687861e+20,2437.6313,-4.712389,1e+20],"n":173}}}
 {"case":"adv_sing_399","input_hash":"73ed5e55ef777826","values":{"rec":{"m":[2e+20,2e+20,1.8490566e+20,3188.0053,-302.64182,1e+20],"n":265}}}
-{"case":"edge_built_tree_bspline_plane","input_hash":"5cf6425cb9a0aecf","values":{"rec":{"m":[180.53598,223.68388,92.340535,2741.2428,-1.9609444,11.0],"n":221}}}
+{"case":"edge_built_tree_bspline_plane","input_hash":"5cf6425cb9a0aecf","values":{"rec":{"m":[179.53598,222.68388,91.53963,2740.5497,-1.9609444,11.0],"n":221}}}
 {"case":"edge_built_tree_bspline_plane_huge","input_hash":"6a62417a29f04700","values":{"rec":{"m":[55938.736,70555.324,29351.552,3033.8282,-1690.0731,4000.0],"n":221}}}
 {"case":"edge_built_tree_bspline_plane_tiny","input_hash":"56cc20f5146d1b06","values":{"rec":{"m":[112.55359,134.56716,50.977167,2285.0203,-1.0,11.0],"n":195}}}
 {"case":"edge_built_tree_bsplines","input_hash":"203d9220341e0096","values":{"rec":{"m":[183.91125,288.08261,90.864786,3705.1892,-2.0750891,11.0],"n":255}}}
