@@ -76,8 +76,13 @@ fn tube(diameter: &str) -> serde_json::Value {
 /// A design of one Frame Member along `lines` in the library `profile`, with `extra` fields; the
 /// member feature's id.
 fn frame(lines: &[Line], profile: serde_json::Value, extra: serde_json::Value) -> (Document, u64) {
+    frame_on(lines_sketch(lines), profile, extra)
+}
+
+/// [`frame`] on the path sketch `path`.
+fn frame_on(path: FeatureKind, profile: serde_json::Value, extra: serde_json::Value) -> (Document, u64) {
     let mut doc = Document::new("stock records");
-    let sketch = doc.add_feature(lines_sketch(lines), None).unwrap();
+    let sketch = doc.add_feature(path, None).unwrap();
     let mut kind = json!({"type": "frame_member", "path_sketch": sketch, "profile": {"source": "library", "profile": profile}});
     for (k, v) in extra.as_object().into_iter().flatten() {
         kind[k] = v.clone();
@@ -276,13 +281,23 @@ fn stock_records_answer_each_id_on_its_own() {
     assert_eq!((SECTION_LAYOUTS.get(), TUBE_RESOLVES.get()), (0, 0));
 }
 
-/// A frame laid along paths keeps its path records, with no layout of straight sections.
+/// A frame laid along a path keeps its path record, with no layout of straight sections. The
+/// path is a line, a bend arc and a line, tangent where they meet, as continuous stock needs.
 #[test]
 fn a_path_frame_keeps_its_path_records() {
-    let lines = [[[0.0, 0.0], [500.0, 0.0]], [[500.0, 0.0], [500.0, 400.0]]];
-    let (doc, id) = frame(&lines, tube("40"), json!({"body_name": "Rail", "lines": ["l1", "l2"], "continuous": true}));
+    let mut sk = Sketch::new();
+    let start = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let bend = sk.add_point(Vec2::new(500.0, 0.0), None).unwrap();
+    sk.add_line_pts(start, bend, Some("l1")).unwrap();
+    sk.add_arc(Vec2::new(500.0, 200.0), Vec2::new(500.0, 0.0), Vec2::new(700.0, 200.0), [None, Some(bend), None], Some("a1")).unwrap();
+    let arc_end = sk.points.len() - 1;
+    let end = sk.add_point(Vec2::new(700.0, 600.0), None).unwrap();
+    sk.add_line_pts(arc_end, end, Some("l2")).unwrap();
+    let path = FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sk };
+    let (doc, id) = frame_on(path, tube("40"), json!({"body_name": "Rail", "lines": ["l1", "a1", "l2"], "continuous": true}));
     let [before, after] = parity(&doc, id);
-    assert_eq!(before.layouts, after.layouts);
+    assert_eq!(after.made(), 1, "{:?}", after.records);
+    assert_eq!((before.layouts, after.layouts), (0, 0));
 }
 
 /// Random frames on a coarse grid, so that lines share ends, cross, overlap and repeat.
@@ -329,7 +344,7 @@ fn stock_certification_counts_bench() {
     ]);
     let scenarios = [
         ("ladder, 24 round tubes", tube("40"), json!({"body_name": "Rail"})),
-        ("ladder, 24 round tubes in 3 groups", tube("40"), groups),
+        ("ladder, 24 round tubes in 3 groups", tube("40"), json!({"groups": groups})),
         ("ladder, 24 rect tubes", rect, json!({"body_name": "Rail"})),
     ];
     println!("| Scenario | Before | After | Speedup |");
