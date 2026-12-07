@@ -5076,7 +5076,8 @@ fn a_filleted_open_spline_edges_rim_is_the_profiles_offset_as_one_compact_spline
         RecCurve::RationalSpline { homogeneous, .. } => Some(homogeneous.len()),
         _ => None,
     };
-    let on_top = |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
+    let on_top =
+        |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
     let rim = record.edges.iter().find(|e| on_top(e) && spline_points(e).is_some()).unwrap();
     let rim_points = spline_points(rim).unwrap();
     assert!(rim_points < 193 / 2, "the rim holds {rim_points} control points");
