@@ -2224,7 +2224,18 @@ pub(crate) fn band_sections(
 
 /// How many times farther from the edge's point than the band's sections either side of it a
 /// section's ball centre may lie and still be the band's own ([`leave_foreign_sections_unjudged`]).
-const FOREIGN_REACH: f64 = 2.0;
+///
+/// Measured basis (T-4812's sliver rim, r 2 along an r 10 round over a spline wall, 32
+/// stations, 2026-12-07): along the edge the band's centres lie 4.75 to 7.47 from the edge,
+/// the largest step between neighbouring stations 1.19 times (6.27 next to 5.27); the
+/// foreign solutions lay 31.78 (Certify geometry on, station 26, neighbours 6.49 and 5.86)
+/// and 31.32 (the closed form, station 27, neighbours 6.17 and 5.57) out, 4.9 and 5.1 times
+/// the larger neighbour. A run through a bridge (`wr696_band_cuts`) is the band's
+/// own and lies as far out as the sections either side (ratio 1). Twice the larger neighbour
+/// sits between the two with room on both sides: a centre that moves continuously with the
+/// edge does not double its distance between stations 1/32 of the edge apart past both
+/// neighbours, unless the faces' angle closes to near tangent there, where the band's
+/// section is no cut to judge anyway (its rails run together).
 
 /// Not the fork's (T-4812): a section that takes all of the part between its rails, but whose
 /// ball centre lies more than [`FOREIGN_REACH`] times as far from the edge's point as the
@@ -2705,15 +2716,15 @@ mod tests {
     }
 
     /// T-4812's sliver rim, rounded 2 on its edge along a round 10 (the reaches measured there,
-    /// to 0.01): 32 sections whose ball centres lie 4.4 to 7.5 from the edge, but the one at
+    /// to 0.01): 32 sections whose ball centres lie 4.75 to 7.47 from the edge, but the one at
     /// station 26 solved to a ball touching the faces' extensions 31.8 away, wholly outside the
     /// part. It is not the band's section: left unjudged, the band does not cut the part there.
     #[test]
     fn a_section_far_past_both_neighbours_is_not_judged_a_cut() {
         let mut reaches = vec![
             4.81, 4.87, 4.94, 5.03, 5.12, 5.21, 5.27, 5.29, 5.30, 5.28, 5.21, 5.10, 5.00, 4.94,
-            4.95, 5.05, 5.27, 5.66, 6.41, 6.05, 6.32, 6.59, 7.12, 6.78, 7.47, 6.50, 6.17, 5.57,
-            6.27, 5.27, 4.75, 4.40,
+            4.95, 5.05, 5.27, 5.66, 6.41, 6.05, 6.33, 6.59, 7.12, 6.78, 7.47, 6.49, 6.27, 5.86,
+            5.57, 6.27, 5.27, 4.75,
         ];
         reaches[26] = 31.78;
         let mut states = vec![0_u8; 32];
