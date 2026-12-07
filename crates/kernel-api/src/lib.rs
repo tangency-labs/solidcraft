@@ -58,6 +58,7 @@ pub mod hatch;
 pub mod held;
 pub mod history;
 pub mod lines;
+pub mod look;
 pub mod modelling;
 pub mod nets;
 pub mod planar;

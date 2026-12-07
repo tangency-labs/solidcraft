@@ -13,8 +13,10 @@ use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonic
 use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlanarFaceOn, PlaneDirection, SquareFaceLevel};
 
 pub use solidcraft_kernel_api::BoolOp;
-pub use solidcraft_kernel_api::body_values::{BodyDistance, FaceLabel, MaterialSides, Members, PointClass};
+pub use solidcraft_kernel_api::body_values::{BodyDistance, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
+use solidcraft_kernel_api::history::History;
+pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
 pub use solidcraft_kernel_api::{Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
@@ -39,6 +41,9 @@ pub struct Body {
     numbered: Arc<OnceLock<Option<(Topology, Numbering)>>>,
     /// The display colour an imported file gave it.
     color: Option<[f32; 3]>,
+    /// Its opacity, face colours, colour names and layer for export, kept as the solidcore build
+    /// keeps them ([`Paint::cleaned`]).
+    paint: Option<Arc<Paint>>,
 }
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
@@ -72,7 +77,7 @@ impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body { held, numbered: Arc::new(OnceLock::new()), color: None }
+        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None }
     }
 
     /// The body's topology in canonical order and the kernel's id of each index, walked once from
@@ -405,6 +410,44 @@ impl Body {
     pub fn with_color(mut self, c: Option<[f32; 3]>) -> Body {
         self.color = c.filter(|c| c.iter().all(|x| x.is_finite())).map(|c| c.map(|x| x.clamp(0.0, 1.0)));
         self
+    }
+
+    /// Its opacity, face colours, colour names and layer for export, if it has any.
+    #[must_use]
+    pub fn paint(&self) -> Option<&Paint> {
+        self.paint.as_deref()
+    }
+
+    /// The same body with opacity, face colours, colour names and layer for export (`None`, or
+    /// opaque with no face colours, no name and no layer, clears them), as the solidcore build
+    /// keeps them.
+    #[must_use]
+    pub fn with_paint(mut self, p: Option<Paint>) -> Body {
+        self.paint = p.and_then(Paint::cleaned).map(Arc::new);
+        self
+    }
+
+    /// The history of the operation that made it, in the record's indices. The stub numbers no
+    /// record of its own, so none (counted): its names are not exact, as for any body without one.
+    #[must_use]
+    pub fn history(&self) -> Option<&History> {
+        unanswered("Body::history", None)
+    }
+
+    /// Its faces with their areas, centroids and planes' normals.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
+        refused("the faces of the body")
+    }
+
+    /// Its edges as polylines, with their midpoints and lengths.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it flattens no edge.
+    pub fn edges(&self, _tol: f64) -> Result<Vec<EdgeInfo>> {
+        refused("the edges of the body")
     }
 
     /// Its vertices, from the topology its kernel gives (none, counted, where it gives none).
