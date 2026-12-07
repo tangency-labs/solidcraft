@@ -2150,4 +2150,117 @@ mod tests {
         );
         assert!(!meets(&copy, &dom, &dom), "two surfaces");
     }
+
+    /// #27461's case in small: one large curved patch, `z = f(y)` with `f` a parabola
+    /// rising 8 mm over its 100 mm width (degree 1 by 2, one Bezier patch), as a lofted
+    /// side is.
+    fn curved_band() -> Surface {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let net = [0.0, 100.0]
+            .iter()
+            .map(|&x| {
+                vec![
+                    CPoint::new(x, 0.0, 0.0, 1.0),
+                    CPoint::new(x, 50.0, 16.0, 1.0),
+                    CPoint::new(x, 100.0, 0.0, 1.0),
+                ]
+            })
+            .collect();
+        let nurb = NurbSurface::new(
+            net,
+            1,
+            2,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .expect("net");
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The band's height at `y`: `32 t (1 - t)` with `t = y / 100`.
+    fn band_height(y: f64) -> f64 {
+        let t = y / 100.0;
+        32.0 * t * (1.0 - t)
+    }
+
+    /// A 20 by 20 grid of 5 mm bilinear patches over the band's square at the heights
+    /// `height(x, y)`: many small patches, as a shell's dense offset net has.
+    fn grid_of(height: impl Fn(f64, f64) -> f64) -> Surface {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let at = |i: usize| 5.0 * f64::from(u32::try_from(i).expect("small"));
+        let net = (0..=20)
+            .map(|i| {
+                (0..=20)
+                    .map(|j| CPoint::new(at(i), at(j), height(at(i), at(j)), 1.0))
+                    .collect()
+            })
+            .collect();
+        let knots = || {
+            let mut k = vec![0.0];
+            k.extend((0..=20).map(|i| at(i) / 100.0));
+            k.push(1.0);
+            k
+        };
+        let nurb = NurbSurface::new(net, 1, 1, knots(), knots()).expect("net");
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// #27461: a large curved patch and a dense grid 2 mm below it, as a lofted face and its
+    /// shell's offset are. The large patch's pseudo box (8 mm thick) meets the boxes of the
+    /// grid's patches across the gap, and before the hull test each such pair started a
+    /// local solve and a tangent search that found nothing. Now those pairs are proved apart
+    /// (counted by `ssi_leaf_pairs_apart`; none without the test) and the intersection is
+    /// still empty: the grid's chords lie below the parabola they sample, so the surfaces are
+    /// at least 2 mm apart everywhere.
+    #[test]
+    fn a_dense_surface_parallel_to_a_large_curved_patch_is_proved_apart_pair_by_pair() {
+        let k = Kernel::default();
+        let band = curved_band();
+        let below = grid_of(|_, y| band_height(y) - 2.0);
+        let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
+        let d2 = below.natural_uv_domain_with_nurb(&k).unwrap();
+        let r = do_intersection(&k, &band, &d1, &below, &d2, [true, true], None, None).unwrap();
+        assert!(r.curves_3d.is_empty(), "{} curves", r.curves_3d.len());
+        let apart = k.work_counters.ssi_leaf_pairs_apart();
+        assert!(apart >= 100, "only {apart} leaf pairs proved apart");
+    }
+
+    /// #27461: the hull test drops no real intersection. The band cut by a dense flat grid at
+    /// height 4 meets it along the two lines where `f(y) = 4`, `y = 50 (1 -+ 1 / sqrt 2)`
+    /// (`32 t (1 - t) = 4`), across the whole width; the pairs of large and small patches away
+    /// from those lines are proved apart, the ones on them are not. The bounds are loose on
+    /// purpose: the curves' ends at the band's x = 100 side lie up to 0.04 mm off the grid and
+    /// 0.35 mm off the line, with and without the hull test alike (the same on `main`), so
+    /// the test checks that both crossings are found, not how closely their ends are fitted.
+    #[test]
+    fn the_hull_test_keeps_every_crossing_of_a_large_curved_patch() {
+        let k = Kernel::default();
+        let band = curved_band();
+        let flat = grid_of(|_, _| 4.0);
+        let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
+        let d2 = flat.natural_uv_domain_with_nurb(&k).unwrap();
+        let r = do_intersection(&k, &band, &d1, &flat, &d2, [true, true], None, None).unwrap();
+        let half = 50.0 * (1.0 - 1.0 / 2.0_f64.sqrt());
+        let lines = [half, 100.0 - half];
+        let mut found = [false; 2];
+        for c in &r.curves_3d {
+            let ivl = c.natural_interval();
+            let ends = [ivl.min(), ivl.max()].map(|t| c.evaluate_point(&k, t).unwrap());
+            for p in ends {
+                assert!((p.z - 4.0).abs() < 0.1, "end {p:?} off the grid's height");
+            }
+            let line = lines
+                .iter()
+                .position(|&y| ends.iter().all(|p| (p.y - y).abs() < 1.0))
+                .unwrap_or_else(|| panic!("a curve {ends:?} on neither line"));
+            // across the band's whole width
+            let (x0, x1) = (ends[0].x.min(ends[1].x), ends[0].x.max(ends[1].x));
+            assert!(x0 < 1e-6 && x1 > 100.0 - 1e-6, "curve spans {x0}..{x1}");
+            found[line] = true;
+        }
+        assert_eq!(found, [true, true], "{} curves", r.curves_3d.len());
+        assert!(k.work_counters.ssi_leaf_pairs_apart() > 0);
+    }
 }

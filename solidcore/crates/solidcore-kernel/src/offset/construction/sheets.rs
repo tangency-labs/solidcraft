@@ -804,7 +804,8 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
 /// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface whose
 /// patches are `ps` at `(u, v)`. On a patch with a collapsed boundary side (order-1 pole),
 /// factors out the vanishing boundary parameter so the exact limit normal is evaluated all
-/// the way to the pole.
+/// the way to the pole. ([`offset_net`] reads it through [`NormalForms`].)
+#[cfg(test)]
 fn point_and_normal(
     ub: &[f64],
     vb: &[f64],
@@ -812,66 +813,184 @@ fn point_and_normal(
     u: f64,
     v: f64,
 ) -> Result<(Vec3, Vec3)> {
-    let patch = ps
-        .get(span_of(ub, u))
+    let patch = patch_at(ub, vb, ps, u, v)?;
+    NormalForm::of(patch)?.point_and_normal(patch, u, v)
+}
+
+/// The base patch of `ps` (over the breakpoints `ub`, `vb`) holding `(u, v)`.
+fn patch_at<'p>(ub: &[f64], vb: &[f64], ps: &'p [Vec<Patch>], u: f64, v: f64) -> Result<&'p Patch> {
+    ps.get(span_of(ub, u))
         .and_then(|r| r.get(span_of(vb, v)))
-        .ok_or_else(|| invalid("no patch at the parameter"))?;
-    let (s, t) = local(patch.range, u, v);
-    if let Some((side, pole)) = detect_pole(patch) {
-        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
-        let p_v1 = side.to_v1_vec(&p_shifted);
-        let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
-        if let Some(q) = div_v1_3(&p_v1) {
-            let (sc, tc) = side.to_v1_uv(s, t);
-            let l = 1.0 - tc;
-            let qv_pt = eval3(&q, sc, tc);
-            let qu = eval3(&deriv_u3(&q), sc, tc);
-            let qdv = eval3(&deriv_v3(&q), sc, tc);
-            let (point, au_tilde, av) = match &w_v1 {
-                None => (pole + qv_pt * l, qu, qdv * l - qv_pt),
-                Some(w) => {
-                    let wv = w.eval(sc, tc);
-                    let wu = w.deriv_u().eval(sc, tc);
-                    let wdv = w.deriv_v().eval(sc, tc);
-                    (
-                        pole + qv_pt * (l / wv),
-                        qu * wv - qv_pt * wu,
-                        (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
-                    )
-                }
-            };
-            let n = au_tilde.cross(av) * side.normal_sign();
-            let len = n.length();
-            if !positive(len) {
-                return Err(SolidError::Degenerate {
-                    operation: OP,
-                    entity: None,
+        .ok_or_else(|| invalid("no patch at the parameter"))
+}
+
+/// What [`point_and_normal`] needs of one base patch besides its net: the derivative forms
+/// of its point (and weight), and, on a patch with an order-1 pole, the forms with the pole
+/// factored out. They depend on the patch alone, so [`NormalForms`] makes them once per patch
+/// for the many points an offset net evaluates, where [`point_and_normal`] made them again at
+/// every point. The values are computed by the same operations in the same order either way,
+/// so a point and normal are the same to the bit.
+#[derive(Debug, Clone)]
+enum NormalForm {
+    /// A patch with an order-1 pole on `side` at `pole`: the shifted net divided by the
+    /// vanishing parameter (`q`), its derivatives, and the weight turned to the same side with
+    /// its derivatives (`None`: polynomial).
+    Pole {
+        side: PoleSide,
+        pole: Vec3,
+        q: Bernstein3,
+        qu: Bernstein3,
+        qdv: Bernstein3,
+        w: Option<[Bernstein2; 3]>,
+    },
+    /// Any other patch: the derivatives of its net and of its weight (`None`: polynomial).
+    Plain {
+        pu: Bernstein3,
+        pv: Bernstein3,
+        w: Option<[Bernstein2; 2]>,
+    },
+}
+
+impl NormalForm {
+    /// The forms of `patch`.
+    ///
+    /// # Errors
+    ///
+    /// Those of shifting a pole's net ([`shift_and_zero_pole`]).
+    fn of(patch: &Patch) -> Result<Self> {
+        if let Some((side, pole)) = detect_pole(patch) {
+            let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+            let p_v1 = side.to_v1_vec(&p_shifted);
+            if let Some(q) = div_v1_3(&p_v1) {
+                let w = patch.w.as_ref().map(|w| {
+                    let w = side.to_v1_scalar(w);
+                    let (wu, wdv) = (w.deriv_u(), w.deriv_v());
+                    [w, wu, wdv]
+                });
+                return Ok(Self::Pole {
+                    side,
+                    pole,
+                    qu: deriv_u3(&q),
+                    qdv: deriv_v3(&q),
+                    q,
+                    w,
                 });
             }
-            return Ok((point, n * (1.0 / len)));
         }
+        Ok(Self::Plain {
+            pu: deriv_u3(&patch.p),
+            pv: deriv_v3(&patch.p),
+            w: patch.w.as_ref().map(|w| [w.deriv_u(), w.deriv_v()]),
+        })
     }
-    let p = eval3(&patch.p, s, t);
-    let pu = eval3(&deriv_u3(&patch.p), s, t);
-    let pv = eval3(&deriv_v3(&patch.p), s, t);
-    let (point, au, av) = match &patch.w {
-        None => (p, pu, pv),
-        Some(w) => {
-            let wv = w.eval(s, t);
-            let wu = w.deriv_u().eval(s, t);
-            let wdv = w.deriv_v().eval(s, t);
-            (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
+
+    /// The point and unit normal of `patch` (whose forms these are) at `(u, v)`, as
+    /// [`point_and_normal`] gives them.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Degenerate`] where the normal vanishes.
+    fn point_and_normal(&self, patch: &Patch, u: f64, v: f64) -> Result<(Vec3, Vec3)> {
+        let (s, t) = local(patch.range, u, v);
+        let (point, n) = match self {
+            Self::Pole {
+                side,
+                pole,
+                q,
+                qu,
+                qdv,
+                w,
+            } => {
+                let (sc, tc) = side.to_v1_uv(s, t);
+                let l = 1.0 - tc;
+                let qv_pt = eval3(q, sc, tc);
+                let qu = eval3(qu, sc, tc);
+                let qdv = eval3(qdv, sc, tc);
+                let (point, au_tilde, av) = match w {
+                    None => (*pole + qv_pt * l, qu, qdv * l - qv_pt),
+                    Some([w, wu, wdv]) => {
+                        let wv = w.eval(sc, tc);
+                        let wu = wu.eval(sc, tc);
+                        let wdv = wdv.eval(sc, tc);
+                        (
+                            *pole + qv_pt * (l / wv),
+                            qu * wv - qv_pt * wu,
+                            (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
+                        )
+                    }
+                };
+                (point, au_tilde.cross(av) * side.normal_sign())
+            }
+            Self::Plain { pu, pv, w } => {
+                let p = eval3(&patch.p, s, t);
+                let pu = eval3(pu, s, t);
+                let pv = eval3(pv, s, t);
+                let (point, au, av) = match (&patch.w, w) {
+                    (Some(w), Some([dwu, dwv])) => {
+                        let wv = w.eval(s, t);
+                        let wu = dwu.eval(s, t);
+                        let wdv = dwv.eval(s, t);
+                        (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
+                    }
+                    _ => (p, pu, pv),
+                };
+                (point, au.cross(av))
+            }
+        };
+        let len = n.length();
+        if !positive(len) {
+            return Err(SolidError::Degenerate {
+                operation: OP,
+                entity: None,
+            });
         }
-    };
-    let n = au.cross(av);
-    let len = n.length();
-    if !positive(len) {
-        return Err(SolidError::Degenerate {
-            operation: OP,
-            entity: None,
-        });
+        Ok((point, n * (1.0 / len)))
     }
-    Ok((point, n * (1.0 / len)))
+}
+
+/// The [`NormalForm`]s of a surface's base patches (`ps`, over the breakpoints `ub`, `vb`),
+/// each made the first time a point of its patch is asked for and kept for the rest of one
+/// offset net's construction: [`offset_net`] evaluates the exact offset at every Greville
+/// point and every sample of every round, tens of thousands of points on a few dozen patches.
+struct NormalForms<'p> {
+    ub: &'p [f64],
+    vb: &'p [f64],
+    ps: &'p [Vec<Patch>],
+    forms: Vec<Vec<std::cell::OnceCell<NormalForm>>>,
+}
+
+impl<'p> NormalForms<'p> {
+    /// No forms made yet, one slot for each patch of `ps`.
+    fn new(ub: &'p [f64], vb: &'p [f64], ps: &'p [Vec<Patch>]) -> Self {
+        let forms = ps
+            .iter()
+            .map(|row| row.iter().map(|_| std::cell::OnceCell::new()).collect())
+            .collect();
+        Self { ub, vb, ps, forms }
+    }
+
+    /// [`point_and_normal`] at `(u, v)`, with the patch's forms made once.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`point_and_normal`].
+    fn point_and_normal(&self, u: f64, v: f64) -> Result<(Vec3, Vec3)> {
+        let (i, j) = (span_of(self.ub, u), span_of(self.vb, v));
+        let patch = patch_at(self.ub, self.vb, self.ps, u, v)?;
+        let slot = self
+            .forms
+            .get(i)
+            .and_then(|r| r.get(j))
+            .ok_or_else(|| invalid("no form slot at the parameter"))?;
+        let form = if let Some(form) = slot.get() {
+            form
+        } else {
+            // a patch whose forms cannot be made fails at each of its points, as before
+            let made = NormalForm::of(patch)?;
+            slot.get_or_init(|| made)
+        };
+        form.point_and_normal(patch, u, v)
+    }
 }
 
 /// A certified offset: the B-spline and the bound on its distance from the exact
@@ -2461,8 +2580,8 @@ pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(Certifi
 }
 
 /// The largest distance, times [`SAMPLED_BOUND_FACTOR`], of the offset patch `gpatch` (local
-/// coordinates over `sub`) from the exact offset `S + d n` of the base (patches `ps` over
-/// the breakpoints `ub`, `vb`), at the [`SAMPLES`] by [`SAMPLES`] middles of the patch, and
+/// coordinates over `sub`) from the exact offset `S + d n` of the base (its points from
+/// `forms`), at the [`SAMPLES`] by [`SAMPLES`] middles of the patch, and
 /// the split a patch above `tol` asks for: across the direction in which the exact offset
 /// bends more over the patch (the larger second difference of its sampled points), as
 /// [`patch_bound`] gives it.
@@ -2472,9 +2591,7 @@ pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(Certifi
 /// `InvalidInput` for a distance that is not finite; those of [`point_and_normal`].
 #[allow(clippy::too_many_arguments)]
 fn sampled_patch_bound(
-    ub: &[f64],
-    vb: &[f64],
-    ps: &[Vec<Patch>],
+    forms: &NormalForms<'_>,
     sub: [f64; 4],
     gpatch: &Bernstein3,
     d: f64,
@@ -2492,7 +2609,7 @@ fn sampled_patch_bound(
         for (j, o) in row.iter_mut().enumerate() {
             let t = at(j);
             let v = c + (e - c) * t;
-            let (point, n) = point_and_normal(ub, vb, ps, u, v)?;
+            let (point, n) = forms.point_and_normal(u, v)?;
             *o = point + n * d;
             let gap = (eval3(gpatch, s, t) - *o).length();
             if !gap.is_finite() {
@@ -2543,6 +2660,8 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     let (sub, sub_mults) = breakpoints(s.u_knots(), p)?;
     let (svb, svb_mults) = breakpoints(s.v_knots(), q)?;
     let (ub, vb, ps) = patches(s)?;
+    // the exact offset's points, each base patch's forms made once (`NormalForms`)
+    let forms = NormalForms::new(&ub, &vb, &ps);
     // the joints at multiplicity p (q) proved tangent continuous (an exact extension's)
     let smooth = |mults: &[usize], deg: usize, along_u: bool| -> Result<Vec<bool>> {
         mults
@@ -2595,7 +2714,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 let pt = if let Some(q) = clamped {
                     q
                 } else {
-                    let (point, n) = point_and_normal(&ub, &vb, &ps, u, v)?;
+                    let (point, n) = forms.point_and_normal(u, v)?;
                     point + n * d
                 };
                 row.push(pt);
@@ -2633,7 +2752,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                         (proof.bound, proof.splits)
                     }
                     Judge::Sampled => {
-                        sampled_patch_bound(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, tol, (um, vm))?
+                        sampled_patch_bound(&forms, [a, bb, c, e], gpatch, d, tol, (um, vm))?
                     }
                 };
                 split_u.extend(splits[0]);
@@ -5391,5 +5510,83 @@ mod tests {
         let frustum = Nurb::new(frustum_net, 2, 1, ku, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
         assert!(boundary_lies_on_quadric(&frustum, BoxSide::VMin, 0.0, &cyl(25.0), 1e-5).unwrap());
         assert!(!boundary_lies_on_quadric(&frustum, BoxSide::VMin, 3.0, &cyl(28.0), 1e-5).unwrap());
+    }
+
+    /// A rational quarter cone: apex `(0, 0, 20)` on its u = 0 side (an order-1 pole), the
+    /// quarter circle r10 at z = 0 on its u = 1 side.
+    fn quarter_cone() -> Nurb {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = [(10.0, 0.0, 1.0), (10.0, 10.0, c), (0.0, 10.0, 1.0)];
+        let net = vec![
+            arc.iter()
+                .map(|&(_, _, w)| CPoint::new(0.0, 0.0, 20.0 * w, w))
+                .collect(),
+            arc.iter()
+                .map(|&(x, y, w)| CPoint::new(x * w, y * w, 0.0, w))
+                .collect(),
+        ];
+        Nurb::new(
+            net,
+            1,
+            2,
+            vec![0., 0., 1., 1.],
+            vec![0., 0., 0., 1., 1., 1.],
+        )
+        .unwrap()
+    }
+
+    /// #27461: the offset net's points come from each base patch's forms made once
+    /// ([`NormalForms`]) and are the very points [`point_and_normal`] makes afresh, to the bit,
+    /// on a polynomial net of several patches, rational nets, an elevated one and a patch
+    /// with a pole (whose limit normal takes the factored forms: checked to be the case), at
+    /// a grid that includes the patches' sides and the pole itself.
+    #[test]
+    fn normal_forms_give_the_points_and_normals_point_and_normal_gives() {
+        let cone = quarter_cone();
+        let (_, _, cone_patches) = patches(&cone).unwrap();
+        let pole_patch = cone_patches.first().and_then(|r| r.first()).unwrap();
+        assert!(
+            detect_pole(pole_patch).is_some(),
+            "the cone's patch has its pole"
+        );
+        assert!(matches!(
+            NormalForm::of(pole_patch).unwrap(),
+            NormalForm::Pole { .. }
+        ));
+        for s in [
+            quarter_cylinder(),
+            elevated_quarter_cylinder(3, 2),
+            spline_round_spans(),
+            cone,
+        ] {
+            let (ub, vb, ps) = patches(&s).unwrap();
+            let forms = NormalForms::new(&ub, &vb, &ps);
+            let (u0, u1, v0, v1) = (
+                ub.first().copied().unwrap(),
+                ub.last().copied().unwrap(),
+                vb.first().copied().unwrap(),
+                vb.last().copied().unwrap(),
+            );
+            for i in 0..=24 {
+                for j in 0..=24 {
+                    let u = u0 + (u1 - u0) * f64::from(i) / 24.0;
+                    let v = v0 + (v1 - v0) * f64::from(j) / 24.0;
+                    // twice: the first call makes the patch's forms, the second reads them
+                    for _ in 0..2 {
+                        match (
+                            forms.point_and_normal(u, v),
+                            point_and_normal(&ub, &vb, &ps, u, v),
+                        ) {
+                            (Ok((p, n)), Ok((q, m))) => {
+                                let bits = |a: Vec3| [a.x, a.y, a.z].map(f64::to_bits);
+                                assert_eq!((bits(p), bits(n)), (bits(q), bits(m)), "at ({u}, {v})");
+                            }
+                            (Err(_), Err(_)) => {}
+                            (a, b) => panic!("at ({u}, {v}): {a:?} against {b:?}"),
+                        }
+                    }
+                }
+            }
+        }
     }
 }

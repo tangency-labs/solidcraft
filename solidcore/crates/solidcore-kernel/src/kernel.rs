@@ -248,6 +248,8 @@ impl Caches {
 #[derive(Debug, Default)]
 pub struct WorkCounters {
     face_pairs: Cell<u64>,
+    ssi_leaf_pairs_apart: Cell<u64>,
+    ssi_apart_pieces: Cell<u64>,
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
@@ -320,6 +322,20 @@ impl WorkCounters {
     #[must_use]
     pub fn face_pairs(&self) -> u64 {
         self.face_pairs.get()
+    }
+
+    /// Leaf pairs of a surface intersection whose pseudo boxes meet but whose patches the
+    /// hull test proves farther apart than the tolerance, so that they start no local solve
+    /// and seed no tangent search (`AdvSurfaceIntersector::patches_apart`).
+    #[must_use]
+    pub fn ssi_leaf_pairs_apart(&self) -> u64 {
+        self.ssi_leaf_pairs_apart.get()
+    }
+
+    /// The pieces that hull test measured, over every pair it was asked about: its work.
+    #[must_use]
+    pub fn ssi_apart_pieces(&self) -> u64 {
+        self.ssi_apart_pieces.get()
     }
 
     /// Inner loops of a face classified against the new face that a closed loop
@@ -849,6 +865,8 @@ impl WorkCounters {
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
+        self.ssi_leaf_pairs_apart.set(0);
+        self.ssi_apart_pieces.set(0);
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
@@ -1057,6 +1075,18 @@ impl WorkCounters {
     /// Counts one face pair examined for intersection.
     pub(crate) fn add_face_pair(&self) {
         self.face_pairs.set(self.face_pairs.get().saturating_add(1));
+    }
+
+    /// Counts one leaf pair proved apart.
+    pub(crate) fn add_ssi_leaf_pair_apart(&self) {
+        self.ssi_leaf_pairs_apart
+            .set(self.ssi_leaf_pairs_apart.get().saturating_add(1));
+    }
+
+    /// Counts `n` pieces measured by the leaf pair hull test.
+    pub(crate) fn add_ssi_apart_pieces(&self, n: u64) {
+        self.ssi_apart_pieces
+            .set(self.ssi_apart_pieces.get().saturating_add(n));
     }
 
     /// Counts one inner loop classified against a new face.

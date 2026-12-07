@@ -136,6 +136,7 @@ use crate::kernel::Kernel;
 use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::knots::Side;
+use crate::surface::distance_bound::BezierPatches;
 use crate::surface::surface::p2::{
     compute_surface_point_type, drop_vectors, evaluate_geometric, LocalSurfaceType, TsectCurveType,
 };
@@ -246,6 +247,9 @@ pub struct AdvSurfaceIntersector<'s, 't, O> {
     /// parallel, seeds of the tangential curve pass (none where that pass does not run,
     /// [`AdvSurfaceIntersector::trivial_solution_in_both_domains`]).
     pub(crate) tangent_curve_seeds: Vec<[Point2; 2]>,
+    /// Each surface's Bezier patches for [`AdvSurfaceIntersector::patches_apart`], made at
+    /// its first use (`None`: the surface has no NURBS form it can measure).
+    bezier_forms: [std::cell::OnceCell<Option<BezierPatches>>; 2],
 }
 
 /// Above this dot product two unit singular directions are one: a double root of the
@@ -279,6 +283,32 @@ fn add_sing_dir(sing_vec: Vec3, count: &mut usize, dirs: &mut [Vec3; MAX_SING_DI
 }
 
 /// `pPrev->CrvDeriv().AngleBetween(dir, angle)` under `SER`.
+/// Not upstream (#27461): how many times [`AdvSurfaceIntersector::patches_apart`] may
+/// quarter the larger patch of a leaf pair. Measured on the shell of #27461: three levels
+/// prove all 2 212 pairs of a lofted face and its 2 mm offset apart; four and five prove
+/// none more and measure up to 75% more pieces.
+const APART_DEPTH: usize = 3;
+
+/// Unit directions along `normal` and two across it, for a separating axis test; `None`
+/// where the normal has no direction.
+fn frame_of(normal: Vec3) -> Option<[[f64; 3]; 3]> {
+    let length = normal.length();
+    if !(length > 0.0 && length.is_finite()) {
+        return None;
+    }
+    let n = normal * (1.0 / length);
+    // any direction not along the normal starts the two across it
+    let seed = if n.x.abs() < 0.6 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let across = n.cross(seed);
+    let across = across * (1.0 / across.length());
+    let third = n.cross(across);
+    Some([n, across, third].map(|a| [a.x, a.y, a.z]))
+}
+
 fn angle(prev: Vec3, dir: Vec3) -> Result<f64> {
     prev.angle_between(dir)
 }
@@ -376,6 +406,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             separate_gauss_maps: true,
             solve_depth: 0,
             tangent_curve_seeds: Vec::new(),
+            bezier_forms: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
         })
     }
 
@@ -819,6 +850,119 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
         Ok(())
     }
 
+    /// Not upstream (#27461): whether the patches of the two surfaces over `uv` are proved
+    /// farther apart than the solver's tolerance, so that their leaf pair can hold no
+    /// intersection or contact within it. `size` is the size of each leaf's box.
+    ///
+    /// The pseudo boxes of two leaves can meet where the surfaces do not: a large patch of a
+    /// curved face (a lofted side, 75 mm wide and curving 8 mm off its chord) has a box thicker
+    /// than the gap to a parallel surface 2 mm away (its shell's offset), and meets the boxes
+    /// of dozens of the small patches across it. Each such pair otherwise costs a local solve
+    /// and a tangent-contact search that find nothing.
+    ///
+    /// The test measures both patches along three directions, the smaller patch's normal at
+    /// its middle and two across it, and separates them when one direction shows a gap
+    /// larger than the tolerance (a separating axis). The ranges are certified: a rational
+    /// patch with positive weights lies in the convex hull of its control points (Piegl and
+    /// Tiller, *The NURBS Book*, 2nd ed., section 4.4), and [`Piece::extent_along`] widens
+    /// each range by the rounding of its arithmetic. Where the larger patch is not separated
+    /// whole, it is split by de Casteljau into quarters, down to [`APART_DEPTH`] levels, and
+    /// the pair is apart when every piece is (the fat-plane refinement of Bezier clipping,
+    /// Sederberg and Nishita, *Curve intersection using Bezier clipping*, 1990). Anything
+    /// that cannot be measured (a surface without a NURBS form of positive weights, a
+    /// vanishing normal) proves nothing: the pair is kept.
+    ///
+    /// [`Piece::extent_along`]: crate::surface::distance_bound::Piece::extent_along
+    fn patches_apart(&self, k: &Kernel, uv: [Extent2d; 2], size: [f64; 2]) -> bool {
+        let tolerance = self.solver.tolerance_3d;
+        let index = |i: usize| {
+            if i == 0 {
+                SrfIndex::First
+            } else {
+                SrfIndex::Second
+            }
+        };
+        let form = |i: usize| {
+            self.bezier_forms
+                .get(i)?
+                .get_or_init(|| BezierPatches::of(k, self.base.surface(index(i))).ok())
+                .as_ref()
+        };
+        // the larger leaf is split; the smaller one gives the directions
+        let (large, small) = if size[0] >= size[1] { (0, 1) } else { (1, 0) };
+        let (Some(large_form), Some(small_form)) = (form(large), form(small)) else {
+            return false;
+        };
+        let (Some(&large_uv), Some(&small_uv)) = (uv.get(large), uv.get(small)) else {
+            return false;
+        };
+        let small_surface = self.base.surface(index(small));
+        let large_surface = self.base.surface(index(large));
+        let middle = small_uv.evaluate(0.5, 0.5);
+        let (Ok(normal), Ok(small_point), Ok(large_point)) = (
+            surface_evaluate_normal(k, small_surface, middle),
+            small_surface.evaluate_point(k, middle),
+            large_surface.evaluate_point(k, large_uv.evaluate(0.5, 0.5)),
+        ) else {
+            return false;
+        };
+        let Some(axes) = frame_of(normal) else {
+            return false;
+        };
+        // both measured about one point between them, so their ranges compare
+        let about = (small_point + large_point) * 0.5;
+        let (Ok((small_pieces, small_slack)), Ok((large_pieces, large_slack))) = (
+            small_form.pieces_about(Some(&small_uv), about),
+            large_form.pieces_about(Some(&large_uv), about),
+        ) else {
+            return false;
+        };
+        let margin = tolerance + small_slack + large_slack;
+        let mut ranges = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+        for piece in &small_pieces {
+            for (range, axis) in ranges.iter_mut().zip(axes) {
+                let Ok((lo, hi)) = piece.extent_along(axis) else {
+                    return false;
+                };
+                *range = (range.0.min(lo), range.1.max(hi));
+            }
+        }
+        let deepest = large_pieces.iter().map(|p| p.depth).max().unwrap_or(0);
+        let mut pieces = large_pieces;
+        let mut measured = 0_u64;
+        let apart = loop {
+            let Some(piece) = pieces.pop() else {
+                break true;
+            };
+            measured += 1;
+            let mut separated = false;
+            for (range, axis) in ranges.iter().zip(axes) {
+                let Ok((lo, hi)) = piece.extent_along(axis) else {
+                    break;
+                };
+                if lo > range.1 + margin || hi < range.0 - margin {
+                    separated = true;
+                    break;
+                }
+            }
+            if separated {
+                continue;
+            }
+            if piece.depth >= deepest.saturating_add(APART_DEPTH) {
+                break false;
+            }
+            match piece.quarters() {
+                Ok(quarters) => pieces.extend(quarters),
+                Err(_) => break false,
+            }
+        };
+        k.work_counters.add_ssi_apart_pieces(measured);
+        if apart {
+            k.work_counters.add_ssi_leaf_pair_apart();
+        }
+        apart
+    }
+
     /// Not upstream (WR-74, #394): records the patch UV domains of a node pair
     /// `FindInteriorCurves` drops as a seed of the tangential contact point search.
     fn push_tangent_seed(
@@ -1104,7 +1248,16 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for AdvSurfaceIntersector<'_
         if self.solver.operation == SolverOperation::Intersect {
             let mut tmp_pbox0 = *bez_patch1.pseudo_box();
             tmp_pbox0.expand_absolute(self.solver.tolerance_3d);
-            if !tmp_pbox0.are_disjoint(bez_patch2.pseudo_box(), None) {
+            if !tmp_pbox0.are_disjoint(bez_patch2.pseudo_box(), None)
+                && !self.patches_apart(
+                    k,
+                    [uv_domain1, uv_domain2],
+                    [
+                        surface_node1.bbox.size().length(),
+                        surface_node2.bbox.size().length(),
+                    ],
+                )
+            {
                 let size1 = surface_node1.bbox.size();
                 let size2 = surface_node2.bbox.size();
                 let mut uv1 = uv_domain1.evaluate(0.5, 0.5);
