@@ -44,6 +44,7 @@ pub mod body_values;
 pub mod brep_values;
 pub mod continuity;
 pub mod curves;
+pub mod datum;
 pub mod developables;
 pub mod dxf;
 pub mod error;
@@ -83,6 +84,7 @@ pub mod watch;
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
 pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
 pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
+pub use datum::{DatumRefused, Datums};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
 pub use error::KernelError;
@@ -208,6 +210,9 @@ pub enum OpKind {
     ControlNets,
     /// A body built face by face from a record taken apart ([`assembly`]).
     Assemble,
+    /// Datum constructions: planes, axes and points from planes, lines, points, surfaces and
+    /// edges ([`Datums`]).
+    Datum,
 }
 
 impl OpKind {
@@ -248,6 +253,7 @@ impl OpKind {
         OpKind::Profiles,
         OpKind::ControlNets,
         OpKind::Assemble,
+        OpKind::Datum,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -288,6 +294,7 @@ impl OpKind {
             OpKind::Profiles => "profiles",
             OpKind::ControlNets => "control_nets",
             OpKind::Assemble => "assemble",
+            OpKind::Datum => "datum",
         }
     }
 

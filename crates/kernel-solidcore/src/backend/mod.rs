@@ -12,6 +12,7 @@ use solidcraft_kernel_api::{Backend, BackendId, ExactBody, ExactExported, Export
 
 mod affine;
 mod curves;
+pub(crate) mod datum;
 mod developables;
 mod dxf;
 pub(crate) mod exchange;

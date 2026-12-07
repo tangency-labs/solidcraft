@@ -68,6 +68,7 @@ pub use blends::{
 };
 pub mod continuity;
 pub mod curves;
+pub mod datum;
 pub mod developables;
 #[cfg(feature = "solidcore")]
 mod exchange;
