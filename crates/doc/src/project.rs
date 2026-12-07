@@ -13,7 +13,7 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_sketch::{CurveKind, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, Sketch, WireCurve};
 
@@ -1195,7 +1195,7 @@ fn edge_curves(body: Option<&crate::ModelBody>, e: usize) -> Vec<WireCurve> {
     record
         .edges
         .get(e)
-        .filter(|edge| !matches!(edge.curve, solidcore_record::brep::Curve::SurfaceIntersection { .. }))
+        .filter(|edge| !matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::SurfaceIntersection { .. }))
         .map(|edge| vec![WireCurve { curve: edge.parameters().clone(), interval: edge.interval }])
         .unwrap_or_default()
 }
@@ -1270,9 +1270,9 @@ fn projected_wires(
 /// in front of it.
 fn first_hits(
     target: &crate::ModelBody,
-    curves: Vec<(solidcore_record::brep::Curve, [f64; 2])>,
+    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
     toward: Vec3,
-) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
+) -> Result<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>> {
     let Some(dir) = toward.normalized() else { return Ok(curves) };
     let mesh = target.mesh();
     let reach = 2.0 * mesh.bounds().diagonal().max(1e-9);
@@ -1294,7 +1294,7 @@ fn first_hits(
 /// direction they come (a projection split at a sphere's pole into two pieces that both end there
 /// joins again there, the second run the other way), each wire its points (for display) and its
 /// exact curves.
-fn joined_wires(curves: Vec<(solidcore_record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
     let (mut wires, mut exact): (Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>) = (Vec::new(), Vec::new());
     for (curve, interval) in curves {
         let pts = crate::kernel::PathPiece::Segs(crate::kernel::curve_path(&curve, interval)?).points();
@@ -1341,7 +1341,7 @@ fn joined_wires(curves: Vec<(solidcore_record::brep::Curve, [f64; 2])>, tol: f64
 /// `c` run the other way: negate its spline/angle parameter (with reversed controls
 /// or a turned y axis), or use `1 - t` for a line. Knot negation preserves narrow spans.
 fn reversed(c: &WireCurve) -> Option<WireCurve> {
-    use solidcore_record::brep::{Curve, Frame};
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
     let [t0, t1] = c.interval;
     let flip = |frame: &Frame| Frame { origin: frame.origin, x_axis: frame.x_axis, y_axis: frame.y_axis.map(|v| -v) };
     let (curve, interval) = match &c.curve {
@@ -1408,7 +1408,7 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
             if pieces.is_empty() {
                 return Err(DocError::Invalid(format!("sketch curve {curve} has no exact form to offset")));
             }
-            let curves: Vec<(solidcore_record::brep::Curve, [f64; 2])> = pieces.into_iter().map(|w| (w.curve, w.interval)).collect();
+            let curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])> = pieces.into_iter().map(|w| (w.curve, w.interval)).collect();
             let r = crate::kernel::offset_on_face(&target.body, face, crate::kernel::OffsetFrom::Curves(&curves), *distance, q, tol)?;
             (from.as_ref().clone(), r)
         }
@@ -3469,11 +3469,11 @@ fn planar_faces(body: &solidcraft_kernel::Body) -> Option<Vec<Option<Plane>>> {
 fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<Vec<Vec3>> {
     let record = body.record().faces.get(face)?;
     let frame = match &record.surface {
-        solidcore_record::brep::Surface::Plane { origin, u_axis, v_axis } => {
+        solidcraft_kernel::api::record::brep::Surface::Plane { origin, u_axis, v_axis } => {
             let o = Vec3::from(*origin);
             (o, o + Vec3::from(*u_axis), o + Vec3::from(*v_axis))
         }
-        solidcore_record::brep::Surface::PlaneThrough { origin, u_point, v_point } => {
+        solidcraft_kernel::api::record::brep::Surface::PlaneThrough { origin, u_point, v_point } => {
             (Vec3::from(*origin), Vec3::from(*u_point), Vec3::from(*v_point))
         }
         _ => return None,
@@ -3483,7 +3483,7 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     let mut loops = Vec::new();
     let mut work = 0usize;
     for lp in &record.loops {
-        let solidcore_record::brep::Loop::Edges { edges } = lp else { continue };
+        let solidcraft_kernel::api::record::brep::Loop::Edges { edges } = lp else { continue };
         work = work.checked_add(edges.len())?;
         if work > HOLE_MAX_EDGES || edges.is_empty() || edges.len() > HOLE_MAX_LOOP_EDGES {
             return None;
@@ -3497,7 +3497,7 @@ fn hole_edges(body: &solidcraft_kernel::Body, face: usize, at: Vec3) -> Option<V
     // containing loop must be a positive material boundary. This also allows nested holes
     // and islands without relying on producer loop ordering.
     loops.sort_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
-    let containing: Vec<(f64, &[solidcore_record::brep::OrientedEdge])> =
+    let containing: Vec<(f64, &[solidcraft_kernel::api::record::brep::OrientedEdge])> =
         loops.iter().filter(|(_, edges)| loop_contains(edges, u, v)).map(|(area, edges)| (*area, edges.as_slice())).collect();
     let (&(area, edges), enclosing) = containing.split_first()?;
     if area >= 0.0 || enclosing.first().is_none_or(|(outer_area, _)| *outer_area <= 0.0) {
@@ -3532,7 +3532,7 @@ fn plane_point(plane: Plane, at: Vec3) -> Option<(f64, f64)> {
 /// Signed area of an ordered B-rep loop, evaluated on its exact pcurve geometry.
 /// Homogeneous rational weights are retained: this does not flatten a rational circle to its
 /// control polygon or consult the display tessellation.
-fn loop_area(edges: &[solidcore_record::brep::OrientedEdge]) -> Option<f64> {
+fn loop_area(edges: &[solidcraft_kernel::api::record::brep::OrientedEdge]) -> Option<f64> {
     let mut work = HOLE_MAX_AREA_WORK;
     let mut area = 0.0;
     for used in edges {
@@ -3547,14 +3547,14 @@ const HOLE_MAX_AREA_WORK: usize = 2_000_000;
 
 /// Area contributions of an edge's exact pcurve over its active parameter interval. Each
 /// polynomial piece of that curve becomes one Bézier, with every rational weight retained.
-fn pcurve_spans(used: &solidcore_record::brep::OrientedEdge, work: &mut usize) -> Option<Vec<f64>> {
+fn pcurve_spans(used: &solidcraft_kernel::api::record::brep::OrientedEdge, work: &mut usize) -> Option<Vec<f64>> {
     use solidcraft_geom::bspline::{HPoint, insert_knot, segment};
     let [t0, t1] = used.pcurve.interval()?;
     let (knots, control) = match &used.pcurve {
-        solidcore_record::brep::Curve2::Spline { knots, points } => {
+        solidcraft_kernel::api::record::brep::Curve2::Spline { knots, points } => {
             (knots.as_slice(), points.iter().map(|p| HPoint::weighted(Vec3::new(p[0], p[1], 0.0), 1.0)).collect::<Vec<_>>())
         }
-        solidcore_record::brep::Curve2::RationalSpline { knots, homogeneous } => {
+        solidcraft_kernel::api::record::brep::Curve2::RationalSpline { knots, homogeneous } => {
             (knots.as_slice(), homogeneous.iter().map(|p| HPoint { x: p[0], y: p[1], z: 0.0, w: p[2] }).collect::<Vec<_>>())
         }
     };
@@ -3649,7 +3649,7 @@ fn rational_area(control: &[solidcraft_geom::bspline::HPoint]) -> Option<f64> {
 
 /// Exact B-rep pcurve crossing containment. This follows the kernel's isoparametric face clipping:
 /// samples only bracket crossings; bisection then solves each one on the pcurve itself.
-fn loop_contains(edges: &[solidcore_record::brep::OrientedEdge], u: f64, v: f64) -> bool {
+fn loop_contains(edges: &[solidcraft_kernel::api::record::brep::OrientedEdge], u: f64, v: f64) -> bool {
     let mut cuts = Vec::new();
     for used in edges {
         let Some([t0, t1]) = used.pcurve.interval() else { return false };
@@ -3692,10 +3692,11 @@ fn loop_contains(edges: &[solidcore_record::brep::OrientedEdge], u: f64, v: f64)
 
 /// At least 64 levels of each exact record interval, with internal spline knots included. Limited
 /// by solidcore-record's bounded knot and control-point counts.
-fn pcurve_levels(curve: &solidcore_record::brep::Curve2, lo: f64, hi: f64) -> Vec<f64> {
+fn pcurve_levels(curve: &solidcraft_kernel::api::record::brep::Curve2, lo: f64, hi: f64) -> Vec<f64> {
     const LEVELS: usize = 64;
     let knots = match curve {
-        solidcore_record::brep::Curve2::Spline { knots, .. } | solidcore_record::brep::Curve2::RationalSpline { knots, .. } => knots.as_slice(),
+        solidcraft_kernel::api::record::brep::Curve2::Spline { knots, .. }
+        | solidcraft_kernel::api::record::brep::Curve2::RationalSpline { knots, .. } => knots.as_slice(),
     };
     let mut out: Vec<_> = (0..=LEVELS).map(|i| lo + (hi - lo) * i as f64 / LEVELS as f64).collect();
     out.extend(knots.iter().copied().filter(|t| *t > lo && *t < hi));
@@ -4126,8 +4127,8 @@ fn exact_silhouette(body: &crate::ModelBody, plane: &Plane) -> Option<Vec<LinkGe
 /// degree 1 one way with two rows of controls, each control of the second row its partner of the
 /// first moved by one vector parallel to `n` (with the same weight). Seen along `n`, such a face
 /// is edge-on everywhere and shows only its edges.
-fn extruded_along(rec: &solidcore_record::brep::Brep, f: usize, n: Vec3) -> bool {
-    use solidcore_record::brep::Surface;
+fn extruded_along(rec: &solidcraft_kernel::api::record::brep::Brep, f: usize, n: Vec3) -> bool {
+    use solidcraft_kernel::api::record::brep::Surface;
     let Some(face) = rec.faces.get(f) else { return false };
     // Each control as a point and its weight, by rows along u.
     let (u_knots, v_knots, rows): (&[f64], &[f64], Vec<Vec<(Vec3, f64)>>) = match &face.surface {
@@ -5560,7 +5561,7 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut V
 #[cfg(test)]
 mod exact_loop_tests {
     use super::*;
-    use solidcore_record::brep::Curve2;
+    use solidcraft_kernel::api::record::brep::Curve2;
 
     /// A line 1.5e-3 mm long whose ends are each 4e-3 mm off their vertices (tolerance 1e-2 mm):
     /// every end is within the tolerance of both vertices, and each vertex still takes its own
@@ -5672,7 +5673,7 @@ mod exact_loop_tests {
     #[test]
     fn a_full_rational_circle_has_an_exact_signed_area() {
         let c = std::f64::consts::FRAC_1_SQRT_2;
-        let edge = solidcore_record::brep::OrientedEdge {
+        let edge = solidcraft_kernel::api::record::brep::OrientedEdge {
             edge: 0,
             forward: true,
             pcurve: Curve2::RationalSpline {

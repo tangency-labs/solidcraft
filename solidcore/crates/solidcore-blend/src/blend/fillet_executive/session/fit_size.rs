@@ -653,7 +653,7 @@ pub fn largest_size_on_its_faces(
     solver: &mut SolverObject,
     only: Option<FaceId>,
 ) -> Result<Option<FaceFit<FaceId>>> {
-    let mut found: Option<(f64, FaceId, Option<Point3>)> = None;
+    let mut found: Option<(f64, FaceId, Option<Point3>, EdgeId)> = None;
     let mut kind = FitKind::Radius;
     let base = solver.base();
     let (Some(eu0), Some(eu1)) = (base.edgeuse(0)?, base.edgeuse(1)?) else {
@@ -806,17 +806,26 @@ pub fn largest_size_on_its_faces(
                 least = f2;
                 least_at = x2;
             }
-            if found.is_none_or(|(r, _, _)| least < r) {
+            if found.is_none_or(|(r, _, _, _)| least < r) {
                 let t = ivl.evaluate(smos_max(0.0, smos_min(1.0, least_at)));
-                found = Some((least, face, Some(curve.evaluate_point(k, t)?)));
+                found = Some((least, face, Some(curve.evaluate_point(k, t)?), e));
             }
         }
     }
-    Ok(found.map(|(size, face, at)| FaceFit {
+    let Some((size, face, at, bound)) = found else {
+        return Ok(None);
+    };
+    // not the fork's (#26589): whether the rail would roll over that edge (a smooth edge of
+    // the face) rather than run off a cliff; an edge it cannot answer for (no radial mate, a
+    // sheet's free edge) counts as not smooth, so the fit still returns its size as before
+    let smooth_bound =
+        test_manifold_tangent_rollover(k, target, bound, tangency).is_ok_and(|(rolls, _)| rolls);
+    Ok(Some(FaceFit {
         size,
         kind,
         face: Some(face),
         at,
+        smooth_bound,
     }))
 }
 
@@ -2026,6 +2035,7 @@ pub(super) fn unseeded_wall_fit(
         kind: FitKind::Radius,
         face: Some(wall),
         at: Some(rim_midpoint),
+        smooth_bound: false,
     }))
 }
 

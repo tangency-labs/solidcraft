@@ -381,7 +381,7 @@ const SPLINE_WITH_DEGREE: &str = "sketch.spline.control_point";
 
 /// A Degree row's text as a degree: a whole number from 1 to 9, else none.
 fn degree_of(text: &str) -> Option<u8> {
-    text.trim().parse::<u8>().ok().filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+    text.trim().parse::<u8>().ok().filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
 }
 
 /// The degree Control Point Spline starts at (#12323): the palette's Degree row, or the last
@@ -652,7 +652,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if current == SPLINE_WITH_DEGREE {
                     let label = tr!("ui.spline_degree");
                     let eval = |text: &str| degree_of(text).map(f64::from);
-                    let limits = crate::ui_kit::Count { min: 1, max: i64::from(solidcore_record::MAX_BEZIER_DEGREE as u8), eval: &eval };
+                    let limits = crate::ui_kit::Count { min: 1, max: i64::from(cad_values::MAX_BEZIER_DEGREE as u8), eval: &eval };
                     crate::ui_kit::with_row_label_tooltip(ui, tr!("ui.spline_degree_tip"), |ui| {
                         crate::ui_kit::count_row(ui, label, &mut degree_text, &limits)
                     });

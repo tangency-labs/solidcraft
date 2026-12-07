@@ -569,6 +569,35 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     }
 }
 
+/// Delete's two modes, side by side at the top of Remove and Delete Face (#22513): Bodies removes
+/// whole bodies, Faces takes faces out and heals the gap. Choosing the other mode turns the dialog
+/// into the other command, its picks starting again, and Repeat then repeats that command. An edit
+/// of either feature keeps its command.
+fn delete_mode_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let faces = match d.kind {
+        Kind::Remove => false,
+        Kind::DeleteFaces { .. } => true,
+        _ => return,
+    };
+    if d.editing.is_some() {
+        return;
+    }
+    let mut selected = usize::from(faces);
+    render(host, [Field::segments("delete_mode", "ui.delete_mode", &mut selected, &["Bodies", "Faces"], &[])]);
+    if selected == usize::from(faces) {
+        return;
+    }
+    let command = if selected == 1 { "face.delete" } else { "solid.remove" };
+    let Some(other) = Dialog::for_command(app, command) else { return };
+    if let Some(spec) = solidcraft_engine::find_command(command) {
+        app.last_command = Some((spec.id.to_string(), spec.label.to_string()));
+    }
+    d.kind = other.kind;
+    d.inputs = other.inputs;
+    d.active = 0;
+    d.error = None;
+}
+
 /// Variable and spline radii have separate field and parameter identities.
 fn variable_fillet_rows(
     host: &mut impl ToolBody,
@@ -742,6 +771,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         super::auto::type_row(app, d, host);
     }
     placement_row(d, host, app);
+    delete_mode_row(app, d, host);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -1838,7 +1868,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc, &mut d.mode_drafts);
         }
         Kind::Loft { operation, .. } => {
-            crate::op_auto::op_row(host, "lf_op", operation, &mut d.op_auto);
+            crate::op_auto::component_op_row(host, "lf_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
             if let Kind::Loft { rail_fit, rail_type, tip, .. } = &mut d.kind {
                 // How the loft closes at a sketch point, once one is among the profiles (#12195).
                 if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
@@ -1853,7 +1884,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Sweep { operation, opts } => {
             crate::dialogs_sweep::orientation_row(host, opts, "sw");
-            crate::op_auto::op_row(host, "sw_op", operation, &mut d.op_auto);
+            crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
             if let Kind::Sweep { opts, .. } = &mut d.kind {
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }

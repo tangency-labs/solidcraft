@@ -95,7 +95,7 @@ an inner linked component separately inside each occurrence of a repeated subass
 Edit in Place opens a configured link's source design on the link's selected configuration row,
 and shows that configuration in the Browser banner. On Finish Edit, if Edit in Place switched
 away from another saved row, it restores that original row before saving so links following the
-saved state stay unchanged.
+saved state keep that row selected while still picking up shared edits.
 
 ## Component and face appearances
 

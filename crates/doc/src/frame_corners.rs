@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
+use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::{DocError, Expr, FeatureName, Result};
@@ -214,6 +214,153 @@ pub fn find_crowded(segments: &[(String, Vec3, Vec3)]) -> Vec<(Vec3, Vec<(usize,
     meetings(segments).into_iter().filter(|(_, ends)| ends.len() >= 3).collect()
 }
 
+/// Coordinates beyond this (mm), or not finite, are never indexed: they are tested one by one, as before the index.
+const INDEX_LIMIT: f64 = 1e6;
+/// A box's slack on every side and a grid cell's size: twice [`CORNER_TOL`], so that rounding in a distance test
+/// never separates two points the test would join.
+const INDEX_SLACK: f64 = 2.0 * CORNER_TOL;
+
+/// Whether `p` is small and finite enough for the indexes to place it exactly.
+fn indexable(p: Vec3) -> bool {
+    p.x.abs() <= INDEX_LIMIT && p.y.abs() <= INDEX_LIMIT && p.z.abs() <= INDEX_LIMIT
+}
+
+/// Counts of the work the pairwise scans do, kept per thread for the tests that prove they shrank.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Member pairs whose boxes [`crate::frame_layout`]'s graph tested.
+        pub(crate) static PAIRS: Cell<usize> = const { Cell::new(0) };
+        /// Calls of `dist_to_segment` by the frame scans.
+        pub(crate) static SEGMENT_DISTS: Cell<usize> = const { Cell::new(0) };
+        /// Member ends compared with a point by the tee scan.
+        pub(crate) static END_DISTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump(c: &'static std::thread::LocalKey<Cell<usize>>) {
+        c.set(c.get() + 1);
+    }
+
+    /// (pairs, segment distances, end distances) counted on this thread since the last call; resets them.
+    pub(crate) fn take() -> (usize, usize, usize) {
+        (PAIRS.take(), SEGMENT_DISTS.take(), END_DISTS.take())
+    }
+}
+
+/// `p`'s distance to the segment `a`–`b`, counted under test.
+pub(crate) fn dist_to_seg(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    #[cfg(test)]
+    probe::bump(&probe::SEGMENT_DISTS);
+    p.dist_to_segment(a, b)
+}
+
+/// The segments' boxes, sorted by their lowest x with the running highest x, to find the segments a point may be
+/// within CORNER_TOL of without testing them all.
+pub(crate) struct SegmentIndex {
+    /// (lowest corner, highest corner, member) of the indexable segments, by lowest x then member.
+    boxes: Vec<(Vec3, Vec3, usize)>,
+    /// `boxes[..=k]`'s highest x.
+    prefix_max_x: Vec<f64>,
+    /// The members with an end not indexable: always candidates.
+    wild: Vec<usize>,
+    count: usize,
+}
+
+impl SegmentIndex {
+    pub(crate) fn new(segments: &[(String, Vec3, Vec3)]) -> Self {
+        let mut boxes = Vec::new();
+        let mut wild = Vec::new();
+        for (m, (_, a, b)) in segments.iter().enumerate() {
+            if indexable(*a) && indexable(*b) {
+                boxes.push((a.min(*b), a.max(*b), m));
+            } else {
+                wild.push(m);
+            }
+        }
+        boxes.sort_by(|p, q| p.0.x.total_cmp(&q.0.x).then(p.2.cmp(&q.2)));
+        let mut top = f64::NEG_INFINITY;
+        let prefix_max_x = boxes
+            .iter()
+            .map(|b| {
+                top = top.max(b.1.x);
+                top
+            })
+            .collect();
+        Self { boxes, prefix_max_x, wild, count: segments.len() }
+    }
+
+    /// The members, in index order, whose segment may be within CORNER_TOL of `p`: every one that is, and some that
+    /// are not. A point not indexable gets them all.
+    pub(crate) fn near(&self, p: Vec3) -> Vec<usize> {
+        if !indexable(p) {
+            return (0..self.count).collect();
+        }
+        let hi = self.boxes.partition_point(|b| b.0.x <= p.x + INDEX_SLACK);
+        let lo = self.prefix_max_x.partition_point(|&top| top < p.x - INDEX_SLACK).min(hi);
+        let near = |b: &&(Vec3, Vec3, usize)| {
+            b.1.x >= p.x - INDEX_SLACK
+                && b.1.y >= p.y - INDEX_SLACK
+                && b.0.y <= p.y + INDEX_SLACK
+                && b.1.z >= p.z - INDEX_SLACK
+                && b.0.z <= p.z + INDEX_SLACK
+        };
+        let mut out: Vec<usize> = self.boxes.get(lo..hi).unwrap_or_default().iter().filter(near).map(|b| b.2).collect();
+        out.extend(self.wild.iter().copied());
+        out.sort_unstable();
+        out
+    }
+}
+
+/// Points in a grid of cells [`INDEX_SLACK`] wide, to find the ones near another without testing them all.
+pub(crate) struct PointGrid {
+    cells: HashMap<(i64, i64, i64), Vec<usize>>,
+    /// The points not indexable: always candidates.
+    wild: Vec<usize>,
+    count: usize,
+}
+
+impl PointGrid {
+    fn cell(p: Vec3) -> (i64, i64, i64) {
+        ((p.x / INDEX_SLACK).floor() as i64, (p.y / INDEX_SLACK).floor() as i64, (p.z / INDEX_SLACK).floor() as i64)
+    }
+
+    pub(crate) fn new(points: impl Iterator<Item = Vec3>) -> Self {
+        let mut cells: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+        let mut wild = Vec::new();
+        let mut count = 0;
+        for (k, p) in points.enumerate() {
+            if indexable(p) {
+                cells.entry(Self::cell(p)).or_default().push(k);
+            } else {
+                wild.push(k);
+            }
+            count = k + 1;
+        }
+        Self { cells, wild, count }
+    }
+
+    /// The points, in index order, that may be within CORNER_TOL of `p`: every one that is, and some that are not.
+    /// A point not indexable gets them all.
+    pub(crate) fn near(&self, p: Vec3) -> Vec<usize> {
+        if !indexable(p) {
+            return (0..self.count).collect();
+        }
+        let (x, y, z) = Self::cell(p);
+        let mut out = self.wild.clone();
+        for dx in -1..=1i64 {
+            for dy in -1..=1i64 {
+                for dz in -1..=1i64 {
+                    out.extend(self.cells.get(&(x + dx, y + dy, z + dz)).into_iter().flatten().copied());
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
 /// The points where two or more ends of different members meet, each end there within CORNER_TOL of
 /// every other and of no end elsewhere, and no other member passes: each point (the mean of its ends)
 /// with its ends `(member, at_start)` by member index.
@@ -242,6 +389,7 @@ fn meetings(segments: &[(String, Vec3, Vec3)]) -> Vec<(Vec3, Vec<(usize, bool)>)
         out.sort_unstable();
         out
     };
+    let index = SegmentIndex::new(segments);
     let mut out = Vec::new();
     for (i, &(_, _, pi)) in ends.iter().enumerate() {
         let here = with_near(i, pi);
@@ -256,8 +404,12 @@ fn meetings(segments: &[(String, Vec3, Vec3)]) -> Vec<(Vec3, Vec<(usize, bool)>)
         }
         let (Some(&(_, _, first)), n) = (at.first(), at.len()) else { continue };
         let point = at.iter().skip(1).fold(first, |s, e| s + e.2) * (1.0 / n as f64);
-        // ponytail: every point checks every member, O(members × points), fine under MAX_MEMBERS; grid the segments if it shows.
-        let crossed = segments.iter().enumerate().any(|(m, (_, a, b))| !at.iter().any(|e| e.0 == m) && point.dist_to_segment(*a, *b) <= CORNER_TOL);
+        // Only the members whose box holds the point can be within CORNER_TOL of it.
+        let crossed = index
+            .near(point)
+            .into_iter()
+            .filter_map(|m| segments.get(m).map(|(_, a, b)| (m, a, b)))
+            .any(|(m, a, b)| !at.iter().any(|e| e.0 == m) && dist_to_seg(point, *a, *b) <= CORNER_TOL);
         if !crossed {
             out.push((point, at.into_iter().map(|(m, s, _)| (m, s)).collect()));
         }
@@ -424,4 +576,4 @@ pub fn extension(plane: &Plane, regions: &[Region2], point: Vec3, away: Vec3, cu
 
 #[cfg(test)]
 #[path = "frame_corners_tests.rs"]
-mod tests;
+pub(crate) mod tests;
