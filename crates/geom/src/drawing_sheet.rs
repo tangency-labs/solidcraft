@@ -36,7 +36,7 @@ use crate::Aabb2;
 /// The longest side a custom sheet may have, in millimetres: the paper scene's limit.
 pub use crate::paper::MAX_SIDE_MM;
 use crate::paper::{Group, Item, MAX_LINE_MM, ObjectKind};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 /// The most fields an equal division may cut each way.
 pub const MAX_EQUAL_FIELDS: u32 = 200;

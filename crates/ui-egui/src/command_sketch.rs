@@ -16,8 +16,9 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Document, FeatureKind};
 
 use crate::SolveApp;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
-use crate::ui_kit::BackingTooltipExt as _;
+use crate::tool_form::Field;
 
 /// A feature dialog that drew (or is drawing) its own sketch.
 pub struct InlineSketch {
@@ -63,17 +64,14 @@ pub fn plane_starts_sketch(d: &Dialog) -> bool {
 }
 
 /// The New Sketch button, under the dialog's selection inputs.
-pub fn offer_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub fn offer_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     if profile_input(d).is_none() || app.applying.is_some() {
         return;
     }
     let label = solidcraft_ui_text::tr_label("New Sketch");
-    let button =
-        crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal).backing_on_hover_text(solidcraft_ui_text::tr("dialog.new_sketch_hint"));
-    crate::scenario::publish_handle("dialog:new_sketch", button.rect.center());
-    if button.clicked() {
-        d.new_sketch = true;
-    }
+    let mut create = false;
+    render(host, [Field::action("new_sketch", label, true, &mut create).with_help(tr!("dialog.new_sketch_hint")).target("dialog:new_sketch")]);
+    d.new_sketch |= create;
 }
 
 /// Put `d` aside and open a sketch: on `plane` when one was clicked, otherwise through Create
@@ -126,7 +124,7 @@ pub fn tick(app: &mut SolveApp) {
         if !std::mem::replace(&mut inline.told, true) {
             let label = solidcraft_engine::find_command(inline.command).map_or("", |c| c.label);
             let label = solidcraft_ui_text::tr_label(label).to_string();
-            app.set_status(solidcraft_ui_text::format("dialog.new_sketch_return", &[("command", &label)]), false);
+            app.set_status(tr!("dialog.new_sketch_return", command = &label), false);
         }
         return;
     }

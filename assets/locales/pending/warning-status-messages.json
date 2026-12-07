@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.saved_sketch_plane_attachment_lost": "Saved sketch plane — attachment lost",
+    "ui.import_warning_status": "imported with {count} warning(s): {warning}",
+    "ui.exported_with_warnings": "Exported {path} with {count} warning(s): {warning}",
+    "ui.exported_skipped": " (skipped {items})"
+  },
+  "zh": {
+    "ui.saved_sketch_plane_attachment_lost": "已保存的草图平面 — 附着已丢失",
+    "ui.import_warning_status": "导入完成，有 {count} 条警告：{warning}",
+    "ui.exported_with_warnings": "已导出 {path}，有 {count} 条警告：{warning}",
+    "ui.exported_skipped": "（已跳过 {items}）"
+  },
+  "ar": {
+    "ui.saved_sketch_plane_attachment_lost": "مستوى الرسم المحفوظ — فقد الارتباط",
+    "ui.import_warning_status": "تم الاستيراد مع {count} تحذير: {warning}",
+    "ui.exported_with_warnings": "تم تصدير {path} مع {count} تحذير: {warning}",
+    "ui.exported_skipped": " (تم تخطي {items})"
+  },
+  "he": {
+    "ui.saved_sketch_plane_attachment_lost": "מישור הסקיצה השמור — החיבור אבד",
+    "ui.import_warning_status": "יובא עם {count} אזהרות: {warning}",
+    "ui.exported_with_warnings": "יוצא {path} עם {count} אזהרות: {warning}",
+    "ui.exported_skipped": " (דולגו {items})"
+  },
+  "ja": {
+    "ui.saved_sketch_plane_attachment_lost": "保存されたスケッチ平面 — 結合が失われました",
+    "ui.import_warning_status": "{count} 件の警告とともに読み込みました: {warning}",
+    "ui.exported_with_warnings": "{path} を {count} 件の警告とともに書き出しました: {warning}",
+    "ui.exported_skipped": "（スキップ: {items}）"
+  },
+  "vi": {
+    "ui.saved_sketch_plane_attachment_lost": "Mặt phác thảo đã lưu — đã mất liên kết",
+    "ui.import_warning_status": "đã nhập với {count} cảnh báo: {warning}",
+    "ui.exported_with_warnings": "Đã xuất {path} với {count} cảnh báo: {warning}",
+    "ui.exported_skipped": " (đã bỏ qua {items})"
+  },
+  "de": {
+    "ui.saved_sketch_plane_attachment_lost": "Gespeicherte Skizzenebene — Verknüpfung verloren",
+    "ui.import_warning_status": "mit {count} Warnung(en) importiert: {warning}",
+    "ui.exported_with_warnings": "{path} mit {count} Warnung(en) exportiert: {warning}",
+    "ui.exported_skipped": " (übersprungen: {items})"
+  },
+  "ko": {
+    "ui.saved_sketch_plane_attachment_lost": "저장된 스케치 평면 — 연결이 끊어졌습니다",
+    "ui.import_warning_status": "{count}개의 경고와 함께 가져왔습니다: {warning}",
+    "ui.exported_with_warnings": "{path}을(를) {count}개의 경고와 함께 내보냈습니다: {warning}",
+    "ui.exported_skipped": " (건너뜀: {items})"
+  }
+}

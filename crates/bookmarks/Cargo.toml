@@ -1,0 +1,34 @@
+[package]
+name = "solidcraft-bookmarks"
+description = "SolidCraft: security-scoped bookmarks for the Mac App Store build; does nothing elsewhere"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The Mac App Store build (issue #26091): real bookmarks on macOS. Without it, or on any other
+# platform, every call does nothing.
+mas = ["dep:objc2", "dep:objc2-foundation"]
+
+[dependencies]
+sha2 = { workspace = true }
+
+# NSURL's bookmark API (src/macos.rs); both already in the tree through eframe, winit and rfd.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL"] }
+
+# The workspace lints, except unsafe_code: denied, not forbidden, so that src/macos.rs can allow
+# it: resolving a bookmark and starting its access have no safe API in objc2-foundation. Keep the
+# rest in sync with [workspace.lints].
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+print_stderr = "deny"

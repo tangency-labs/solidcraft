@@ -1312,8 +1312,7 @@ fn gen_vecs(rng: &mut Rng, n: usize) -> Vec<[f64; 3]> {
 
 /// A chain of B-spline segments through random points, some of them tiny (shorter
 /// than the clean-up tolerance), and tiny closed loops whose chain neighbours are long:
-/// upstream `TrimGap` crashes (SIGSEGV) closing the gap next to a closed curve, see
-/// `plan/findings.md`.
+/// upstream `TrimGap` crashes (SIGSEGV) closing the gap next to a closed curve.
 fn gen_cleanup(rng: &mut Rng) -> OpIn {
     let tol = *rng.choose(&[1e-3, 1e-2, 0.1, 0.5]).unwrap_or(&0.1);
     let n = 2 + rng.below(6) as usize;

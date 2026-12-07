@@ -1,8 +1,8 @@
 //! Place the points and tangent directions of a planar Biarc Spline.
 
+use cad_values::{Plane, Vec2};
 use egui::{Painter, Stroke};
 use serde_json::json;
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{BiarcSpline, MAX_BIARC_NODES, Sketch};

@@ -8,7 +8,7 @@ fn sphere(r: f64, n: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
             std::f64::consts::PI * f64::from(i) / f64::from(n),
             std::f64::consts::TAU * f64::from(j) / f64::from(2 * n),
         );
-        let (st, ct, sp, cp) = (t.sin(), t.cos(), p.sin(), p.cos());
+        let (st, ct, sp, cp) = (det::sin(t), det::cos(t), det::sin(p), det::cos(p));
         // The poles exactly, and the seam the same as the start, so corners weld.
         let (st, sp, cp) = (
             if i == 0 || i == n { 0.0 } else { st },
@@ -71,7 +71,7 @@ fn a_sphere_comes_down_to_each_target_within_its_error() {
     let full = tris.len();
     let made = levels(&pos, &tris, &[full / 4, full / 16, full / 64]);
     assert_eq!(made.len(), 3);
-    let exact = 4.0 / 3.0 * std::f64::consts::PI * 50.0f64.powi(3);
+    let exact = 4.0 / 3.0 * std::f64::consts::PI * det::powi(50.0f64, 3);
     let mut last = 0.0;
     for (l, target) in made.iter().zip([full / 4, full / 16, full / 64]) {
         assert!(
@@ -83,7 +83,7 @@ fn a_sphere_comes_down_to_each_target_within_its_error() {
         assert!(l.error >= last, "the error grows: {} after {last}", l.error);
         last = l.error;
         // Each point within the error of the sphere (its faces' planes lie within their sag of it).
-        let sag = 50.0 * (1.0 - (std::f64::consts::PI / 100.0).cos());
+        let sag = 50.0 * (1.0 - det::cos(std::f64::consts::PI / 100.0));
         for p in &l.positions {
             assert!(
                 (p.len() - 50.0).abs() <= l.error + sag + 1e-9,
@@ -308,4 +308,115 @@ fn simplify_timing() {
     for l in &made {
         eprintln!("  {} triangles, error {:.3} mm", l.triangles.len(), l.error);
     }
+}
+
+fn level(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Level {
+    Level {
+        positions,
+        triangles,
+        error: 0.0,
+    }
+}
+
+/// The normal of the corner of triangle `t` of `mesh` that stands at `at`.
+fn normal_at(mesh: &crate::Mesh, t: usize, at: Vec3) -> Vec3 {
+    let tri = mesh.triangles[t];
+    let k = tri
+        .iter()
+        .position(|&i| mesh.positions[i as usize] == at)
+        .expect("the triangle has a corner there");
+    mesh.normals[tri[k] as usize]
+}
+
+/// Triangles that fan around one vertex and turn from their neighbour by 14°, but by 56° from the
+/// farthest, are one smoothing fan: every corner at the vertex is lit by the same normal, so the
+/// lighting does not jump across an edge that is not a crease.
+#[test]
+fn a_fan_of_gently_turning_triangles_has_one_normal_at_its_centre() {
+    let o = Vec3::new(0.0, 0.0, 0.0);
+    let rim: Vec<Vec3> = (0..5)
+        .map(|k| {
+            let a = f64::from(k * 20).to_radians();
+            Vec3::new(1.0, det::cos(a), det::sin(a))
+        })
+        .collect();
+    let mut positions = vec![o];
+    positions.extend(rim.iter().copied());
+    let triangles: Vec<[u32; 3]> = (0..4).map(|k| [0, k + 1, k + 2]).collect();
+    let mesh = level(positions, triangles).smoothed();
+    assert_eq!(mesh.triangles.len(), 4);
+    let first = normal_at(&mesh, 0, o);
+    for t in 1..4 {
+        let n = normal_at(&mesh, t, o);
+        assert!(
+            n.dot(first) > 1.0 - 1e-12,
+            "triangle {t}: {n:?} vs {first:?}"
+        );
+    }
+    // Along a shared edge the two triangles agree at both ends.
+    for (t, shared) in [(0, rim[1]), (1, rim[2]), (2, rim[3])] {
+        let (a, b) = (normal_at(&mesh, t, shared), normal_at(&mesh, t + 1, shared));
+        assert!(a.dot(b) > 1.0 - 1e-12, "triangle {t}: {a:?} vs {b:?}");
+    }
+}
+
+/// A triangle with a real but tiny area (legs of 10 µm: twice its area is 1e-10) is kept.
+#[test]
+fn a_small_triangle_with_an_area_is_kept_when_smoothed() {
+    let level = level(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1e-5, 0.0, 0.0),
+            Vec3::new(0.0, 1e-5, 0.0),
+        ],
+        vec![[0, 1, 2]],
+    );
+    let mesh = level.smoothed();
+    assert_eq!(mesh.triangles.len(), 1);
+    assert!(mesh.normals.iter().all(|n| n.z > 0.999_999));
+}
+
+/// Two triangles that meet at a right angle keep a normal of their own each along the shared
+/// edge: a crease stays sharp. A triangle with no area is left out.
+#[test]
+fn a_crease_stays_sharp_when_smoothed() {
+    let (a, b) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    let level = level(
+        vec![
+            a,
+            b,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(2.0, 2.0, 2.0),
+        ],
+        vec![[0, 1, 2], [1, 0, 3], [4, 4, 4]],
+    );
+    let mesh = level.smoothed();
+    assert_eq!(
+        mesh.triangles.len(),
+        2,
+        "the triangle with no area is left out"
+    );
+    let (n0, n1) = (normal_at(&mesh, 0, a), normal_at(&mesh, 1, a));
+    assert!(n0.dot(n1).abs() < 1e-9, "{n0:?} vs {n1:?}");
+}
+
+/// Corner normals `(0, 0, 1)` and `(-0, 0, 1)` light the same: a mesh of such facets is flat.
+#[test]
+fn flat_facets_are_flat_whatever_the_sign_of_a_zero_normal() {
+    let mut mesh = crate::Mesh {
+        positions: vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ],
+        normals: vec![Vec3::new(0.0, 0.0, 1.0); 3],
+        triangles: vec![[0, 1, 2]],
+        ..Default::default()
+    };
+    assert!(mesh.is_flat_lit());
+    mesh.normals[1] = Vec3::new(-0.0, -0.0, 1.0);
+    assert!(mesh.is_flat_lit());
+    mesh.normals[2] = Vec3::new(0.0, 0.6, 0.8);
+    assert!(!mesh.is_flat_lit());
 }

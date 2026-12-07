@@ -152,6 +152,11 @@ fn rank(t: wgpu::DeviceType) -> u8 {
     }
 }
 
+/// Keep enumeration order for adapters of equal rank.
+fn rank_adapters<T>(found: &mut [T], device_type: impl Fn(&T) -> wgpu::DeviceType) {
+    found.sort_by_key(|a| std::cmp::Reverse(rank(device_type(a))));
+}
+
 fn report(info: &wgpu::AdapterInfo) -> AdapterReport {
     AdapterReport {
         name: info.name.clone(),
@@ -173,10 +178,70 @@ pub fn start_instance(desc: wgpu::InstanceDescriptor) -> wgpu::Instance {
     wgpu::Instance::new(desc)
 }
 
-fn instance() -> wgpu::Instance {
+/// The adapters a new instance made from `desc` offers on `backends`, as wgpu lists them.
+///
+/// Where wgpu names its Vulkan objects for debuggers (`InstanceFlags::DEBUG`, which a debug build
+/// turns on), a process lists its adapters once and every later call gets the same ones.
+/// Listing them again meanwhile crashed the process (#18368): for a new instance
+/// the Vulkan loader unloads every driver that offers no device (inside
+/// `vkEnumeratePhysicalDevices`), and a thread that names an object at that moment
+/// (`vkSetDebugUtilsObjectNameEXT`, at every labelled `create_*`) walks the loader's list of every
+/// instance's drivers and reads the ones being freed. Tests list adapters while other tests
+/// draw, so about one run in eight of the app's GPU tests in a debug build ended with SIGSEGV.
+///
+/// The one listing is of the native backends ([`native_backends`]), and a call for some of them
+/// (the path tracer's, on Windows) gets its part of that listing, in the same order: a listing of
+/// its own would be a second one. Backends outside the native ones are listed once for
+/// themselves. An empty list is not kept, so a start that found nothing is tried again. Without
+/// the names no thread walks that list, and every call lists anew, as a release build always has.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_adapters(desc: wgpu::InstanceDescriptor, backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
+    type Listed = Vec<(wgpu::Backends, Vec<wgpu::Adapter>)>;
+    static LISTED: std::sync::Mutex<Listed> = std::sync::Mutex::new(Vec::new());
+    let list = |desc: wgpu::InstanceDescriptor, backends: wgpu::Backends| {
+        let instance = start_instance(desc);
+        let found = pollster::block_on(instance.enumerate_adapters(backends));
+        #[cfg(target_os = "windows")]
+        retain_vulkan_instance(&instance, &found);
+        found
+    };
+    if !desc.flags.contains(wgpu::InstanceFlags::DEBUG) {
+        return list(desc, backends);
+    }
+    let native = native_backends();
+    let (listing, desc) = if native.contains(backends) {
+        let mut desc = crate::instance_descriptor_from_env();
+        desc.backends = native;
+        (native, desc)
+    } else {
+        (backends, desc)
+    };
+    // Held while the adapters are listed, so threads that ask together list them once.
+    let mut listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = match listed.iter().find(|(b, _)| *b == listing) {
+        Some((_, found)) => found.clone(),
+        None => {
+            let found = list(desc, listing);
+            if !found.is_empty() {
+                listed.push((listing, found.clone()));
+            }
+            found
+        }
+    };
+    found.into_iter().filter(|adapter| offered_on(adapter.get_info().backend, backends)).collect()
+}
+
+/// Whether an adapter of `backend` belongs to a listing of `backends`.
+fn offered_on(backend: wgpu::Backend, backends: wgpu::Backends) -> bool {
+    backends.contains(wgpu::Backends::from(backend))
+}
+
+/// The native backends' adapters ([`list_adapters`]), as wgpu lists them.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_adapters() -> Vec<wgpu::Adapter> {
     let mut desc = crate::instance_descriptor_from_env();
     desc.backends = native_backends();
-    start_instance(desc)
+    list_adapters(desc, native_backends())
 }
 
 // Some Windows Vulkan drivers crash or hang while unloading their DLL during FLS cleanup.
@@ -204,11 +269,9 @@ fn gl_when_vulkan_has_none(vulkan_found: usize, env: Option<wgpu::Backends>) -> 
 /// Every adapter the native backends offer, best first, and the backends that were searched:
 /// the native ones, plus OpenGL where [`gl_when_vulkan_has_none`].
 #[cfg(not(target_arch = "wasm32"))]
-fn adapters(instance: &wgpu::Instance) -> (Vec<wgpu::Adapter>, wgpu::Backends) {
+fn adapters() -> (Vec<wgpu::Adapter>, wgpu::Backends) {
     let mut searched = native_backends();
-    let mut all = pollster::block_on(instance.enumerate_adapters(searched));
-    #[cfg(target_os = "windows")]
-    retain_vulkan_instance(instance, &all);
+    let mut all = native_adapters();
     // This crate's own tests keep the Vulkan-only set: they check the headless device's
     // multisampling and compositing on Vulkan, Metal or D3D12, and OpenGL has tests of its own on
     // an OpenGL instance (`opengl_window_device`). A test runner without Vulkan skips them as
@@ -219,7 +282,7 @@ fn adapters(instance: &wgpu::Instance) -> (Vec<wgpu::Adapter>, wgpu::Backends) {
         all = pollster::block_on(start_instance(desc).enumerate_adapters(wgpu::Backends::GL));
         searched |= wgpu::Backends::GL;
     }
-    all.sort_by_key(|a| std::cmp::Reverse(rank(a.get_info().device_type)));
+    rank_adapters(&mut all, |a| a.get_info().device_type);
     (all, searched)
 }
 
@@ -236,7 +299,7 @@ pub struct Survey {
 /// Every adapter the native backends offer, best first, and which one `policy` picks.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn survey(policy: Policy) -> Survey {
-    let (all, searched) = adapters(&instance());
+    let (all, searched) = adapters();
     let found: Vec<AdapterReport> = all.iter().map(|a| report(&a.get_info())).collect();
     let chosen = found.iter().position(|r| policy.admits(r.tier));
     let lands_on = policy.lands_on(chosen.and_then(|i| found.get(i)).map(|r| r.tier));
@@ -260,11 +323,8 @@ pub fn pick_path(policy: Policy, keep: impl Fn(&wgpu::AdapterInfo) -> bool) -> O
     }
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     desc.backends = backends;
-    let instance = start_instance(desc);
-    let mut all = pollster::block_on(instance.enumerate_adapters(backends));
-    #[cfg(target_os = "windows")]
-    retain_vulkan_instance(&instance, &all);
-    all.sort_by_key(|a| std::cmp::Reverse(rank(a.get_info().device_type)));
+    let mut all = list_adapters(desc, backends);
+    rank_adapters(&mut all, |a| a.get_info().device_type);
     all.into_iter()
         .filter(|a| keep(&a.get_info()))
         .map(|a| {
@@ -277,14 +337,55 @@ pub fn pick_path(policy: Policy, keep: impl Fn(&wgpu::AdapterInfo) -> bool) -> O
 /// The adapter `policy` picks, with its report; `None` when no adapter qualifies.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn pick(policy: Policy) -> Option<(wgpu::Adapter, AdapterReport)> {
-    pick_among(adapters(&instance()).0, policy)
+    pick_among(adapters().0, policy)
+}
+
+/// Open the first device that works, in the existing adapter preference order.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_headless_device(policy: Policy) -> crate::Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let found = adapters().0.into_iter().map(|adapter| {
+        let info = adapter.get_info();
+        let device_type = info.device_type;
+        (adapter, device_type, report(&info))
+    });
+    let (adapter, (device, queue)) = open_first(policy, found, crate::open_device)?;
+    Ok((adapter, device, queue))
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn open_first<T, U>(
+    policy: Policy,
+    found: impl IntoIterator<Item = (T, wgpu::DeviceType, AdapterReport)>,
+    mut open: impl FnMut(&T) -> crate::Result<U>,
+) -> crate::Result<(T, U)> {
+    let mut found: Vec<_> = found.into_iter().collect();
+    rank_adapters(&mut found, |(_, device_type, _)| *device_type);
+    let mut failures = Vec::new();
+    for (adapter, _, info) in found {
+        if !policy.admits(info.tier) {
+            continue;
+        }
+        match open(&adapter) {
+            Ok(device) => return Ok((adapter, device)),
+            Err(error) => {
+                let failure = format!("{} ({}): {error}", info.name, info.backend);
+                log::warn!("Headless adapter failed: {failure}");
+                failures.push(failure);
+            }
+        }
+    }
+    if failures.is_empty() {
+        Err(crate::GpuError::NoAdapter(policy.name()))
+    } else {
+        Err(crate::GpuError::Device(format!("under the '{}' policy: {}", policy.name(), failures.join("; "))))
+    }
 }
 
 /// The adapter `policy` picks among `found`, as [`pick`] picks among the native backends' (best
 /// first, the first whose tier the policy admits), with its report; `None` when none qualifies.
 /// For a caller with an instance of its own, such as the UI's offscreen tests.
 pub fn pick_among(mut found: Vec<wgpu::Adapter>, policy: Policy) -> Option<(wgpu::Adapter, AdapterReport)> {
-    found.sort_by_key(|a| std::cmp::Reverse(rank(a.get_info().device_type)));
+    rank_adapters(&mut found, |a| a.get_info().device_type);
     found
         .into_iter()
         .map(|a| {
@@ -297,6 +398,138 @@ pub fn pick_among(mut found: Vec<wgpu::Adapter>, policy: Policy) -> Option<(wgpu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use wgpu::DeviceType;
+
+    fn candidate(name: &'static str, device_type: DeviceType) -> (&'static str, DeviceType, AdapterReport) {
+        let info = AdapterReport {
+            name: name.into(),
+            backend: "Vulkan".into(),
+            device_type: format!("{device_type:?}"),
+            driver: String::new(),
+            tier: tier_of(device_type),
+        };
+        (name, device_type, info)
+    }
+
+    /// Tests list the adapters while other tests draw. With wgpu naming its Vulkan objects (a debug
+    /// build), a thread that listed them on a new instance each time crashed a thread that was
+    /// creating labelled objects, inside the Vulkan loader (#18368): this test ended the test
+    /// process with SIGSEGV in under a second. The adapters are now listed once. A build without
+    /// the names (the `ci` profile) never crashed here and passes either way.
+    #[test]
+    fn listing_adapters_while_another_thread_names_objects_does_not_crash() {
+        let (_adapter, device, _queue) = match crate::open_own_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the test needs a GPU: {e}"),
+        };
+        /// Sets its flag when dropped, so a listing thread that fails still ends the other loop.
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let listed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _done = Done(&listed);
+                let first: Vec<_> = native_adapters().iter().map(|a| a.get_info().name).collect();
+                for _ in 0..100 {
+                    let again: Vec<_> = adapters().0.iter().map(|a| a.get_info().name).collect();
+                    assert_eq!(again.len(), first.len(), "every listing offers the same adapters");
+                    assert!(pick(crate::test_env::policy()).is_some(), "the device's adapter is still offered");
+                }
+            });
+            while !listed.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("named"), entries: &[] }));
+            }
+        });
+    }
+
+    /// A listing of some of the native backends is that part of the one native listing (#18368):
+    /// on Windows the path tracer's Vulkan adapters come from the listing of D3D12 and Vulkan.
+    #[test]
+    fn a_listing_of_fewer_backends_keeps_only_their_adapters() {
+        use wgpu::{Backend, Backends};
+        let vulkan = Backends::VULKAN;
+        assert!(offered_on(Backend::Vulkan, vulkan) && !offered_on(Backend::Dx12, vulkan) && !offered_on(Backend::Gl, vulkan));
+        let both = Backends::DX12 | Backends::VULKAN;
+        assert!(offered_on(Backend::Vulkan, both) && offered_on(Backend::Dx12, both) && !offered_on(Backend::Metal, both));
+        // What the path tracer may use is always among the native backends, so it never lists anew.
+        assert!(native_backends().contains(path_backends()));
+        let same = |a: &[wgpu::AdapterInfo], b: &[wgpu::AdapterInfo]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a.backend, &a.name, a.vendor, a.device) == (b.backend, &b.name, b.vendor, b.device))
+        };
+        let native: Vec<_> = native_adapters().iter().map(|a| a.get_info()).collect();
+        let path_desc = || {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+            desc.backends = path_backends();
+            desc
+        };
+        let path: Vec<_> = list_adapters(path_desc(), path_backends()).iter().map(|a| a.get_info()).collect();
+        let expected: Vec<_> = native.into_iter().filter(|i| offered_on(i.backend, path_backends())).collect();
+        assert!(same(&path, &expected), "{path:?} vs {expected:?}");
+        // The same adapters in the same order as a listing of those backends alone, on an instance
+        // of its own, which is what the path tracer listed before. Only where wgpu names no object
+        // (the `ci` profile): with the names, a second listing is the crash this avoids.
+        if !path_desc().flags.contains(wgpu::InstanceFlags::DEBUG) {
+            let alone = pollster::block_on(start_instance(path_desc()).enumerate_adapters(path_backends()));
+            let alone: Vec<_> = alone.iter().map(|a| a.get_info()).collect();
+            assert!(same(&alone, &expected), "{alone:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn headless_open_uses_existing_preference_order() {
+        let found = [candidate("integrated", DeviceType::IntegratedGpu), candidate("discrete", DeviceType::DiscreteGpu)];
+        let mut attempted = Vec::new();
+        let opened = open_first(Policy::Hardware, found.clone(), |name| {
+            attempted.push(*name);
+            Ok(())
+        });
+        assert_eq!(opened.unwrap(), ("discrete", ()));
+        assert_eq!(attempted, ["discrete"]);
+
+        attempted.clear();
+        let opened = open_first(Policy::Hardware, found, |name| {
+            attempted.push(*name);
+            if *name == "discrete" { Err(crate::GpuError::Device("out of memory".into())) } else { Ok(()) }
+        });
+        assert_eq!(opened.unwrap(), ("integrated", ()));
+        assert_eq!(attempted, ["discrete", "integrated"]);
+    }
+
+    #[test]
+    fn auto_tries_software_after_hardware_device_failure() {
+        let found = [candidate("hardware", DeviceType::IntegratedGpu), candidate("software", DeviceType::Cpu)];
+        let mut attempted = Vec::new();
+        let opened = open_first(Policy::Auto, found, |name| {
+            attempted.push(*name);
+            if *name == "hardware" { Err(crate::GpuError::Device("out of memory".into())) } else { Ok(42) }
+        });
+        assert_eq!(attempted, ["hardware", "software"]);
+        assert_eq!(opened.unwrap(), ("software", 42));
+    }
+
+    #[test]
+    fn device_failures_respect_policy_and_report_each_eligible_adapter() {
+        let found =
+            [candidate("first", DeviceType::DiscreteGpu), candidate("second", DeviceType::DiscreteGpu), candidate("software", DeviceType::Cpu)];
+        let mut attempted = Vec::new();
+        let result: crate::Result<(&str, ())> = open_first(Policy::Hardware, found, |name| {
+            attempted.push(*name);
+            Err(crate::GpuError::Device("out of memory".into()))
+        });
+        assert_eq!(attempted, ["first", "second"]);
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("hardware") && message.contains("first") && message.contains("second") && message.contains("out of memory"));
+        assert!(!message.contains("software"));
+
+        let result = open_first(Policy::Cpu, [candidate("hardware", DeviceType::IntegratedGpu)], |_| Ok(()));
+        assert!(matches!(result, Err(crate::GpuError::NoAdapter("cpu"))));
+    }
 
     #[test]
     fn policies_parse_and_admit_their_tiers() {

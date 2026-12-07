@@ -1,4 +1,4 @@
-//! Optional folder reads share the import's budgets and never expose ambient paths or writes.
+//! Optional folder reads share the import's file count and never expose ambient paths or writes.
 use super::*;
 
 pub(super) fn open(host: &impl PluginHost, manifest: &Manifest) -> Result<BTreeMap<String, Folder>> {
@@ -93,12 +93,7 @@ impl<H: PluginHost> folders::Host for State<H> {
             file.take(u64::from(len)).read_to_end(&mut bytes)?;
             Ok(bytes)
         })();
-        let bytes = read.map_err(|e| self.fail(HostError::PermissionDenied { permission: format!("folders:{grant}: {e}") }))?;
-        self.folder_bytes = self.folder_bytes.saturating_add(bytes.len() as u64);
-        if self.folder_bytes.saturating_add(self.import.as_ref().map_or(0, |i| i.read_bytes)) > MAX_IMPORT_INPUT_BYTES {
-            return Err(self.fail(limit("source and folders: more than 1 GiB read in one run")));
-        }
-        Ok(bytes)
+        read.map_err(|e| self.fail(HostError::PermissionDenied { permission: format!("folders:{grant}: {e}") }))
     }
 
     fn size(&mut self, grant: String, path: String) -> std::result::Result<Option<u64>, PluginError> {

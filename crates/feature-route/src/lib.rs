@@ -1,0 +1,749 @@
+//! Measurements on the anchors of SolidCraft cable and hose routes. The engine places the
+//! anchors and checks against parts; this crate computes only on the placed points.
+
+pub mod shape;
+
+use std::f64::consts::PI;
+
+use cad_values::Vec3;
+use solidcraft_math::Vec3Geom;
+
+/// A cable's maximum change of direction at an intermediate anchor, and the size of a bend
+/// there if a radius was given.
+pub struct Turn {
+    pub anchor: usize,
+    pub max_deg: f64,
+    pub at_sample: usize,
+    pub radius_mm: Option<f64>,
+    pub arc_mm: Option<f64>,
+    pub bulge_mm: Option<f64>,
+}
+
+/// The deepest circular arc whose chord is a span and whose length includes all the spare cable.
+pub struct SlackLoop {
+    pub span: usize,
+    pub at_sample: usize,
+    pub depth_mm: f64,
+}
+
+/// Route measurements across the sampled poses, in millimetres and degrees.
+pub struct Measurements {
+    pub lengths_mm: Vec<f64>,
+    pub min_mm: f64,
+    pub max_mm: f64,
+    pub swing_mm: f64,
+    pub longest_sample: usize,
+    pub shortest_sample: usize,
+    pub turns: Vec<Turn>,
+    pub excess_mm: Option<Vec<f64>>,
+    pub slack_loop: Option<SlackLoop>,
+}
+
+/// The pose's spans: each one's vector and its length, between the anchors in order.
+fn spans_of(pose: &[Vec3]) -> Vec<(Vec3, f64)> {
+    pose.windows(2)
+        .map(|pair| {
+            let leg = pair[1] - pair[0];
+            (leg, leg.len())
+        })
+        .collect()
+}
+
+/// Measure sampled poses in order, with the same anchors in each pose. `radii` gives one
+/// optional bend radius per anchor. Returns `None` for no poses, fewer than two anchors, or a
+/// pose with the wrong anchor count. The caller validates the radii and optional cut length.
+pub fn measure(poses: &[Vec<Vec3>], radii: &[Option<f64>], cut_length: Option<f64>) -> Option<Measurements> {
+    let anchors = radii.len();
+    if poses.is_empty() || anchors < 2 || poses.iter().any(|pose| pose.len() != anchors) {
+        return None;
+    }
+    let mut lengths = Vec::with_capacity(poses.len());
+    let mut excess = cut_length.map(|_| Vec::with_capacity(poses.len()));
+    let mut deepest: Option<SlackLoop> = None;
+    let mut turns = vec![(f64::NEG_INFINITY, 0); anchors - 2];
+    for (sample, pose) in poses.iter().enumerate() {
+        let spans = spans_of(pose);
+        let length: f64 = spans.iter().map(|&(_, length)| length).sum();
+        lengths.push(length);
+        for ((max_turn, at), pair) in turns.iter_mut().zip(spans.windows(2)) {
+            let [(a, l1), (b, l2)] = [pair[0], pair[1]];
+            // A turn is the change of travel direction. Treat an unreadable direction at
+            // coincident anchors as the worst case, a fold back.
+            let turn = if l1 < 1e-9 || l2 < 1e-9 { PI } else { (a.dot(b) / (l1 * l2)).clamp(-1.0, 1.0).acos() };
+            if turn > *max_turn {
+                *max_turn = turn;
+                *at = sample;
+            }
+        }
+        if let (Some(cut), Some(excess)) = (cut_length, &mut excess) {
+            let spare = cut - length;
+            excess.push(spare);
+            if spare > 0.0 {
+                for (span, &(_, d)) in spans.iter().enumerate() {
+                    let depth = loop_depth(d, d + spare);
+                    if deepest.as_ref().is_none_or(|best| depth > best.depth_mm) {
+                        deepest = Some(SlackLoop { span, at_sample: sample, depth_mm: depth });
+                    }
+                }
+            }
+        }
+    }
+    let min = lengths.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = lengths.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let longest_sample = lengths.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?.0;
+    let shortest_sample = lengths.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1))?.0;
+    let turns = turns
+        .into_iter()
+        .zip(radii.iter().copied().skip(1))
+        .enumerate()
+        .map(|(i, ((turn, at_sample), radius_mm))| Turn {
+            anchor: i + 1,
+            max_deg: turn.to_degrees(),
+            at_sample,
+            radius_mm,
+            arc_mm: radius_mm.map(|r| r * turn),
+            bulge_mm: radius_mm.map(|r| r * (1.0 - (turn / 2.0).cos())),
+        })
+        .collect();
+    Some(Measurements {
+        lengths_mm: lengths,
+        min_mm: min,
+        max_mm: max,
+        swing_mm: max - min,
+        longest_sample,
+        shortest_sample,
+        turns,
+        excess_mm: excess,
+        slack_loop: deepest,
+    })
+}
+
+/// One pose's rounding of the corners the route may round past.
+pub struct RoundedSample {
+    pub sample: usize,
+    pub outcome: RoundedOutcome,
+}
+
+/// Whether the arcs of the rounded corners fit at a pose.
+#[derive(Debug)]
+pub enum RoundedOutcome {
+    /// They fit. The centreline length with the corners rounded, in mm.
+    Fits(f64),
+    /// A span is short of the straight the arcs take from its two ends: the span (the
+    /// anchors `span` and `span` + 1) and the shortfall, in mm.
+    Short { span: usize, deficit_mm: f64 },
+    /// A corner cannot be rounded: the route folds straight back there, or the anchor sits
+    /// on its neighbour.
+    Unrounded { corner: usize, reason: Unrounded },
+    /// A span's straight is within the numbers' settled tolerance of what the arcs need: the
+    /// span (the anchors `span` and `span` + 1) and that tolerance, in mm — the lengths'
+    /// rounding, plus the setbacks' own error where a turn near a fold-back magnifies it.
+    /// The arcs may just fit, or be short by less than it.
+    UnresolvedSpan { span: usize, within_mm: f64 },
+    /// A corner's turn is too close to a fold-back, or its anchors too close at their size
+    /// to tell a short span from none, for the numbers to read.
+    UnresolvedCorner { corner: usize, reason: Unresolved },
+}
+
+/// Why a corner cannot be rounded at all.
+#[derive(Debug)]
+pub enum Unrounded {
+    /// The route folds straight back at the anchor: no arc rounds a reversal.
+    FoldBack,
+    /// The anchor sits on its neighbour: there is no span to round.
+    Coincident,
+}
+
+/// Why a corner's turn cannot be read at a pose.
+#[derive(Debug)]
+pub enum Unresolved {
+    /// The turn is too close to a fold-back to tell a rounding from a reversal.
+    Reversal,
+    /// The anchors are too close, at the pose's size, to tell a short span from none.
+    Coincident,
+}
+
+/// Round the corners `corners` marks — each its anchor's place in the route and its bend
+/// radius — at every sampled pose, and say whether their tangent arcs fit. An arc of radius
+/// `r` turning by θ takes `r · tan(θ/2)` of straight off each span the corner joins, so a
+/// span between two rounded corners must hold both. Where the arcs fit at a pose, the pose's
+/// outcome carries the centreline length: the straight remaining on each span plus the arcs.
+/// A span whose straight is within the numbers' tolerance of what the arcs need — on either
+/// side — and a turn too close to a fold-back to read, comes back unresolved rather than
+/// fitted. Returns `None` for no poses,
+/// fewer than two anchors, a pose of another anchor count, a corner that is not an interior
+/// anchor, a repeated corner, or a radius that is not finite and above 0; the caller refuses
+/// those with its own words.
+pub fn rounded(poses: &[Vec<Vec3>], corners: &[(usize, f64)]) -> Option<Vec<RoundedSample>> {
+    let anchors = poses.first()?.len();
+    if anchors < 2 || poses.iter().any(|pose| pose.len() != anchors) {
+        return None;
+    }
+    valid_corners(anchors, corners)?;
+    Some(poses.iter().enumerate().map(|(sample, pose)| RoundedSample { sample, outcome: rounded_pose(pose, corners, 0).0 }).collect())
+}
+
+fn valid_corners(anchors: usize, corners: &[(usize, f64)]) -> Option<()> {
+    let last = anchors.checked_sub(1)?;
+    if last == 0 {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for &(corner, r) in corners {
+        if corner == 0 || corner >= last || !seen.insert(corner) || !r.is_finite() || r <= 0.0 {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// One corner's tangent arc, where the route may round past it.
+struct ArcAt {
+    /// The tangent points of the incoming and outgoing spans.
+    from: Vec3,
+    to: Vec3,
+    /// Incoming unit tangent and inward unit normal.
+    along: Vec3,
+    inward: Vec3,
+    radius: f64,
+    /// How far it turns, radians.
+    sweep: f64,
+}
+
+impl ArcAt {
+    fn point(&self, k: usize, steps: usize) -> Vec3 {
+        if k == steps {
+            return self.to;
+        }
+        let angle = self.sweep * k as f64 / steps as f64;
+        // Offset from the tangent point; avoid subtracting a large world-space centre or
+        // losing the normal offset in 1 − cos(angle) for a shallow turn.
+        let half_sine = (angle * 0.5).sin();
+        self.from + self.along * (self.radius * angle.sin()) + self.inward * (self.radius * 2.0 * half_sine * half_sine)
+    }
+}
+
+/// One pose's outcome: the setbacks each corner's arc takes off its spans, then whether any
+/// span is short of them; and where they all fit, the centreline the view draws (each bend
+/// tessellated to `steps` segments; `steps` 0 builds none).
+fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> (RoundedOutcome, Option<Vec<Vec3>>) {
+    let legs = spans_of(pose);
+    // A leg this short has no direction the numbers can read at this pose's size: the pose's
+    // points are placed to a point of at most this size, whose last bits its length lives in.
+    let size = pose.iter().map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs())).fold(0.0, f64::max);
+    let unreadable = 1024.0 * f64::EPSILON * size;
+    // What each span loses at each end, the radius of the corner taking it (a hard end
+    // loses nothing), and how far that setback's own rounding can be off: the tolerance of
+    // the span's check grows with all three.
+    let mut from_start = vec![(0.0, 0.0, 0.0); legs.len()];
+    let mut from_end = vec![(0.0, 0.0, 0.0); legs.len()];
+    // Each corner's arc, by its anchor, in the order the route runs: what the centreline is
+    // drawn from. A turn of no angle takes nothing and adds no arc, so it draws none.
+    let mut built: Vec<Option<ArcAt>> = if steps == 0 { Vec::new() } else { (0..pose.len()).map(|_| None).collect() };
+    let mut arcs = 0.0;
+    for &(corner, r) in corners {
+        let ((a, la), (b, lb)) = (legs[corner - 1], legs[corner]);
+        if la == 0.0 || lb == 0.0 {
+            return (RoundedOutcome::Unrounded { corner, reason: Unrounded::Coincident }, None);
+        }
+        if la <= unreadable || lb <= unreadable {
+            return (RoundedOutcome::UnresolvedCorner { corner, reason: Unresolved::Coincident }, None);
+        }
+        // The turn's sine and cosine of the legs' unit directions: the raw legs' cross
+        // product squares away to nothing long before its angle does, and the unit
+        // directions read stably on both sides of a right angle. A reversal whose sine is
+        // only the numbers' noise cannot be told from a fold-back, and is not guessed.
+        let (u, v) = (a / la, b / lb);
+        let cross = u.cross(v);
+        let (sin, cos) = (cross.len(), u.dot(v));
+        if sin == 0.0 && cos < 0.0 {
+            return (RoundedOutcome::Unrounded { corner, reason: Unrounded::FoldBack }, None);
+        }
+        if cos < 0.0 && sin < 64.0 * f64::EPSILON {
+            return (RoundedOutcome::UnresolvedCorner { corner, reason: Unresolved::Reversal }, None);
+        }
+        // The half-angle tangent r · tan(θ/2), in the form that keeps its precision on each
+        // side of a right angle; a turn of no angle takes nothing and adds no arc.
+        let setback = if cos >= 0.0 { r * sin / (1.0 + cos) } else { r * (1.0 - cos) / sin };
+        // How far the setback's own rounding can be off: 32 epsilons through the placement,
+        // the normalisation and the cross product. Below a right angle the form divides by
+        // nothing small; above one it divides by the sine, and a turn near a fold-back
+        // magnifies the error past any span's tolerance — the span check below then cannot
+        // settle the span, and says so instead of fitting it.
+        let error = if cos >= 0.0 { 64.0 * f64::EPSILON * r } else { 32.0 * f64::EPSILON * r * (1.0 / sin + (1.0 - cos) / (sin * sin)) };
+        let turn = sin.atan2(cos);
+        arcs += r * turn;
+        if sin > 0.0
+            && let Some(arc) = built.get_mut(corner)
+        {
+            *arc = Some(ArcAt {
+                from: pose[corner] - u * setback,
+                to: pose[corner] + v * setback,
+                along: u,
+                inward: (cross / sin).cross(u),
+                radius: r,
+                sweep: turn,
+            });
+        }
+        from_end[corner - 1] = (setback, r, error);
+        from_start[corner] = (setback, r, error);
+    }
+    // What straight each span has left, and whether that is more than the numbers settle.
+    let mut length = arcs;
+    let mut short = None;
+    let mut unresolved = None;
+    for span in 0..legs.len() {
+        let (_, len) = legs[span];
+        let (start, rs, es) = from_start[span];
+        let (end, re, ee) = from_end[span];
+        let reserve = len - start - end;
+        // The tolerance: 1e-12 of the lengths compared (three orders above the rounding
+        // error the span and its radii carry) plus the setbacks' own error. A reserve
+        // inside it, on either side of zero, is unresolved: the arithmetic cannot settle
+        // whether the arcs fit.
+        let tolerance = 1e-12 * (len + start + end + rs + re) + es + ee;
+        length += reserve.max(0.0);
+        if reserve > tolerance {
+            continue;
+        }
+        if reserve < -tolerance {
+            let deficit = -reserve;
+            if short.is_none_or(|(_, d)| deficit > d) {
+                short = Some((span, deficit));
+            }
+        } else if unresolved.is_none_or(|(_, w)| tolerance > w) {
+            unresolved = Some((span, tolerance));
+        }
+    }
+    let outcome = if let Some((span, deficit_mm)) = short {
+        RoundedOutcome::Short { span, deficit_mm }
+    } else if let Some((span, within_mm)) = unresolved {
+        RoundedOutcome::UnresolvedSpan { span, within_mm }
+    } else {
+        RoundedOutcome::Fits(length)
+    };
+    if !matches!(outcome, RoundedOutcome::Fits(_)) || steps == 0 {
+        return (outcome, None);
+    }
+    // The centreline the view draws: each anchor the route passes through, each rounded
+    // corner its arc from where it leaves the incoming span, in the order the route runs.
+    let mut line = Vec::new();
+    for (&point, arc) in pose.iter().zip(built) {
+        if let Some(arc) = arc {
+            line.push(arc.from);
+            line.extend((1..=steps).map(|k| arc.point(k, steps)));
+        } else {
+            line.push(point);
+        }
+    }
+    (outcome, Some(line))
+}
+
+/// One pose's rounded centreline, as the ordered polyline the view draws: each anchor the
+/// route passes through and each rounded corner's arc, every bend tessellated to `steps`
+/// segments (`steps` from 1 through 256). Returns `None` for invalid input or when the arcs
+/// do not construct or fit at the pose; the view can then draw the anchors' own polyline.
+pub fn centreline(pose: &[Vec3], corners: &[(usize, f64)], steps: usize) -> Option<Vec<Vec3>> {
+    if !(1..=256).contains(&steps) || pose.iter().any(|p| !p.is_finite()) {
+        return None;
+    }
+    valid_corners(pose.len(), corners)?;
+    rounded_pose(pose, corners, steps).1.filter(|line| line.iter().all(|p| p.is_finite()))
+}
+/// The depth of a circular arc with chord `d` and arc length `length`. With a vanishing chord
+/// the arc tends to a circle, and its depth tends to the diameter.
+fn loop_depth(d: f64, length: f64) -> f64 {
+    if d < 1e-9 || length / d > 1e9 {
+        return length / PI;
+    }
+    // theta / sin(theta) grows from 1 to infinity on (0, pi): bisect it to length / d.
+    let want = length / d;
+    let (mut lo, mut hi) = (1e-9, PI - 1e-9);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if mid / mid.sin() < want {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let theta = 0.5 * (lo + hi);
+    (d / (2.0 * theta.sin())) * (1.0 - theta.cos())
+}
+
+/// The radial shortfall of an inscribed cross-section polygon with `sides >= 3`.
+pub fn tube_chord_error(radius: f64, sides: usize) -> f64 {
+    radius * (1.0 - (PI / sides as f64).cos())
+}
+
+/// The tube of `radius` around `route`, with `sides` to its cross-section polygon, as triangle
+/// buffers in the route's coordinates: a prism along each span, with caps over the anchors.
+/// The polygon sits inside the round surface by its chord, `radius * (1 - cos(pi / sides))`,
+/// which a caller measuring distances takes off again; a bend's outside is chorded across,
+/// short of a round cable's reach at the bend. Winding is not read: distance queries do not
+/// see it. A span of no length adds nothing; the caps of its neighbours cover the anchor.
+///
+/// # Errors
+///
+/// A message for a `radius` that is not finite and above 0, or `sides` outside 3…256.
+pub fn tube(route: &[Vec3], radius: f64, sides: usize) -> Result<(Vec<Vec3>, Vec<[u32; 3]>), String> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(format!("route tube: radius {radius}"));
+    }
+    if !(3..=256).contains(&sides) {
+        return Err(format!("route tube: {sides} sides"));
+    }
+    let mut positions = Vec::new();
+    let mut triangles = Vec::new();
+    for pair in route.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let along = b - a;
+        let span = along.len();
+        if span < 1e-9 {
+            continue;
+        }
+        let axis = along / span;
+        // Any direction across the axis completes its frame.
+        let across = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let side = axis.cross(across);
+        let width = side.len();
+        if width < 1e-9 {
+            continue;
+        }
+        let u = side / width;
+        let v = axis.cross(u);
+        let ring = |centre: Vec3, positions: &mut Vec<Vec3>| {
+            for k in 0..sides {
+                let angle = 2.0 * PI * k as f64 / sides as f64;
+                let (c, s) = (radius * angle.cos(), radius * angle.sin());
+                positions.push(centre + u * c + v * s);
+            }
+        };
+        let base = positions.len() as u32;
+        ring(a, &mut positions);
+        ring(b, &mut positions);
+        for k in 0..sides {
+            let next = (k + 1) % sides;
+            let (ra, rb) = (base + k as u32, base + sides as u32 + k as u32);
+            let (na, nb) = (base + next as u32, base + sides as u32 + next as u32);
+            triangles.push([ra, rb, nb]);
+            triangles.push([ra, nb, na]);
+        }
+        positions.push(a);
+        let cap = positions.len() as u32 - 1;
+        for k in 0..sides {
+            triangles.push([cap, base + k as u32, base + ((k + 1) % sides) as u32]);
+        }
+        positions.push(b);
+        let cap = positions.len() as u32 - 1;
+        for k in 0..sides {
+            triangles.push([cap, base + sides as u32 + ((k + 1) % sides) as u32, base + sides as u32 + k as u32]);
+        }
+    }
+    Ok((positions, triangles))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PI, RoundedOutcome, Unresolved, Unrounded, Vec3, centreline, measure, rounded, tube};
+    use solidcraft_math::Vec3Geom;
+
+    #[test]
+    fn equal_poses_keep_the_extrema_and_slack_tie_order() {
+        let poses = vec![vec![Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 0.0)]; 2];
+        // A diameter of 2 mm takes a semicircle of length pi, so cut_length = 2 + pi
+        // leaves enough cable for a 1 mm deep arc on either span at either pose.
+        let got = measure(&poses, &[None, Some(2.0), None], Some(2.0 + PI)).unwrap();
+        assert_eq!(got.lengths_mm, [4.0, 4.0]);
+        assert_eq!((got.shortest_sample, got.longest_sample), (0, 1));
+        let bend = &got.turns[0];
+        assert_eq!((bend.anchor, bend.at_sample, bend.max_deg), (1, 0, 90.0));
+        assert!((bend.arc_mm.unwrap() - PI).abs() < 1e-12);
+        assert!((bend.bulge_mm.unwrap() - (2.0 - 2.0_f64.sqrt())).abs() < 1e-12);
+        let slack = got.slack_loop.unwrap();
+        assert_eq!((slack.span, slack.at_sample), (0, 0));
+        assert!((slack.depth_mm - 1.0).abs() < 1e-12);
+    }
+
+    /// One span of four sides: two rings and two cap centres, four side quads and two cap
+    /// fans; every ring vertex sits on its end's circle.
+    #[test]
+    fn one_span_makes_two_rings_and_two_caps() {
+        let (positions, triangles) = tube(&[Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)], 2.0, 4).unwrap();
+        assert_eq!(positions.len(), 2 * 4 + 2);
+        assert_eq!(triangles.len(), 4 * 4);
+        for v in &positions[..4] {
+            assert!((v.len() - 2.0).abs() < 1e-12, "{v:?}");
+        }
+    }
+
+    /// A span of no length adds nothing: its neighbours' caps cover the anchor.
+    #[test]
+    fn a_span_of_no_length_adds_nothing() {
+        let with = tube(&[Vec3::ZERO, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)], 2.0, 8).unwrap();
+        let without = tube(&[Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)], 2.0, 8).unwrap();
+        assert_eq!(with.0.len(), without.0.len());
+        assert_eq!(with.1.len(), without.1.len());
+    }
+
+    #[test]
+    fn a_bad_radius_or_side_count_is_refused() {
+        assert!(tube(&[Vec3::ZERO, Vec3::X], 0.0, 8).is_err());
+        assert!(tube(&[Vec3::ZERO, Vec3::X], 2.0, 2).is_err());
+    }
+
+    /// A right angle rounded at R5: each span keeps 10 − 5 mm of straight and the arc adds
+    /// 5π/2, so the centreline is 10 + 5π/2 long.
+    #[test]
+    fn a_right_angle_rounds_to_its_arc_and_straights() {
+        let poses = vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)]; 2];
+        for sample in &rounded(&poses, &[(1, 5.0)]).unwrap() {
+            let RoundedOutcome::Fits(length) = &sample.outcome else {
+                panic!("the arc fits on both spans: {:?}", sample.outcome);
+            };
+            assert!((*length - (10.0 + 5.0 * PI / 2.0)).abs() < 1e-12);
+        }
+    }
+
+    /// Two right-angle bends share the middle span: at R4 each takes 4 mm of straight off
+    /// each span it joins, so the shared span must hold 8 mm. At 7 mm the route is short by
+    /// 1 mm; at 8 the arcs would join tangentially with no straight between them, which the
+    /// numbers cannot settle, so it reads unresolved rather than fitted; at 9 one straight
+    /// mm remains. The two bends lie in different planes.
+    #[test]
+    fn two_bends_share_the_straight_between_them() {
+        enum Expected {
+            Short,
+            Unresolved,
+            Fits(f64),
+        }
+        for (shared, expected) in [(7.0, Expected::Short), (8.0, Expected::Unresolved), (9.0, Expected::Fits(13.0 + 4.0 * PI))] {
+            let poses = vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, shared, 0.0), Vec3::new(10.0, shared, 10.0),]; 2];
+            for sample in &rounded(&poses, &[(1, 4.0), (2, 4.0)]).unwrap() {
+                match &sample.outcome {
+                    RoundedOutcome::Fits(length) => {
+                        let Expected::Fits(expected) = expected else {
+                            panic!("the shared span of {shared} mm does not fit: {length}");
+                        };
+                        assert!((*length - expected).abs() < 1e-12);
+                    }
+                    RoundedOutcome::Short { span, deficit_mm } => {
+                        assert!(matches!(expected, Expected::Short), "the shared span of {shared} mm fits");
+                        assert_eq!(*span, 1);
+                        assert!((*deficit_mm - 1.0).abs() < 1e-12);
+                    }
+                    RoundedOutcome::UnresolvedSpan { span, within_mm } => {
+                        assert!(matches!(expected, Expected::Unresolved), "the shared span of {shared} mm is settled");
+                        assert_eq!(*span, 1);
+                        assert!(*within_mm > 0.0 && *within_mm < 1e-9);
+                    }
+                    other => panic!("unexpected outcome: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// A corner without a radius of its own stays on the path: only the R5 corner's arc
+    /// replaces its corner, and the hard corner's span keeps its whole length on the end no
+    /// arc takes from. The straights are 5 + 5 + 10 with the arc: 20 + 5π/2.
+    #[test]
+    fn a_hard_corner_is_not_rounded() {
+        let poses = vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(20.0, 10.0, 0.0),]; 2];
+        for sample in &rounded(&poses, &[(1, 5.0)]).unwrap() {
+            let RoundedOutcome::Fits(length) = &sample.outcome else {
+                panic!("the one arc fits on its spans: {:?}", sample.outcome);
+            };
+            assert!((*length - (20.0 + 5.0 * PI / 2.0)).abs() < 1e-12);
+        }
+    }
+
+    /// Each pose is judged on its own spans: the pose with the larger turn fits (its shorter
+    /// leg is 10 mm), and the pose with the smaller turn does not (its outgoing leg is 1 mm,
+    /// shorter than the 5/3 mm the arc takes off it).
+    #[test]
+    fn each_pose_is_judged_on_its_own_spans() {
+        let poses = vec![
+            vec![Vec3::new(-10.6, -10.8, 0.0), Vec3::new(-10.6, -0.8, 0.0), Vec3::new(0.0, 10.0, 0.0)],
+            vec![Vec3::new(-10.6, -10.8, 0.0), Vec3::new(-10.6, -0.8, 0.0), Vec3::new(-10.0, 0.0, 0.0)],
+        ];
+        let got = rounded(&poses, &[(1, 5.0)]).unwrap();
+        assert!(matches!(got[0].outcome, RoundedOutcome::Fits(_)), "{:?}", got[0].outcome);
+        match &got[1].outcome {
+            RoundedOutcome::Short { span, deficit_mm } => {
+                assert_eq!(*span, 1);
+                assert!((*deficit_mm - 2.0 / 3.0).abs() < 1e-9);
+            }
+            other => panic!("the outgoing leg is short: {other:?}"),
+        }
+    }
+
+    /// A corner the route folds straight back through cannot be rounded, and nor can one
+    /// whose anchor sits on its neighbour.
+    #[test]
+    fn a_fold_back_or_coincident_corner_cannot_be_rounded() {
+        let fold = vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO]];
+        assert!(matches!(rounded(&fold, &[(1, 5.0)]).unwrap()[0].outcome, RoundedOutcome::Unrounded { reason: Unrounded::FoldBack, .. }));
+        let coincident = vec![vec![Vec3::ZERO, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)]];
+        assert!(matches!(rounded(&coincident, &[(1, 5.0)]).unwrap()[0].outcome, RoundedOutcome::Unrounded { reason: Unrounded::Coincident, .. }));
+    }
+
+    /// A turn too close to a fold-back for the numbers to read — the second leg runs back
+    /// over the first to within a coordinate's last bit — is reported unresolved, not
+    /// fitted: whether a rounding fits it is beyond what the numbers can say.
+    #[test]
+    fn a_reversal_the_numbers_cannot_read_is_unresolved() {
+        let poses = vec![vec![Vec3::ZERO, Vec3::new(3.0, 4.0, 0.0), Vec3::new(0.0, 4.440892098500626e-16, 0.0)]];
+        assert!(matches!(
+            rounded(&poses, &[(1, 1.3722356584366935e-16)]).unwrap()[0].outcome,
+            RoundedOutcome::UnresolvedCorner { reason: Unresolved::Reversal, .. }
+        ));
+    }
+
+    /// A turn so close to a fold-back that its sine is only partly numbers: the setback
+    /// divides by that sine, so its own rounding error grows past the span's tolerance, and
+    /// the span reads unresolved instead of fitting. The exact setback here is 0.014 mm
+    /// longer than the span; the computed one falls 162 mm short of it.
+    #[test]
+    fn a_near_reversal_magnifying_rounding_reads_unresolved() {
+        let n = 1000013.0;
+        let poses = vec![vec![Vec3::new(-n, 1.0 - n, 0.0), Vec3::ZERO, Vec3::new(-n - 1.0, -n, 0.0)]];
+        let l = (n * n + (n - 1.0) * (n - 1.0)).sqrt();
+        let r = l * (1.0 + 1e-8) / ((4.0 * n * n * n * n + 1.0).sqrt() + 2.0 * n * n);
+        match &rounded(&poses, &[(1, r)]).unwrap()[0].outcome {
+            RoundedOutcome::UnresolvedSpan { span, within_mm } => {
+                // Either of the corner's spans: both carry its magnified error, and the
+                // reply names the one the numbers settle least.
+                assert!(*span == 0 || *span == 1);
+                assert!(*within_mm > 100.0);
+            }
+            other => panic!("the setback's error is past the span's tolerance: {other:?}"),
+        }
+    }
+
+    /// A span the next float below what two R4 right angles share — short by less than the
+    /// numbers settle — is reported unresolved with the tolerance they settle it at, not as
+    /// a fit and not as a refusal.
+    #[test]
+    fn a_span_short_by_less_than_the_numbers_settle_is_unresolved() {
+        let shared = 8.0_f64.next_down();
+        let poses = vec![vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, shared, 0.0), Vec3::new(10.0, shared, 10.0)]];
+        match &rounded(&poses, &[(1, 4.0), (2, 4.0)]).unwrap()[0].outcome {
+            RoundedOutcome::UnresolvedSpan { span, within_mm } => {
+                assert_eq!(*span, 1);
+                assert!(*within_mm > 0.0 && *within_mm < 1e-9);
+            }
+            other => panic!("the shortfall is below the numbers' resolution: {other:?}"),
+        }
+    }
+
+    /// A reserve the arithmetic rounds across zero reads unresolved too: the exact setback
+    /// of this route is 1.94e−16 mm longer than its first span, and the computed reserve
+    /// comes out positive all the same.
+    #[test]
+    fn a_reserve_rounded_across_zero_reads_unresolved() {
+        let poses = vec![vec![Vec3::new(-14.25390529679106, 0.0, 0.0), Vec3::ZERO, Vec3::new(-15.0, 12.0, 0.0)]];
+        match &rounded(&poses, &[(1, 5.0)]).unwrap()[0].outcome {
+            RoundedOutcome::UnresolvedSpan { span, within_mm } => {
+                assert_eq!(*span, 0);
+                assert!(*within_mm > 0.0 && *within_mm < 1e-9);
+            }
+            other => panic!("the reserve is within the numbers' tolerance either way: {other:?}"),
+        }
+    }
+
+    /// Legs too small for their cross product's square to hold — 1e−90 mm long, at a right
+    /// angle — still read as a turn from their unit directions: the bend does not fit the
+    /// spans, instead of vanishing into the underflow.
+    #[test]
+    fn a_turn_below_the_cross_products_square_still_reads() {
+        let poses = vec![vec![Vec3::ZERO, Vec3::new(1e-90, 0.0, 0.0), Vec3::new(1e-90, 1e-90, 0.0)]];
+        match &rounded(&poses, &[(1, 5.0)]).unwrap()[0].outcome {
+            RoundedOutcome::Short { span, deficit_mm } => {
+                assert_eq!(*span, 0);
+                assert!((*deficit_mm - 5.0).abs() < 1e-6);
+            }
+            other => panic!("the 5 mm setback does not fit a 1e-90 mm span: {other:?}"),
+        }
+    }
+
+    /// A leg of 1e−10 mm reads as a span beside points of 1e−10 mm, and a bend of 1e−12 mm
+    /// fits on it; beside points of 1e7 mm the same leg lives in the placement's last bits,
+    /// and the corner is reported unresolved rather than guessed.
+    #[test]
+    fn a_short_leg_reads_only_at_its_own_size() {
+        let small = vec![vec![Vec3::ZERO, Vec3::new(1e-10, 0.0, 0.0), Vec3::new(1e-10, 1e-10, 0.0)]];
+        assert!(matches!(rounded(&small, &[(1, 1e-12)]).unwrap()[0].outcome, RoundedOutcome::Fits(_)));
+        let large = vec![vec![Vec3::new(1e7, 0.0, 0.0), Vec3::new(1e7, 1e-10, 0.0), Vec3::new(1e7, 1e-10, 1e-10)]];
+        assert!(matches!(
+            rounded(&large, &[(1, 1e-12)]).unwrap()[0].outcome,
+            RoundedOutcome::UnresolvedCorner { reason: Unresolved::Coincident, .. }
+        ));
+    }
+
+    /// The centreline of a fitted right angle: the straight to where the arc leaves the
+    /// incoming span, the arc itself — its middle point at the arc's halfway, 8.5355,
+    /// 1.4645 for an R5 quarter circle about (5, 5) — and the straight on to the end. The
+    /// polyline's length is the rounded route's, 10 + 5π/2, within the chords' error.
+    #[test]
+    fn the_centreline_draws_the_arc_where_the_route_fits() {
+        use solidcraft_math::Vec3Geom;
+        let pose = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)];
+        let line = centreline(&pose, &[(1, 5.0)], 16).unwrap();
+        assert_eq!(line.first(), Some(&Vec3::ZERO));
+        assert_eq!(line.last(), Some(&Vec3::new(10.0, 10.0, 0.0)));
+        assert!((line[1].x - 5.0).abs() < 1e-9 && line[1].y.abs() < 1e-9, "{line:?}");
+        let middle = line[1 + 8];
+        assert!((middle.x - (5.0 + 5.0 / std::f64::consts::SQRT_2)).abs() < 1e-9, "{line:?}");
+        assert!((middle.y - (5.0 - 5.0 / std::f64::consts::SQRT_2)).abs() < 1e-9, "{line:?}");
+        // 16 chords of the quarter arc fall about 0.003 mm short of it.
+        let length: f64 = line.windows(2).map(|w| w[1].dist(w[0])).sum();
+        assert!((length - (10.0 + 5.0 * PI / 2.0)).abs() < 0.01, "{length}");
+    }
+
+    /// Where the arcs do not fit, or the pose cannot be read, there is no centreline: the
+    /// caller draws the anchors' own polyline.
+    #[test]
+    fn the_centreline_is_none_where_the_route_does_not_fit() {
+        let short = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 7.0, 0.0), Vec3::new(10.0, 7.0, 10.0)];
+        assert!(centreline(&short, &[(1, 4.0), (2, 4.0)], 16).is_none());
+        let fits = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 9.0, 0.0), Vec3::new(10.0, 9.0, 10.0)];
+        assert!(centreline(&fits, &[(1, 4.0), (2, 4.0)], 16).is_some());
+        let fold = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO];
+        assert!(centreline(&fold, &[(1, 5.0)], 16).is_none());
+        // A turn of no angle passes the anchor straight through.
+        let straight = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)];
+        let line = centreline(&straight, &[(1, 5.0)], 16).unwrap();
+        assert_eq!(line, straight.to_vec());
+    }
+
+    #[test]
+    fn the_centreline_refuses_unvalidated_inputs() {
+        let pose = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0)];
+        assert!(centreline(&[], &[], 16).is_none());
+        for corner in [0, 2, usize::MAX] {
+            assert!(centreline(&pose, &[(corner, 0.5)], 16).is_none());
+        }
+        assert!(centreline(&pose, &[(1, 0.5), (1, 0.25)], 16).is_none());
+        assert!(centreline(&pose, &[(1, f64::NAN)], 16).is_none());
+        assert!(centreline(&pose, &[(1, 0.5)], usize::MAX).is_none());
+    }
+
+    /// The shapes the caller must have refused: no poses, one anchor, a pose of another
+    /// length, a corner that is not an interior anchor, a repeated corner, or a radius that
+    /// is not finite and above 0.
+    #[test]
+    fn shapes_the_caller_refuses_come_back_empty() {
+        assert!(rounded(&[], &[(1, 1.0)]).is_none());
+        assert!(rounded(&[vec![Vec3::ZERO]], &[]).is_none());
+        let uneven = vec![vec![Vec3::ZERO, Vec3::X], vec![Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0)]];
+        assert!(rounded(&uneven, &[]).is_none());
+        let two = vec![vec![Vec3::ZERO, Vec3::X]; 2];
+        assert!(rounded(&two, &[(0, 1.0)]).is_none());
+        assert!(rounded(&two, &[(1, 1.0)]).is_none());
+        let three = vec![vec![Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0)]; 2];
+        assert!(rounded(&three, &[(usize::MAX, 1.0)]).is_none());
+        assert!(rounded(&three, &[(1, 1.0), (1, 2.0)]).is_none());
+        assert!(rounded(&three, &[(1, 0.0)]).is_none());
+        assert!(rounded(&three, &[(1, f64::NAN)]).is_none());
+    }
+}

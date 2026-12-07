@@ -17,6 +17,7 @@ use crate::{DocError, Result, expr};
 /// Units per millimetre and the unit's name, for a length unit of [`UNITS`]. Other names use
 /// millimetres.
 pub fn unit_scale(units: &str) -> (f64, &'static str) {
+    let units = expr::canonical_unit(units);
     match UNITS.iter().find(|(name, kind, _)| *name == units && *kind == Kind::Length) {
         Some(&(name, _, mm)) => (1.0 / mm, name),
         None => (1.0, "mm"),
@@ -157,6 +158,22 @@ pub fn format_number(x: f64, decimals: u8, f: &NumberFormat) -> Result<Shown> {
     format_display(x, 1.0, decimals, f, None)
 }
 
+/// A mass in grams in `unit` (a mass unit of the expressions: `g`, `kg` or `lb`), without the unit's name. The
+/// decimals are a minimum: a mass under one unit gets the places that show two significant digits, up to 8, so
+/// 1.29 g in kilograms at 2 decimals reads "0.0013". It rounds as [`format_value`] does (a decimal half to even) and,
+/// like it, refuses a unit that isn't a mass unit; more than 8 decimals show as 8.
+pub fn mass_number(grams: f64, unit: &str, decimals: u8) -> Result<String> {
+    let value = expr::unit_info(unit).map_or(grams, |(_, scale)| grams / scale);
+    let readable = if value != 0.0 && value.abs() < 1.0 { 1.0 - value.abs().log10().floor() } else { 0.0 };
+    let places = decimals.min(8).max((readable as u8).min(8));
+    Ok(format_value(grams, expr::Kind::Mass, unit, places, &NumberFormat::default())?.text)
+}
+
+/// A mass in grams with its unit's name ([`mass_number`]): 9420 g in kilograms reads "9.42 kg".
+pub fn format_mass(grams: f64, unit: &str, decimals: u8) -> Result<String> {
+    Ok(format!("{} {}", mass_number(grams, unit, decimals)?, unit.trim()))
+}
+
 /// Select a dimension's separate unit mark using the drawing's resolved length unit.
 /// Alternate length values always identify their unit, even if it is the primary unit.
 /// Angular measurements use radians internally; drawing angle display units must be degrees.
@@ -174,8 +191,8 @@ pub fn dimension_unit_mark(kind: expr::Kind, unit: &str, drawing_unit: &str, alt
             if !alternate && unit_scale == drawing_scale {
                 return Ok(None);
             }
-            // Use the SI symbol for micrometres even when the ASCII input alias was used.
-            let name = if matches!(unit.trim(), "um" | "µm") {
+            // Use the SI symbol for micrometres even when the ASCII or Greek input alias was used.
+            let name = if matches!(expr::canonical_unit(unit.trim()), "um" | "µm") {
                 Some("µm")
             } else {
                 expr::UNITS.iter().find(|(_, k, scale)| *k == kind && *scale == unit_scale).map(|(name, _, _)| *name)
@@ -849,6 +866,18 @@ mod tests {
     }
 
     #[test]
+    fn greek_mu_micrometres_match_micro_sign_and_um() {
+        assert_eq!(unit_scale("\u{3bc}m"), (1000.0, "\u{b5}m"));
+        assert_eq!(unit_scale("\u{3bc}m"), unit_scale("\u{b5}m"));
+        assert_eq!(length_precision(25_400.0, "\u{3bc}m", 2), 2);
+        for units in ["\u{3bc}m", "\u{b5}m", "um"] {
+            assert_eq!(length_number(25.4, units, 2), "25400.00", "{units}");
+        }
+        assert_eq!(format_length(25.4, "\u{3bc}m", 2), "25400.00 \u{b5}m");
+        assert_eq!(format_length(25.4, "\u{3bc}m", 2), format_length(25.4, "\u{b5}m", 2));
+    }
+
+    #[test]
     fn non_finite_text_is_preserved_without_claiming_validation() {
         assert_eq!(length_number(f64::NAN, "mm", 2), "NaN");
         assert_eq!(format_length(f64::INFINITY, "in", u8::MAX), "inf in");
@@ -859,7 +888,7 @@ mod tests {
 #[cfg(test)]
 mod number_tests {
     use super::*;
-    use expr::Kind::{Angle, Length, Unitless};
+    use expr::Kind::{Angle, Length, Mass, Unitless};
 
     fn pair(x: f64, dp: u8, even: &str, away: &str) {
         for (ties, expected) in [(Ties::HalfEven, even), (Ties::HalfAwayFromZero, away)] {
@@ -1077,6 +1106,50 @@ mod number_tests {
     }
 
     #[test]
+    fn dimension_marks_and_alternate_units_accept_greek_mu() {
+        let number = NumberFormat::default();
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "mm", false).unwrap(), Some("\u{b5}m"));
+        assert_eq!(dimension_unit_mark(Length, " \u{3bc}m ", "mm", false).unwrap(), Some("\u{b5}m"));
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "um", false).unwrap(), None);
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "\u{b5}m", false).unwrap(), None);
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "\u{3bc}m", false).unwrap(), None);
+        assert_eq!(dimension_unit_mark(Length, "mm", "\u{3bc}m", false).unwrap(), Some("mm"));
+        assert_eq!(dimension_unit_mark(Length, "\u{3bc}m", "\u{3bc}m", true).unwrap(), Some("\u{b5}m"));
+
+        let shown = format_value(25.4, Length, "\u{3bc}m", 2, &number).unwrap();
+        assert_eq!((shown.text.as_str(), shown.value), ("25400.00", 25_400.0));
+
+        let to_greek_mu = DimensionPresentation {
+            alternate: Some(AlternateUnit { unit: "\u{3bc}m".into(), decimals: 2, place: AlternatePlacement::Brackets }),
+            ..DimensionPresentation::default()
+        };
+        let alternate = format_alternate_length(25.4, "mm", &to_greek_mu, &number).unwrap().unwrap();
+        assert_eq!((alternate.number.text.as_str(), alternate.number.value, alternate.unit), ("25400.00", 25_400.0, "\u{b5}m"));
+
+        let mut style = DimensionStyle { unit: "mm".into(), number, decimals: 2, tolerance_decimals: 2, repeat: crate::tolerance::Repeat::Times };
+        let value = DimensionValue {
+            nominal: 25.4,
+            kind: Length,
+            tolerance: Tolerance::None,
+            presentation: TolerancePresentation::Deviations,
+            role: crate::tolerance::Role::Normal,
+            indicator: None,
+            count: 1,
+            not_to_scale: false,
+        };
+        let presented = format_presented_dimension(&value, &style, &to_greek_mu, "mm").unwrap();
+        assert_eq!(presented.plain(), "25.40 [25400.00 \u{b5}m]");
+
+        style.unit = "\u{3bc}m".into();
+        let to_mm = DimensionPresentation {
+            alternate: Some(AlternateUnit { unit: "mm".into(), decimals: 2, place: AlternatePlacement::Brackets }),
+            ..DimensionPresentation::default()
+        };
+        let presented = format_presented_dimension(&value, &style, &to_mm, "\u{3bc}m").unwrap();
+        assert_eq!(presented.plain(), "25400.00 [25.40 mm]");
+    }
+
+    #[test]
     fn number_units_and_aliases() {
         let f = NumberFormat::default();
         for (x, kind, unit, dp, expected) in [
@@ -1108,6 +1181,44 @@ mod number_tests {
         for (kind, unit) in [(Length, "deg"), (Angle, "mm"), (Length, ""), (Length, "parsec"), (Unitless, "mm"), (Length, "IN")] {
             assert!(matches!(format_value(1.0, kind, unit, 2, &f), Err(DocError::Invalid(_))), "{kind:?} {unit:?}");
         }
+    }
+
+    #[test]
+    fn mass_decimals_are_a_minimum_and_round_like_every_number() {
+        for (grams, unit, dp, expected) in [
+            (9420.0, "kg", 2, "9.42 kg"),
+            (9420.0, "g", 2, "9420.00 g"),
+            (453.592_37, "lb", 2, "1.00 lb"),
+            (9420.0, " kg ", 2, "9.42 kg"),
+            // Under one unit: the places for two significant digits, the decimals still a minimum.
+            (1.29, "kg", 2, "0.0013 kg"),
+            (1.29, "kg", 5, "0.00129 kg"),
+            (500.0, "kg", 0, "0.50 kg"),
+            (0.1, "g", 1, "0.10 g"),
+            (99.95, "kg", 2, "0.100 kg"),
+            (1e-9, "kg", 2, "0.00000000 kg"),
+            // One unit and over: the decimals as asked, a decimal half to even.
+            (1000.0, "kg", 0, "1 kg"),
+            (1500.0, "kg", 0, "2 kg"),
+            (2500.0, "kg", 0, "2 kg"),
+            (392.5, "kg", 3, "0.392 kg"),
+            (0.0, "kg", 2, "0.00 kg"),
+            (-0.0, "kg", 2, "0.00 kg"),
+            (-1.29, "kg", 2, "−0.0013 kg"),
+            // More than 8 decimals are 8, as a length's are.
+            (1000.0, "kg", 9, "1.00000000 kg"),
+            (1000.0, "kg", u8::MAX, "1.00000000 kg"),
+        ] {
+            assert_eq!(format_mass(grams, unit, dp).unwrap(), expected, "{grams} g in {unit:?}, {dp} places");
+            assert_eq!(mass_number(grams, unit, dp).unwrap(), expected.rsplit_once(' ').unwrap().0);
+        }
+        for (grams, unit, dp) in [(1.0, "mm", 2), (1.0, "", 2), (1.0, "KG", 2), (1.0, "oz", 2)] {
+            assert!(matches!(format_mass(grams, unit, dp), Err(DocError::Invalid(_))), "{unit:?}, {dp} places");
+        }
+        for grams in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e16] {
+            assert!(matches!(format_mass(grams, "kg", 2), Err(DocError::Invalid(_))), "{grams}");
+        }
+        assert_eq!(expr::unit_info("kg"), Some((Mass, 1000.0)), "the unit table the mass format reads");
     }
 
     #[test]

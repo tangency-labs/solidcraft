@@ -1,0 +1,294 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 27.5,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                45.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                45.0,
+                25.0,
+                0.0
+              ],
+              "start": [
+                45.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                25.0,
+                0.0
+              ],
+              "start": [
+                45.0,
+                25.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                2.8125,
+                12.5,
+                0.0
+              ],
+              "end": 4.491074538036898,
+              "radius": 12.8125,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 1.7921107691426879
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b4"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b5"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 2
+            }
+          ],
+          "points": [
+            [
+              30.0,
+              -1.4802973661668753e-16,
+              13.75
+            ]
+          ],
+          "tolerance": 0.06638059023675877
+        },
+        "thickness": -1.5
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b6"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b6"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b7"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 2
+            }
+          ],
+          "points": [
+            [
+              30.0,
+              -1.4802973661668753e-16,
+              13.75
+            ]
+          ],
+          "tolerance": 0.06638059023675877
+        },
+        "thickness": -0.75
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b8"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b8"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b9"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b12"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 2
+            }
+          ],
+          "points": [
+            [
+              30.0,
+              -1.4802973661668753e-16,
+              13.75
+            ]
+          ],
+          "tolerance": 0.06638059023675877
+        },
+        "thickness": -0.375
+      }
+    }
+  ],
+  "case": "24852-shell-round-ended-plate-open-past-its-arc",
+  "expected": {
+    "area_mm2": 10455.215883198,
+    "body_count": 1,
+    "method": "t = 1.5, c = 2.8125, r = 12.8125, R = r - t = 11.3125, h = 27.5; F(a, y) = (y sqrt(a^2 - y^2) + a^2 asin(y / a)) / 2. Section D = 45 x 25 + r^2 acos(c / r) - c sqrt(r^2 - c^2) = 1311.374907007. Cavity: z 1.5 to 26 (24.5), y 0 (open) to 23.5, x up to 43.5, every point at least t from the arc. Its left boundary is the circle r 1.5 about the edge (0, 0) up to yk = 12.5 t / r = 1.463414634 (where that circle touches the inset), then the inset x = c - sqrt(R^2 - (y - 12.5)^2) up to y = 23.5, where it meets the top wall's inset at x = 0.171921228 inside the arc's span (a mitre there). A = 43.5 yk - F(t, yk) + (23.5 - yk)(43.5 - c) + F(R, 11) - F(R, yk - 12.5) = 1158.522429258. V = 27.5 D - 24.5 A = 7679.010425877. Area, with thE = atan2(12.5, c): outer 45 x 27.5 less the opening 42 x 24.5, the sides 25 x 27.5 and 45 x 27.5, the arc r (2 thE) 27.5, the ends 2 D; inner the walls 23.5 x 24.5 and (43.5 - 0.171921228) x 24.5, the inset R (pi + thE - atan2(11, 0.171921228 - c)) 24.5, the round about the edge t thE 24.5, the floor and roof 2 A: 10455.215883198. The same derivation at t = 0.2, where the inset still reaches y = 0 and the mitre holds there, gives the kernel's 1091.459074921 mm3 and 10971.129654692 mm2 today",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#24852"
+    ],
+    "tolerance": {
+      "rel": 1e-08
+    },
+    "valid_after_reimport": true,
+    "volume_mm3": 7679.01042587707,
+    "what": "a 45 x 25 plate closed on one side by an arc (centre (2.8125, 12.5), r 12.8125) through (-10, 12.5), 27.5 tall, shelled 1.5 mm inward with the face y = 0 open: the arc's inset (r 11.3125) no longer reaches y = 0 (its lowest point is y = 1.1875), so no mitre exists at the edge where the arc meets the open face, and the wall rounds about that edge with radius 1.5"
+  },
+  "expressible": true,
+  "gallery_note": "The inward offset no longer reaches the planar opening. A cylinder of radius equal to the wall thickness about the original edge joins it to the opening; its end circles trim the inset floor and roof. The result is checked against the independent plate-minus-cavity volume, including after reimport.",
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true
+  },
+  "records": "24852-shell-round-ended-plate-open-past-its-arc.bodies.json.gz",
+  "result": [
+    {
+      "made": "b10"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#24852"
+  ],
+  "traced_ops": [
+    "extrude",
+    "copy",
+    "tagged",
+    "shell",
+    "copy",
+    "tagged",
+    "shell",
+    "copy",
+    "tagged",
+    "shell"
+  ],
+  "ungraded": [],
+  "what": "a 45 x 25 plate closed on one side by an arc (centre (2.8125, 12.5), r 12.8125) through (-10, 12.5), 27.5 tall, shelled 1.5 mm inward with the face y = 0 open: the arc's inset (r 11.3125) no longer reaches y = 0 (its lowest point is y = 1.1875), so no mitre exists at the edge where the arc meets the open face, and the wall rounds about that edge with radius 1.5",
+  "why_not": []
+}

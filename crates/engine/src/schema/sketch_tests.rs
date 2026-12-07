@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     AxisAlignParams, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, ConstraintResult, EqualParams, EqualResult, FixParams,
@@ -70,7 +71,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MidpointParams>(), &["a", "b", "if_redundant", "line", "point", "sketch"]);
     assert_keys(input_schema_for::<ParallelParams>(), &["a", "b", "if_redundant", "sketch"]);
     assert_keys(input_schema_for::<PerpendicularParams>(), &["a", "b", "if_redundant", "sketch"]);
-    assert_keys(input_schema_for::<SymmetryParams>(), &["a", "b", "line", "point", "sketch"]);
+    assert_keys(input_schema_for::<SymmetryParams>(), &["a", "b", "line", "mode", "point", "sketch"]);
     assert_keys(input_schema_for::<TangentParams>(), &["a", "b", "if_redundant", "sketch"]);
 }
 
@@ -133,7 +134,7 @@ fn strict_keeps_todays_errors() {
         ("sketch.constraint.equal", on(json!({"curves": ["a", 5]}))),
         ("sketch.constraint.equal", on(json!({"curves": vec!["a"; 201]}))),
         ("sketch.constraint.concentric", on(json!({"a": 5, "b": "x"}))),
-        ("sketch.constraint.concentric", on(json!({"a": "x", "b": 5}))),
+        ("sketch.constraint.concentric", on(json!({"a": "l1", "b": 5}))),
         ("sketch.constraint.coincident", on(json!({"a": 5, "b": "x"}))),
         ("sketch.constraint.coincident", on(json!({"a": "x", "b": 5}))),
         ("sketch.constraint.coincident", on(json!({"a": "x"}))),
@@ -231,14 +232,17 @@ fn the_types_read_each_key_as_the_handlers_do() {
 
     // Equal: with `curves`, `a`, `b` and `if_redundant` are not read.
     let p: EqualParams = parse(json!({"curves": ["c1", "c2"], "a": 5, "b": null, "if_redundant": 5})).unwrap();
-    assert_eq!((p.curves.map(|c| c.0), p.a, p.b, p.if_redundant), (Some(vec!["c1".into(), "c2".into()]), None, None, None));
+    assert_eq!((p.curves.map(|c| c.0), p.a, p.b, p.if_redundant), (Some(vec![Operand::Id("c1".into()), Operand::Id("c2".into())]), None, None, None));
+    assert!(parse::<EqualParams>(json!({"curves": ["l1", "l2", {"edge": [0, 0, 0], "body": "Body1"}]})).is_ok());
+    assert!(parse::<HorizontalVerticalParams>(json!({"points": ["p1", {"vertex": [0, 0, 0], "body": "Body1"}]})).is_ok());
+    assert!(parse::<ParallelParams>(json!({"a": "l1", "b": {"sketch": 1, "curve": "l1"}})).is_ok());
     assert_eq!(
         whole_message(parse::<EqualParams>(json!({"curves": ["c1"]})).map(|_| ()).unwrap_err()),
-        "`curves` must list 2 to 200 lines or circles/arcs"
+        "`curves` must list 2 to 200 lines, circles/arcs or ellipses"
     );
     assert_eq!(
         whole_message(parse::<EqualParams>(json!({"curves": null, "a": "l1", "b": "l2"})).map(|_| ()).unwrap_err()),
-        "`curves` must list 2 to 200 lines or circles/arcs"
+        "`curves` must list 2 to 200 lines, circles/arcs or ellipses"
     );
     assert_eq!(
         whole_message(parse::<EqualParams>(json!({"curves": ["c1", 7]})).map(|_| ()).unwrap_err()),

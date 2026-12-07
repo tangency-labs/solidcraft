@@ -7,8 +7,13 @@ publish = false
 
 [dependencies]
 flate2 = "1.1"
+# `cargo xtask symbols`: read the symbols of a Mach-O, ELF or PE executable.
+object = "0.40"
+# `document-icons`: draw the file-type icons' SVG masters and write their PNG exports.
+png = { workspace = true }
 proc-macro2 = { workspace = true, features = ["span-locations"] }
 quick-xml = { workspace = true }
+resvg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

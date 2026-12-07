@@ -32,7 +32,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::check::whole;
-use super::render_jobs::JobState;
+use super::render_jobs::{Job, JobState};
 
 /// The keys only the GPU form takes. The runtime form refuses them.
 pub(crate) const GPU_ONLY: &[&str] = &[
@@ -356,6 +356,9 @@ impl JsonSchema for RenderRequest {
 pub struct RenderStarted {
     #[serde(flatten)]
     pub state: JobState,
+    /// Jobs cancelled by this start's replacement request. Omitted if none were replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<Job>,
     /// For a runtime request: the setup's controls the raster image executor leaves out
     /// (`exposure_ev`, `environment_rotation`, `environment_intensity`, those not at their neutral
     /// value), as in Check Render Request. Left out for a GPU request.
@@ -377,6 +380,9 @@ pub enum RenderChecked {
 pub struct RuntimeChecked {
     #[serde(flatten)]
     pub checked: Checked,
+    /// Advisory messages about the captured scene, lighting and estimated CPU work.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// The setup's controls the raster image executor leaves out: `exposure_ev`,
     /// `environment_rotation` and `environment_intensity`, those not at their neutral value. Empty
     /// for CPU ray tracing, which refuses them.

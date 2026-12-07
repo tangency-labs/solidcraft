@@ -10,8 +10,8 @@
 
 use std::f64::consts::{PI, TAU};
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_doc::{FeatureKind, SketchId};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::affine;
@@ -72,6 +72,7 @@ struct Piece {
 
 /// Merge the lines `ids` into the first: its id and the ids of the lines that went.
 fn merge(sk: &mut Sketch, ids: &[String], cmd: &str) -> Result<(String, Vec<String>)> {
+    super::sketch_group::refuse_members(sk, ids, cmd)?;
     let mut run: Vec<usize> = Vec::new();
     for id in ids {
         let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;

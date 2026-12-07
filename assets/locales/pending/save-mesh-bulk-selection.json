@@ -1,0 +1,30 @@
+{
+  "ar": {
+    "ui.save_mesh.select_all_bodies": "تحديد جميع الأجسام",
+    "ui.save_mesh.select_visible_bodies": "تحديد الأجسام الظاهرة"
+  },
+  "de": {
+    "ui.save_mesh.select_all_bodies": "Alle Körper auswählen",
+    "ui.save_mesh.select_visible_bodies": "Sichtbare Körper auswählen"
+  },
+  "en": {
+    "ui.save_mesh.select_all_bodies": "Select all bodies",
+    "ui.save_mesh.select_visible_bodies": "Select visible bodies"
+  },
+  "he": {
+    "ui.save_mesh.select_all_bodies": "בחירת כל הגופים",
+    "ui.save_mesh.select_visible_bodies": "בחירת גופים גלויים"
+  },
+  "ja": {
+    "ui.save_mesh.select_all_bodies": "すべてのボディを選択",
+    "ui.save_mesh.select_visible_bodies": "表示中のボディを選択"
+  },
+  "vi": {
+    "ui.save_mesh.select_all_bodies": "Chọn mọi khối",
+    "ui.save_mesh.select_visible_bodies": "Chọn các khối đang hiển thị"
+  },
+  "zh": {
+    "ui.save_mesh.select_all_bodies": "选择所有实体",
+    "ui.save_mesh.select_visible_bodies": "选择可见实体"
+  }
+}

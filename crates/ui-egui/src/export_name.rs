@@ -3,9 +3,12 @@
 //! `{component}` for the explicitly exported component's name (else the usual export name),
 //! `{source}` for the name of the file it was imported from, and `{project}`, `{part_number}`, `{revision}` and the other Design Properties for their values.
 //! An empty template uses the export's default name; `{body}` chooses the body explicitly.
+//! The Send to Slicer file name preference names the file a slicer is sent the same way ([`sent`]).
+
+use std::collections::BTreeSet;
 
 use solidcraft_engine::doc::metadata::{Owner, keys};
-use solidcraft_engine::doc::{FeatureKind, Metadata};
+use solidcraft_engine::doc::{BrowserGroup, FeatureKind, MAX_GROUP_NESTING, Metadata};
 
 /// Placeholder name for the design's name.
 const DESIGN: &str = "design";
@@ -76,7 +79,13 @@ pub(crate) fn stem(template: &str, names: &Names, legacy: &str) -> String {
     if safe.chars().all(|c| c == '_') {
         legacy.to_string()
     } else if is_windows_device(safe) {
-        format!("_{safe}")
+        // The `_` in front counts too: the name stays within the byte limit, cut between characters.
+        let mut cut = safe.len().min(MAX_BYTES - 1);
+        while !safe.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let kept = safe.get(..cut).unwrap_or_default().trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+        format!("_{kept}")
     } else {
         safe.to_string()
     }
@@ -89,15 +98,48 @@ fn is_windows_device(name: &str) -> bool {
     WINDOWS_DEVICES.iter().any(|device| device.eq_ignore_ascii_case(base))
 }
 
-/// The default for an export of `bodies`: use the design name when the selection holds
+/// The default for an export of `bodies`: when they are exactly the bodies of one browser
+/// group, its name (#26224). Otherwise use the design name when the selection holds
 /// the entire design (including a single-body part). A subset of a multi-body design keeps
 /// the first exported body's name. The `{body}` template restores that earlier choice.
 pub(crate) fn default_for_bodies(app: &crate::SolveApp, bodies: &[String]) -> String {
+    if let Some(name) = group_of(&app.session.doc.browser_groups, bodies) {
+        return stem(
+            "{body}",
+            &Names { design: "", body: Some(name), component: None, source: None, metadata: &app.session.doc.metadata },
+            "Untitled",
+        );
+    }
     let all = crate::open_meshing::session_world(&app.session);
     if !bodies.is_empty() && all.bodies.len() == bodies.len() && all.bodies.iter().all(|body| bodies.contains(&body.name)) {
         return safe_design_name(app);
     }
     bodies.first().cloned().unwrap_or_else(|| safe_design_name(app))
+}
+
+/// The name of the body group that holds exactly `bodies`, counting the groups inside it; the
+/// outermost one when a group holds nothing but another.
+fn group_of<'a>(groups: &'a [BrowserGroup], bodies: &[String]) -> Option<&'a str> {
+    let wanted: BTreeSet<&str> = bodies.iter().map(String::as_str).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let depth = |group: &BrowserGroup| {
+        let parent = |g: &BrowserGroup| g.parent.and_then(|id| groups.iter().find(|p| p.id == id));
+        std::iter::successors(parent(group), |g| parent(g)).take(MAX_GROUP_NESTING).count()
+    };
+    let held = |group: &'a BrowserGroup| {
+        let mut keys = BTreeSet::new();
+        let mut open = vec![(group, 0)];
+        while let Some((g, level)) = open.pop() {
+            keys.extend(g.item_keys());
+            if level < MAX_GROUP_NESTING {
+                open.extend(groups.iter().filter(|c| c.parent == Some(g.id)).map(|c| (c, level + 1)));
+            }
+        }
+        keys
+    };
+    groups.iter().filter(|g| g.folder == "bodies" && held(g) == wanted).min_by_key(|g| depth(g)).map(|g| g.name.as_str())
 }
 
 /// Sanitize the design name before using it as a filename fallback. Explicit templates
@@ -153,6 +195,19 @@ fn file_stem(file: &str) -> &str {
     }
 }
 
+/// The name, without extension, of the file Send to Slicer writes for a send whose first body is
+/// `body`, from the Send to Slicer file name preference. `None` when the preference is empty or
+/// leaves nothing usable as a file name: the file then keeps the name `file.send_to_slicer` gives
+/// it (the design's name followed by a code).
+pub(crate) fn sent(app: &crate::SolveApp, body: Option<&str>) -> Option<String> {
+    let template = &app.preferences.slicer_file_name;
+    // As for exports: only a template that asks for it evaluates the model to find the body's import.
+    let source = if template.contains("{source}") { imported_file(&app.session, body) } else { None };
+    let names = Names { design: &app.session.doc.name, body, component: None, source: source.as_deref(), metadata: &app.session.doc.metadata };
+    let name = stem(template, &names, "");
+    (!name.is_empty()).then_some(name)
+}
+
 /// `template` with each `{placeholder}` replaced, in one pass: a value that holds braces itself
 /// (a body named `{revision}`) is kept as it is. Other text in braces is kept as typed.
 fn fill(template: &str, names: &Names) -> String {
@@ -189,7 +244,7 @@ pub(crate) fn placeholder_list() -> String {
     ];
     own.into_iter()
         .chain(keys(Owner::Design).map(|k| (k.name, k.label)))
-        .map(|(name, label)| format!("{{{name}}}  {}", solidcraft_ui_text::tr(label)))
+        .map(|(name, label)| format!("{{{name}}}  {}", solidcraft_ui_text::tr_by_id(label)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -224,6 +279,25 @@ mod tests {
         assert_eq!(default_for_bodies(&h.app, &[]), "Bracket_Rev_2_");
         h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4, "body_name": "Base"})).unwrap();
         assert_eq!(default_for_bodies(&h.app, &["Base".into()]), "Bracket_Rev_2_");
+    }
+
+    #[test]
+    fn exactly_a_body_group_is_offered_under_the_groups_name() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x, operation) in [("Base", 0, "new_body"), ("Lid", 10, "new_body"), ("Pin", 20, "new_body")] {
+            let params = json!({"length": 2, "width": 3, "height": 4, "corner": [x, 0, 0], "operation": operation, "body_name": name});
+            h.app.run("solid.box", params).unwrap();
+        }
+        h.app.session.doc_mut().name = "Bracket".into();
+        let bodies = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let group = h.app.run("browser.group", json!({"folder": "bodies", "items": ["Base", "Lid"], "name": "box/lid"})).unwrap();
+        assert!(group["group"].is_u64());
+        let offered = |h: &crate::scenario::Harness, names: &[&str]| default_for_bodies(&h.app, &bodies(names));
+        assert_eq!(offered(&h, &["Lid", "Base"]), "box_lid", "the group, safe as a file name");
+        assert_eq!(offered(&h, &["Base"]), "Base", "part of the group");
+        assert_eq!(offered(&h, &["Base", "Lid", "Pin"]), "Bracket", "more than the group");
+        h.app.run("browser.group", json!({"folder": "bodies", "items": ["Pin"], "name": "container"})).unwrap();
+        assert_eq!(offered(&h, &["Pin"]), "container");
     }
 
     #[test]
@@ -347,6 +421,10 @@ mod tests {
             assert_eq!(name("{design}", fine, None, "x"), fine, "only the exact device names");
         }
         assert_eq!(name("", "CON", None, "CON"), "CON", "an empty template keeps the old name as it was");
+        // The `_` in front does not take a long name over the byte limit: 240 bytes before it.
+        let long = name(&format!("CON.{}", "🔧".repeat(59)), "Bracket", None, "x");
+        assert_eq!(long, format!("_CON.{}", "🔧".repeat(58)), "{} bytes", long.len());
+        assert!(long.len() <= MAX_BYTES);
     }
 
     #[test]

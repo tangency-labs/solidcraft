@@ -33,8 +33,7 @@
 //! partly filled outputs with an error.
 //!
 //! **Ordering.** `GetMappedBrepObjects` and `GetSubset` list objects in pointer-hash
-//! order upstream; both sides sort those lists by handle (plan hazard `ptr-hash`, see
-//! `plan/findings.md`).
+//! order upstream; both sides sort those lists by handle (plan hazard `ptr-hash`).
 //!
 //! **Deferred.** Everything that reaches `SmBrep::GetEdges` / `GetVertices`
 //! (`topology.brep_p1`: the common edge/vertex lists, the shell-vertex and wire/lamina

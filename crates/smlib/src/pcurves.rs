@@ -173,7 +173,7 @@ pub(crate) fn on_our_interval(
     if a == c && b == d {
         return Ok(pc);
     }
-    let curve = solidcraft_geom::brep::eval::CurveEval::new(ours.nurbs.unwrap_or(ours.curve)).map_err(|e| e.to_string())?;
+    let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(ours.nurbs.unwrap_or(ours.curve)).map_err(|e| e.to_string())?;
     let at = |t: f64| curve.point(t).ok_or_else(|| format!("the edge's curve has no point at {t}"));
     let moved = [at(a)?.dist(at(c)?), at(b)?.dist(at(d)?)];
     let within = moved.iter().zip(reach).all(|(m, r)| *m <= tolerance.max(r));

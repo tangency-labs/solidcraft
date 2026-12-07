@@ -1,4 +1,4 @@
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::Drawing;
 
 use super::*;
@@ -162,10 +162,15 @@ fn hostile_revision_calls_are_refused() {
     ] {
         refused(&mut s, cmd, p);
     }
-    // A record holds at most 1000 rows.
+    // A record holds at most 1000 rows. The other 999 go straight into the record: adding them one
+    // command at a time answered each with every row so far, 500,000 rows in all (#25666).
+    let mut d = (**s.drawing("test").unwrap()).clone();
     for _ in 1..solidcraft_geom::revision::MAX_ROWS {
-        add(&mut s, json!({}));
+        let id = d.allocate_id(&mut s.ids).unwrap();
+        Arc::make_mut(&mut d.revisions).add(None, id).unwrap();
     }
+    s.doc_mut().put_drawing(Arc::new(d));
+    assert_eq!(listed(&mut s)["rows"].as_array().unwrap().len(), solidcraft_geom::revision::MAX_ROWS);
     assert!(refused(&mut s, ADD, json!({})).contains("at most 1000 rows"));
 }
 

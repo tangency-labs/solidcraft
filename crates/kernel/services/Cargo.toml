@@ -1,0 +1,18 @@
+[package]
+name = "solidcraft-kernel-services"
+description = "Record and spline services shared by the kernel adapter and its geometry foundation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcore-ops = { workspace = true }
+solidcore-record = { workspace = true }
+solidcore-tess = { workspace = true }
+cad-values = { workspace = true }
+solidcraft-math = { workspace = true }
+thiserror = { workspace = true }

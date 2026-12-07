@@ -1,0 +1,1828 @@
+//! Curve classification against 3D edges and trimmed face boundaries.
+//!
+//! Upstream: `source/SMLib/src/SmCurveClass.cpp`, `source/SMLib/inc/SmCurveClass.h`.
+//!
+//! | Rust | Upstream |
+//! |------|----------|
+//! | [`CurveClassification::intersect_edges`] | `SmCurveClassification::IntersectEdges` |
+//! | [`CurveClassification::intersect_edges_mut`] | `SmCurveClassification::IntersectEdges` over a mutable adapter |
+//! | [`CurveClassification::intersect_ts_bound`] | `SmCurveClassification::IntersectTSBound` |
+//!
+//! Deviations: topology is supplied as borrowed views resolved from arena ids, and
+//! the caller supplies the face's trim cache (in its own handle space, mapped to the
+//! caller's by [`BoundaryFace::cache_handle`]). The cached branch claims and locks a
+//! context mark as upstream's `SmNewMarkAndLock` does ([`crate::geom::context::Context::claim_mark`]);
+//! the vertex uses and edge uses it marks are a local ordered list of visited
+//! handles. No input-driven recursion is added. Temporary surface-owner
+//! clearing is represented by a private copy for a lifted 2D source. Concrete
+//! curve-on-surface dispatch is preserved; [`CurveClassification::intersect_edges`]
+//! inserts through a read-only adapter (its mutable edits defer) and
+//! [`CurveClassification::intersect_edges_mut`] through a mutable one. Each target
+//! edge's curve cache is built at that edge's live zone tolerance, as upstream's
+//! `SmTol::GetApproxTol3d(&m_crCurve)` reads it from the curve's owning edge; the
+//! classification curve's cache has no owner in reach through the caller's geometry and
+//! still builds on the system tolerance. An edge's circle and the source circle that
+//! overlap past touching by less than [`contact_tol_3d`] touch at one point (WR-787,
+//! #15429), and so do a line and a circle, either one the edge's (#14599). Ignored native
+//! evaluation and drop statuses preserve initialized outputs; unported errors propagate. The
+//! native checked-drop guess aliases its output and is reset to zero before solving;
+//! the Rust call explicitly uses that zero guess. A 3D trim-boundary source returns
+//! `InvalidInput` instead of upstream's debug-only assertion.
+
+use super::p1::{cull_or_refine_cci_in_3d, in_reach_region, src_zone_tol_3d_of, SourceReach};
+use super::p5::{insert_solutions, insert_solutions_mut, ClassGeometryMut};
+use super::CurveClassification;
+use crate::curve::contact::NativeSupport;
+use crate::curve::crv_on_surf::CrvOnSurf;
+use crate::curve::curve::p5::make_curve_cache;
+use crate::curve::curve::p6::DroppedPoint;
+use crate::curve::curve::p8::CurveIntersectOptions;
+use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve_cache::CurveCache;
+use crate::error::{ignored, Result, SolidError};
+use crate::geom::context::ALL_MARKS;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::SolverOperation;
+use crate::geom::solution_array::{
+    ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
+};
+use crate::geom::tol::{
+    coincidence_tol_3d, contact_tol_3d, within_coincidence_tol, xsect_tol3d,
+    xsect_tol_3d_from_zones,
+};
+use crate::intersect::point_class::{
+    ClassGeometry, ClassObject, PointClassType, PointClassification,
+};
+use crate::kernel::Kernel;
+use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::surface::surface::p1::{map_to_2d, map_to_2d_on_curve};
+use crate::surface::surface::Surface;
+use crate::surface::surface_cache::p1::FaceContainment;
+use crate::surface::trim_srf_cache::TrimSrfCache;
+use crate::EntityRef;
+
+use super::p1::missing_defect;
+use crate::error::intersect::IntersectFailure;
+use crate::error::Failure;
+
+const OP: &str = "intersect::curve_class::p9";
+
+/// Why the source curve's cache, just built, has no tree.
+const CURVE_CACHE_TREE: &str = "the source curve's cache, just built, has no tree or no top \
+     node, though the build makes the tree with its top node";
+
+/// An item of the face's surface cache with no handle or no record on the boundary given
+/// (upstream's `NER`, `SM_ERR_NULL_POINTER`).
+fn not_on_boundary() -> SolidError {
+    SolidError::intersect(OP, IntersectFailure::CacheItemNotOnBoundary)
+}
+
+/// Read-only `SmEdge` data, resolved through its owning B-rep.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundaryEdge<O> {
+    /// Edge classification handle.
+    pub edge: O,
+    /// Handle of the edge's actual curve (preserves pointer identity).
+    pub curve: O,
+    /// Edge parameter interval.
+    pub interval: Extent1d,
+    /// Stored edge zone tolerance (`SmEdge::GetTolerance`).
+    pub zone_tol_3d: f64,
+    /// Maximum gap for this face's edgeuse; `None` means no such edgeuse.
+    pub face_gap: Option<f64>,
+    /// Not upstream: `Some` where the face lies on both sides of the edge (a seam,
+    /// [`crate::topology::edge::face_on_both_sides`]). The edge bounds no material, so a
+    /// curve meets it only where the curve's own reach does (docs/booleans.md, "Seams and
+    /// poles"). The seam's ends that do bound material (a vertex with an edge that is no
+    /// seam of the face; not a pole) are given, each with its point and its tolerance: a
+    /// curve meets such a vertex within both tolerances.
+    pub seam: Option<SeamEnds>,
+}
+
+/// Not upstream: the two ends of a seam edge that bound material, each with its point
+/// and its tolerance; `None` for an end that is a pole or missing
+/// ([`BoundaryEdge::seam`]).
+pub type SeamEnds = [Option<(Point3, f64)>; 2];
+
+/// A vertexuse and its vertex, with its computed UV point.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundaryVertex<O> {
+    /// Vertexuse identity, used to deduplicate cached node lists.
+    pub vertexuse: O,
+    /// Vertex classification handle.
+    pub vertex: O,
+    /// `ComputeUVPoint` (fallback) or the cached UV point.
+    pub uv: Point2,
+    /// Vertex position (`SmVertex::GetPoint`).
+    pub point: Point3,
+    /// Stored vertex zone tolerance (`SmVertex::GetTolerance`).
+    pub zone_tol_3d: f64,
+}
+
+/// Read-only edgeuse data, with the real UV trim curve.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundaryEdgeuse<O> {
+    /// Edgeuse identity, used to deduplicate cached node lists.
+    pub edgeuse: O,
+    /// Edge and its 3D curve.
+    pub edge: BoundaryEdge<O>,
+    /// UV trim curve handle. A missing lazy trim defers to its owning unit.
+    pub trim_curve: Option<O>,
+}
+
+/// One upward loopuse's children in native traversal order.
+#[derive(Debug, Clone)]
+pub struct BoundaryLoop<O> {
+    /// `GetVertexuses`, in native order (may repeat across loops).
+    pub vertices: Vec<BoundaryVertex<O>>,
+    /// `GetEdgeuses`, in native order.
+    pub edges: Vec<BoundaryEdgeuse<O>>,
+}
+
+/// Resolved upward faceuse traversal and the face's actual surface and trim cache.
+/// These views borrow geometry; they do not replace the B-rep arenas.
+pub struct BoundaryFace<'a, O, C = O> {
+    /// Face surface.
+    pub surface: &'a Surface,
+    /// Upward loopuses, in native order.
+    pub loops: &'a [BoundaryLoop<O>],
+    /// The face surface's trimmed surface cache (`smsurf_GetSurfaceCache`), whose
+    /// vertex use and edge use handles are `C`.
+    pub cache: &'a TrimSrfCache<C>,
+    /// The caller's handle of a vertex use or edge use the cache's leaf nodes name
+    /// (`None`: not one of the face's).
+    pub cache_handle: &'a dyn Fn(C) -> Option<O>,
+}
+
+/// What the cached branch of `IntersectTSBound` visits
+/// ([`CurveClassification::ts_bound_cached_visits`]).
+#[derive(Debug, Clone)]
+pub struct CachedVisits<O> {
+    /// No cache node meets the source curve's UV box: nothing to do, and no mark is
+    /// claimed.
+    pub no_nodes: bool,
+    /// The vertex uses of the leaf nodes, each once, with the cache's UV points.
+    pub vertices: Vec<BoundaryVertex<O>>,
+    /// The edge uses of the leaf nodes, each once.
+    pub edgeuses: Vec<BoundaryEdgeuse<O>>,
+}
+
+/// `IntersectEdges` flags. `has_big_gaps` is required upstream; this Rust options
+/// struct defaults it to false. `uv_space_okay` has the native default true.
+#[derive(Debug, Clone, Copy)]
+pub struct IntersectEdgesOptions {
+    /// Increase intersection tolerance for known edge/face gaps.
+    pub has_big_gaps: bool,
+    /// Permit UV-space intersection; false lifts a 2D source onto the surface.
+    pub uv_space_okay: bool,
+}
+impl Default for IntersectEdgesOptions {
+    fn default() -> Self {
+        Self {
+            has_big_gaps: false,
+            uv_space_okay: true,
+        }
+    }
+}
+
+/// The source and target curves of a curve/curve intersection here, with their
+/// natural intervals (upstream's objects are the curves, whose natural intervals
+/// `IdenticalSolutions` reads).
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Source(Extent1d),
+    Target(Extent1d),
+}
+impl SolutionObject for Side {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::Curve
+    }
+    fn natural_interval(&self) -> Option<Extent1d> {
+        match self {
+            Self::Source(ivl) | Self::Target(ivl) => Some(*ivl),
+        }
+    }
+}
+
+fn curve<O: ClassObject>(g: &impl ClassGeometry<O>, handle: O) -> Result<&Curve> {
+    g.curve(handle)
+        .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::CurveHandleUnresolved))
+}
+fn lifted(k: &Kernel, uv: &Curve, surface: &Surface) -> Result<Curve> {
+    Ok(Curve::from(CrvOnSurf::new(
+        k,
+        uv.clone_for_evaluation()?,
+        surface.clone_for_evaluation()?,
+        Some(surface.natural_uv_domain_with_nurb(k)?),
+        0,
+    )?))
+}
+fn checked_vertex_drop(
+    k: &Kernel,
+    lift: &Curve,
+    interval: &Extent1d,
+    point: Point3,
+    tolerance: f64,
+) -> Result<DroppedPoint> {
+    // IntersectTSBound passes &dParam as the guess and dParam as the output.
+    // SmCrvOnSurf::DropPoint initializes its output to 0 before reading that
+    // aliased guess. Preserve the observed zero seed, not the earlier UV result.
+    Ok(ignored(lift.drop_point(
+        k,
+        interval,
+        point,
+        None,
+        tolerance,
+        Some(0.0),
+        SolverOperation::Intersect,
+    ))?
+    .unwrap_or_default())
+}
+fn named<O: Copy>(s: &Solution<Side>, source: O, target: O) -> Solution<O> {
+    let mut out = Solution::new();
+    out.solution_type = s.solution_type;
+    out.num_variables = s.num_variables;
+    out.num_objects = s.num_objects;
+    out.start = s.start;
+    out.end = s.end;
+    out.nodes = s.nodes;
+    for (to, from) in out.objects.iter_mut().zip(s.objects) {
+        *to = from.map(|x| match x {
+            Side::Source(_) => source,
+            Side::Target(_) => target,
+        });
+    }
+    out
+}
+
+/// A run's end gaps must reach this share of the tolerance for the run to be a touch: a
+/// run whose curves stay closer than that is an overlap, whatever its gap profile.
+const TOUCH_END_SHARE: f64 = 0.1;
+/// A touch's closest approach is at most this share of the smaller end gap.
+const TOUCH_DIP_SHARE: f64 = 0.25;
+/// A touch's closest approach is at most this share of the tolerance: the curves meet.
+const TOUCH_FLOOR_SHARE: f64 = 0.01;
+/// How far (as a ratio) a touch's end gaps may be from the ones its tangents and
+/// curvatures predict.
+const TOUCH_FIT: f64 = 1.25;
+/// The bound on the golden-section steps of [`golden_touch`].
+const TOUCH_SECTION_STEPS: usize = 80;
+
+/// The distance from the source point at `t` to `target` over `target_interval`, and the
+/// target parameter of its foot, from a local drop near `guess`; `None` where the drop
+/// reports no foot. A foot within `snap` of an end of the interval is snapped to it.
+fn touch_gap(
+    k: &Kernel,
+    source: &Curve,
+    target: &Curve,
+    target_interval: &Extent1d,
+    t: f64,
+    guess: f64,
+    snap: f64,
+) -> Result<Option<(f64, f64)>> {
+    let point = source.evaluate_point(k, t)?;
+    let dropped = target.drop_point(
+        k,
+        target_interval,
+        point,
+        None,
+        snap,
+        Some(guess),
+        SolverOperation::Minimize,
+    )?;
+    if !dropped.success || !dropped.parameter.is_finite() {
+        return Ok(None);
+    }
+    let foot = target.evaluate_point(k, dropped.parameter)?;
+    let gap = point.distance(foot);
+    Ok(gap.is_finite().then_some((gap, dropped.parameter)))
+}
+
+/// Not upstream: the curve-curve solve reports two curves that run tangent to each other
+/// and touch at one point (a chamfer's rail meeting a rim from below) as a range: the
+/// stretch over which they are within `tolerance`. Classified as a stretch along the
+/// edge, the range then shrinks to one of its ends, so the vertex that splits the edge
+/// lands away from the touch, as far off the face as the end's gap. A range whose curves
+/// are apart by a good share of the tolerance at both ends and come closest inside, by
+/// far, and whose width is the window the curves' tangents and curvatures give a touch
+/// ([`fits_a_touch`]), is such a touch: it becomes the single point of closest approach
+/// (a golden-section search over exact drops onto the target), so the vertex is on the
+/// source and within [`TOUCH_FLOOR_SHARE`] of the tolerance of the target. Curves that
+/// run together along the range (an overlap), cross at an angle, even twice within the
+/// range, or only come near each other keep it.
+///
+/// Whether the range is a touch is decided from the geometry alone: curves that have no
+/// second derivative ([`has_curvature`]) are not tried, and every evaluation and drop is
+/// at a parameter inside the solve's own range on the source, or inside
+/// `target_interval` on the target, where the solve has evaluated both curves already.
+/// A drop that reports no foot (at an end or halfway to one; inside the search it only
+/// rules that point out), or a tangent that vanishes or is not finite, are outcomes of
+/// the geometry (no touch can be shown there), not errors, and keep the range.
+///
+/// # Errors
+///
+/// Those of the curves' evaluations and drops, which this does not turn into a kept
+/// range.
+#[allow(clippy::too_many_arguments)]
+fn collapse_tangent_touch<S>(
+    k: &Kernel,
+    source: &Curve,
+    target: &Curve,
+    target_interval: &Extent1d,
+    tolerance: f64,
+    s: &mut Solution<S>,
+) -> Result<()> {
+    if s.solution_type != SolutionType::RangeOfValues
+        || tolerance.is_nan()
+        || tolerance <= 0.0
+        || !has_curvature(source)
+        || !has_curvature(target)
+    {
+        return Ok(());
+    }
+    let (t0, t1) = (s.start.param(0)?, s.end.param(0)?);
+    let (u0, u1) = (s.start.param(1)?, s.end.param(1)?);
+    if !(t0.is_finite() && t1.is_finite() && u0.is_finite() && u1.is_finite()) || t0 == t1 {
+        return Ok(());
+    }
+    let snap = tolerance;
+    let (Some((g0, _)), Some((g1, _))) = (
+        touch_gap(k, source, target, target_interval, t0, u0, snap)?,
+        touch_gap(k, source, target, target_interval, t1, u1, snap)?,
+    ) else {
+        return Ok(());
+    };
+    let ends = min2(g0, g1);
+    if ends < tolerance * TOUCH_END_SHARE {
+        return Ok(());
+    }
+    let (start, guess) = if g0 <= g1 { (t0, u0) } else { (t1, u1) };
+    let mut best = (start, ends, guess);
+    golden_touch(
+        k,
+        source,
+        target,
+        target_interval,
+        min2(t0, t1),
+        max2(t0, t1),
+        snap,
+        &mut best,
+    )?;
+    let (t, gap, u) = best;
+    if gap > ends * TOUCH_DIP_SHARE {
+        return Ok(());
+    }
+    // The gap must fall from each end to the closest approach: halfway there it lies
+    // between the two, as on a touch, not on curves that wander about each other.
+    for (end, end_gap, end_u) in [(t0, g0, u0), (t1, g1, u1)] {
+        let Some((half, _)) = touch_gap(
+            k,
+            source,
+            target,
+            target_interval,
+            0.5 * (t + end),
+            0.5 * (u + end_u),
+            snap,
+        )?
+        else {
+            return Ok(());
+        };
+        if !(half >= gap && half <= end_gap) {
+            return Ok(());
+        }
+    }
+    if !fits_a_touch(
+        k,
+        source,
+        target,
+        (t, gap, u),
+        [(t0, g0, u0), (t1, g1, u1)],
+        tolerance,
+    )? {
+        return Ok(());
+    }
+    s.solution_type = SolutionType::SingleValue;
+    *s.start.param_mut(0)? = t;
+    *s.start.param_mut(1)? = u;
+    s.start.solution_value = gap;
+    s.end = SolutionEnd::new();
+    Ok(())
+}
+
+/// Whether `curve` evaluates its second derivative, so a touch on it can be told from a
+/// crossing by curvature ([`evaluable_derivs`]). A range on any other curve stays a
+/// range.
+fn has_curvature(curve: &Curve) -> bool {
+    evaluable_derivs(curve) >= 2
+}
+
+/// The highest derivative order `curve` evaluates, by its kind and the curves it is
+/// built on: a composite curve has no evaluation of its own (its pieces do), a tangent
+/// field gives its first derivative and a conic its second, an offset curve one fewer
+/// than its base (it takes one more of the base's), and a projected curve, a curve in a
+/// volume and a curve on a surface as many as the curve they carry.
+fn evaluable_derivs(curve: &Curve) -> usize {
+    match curve.kind() {
+        CurveKind::Composite(_) => 0,
+        CurveKind::TangentField(_) => 1,
+        CurveKind::Conic(_) => 2,
+        CurveKind::Offset(c) => c
+            .base_curve()
+            .map_or(0, |base| evaluable_derivs(base).saturating_sub(1)),
+        CurveKind::Projected(c) => evaluable_derivs(c.curve()),
+        CurveKind::CrvInVolume(c) => evaluable_derivs(c.curve()),
+        CurveKind::CrvOnSurf(c) => evaluable_derivs(c.uv_curve()),
+        _ => crate::curve::MAX_EVAL_DERIVS,
+    }
+}
+
+/// The unit tangent and the curvature vector of `curve` at `t`, from the left or the
+/// right of `t` (they differ at a knot); `None` where the derivatives are missing or
+/// the tangent vanishes.
+fn tangent_and_curvature(
+    k: &Kernel,
+    curve: &Curve,
+    t: f64,
+    from_left: bool,
+) -> Result<Option<(Vec3, Vec3)>> {
+    let d = curve.evaluate(k, t, 2, from_left, false)?;
+    let (Some(&d1), Some(&d2)) = (d.get(1), d.get(2)) else {
+        return Ok(None);
+    };
+    let speed2 = d1.length_squared();
+    if !speed2.is_finite() || speed2 <= EFF_ZERO * EFF_ZERO || !d2.length_squared().is_finite() {
+        return Ok(None);
+    }
+    let tangent = d1 * (1.0 / speed2.sqrt());
+    let normal_part = d2 - tangent * d2.dot(tangent);
+    Ok(Some((tangent, normal_part * (1.0 / speed2))))
+}
+
+/// Whether the range around the closest approach `(t, gap, u)` is the tolerance window
+/// of one tangential touch. The minimum must be well under the tolerance (at most
+/// [`TOUCH_FLOOR_SHARE`] of it). From there, along the source's tangent by a signed
+/// distance `s`, the curves part as `s a + s^2 b / 2`, `a` the difference of their unit
+/// tangents and `b` of their curvature vectors (the mean of those at the closest point,
+/// on the end's side, and halfway to the end, as they jump at a knot), both across the
+/// source's tangent. At each end
+/// of the range (`(t, gap, u)` of the end) the curvature term must outweigh the tangent
+/// term, so the curves are tangent rather than crossing at an angle, and the gap must
+/// have risen by that model's separation to within a factor [`TOUCH_FIT`]: the range is
+/// as wide as the curvature difference makes the window of a touch. The model's
+/// separation `s a + s^2 b / 2` dips by at most `|a|^2 / (2 |b|)` below its value at the
+/// closest point (its least value over `s`); that dip must be under the floor too, as on
+/// curves that cross twice, close together, the tangent term cuts a lens that deep
+/// between the crossings, and the closest point found is one of them.
+fn fits_a_touch(
+    k: &Kernel,
+    source: &Curve,
+    target: &Curve,
+    (t, gap, u): (f64, f64, f64),
+    ends: [(f64, f64, f64); 2],
+    tolerance: f64,
+) -> Result<bool> {
+    if gap > tolerance * TOUCH_FLOOR_SHARE {
+        return Ok(false);
+    }
+    let at = source.evaluate_point(k, t)?;
+    for (end, end_gap, end_u) in ends {
+        let (Some((ts, ks)), Some((tt, kt))) = (
+            tangent_and_curvature(k, source, t, end < t)?,
+            tangent_and_curvature(k, target, u, end_u < u)?,
+        ) else {
+            return Ok(false);
+        };
+        // The curvatures halfway to the end too: a knot at the closest point makes the
+        // one there stand for only part of the way.
+        let (Some((_, ks_half)), Some((_, kt_half))) = (
+            tangent_and_curvature(k, source, 0.5 * (t + end), end < t)?,
+            tangent_and_curvature(k, target, 0.5 * (u + end_u), end_u < u)?,
+        ) else {
+            return Ok(false);
+        };
+        let tt = if tt.dot(ts) < 0.0 { tt * -1.0 } else { tt };
+        let across = |v: Vec3| v - ts * v.dot(ts);
+        let a = across(tt - ts);
+        let b = across((kt + kt_half) * 0.5 - (ks + ks_half) * 0.5);
+        let s = (source.evaluate_point(k, end)? - at).dot(ts);
+        let (linear, curved) = (s.abs() * a.length(), 0.5 * s * s * b.length());
+        let predicted = (a * s + b * (0.5 * s * s)).length();
+        let rise = end_gap - gap;
+        let cut = a.length_squared() <= 2.0 * b.length() * tolerance * TOUCH_FLOOR_SHARE;
+        let fits = curved.is_finite()
+            && cut
+            && linear <= curved
+            && rise > 0.0
+            && predicted > 0.0
+            && rise <= TOUCH_FIT * predicted
+            && predicted <= TOUCH_FIT * rise;
+        if !fits {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Golden-section search of the gap over `[a, b]`, keeping the best point in `best`.
+#[allow(clippy::too_many_arguments)]
+fn golden_touch(
+    k: &Kernel,
+    source: &Curve,
+    target: &Curve,
+    target_interval: &Extent1d,
+    mut a: f64,
+    mut b: f64,
+    snap: f64,
+    best: &mut (f64, f64, f64),
+) -> Result<()> {
+    const PHI: f64 = 0.618_033_988_749_895;
+    let gap_at = |t: f64, guess: f64, best: &mut (f64, f64, f64)| -> Result<f64> {
+        Ok(
+            match touch_gap(k, source, target, target_interval, t, guess, snap)? {
+                Some((g, f)) => {
+                    if g < best.1 {
+                        *best = (t, g, f);
+                    }
+                    g
+                }
+                None => BIG_DOUBLE,
+            },
+        )
+    };
+    let mut c = b - PHI * (b - a);
+    let mut d = a + PHI * (b - a);
+    let mut gc = gap_at(c, best.2, best)?;
+    let mut gd = gap_at(d, best.2, best)?;
+    for _ in 0..TOUCH_SECTION_STEPS {
+        if (b - a).abs() <= EFF_ZERO * (1.0 + a.abs().max(b.abs())) {
+            break;
+        }
+        if gc < gd {
+            b = d;
+            d = c;
+            gd = gc;
+            c = b - PHI * (b - a);
+            gc = gap_at(c, best.2, best)?;
+        } else {
+            a = c;
+            c = d;
+            gc = gd;
+            d = a + PHI * (b - a);
+            gd = gap_at(d, best.2, best)?;
+        }
+    }
+    Ok(())
+}
+
+impl<O: ClassObject> CurveClassification<O> {
+    /// Intersects the source curve with each edge, appending classifications in order.
+    /// A shared curve uses the exact interval-overlap shortcut before insertion.
+    ///
+    /// # Errors
+    /// Missing geometry fails; unavailable surface evaluation or mutable edge
+    /// insertion defers to its dependency. Earlier successful insertions are retained.
+    pub fn intersect_edges(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        edges: &[BoundaryEdge<O>],
+        surface: &Surface,
+        options: IntersectEdgesOptions,
+    ) -> Result<()> {
+        let source_handle = self
+            .curve()
+            .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
+        let source = curve(geometry, source_handle)?;
+        let lift;
+        let working = if !options.uv_space_okay && source.dim() == 2 {
+            let mut unowned = surface.clone_for_evaluation()?;
+            let _ = unowned.set_owner(None);
+            lift = lifted(k, source, &unowned)?;
+            &lift
+        } else {
+            // (not upstream: a seam's ruling in the seam's place, the same curve,
+            // `ClassGeometry::intersect_curve`)
+            geometry.intersect_curve(source_handle).unwrap_or(source)
+        };
+        let source_zone = src_zone_tol_3d_of(k, Some(self));
+        // the source curve's cache, kept across the edges (see `edge_solutions`)
+        let mut source_cache = None;
+        for edge in edges {
+            if edge.seam.is_some() && self.source_reach().is_none() {
+                // read once, for the first seam
+                let reach = self.source_reach_in(k, geometry, working)?;
+                self.set_source_reach(reach);
+            }
+            let (mut solutions, tolerance) = self.edge_solutions(
+                k,
+                geometry,
+                working,
+                source_handle,
+                source_zone,
+                edge,
+                options,
+                &mut source_cache,
+            )?;
+            if !solutions.is_empty() {
+                source_cache = None;
+                insert_solutions(
+                    k,
+                    geometry,
+                    self,
+                    &mut solutions,
+                    edge.edge,
+                    Some(tolerance),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`CurveClassification::intersect_edges`] over a mutable adapter: the solutions
+    /// are inserted with [`insert_solutions_mut`], whose surface/surface/surface
+    /// refinement may edit the classification curve and the edges in place; each edge
+    /// is intersected with the curve as it is then (upstream's `m_cpCurve` pointer).
+    /// `surface` (the face's surface) is needed only to lift a 2D source when
+    /// `options.uv_space_okay` is off.
+    ///
+    /// # Errors
+    /// As [`CurveClassification::intersect_edges`]; [`SolidError::InvalidInput`] for a 2D
+    /// source to lift without `surface`.
+    pub fn intersect_edges_mut(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        edges: &[BoundaryEdge<O>],
+        surface: Option<&Surface>,
+        options: IntersectEdgesOptions,
+    ) -> Result<()> {
+        let source_handle = self
+            .curve()
+            .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
+        let lift = {
+            let source = curve(&*geometry, source_handle)?;
+            if !options.uv_space_okay && source.dim() == 2 {
+                let surface = surface.ok_or(SolidError::invalid_input(
+                    OP,
+                    "a 2D source to lift without the face's surface",
+                ))?;
+                let mut unowned = surface.clone_for_evaluation()?;
+                let _ = unowned.set_owner(None);
+                Some(lifted(k, source, &unowned)?)
+            } else {
+                None
+            }
+        };
+        let source_zone = src_zone_tol_3d_of(k, Some(self));
+        // the source curve's cache, kept across the edges (see `edge_solutions`)
+        let mut source_cache = None;
+        for edge in edges {
+            let (mut solutions, tolerance) = {
+                let working = match &lift {
+                    Some(l) => l,
+                    // (not upstream: a seam's ruling in the seam's place, the same
+                    // curve, `ClassGeometry::intersect_curve`)
+                    None => match geometry.intersect_curve(source_handle) {
+                        Some(c) => c,
+                        None => curve(&*geometry, source_handle)?,
+                    },
+                };
+                if edge.seam.is_some() && self.source_reach().is_none() {
+                    // read once, for the first seam
+                    let reach = self.source_reach_in(k, &*geometry, working)?;
+                    self.set_source_reach(reach);
+                }
+                let (mut solutions, tolerance) = self.edge_solutions(
+                    k,
+                    &*geometry,
+                    working,
+                    source_handle,
+                    source_zone,
+                    edge,
+                    options,
+                    &mut source_cache,
+                )?;
+                // not upstream (WR-647, #18064): a face/face curve's tangency range at an
+                // end vertex of the edge is the one contact at that vertex
+                if self.tangency_partner().is_some() {
+                    for solution in &mut solutions {
+                        // the witness only ever adds evidence: where it cannot run, the
+                        // classifier's own range stands; a cancellation stops the work
+                        match super::witness::tangency_point(
+                            k,
+                            &*geometry,
+                            self,
+                            working,
+                            source_handle,
+                            edge,
+                            solution,
+                            tolerance,
+                        ) {
+                            Ok(Some(point)) => *solution = point,
+                            Err(err) if err.is_cancelled() => return Err(err),
+                            Ok(None) | Err(_) => {}
+                        }
+                    }
+                }
+                (solutions, tolerance)
+            };
+            if !solutions.is_empty() {
+                // the insertion's surf/surf/surf refinement may edit the source curve
+                source_cache = None;
+                insert_solutions_mut(
+                    k,
+                    geometry,
+                    self,
+                    &mut solutions,
+                    edge.edge,
+                    Some(tolerance),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The solutions of one edge of `IntersectEdges` and their intersection tolerance.
+    /// `source_cache` keeps the source curve `working`'s cache across the edges, as
+    /// upstream keeps it on the curve; the caller drops it whenever an insertion may
+    /// have edited the curve.
+    #[allow(clippy::too_many_arguments)]
+    fn edge_solutions(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        working: &Curve,
+        source_handle: O,
+        source_zone: f64,
+        edge: &BoundaryEdge<O>,
+        options: IntersectEdgesOptions,
+        source_cache: &mut Option<CurveCache<Side>>,
+    ) -> Result<(Vec<Solution<O>>, f64)> {
+        let target = curve(geometry, edge.curve)?;
+        let edge_zone = edge.zone_tol_3d;
+        // Not upstream: a seam is where the face's parametrisation ends, not a boundary of
+        // material, so its tolerance adds nothing; a curve meets a seam edge only within
+        // its own reach (docs/booleans.md, "Seams and poles").
+        let summed = xsect_tol_3d_from_zones(k, edge_zone, source_zone);
+        let reach = if edge.seam.is_some() {
+            self.source_reach_in(k, geometry, working)?
+        } else {
+            SourceReach::Boundary
+        };
+        let mut tolerance = reach.contact_tolerance(xsect_tol3d(k, source_zone), summed);
+        let narrowed = tolerance < summed;
+        if options.has_big_gaps {
+            if let Some(gap) = edge.face_gap {
+                if gap > tolerance {
+                    tolerance = gap * 1.1;
+                }
+            }
+        }
+        // Certified native supports can separate ordinary material contacts.
+        let ordinary = !options.has_big_gaps && !self.doing_fillets();
+        let native_pair = matches!(
+            (working.kind(), target.kind()),
+            (
+                CurveKind::Ellipse(_),
+                CurveKind::Ellipse(_) | CurveKind::BSpline(_)
+            ) | (CurveKind::BSpline(_), CurveKind::Ellipse(_))
+        );
+        if ordinary && edge.seam.is_none() && native_pair {
+            if let (Some(source), Some(target)) = (
+                NativeSupport::curve(working, &self.interval()),
+                NativeSupport::curve(target, &edge.interval),
+            ) {
+                // Both are pure proofs; the curves' own separation is the cheaper one and
+                // settles most edges (a plate's holes against a new hole's curve), so the
+                // band test runs only for an edge it leaves open.
+                let foreign = || {
+                    source.zone(source_zone).is_some_and(|source_zone| {
+                        self.native_foreign_support()
+                            .is_some_and(|(support, zone)| {
+                                target.outside_surface(k, edge_zone, support, zone.max(source_zone))
+                            })
+                    })
+                };
+                if source.disjoint(k, source_zone, &target, edge_zone) || foreign() {
+                    return Ok((Vec::new(), tolerance));
+                }
+            }
+        }
+        // A chart endpoint proved off the source must not replace an interior CCI root.
+        let mut excluded_target_ends = [false; 2];
+        if ordinary && edge.seam.is_some() {
+            if let (Some(ends), Some((brep, EntityRef::Edge(native_edge)))) =
+                (edge.seam, geometry.topology_entity(edge.edge))
+            {
+                let (start, end) = crate::topology::edge::start_end_vertices(brep, native_edge)?;
+                let mut source = None;
+                for (((slot, end), vertex), parameter) in excluded_target_ends
+                    .iter_mut()
+                    .zip(ends)
+                    .zip([start, end])
+                    .zip([edge.interval.min(), edge.interval.max()])
+                {
+                    let (Some((point, zone)), Some(vertex)) = (end, vertex) else {
+                        continue;
+                    };
+                    if !zone.is_finite() || !edge_zone.is_finite() || zone < 0.0 || edge_zone < 0.0
+                    {
+                        continue;
+                    }
+                    let Some(at_end) = ignored(target.evaluate_point(k, parameter))? else {
+                        continue;
+                    };
+                    let size = point.max_dimension().max(at_end.max_dimension());
+                    if within_coincidence_tol(k, point.distance(at_end), zone, edge_zone, size) {
+                        let Some(vertex) =
+                            geometry.topology_handle_in(brep, EntityRef::Vertex(vertex))
+                        else {
+                            continue;
+                        };
+                        let Some(marker) = crate::intersect::point_class::periodic_trim_witness(
+                            k, geometry, vertex,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let Some(source) = source
+                            .get_or_insert_with(|| NativeSupport::curve(working, &self.interval()))
+                        else {
+                            continue;
+                        };
+                        let end_apart = source.disjoint(
+                            k,
+                            source_zone,
+                            &NativeSupport::point(at_end),
+                            zone.max(edge_zone),
+                        ) || source.zone(source_zone).is_some_and(|source_zone| {
+                            self.native_foreign_support()
+                                .is_some_and(|(support, foreign_zone)| {
+                                    NativeSupport::point(at_end).outside_surface(
+                                        k,
+                                        zone.max(edge_zone),
+                                        support,
+                                        foreign_zone.max(source_zone),
+                                    )
+                                })
+                        });
+                        *slot = end_apart
+                            && marker.excluded_by(
+                                k,
+                                source,
+                                source_zone,
+                                zone.max(edge_zone),
+                                self.native_foreign_support(),
+                            );
+                    }
+                }
+            }
+        }
+        let mut solutions = Vec::new();
+        if core::ptr::eq(target, working) {
+            let lo = max2(edge.interval.min(), self.interval().min());
+            let hi = min2(edge.interval.max(), self.interval().max());
+            if lo < hi {
+                let mut sol = Solution::new();
+                sol.solution_type = SolutionType::RangeOfValues;
+                sol.num_variables = 2;
+                sol.num_objects = 2;
+                for slot in sol.objects.iter_mut().take(2) {
+                    *slot = Some(edge.curve);
+                }
+                for i in 0..2 {
+                    *sol.start.param_mut(i)? = lo;
+                    *sol.end.param_mut(i)? = hi;
+                }
+                solutions.push(sol);
+            }
+        } else {
+            // `GlobalCurveIntersect` caches the edge's own curve object, whose cache is
+            // built at `SmTol::GetApproxTol3d(&m_crCurve)`: half the edge's tolerance
+            // (`SmCurveCache.cpp:1496`, through the curve's owner). The caller's handle
+            // geometry is not that owned object, so the live edge tolerance is supplied
+            // to the lazy build; a cache is still built only where the solve needs it.
+            let mut find = |within: f64| {
+                working.global_curve_intersect_cached_with_zone_tols(
+                    k,
+                    &self.interval(),
+                    target,
+                    &edge.interval,
+                    within,
+                    &CurveIntersectOptions {
+                        handles: [
+                            Some(Side::Source(working.natural_interval())),
+                            Some(Side::Target(target.natural_interval())),
+                        ],
+                        ..CurveIntersectOptions::default()
+                    },
+                    source_cache,
+                    &mut None,
+                    [None, Some(edge_zone)],
+                    // rims, or a rim and a line, a hair less than tangent touch at one point
+                    // (WR-787, #15429, #14599)
+                    contact_tol_3d(k),
+                    excluded_target_ends,
+                )
+            };
+            let found = find(tolerance)?;
+            for s in found.as_slice() {
+                let mut s = *s;
+                collapse_tangent_touch(k, working, target, &edge.interval, tolerance, &mut s)?;
+                solutions.push(named(&s, source_handle, edge.curve));
+            }
+            if reach.has_region() {
+                // A point the intersector found within the reach across the curve is a
+                // contact only inside the curve's region: the reach counts across the
+                // curve, its own tolerance along it (a curve ending just short of the seam
+                // is short of it by its own tolerance, whatever the surfaces' angle).
+                let own = xsect_tol3d(k, source_zone);
+                let mut kept = Vec::new();
+                for s in solutions {
+                    let inside = s.solution_type != SolutionType::SingleValue || {
+                        let on_seam = target.evaluate_point(k, s.start.param(1)?)?;
+                        in_reach_region(k, working, s.start.param(0)?, on_seam, own, tolerance)?
+                    };
+                    if inside {
+                        kept.push(s);
+                    }
+                }
+                solutions = kept;
+            }
+            if let (true, Some(seam_ends)) = (narrowed, edge.seam) {
+                // A stretch along the seam that the intersector reports only within the
+                // band of both tolerances stands where an enclosure proves every point of
+                // it within the curve's reach of the seam, or on a vertex at which the seam
+                // ends on a boundary of material. Not upstream: a point is on the vertex
+                // by the coincidence rule (`coincidence_tol_3d`, the larger of the two
+                // tolerances and the contact tolerance), as a point is on a proto vertex
+                // (docs/booleans.md, "One point or two"), not within their sum: a curve
+                // leaving a cylinder's seam 2.2e-5 from the seam's end vertex otherwise ran
+                // "along" the seam to a point the proto vertices hold apart from the
+                // vertex, and the cut that crosses there came out empty.
+                let balls: Vec<(Point3, f64)> = seam_ends
+                    .iter()
+                    .flatten()
+                    .map(|&(p, zone)| (p, coincidence_tol_3d(k, source_zone, zone)))
+                    .collect();
+                let wide = find(summed)?;
+                for run in wide.as_slice() {
+                    if run.solution_type != SolutionType::RangeOfValues {
+                        continue;
+                    }
+                    let (a, b) = (run.start.param(0)?, run.end.param(0)?);
+                    let stretch = Extent1d::from_min_max(min2(a, b), max2(a, b));
+                    let known = solutions.iter().any(|s| {
+                        s.solution_type == SolutionType::RangeOfValues
+                            && s.start
+                                .param(0)
+                                .is_ok_and(|t| stretch.contains_value(t, 0.0))
+                    });
+                    if known
+                        || !working.proved_near(
+                            k,
+                            &stretch,
+                            target,
+                            &edge.interval,
+                            tolerance,
+                            &balls,
+                        )?
+                    {
+                        continue;
+                    }
+                    solutions.retain(|s| {
+                        s.solution_type != SolutionType::SingleValue
+                            || !s
+                                .start
+                                .param(0)
+                                .is_ok_and(|t| stretch.contains_value(t, 0.0))
+                    });
+                    solutions.push(named(run, source_handle, edge.curve));
+                }
+            }
+        }
+        Ok((solutions, tolerance))
+    }
+
+    /// Intersects a 2D source with a face's trim vertices and curves. A valid trim
+    /// cache restricts work to intersecting leaf nodes; otherwise all loopuses run.
+    /// `do_check_3d` also verifies vertex hits in 3D. Trim-curve hits always refine in 3D.
+    ///
+    /// # Errors
+    /// Missing geometry/cache records fail; generic surface lifting and mutable
+    /// edge insertion retain their existing dependency deferrals.
+    pub fn intersect_ts_bound<C: Copy + PartialEq>(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        face: &BoundaryFace<'_, O, C>,
+        do_check_3d: bool,
+    ) -> Result<()> {
+        let source_handle = self
+            .curve()
+            .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
+        let source = curve(geometry, source_handle)?;
+        if source.dim() != 2 {
+            return Err(SolidError::invalid_input(
+                OP,
+                "trim boundary source must be 2D",
+            ));
+        }
+        let Some(visits) = self.ts_bound_cached_visits(k, geometry, face)? else {
+            for lp in face.loops {
+                for vertex in &lp.vertices {
+                    self.p9_vertex(k, geometry, source, face.surface, *vertex, do_check_3d)?;
+                }
+                for edgeuse in &lp.edges {
+                    self.p9_edgeuse(k, geometry, source_handle, face.surface, *edgeuse, false)?;
+                }
+            }
+            return Ok(());
+        };
+        // no work - curve is outside of the domain of the surface
+        if visits.no_nodes {
+            return Ok(());
+        }
+        // increment the mark on the context by 1 (the vertex uses and edge uses it
+        // marks are the ordered visit lists)
+        let _mark_lock = k.context.claim_mark(ALL_MARKS);
+        for vertex in &visits.vertices {
+            self.ts_bound_vertex(k, geometry, face.surface, *vertex, do_check_3d)?;
+        }
+        for edgeuse in &visits.edgeuses {
+            self.ts_bound_edgeuse(k, geometry, face.surface, *edgeuse)?;
+        }
+        Ok(())
+    }
+
+    /// The cached branch of `IntersectTSBound`, up to its traversals: `None` when the
+    /// face's trimmed cache is not up to date (the loop-use branch runs instead), else
+    /// the vertex uses (with the cache's UV points) and then the edge uses of the
+    /// cache's leaf nodes that meet the source curve's UV box, each once, in the order
+    /// upstream visits (marks) them. The caller claims the context mark when there are
+    /// nodes ([`CachedVisits::no_nodes`] is false), then intersects them with
+    /// [`Self::ts_bound_vertex`] and [`Self::ts_bound_edgeuse`].
+    ///
+    /// # Errors
+    /// Missing geometry or cache records; a source curve whose curve cache cannot be
+    /// built (`SM_ERR_NULL_POINTER`).
+    pub fn ts_bound_cached_visits<C: Copy + PartialEq>(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        face: &BoundaryFace<'_, O, C>,
+    ) -> Result<Option<CachedVisits<O>>> {
+        let source_handle = self
+            .curve()
+            .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
+        let source = curve(geometry, source_handle)?;
+        let base = face.cache.base();
+        if base.face_was_modified
+            || !base.have_t_surface_cache
+            || base.face_containment_done == FaceContainment::NotDone
+        {
+            return Ok(None);
+        }
+        // `GetOrCreateObjectCache(SM_OC_CURVE, ..)` then `NER(pCC)`: a failed cache
+        // build (e.g. a degenerate source) is a NULL cache, SM_ERR_NULL_POINTER.
+        let cache = match make_curve_cache::<Side>(
+            k,
+            source,
+            Some(Side::Source(source.natural_interval())),
+        ) {
+            Ok(c) => c,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) => {
+                return Err(Failure::new(OP, IntersectFailure::CurveCacheNotBuilt)
+                    .caused_by(e)
+                    .into_error())
+            }
+        };
+        let tree = cache
+            .tree()
+            .ok_or_else(|| missing_defect(OP, CURVE_CACHE_TREE))?;
+        let top = tree
+            .top_node()
+            .ok_or_else(|| missing_defect(OP, CURVE_CACHE_TREE))?;
+        let mut domain = Extent2d::from_extent3d(&tree.node(top)?.bbox);
+        domain.expand_absolute(EFF_ZERO_SQRT);
+        let nodes = base.find_uv_nodes_built(k, &domain, false)?;
+        let mut visits = CachedVisits {
+            no_nodes: nodes.is_empty(),
+            vertices: Vec::new(),
+            edgeuses: Vec::new(),
+        };
+        if visits.no_nodes {
+            return Ok(Some(visits));
+        }
+
+        let tree = base.tree().ok_or_else(|| {
+            missing_defect(
+                OP,
+                "the face's trimmed surface cache has no tree, though its uv nodes were just \
+                 found in it",
+            )
+        })?;
+        for &id in &nodes {
+            // skip all but the leaf nodes
+            if tree.node(id)?.child1.is_some() {
+                continue;
+            }
+            for item in &base.aux(id)?.vertex_list {
+                let vu = item.vertexuse.ok_or_else(|| {
+                    missing_defect(
+                        OP,
+                        "a vertex item of the face's surface cache has no vertex use, though \
+                         the cache implants each vertex use as its item",
+                    )
+                })?;
+                let vu = (face.cache_handle)(vu).ok_or_else(not_on_boundary)?;
+                // skip vertices that have already been processed
+                if visits.vertices.iter().any(|v| v.vertexuse == vu) {
+                    continue;
+                }
+                let mut vertex = face
+                    .loops
+                    .iter()
+                    .flat_map(|lp| &lp.vertices)
+                    .find(|v| v.vertexuse == vu)
+                    .copied()
+                    .ok_or_else(not_on_boundary)?;
+                vertex.uv = item.uv_point;
+                visits.vertices.push(vertex);
+            }
+        }
+        for &id in &nodes {
+            if tree.node(id)?.child1.is_some() {
+                continue;
+            }
+            for &eu in &base.aux(id)?.edgeuse_list {
+                let eu = (face.cache_handle)(eu).ok_or_else(not_on_boundary)?;
+                // skip edgeuses already processed
+                if visits.edgeuses.iter().any(|e| e.edgeuse == eu) {
+                    continue;
+                }
+                let edgeuse = face
+                    .loops
+                    .iter()
+                    .flat_map(|lp| &lp.edges)
+                    .find(|e| e.edgeuse == eu)
+                    .copied()
+                    .ok_or_else(not_on_boundary)?;
+                visits.edgeuses.push(edgeuse);
+            }
+        }
+        Ok(Some(visits))
+    }
+
+    /// One vertex use of the cached branch of `IntersectTSBound` (see
+    /// [`Self::ts_bound_cached_visits`]).
+    ///
+    /// # Errors
+    /// As [`Self::intersect_ts_bound`].
+    pub fn ts_bound_vertex(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        surface: &Surface,
+        vertex: BoundaryVertex<O>,
+        do_check_3d: bool,
+    ) -> Result<()> {
+        let source_handle = self
+            .curve()
+            .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
+        let source = curve(geometry, source_handle)?;
+        self.p9_vertex(k, geometry, source, surface, vertex, do_check_3d)
+    }
+
+    /// One edge use of the cached branch of `IntersectTSBound` (see
+    /// [`Self::ts_bound_cached_visits`]); its UV trim curve (`GetOrCreateUVTrimCurve`)
+    /// must be in `edgeuse`.
+    ///
+    /// # Errors
+    /// As [`Self::intersect_ts_bound`].
+    pub fn ts_bound_edgeuse(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        surface: &Surface,
+        edgeuse: BoundaryEdgeuse<O>,
+    ) -> Result<()> {
+        let source_handle = self
+            .curve()
+            .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
+        self.p9_edgeuse(k, geometry, source_handle, surface, edgeuse, true)
+    }
+
+    fn p9_vertex(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        source: &Curve,
+        surface: &Surface,
+        vertex: BoundaryVertex<O>,
+        do_check_3d: bool,
+    ) -> Result<()> {
+        let source_zone = src_zone_tol_3d_of(k, Some(self));
+        let zone = vertex.zone_tol_3d;
+        let tolerance = xsect_tol_3d_from_zones(k, source_zone, zone);
+        let singular = surface
+            .is_singularity(k, vertex.uv, EFF_ZERO, false)?
+            .singular;
+        let lift;
+        let (drop_curve, point, distance_tol) = if singular {
+            lift = lifted(k, source, surface)?;
+            let point = ignored(surface.evaluate_point(k, vertex.uv))?.unwrap_or(Point3::UNDEF);
+            (&lift, point, tolerance)
+        } else {
+            (
+                source,
+                Point3::from(vertex.uv),
+                xsect_tol3d(k, map_to_2d(k, tolerance, vertex.uv, surface)?),
+            )
+        };
+        let mut found = drop_curve.drop_point(
+            k,
+            &self.interval(),
+            point,
+            None,
+            distance_tol,
+            None,
+            SolverOperation::Intersect,
+        )?;
+        if !found.success {
+            return Ok(());
+        }
+        let mut distance_3d = 0.0;
+        if do_check_3d {
+            let lift = lifted(k, source, surface)?;
+            let point = vertex.point;
+            // Native ignores the status, but DropPoint initializes success to false.
+            // A failed checked solve must not retain the earlier UV success.
+            found = checked_vertex_drop(k, &lift, &self.interval(), point, tolerance)?;
+            let on_surface =
+                ignored(lift.evaluate_point(k, found.parameter))?.unwrap_or(Point3::UNDEF);
+            distance_3d = point.distance(on_surface);
+        }
+        if found.success && (!do_check_3d || distance_3d < tolerance) {
+            let mut pc = PointClassification::new(source_zone);
+            pc.set_class_object(PointClassType::Vertex, Some(vertex.vertex));
+            pc.set_gap_3d(found.distance);
+            pc.set_src_zone_tol_3d(source_zone);
+            pc.set_pre_snap_param(found.parameter);
+            self.insert_point_class(k, geometry, &pc, found.parameter, BIG_DOUBLE, false)?;
+        }
+        Ok(())
+    }
+
+    fn p9_edgeuse(
+        &mut self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        source_handle: O,
+        surface: &Surface,
+        eu: BoundaryEdgeuse<O>,
+        cached: bool,
+    ) -> Result<()> {
+        let trim_handle = eu.trim_curve.ok_or_else(|| {
+            if !cached {
+                return SolidError::intersect(OP, IntersectFailure::EdgeuseWithoutTrimCurve);
+            }
+            // UNPORTED(topology.edgeuse_p3): SmEdgeuse::GetOrCreateUVTrimCurve (justified: findings.md topology.edgeuse_p3)
+            // the boundary views are read-only `ClassGeometry` handles built from a
+            // borrowed `&Brep` (`query::face::p2::curve_on_classify`), so a trim curve
+            // created here could be neither stored nor resolved
+            // Proof (unreachable): only for an uncached trim curve met in a read-only
+            // boundary view; 0 hits in the green difftest sweep.
+            SolidError::unported("SmEdgeuse::GetOrCreateUVTrimCurve", "topology.edgeuse_p3")
+        })?;
+        let trim = curve(geometry, trim_handle)?;
+        let source = curve(geometry, source_handle)?;
+        let source_zone = src_zone_tol_3d_of(k, Some(self));
+        let edge_zone = eu.edge.zone_tol_3d;
+        let (tol3d, tol2d) = if !cached && self.doing_cross_hatch() {
+            let tol = xsect_tol_3d_from_zones(k, source_zone, source_zone);
+            (tol, tol)
+        } else {
+            let tol = xsect_tol_3d_from_zones(k, source_zone, edge_zone);
+            (
+                tol,
+                xsect_tol3d(
+                    k,
+                    map_to_2d_on_curve(
+                        k,
+                        tol,
+                        trim.natural_interval().evaluate(0.5),
+                        trim,
+                        surface,
+                    )?,
+                ),
+            )
+        };
+        let mut solutions = source.global_curve_intersect(
+            k,
+            &self.interval(),
+            trim,
+            &trim.natural_interval(),
+            tol2d,
+            &CurveIntersectOptions {
+                handles: [
+                    Some(Side::Source(source.natural_interval())),
+                    Some(Side::Target(trim.natural_interval())),
+                ],
+                ..CurveIntersectOptions::default()
+            },
+        )?;
+        if !solutions.is_empty() {
+            cull_or_refine_cci_in_3d(
+                k,
+                surface,
+                source,
+                &self.interval(),
+                curve(geometry, eu.edge.curve)?,
+                &eu.edge.interval,
+                tol3d,
+                &mut solutions,
+            )?;
+            let mut named_solutions: Vec<_> = solutions
+                .as_slice()
+                .iter()
+                .map(|s| named(s, source_handle, trim_handle))
+                .collect();
+            insert_solutions(
+                k,
+                geometry,
+                self,
+                &mut named_solutions,
+                eu.edge.edge,
+                Some(tol2d),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::line::{BoundedLineOptions, Line};
+    use crate::intersect::point_class::ClassObjectKind;
+    use crate::math::Vec3;
+    use crate::surface::plane::Plane;
+    use crate::surface::surface_cache::p1::SurfaceCacheOptions;
+    use crate::surface::volume::Volume;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum H {
+        Source,
+        Target,
+        Edge,
+    }
+    impl ClassObject for H {
+        fn class_kind(&self) -> ClassObjectKind {
+            if *self == Self::Edge {
+                ClassObjectKind::Edge
+            } else {
+                ClassObjectKind::Curve
+            }
+        }
+    }
+    struct Geometry {
+        source: Curve,
+        target: Curve,
+    }
+    impl ClassGeometry<H> for Geometry {
+        fn topology_zone_tol_3d(&self, h: H) -> Option<f64> {
+            (h == H::Edge).then_some(1e-6)
+        }
+        fn curve(&self, h: H) -> Option<&Curve> {
+            match h {
+                H::Source => Some(&self.source),
+                H::Target => Some(&self.target),
+                H::Edge => None,
+            }
+        }
+        fn surface(&self, _: H) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: H) -> Option<&Volume> {
+            None
+        }
+        fn point(&self, _: H) -> Option<Point3> {
+            None
+        }
+    }
+    fn geometry() -> Geometry {
+        let line = |a: Vec3, dir: Vec3| {
+            Curve::from(Line::bounded(
+                a,
+                dir,
+                &Extent1d::from_min_max(0., 1.),
+                &BoundedLineOptions {
+                    scale: 1.,
+                    dim: 3,
+                    ..Default::default()
+                },
+            ))
+        };
+        Geometry {
+            source: line(Vec3::ZERO, Vec3::new(1., 0., 0.)),
+            target: line(Vec3::new(0.5, -0.5, 2.1e-6), Vec3::new(0., 1., 0.)),
+        }
+    }
+    fn classification(k: &Kernel) -> CurveClassification<H> {
+        CurveClassification::with_curve_interval(k, H::Source, Extent1d::from_min_max(0., 1.), 1e-6)
+    }
+    #[test]
+    fn face_gap_threshold_changes_the_intersection_tolerance() {
+        let k = Kernel::default();
+        let geometry = geometry();
+        let surface = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::new(0., 0., 1.)));
+        let mut edge = BoundaryEdge {
+            edge: H::Edge,
+            curve: H::Target,
+            interval: Extent1d::from_min_max(0., 1.),
+            face_gap: Some(2e-6),
+            zone_tol_3d: 1e-6,
+            seam: None,
+        };
+        let options = IntersectEdgesOptions {
+            has_big_gaps: true,
+            ..Default::default()
+        };
+        let mut cc = classification(&k);
+        let original = cc.intervals().to_vec();
+        cc.intersect_edges(&k, &geometry, &[edge], &surface, options)
+            .unwrap();
+        assert_eq!(cc.intervals(), original);
+        edge.face_gap = Some(2.01e-6);
+        let error = cc
+            .intersect_edges(&k, &geometry, &[edge], &surface, options)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SolidError::Unported {
+                    upstream: "SmEdge::GetCurve",
+                    unit: "topology.edge",
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(cc.intervals(), original);
+    }
+    #[test]
+    fn missing_trim_does_not_mean_lazy_creation_in_the_fallback() {
+        let k = Kernel::default();
+        let mut geometry = geometry();
+        geometry.source = Curve::from(Line::bounded(
+            Vec3::ZERO,
+            Vec3::new(1., 0., 0.),
+            &Extent1d::from_min_max(0., 1.),
+            &BoundedLineOptions {
+                dim: 2,
+                ..Default::default()
+            },
+        ));
+        let surface = Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::new(0., 0., 1.)));
+        let cache = TrimSrfCache::new(surface.clone(), SurfaceCacheOptions::default());
+        let loops = [BoundaryLoop {
+            vertices: Vec::new(),
+            edges: vec![BoundaryEdgeuse {
+                edgeuse: H::Edge,
+                edge: BoundaryEdge {
+                    edge: H::Edge,
+                    curve: H::Target,
+                    interval: Extent1d::from_min_max(0., 1.),
+                    face_gap: None,
+                    zone_tol_3d: 1e-6,
+                    seam: None,
+                },
+                trim_curve: None,
+            }],
+        }];
+        let mut cc = classification(&k);
+        assert!(matches!(
+            cc.intersect_ts_bound(
+                &k,
+                &geometry,
+                &BoundaryFace {
+                    surface: &surface,
+                    loops: &loops,
+                    cache: &cache,
+                    cache_handle: &Some,
+                },
+                false
+            ),
+            Err(ref e) if e.intersect_failure()
+                == Some(&IntersectFailure::EdgeuseWithoutTrimCurve)
+                && e.sm_status() == Some(crate::error::SM_ERR_NULL_POINTER)
+        ));
+    }
+    #[test]
+    fn checked_drop_preserves_the_native_aliased_zero_guess() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let k = Kernel::default();
+        let net = (0..2)
+            .map(|u| {
+                (0..2)
+                    .map(|v| CPoint::new(1e6 * f64::from(u), 1e6 * f64::from(v), 0., NOW))
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0., 0., 1., 1.];
+        let surface = Surface::from(BSplineSurface::from_nurb(
+            NlSurface::new(net, 1, 1, knots.clone(), knots).unwrap(),
+            false,
+        ));
+        let source = Curve::from(Line::from_points(
+            Vec3::new(0.2, 0.5, 0.),
+            Vec3::new(0.8, 0.5, 0.),
+            2,
+        ));
+        let lift = lifted(&k, &source, &surface).unwrap();
+        // Native aliased-call probes return these exact parameter/gap pairs.
+        // Keeping the UV guess instead returns gap 0 for both points.
+        for (u, parameter) in [
+            (0.6315271935871615, 0.7192119893119358),
+            (0.7485310025864422, 0.9142183376440705),
+        ] {
+            let found = checked_vertex_drop(
+                &k,
+                &lift,
+                &Extent1d::from_min_max(0., 1.),
+                Vec3::new(1e6 * u, 5e5, 0.),
+                0.19999999999999998,
+            )
+            .unwrap();
+            assert!(found.success);
+            assert_eq!(found.parameter, parameter);
+            assert_eq!(found.distance, 1.1641532182693481e-10);
+        }
+    }
+
+    /// Handles of [`a_kept_source_cache_intersects_edges_as_fresh_caches`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum E {
+        Source,
+        Target(usize),
+        Edge(usize),
+    }
+    impl ClassObject for E {
+        fn class_kind(&self) -> ClassObjectKind {
+            match self {
+                Self::Edge(_) => ClassObjectKind::Edge,
+                _ => ClassObjectKind::Curve,
+            }
+        }
+    }
+    struct Edges {
+        source: Curve,
+        targets: Vec<Curve>,
+    }
+    impl ClassGeometry<E> for Edges {
+        fn topology_zone_tol_3d(&self, h: E) -> Option<f64> {
+            matches!(h, E::Edge(_)).then_some(1e-6)
+        }
+        fn curve(&self, h: E) -> Option<&Curve> {
+            match h {
+                E::Source => Some(&self.source),
+                E::Target(i) => self.targets.get(i),
+                E::Edge(_) => None,
+            }
+        }
+        fn surface(&self, _: E) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: E) -> Option<&Volume> {
+            None
+        }
+        fn point(&self, _: E) -> Option<Point3> {
+            None
+        }
+    }
+
+    /// The source curve's cache kept across the edges (and dropped after an edge with
+    /// hits, as the edge loops do) gives the solutions of a fresh cache for each edge.
+    #[test]
+    fn a_kept_source_cache_intersects_edges_as_fresh_caches() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::nurbs_crv::allocate_nurb_curve;
+
+        let k = Kernel::default();
+        // a planar cubic B-spline (not analytic, so the intersection reads the caches)
+        let pts = [[0.0, 0.0], [1.0, 2.0], [3.0, -1.0], [4.0, 1.0], [6.0, 0.0]];
+        let mut nurb = allocate_nurb_curve(4, 3, 8).unwrap();
+        for (d, s) in nurb.cpts_mut().iter_mut().zip(pts) {
+            *d = CPoint::new(s[0], s[1], 0.0, NOW);
+        }
+        nurb.knots_mut()
+            .copy_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+        let source = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+        let line = |a: Vec3, dir: Vec3, len: f64| {
+            Curve::from(Line::bounded(
+                a,
+                dir,
+                &Extent1d::from_min_max(0., len),
+                &BoundedLineOptions {
+                    scale: 1.,
+                    dim: 3,
+                    ..Default::default()
+                },
+            ))
+        };
+        let up = Vec3::new(0., 1., 0.);
+        let far = |y: f64| line(Vec3::new(-10., y, 0.), Vec3::new(1., 0., 0.), 1.);
+        // misses and crossings in turn: reuse after misses, a rebuild after each hit
+        let targets = vec![
+            far(20.),
+            line(Vec3::new(1., -5., 0.), up, 10.),
+            far(30.),
+            far(40.),
+            line(Vec3::new(2.5, -5., 0.), up, 10.),
+            line(Vec3::new(4., -5., 0.), up, 10.),
+            far(50.),
+        ];
+        let geometry = Edges { source, targets };
+        let cc = CurveClassification::with_curve_interval(
+            &k,
+            E::Source,
+            Extent1d::from_min_max(0., 1.),
+            1e-6,
+        );
+        let source_zone = src_zone_tol_3d_of(&k, Some(&cc));
+        let working = &geometry.source;
+        let mut kept = None;
+        let (mut hits, mut reused) = (0, 0);
+        for (i, target) in geometry.targets.iter().enumerate() {
+            let interval = target.natural_interval();
+            let edge = BoundaryEdge {
+                edge: E::Edge(i),
+                curve: E::Target(i),
+                interval,
+                face_gap: None,
+                zone_tol_3d: 1e-6,
+                seam: None,
+            };
+            let solve = |cache: &mut Option<CurveCache<Side>>| {
+                cc.edge_solutions(
+                    &k,
+                    &geometry,
+                    working,
+                    E::Source,
+                    source_zone,
+                    &edge,
+                    IntersectEdgesOptions::default(),
+                    cache,
+                )
+                .unwrap()
+            };
+            let fresh = solve(&mut None);
+            if kept.is_some() {
+                reused += 1;
+            }
+            let with_kept = solve(&mut kept);
+            assert!(kept.is_some());
+            assert_eq!(format!("{with_kept:?}"), format!("{fresh:?}"), "edge {i}");
+            if !with_kept.0.is_empty() {
+                hits += 1;
+                kept = None;
+            }
+        }
+        assert_eq!(hits, 3);
+        assert!(reused >= 3);
+    }
+
+    /// A circle of radius 10 resting on a line touches it at one point. The range the solve
+    /// reports around the touch, where the two are within tolerance, becomes that point; a
+    /// range along a parallel line as near as the tolerance allows, or around a line
+    /// crossing it at a small angle, stays a range.
+    #[test]
+    fn a_tangential_touch_is_the_point_of_closest_approach() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::det;
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(
+            Vec3::new(0., 10., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(-1., 0., 0.),
+        );
+        let Ok(circle) = Ellipse::create_canonical_circle(&k, &frame, 10., None, None) else {
+            panic!("a circle of radius 10");
+        };
+        let circle = Curve::from(circle);
+        // The line from `a` along the unit `dir`, its parameter the distance from `a`.
+        let line = |a: Vec3, dir: Vec3, length: f64| {
+            Curve::from(Line::bounded(
+                a,
+                dir,
+                &Extent1d::from_min_max(0., length),
+                &BoundedLineOptions {
+                    scale: 1.,
+                    dim: 3,
+                    ..Default::default()
+                },
+            ))
+        };
+        let range = |t: [f64; 2], u: [f64; 2]| {
+            let mut s = Solution::<H>::new();
+            s.solution_type = SolutionType::RangeOfValues;
+            s.num_variables = 2;
+            s.start.parameters[0] = t[0];
+            s.start.parameters[1] = u[0];
+            s.end.parameters[0] = t[1];
+            s.end.parameters[1] = u[1];
+            s
+        };
+        // The circle touches y = 0 at (0, 0, 0). The point at angle a from there is
+        // (10 sin a, 10 (1 - cos a)): 2.0e-5 above the line at a = 0.002, 5.0e-6 at
+        // a = -0.001. Its circle parameter is found by an exact drop, whatever the
+        // circle's parameterisation.
+        let tangent = line(Vec3::new(-5., 0., 0.), Vec3::new(1., 0., 0.), 10.);
+        let span = Extent1d::from_min_max(0., 10.);
+        let on_circle = |a: f64| {
+            let p = Vec3::new(10. * det::sin(a), 10. * (1. - det::cos(a)), 0.);
+            let dropped = circle
+                .drop_point(
+                    &k,
+                    &circle.natural_interval(),
+                    p,
+                    None,
+                    1e-12,
+                    None,
+                    SolverOperation::Minimize,
+                )
+                .unwrap();
+            assert!(dropped.success);
+            dropped.parameter
+        };
+        let (a, b) = (-0.001_f64, 0.002_f64);
+        let mut s = range(
+            [on_circle(a), on_circle(b)],
+            [5. + 10. * det::sin(a), 5. + 10. * det::sin(b)],
+        );
+        collapse_tangent_touch(&k, &circle, &tangent, &span, 4e-5, &mut s).unwrap();
+        assert_eq!(s.solution_type, SolutionType::SingleValue);
+        let (t, u) = (s.start.parameters[0], s.start.parameters[1]);
+        let touch = circle.evaluate_point(&k, t).unwrap();
+        assert!(touch.length() < 1e-4, "touch at {touch:?}");
+        assert!((u - 5.).abs() < 1e-4, "line parameter {u}");
+        let gap = circle
+            .evaluate_point(&k, t)
+            .unwrap()
+            .distance(tangent.evaluate_point(&k, u).unwrap());
+        assert!(gap < 1e-9, "gap {gap}");
+        // Two parallel lines 3e-5 apart overlap within the tolerance: no touch.
+        let near = line(Vec3::new(-5., 3e-5, 0.), Vec3::new(1., 0., 0.), 10.);
+        let mut s = range([2., 8.], [2., 8.]);
+        let before = s;
+        collapse_tangent_touch(&k, &near, &tangent, &span, 4e-5, &mut s).unwrap();
+        assert_eq!(s, before);
+        // A line crossing it at a small angle, 3e-5 off at the range's ends: it meets the
+        // line, but crossing, not touching.
+        let slope = 1e-5_f64;
+        let length = 10. * (1. + slope * slope).sqrt();
+        let crossing = line(
+            Vec3::new(-5., -5. * slope, 0.),
+            Vec3::new(10., 10. * slope, 0.) * (1. / length),
+            length,
+        );
+        let mut s = range([2. * length / 10., 8. * length / 10.], [2., 8.]);
+        let before = s;
+        collapse_tangent_touch(&k, &crossing, &tangent, &span, 4e-5, &mut s).unwrap();
+        assert_eq!(s, before);
+        // A line just above the touch, at height h, cuts the circle twice, at
+        // x = +-sqrt(20 h) (the circle's height there is x^2 / 20, to first order): two
+        // crossings, not a touch, though the curves stay within the tolerance over the
+        // whole range. The range runs to where the circle is 4e-5 above the line, at angle
+        // a with 10 (1 - cos a) = h + 4e-5 either side. Between the crossings the line
+        // cuts a lens of depth h, above the floor of a touch (4e-7) for every h here.
+        for h in [5e-7_f64, 1e-6, 2e-6, 5e-6, 1e-5, 2e-5, 3.5e-5] {
+            let secant = line(Vec3::new(-5., h, 0.), Vec3::new(1., 0., 0.), 10.);
+            let a = det::acos(1. - (h + 4e-5) / 10.);
+            let mut s = range(
+                [on_circle(-a), on_circle(a)],
+                [5. - 10. * det::sin(a), 5. + 10. * det::sin(a)],
+            );
+            let before = s;
+            collapse_tangent_touch(&k, &circle, &secant, &span, 4e-5, &mut s).unwrap();
+            assert_eq!(s, before, "a secant at height {h} collapsed to a point");
+        }
+        // Below the floor the lens is no deeper than a touch's own gap may be: the curves
+        // stay within 2e-7 of each other between the crossings, and the range is a touch.
+        let h = 2e-7_f64;
+        let shallow = line(Vec3::new(-5., h, 0.), Vec3::new(1., 0., 0.), 10.);
+        let a = det::acos(1. - (h + 4e-5) / 10.);
+        let mut s = range(
+            [on_circle(-a), on_circle(a)],
+            [5. - 10. * det::sin(a), 5. + 10. * det::sin(a)],
+        );
+        collapse_tangent_touch(&k, &circle, &shallow, &span, 4e-5, &mut s).unwrap();
+        assert_eq!(s.solution_type, SolutionType::SingleValue);
+    }
+}

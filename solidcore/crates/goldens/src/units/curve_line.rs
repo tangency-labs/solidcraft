@@ -1468,7 +1468,7 @@ fn gen_case(rng: &mut Rng) -> Inputs {
     let n = 1 + rng.below(5) as usize;
     let mut ops: Vec<OpIn> = (0..n).map(|_| gen_op(rng)).collect();
     // `SmBSplineCurve::DeformToEndPointTargets` indexes past its arrays when the
-    // degree elevation of a degenerate NURB fails (see plan/findings.md): only the first
+    // degree elevation of a degenerate NURB fails: only the first
     // op on a regular line may deform into a new B-spline
     for (k, op) in ops.iter_mut().enumerate() {
         if let OpIn::Deform {

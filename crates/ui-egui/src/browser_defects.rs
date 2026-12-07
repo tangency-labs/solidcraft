@@ -8,11 +8,11 @@ use solidcraft_engine::doc::{Document, Model, ModelBody};
 
 use crate::ui_kit::StatusTip;
 
-/// What a body's row says about the flaws its import noted in the part it was made from.
-/// `None` when the import noted none (or no import made it).
+/// What a body's row says about the flaws its import or partial repair noted in the part.
+/// `None` when none remain.
 pub(crate) fn body_tip(model: &Model, body: &ModelBody) -> Option<StatusTip> {
-    let issues = import_defects::body_import_issues(model, body);
-    (!issues.is_empty()).then(|| tip(&body.name, solidcraft_ui_text::tr("browser.defect_body").to_string(), &issues))
+    let issues = import_defects::body_issues(model, body);
+    (!issues.is_empty()).then(|| tip(&body.name, tr!("browser.defect_body").to_string(), &issues))
 }
 
 /// What each component's row says about the parts of it its import could not bring in, by
@@ -32,7 +32,7 @@ pub(crate) fn component_tips(doc: &Document, model: &Model) -> BTreeMap<u64, Sta
 
 /// The row's name, the sentence, then each note as the import words it.
 fn tip(head: &str, warning: String, issues: &[&ImportIssue]) -> StatusTip {
-    let mut tail = solidcraft_ui_text::tr("import_report.details").to_string();
+    let mut tail = tr!("import_report.details").to_string();
     for issue in issues {
         tail.push('\n');
         tail.push_str(&issue.detail);

@@ -4,7 +4,7 @@
 //! kernel's own form ([`Queries::Query`]), held by the router; so is a face's exact surface
 //! ([`Queries::FaceSurface`]), which finds the point of it nearest a given point.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcore_record::brep::Brep;
 
 use crate::Backend;
@@ -31,6 +31,35 @@ pub struct SurfacePoint {
     pub point: [f64; 3],
     /// Its distance from the given point.
     pub distance: f64,
+}
+
+/// Position, outward unit normal, and area scale of a B-rep face at one parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceSurfaceSample {
+    /// Point in model coordinates, in mm.
+    pub point: [f64; 3],
+    /// Unit normal in the sense of the face's outward use.
+    pub normal: [f64; 3],
+    /// Area element in mm² per unit of parameter area.
+    pub jacobian: f64,
+}
+
+/// A face available for measurement on its surface and trims.
+pub trait TrimmedFace {
+    /// The parameter ranges, in order `[[u_min, u_max], [v_min, v_max]]`.
+    fn uv_bounds(&self) -> [[f64; 2]; 2];
+
+    /// The interior spans of the v line at `u`. An empty list is a valid line with no interior.
+    /// `None` means the kernel could not determine the spans.
+    fn v_spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>>;
+
+    /// Evaluate the surface within its parameter box. Use the spans or trim samples to select
+    /// points on the trimmed face. `None` means the kernel could not evaluate the sample.
+    fn sample(&self, uv: [f64; 2]) -> Option<FaceSurfaceSample>;
+
+    /// Points on the trim curves in UV, including their endpoints. The samples help locate
+    /// extrema but do not enclose them.
+    fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>>;
 }
 
 /// Where a ray meets a face of a body (the router's `Body::face_hits_by_ray`).
@@ -100,10 +129,21 @@ pub trait Queries: Backend {
     /// curve and its direction there, a face through it meant to face along that direction crossed
     /// with `normal`.
     fn query_faces_against(&self, query: &Self::Query<'_>, normal: Vec3, samples: &[(Vec3, Vec3)], accept: f64) -> Vec<usize>;
-    /// Where the ray from `o` along `d` meets the faces ahead of `o`: each meeting's distance, face
-    /// and point, nearest first; the first face it cannot meet exactly (a torus, a spline, a
-    /// revolution or a blend) as the error.
-    fn query_ray(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize>;
+    /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
+    /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first;
+    /// the first face it cannot meet exactly (a torus, a spline, a revolution or a blend) and may
+    /// reach as the error.
+    fn query_ray(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize>;
+    /// As `query_ray`, but answering what it can: the meetings with every face the ray meets
+    /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
+    /// meeting given is certain; the untested face could come before it.
+    fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
+
+    /// Whether face `face`'s NURBS form turns its natural normal against its surface's: a
+    /// shell's `forward` is about the face's surface, so the side the form is used on is
+    /// `forward != turns`. `Some(false)` for a face without a form or whose form is its
+    /// geometry (a blend, a sweep); `None` where the form does not evaluate.
+    fn face_form_turns(&self, face: &solidcore_record::brep::Face) -> Option<bool>;
 
     /// A body face's exact surface, in the kernel's own form.
     type FaceSurface: std::fmt::Debug;

@@ -128,7 +128,7 @@ pub struct EditTraceParams {
 }
 
 /// `occurrence`: an id or a name (0 or "root" is the root), or an occurrence path of ids.
-fn some_occurrence<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+pub(super) fn some_occurrence<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     match Value::deserialize(d)? {
         Value::Array(ids) if ids.len() > MAX_PATH => Err(D::Error::custom(whole(format!("an occurrence path has at most {MAX_PATH} ids")))),
         Value::Array(ids) if ids.iter().any(|v| v.as_u64().is_none()) => Err(D::Error::custom(whole("an occurrence path lists occurrence ids"))),
@@ -137,7 +137,7 @@ fn some_occurrence<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
     }
 }
 
-fn occurrence_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn occurrence_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "description": "The part the point is on: an occurrence's id (a number) or name (0 or \"root\": the root), at its first placement, or an occurrence path of ids (one instance inside sub-assemblies, at most 64).",
         "anyOf": [
@@ -148,7 +148,7 @@ fn occurrence_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// `point`: `[x, y, z]` or `{x, y, z}` of finite numbers, smaller than 1e7 mm in size.
-fn some_point<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+pub(super) fn some_point<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
     match crate::params::vec3(&v) {
         Some(at) if at.len() < MAX_POINT => Ok(Some(v)),
@@ -156,7 +156,7 @@ fn some_point<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error
     }
 }
 
-fn point_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn point_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "description": "The traced point, in world coordinates (mm) where the parts are placed now: [x, y, z] or {x, y, z}, smaller than 1e7 mm from the origin.",
         "anyOf": [

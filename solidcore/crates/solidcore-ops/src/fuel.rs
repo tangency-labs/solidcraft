@@ -91,6 +91,14 @@ pub fn within<R>(fuel: Fuel, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// How many polar boxes of surface patches the kernel computed on this thread so far: a count
+/// of work (each a pass over a patch's control net), the same on every machine. A test reads it
+/// before and after a call to see that call's work; counting changes nothing the kernel computes.
+#[must_use]
+pub fn polar_boxes_built() -> u64 {
+    solidcore::surface::surface_cache::p1::polar_boxes_built()
+}
+
 /// The fuel over this thread's ops calls, to hand to the threads its work starts.
 #[must_use]
 pub fn current() -> Fuel {

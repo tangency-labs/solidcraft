@@ -1,12 +1,12 @@
 # The source files whose change reruns this area of the kernel rig (scripts/ci/kernel_rig_plan.py),
 # besides the shared core in ../PATHS-ALL. One git pathspec glob a line, relative to the
 # repository root; `#` starts a comment.
-# Modelled and cosmetic threads, tapped holes, and the thread and pipe-thread catalogues.
+# Modelled and cosmetic threads, tapped holes, and the app's side of the thread library (the
+# library itself, solidcore's `threads`, is in ../PATHS-ALL with the rest of solidcore).
 crates/doc/src/eval_thread.rs
 crates/doc/src/hole_reference.rs
-crates/doc/src/pipe_thread_catalog.rs
-crates/doc/src/pipe_thread_sizes.rs
-crates/doc/src/thread_catalog.rs
 crates/doc/src/thread_forms.rs
 crates/engine/src/cosmetic_threads.rs
-crates/kernel/src/helix.rs
+crates/kernel-solidcore/src/backend/threads.rs
+crates/kernel-solidcore/src/helix.rs
+crates/kernel/src/threads.rs

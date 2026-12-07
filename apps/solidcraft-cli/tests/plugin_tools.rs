@@ -84,13 +84,16 @@ fn plugin_help_lists_each_operation_and_each_operation_has_its_own_help() {
     assert!(check.status.success(), "{}", text(&check.stderr));
     let test = cli(&["plugin", "test", "--help"]);
     assert!(test.status.success(), "{}", text(&test.stderr));
-    let (both, check, test) = (text(&both.stdout), text(&check.stdout), text(&test.stdout));
+    let precompile = cli(&["plugin", "precompile", "--help"]);
+    assert!(precompile.status.success(), "{}", text(&precompile.stderr));
+    let (both, check, test, precompile) = (text(&both.stdout), text(&check.stdout), text(&test.stdout), text(&precompile.stdout));
+    assert!(precompile.contains("solidcraft-cli plugin precompile") && !precompile.contains("solidcraft-cli plugin check"), "{precompile}");
     assert!(both.contains("solidcraft-cli plugin check") && both.contains("solidcraft-cli plugin test"), "{both}");
     assert!(check.contains("solidcraft-cli plugin check") && !check.contains("solidcraft-cli plugin test"), "{check}");
     assert!(test.contains("solidcraft-cli plugin test") && !test.contains("solidcraft-cli plugin check"), "{test}");
-    // `plugin --help` is both operations' help, one after the other.
+    // `plugin --help` is every operation's help, one after the other.
     let body = |usage: &str| usage.strip_prefix("usage:\n").unwrap_or_default().to_string();
-    assert_eq!(both, format!("usage:\n{}{}", body(&check), body(&test)));
+    assert_eq!(both, format!("usage:\n{}{}{}", body(&check), body(&test), body(&precompile)));
 }
 
 /// #19237: an argument that is not a plugin says what was expected (the plugin's package folder,
@@ -171,7 +174,7 @@ fn test_runs_the_packages_cases_on_the_real_host() {
     let path = package(&scratch.0, &command_manifest(), &command_component("call $box"), &[("one-box", one_box.clone())]);
     let out = scratch.0.join("out");
     let output = cli(&["plugin", "test", &path, "--json", "--out", &out.to_string_lossy()]);
-    assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
     assert_eq!(report["cases"][0]["name"], "one-box");
@@ -237,7 +240,8 @@ fn a_json_design_a_case_runs_on_is_not_read_as_a_case() {
     made.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     std::fs::write(Path::new(&path).join("tests/plate.json"), serde_json::to_vec(&*made.doc).unwrap()).unwrap();
     let output = cli(&["plugin", "test", &path, "--json"]);
-    assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+    // How it exited, code or signal (#26983): it has failed now and then with a passing report.
+    assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
     assert_eq!(report["cases"][0]["name"], "on-plate", "{report}");
@@ -283,7 +287,7 @@ fn test_user_settings_are_isolated_from_the_user_and_other_cases() {
                 .env("SOLIDCRAFT_SETTINGS_DIR", &settings)
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+            assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
             let report: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!((report["passed"].as_u64(), report["failed"].as_u64()), (Some(2), Some(0)), "{report}");
             assert_eq!(std::fs::read(&record).unwrap(), saved);
@@ -305,7 +309,7 @@ fn an_exporter_without_folder_grants_runs_default_and_explicit_cases() {
             std::fs::write(Path::new(&path).join("tests/write.json"), case.to_string()).unwrap();
         }
         let output = cli(&["plugin", "test", &path, "--json"]);
-        assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+        assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
         assert_eq!(report["cases"][0]["name"], name);
@@ -444,4 +448,11 @@ fn plugin_test_approves_requested_fuel_by_default_and_accepts_explicit_fuel_gran
     );
     let output = cli(&["plugin", "test", &path]);
     assert!(output.status.success(), "{}\n{}", text(&output.stdout), text(&output.stderr));
+}
+
+#[test]
+fn precompile_refuses_unknown_plugin() {
+    let output = cli(&["plugin", "precompile", "missing-precompile-plugin"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("plugin"));
 }

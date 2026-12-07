@@ -1,5 +1,5 @@
 //! Analytic cursor oracle plus feasibility checks on every accepted continuation step.
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, Sketch, move_line_towards, move_point_towards, solve};
 

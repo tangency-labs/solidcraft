@@ -1,0 +1,1 @@
+assets/sheet-metal/standard-library.json

@@ -11,7 +11,7 @@ fn paint(ctx: &Context, tokens: &Tokens, figure: SizeFigure, advanced: bool, wid
             ui,
             tokens,
             figure,
-            &FigureState::from_panel(&crate::weld_panel::WeldPanelState { advanced_open: advanced, partial_penetration: true, ..Default::default() }),
+            &from_panel(&crate::weld_panel::WeldPanelState { advanced_open: advanced, partial_penetration: true, ..Default::default() }),
             width,
         );
         assert_eq!(response.response.sense, Sense::hover());
@@ -152,7 +152,7 @@ fn dimensions_have_exact_tips_and_outside_tails() {
                 tokens: &tokens,
                 figure: SizeFigure::Fillet,
                 letters: Default::default(),
-                state: &FigureState::from_panel(&crate::weld_panel::WeldPanelState::default()),
+                state: &from_panel(&crate::weld_panel::WeldPanelState::default()),
             };
             drawing.dimension(pos2(0., 0.), pos2(10., 0.), outside);
         });
@@ -234,7 +234,7 @@ fn figure_state_redraws_contour_blend_side_sizes_penetration_and_tack_mode() {
     let tokens = Tokens::light();
     let draw = |figure, panel: &WeldPanelState| {
         let mut output = ctx.run_ui(RawInput::default(), |ui| {
-            paint_size_figure(ui, &tokens, figure, &FigureState::from_panel(panel), 176.);
+            paint_size_figure(ui, &tokens, figure, &from_panel(panel), 176.);
         });
         output.textures_delta.clear();
         for shape in &output.shapes {
@@ -303,7 +303,7 @@ fn advanced_dimensions_change_their_drawn_geometry() {
     let geometry = |figure, panel: &WeldPanelState| {
         let ctx = Context::default();
         let mut output = ctx.run_ui(RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 500.))), ..Default::default() }, |ui| {
-            paint_size_figure(ui, &Tokens::light(), figure, &FigureState::from_panel(panel), 176.);
+            paint_size_figure(ui, &Tokens::light(), figure, &from_panel(panel), 176.);
         });
         output.textures_delta.clear();
         let shapes: Vec<_> = output.shapes.into_iter().filter(|s| !matches!(&s.shape, Shape::Text(_))).collect();
@@ -383,7 +383,7 @@ fn span_fields_do_not_replace_tack_size_fields_in_the_sketch() {
     panel.span_count = "3".into();
     panel.span_length = "10".into();
     panel.span_pitch = "40".into();
-    let figure = FigureState::from_panel(&panel);
+    let figure = from_panel(&panel);
     assert_eq!(figure.values.get("n"), Some(&7.));
     assert_eq!(figure.values.get("l"), Some(&5.));
     assert_eq!(figure.values.get("e"), Some(&20.));

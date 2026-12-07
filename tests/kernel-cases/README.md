@@ -201,6 +201,70 @@ longer has. A new command gets an `EXEMPT` line before `[to cover]` whose reason
 is tested: its kernel case in solidcore's corpus, or its test in its area's test file. The build
 job runs for this check on any change to `crates/engine/src/cmd/`, a recipe or `EXEMPT`, even when no area does.
 
+## The speed and quality gate
+
+A case can keep its right answer and still get much worse: 10 times slower, or with a mesh 15
+times as dense and no longer closed (#25995). The rig grades answers, so such a change merged
+green; 15 were reported in one month (#26304). On pull requests, merge groups and batches, the rig
+compares every case of its areas, and the ladder, with **what main recorded for the same case** on
+its own rig run of the main commit the change is merged onto (`xtask/src/kernel_perf.rs`). Every
+run on main keeps its `results.json` (90 days), so nothing more is built for a pull request. When
+main has no finished run of that commit (a newer push cancelled it), a main run of a commit with the
+same kernel code and cases counts; failing that, main's last run before it is compared in
+report-only mode (a difference may be main's own change), and with none the gate is left out with a
+warning. `cargo xtask perf` runs the same comparison locally against a build of main, both builds
+on one machine:
+
+| A case fails when the change makes it | Measured |
+|---|---|
+| more than 2× **and** 0.25 s slower | the commands' time (`seconds`); a case over the line on its first run gets 3 more runs on this build (on each build, alternating, locally), and fails only when the fastest of them is still that much slower |
+| open its mesh (closed on the base), its holes 2× as many edges and 10 more, or more bodies unmeshed | `mesh`: each body's mesh (at the case's `tolerance.mesh_mm`, else 0.01 mm when it asks for `watertight`, else 0.1 mm), its open and over-shared edges |
+| 2× as dense (and 1,000 triangles more), or 2× the faces (and 10 more) | `mesh.triangles` (when the same bodies meshed on both), `measured.faces` |
+| call into the kernel 2× as often (and 100 calls more) **and** be 1.3× slower | `work`: how many times each profiler span ran; `calls.solidcore` is the calls into the kernel. The counts are the same in every run, so they prove a slowdown real; more calls alone (a cheaper algorithm may make more) is a warning |
+
+From 1.3× slower (and 0.25 s more) it is a warning; a case 2× faster or with a mesh half as dense,
+or one that now passes checks it failed, is reported as better. A case whose status changed is not
+compared: one that now fails is the rig's own gate's, and one that now passes does more by design.
+Every failure says where the time or the calls went, what it means and what to do; the verdict goes
+to the shard's job summary and, on GitHub, an annotation per case; every case's numbers go to
+`perf.json` beside `results.json`. The repository variable `KERNEL_PERF_GATE=warn` reports without
+failing, for a rollout.
+
+The thresholds are far outside the noise. The gate on one build against itself, on a quiet
+machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and
+by at most 1.45× on a machine busy with other work (170 cases, #26304). Between two of main's own CI
+runs on different runners, a case's time differed by 1.11× at the median and 1.30× at most. A
+slow runner only adds time, and this build's fastest of 4 runs is what is compared, so a failure is
+the change's, not the runner's. The exact signals (faces, the mesh, the kernel calls) are the same
+on every machine. **What the gate does not catch:** smaller slowdowns, which add up over many
+changes. Nothing catches them yet: a nightly comparison with the best version is a planned
+follow-up of #26304, not part of this gate.
+
+**A slowdown worth its price** (an exact result where an approximate one was, a case that used to
+be refused) is accepted in [`SLOWDOWNS_ACCEPTED`](SLOWDOWNS_ACCEPTED): `<case> <limit> <why>`, one
+line a case, where the limit is how many times as slow the case may get (`3x`): past it, it fails
+again. The line is the author's request; **a maintainer decides**, as they decide what goes into
+main: the PR checks fail a pull request that adds a line until a maintainer adds the
+`slowdown-accepted` label (the check re-runs when the label is added, and fails again if it is
+taken off). When a later push fixes the slowdown instead, nobody has to unblock anything: the gate
+passes, it asks to remove the line it no longer needs, and once the pull request adds no line the
+PR checks take the label off again (best effort: a fork's token can't), so an old approval never
+stands for a line a later push adds. A line counts only for the change that adds it, or raises its limit (the gate compares the list with the base's, and a raised limit needs the label like a new line; a reworded reason does not);
+once merged, the base has the slowdown too and the line stays as its record. A line for a case
+the change does not make slower or worse fails, as does one naming no case.
+
+**Before pushing** a change that can affect geometry or speed, run the same comparison:
+
+```sh
+cargo xtask perf                      # the areas this change reaches (CI's plan) and the ladder, against upstream/main
+cargo xtask perf --area fillets       # one area; --ladder, --all; --base REF for another base
+cargo xtask perf --cli A --base-cli B # two builds you already have
+```
+
+It builds the base in `target/perf-base` (a worktree at the merge-base, kept so the next build is
+incremental). By hand: `cargo xtask kernel-cases [--ladder] [--area A] --cli BIN --base-cli BASE
+--accepted-base FILE`.
+
 ## The complexity ladder
 
 `ladder/` orders kernel operations by complexity instead of by where they went wrong: tiers from

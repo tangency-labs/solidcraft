@@ -8,7 +8,7 @@
 //! floors an arc's tolerance at a millionth of its radius and caps a piece at 4096 steps, both
 //! coarser than asked, without a word.
 
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 use solidcraft_geom::paper::{GridPath, GridPoint, Invalid, Piece};
 use solidcraft_geom::prelude::*;
 

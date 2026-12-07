@@ -2,7 +2,8 @@
 //! error, and the sketch always stays sound (it solves, every point is finite, nothing
 //! degenerate is left behind).
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;

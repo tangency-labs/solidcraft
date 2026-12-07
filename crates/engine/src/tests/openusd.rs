@@ -3,7 +3,7 @@
 //! file, the prim tree as nested components. Expected boxes are those the design's own
 //! dimensions give; nothing is taken from SolidCraft's output.
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;

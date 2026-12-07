@@ -1,6 +1,6 @@
 //! A model's footprint for a display picture: the shadow a preview draws under it.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use crate::{Camera, Scene};
 

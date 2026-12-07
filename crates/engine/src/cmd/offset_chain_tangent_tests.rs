@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 //! #11597: offsetting a chain of an arc, a line and a spline.
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -45,15 +46,26 @@ fn offsetting_an_arc_line_and_spline_chain_works() {
     }
 }
 
-/// The 1 mm chain offset is the right curve, not just some curve: the chain's two ends are offset
-/// by exactly 1 mm. On main this fails with "offset source has a stationary tangent" (#11597).
+/// The 1 mm chain offset is the right curves, not just some curves: the chain's two ends are
+/// offset by exactly 1 mm. On main this fails with "offset source has a stationary tangent"
+/// (#11597). The chain meets without a corner, so its offset is one curve per kind (#4590 on the
+/// tracker): the arc's an arc, the line's a line, the spline's a spline.
 #[test]
 fn the_chain_offset_ends_lie_one_millimetre_from_the_source_ends() {
     let (mut s, ids) = chain();
     let r = run(&mut s, "sketch.offset", json!({"curves": ids, "distance": 1.0, "chain": true}));
     let curves = r["curves"].as_array().unwrap();
-    assert_eq!(curves.len(), 1, "the chain offsets to one curve: {curves:?}");
     let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let kinds: Vec<&str> = curves
+        .iter()
+        .map(|c| match sk.curves[sk.curve_index(c.as_str().unwrap()).unwrap()].kind {
+            solidcraft_sketch::CurveKind::Arc { .. } => "arc",
+            solidcraft_sketch::CurveKind::Line { .. } => "line",
+            solidcraft_sketch::CurveKind::Spline { .. } => "spline",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["arc", "line", "spline"], "the chain offsets to one curve per kind: {curves:?}");
     let ends: Vec<_> = curves
         .iter()
         .flat_map(|c| {

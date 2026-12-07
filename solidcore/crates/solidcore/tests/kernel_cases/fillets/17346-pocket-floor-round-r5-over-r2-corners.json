@@ -1,0 +1,509 @@
+{
+  "area": "fillets",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                40.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                40.0,
+                20.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                20.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                20.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                20.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 10.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                30.0,
+                0.0,
+                10.0
+              ],
+              "start": [
+                10.0,
+                0.0,
+                10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                30.0,
+                10.0,
+                10.0
+              ],
+              "start": [
+                30.0,
+                0.0,
+                10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                10.0,
+                10.0,
+                10.0
+              ],
+              "start": [
+                30.0,
+                10.0,
+                10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                10.0,
+                0.0,
+                10.0
+              ],
+              "start": [
+                10.0,
+                10.0,
+                10.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b1",
+        "b2"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b3"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  10.0,
+                  10.0,
+                  10.0
+                ],
+                [
+                  10.0,
+                  10.0,
+                  20.0
+                ]
+              ],
+              "index": 19
+            },
+            {
+              "at": [
+                [
+                  30.0,
+                  10.0,
+                  10.0
+                ],
+                [
+                  30.0,
+                  10.0,
+                  20.0
+                ]
+              ],
+              "index": 21
+            }
+          ],
+          "points": [
+            [
+              10.0,
+              10.0,
+              15.0
+            ],
+            [
+              30.0,
+              10.0,
+              15.0
+            ]
+          ],
+          "tolerance": 0.01
+        },
+        "kind": "round",
+        "sizes": [
+          2.0,
+          2.0
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  28.0,
+                  10.0,
+                  10.0
+                ],
+                [
+                  12.0,
+                  10.0,
+                  10.0
+                ]
+              ],
+              "index": 22
+            },
+            {
+              "at": [
+                [
+                  30.0,
+                  0.0,
+                  10.0
+                ],
+                [
+                  30.0,
+                  8.0,
+                  10.0
+                ]
+              ],
+              "index": 24
+            },
+            {
+              "at": [
+                [
+                  30.0,
+                  8.0,
+                  10.0
+                ],
+                [
+                  28.0,
+                  10.0,
+                  10.0
+                ]
+              ],
+              "index": 25
+            },
+            {
+              "at": [
+                [
+                  12.0,
+                  10.0,
+                  10.0
+                ],
+                [
+                  10.0,
+                  8.0,
+                  10.0
+                ]
+              ],
+              "index": 26
+            },
+            {
+              "at": [
+                [
+                  10.0,
+                  8.0,
+                  10.0
+                ],
+                [
+                  10.0,
+                  0.0,
+                  10.0
+                ]
+              ],
+              "index": 27
+            }
+          ],
+          "points": [
+            [
+              20.0,
+              10.0,
+              10.0
+            ],
+            [
+              30.0,
+              4.0,
+              10.0
+            ],
+            [
+              29.414213562373096,
+              9.414213562373096,
+              10.0
+            ],
+            [
+              10.585786437626904,
+              9.414213562373096,
+              10.0
+            ],
+            [
+              10.0,
+              4.0,
+              10.0
+            ]
+          ],
+          "tolerance": 0.01
+        },
+        "kind": "round",
+        "sizes": [
+          5.0,
+          5.0,
+          5.0,
+          5.0,
+          5.0
+        ]
+      }
+    }
+  ],
+  "case": "17346-pocket-floor-round-r5-over-r2-corners",
+  "expected": {
+    "body_count": 1,
+    "faces": 17,
+    "method": "40x20x20 box minus 20x10x10 open pocket (V0 = 14000 mm^3), two vertical r=2 rounds of height 10 add 80 - 20*pi. The floor R=5 chain has three straight segments of remaining length (10-5) + (20-10) + (10-5) = 20 mm, adding 20 * (1 - pi/4) * 25 = 500 - 125*pi. Two tight-corner patches (R=5, r=2) add 2 * (5/3) * (25 - (1 - pi/4) * 4) = 70 + (10/3)*pi. Total exact analytic volume: 14650 - (425/3)*pi = 14204.941040741447 mm^3. Faces: 17.",
+    "outcome": "solid",
+    "seam_tolerance_basis": "Extruded operands carry a 2e-5 mm intersection tolerance; fillet preparation exports 8e-5 mm on blend seams. Each tight-corner boundary is an exact quarter-circle on the vertical cylinder or an exact quarter-ellipse on the flanking R=5 cylinder meeting G1 (normal dot = 1.0): require endpoints within 1e-9 mm, outward-normal dot within 1e-9 of 1.0, and every sampled edge/face gap plus rounding bound within 1e-6 mm.",
+    "seams": [
+      {
+        "ends": [
+          [
+            10.0,
+            8.0,
+            15.0
+          ],
+          [
+            12.0,
+            10.0,
+            15.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            10.0,
+            8.0,
+            15.0
+          ],
+          [
+            15.0,
+            5.0,
+            10.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            12.0,
+            10.0,
+            15.0
+          ],
+          [
+            15.0,
+            5.0,
+            10.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            30.0,
+            8.0,
+            15.0
+          ],
+          [
+            28.0,
+            10.0,
+            15.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            30.0,
+            8.0,
+            15.0
+          ],
+          [
+            25.0,
+            5.0,
+            10.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            28.0,
+            10.0,
+            15.0
+          ],
+          [
+            25.0,
+            5.0,
+            10.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      }
+    ],
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#17346"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "volume_mm3": 14204.941040741447,
+    "what": "40x20x20 block with 20x10x10 open pocket whose vertical corners are rounded r=2, then the entire floor tangent chain rounded R=5 (> r)"
+  },
+  "expressible": true,
+  "gallery_note": "Floor R=5 tangent chain sweeps past r=2 vertical pocket corners (#17346) via two certified TightCorner patches meeting G1 along all six boundary seams.",
+  "operation_expressible": true,
+  "result": [
+    {
+      "made": "b5"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#17346"
+  ],
+  "ungraded": [],
+  "what": "40x20x20 block with 20x10x10 open pocket whose vertical corners are rounded r=2, then the entire floor tangent chain rounded R=5 (> r)",
+  "why_not": []
+}

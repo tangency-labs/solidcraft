@@ -1,0 +1,469 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b10": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b14": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b15": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b18": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b9": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 8.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        45.0,
+        -45.0,
+        0.0
+       ],
+       "start": [
+        -45.0,
+        -45.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        45.0,
+        45.0,
+        0.0
+       ],
+       "start": [
+        45.0,
+        -45.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -45.0,
+        45.0,
+        0.0
+       ],
+       "start": [
+        45.0,
+        45.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -45.0,
+        -45.0,
+        0.0
+       ],
+       "start": [
+        -45.0,
+        45.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 8.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        20.0,
+        -12.0,
+        3.0
+       ],
+       "start": [
+        -20.0,
+        -12.0,
+        3.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        20.0,
+        12.0,
+        3.0
+       ],
+       "start": [
+        20.0,
+        -12.0,
+        3.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -20.0,
+        12.0,
+        3.0
+       ],
+       "start": [
+        20.0,
+        12.0,
+        3.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -20.0,
+        -12.0,
+        3.0
+       ],
+       "start": [
+        -20.0,
+        12.0,
+        3.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b5",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b8"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 6.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        -6.0,
+        0.0,
+        0.0
+       ],
+       "end": 6.283185307179586,
+       "radius": 5.0,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.0
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b9",
+    "b10"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "op": "union"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b13"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 6.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        6.0,
+        0.0,
+        0.0
+       ],
+       "end": 6.283185307179586,
+       "radius": 5.0,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.0
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b14",
+    "b15"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b16"
+   ],
+   "params": {
+    "op": "union"
+   }
+  },
+  {
+   "inputs": [
+    "b18"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b19"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b19"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b20"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b20"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b21"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         -1.0,
+         0.0,
+         3.0
+        ],
+        [
+         -1.0,
+         0.0,
+         3.0
+        ]
+       ],
+       "index": 24
+      },
+      {
+       "at": [
+        [
+         -1.0,
+         0.0,
+         3.0
+        ],
+        [
+         -1.0,
+         0.0,
+         3.0
+        ]
+       ],
+       "index": 24
+      },
+      {
+       "at": [
+        [
+         11.0,
+         0.0,
+         3.0
+        ],
+        [
+         11.0,
+         0.0,
+         3.0
+        ]
+       ],
+       "index": 25
+      },
+      {
+       "at": [
+        [
+         11.0,
+         0.0,
+         3.0
+        ],
+        [
+         11.0,
+         0.0,
+         3.0
+        ]
+       ],
+       "index": 25
+      }
+     ],
+     "points": [
+      [
+       -11.0,
+       1.1102230246251565e-15,
+       3.0
+      ],
+      [
+       -11.0,
+       1.1102230246251565e-15,
+       3.0
+      ],
+      [
+       1.0000000000000007,
+       -2.8774726357969035e-15,
+       3.0
+      ],
+      [
+       1.0000000000000007,
+       -2.8774726357969035e-15,
+       3.0
+      ]
+     ],
+     "tolerance": 6.377519426771944
+    },
+    "kind": "round",
+    "sizes": [
+     1.0,
+     1.0,
+     1.0,
+     1.0
+    ],
+    "turn": "auto"
+   }
+  }
+ ],
+ "case": "23835-two-boss-rounds-touch-at-a-seam",
+ "expected": {
+  "body_count": 1,
+  "method": "By parts, r = 1. Plate 90 x 90 x 8 = 64800, pocket 40 x 24 x 5 removed: 60000; two R5 bosses standing 5 above the floor: + 250 pi = 785.398163. Each boss's foot round: the section A = r^2 (1 - pi/4) = 0.214602 turned about the boss's axis (Pappus, its first moment about the boss's wall r^3 (5/6 - pi/4)), 2 pi (5 A + r^3 (5/6 - pi/4)) = 7.043102, two: 14.086204. The bosses' axes are 12 apart, so the rounds reach 6 from each axis and touch at the one point (0, 0, 3) between them, sharing no volume. V = 60799.484366 (60799.48436557467 to rounding).",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#23835"
+  ],
+  "volume_mm3": 60799.48436557467,
+  "what": "two R5 bosses from sketched circles at (-6, 0) and (6, 0) on the floor of a 40 x 24 x 5 pocket in a 90 x 90 x 8 plate, their feet rounded r 1: the rounds touch at (0, 0, 3), the seam vertex of the left boss's floor rail (its circle starts at angle 0) and the middle of the right one's",
+  "tolerance": {
+   "rel": 1e-09
+  }
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "23835-two-boss-rounds-touch-at-a-seam.bodies.json.gz",
+ "result": [
+  {
+   "body": "Plate",
+   "made": "b21"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#23835"
+ ],
+ "ungraded": [],
+ "what": "two R5 bosses from sketched circles at (-6, 0) and (6, 0) on the floor of a 40 x 24 x 5 pocket in a 90 x 90 x 8 plate, their feet rounded r 1: the rounds touch at (0, 0, 3), the seam vertex of the left boss's floor rail (its circle starts at angle 0) and the middle of the right one's",
+ "why_not": []
+}

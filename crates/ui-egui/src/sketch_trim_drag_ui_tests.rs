@@ -2,8 +2,8 @@
 //! up, and letting go trims them all (`sketch.trim.path`) in one undo step. A click still trims
 //! the one piece under it.
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::Shape;
 

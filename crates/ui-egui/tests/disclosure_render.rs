@@ -1,6 +1,5 @@
 //! Actual app evidence for disclosure states, rendered from egui meshes without a GPU.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use egui::{ColorImage, Rect, TextureId};
 use serde_json::json;
@@ -72,7 +71,7 @@ fn appearance_and_browser_folds_keep_handles_and_render_both_states() {
 
 #[test]
 fn trim_cutting_sheet_and_missing_inputs_render_at_full_and_small_sizes() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     use solidcraft_ui_egui::dialogs;
 

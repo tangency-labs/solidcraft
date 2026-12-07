@@ -1,0 +1,382 @@
+{
+ "description": "Two halves of a 1.5 mm circle, split by an arc drawn almost on it (its centre 1.4 micron off), cut 1.5 mm into a box together (#11924). Between the circle and the arc lie slivers a micron wide that were not picked; merged, the two halves made an outline the kernel could not extrude (\"SMLib failed (status 1005)\"), and cut one after the other they left walls a micron thick that it refused. The extrude is built again with the slivers lying along the picked regions taken along, and cuts what the halves and the slivers cover.",
+ "commands": [
+  {
+   "command": "solid.box",
+   "params": {
+    "length": "14",
+    "width": "8",
+    "height": "12",
+    "corner": [
+     28,
+     40,
+     0
+    ],
+    "name": "Box1",
+    "body_name": "Body1"
+   }
+  },
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "id": 2,
+     "least_face_piece_order": true,
+     "name": "Sketch1",
+     "plane": {
+      "plane": {
+       "origin": [
+        -0.0,
+        47.99999999999999,
+        -0.0
+       ],
+       "x_dir": [
+        1.0,
+        0.0,
+        -0.0
+       ],
+       "y_dir": [
+        0.0,
+        0.0,
+        1.0
+       ]
+      },
+      "type": "custom"
+     },
+     "sketch": {
+      "constraints": [
+       {
+        "c": 0,
+        "id": "k6",
+        "param": "d43",
+        "type": "diameter",
+        "value": 1.5
+       },
+       {
+        "c": 1,
+        "id": "k10",
+        "param": "d41",
+        "text": [
+         0.7198819140348505,
+         0.8702222874704866
+        ],
+        "type": "diameter",
+        "value": 1.5
+       },
+       {
+        "id": "k11",
+        "l": 2,
+        "type": "horizontal"
+       },
+       {
+        "id": "k12",
+        "l": 4,
+        "type": "horizontal"
+       },
+       {
+        "id": "k13",
+        "l": 3,
+        "type": "vertical"
+       },
+       {
+        "id": "k14",
+        "l": 5,
+        "type": "vertical"
+       },
+       {
+        "id": "k15",
+        "l": 6,
+        "p": 7,
+        "type": "midpoint"
+       },
+       {
+        "id": "k16",
+        "l": 2,
+        "param": "d42",
+        "type": "length",
+        "value": 5.0
+       },
+       {
+        "id": "k19",
+        "l": 8,
+        "type": "vertical"
+       },
+       {
+        "id": "k20",
+        "l": 8,
+        "param": "d44",
+        "type": "length",
+        "value": 1.0
+       },
+       {
+        "c": 0,
+        "id": "k21",
+        "p": 10,
+        "type": "point_on_curve"
+       },
+       {
+        "c": 9,
+        "id": "k22",
+        "p": 10,
+        "type": "point_on_curve"
+       },
+       {
+        "c": 1,
+        "id": "k23",
+        "p": 12,
+        "type": "point_on_curve"
+       },
+       {
+        "c": 10,
+        "id": "k24",
+        "p": 12,
+        "type": "point_on_curve"
+       }
+      ],
+      "counters": {
+       "a": 2,
+       "c": 2,
+       "k": 24,
+       "l": 11,
+       "p": 7
+      },
+      "curves": [
+       {
+        "c": 1,
+        "construction": false,
+        "id": "c1",
+        "r": 0.75,
+        "type": "circle"
+       },
+       {
+        "c": 2,
+        "construction": false,
+        "id": "c2",
+        "r": 0.75,
+        "type": "circle"
+       },
+       {
+        "a": 3,
+        "b": 4,
+        "construction": false,
+        "id": "l4",
+        "type": "line"
+       },
+       {
+        "a": 4,
+        "b": 5,
+        "construction": false,
+        "id": "l5",
+        "type": "line"
+       },
+       {
+        "a": 5,
+        "b": 6,
+        "construction": false,
+        "id": "l6",
+        "type": "line"
+       },
+       {
+        "a": 6,
+        "b": 3,
+        "construction": false,
+        "id": "l7",
+        "type": "line"
+       },
+       {
+        "a": 3,
+        "b": 5,
+        "construction": true,
+        "id": "l8",
+        "type": "line"
+       },
+       {
+        "a": 4,
+        "b": 6,
+        "construction": true,
+        "id": "l9",
+        "type": "line"
+       },
+       {
+        "a": 8,
+        "b": 9,
+        "construction": false,
+        "id": "l11",
+        "type": "line"
+       },
+       {
+        "a": 3,
+        "b": 6,
+        "c": 11,
+        "construction": false,
+        "id": "a1",
+        "reversed": true,
+        "type": "arc"
+       },
+       {
+        "a": 5,
+        "b": 4,
+        "c": 13,
+        "construction": false,
+        "id": "a2",
+        "type": "arc"
+       }
+      ],
+      "points": [
+       {
+        "fixed": true,
+        "id": "origin",
+        "pos": [
+         0.0,
+         0.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "c1.center",
+        "pos": [
+         32.45,
+         7.698628719231746
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "c2.center",
+        "pos": [
+         37.45,
+         7.698628719231746
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p1",
+        "pos": [
+         32.45,
+         6.95
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p2",
+        "pos": [
+         37.45,
+         6.95
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p3",
+        "pos": [
+         37.45,
+         8.447257438463492
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p4",
+        "pos": [
+         32.45,
+         8.447257438463492
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p5",
+        "pos": [
+         34.95,
+         7.698628719231746
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "l11.start",
+        "pos": [
+         34.95,
+         5.95
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "l11.end",
+        "pos": [
+         34.95,
+         6.95
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p6",
+        "pos": [
+         33.19982864156647,
+         7.682597241240228
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "a1.center",
+        "pos": [
+         32.451370340253256,
+         7.6986287192317295
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p7",
+        "pos": [
+         36.7006805684385,
+         7.6666851833544944
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "a2.center",
+        "pos": [
+         37.44862872851365,
+         7.69862871923171
+        ]
+       }
+      ]
+     },
+     "suppressed": false,
+     "type": "sketch"
+    },
+    "params": [
+     {
+      "expression": "1.5",
+      "name": "d43",
+      "unit": "mm"
+     },
+     {
+      "expression": "1.5",
+      "name": "d41",
+      "unit": "mm"
+     },
+     {
+      "expression": "5",
+      "name": "d42",
+      "unit": "mm"
+     },
+     {
+      "expression": "1",
+      "name": "d44",
+      "unit": "mm"
+     }
+    ]
+   }
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "sketch": 2,
+    "profiles": [
+     6,
+     7
+    ],
+    "distance": "1.5 mm",
+    "operation": "cut",
+    "exact_regions": true,
+    "direction": "positive"
+   }
+  }
+ ]
+}

@@ -1,0 +1,11 @@
+# The shipped web app's wasm sizes, in bytes: `cargo xtask web-size` (xtask/src/web_size.rs)
+# fails Pages' push to main when a wasm grows past `raw` or `gzip` (the download). The limits are
+# set by the owner: 256 MB raw, and the gzip that goes with it at the baseline's ratio. A raise
+# goes in a PR as its own reviewed lines. Baselines: main d28911c8bb (2026-12-03), the size the
+# check measured there.
+
+[solidcraft-web]
+raw = 256000000
+gzip = 90000000
+baseline-raw = 204912832
+baseline-gzip = 72293076

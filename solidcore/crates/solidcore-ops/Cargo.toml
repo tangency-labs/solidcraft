@@ -30,6 +30,10 @@ name = "boolean"
 path = "tests/boolean.rs"
 
 [[test]]
+name = "develop"
+path = "tests/develop.rs"
+
+[[test]]
 name = "fixes"
 path = "tests/fixes.rs"
 
@@ -50,6 +54,8 @@ path = "tests/round_between_crossing_cylinders.rs"
 solidcore = { path = "../solidcore" }
 solidcore-record = { path = "../solidcore-record" }
 solidcore-convert = { path = "../solidcore-convert" }
+# The placement maths (affine maps, points) ops answers with: the same code applications run without a kernel.
+cad-geom = { path = "../cad-geom" }
 # The hidden-line drawing's types are written out as JSON by the apps (`hlr`).
 serde = { version = "1", features = ["derive"] }
 

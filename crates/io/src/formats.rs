@@ -30,6 +30,9 @@ pub enum ImportTarget {
     PointCloud,
     /// A 2D drawing read into the active sketch (`sketch.insert_dxf` / `sketch.insert_svg`).
     Sketch,
+    /// A SolidCraft drawing file (`.scdwg`): `doc.open` opens the design it draws with the drawing
+    /// open; it is never inserted.
+    Drawing,
 }
 
 /// What an export is of.
@@ -145,7 +148,23 @@ const STEP_NAMES: OptionSpec = OptionSpec {
     },
 };
 
+/// Write leaf parts and assemblies as linked `.sc` files (see `file.insert_step`'s `split_to_files`).
+const SPLIT_TO_FILES: OptionSpec = OptionSpec { param: "split_to_files", label: "Save as separate files", kind: OptionKind::Bool { default: false } };
+
+/// Destination folder for [`SPLIT_TO_FILES`] (empty: the STEP file's directory).
+const SPLIT_FOLDER: OptionSpec = OptionSpec {
+    param: "split_folder",
+    label: "Folder for part files",
+    kind: OptionKind::Text { default: "", hint: "Same folder as the STEP file" },
+};
+
+/// With [`SPLIT_TO_FILES`]: keep each linked assembly's components (Insert Design's Keep its components).
+const SPLIT_STRUCTURE: OptionSpec = OptionSpec { param: "structure", label: "Keep its components", kind: OptionKind::Bool { default: true } };
+
 const BREP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES];
+
+/// STEP Open / Insert options, including split-to-files (IGES, FreeCAD and Rhino stay on [`BREP_IMPORT`]).
+const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, SPLIT_TO_FILES, SPLIT_FOLDER, SPLIT_STRUCTURE];
 
 /// What a FreeCAD file brings: its feature history rebuilt as features (sketches, Pad, Pocket,
 /// Revolution, Groove, Fillet, Chamfer, primitives), or only its solids (see `doc.open`).
@@ -261,9 +280,17 @@ pub static FORMATS: &[FormatSpec] = &[
     FormatSpec {
         id: "design",
         label: "SolidCraft design",
-        extensions: &[crate::DESIGN_EXTS[0], crate::DESIGN_EXTS[1], "json"],
+        extensions: &[crate::DESIGN_EXTS[0], crate::DESIGN_EXTS[1], crate::DESIGN_EXTS[2], crate::DESIGN_EXTS[3], "json"],
         role: Role::Design,
         import: Some(ImportSpec { target: ImportTarget::Design, options: &[], native_only: false }),
+        export: None,
+    },
+    FormatSpec {
+        id: "drawing",
+        label: "SolidCraft drawing",
+        extensions: &[crate::DRAWING_EXT],
+        role: Role::Design,
+        import: Some(ImportSpec { target: ImportTarget::Drawing, options: &[], native_only: false }),
         export: None,
     },
     FormatSpec {
@@ -271,7 +298,7 @@ pub static FORMATS: &[FormatSpec] = &[
         label: "STEP",
         extensions: &["step", "stp"],
         role: Role::Artifact,
-        import: Some(ImportSpec { target: ImportTarget::Brep, options: BREP_IMPORT, native_only: false }),
+        import: Some(ImportSpec { target: ImportTarget::Brep, options: STEP_IMPORT, native_only: false }),
         export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
     },
     FormatSpec {
@@ -560,6 +587,7 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
         let Some(import) = f.import.as_ref() else { continue };
         match import.target {
             ImportTarget::Design => add("SolidCraft design (container or JSON)", f.extensions),
+            ImportTarget::Drawing => add(f.label, f.extensions),
             ImportTarget::Brep if import.native_only => add("FreeCAD and Rhino", f.extensions),
             ImportTarget::Brep => add(f.label, f.extensions),
             ImportTarget::Kicad => add(f.label, f.extensions),
@@ -571,6 +599,36 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
         }
     }
     groups
+}
+
+/// What Save As offers for a design, the default first: the design extensions a design is saved
+/// as ([`crate::SAVED_DESIGN_EXTS`]), then plain JSON. A host's save dialog takes a picker for
+/// exactly these as a design's ([`design_save_filters`]).
+pub const DESIGN_SAVE_EXTS: [&str; 4] = [crate::SAVED_DESIGN_EXTS[0], crate::SAVED_DESIGN_EXTS[1], crate::SAVED_DESIGN_EXTS[2], "json"];
+
+/// The English name of a design file type, by its extension (without the dot, any case): what a
+/// save dialog's filter and a browser's file picker call it. The extension is only a label: each
+/// holds the same design.
+pub fn design_type_label(ext: &str) -> &'static str {
+    match ext.to_ascii_lowercase().as_str() {
+        "json" => "Plain JSON design",
+        e if e == crate::PART_EXT => "SolidCraft Part",
+        e if e == crate::ASSEMBLY_EXT => "SolidCraft Assembly",
+        e if e == crate::DRAWING_EXT => "SolidCraft Drawing",
+        _ => "SolidCraft design",
+    }
+}
+
+/// A design's Save As filters as (English label, extension), one per type in
+/// [`DESIGN_SAVE_EXTS`], the one `name` ends with first so the dialog keeps it.
+pub fn design_save_filters(name: &str) -> Vec<(&'static str, &'static str)> {
+    let own = std::path::Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let mut filters: Vec<(&'static str, &'static str)> = DESIGN_SAVE_EXTS.iter().map(|e| (design_type_label(e), *e)).collect();
+    if let Some(at) = filters.iter().position(|(_, e)| e.eq_ignore_ascii_case(own)) {
+        let first = filters.remove(at);
+        filters.insert(0, first);
+    }
+    filters
 }
 
 /// The Open dialog's groups for installed importer plugins: (plugin name, lower-case extensions).
@@ -663,6 +721,20 @@ mod tests {
         }
     }
 
+    /// Save As offers each type a design is saved as today, the name's own first; a drawing file
+    /// opens (with Open, never Import) as its own row.
+    #[test]
+    fn design_save_filters_put_the_names_type_first() {
+        let exts = |name| design_save_filters(name).into_iter().map(|(_, e)| e).collect::<Vec<_>>();
+        assert_eq!(exts("Plate.sc"), ["sc", "scprt", "scasm", "json"]);
+        assert_eq!(exts("Frame.SCASM"), ["scasm", "sc", "scprt", "json"]);
+        assert_eq!(exts("Plate.json"), ["json", "sc", "scprt", "scasm"]);
+        assert_eq!(exts("Plate"), ["sc", "scprt", "scasm", "json"]);
+        assert_eq!(design_save_filters("Plate.scprt")[0], ("SolidCraft Part", "scprt"));
+        assert_eq!(import_for_path("a.SCDWG").and_then(|f| f.import.as_ref()).map(|i| i.target), Some(ImportTarget::Drawing));
+        assert!(open_extensions(true).contains(&"scdwg") && !import_extensions(true).contains(&"scdwg"));
+    }
+
     #[test]
     fn paths_resolve_to_the_canonical_rows() {
         assert_eq!(for_path("a.SolidCraft").map(|f| f.id), Some("design"));
@@ -735,7 +807,8 @@ mod tests {
     fn import_filter_groups_hold_the_expected_extensions() {
         let native = import_filters(true);
         let find = |label: &str| native.iter().find(|(l, _)| *l == label).map(|(_, e)| e.clone()).unwrap_or_default();
-        assert_eq!(find("SolidCraft design (container or JSON)"), vec!["sc", "solidcraft", "json"]);
+        assert_eq!(find("SolidCraft design (container or JSON)"), vec!["sc", "scprt", "scasm", "solidcraft", "json"]);
+        assert_eq!(find("SolidCraft drawing"), vec!["scdwg"]);
         assert_eq!(find("STEP"), vec!["step", "stp"]);
         assert_eq!(find("IGES"), vec!["igs", "iges"]);
         assert_eq!(find("FreeCAD and Rhino"), vec!["fcstd", "3dm"]);

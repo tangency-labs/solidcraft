@@ -1,8 +1,8 @@
 //! Drag the join ratio of the selected Biarc span without moving its nodes or tangent guides.
 
+use cad_values::{Plane, Seg2, Vec2};
 use egui::{CursorIcon, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2 as ScreenVec, vec2};
 use serde_json::json;
-use solidcore_record::{Plane, Seg2, Vec2};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::render::{SamplingBudget, sample_segment};
@@ -263,7 +263,7 @@ pub(crate) fn show(app: &SolveApp, ui: &Ui, painter: &Painter, proj: &Proj, hove
         let mode = u8::from(handle.construction);
         for piece in &preview.pieces {
             for part in sample_segment(piece, &handle.plane, &view, &mut budget).parts {
-                crate::tools::paint_sketch_path(&part, mode, painter, proj, Stroke::new(2.5, tk.sketch_accent));
+                crate::tools::paint_sketch_path(&part, mode, 0.0, painter, proj, Stroke::new(2.5, tk.sketch_accent));
             }
         }
     }

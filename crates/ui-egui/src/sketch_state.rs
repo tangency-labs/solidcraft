@@ -59,33 +59,71 @@ impl SketchState {
     /// The state in words, for the row's tooltip.
     pub(crate) fn text(self) -> String {
         match self {
-            SketchState::Empty => solidcraft_ui_text::tr("ui.no_geometry_yet").to_string(),
+            SketchState::Empty => tr!("ui.no_geometry_yet").to_string(),
             SketchState::Under(dof) => solidcraft_ui_text::format(
                 if dof == 1 { "history.sketch_under_constrained_one" } else { "history.sketch_under_constrained" },
                 &[("count", &dof.to_string())],
             ),
-            SketchState::Full => solidcraft_ui_text::tr("ui.fully_constrained").to_string(),
-            SketchState::Conflict => solidcraft_ui_text::tr("ui.constraints_conflict").to_string(),
+            SketchState::Full => tr!("ui.fully_constrained").to_string(),
+            SketchState::Conflict => tr!("ui.constraints_conflict").to_string(),
         }
     }
 }
 
-/// Every solved sketch's state, by its feature id: one pass over the model's solved sketches.
+/// The colour sketch `id`'s icon is drawn in, with `state` its solve state when shown: the
+/// sketch's own colour (#18115) while it is not being edited, as its finished curves take it in
+/// the view, unless its constraints conflict; otherwise its state's ([`SketchState::ink`]). The
+/// own colour is read from the design and is drawn whether or not `sketch_state_icons` is on.
+pub(crate) fn icon_ink(app: &SolveApp, id: u64, state: Option<SketchState>, t: &Tokens) -> Option<Color32> {
+    ink_with(app, id, app.session.doc.sketch_color(id), state, t)
+}
+
+/// [`icon_ink`] with the sketch's own colour `own` already looked up. A conflict keeps its red
+/// even when `state` is not shown (the preference is off): it is read from the model then.
+fn ink_with(app: &SolveApp, id: u64, own: Option<[u8; 3]>, state: Option<SketchState>, t: &Tokens) -> Option<Color32> {
+    let editing = app.session.active_sketch == Some(id);
+    let conflict = || {
+        state == Some(SketchState::Conflict) || app.session.model.state().sketch(id).is_some_and(|ss| SketchState::of(ss) == SketchState::Conflict)
+    };
+    let own = own.filter(|_| !editing && !conflict());
+    own.map(|[r, g, b]| Color32::from_rgb(r, g, b)).or_else(|| state.and_then(|state| state.ink(t)))
+}
+
+/// Every solved sketch's state, by its feature id: one pass over the model's solved sketches;
+/// and the sketches' own colours (#18115), one pass over the design's features.
 #[derive(Default)]
-pub(crate) struct SketchStates(HashMap<u64, SketchState>);
+pub(crate) struct SketchStates {
+    states: HashMap<u64, SketchState>,
+    colors: HashMap<u64, [u8; 3]>,
+}
 
 impl SketchStates {
-    /// Nothing while the preference is off.
+    /// No states while the preference is off; the colours always.
     pub(crate) fn of(app: &SolveApp) -> SketchStates {
+        let colors = app
+            .session
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } => sketch.view.color.map(|c| (f.id, c)),
+                _ => None,
+            })
+            .collect();
         if !app.preferences.sketch_state_icons {
-            return SketchStates::default();
+            return SketchStates { states: HashMap::new(), colors };
         }
         let st = app.session.model.state();
-        SketchStates(st.sketches.iter().map(|ss| (ss.feature, SketchState::of(ss))).collect())
+        SketchStates { states: st.sketches.iter().map(|ss| (ss.feature, SketchState::of(ss))).collect(), colors }
     }
 
     pub(crate) fn get(&self, sketch: u64) -> Option<SketchState> {
-        self.0.get(&sketch).copied()
+        self.states.get(&sketch).copied()
+    }
+
+    /// [`icon_ink`] for `sketch`, from the tables instead of a search of the design.
+    pub(crate) fn ink(&self, app: &SolveApp, sketch: u64, t: &Tokens) -> Option<Color32> {
+        ink_with(app, sketch, self.colors.get(&sketch).copied(), self.get(sketch), t)
     }
 }
 

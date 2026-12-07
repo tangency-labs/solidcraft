@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
+use cad_values::Vec2;
 use image::{DynamicImage, ImageFormat, RgbaImage};
-use solidcore_record::Vec2;
 
 use super::*;
 

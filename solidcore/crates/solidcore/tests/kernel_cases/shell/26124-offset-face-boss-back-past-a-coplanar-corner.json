@@ -1,0 +1,127 @@
+{
+ "area": "shell",
+ "bodies": {
+  "b17": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b17"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b19"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b19"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b20"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b20"
+   ],
+   "op": "offset_faces",
+   "outputs": [
+    "b21"
+   ],
+   "params": {
+    "distance": -0.2,
+    "faces": {
+     "kind": "face",
+     "picked": [
+      {
+       "at": [],
+       "index": 10
+      }
+     ],
+     "points": [
+      [
+       7.2,
+       5,
+       0.09523809523809523
+      ]
+     ],
+     "tolerance": 0.014697938456699068
+    }
+   }
+  }
+ ],
+ "case": "26124-offset-face-boss-back-past-a-coplanar-corner",
+ "expected": {
+  "body_count": 1,
+  "method": "100 + 90 + 40 = 230 less the slab the boss's back face moves through, 4 x 2 x 0.2 = 1.6: V = 228.4",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#26124"
+  ],
+  "volume_mm3": 228.4,
+  "what": "Offset Face moves a boss's back face in 0.2 where it touches a coplanar face of the plate above at one corner only: a 10 x 5 x 2 plate on z 2..4 (corner (0, 0, 2)), a 9 x 5 x 2 plate behind it (y 5..10) and a 4 x 5 x 2 boss under it (x 5..9, z 0..2): the boss's back face (y = 5, x 5..9, z 0..2) and the strip of the front plate's back face beside the rear plate (y = 5, x 9..10, z 2..4) lie in one plane and touch at (9, 5, 2) only. The two faces part at the corner: the vertex (9, 5, 2) stays, a new one appears at (9, 4.8, 2), and the two faces under the plates, which touched at the corner only, now share the edge between them (13 faces, 31 edges, 20 vertices)",
+  "tolerance": {
+   "rel": 1e-9
+  }
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 31,
+   "faces": 13,
+   "vertices": 20
+  }
+ },
+ "records": "26124-offset-face-boss-back-past-a-coplanar-corner.bodies.json.gz",
+ "result": [
+  {
+   "body": "Part",
+   "made": "b21"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 305.20000000000005,
+   "body_count": 1,
+   "edges": 30,
+   "faces": 12,
+   "vertices": 20,
+   "volume_mm3": 228.4
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#26124"
+ ],
+ "traced_ops": [
+  "extrude",
+  "extrude",
+  "boolean_tagged",
+  "extrude",
+  "boolean_tagged",
+  "copy",
+  "tagged",
+  "merge_faces_keeping_edges",
+  "copy",
+  "copy",
+  "tagged",
+  "offset_faces"
+ ],
+ "ungraded": [],
+ "what": "Offset Face moves a boss's back face in 0.2 where it touches a coplanar face of the plate above at one corner only: a 10 x 5 x 2 plate on z 2..4 (corner (0, 0, 2)), a 9 x 5 x 2 plate behind it (y 5..10) and a 4 x 5 x 2 boss under it (x 5..9, z 0..2): the boss's back face (y = 5, x 5..9, z 0..2) and the strip of the front plate's back face beside the rear plate (y = 5, x 9..10, z 2..4) lie in one plane and touch at (9, 5, 2) only. The two faces part at the corner: the vertex (9, 5, 2) stays, a new one appears at (9, 4.8, 2), and the two faces under the plates, which touched at the corner only, now share the edge between them (13 faces, 31 edges, 20 vertices)",
+ "why_not": []
+}

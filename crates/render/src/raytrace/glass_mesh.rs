@@ -11,8 +11,8 @@ use crate::{
     ProductScene,
     job::{self, CancelToken, DielectricBoundary, RaytraceOptions},
 };
+use cad_values::Vec3;
 use robust::orient2d;
-use solidcore_record::Vec3;
 use std::mem::size_of;
 
 fn invalid(message: &str) -> job::JobError {

@@ -1,0 +1,38 @@
+{
+  "en": {
+    "browser.sketch_used_by": "Used by",
+    "browser.sketch_used_by_none": "No feature is built from this sketch"
+  },
+  "ar": {
+    "browser.sketch_used_by": "مستخدم في",
+    "browser.sketch_used_by_none": "لا توجد ميزة مبنية من هذا الرسم"
+  },
+  "de": {
+    "browser.sketch_used_by": "Verwendet von",
+    "browser.sketch_used_by_none": "Keine Funktion ist aus dieser Skizze aufgebaut"
+  },
+  "he": {
+    "browser.sketch_used_by": "בשימוש על ידי",
+    "browser.sketch_used_by_none": "אין פיצ'ר שנבנה מסקיצה זו"
+  },
+  "it": {
+    "browser.sketch_used_by": "Usato da",
+    "browser.sketch_used_by_none": "Nessuna lavorazione è costruita da questo schizzo"
+  },
+  "ja": {
+    "browser.sketch_used_by": "使用先",
+    "browser.sketch_used_by_none": "このスケッチから作られたフィーチャーはありません"
+  },
+  "ko": {
+    "browser.sketch_used_by": "사용하는 피처",
+    "browser.sketch_used_by_none": "이 스케치로 만든 피처가 없습니다"
+  },
+  "vi": {
+    "browser.sketch_used_by": "Được dùng bởi",
+    "browser.sketch_used_by_none": "Không có tính năng nào được dựng từ phác thảo này"
+  },
+  "zh": {
+    "browser.sketch_used_by": "使用者",
+    "browser.sketch_used_by_none": "没有特征由此草图生成"
+  }
+}

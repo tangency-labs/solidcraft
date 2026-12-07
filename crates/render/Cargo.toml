@@ -16,7 +16,9 @@ raytrace-cpu = ["dep:rayon"]
 test-support = []
 
 [dependencies]
-solidcore-record = { workspace = true }
+cad-values = { workspace = true }
+# Value types (points) through the kernel interface's re-export of the record, the exchange format.
+solidcraft-kernel-api = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-geom = { workspace = true }

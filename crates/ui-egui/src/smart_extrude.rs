@@ -18,7 +18,7 @@
 //!   the rest of the extrude. Choosing Cut by hand also turns the direction into the body when it
 //!   points away from it and the user has not set the direction (#18243).
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -27,6 +27,8 @@ use solidcraft_engine::geom::prelude::*;
 pub struct Smart {
     /// The picks the latch and the direction were decided for.
     pub picked: Vec<Sel>,
+    /// Curves selected when opening Extrude, available the first time Thin is enabled.
+    pub thin_preselection: Vec<Sel>,
     /// The direction was set by hand (or comes from a saved extrude): picks keep it.
     pub manual_dir: bool,
     /// The automatic operation (an index into the operations) and the side it was chosen for.
@@ -35,7 +37,7 @@ pub struct Smart {
     pub target: Option<Sel>,
     /// The profiles the taper handle's limits were last worked out for, and their radii
     /// (`canvas::taper_radii`): too slow to work out every frame on a profile with many holes.
-    pub taper_radii: Option<(Vec<solidcore_record::Region2>, (f64, f64))>,
+    pub taper_radii: Option<(Vec<cad_values::Region2>, (f64, f64))>,
     /// Where the extrude starts (its From Object and start offset) when the latch was decided.
     pub start: serde_json::Value,
     /// The bodies shown when the latch was decided (None: every one), as `shown_scope` gives them.

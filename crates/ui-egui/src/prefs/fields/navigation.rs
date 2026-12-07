@@ -8,6 +8,11 @@
 macro_rules! navigation_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// FreeCAD-style Rounded Arcball orbit: the sphere rolls when the pointer moves near
+            /// a screen corner. Independent of the Turntable/Free choice and of the orbit keys.
+            arcball_orbit: bool = false, PAGE_NAVIGATION => check_tr("nav.arcball_orbit.label");
+            /// Angle multiplier for Rounded Arcball, matching FreeCAD's default sensitivity of 2.
+            arcball_sensitivity: f32 = 2.0, PAGE_NAVIGATION, accept(0.25..=4.0) => slider("ui.arcball_sensitivity", 0.25..=4.0, 0.05, |v| format!("{v:.2}×"), "prefs:arcball_sensitivity");
             /// While the Browser has the keyboard (the last click was on one of its rows), Up/Down move
             /// the selection, Left/Right fold or unfold, and the arrows do not turn the view (#17931).
             /// Off: the arrows always turn the view, as before.
@@ -48,7 +53,7 @@ macro_rules! navigation_preferences {
             /// as before.
             mark_orbit_point: bool = true, PAGE_NAVIGATION => check_tr("nav.mark_orbit_point.label");
             /// Maya Alt+right drag uses horizontal motion; off restores the former vertical zoom.
-            maya_horizontal_zoom: bool = true, PAGE_NAVIGATION => check_id("nav.maya_horizontal_zoom.label");
+            maya_horizontal_zoom: bool = true, PAGE_NAVIGATION => check_id("nav.zoom_drag_horizontal.label");
             /// What a middle-button double-click in the view does: `home`, `fit` or `off`.
             middle_double_click: String = "home".into(), PAGE_NAVIGATION;
             /// Mouse gestures: a ring of tools on the right button.
@@ -94,6 +99,9 @@ macro_rules! navigation_preferences {
             pan_reverse_x: bool = false, PAGE_NAVIGATION => check("ui.reverse_horizontal_pan_direction", "Horizontal two-finger scrolling and the thumb wheel pan the other way");
             /// Vertical trackpad scrolling pans the view the other way (#5240).
             pan_reverse_y: bool = false, PAGE_NAVIGATION => check("ui.reverse_vertical_pan_direction", "Vertical two-finger scrolling pans the other way");
+            /// Lets an Option/Alt-drag rotate a free component or ink stroke. The mouse binding
+            /// still applies when no rotation can start.
+            prefer_option_drag_rotation: bool = false, PAGE_NAVIGATION => check_tr("nav.prefer_option_drag_rotation.label");
             /// The quick menu (`quick_menu`) also opens by itself shortly after a click in the viewport
             /// selects something a command takes (#5501). Off by default: a click only selects.
             quick_menu_after_selection: bool = false, PAGE_NAVIGATION => check_tr("prefs.quick_menu_after_selection");
@@ -109,8 +117,6 @@ macro_rules! navigation_preferences {
             roll_key: String = "none".into(), PAGE_NAVIGATION;
             /// Spread discrete wheel input across frames (off: apply each event immediately).
             smooth_wheel_zoom: bool = true, PAGE_NAVIGATION => check("Smooth wheel zoom", "Turn off to apply each wheel event immediately, without a smoothing tail");
-            /// Touchscreen drags orbit/pan; off preserves the mouse mapping's selection behavior.
-            touchscreen_navigation: bool = false, PAGE_NAVIGATION => check_tr("nav.touchscreen.label");
             /// Two-finger trackpad scroll pans (off: it zooms like the wheel); pinch always zooms.
             trackpad_pan: bool = true, PAGE_NAVIGATION;
             /// With the two-finger twist on, it rolls the view about the line of sight through the

@@ -95,6 +95,8 @@ pub fn check(template: &Drawing) -> Result<()> {
         (!template.balloons.is_empty(), "balloons"),
         (!template.centre_marks.is_empty(), "centre marks"),
         (!template.centre_lines.is_empty(), "centre lines"),
+        (!template.feature_frames.is_empty(), "feature control frames"),
+        (!template.datum_features.is_empty(), "datum features"),
         (template.revisions.ids().next().is_some(), "revision rows"),
         (template.sheets.iter().any(|sheet| sheet.documents.is_some()), "a sheet that documents a component"),
         (!template.sheet_images.is_empty(), "images placed on its sheets"),
@@ -173,24 +175,40 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
         let symbol = Arc::make_mut(symbol);
         symbol.id = fresh(symbol.id)?;
     }
+    // A template keeps only the symbols placed on its sheets ([`from_drawing`]).
+    for placed in drawing.placed_symbols.iter_mut() {
+        let placed = Arc::make_mut(placed);
+        placed.id = fresh(placed.id)?;
+        placed.symbol = fresh(placed.symbol)?;
+        if let Anchor::Sheet(sheet) = &mut placed.anchor {
+            *sheet = fresh(*sheet)?;
+        }
+    }
     drawing.images.put_in_order();
     drawing.tables.put_in_order();
     drawing.notes.put_in_order();
     drawing.symbols.put_in_order();
+    drawing.placed_symbols.put_in_order();
     drawing.validate()?;
     Ok(drawing)
 }
 
-/// `drawing` as a template: its format, and nothing it draws or documents (its sources, views,
-/// dimensions, balloons, centre marks and lines, placed images, revision rows, and the component each
-/// sheet documents), nor its number, which drawings made from it get their own of. Its other
-/// properties, its revision numbering, its logos and the text typed over its cells of plain text stay;
+/// `drawing` as a template: its format, and nothing it draws or documents (its sources, its views with
+/// everything in them as a view's delete takes it ([`Drawing::with_contents`]), placed images,
+/// revision rows, and the component each sheet documents), nor its number, which drawings made from it
+/// get their own of. Its other properties, its revision numbering, its logos, the symbols placed on its
+/// sheets and the text typed over its cells of plain text stay;
 /// text typed over a cell that shows a field (a parameter, a value or a reference) goes with the
 /// design that field reads.
 pub fn from_drawing(drawing: &Drawing) -> Result<Drawing> {
     let mut template = drawing.clone();
     template.sources.clear();
-    template.notes.retain(|note| matches!(note.anchor, Anchor::Sheet(_)));
+    // The views go with everything in them (dimensions, notes, symbols, GD&T, sketches and their
+    // fills...): the one list a view's delete uses, so a new kind of annotation goes too.
+    let mut views: Vec<u64> = template.views.iter().map(|view| view.id).collect();
+    views.sort_unstable();
+    let in_views = template.with_contents(views);
+    template.remove_objects(&in_views);
     for table in template.tables.iter_mut() {
         let table = Arc::make_mut(table);
         // Overrides name rows from this specific bill of materials or revision record.
@@ -199,15 +217,6 @@ pub fn from_drawing(drawing: &Drawing) -> Result<Drawing> {
             list.of = SheetComponent::UNBOUND;
         }
     }
-    // A sketch drawn on a view goes with that view; a fill of a sketch that went goes too.
-    template.sketches.retain(|sketch| matches!(sketch.owner, Owner::Sheet(_)));
-    let kept: BTreeSet<u64> = template.sketches.iter().map(|sketch| sketch.id).collect();
-    template.fills.retain(|fill| kept.contains(&fill.sketch));
-    template.views.clear();
-    template.dimensions.clear();
-    template.balloons.clear();
-    template.centre_marks.clear();
-    template.centre_lines.clear();
     template.sheet_images.clear();
     template.drop_unused_images();
     Arc::make_mut(&mut template.properties).remove(crate::metadata::PART_NUMBER);

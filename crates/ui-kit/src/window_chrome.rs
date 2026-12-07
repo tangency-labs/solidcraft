@@ -224,11 +224,41 @@ pub fn drag_area(ui: &Ui, rect: Rect) {
         let bare = ctx.viewport(|v| v.hits.click.is_some_and(|w| w.id == resp.id));
         ctx.data_mut(|d| d.insert_temp(resp.id, bare));
     }
-    if resp.double_clicked() {
+    #[cfg(not(target_os = "macos"))]
+    let double_click = resp.double_clicked();
+    #[cfg(target_os = "macos")]
+    let double_click = mac_title_bar_double_click(&resp);
+    if double_click {
         toggle_maximize(ctx);
     } else if resp.drag_started_by(PointerButton::Primary) && ctx.data(|d| d.get_temp(resp.id).unwrap_or(false)) {
         hand_press_to_os(ctx, ViewportCommand::StartDrag);
     }
+}
+
+/// egui can count a click from before this window lost focus toward a double or triple click.
+#[cfg(target_os = "macos")]
+fn mac_title_bar_double_click(resp: &egui::Response) -> bool {
+    let ctx = &resp.ctx;
+    let (now, lost_focus, clicked) = ctx.input(|i| (i.time, i.raw.events.contains(&egui::Event::WindowFocused(false)), i.pointer.any_click()));
+    let key = bar_key(ctx).with("clicks-after-focus-loss");
+    if lost_focus {
+        ctx.data_mut(|d| d.insert_temp(key, (now, false)));
+    }
+    if !clicked {
+        return false;
+    }
+    let Some((since, saw_first_click)) = ctx.data_mut(|d| d.remove_temp::<(f64, bool)>(key)) else {
+        return resp.double_clicked();
+    };
+    if now - since >= ctx.options(|o| o.input_options.max_double_click_delay) {
+        return resp.double_clicked();
+    }
+    if !saw_first_click {
+        ctx.data_mut(|d| d.insert_temp(key, (now, true)));
+        return false;
+    }
+    // This is the second click since focus returned, even if egui also counted an older click.
+    resp.double_clicked() || resp.triple_clicked()
 }
 
 /// Where the press handed to the OS by a window move or resize was, until the next frame.
@@ -268,6 +298,41 @@ fn button_index(button: PointerButton) -> Option<usize> {
         PointerButton::Middle => Some(2),
         _ => None,
     }
+}
+
+/// Pointer motion queued since the last frame, joined while no button is held: in each run of
+/// motion events, a `PointerMoved` takes the later position and a `MouseMoved` adds the deltas
+/// (platforms report the two interleaved). An app that skips the frames pointer motion asks for
+/// (`RawInput::repaint_on_pointer_move`) then holds at most one of each between two other events,
+/// not one per platform report. Every other event keeps its place between the motions; with a
+/// button held every report is kept, so a drag sees the whole path. Call it first, on the
+/// platform's events alone.
+pub fn collapse_pointer_motion(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let mut button_down = ctx.input(|i| i.pointer.any_down());
+    let mut events: Vec<egui::Event> = Vec::with_capacity(raw.events.len());
+    'events: for event in std::mem::take(&mut raw.events) {
+        if let egui::Event::PointerButton { pressed, .. } = event {
+            button_down = pressed;
+        }
+        if !button_down {
+            let run = events.iter_mut().rev().take_while(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)));
+            for queued in run {
+                match (queued, &event) {
+                    (egui::Event::PointerMoved(last), egui::Event::PointerMoved(pos)) => {
+                        *last = *pos;
+                        continue 'events;
+                    }
+                    (egui::Event::MouseMoved(last), egui::Event::MouseMoved(delta)) => {
+                        *last += *delta;
+                        continue 'events;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        events.push(event);
+    }
+    raw.events = events;
 }
 
 fn stale_input_id() -> Id {
@@ -469,7 +534,7 @@ pub fn reapply_cursor_on_return(ctx: &egui::Context, raw: &egui::RawInput) {
 
 /// The tooltip of caption button `c`, in the current language; `max` says the window is maximized.
 fn caption_tip(c: Caption, max: bool) -> &'static str {
-    solidcraft_ui_text::tr(match c {
+    solidcraft_ui_text::tr_by_id(match c {
         Caption::Minimize => "ui.window_minimize",
         Caption::Maximize if max => "ui.window_restore",
         Caption::Maximize => "ui.window_maximize",
@@ -783,6 +848,47 @@ mod tests {
 
     const BAR: f32 = 34.0;
 
+    /// Motion queued between frames collapses to one event of each run while no button is held,
+    /// and keeps its order around the other events; with a button held every report stays.
+    #[test]
+    fn queued_pointer_motion_collapses_between_other_events() {
+        let ctx = crate::test_support::context();
+        let button = |pressed| Event::PointerButton { pos: pos2(3.0, 3.0), button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let collapse = |events: Vec<Event>| {
+            let mut raw = RawInput { events, ..Default::default() };
+            collapse_pointer_motion(&ctx, &mut raw);
+            raw.events
+        };
+        // Window and raw motion come interleaved, one of each per report.
+        let reports = (0..1000).flat_map(|i| [Event::PointerMoved(pos2(i as f32, 1.0)), Event::MouseMoved(vec2(1.0, 0.5))]).collect();
+        assert_eq!(collapse(reports), [Event::PointerMoved(pos2(999.0, 1.0)), Event::MouseMoved(vec2(1000.0, 500.0))]);
+        let events = vec![
+            Event::PointerMoved(pos2(1.0, 1.0)),
+            button(true),
+            Event::PointerMoved(pos2(6.0, 6.0)),
+            Event::MouseMoved(vec2(1.0, 0.0)),
+            Event::MouseMoved(vec2(1.0, 0.0)),
+            button(false),
+            Event::MouseMoved(vec2(1.0, 2.0)),
+            Event::MouseMoved(vec2(3.0, -1.0)),
+            Event::PointerMoved(pos2(5.0, 5.0)),
+        ];
+        assert_eq!(
+            collapse(events),
+            [
+                Event::PointerMoved(pos2(1.0, 1.0)),
+                button(true),
+                Event::PointerMoved(pos2(6.0, 6.0)),
+                Event::MouseMoved(vec2(1.0, 0.0)),
+                Event::MouseMoved(vec2(1.0, 0.0)),
+                button(false),
+                Event::MouseMoved(vec2(4.0, 1.0)),
+                Event::PointerMoved(pos2(5.0, 5.0)),
+            ],
+            "a held button keeps the whole path; after the release motion joins again"
+        );
+    }
+
     /// Each test that hands a bar to the platform's side has native windows of its own: the list
     /// of them is one per process.
     const WINDOWS: u64 = 0xC4A0_0000;
@@ -804,17 +910,20 @@ mod tests {
                 v.native_window = Some(main_window);
             }
             let (mut main, mut other) = (false, false);
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 drag_area(ui, bar);
                 main = ui.input(|i| i.pointer.any_pressed());
                 let mut child = RawInput { viewport_id: pop_out, screen_rect: Some(screen), ..Default::default() };
                 let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
                 child.viewports.insert(pop_out, info);
-                let _ = ui.ctx().run_ui(child, |ui| {
-                    drag_area(ui, bar);
-                    other = ui.input(|i| i.pointer.any_pressed());
-                });
-            });
+                ui.ctx()
+                    .run_ui(child, |ui| {
+                        drag_area(ui, bar);
+                        other = ui.input(|i| i.pointer.any_pressed());
+                    })
+                    .drop_without_applying_deltas();
+            })
+            .drop_without_applying_deltas();
             (main, other)
         };
         assert_eq!(frame(), (false, false));
@@ -1056,18 +1165,21 @@ mod tests {
             input
         };
         let (mut main, mut other) = (None, None);
-        let _ = ctx.run_ui(main_input(), |ui| {
+        ctx.run_ui(main_input(), |ui| {
             drag_area(ui, bar);
             let mut child =
                 RawInput { viewport_id: pop_out, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0))), ..Default::default() };
             let info = egui::ViewportInfo { parent: Some(ViewportId::ROOT), native_window: Some(pop_out_window), ..Default::default() };
             child.viewports.insert(pop_out, info);
-            let _ = ui.ctx().run_ui(child, |ui| {
-                drag_area(ui, pop_out_bar);
-                other = bar_this_pass(ui.ctx());
-            });
+            ui.ctx()
+                .run_ui(child, |ui| {
+                    drag_area(ui, pop_out_bar);
+                    other = bar_this_pass(ui.ctx());
+                })
+                .drop_without_applying_deltas();
             main = bar_this_pass(ui.ctx());
-        });
+        })
+        .drop_without_applying_deltas();
         assert_eq!(other, Some(pop_out_bar), "the pop-out's own bar");
         assert_eq!(main, Some(bar), "the main window's bar, not the pop-out's laid out after it");
         let ppp = ctx.pixels_per_point();
@@ -1078,7 +1190,7 @@ mod tests {
         // A window that lays out no bar this pass has none: last pass's bar is not this pass's.
         // The pop-out, not drawn in this frame, keeps the bar of its own last pass.
         let mut stale = Some(bar);
-        let _ = ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx()));
+        ctx.run_ui(main_input(), |ui| stale = bar_this_pass(ui.ctx())).drop_without_applying_deltas();
         assert_eq!(stale, None);
         assert_eq!(caption::hit(main_window, px(900.0), px(BAR / 2.0)), CaptionHit::Outside);
         assert_eq!(caption::hit(pop_out_window, px(240.0), px(BAR / 2.0)), CaptionHit::Drag);
@@ -1204,7 +1316,7 @@ mod tests {
             if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                 v.native_window = Some(window);
             }
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 // The view fills the window and takes clicks and drags.
                 ui.interact(ui.max_rect(), Id::unique("view"), Sense::click_and_drag());
                 let layer = |order, name: &'static str| LayerId::new(order, Id::unique(name));
@@ -1214,7 +1326,8 @@ mod tests {
                     let front = ui.new_child(egui::UiBuilder::new().layer_id(layer(Order::Foreground, "menu over the bar")).max_rect(ui.max_rect()));
                     front.interact(Rect::from_min_size(pos2(300.0, 0.0), vec2(200.0, 300.0)), Id::unique("menu row"), Sense::click());
                 }
-            });
+            })
+            .drop_without_applying_deltas();
         };
         let ppp = ctx.pixels_per_point();
         let hit = |x: f32| caption::hit(window, (x * ppp) as i32, (BAR / 2.0 * ppp) as i32);
@@ -1236,7 +1349,7 @@ mod tests {
                 if let Some(v) = input.viewports.get_mut(&ViewportId::ROOT) {
                     v.native_window = Some(window);
                 }
-                let _ = ctx.run_ui(input, resize_zones);
+                ctx.run_ui(input, resize_zones).drop_without_applying_deltas();
             }
             ctx.read_response(Id::unique(("titlebar-resize", 0usize))).is_some()
         };

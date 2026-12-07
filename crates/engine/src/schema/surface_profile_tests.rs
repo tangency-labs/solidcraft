@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{SurfaceExtrudeParams, SurfaceRevolveParams};
 use crate::Session;
@@ -31,6 +32,7 @@ fn schemas_and_the_key_check_agree() {
             "to",
             "to_next",
             "to_offset",
+            "whole_curves",
         ],
     );
     assert_keys(
@@ -51,6 +53,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch",
             "stays_surface",
             "symmetric",
+            "whole_curves",
         ],
     );
 }
@@ -145,6 +148,7 @@ fn the_check_takes_what_the_schema_allows() {
         ("surface.extrude", extrude.as_value(), json!({"distance": 5, "taper": 5}), true),
         ("surface.extrude", extrude.as_value(), json!({"distance": 5, "taper": "5 deg", "corner": "round"}), true),
         ("surface.extrude", extrude.as_value(), json!({"distance": 5, "taper": true}), false),
+        ("surface.extrude", extrude.as_value(), json!({"distance": 5, "distance2": 5, "taper2": 5}), false),
         ("surface.extrude", extrude.as_value(), json!({"distance": 5, "to": [0, 0, 1]}), true),
         ("surface.extrude", extrude.as_value(), json!({"distance": 5, "corner": "sharp"}), false),
         ("surface.extrude", extrude.as_value(), json!({"distance": 5, "corner": null}), false),

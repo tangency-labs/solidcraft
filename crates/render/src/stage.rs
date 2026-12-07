@@ -5,8 +5,8 @@ use crate::{
     ProductMesh, ProductScene,
     job::{CancelToken, ErrorCode, JobError, Result},
 };
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_viewport::surface::OpaqueSurface;

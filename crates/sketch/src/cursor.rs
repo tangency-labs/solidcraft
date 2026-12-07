@@ -9,7 +9,7 @@ use crate::{
     linalg::{Mat, rref},
     union_find::{find, union},
 };
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 const MAX_VARIABLES: usize = 400;

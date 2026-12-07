@@ -173,8 +173,12 @@ pub const HEBREW: Candidates = &[
         "Noto Sans Hebrew",
         &[
             "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansHebrew[wdth,wght].ttf",
             "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansHebrew[wdth,wght].ttf",
             "/usr/share/fonts/google-noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wdth,wght].ttf",
             "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wght].ttf",
             "/usr/share/fonts/opentype/noto/NotoSansHebrew-Regular.ttf",
         ],
@@ -226,7 +230,10 @@ pub const ARABIC: Candidates = &[
         "Noto Sans Arabic",
         &[
             "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/NotoSansArabic[wdth,wght].ttf",
             "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansArabic[wdth,wght].ttf",
             "/usr/share/fonts/google-noto/NotoSansArabic-Regular.ttf",
             "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf",
             "/usr/share/fonts/opentype/noto/NotoSansArabic-Regular.ttf",

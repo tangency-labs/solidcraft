@@ -183,13 +183,15 @@ members and point pairs retain Auto, corner, fitting and gap behavior described 
   lines, **Anchor**, **Angle**, **Mirror** and **Name** (uprights turned one way, rails another).
   **New Group** starts an empty group and shows it; click a group to show and edit it, **Remove
   Group** removes the one shown. A line belongs to one group only.
-  Several groups currently require **None**, with no corner overrides, point pairs, **Flip**,
-  **Fit Ends**, **Coped** or weld gap. Unsupported combinations report an error and keep the
-  selected settings; they are not silently dropped. Use separate Frame Members for joined
-  corners or point pairs. A single group uses the normal flat form and retains all corner,
-  pair and finishing options. Later flat frames can fit their ends to earlier grouped members,
-  using each group's actual anchor, mirror and rotation. **Offset A**, **Offset B** and the hot
-  points act on the group shown and are kept with it.
+  With a **Corner Type** other than None, or Corner Overrides, the groups are one frame: their
+  corners are finished across the groups exactly as in a frame of one group, and a Corner Override
+  between a member of one group and a member of another sets that one joint's type, Flip and
+  **Gap**. The groups then share one section, so they must agree on **Mirror** (turn a group with
+  **Angle** instead). Under None each group is laid on its own, as before, and **Flip**, **Fit
+  Ends**, **Coped** and the weld gap are refused. Point pairs still need a Frame Member of their
+  own. Later flat frames can fit their ends to earlier grouped members, using each group's actual
+  anchor, mirror and rotation. **Offset A**, **Offset B** and the hot points act on the group shown
+  and are kept with it.
 - The preview shows the members as you change the values. **Edit Feature** reopens the dialog with
   the feature's values; the members keep their names through the edit, and a new **Name**
   renames them all. A member made with a whole profile sketch keeps it (the **Section** row shows
@@ -367,7 +369,10 @@ later piece is named `<tube's name> · <name of the tube that cut it>`, its id `
 line or pair id, X the cutting tube's; where the cutting tube is a piece of a crossing, X and the
 name are its line's, so a crossing elsewhere on that line renames nothing). A piece wholly inside the
 cutting tube is dropped; one that sticks out is kept. With Fit Ends to Earlier Frames, every tube
-also gives way where it overlaps an earlier Frame Member's tube or a copy of one, which never changes. X is then `<feature id>:<member
+also gives way where it overlaps an earlier Frame Member's tube or a copy of one, which never changes; a
+piece split off there that lies wholly past its line's start or end (a corner or a fit inside the earlier
+tube built the member on through it and out) is dropped too, so nothing sticks out of the frame, unless every
+piece lies past: then all are kept, as the member is never dropped whole this way. X is then `<feature id>:<member
 id>` for an earlier Frame Member's own tube, so renaming that tube keeps the piece's id, or the body
 name of a Move, Mirror or Pattern copy; the piece's name uses the tube's body name either way.
 None leaves overlaps as they are. Split pieces behave like crossing pieces: their names are pinned
@@ -587,7 +592,18 @@ placement axes, expressions and hole-pattern limits.
   in the feature's one profile, each placed and named its own way. Each group lists its lines, and
   no line is in two groups. With `groups`, give `lines`, `anchor`, `locate`, `angle`, `mirror` and
   `body_name` in each group, not beside them. A feature with one group saves as before, so designs without
-  groups don't change.
+  groups don't change. `corner`, `corners`, `flip`, `fit_ends`, `coped` and `gap` stay beside the
+  groups and finish the whole frame (a `corners` entry may list lines of different groups); with
+  them every group has the same `mirror`.
+- **End finishes.** Each build records how it finished both ends of every body it made, at its line's start and
+  end (`ModelState::member_ends`, by the feature): `plane` (a mitre, butt or angled butt cut, set back by the
+  weld gap: its origin and its normal, pointing into the member), `coped` (a Coped Butt's short tube), `fitted`
+  (cut to the tubes it meets: a butt's short tube under Auto, a T-junction, a third end at a point, a crossing,
+  an end fitted to an earlier frame, or the end of a piece where an overlapping tube split it) or `square`. A cut
+  list reads its end angles from it. An overlap notch is not recorded, nor an end an overlap cuts away: that
+  end keeps its own finish. Later features (End Cap, cuts, Trim/Extend) do not change the record: a member
+  `frame.trim` trims or extends keeps its new end planes on its member record (`ModelState::frame_member`, normals
+  out of the member). Stock along a path or an arc records no ends.
 
 ### A bent chassis tube
 

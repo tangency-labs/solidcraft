@@ -17,6 +17,21 @@ pub fn blend(d: &r::BlendDefinition) -> kb::FaceDefinition {
         r::BlendDefinition::Procedural(d) => {
             kb::FaceDefinition::Procedural(Box::new(definition(d)))
         }
+        r::BlendDefinition::Offset(o) => {
+            kb::FaceDefinition::Offset(Box::new(kb::OffsetDefinitionRecord {
+                base: surface(&o.base),
+                distance: o.distance,
+                bound: o.bound,
+                map: map(&o.map),
+            }))
+        }
+        r::BlendDefinition::BlendOffset(o) => {
+            kb::FaceDefinition::BlendOffset(Box::new(kb::BlendOffsetRecord {
+                blend: procedural_blend(&o.blend),
+                distance: o.distance,
+                net_bound: o.net_bound,
+            }))
+        }
         r::BlendDefinition::ExactRound(d) => {
             kb::FaceDefinition::ExactRound(Box::new(kb::ExactRoundDefinition {
                 class: class(d.class),
@@ -44,12 +59,88 @@ pub fn blend(d: &r::BlendDefinition) -> kb::FaceDefinition {
     }
 }
 
+/// A blend face's net, its NURBS form as the record holds it (a face's `nurbs`), as the kernel's
+/// stored numbers of a definition's surface: the points row by row along u, a rational net's as
+/// the record stores them (weighted) with their weights, and the degrees its knots and points
+/// give. `None` for a surface that is no spline, or one whose rows are not all as long or whose
+/// knots are fewer than its points.
+#[must_use]
+pub fn net(s: &solidcore_record::brep::Surface) -> Option<kb::NurbsSurfaceRecord> {
+    use solidcore_record::brep::Surface;
+    // the knots, the points row by row (a rational net's weighted, as stored) and the weights
+    let (u_knots, v_knots, rows, weights) = match s {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => (u_knots, v_knots, points.clone(), None),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => (
+            u_knots,
+            v_knots,
+            homogeneous
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&[x, y, z, _]| [x, y, z])
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+            Some(
+                homogeneous
+                    .iter()
+                    .flatten()
+                    .map(|&[_, _, _, w]| w)
+                    .collect::<Vec<f64>>(),
+            ),
+        ),
+        _ => return None,
+    };
+    let v_count = rows.first().map_or(0, Vec::len);
+    if rows.iter().any(|row| row.len() != v_count) {
+        return None;
+    }
+    let degree = |knots: &[f64], count: usize| {
+        u32::try_from(knots.len().checked_sub(count)?.checked_sub(1)?).ok()
+    };
+    Some(kb::NurbsSurfaceRecord {
+        u_degree: degree(u_knots, rows.len())?,
+        v_degree: degree(v_knots, v_count)?,
+        u_count: u32::try_from(rows.len()).ok()?,
+        v_count: u32::try_from(v_count).ok()?,
+        u_knots: u_knots.clone(),
+        v_knots: v_knots.clone(),
+        points: rows.into_iter().flatten().collect(),
+        weights,
+    })
+}
+
 /// The kernel's definition as the record's.
 #[must_use]
 pub fn record_blend(d: kb::FaceDefinition) -> r::BlendDefinition {
     match d {
         kb::FaceDefinition::Procedural(d) => {
             r::BlendDefinition::Procedural(Box::new(record_definition(*d)))
+        }
+        kb::FaceDefinition::Offset(o) => {
+            let o = *o;
+            r::BlendDefinition::Offset(Box::new(r::OffsetDefinitionRecord {
+                base: record_surface(o.base),
+                distance: o.distance,
+                bound: o.bound,
+                map: record_map(o.map),
+            }))
+        }
+        kb::FaceDefinition::BlendOffset(o) => {
+            let o = *o;
+            r::BlendDefinition::BlendOffset(Box::new(r::BlendOffsetRecord {
+                blend: record_procedural_blend(o.blend),
+                distance: o.distance,
+                net_bound: o.net_bound,
+            }))
         }
         kb::FaceDefinition::ExactRound(d) => {
             let d = *d;
@@ -132,23 +223,50 @@ fn record_definition(d: kb::BlendDefinitionRecord) -> r::BlendDefinitionRecord {
     }
 }
 
+fn procedural_blend(b: &r::ProceduralBlendRecord) -> kb::ProceduralBlendRecord {
+    kb::ProceduralBlendRecord {
+        definition: definition(&b.definition),
+        net: surface(&b.net),
+    }
+}
+
+fn record_procedural_blend(b: kb::ProceduralBlendRecord) -> r::ProceduralBlendRecord {
+    r::ProceduralBlendRecord {
+        definition: record_definition(b.definition),
+        net: record_surface(b.net),
+    }
+}
+
+fn map(m: &r::ParameterMapRecord) -> kb::ParameterMapRecord {
+    kb::ParameterMapRecord {
+        a: m.a,
+        b: m.b,
+        swapped: m.swapped,
+    }
+}
+
+fn record_map(m: kb::ParameterMapRecord) -> r::ParameterMapRecord {
+    r::ParameterMapRecord {
+        a: m.a,
+        b: m.b,
+        swapped: m.swapped,
+    }
+}
+
 fn support(s: &r::SupportRecord) -> kb::SupportRecord {
     match s {
         r::SupportRecord::Nurbs {
             kind,
             form,
             revolution,
+            plane,
         } => kb::SupportRecord::Nurbs {
             kind: support_kind(*kind),
             form: surface(form),
             revolution: revolution.as_ref().map(revolution_to_kernel),
+            plane: plane.as_ref().map(plane_to_kernel),
         },
-        r::SupportRecord::Blend(b) => {
-            kb::SupportRecord::Blend(Box::new(kb::ProceduralBlendRecord {
-                definition: definition(&b.definition),
-                net: surface(&b.net),
-            }))
-        }
+        r::SupportRecord::Blend(b) => kb::SupportRecord::Blend(Box::new(procedural_blend(b))),
     }
 }
 
@@ -158,17 +276,15 @@ fn record_support(s: kb::SupportRecord) -> r::SupportRecord {
             kind,
             form,
             revolution,
+            plane,
         } => r::SupportRecord::Nurbs {
             kind: record_support_kind(kind),
             form: record_surface(form),
             revolution: revolution.map(record_revolution),
+            plane: plane.map(record_plane),
         },
         kb::SupportRecord::Blend(b) => {
-            let b = *b;
-            r::SupportRecord::Blend(Box::new(r::ProceduralBlendRecord {
-                definition: record_definition(b.definition),
-                net: record_surface(b.net),
-            }))
+            r::SupportRecord::Blend(Box::new(record_procedural_blend(*b)))
         }
     }
 }
@@ -190,6 +306,24 @@ fn record_revolution(c: kb::RevolutionRecord) -> r::RevolutionRecord {
         y_axis: c.y_axis,
         radius: c.radius,
         semi_angle_deg: c.semi_angle_deg,
+    }
+}
+
+fn plane_to_kernel(p: &r::PlaneSupportRecord) -> kb::PlaneSupportRecord {
+    kb::PlaneSupportRecord {
+        origin: p.origin,
+        x_axis: p.x_axis,
+        y_axis: p.y_axis,
+        uv_scale: p.uv_scale,
+    }
+}
+
+fn record_plane(p: kb::PlaneSupportRecord) -> r::PlaneSupportRecord {
+    r::PlaneSupportRecord {
+        origin: p.origin,
+        x_axis: p.x_axis,
+        y_axis: p.y_axis,
+        uv_scale: p.uv_scale,
     }
 }
 
@@ -392,6 +526,7 @@ mod tests {
             kind: r::SupportKindRecord::Plane,
             form,
             revolution: None,
+            plane: None,
         };
         let d = r::BlendDefinition::Procedural(Box::new(r::BlendDefinitionRecord {
             supports: [plane.clone(), plane],
@@ -443,11 +578,13 @@ mod tests {
                     kind: r::SupportKindRecord::Cylinder,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
                 r::SupportRecord::Nurbs {
                     kind: r::SupportKindRecord::Free,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
             ],
             sides: [1., -1.],
@@ -481,6 +618,7 @@ mod tests {
                     kind: r::SupportKindRecord::Plane,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
             ],
             radius: r::RadiusRecord::Constant { offsets: [2., 3.] },
@@ -494,11 +632,13 @@ mod tests {
                     kind: r::SupportKindRecord::Plane,
                     form: form.clone(),
                     revolution: None,
+                    plane: None,
                 },
                 r::SupportRecord::Nurbs {
                     kind: r::SupportKindRecord::Cylinder,
                     form,
                     revolution: None,
+                    plane: None,
                 },
             ],
             radius: 0.3,
@@ -520,7 +660,38 @@ mod tests {
             },
             net_kind: r::ExactNetKindRecord::Revolution,
         }));
-        for d in [procedural, exact] {
+        let base = r::NurbsSurfaceRecord {
+            u_degree: 1,
+            v_degree: 1,
+            u_count: 2,
+            v_count: 2,
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 1., 0.]],
+            weights: None,
+        };
+        let offset = r::BlendDefinition::Offset(Box::new(r::OffsetDefinitionRecord {
+            base: base.clone(),
+            distance: -0.25,
+            bound: 1e-9,
+            map: r::ParameterMapRecord {
+                a: [0.5, 0.],
+                b: [1., -1.],
+                swapped: true,
+            },
+        }));
+        let blend_offset = r::BlendDefinition::BlendOffset(Box::new(r::BlendOffsetRecord {
+            blend: r::ProceduralBlendRecord {
+                definition: match &procedural {
+                    r::BlendDefinition::Procedural(d) => (**d).clone(),
+                    _ => unreachable!("the procedural fixture above is a procedural blend"),
+                },
+                net: base,
+            },
+            distance: 0.5,
+            net_bound: 1e-8,
+        }));
+        for d in [procedural, exact, offset, blend_offset] {
             assert_eq!(record_blend(blend(&d)), d);
         }
     }

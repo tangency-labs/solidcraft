@@ -1,0 +1,26 @@
+{
+  "en": {
+    "dialog.angle_plane_base_tip": "The plane or planar face to turn from: click here, then click it in the view. Left empty, the plane goes through the straight edge or sketch line picked as the axis. At 0° it lies on a flat face along the edge, or is perpendicular to the line's sketch."
+  },
+  "de": {
+    "dialog.angle_plane_base_tip": "Die Ebene oder ebene Fläche, von der aus gedreht wird: hier klicken, dann in der Ansicht anklicken. Bleibt das Feld leer, geht die Ebene durch die als Achse gewählte gerade Kante oder Skizzenlinie. Bei 0° liegt sie auf einer ebenen Fläche entlang der Kante oder steht senkrecht zur Skizze der Linie."
+  },
+  "ja": {
+    "dialog.angle_plane_base_tip": "回転の基準となる平面または平らな面: ここをクリックしてから、ビューでクリックします。空のままにすると、軸として選んだ直線エッジまたはスケッチ線を通る平面になります。0° では、エッジに沿った平らな面の上にあるか、その線のスケッチに垂直です。"
+  },
+  "zh": {
+    "dialog.angle_plane_base_tip": "旋转所依据的平面或平整面：单击此处，然后在视图中单击它。留空时，平面穿过选作轴的直边或草图直线。在 0° 时，它位于沿该边的平整面上，或垂直于该直线所在的草图。"
+  },
+  "ko": {
+    "dialog.angle_plane_base_tip": "회전의 기준이 되는 평면 또는 평평한 면: 여기를 클릭한 다음 뷰에서 클릭하십시오. 비워 두면 축으로 선택한 직선 모서리 또는 스케치 선을 지나는 평면이 됩니다. 0°에서는 모서리를 따라 있는 평평한 면 위에 놓이거나, 그 선의 스케치에 수직입니다."
+  },
+  "vi": {
+    "dialog.angle_plane_base_tip": "Mặt phẳng hoặc bề mặt phẳng để xoay từ đó: nhấp vào đây, sau đó nhấp vào nó trong khung nhìn. Để trống thì mặt phẳng đi qua cạnh thẳng hoặc đường phác thảo được chọn làm trục. Ở 0°, nó nằm trên một bề mặt phẳng dọc theo cạnh, hoặc vuông góc với bản phác thảo của đường đó."
+  },
+  "ar": {
+    "dialog.angle_plane_base_tip": "المستوى أو الوجه المستوي الذي يُدار منه: انقر هنا، ثم انقره في العرض. إذا تُرك فارغًا، يمر المستوى عبر الحافة المستقيمة أو خط الرسم المختار محورًا. عند 0° يقع على وجه مستوٍ ممتد على طول الحافة، أو يكون عموديًا على رسم ذلك الخط."
+  },
+  "he": {
+    "dialog.angle_plane_base_tip": "המישור או הפאה המישורית שממנה מסובבים: לחצו כאן ואז לחצו עליו בתצוגה. אם נשאר ריק, המישור עובר דרך המקצוע הישר או קו הסקיצה שנבחר כציר. ב־0° הוא מונח על פאה מישורית לאורך המקצוע, או ניצב לסקיצה של הקו."
+  }
+}

@@ -19,6 +19,8 @@ pub(super) struct Node {
     pub key: String,
     pub tooltip: String,
     pub grounded: bool,
+    /// A linked design placed it: it stays where that design has it.
+    pub kept: bool,
     pub first: bool,
     pub children: Vec<Vec<u64>>,
     pub hover_bodies: Option<Vec<String>>,
@@ -74,6 +76,14 @@ impl Group {
             Row::Group(g) => g.any_entry(test),
         })
     }
+
+    /// Does `test` hold for any subgroup inside this group (at any nesting depth)?
+    pub fn any_group(&self, test: &impl Fn(u64) -> bool) -> bool {
+        self.rows.iter().any(|r| match r {
+            Row::Item(_) => false,
+            Row::Group(g) => test(g.id) || g.any_group(test),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -105,6 +115,9 @@ pub(super) struct Cache {
     project_link_tools: bool,
     components: BTreeMap<u64, Component>,
     ids: BTreeMap<u64, usize>,
+    /// The linked component that keeps an occurrence for its linked design, by the occurrence:
+    /// looked up for every row, where asking the design each time would search every link.
+    kept_by: HashMap<u64, u64>,
     scheduled: usize,
     pub root: Node,
     pub root_bodies: Vec<String>,
@@ -114,17 +127,20 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    /// Indexes the design for the rows, once for each evaluated design: nothing is done while the
+    /// design, its model, the sketch being edited and the two theme colours are the ones the cache
+    /// was made for.
     pub fn prepare(&mut self, app: &SolveApp) {
         let state = app.session.model.state();
         let t = Tokens::get();
         let colors = [t.error, t.sketch_accent];
         let language = solidcraft_ui_text::locale().catalog().id;
-        if std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc))
-            && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state))
-            && self.sketch == app.session.active_sketch
+        if self.sketch == app.session.active_sketch
             && self.colors == colors
             && self.language == language
             && self.project_link_tools == app.ui.project_link_tools
+            && ((std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc)) && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state)))
+                || self.follow_body_rename(app, &state))
         {
             // A Save As can move the design to a new file without changing the document;
             // the top row follows the file's name (#7267).
@@ -137,6 +153,12 @@ impl Cache {
         self.components.clear();
         self.ids.clear();
         self.occurrences.clear();
+        self.kept_by.clear();
+        for (top, link) in &app.session.doc.links {
+            for occurrence in link.tree.iter().flat_map(|tree| tree.occurrences.values()) {
+                self.kept_by.insert(*occurrence, *top);
+            }
+        }
         for (i, component) in app.session.doc.components.iter().enumerate() {
             self.components.entry(component.id).or_default().definition = Some(i);
         }
@@ -162,6 +184,36 @@ impl Cache {
         self.project_link_tools = app.ui.project_link_tools;
     }
 
+    fn follow_body_rename(&mut self, app: &SolveApp, state: &Arc<ModelState>) -> bool {
+        let Some(change) = app.session.body_name_change().filter(|change| self.sketch.is_none() && change.follows(&self.doc, &self.model)) else {
+            return false;
+        };
+        if let Some(name) = self.root_bodies.iter_mut().find(|name| **name == change.old) {
+            name.clone_from(&change.new);
+        }
+        if change.component == 0 {
+            if let Some(bodies) = self.root.folders.first_mut() {
+                *bodies = None;
+            }
+        } else {
+            for node in self.occurrences.values_mut() {
+                if node.component == change.component
+                    && let Some(bodies) = node.folders.first_mut()
+                {
+                    *bodies = None;
+                }
+                for name in node.hover_bodies.iter_mut().flatten() {
+                    if let Some(new) = change.placed_names.get(name) {
+                        name.clone_from(new);
+                    }
+                }
+            }
+        }
+        self.doc = Arc::downgrade(&app.session.doc);
+        self.model = Arc::downgrade(state);
+        true
+    }
+
     fn children(&self, app: &SolveApp, component: u64, path: &[u64], remaining: usize) -> Vec<Vec<u64>> {
         let Some(children) = app.tree.model.as_ref().and_then(|model| model.children.get(&component)) else { return Vec::new() };
         if path.len() >= 64 {
@@ -180,6 +232,9 @@ impl Cache {
             .collect()
     }
 
+    /// The row of the placement at `path`, taken out of the cache for the caller to put back, and
+    /// made first when the cache has not got it. `None` when `path` leads to no placement of the
+    /// design.
     pub fn take_occurrence(&mut self, app: &mut SolveApp, path: &[u64]) -> Option<(Vec<u64>, Node)> {
         if let Some(cached) = self.occurrences.remove_entry(path) {
             return Some(cached);
@@ -201,6 +256,12 @@ impl Cache {
             tooltip.push_str(&doc.occurrences.get(*self.ids.get(id)?)?.name);
         }
         tooltip.push_str("\nGeometry edits apply to every instance of this component.");
+        // A placement a linked design made says so: it is changed in that design.
+        let keeper = self.kept_by.get(&occurrence.id).and_then(|top| doc.components.iter().find(|c| c.id == *top));
+        if let Some(keeper) = keeper {
+            tooltip.push('\n');
+            tooltip.push_str(&solidcraft_ui_text::format("browser.kept_by_link", &[("name", &keeper.name)]));
+        }
         let children = self.children(app, component, path, solidcraft_engine::doc::MAX_PLACEMENTS.saturating_sub(self.scheduled));
         self.scheduled += children.len();
         Some((
@@ -213,6 +274,7 @@ impl Cache {
                 key: occurrence_key(path),
                 tooltip,
                 grounded: occurrence.grounded,
+                kept: keeper.is_some(),
                 first,
                 children,
                 hover_bodies: None,

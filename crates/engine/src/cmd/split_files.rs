@@ -1,0 +1,171 @@
+//! Splitting a Unified design into a Linked design (owner, 2026-12-05). A design can stay one
+//! Unified design (`.sc`, the default, holding anything) or keep its parts in `.scprt` files, its
+//! assembly in a `.scasm` and its drawings in `.scdwg` files, which link each other. The extension
+//! restricts nothing: a part file is a design file like `.sc`, and a design may mix its own
+//! components with links to any of them.
+//!
+//! - `component.save_part`: one component's history moves to a part file and the component links
+//!   it, as `component.extract` does it ([`super::component_link`]).
+//! - `component.split_all`: the same for every component at the top of the design that isn't
+//!   linked yet; the reply names the `.scasm` to save the design as.
+//!
+//! File › Package flattens a Linked design back into one Unified design.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::CommandSpec;
+use super::design_link::absolute;
+use crate::params::{bad, str_};
+use crate::schema::TypedContract;
+use crate::schema::component_link::ExtractResult;
+use crate::schema::output_schema_for;
+use crate::schema::split_files::{KeptComponent, SavePartParams, SplitAllParams, SplitAllResult, SplitPart};
+use crate::{EngineError, Result, Session};
+
+const SAVE_PART_CONTRACT: TypedContract<SavePartParams> = TypedContract::new();
+const SPLIT_ALL_CONTRACT: TypedContract<SplitAllParams> = TypedContract::new();
+
+/// The longest file path taken, in bytes, as `component.extract` takes it.
+const MAX_PATH_BYTES: usize = 4096;
+
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("component.save_part", "Save as Part File", crate::checked!("component.save_part", save_part))
+        .icon("export")
+        .contract(&SAVE_PART_CONTRACT)
+        .output(output_schema_for::<ExtractResult>)
+        .params(
+            "component: id or name of a component that is not linked; path?: the part file to write (default: the component's name \
+             with .scprt, in the design's folder; any design file name, .scprt as a rule) → its history, sketches, the parameters it \
+             uses, its materials and looks, its subcomponents and their joints move to that file, and the component links it at the \
+             same placement, so joints and references to its faces and edges keep working (a Linked design). One undo step; the file \
+             written stays. Returns as component.extract",
+        ),
+    CommandSpec::new("component.split_all", "Split into Part Files", crate::checked!("component.split_all", split_all))
+        .icon("export")
+        .contract(&SPLIT_ALL_CONTRACT)
+        .output(output_schema_for::<SplitAllResult>)
+        .params(
+            "folder?: where the part files go (default: the design's folder); overwrite?: bool (default false: refused, with nothing \
+             written, when a part file is already there) → every component at the top of the design that is not linked becomes a \
+             part file named after it (.scprt) and a link to it, as component.save_part makes each, as one undo step; parts: \
+             [{component, name, path}], kept: [{component, name, why}] (the components that can't go, with the reason), assembly: \
+             the .scasm file to save this design as with file.save_as, so the split design is a Linked design, warnings",
+        ),
+];
+
+/// The component's name as a file name: what a file system refuses in one is a `_`.
+fn file_stem(name: &str) -> String {
+    let stem: String =
+        name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+    let stem = stem.trim().trim_end_matches('.').trim().to_string();
+    if stem.is_empty() { "Untitled".to_string() } else { stem }
+}
+
+/// The folder new files go in: `folder` when given, else the design's own; refused for a design
+/// with no file, whose folder isn't known.
+fn folder_for(s: &Session, cmd: &str, folder: Option<&str>) -> Result<PathBuf> {
+    if let Some(folder) = folder.filter(|f| !f.trim().is_empty()) {
+        if folder.len() >= MAX_PATH_BYTES {
+            return Err(bad(cmd, "`folder` is too long"));
+        }
+        return Ok(absolute(Path::new(folder)));
+    }
+    let own = s.path.as_deref().ok_or_else(|| bad(cmd, "save the design first: the new files go beside its file (or give a folder)"))?;
+    Ok(absolute(Path::new(own)).parent().map(Path::to_path_buf).unwrap_or_default())
+}
+
+/// `component.save_part`: `component.extract` to a part file.
+fn save_part(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "component.save_part";
+    let comp = super::component_link::component_key(s, p, "component", cmd)?;
+    let path = match str_(p, "path").filter(|x| !x.trim().is_empty()) {
+        Some(given) => given.to_string(),
+        None => {
+            let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
+            folder_for(s, cmd, None)?.join(format!("{}.{}", file_stem(&name), solidcraft_io::PART_EXT)).to_string_lossy().into_owned()
+        }
+    };
+    super::component_link::extract_component(s, &json!({"component": comp, "path": path})).map_err(|e| renamed(e, cmd))
+}
+
+/// An error of `component.extract` as the command that called it says it.
+fn renamed(e: EngineError, cmd: &str) -> EngineError {
+    match e {
+        EngineError::BadParams { msg, .. } => bad(cmd, msg),
+        other => other,
+    }
+}
+
+/// What went wrong, without the command's name in front.
+fn message(e: EngineError) -> String {
+    match e {
+        EngineError::BadParams { msg, .. } => msg,
+        other => other.to_string(),
+    }
+}
+
+/// `component.split_all`: every top-level component not linked yet to a part file of its own.
+fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "component.split_all";
+    let request: SplitAllParams = crate::schema::read(cmd, p)?;
+    let folder = folder_for(s, cmd, request.folder.as_deref())?;
+    let overwrite = request.overwrite.unwrap_or(false);
+    let mut chosen: Vec<(u64, String, PathBuf)> = Vec::new();
+    let mut kept = Vec::new();
+    let mut taken = BTreeSet::new();
+    let own = s.path.as_deref().map(|own| absolute(Path::new(own)));
+    for c in s.doc.components.iter().filter(|c| c.id != 0 && c.parent == 0) {
+        if s.doc.links.contains_key(&c.id) {
+            continue;
+        }
+        if let Some(why) = s.extract_refusal(c.id) {
+            kept.push(KeptComponent { component: c.id, name: c.name.clone(), why });
+            continue;
+        }
+        // Two components of one name get files of their own: `Plate.scprt`, `Plate (2).scprt`.
+        let stem = file_stem(&c.name);
+        let mut n = 1;
+        let file = loop {
+            let name = if n == 1 { format!("{stem}.{}", solidcraft_io::PART_EXT) } else { format!("{stem} ({n}).{}", solidcraft_io::PART_EXT) };
+            let file = folder.join(name);
+            if taken.insert(file.to_string_lossy().to_lowercase()) && own.as_ref() != Some(&file) {
+                break file;
+            }
+            n += 1;
+        };
+        chosen.push((c.id, c.name.clone(), file));
+    }
+    if chosen.is_empty() {
+        let why = if kept.is_empty() {
+            "the design has no component of its own at the top to split: they are linked already, or there are none".to_string()
+        } else {
+            kept.iter().map(|k| format!("{}: {}", k.name, k.why)).collect::<Vec<_>>().join("; ")
+        };
+        return Err(bad(cmd, why));
+    }
+    if !overwrite {
+        let there: Vec<String> = chosen.iter().filter(|(_, _, f)| f.exists()).map(|(_, _, f)| f.display().to_string()).collect();
+        if !there.is_empty() {
+            return Err(bad(cmd, format!("already there (nothing was written; overwrite: true replaces them): {}", there.join(", "))));
+        }
+    }
+    let mut parts = Vec::new();
+    let mut warnings = Vec::new();
+    for (component, name, file) in chosen {
+        let path = file.to_string_lossy().into_owned();
+        let done = super::component_link::extract_component(s, &json!({"component": component, "path": path}))
+            .map_err(|e| bad(cmd, format!("{name}: {}", message(e))))?;
+        warnings.extend(done["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("{name}: {w}")));
+        parts.push(SplitPart { component, name, path });
+    }
+    let stem = own.as_ref().and_then(|own| own.file_stem()).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| file_stem(&s.doc.name));
+    let assembly = folder.join(format!("{stem}.{}", solidcraft_io::ASSEMBLY_EXT)).to_string_lossy().into_owned();
+    reply(cmd, SplitAllResult { parts, kept, assembly, warnings, param_warnings: Vec::new() })
+}
+
+fn reply(cmd: &str, out: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+}

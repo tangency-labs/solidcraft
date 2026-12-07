@@ -75,6 +75,11 @@ impl BrowserSearch {
         self.closed.remove(key);
     }
 
+    /// Marks a row closed in this search (e.g. from Collapse All / Collapse Below while searching).
+    pub(crate) fn close(&mut self, key: &str) {
+        self.closed.insert(key.to_string());
+    }
+
     pub(crate) fn toggle_closed(&mut self, key: &str) {
         if !self.closed.remove(key) {
             self.closed.insert(key.to_string());
@@ -106,6 +111,10 @@ pub(crate) struct Hits {
     /// holds one): only those fold during a search.
     holds: HashSet<Vec<u64>>,
     joints: HashSet<u64>,
+    canvases: HashSet<u64>,
+    features: HashMap<Vec<u64>, HashSet<u64>>,
+    /// Matching browser group ids of each placement, in Bodies, Sketches and Construction.
+    groups: HashMap<Vec<u64>, [HashSet<u64>; 3]>,
 }
 
 fn folder_index(folder: &str) -> usize {
@@ -131,6 +140,9 @@ impl Hits {
             matched: HashSet::new(),
             holds: HashSet::new(),
             joints: HashSet::new(),
+            canvases: HashSet::new(),
+            features: HashMap::new(),
+            groups: HashMap::new(),
         };
         for f in &search.found {
             for depth in 1..=f.path.len() {
@@ -148,6 +160,28 @@ impl Hits {
                 }
                 Kind::Joint => {
                     hits.joints.extend(f.key.parse::<u64>().ok());
+                    continue;
+                }
+                Kind::Canvas => {
+                    hits.canvases.extend(f.key.parse::<u64>().ok());
+                    continue;
+                }
+                Kind::Feature => {
+                    hits.holds.insert(f.path.clone());
+                    if let Ok(id) = f.key.parse::<u64>() {
+                        hits.features.entry(f.path.clone()).or_default().insert(id);
+                    }
+                    continue;
+                }
+                Kind::Group => {
+                    if let Ok(id) = f.key.parse::<u64>()
+                        && let Some(group) = hits.doc.browser_group(id)
+                    {
+                        hits.holds.insert(f.path.clone());
+                        if let Some(ids) = hits.groups.entry(f.path.clone()).or_default().get_mut(folder_index(&group.folder)) {
+                            ids.insert(id);
+                        }
+                    }
                     continue;
                 }
                 Kind::Body => 0,
@@ -187,9 +221,17 @@ impl Hits {
         self.rows.get(path).and_then(|f| f.get(folder_index(folder))).is_some_and(|keys| keys.contains(key))
     }
 
+    /// Is the group with `id` in a folder (bodies, sketches or construction) of the placement at
+    /// `path` a match?
+    pub(crate) fn group(&self, path: &[u64], folder: &str, id: u64) -> bool {
+        self.groups.get(path).and_then(|f| f.get(folder_index(folder))).is_some_and(|ids| ids.contains(&id))
+    }
+
     /// Does the search list anything in this folder of the placement at `path`?
     pub(crate) fn folder(&self, path: &[u64], folder: &str) -> bool {
-        self.rows.get(path).and_then(|f| f.get(folder_index(folder))).is_some_and(|keys| !keys.is_empty())
+        let index = folder_index(folder);
+        self.rows.get(path).and_then(|f| f.get(index)).is_some_and(|keys| !keys.is_empty())
+            || self.groups.get(path).and_then(|f| f.get(index)).is_some_and(|ids| !ids.is_empty())
     }
 
     /// Is the placement at `path` listed: it matches, or holds a match?
@@ -211,13 +253,30 @@ impl Hits {
         self.search.found.iter().any(|f| matches!(&f.item, Some(Sel::Body { name }) if name == world))
     }
 
+    pub(crate) fn feature_ids(&self, path: &[u64]) -> Option<&HashSet<u64>> {
+        self.features.get(path)
+    }
+
     pub(crate) fn joint(&self, id: u64) -> bool {
         self.joints.contains(&id)
     }
 
-    /// Something Hide others can keep shown: a body, or a placement (with its bodies).
+    pub(crate) fn canvas(&self, id: u64) -> bool {
+        self.canvases.contains(&id)
+    }
+
+    /// Something Hide others can keep shown: a body, a placement (with its bodies), or a bodies
+    /// group holding at least one body.
     fn shows_bodies(&self) -> bool {
-        self.search.found.iter().any(|f| matches!(f.kind, Kind::Body | Kind::Component))
+        self.search.found.iter().any(|f| {
+            matches!(f.kind, Kind::Body | Kind::Component)
+                || (f.kind == Kind::Group
+                    && f.key.parse::<u64>().ok().is_some_and(|id| {
+                        self.doc.browser_groups.iter().any(|g| {
+                            g.folder == "bodies" && self.doc.group_within(g.id, id) && g.item_keys().any(|name| self.state.body(name).is_some())
+                        })
+                    }))
+        })
     }
 }
 
@@ -234,10 +293,14 @@ pub(crate) fn refresh(app: &mut SolveApp) {
         app.tree.search.closed.clear();
         return;
     }
-    // Another text or other kinds is another search: the rows it closed open again, and what Hide
-    // others did belongs to the search before.
-    if search.hits.as_ref().is_none_or(|h| h.text != search.text || h.kinds != search.kinds) {
+    // Another text is another search: the rows it closed open again. Ticking other kinds only
+    // narrows or widens the list, so the rows the user closed stay closed (#26338). What Hide
+    // others did belongs to the search before either change.
+    let (retyped, refiltered) = search.hits.as_ref().map_or((true, true), |h| (h.text != search.text, h.kinds != search.kinds));
+    if retyped {
         app.tree.search.closed.clear();
+    }
+    if retyped || refiltered {
         app.tree.search.hid = None;
     }
     let (text, kinds) = (app.tree.search.text.clone(), app.tree.search.kinds.clone());
@@ -254,17 +317,23 @@ fn kinds_present(app: &SolveApp) -> Vec<Kind> {
         Kind::Sketch => doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Sketch { .. })),
         Kind::Construction => doc.features.iter().any(|f| f.kind.is_construction()),
         Kind::Joint => !doc.assembly.joints.is_empty(),
+        Kind::Canvas => !doc.canvases.is_empty(),
+        Kind::Feature => doc.features.iter().any(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction()),
+        Kind::Group => doc.browser_groups.iter().any(|g| matches!(g.folder.as_str(), "bodies" | "sketches" | "construction")),
     };
     Kind::ALL.into_iter().filter(|k| has(*k) || app.tree.search.kinds.contains(k)).collect()
 }
 
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
-        Kind::Component => solidcraft_ui_text::tr("ui.browser_search_components"),
-        Kind::Body => solidcraft_ui_text::tr("ui.bodies"),
-        Kind::Sketch => solidcraft_ui_text::tr("ui.sketches"),
-        Kind::Construction => solidcraft_ui_text::tr("ui.browser_search_construction"),
-        Kind::Joint => solidcraft_ui_text::tr("ui.joints"),
+        Kind::Component => tr!("ui.browser_search_components"),
+        Kind::Body => tr!("ui.bodies"),
+        Kind::Sketch => tr!("ui.sketches"),
+        Kind::Construction => tr!("ui.browser_search_construction"),
+        Kind::Joint => tr!("ui.joints"),
+        Kind::Canvas => tr!("ui.canvases"),
+        Kind::Feature => tr!("ui.features"),
+        Kind::Group => tr!("ui.browser_search_groups"),
     }
 }
 
@@ -311,6 +380,11 @@ pub(crate) fn bar_shown(app: &SolveApp) -> bool {
     !crate::render_workspace::active(app) && (search.shown || search.on())
 }
 
+/// Only this view filter gives the design history priority over text undo.
+pub(crate) fn field_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.has_focus(egui::Id::unique("browser_search_field")))
+}
+
 /// The search box in `rect`, in @Nathan-Dane's design: the magnifier, the field, the filter of kinds
 /// and the ×, all inside one frame inset from the panel's edge. `rect` is the Browser panel's header,
 /// or its first row when the host can't give the header (a Browser grouped with other panels). The
@@ -325,11 +399,11 @@ pub(crate) fn field_row(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect)
     );
     // One id wherever it is drawn: a field that moves into the header keeps the keyboard.
     let id = egui::Id::unique("browser_search_field");
-    let end = solidcraft_ui_text::tr("ui.browser_search_end");
+    let end = tr!("ui.browser_search_end");
     let search = crate::ui_kit::SearchBox::frame(ui, frame, id, t.radius_sm, Some(end), "browser");
     let button = t.space_24;
     let trailing = 2.0 * button + t.space_2;
-    let hint = solidcraft_ui_text::tr("ui.browser_search_hint");
+    let hint = tr!("ui.browser_search_hint");
     let field = search.editor(ui, &mut app.tree.search.text, hint, MAX_PATTERN_CHARS, trailing);
     crate::scenario::publish_handle("browser:search", field.rect.center());
     crate::scenario::publish_rect("browser:search", field.rect);
@@ -338,7 +412,7 @@ pub(crate) fn field_row(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect)
     }
     // Esc in the field ends the search and closes it (egui gives up the focus on Esc).
     let escaped = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-    field.backing_on_hover_text(solidcraft_ui_text::tr("ui.browser_search_tip"));
+    field.backing_on_hover_text(tr!("ui.browser_search_tip"));
     let magnifier = search.magnifier.as_ref().is_some_and(egui::Response::clicked);
     if let Some(m) = &search.magnifier {
         crate::scenario::publish_handle("browser:magnifier", m.rect.center());
@@ -346,7 +420,7 @@ pub(crate) fn field_row(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect)
     let at =
         |n: f32| egui::Rect::from_center_size(egui::pos2(frame.right() - t.space_2 - button * (n - 0.5), frame.center().y), vec2(button, button));
     kind_filter(app, ui, at(2.0));
-    let clear = crate::ui_kit::icon_button_at(ui, at(1.0), "close", solidcraft_ui_text::tr("ui.browser_search_clear"));
+    let clear = crate::ui_kit::icon_button_at(ui, at(1.0), "close", tr!("ui.browser_search_clear"));
     crate::scenario::publish_handle("browser:search:clear", clear.rect.center());
     if clear.clicked() || escaped || magnifier {
         app.tree.search.clear();
@@ -357,9 +431,9 @@ pub(crate) fn field_row(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect)
 /// ticked or not, and All kinds to clear them; a badge on the button counts the kinds ticked.
 fn kind_filter(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
     let ticked = app.tree.search.kinds.len();
-    let filter = crate::ui_kit::filter_button_at(ui, rect, "find_kinds", solidcraft_ui_text::tr("ui.browser_search_kinds"), ticked, |ui| {
+    let filter = crate::ui_kit::filter_button_at(ui, rect, "find_kinds", tr!("ui.browser_search_kinds"), ticked, |ui| {
         // Only while the list is open: the field is there on every frame.
-        let all = crate::ui_kit::text_button(ui, solidcraft_ui_text::tr("ui.browser_search_all_kinds"), ticked > 0);
+        let all = crate::ui_kit::text_button(ui, tr!("ui.browser_search_all_kinds"), ticked > 0);
         crate::scenario::publish_handle("browser:search:kind:all", all.rect.center());
         if all.clicked() {
             app.tree.search.kinds.clear();
@@ -422,7 +496,7 @@ pub(crate) fn results(app: &mut SolveApp, ui: &mut egui::Ui) {
                 &solidcraft_ui_text::format(key, &[("count", &hid.to_string())]),
                 crate::ui_kit::Text::Note("browser_search_hid"),
             );
-            let r = crate::ui_kit::text_button(ui, solidcraft_ui_text::tr("ui.undo"), true);
+            let r = crate::ui_kit::text_button(ui, tr!("ui.undo"), true);
             crate::scenario::publish_handle("browser:search:undo", r.rect.center());
             if r.clicked() {
                 let _ = app.run("edit.undo", json!({}));
@@ -432,17 +506,17 @@ pub(crate) fn results(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::ui_kit::text(ui, &count, crate::ui_kit::Text::Note("browser_search_count"));
         // What it selects: the listed matches.
-        let label = solidcraft_ui_text::format("ui.browser_select_all", &[("count", &listed.to_string())]);
+        let label = tr!("ui.browser_select_all", count = &listed.to_string());
         let r = crate::ui_kit::text_button(ui, &label, true);
         crate::scenario::publish_handle("browser:search:select-all", r.rect.center());
         crate::scenario::publish_rect("browser:search:select-all", r.rect);
-        if r.backing_on_hover_text(solidcraft_ui_text::tr("ui.browser_select_all_tip")).clicked() {
+        if r.backing_on_hover_text(tr!("ui.browser_select_all_tip")).clicked() {
             select_found(app);
         }
-        let r = crate::ui_kit::text_button(ui, solidcraft_ui_text::tr("ui.browser_hide_others"), hide);
+        let r = crate::ui_kit::text_button(ui, tr!("ui.browser_hide_others"), hide);
         crate::scenario::publish_handle("browser:search:hide-others", r.rect.center());
         crate::scenario::publish_rect("browser:search:hide-others", r.rect);
-        if r.backing_on_hover_text(solidcraft_ui_text::tr("ui.browser_hide_others_tip")).clicked() {
+        if r.backing_on_hover_text(tr!("ui.browser_hide_others_tip")).clicked() {
             hide_others(app);
         }
     });
@@ -457,13 +531,13 @@ fn nothing_found(app: &mut SolveApp, ui: &mut egui::Ui) {
         let text = app.tree.search.text.trim();
         // With kinds ticked, another kind may still have the name: say only that none matched.
         let said = if text.is_empty() || !app.tree.search.kinds.is_empty() {
-            solidcraft_ui_text::tr("ui.browser_search_none").to_string()
+            tr!("ui.browser_search_none").to_string()
         } else {
-            solidcraft_ui_text::format("ui.browser_search_nothing_named", &[("text", text)])
+            tr!("ui.browser_search_nothing_named", text = text)
         };
         crate::ui_kit::text(ui, &said, crate::ui_kit::Text::Note("browser_search_none"));
-        crate::ui_kit::text(ui, solidcraft_ui_text::tr("ui.browser_search_wildcards"), crate::ui_kit::Text::Note("browser_search_wildcards"));
-        let r = crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.browser_search_end"), crate::ui_kit::Button::Small);
+        crate::ui_kit::text(ui, tr!("ui.browser_search_wildcards"), crate::ui_kit::Text::Note("browser_search_wildcards"));
+        let r = crate::ui_kit::button(ui, tr!("ui.browser_search_end"), crate::ui_kit::Button::Small);
         crate::scenario::publish_handle("browser:search:end", r.rect.center());
         if r.clicked() {
             app.tree.search.clear();
@@ -472,29 +546,82 @@ fn nothing_found(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Select all: everything the search found (joints are picked in the tree).
+/// World body names in a `bodies` browser group (and any nested subgroups) at `path`.
+pub(crate) fn group_world_bodies(session: &Session, id: u64, path: &[u64]) -> Vec<String> {
+    let state = session.model.state();
+    let doc = &session.doc;
+    // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
+    let mut out = Vec::new();
+    for g in doc.browser_groups.iter().filter(|g| g.folder == "bodies" && doc.group_within(g.id, id)) {
+        for name in g.item_keys() {
+            if state.body(name).is_some() && !session.body_removed_later(name) {
+                let world = names.as_ref().map_or_else(|| name.to_string(), |names| names.name(name, g.component, path));
+                out.push(world);
+            }
+        }
+    }
+    out
+}
+
+/// Select all: everything the search found (joints and canvases are picked in the tree; a matched
+/// group selects the items inside it).
 pub(crate) fn select_found(app: &mut SolveApp) {
     let Some(hits) = app.tree.search.hits() else { return };
     let mut items: Vec<Sel> = Vec::new();
     // A sketch or plane of a component is listed in every placement of it, as one item.
-    let (mut features, mut planes) = (HashSet::new(), HashSet::new());
-    let mut joints = Vec::new();
+    let (mut bodies, mut features, mut planes) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut joints, mut canvases) = (Vec::new(), Vec::new());
     for f in &hits.search.found {
         match &f.item {
+            Some(Sel::Body { name }) => {
+                if bodies.insert(name.clone()) {
+                    items.push(Sel::Body { name: name.clone() });
+                }
+            }
             Some(Sel::Feature { id }) if !features.insert(*id) => {}
             Some(Sel::Plane { name }) if !planes.insert(name.clone()) => {}
             Some(item) => items.push(item.clone()),
-            None => joints.extend(f.key.parse::<u64>().ok()),
+            None if f.kind == Kind::Canvas => canvases.extend(f.key.parse::<u64>().ok()),
+            None if f.kind == Kind::Joint => joints.extend(f.key.parse::<u64>().ok()),
+            None if f.kind == Kind::Group => {
+                if let Ok(id) = f.key.parse::<u64>() {
+                    for name in group_world_bodies(&app.session, id, &f.path) {
+                        if bodies.insert(name.clone()) {
+                            items.push(Sel::Body { name });
+                        }
+                    }
+                    let doc = &app.session.doc;
+                    let before_marker = doc.marker.unwrap_or(doc.features.len());
+                    for g in doc.browser_groups.iter().filter(|g| g.folder != "bodies" && doc.group_within(g.id, id)) {
+                        for key in g.item_keys() {
+                            let Ok(fid) = key.parse::<u64>() else { continue };
+                            let Some(feat) = doc.features.iter().take(before_marker).find(|feat| feat.id == fid) else { continue };
+                            if matches!(feat.kind, FeatureKind::Sketch { .. }) {
+                                if features.insert(fid) {
+                                    items.push(Sel::Feature { id: fid });
+                                }
+                            } else if feat.kind.is_construction() {
+                                let sel = browser_find::construction_sel(feat);
+                                if !matches!(&sel, Sel::Plane { name } if !planes.insert(name.clone())) && !items.contains(&sel) {
+                                    items.push(sel);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
         }
     }
     app.tree.picked_components.clear();
-    app.tree.picked_canvases.clear();
     let _ = if items.is_empty() { app.run("select.clear", json!({})) } else { app.run("select.set", json!({ "items": items })) };
+    app.tree.picked_canvases = canvases;
     app.tree.picked_joints = joints;
 }
 
-/// Hide others: only the bodies the search found, and the bodies of the placements it found,
-/// stay shown (the browser's Isolate, on what was found).
+/// Hide others: only the bodies the search found, and the bodies of the placements and body groups
+/// it found, stay shown (the browser's Isolate, on what was found).
 pub(crate) fn hide_others(app: &mut SolveApp) {
     let Some(hits) = app.tree.search.hits().filter(|h| h.search.complete()) else { return };
     let mut keep: Vec<String> = Vec::new();
@@ -502,6 +629,11 @@ pub(crate) fn hide_others(app: &mut SolveApp) {
         match (&f.kind, &f.item) {
             (Kind::Body, Some(Sel::Body { name })) => keep.push(name.clone()),
             (Kind::Component, _) => keep.extend(app.session.occurrence_bodies(&f.path, true).unwrap_or_default()),
+            (Kind::Group, _) => {
+                if let Ok(id) = f.key.parse::<u64>() {
+                    keep.extend(group_world_bodies(&app.session, id, &f.path));
+                }
+            }
             _ => {}
         }
     }

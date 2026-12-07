@@ -22,16 +22,17 @@
 
 pub mod curves;
 pub mod patch;
+pub mod patches;
 
 use std::fmt;
 
+use crate::patches::{densify, intersect_bodies, shapes, Options, Patch};
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::Kernel;
 use solidcore::surface::surface::p2::SurfaceIntersection;
 use solidcore::surface::surface::Surface;
 use solidcore::SolidError;
-use ssi::{densify, intersect_bodies, shapes, Options, Patch};
 
 /// The most a filled-in curve turns between points (radians) when the caller gives no
 /// angular tolerance, and the most it may turn when the caller gives a larger one: the
@@ -48,7 +49,7 @@ pub enum Error {
     /// curve.
     Kernel(SolidError),
     /// `ssi` refused (a contact it has not built, named) or failed.
-    Ssi(ssi::Error),
+    Ssi(patches::Error),
 }
 
 impl fmt::Display for Error {
@@ -69,8 +70,8 @@ impl From<SolidError> for Error {
     }
 }
 
-impl From<ssi::Error> for Error {
-    fn from(e: ssi::Error) -> Self {
+impl From<patches::Error> for Error {
+    fn from(e: patches::Error) -> Self {
         Error::Ssi(e)
     }
 }
@@ -463,5 +464,95 @@ mod tests {
                 intersect(engine, &k, &p, &d1, &s, &d2, [true, true], Some(1e-6), None).unwrap();
             assert!(!x.curves.curves_3d.is_empty(), "{engine:?}");
         }
+    }
+
+    /// A shallow crossing (sin(angle) ~ 4.47e-4, below `curves::SIN_CROSSING = 1e-3`,
+    /// depth 1e-4 = 10x tolerance) keeps its proved `Crossing` kind instead of being
+    /// relabeled `Tangent` from sampled normals; true tangent curves stay `Tangent`
+    /// and coincident region boundaries stay `RegionBoundary`.
+    #[test]
+    fn proved_curve_kind_survives_curve_fitting() {
+        let k = Kernel::default();
+
+        // 1. Shallow sphere/plane crossing: R = 1000, plane at z = R - 1e-4.
+        //    Circle radius sqrt(h * (2R - h)) ~ 0.4472, sin(theta) = r / R ~ 4.47e-4 < 1e-3.
+        let r_sphere = 1000.0;
+        let h = 1e-4;
+        let z_cut = r_sphere - h;
+        let s = sphere(&k, r_sphere);
+        let p = plane(
+            Vec3::new(0.0, 0.0, z_cut),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let x = global_surface_intersect(
+            &k,
+            &p,
+            &p.natural_uv_domain_if_built(),
+            &s,
+            &s.natural_uv_domain_if_built(),
+            Some(1e-5),
+            None,
+        )
+        .unwrap()
+        .curves;
+        assert!(!x.curves_3d.is_empty());
+        assert!(
+            x.curve_types.iter().all(|&t| t == TsectCurveType::Crossing),
+            "shallow crossing misclassified as {:?}",
+            x.curve_types
+        );
+        let expected_r = (h * (2.0 * r_sphere - h)).sqrt();
+        check(
+            &k,
+            &x,
+            [&p, &s],
+            |q| {
+                ((q.x * q.x + q.y * q.y).sqrt() - expected_r)
+                    .abs()
+                    .max((q.z - z_cut).abs())
+            },
+            1e-5,
+        );
+
+        // 2. True tangent curve: cylinder of radius 1 tangent to plane x = 1.
+        let cyl = cylinder(&k, 1.0);
+        let tan_plane = plane(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let x_tan = run(&k, &tan_plane, &cyl);
+        assert!(!x_tan.curves_3d.is_empty());
+        assert!(
+            x_tan
+                .curve_types
+                .iter()
+                .all(|&t| t == TsectCurveType::Tangent),
+            "true tangent line misclassified as {:?}",
+            x_tan.curve_types
+        );
+
+        // 3. Coincident region boundary: two overlapping squares on z = 0.
+        let p1 = plane(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let p2 = plane(
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let x_coinc = run(&k, &p1, &p2);
+        assert!(!x_coinc.curves_3d.is_empty());
+        assert!(
+            x_coinc
+                .curve_types
+                .iter()
+                .all(|&t| t == TsectCurveType::RegionBoundary),
+            "coincident region boundary misclassified as {:?}",
+            x_coinc.curve_types
+        );
     }
 }

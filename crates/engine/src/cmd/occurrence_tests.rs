@@ -1,6 +1,7 @@
 // Exact occurrence workflows through the same commands used by the Browser.
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -20,7 +21,7 @@ fn near(value: &Value, expected: f64) {
 #[test]
 fn component_origins_keep_nested_copies_and_visibility_separate() {
     use crate::origins;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     let (parent, first) = created(&mut s, "Assembly");
     run(&mut s, "occurrence.move", json!({"occurrence":first,"translate":[100,0,0]}));
@@ -68,7 +69,7 @@ fn component_origins_keep_nested_copies_and_visibility_separate() {
 #[test]
 fn component_origin_picks_use_world_geometry_and_follow_the_placement() {
     use crate::origins;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
     let (component, occurrence) = created(&mut s, "Part");
     run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[20,30,40],"axis":[1,0,0],"angle":"90 deg"}));
@@ -820,7 +821,7 @@ fn isolate_nested_child_hides_ancestor_material_and_sibling() {
         .add_occurrence(
             child_component,
             parent_component,
-            solidcraft_doc::rigid(solidcore_record::Vec3::new(20.0, 0.0, 0.0), solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0),
+            solidcraft_doc::rigid(cad_values::Vec3::new(20.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0),
         )
         .unwrap();
     s.refresh();
@@ -984,7 +985,7 @@ fn instance_styles_follow_source_identity_after_collision_rename_and_pending_mov
         assert!((measured["bodies"][0]["mass_g"].as_f64().unwrap() - 0.068).abs() < 1e-8);
     }
     let definition = s.model.state();
-    assert_eq!(solidcraft_kernel::measure(&definition.body("Shared Renamed").unwrap().body).unwrap().bbox.min, solidcore_record::Vec3::ZERO);
+    assert_eq!(solidcraft_kernel::measure(&definition.body("Shared Renamed").unwrap().body).unwrap().bbox.min, cad_values::Vec3::ZERO);
     let painted = s.doc.painted(&world);
     let secondname = s.occurrence_bodies(&[second], false).unwrap()[0].clone();
     let body = painted.body(&secondname).unwrap();
@@ -1135,7 +1136,7 @@ fn a_cut_or_join_from_the_top_level_into_a_linked_part_is_refused() {
             _ => None,
         })
         .unwrap();
-    let c = plane.to_local(solidcore_record::Vec3::new(55.0, 10.0, 30.0));
+    let c = plane.to_local(cad_values::Vec3::new(55.0, 10.0, 30.0));
     run(&mut s, "sketch.circle.center", json!({"center": [c.x, c.y], "radius": 2}));
     run(&mut s, "sketch.finish", json!({}));
     let features = s.doc.features.len();
@@ -1310,7 +1311,7 @@ fn a_stood_up_nested_step_part_is_cut_and_joined_from_its_face() {
     run(&mut src, "occurrence.move", json!({"occurrence": carrier, "translate": [12, 7, 5], "axis": [0, 0, 1], "angle": "30 deg"}));
     run(&mut src, "occurrence.move", json!({"occurrence": nested, "translate": [3, 11, 2], "axis": [0, 1, 0], "angle": "20 deg"}));
     // The middle of the top face, in the file's frame: the imported root's.
-    let top = solidcraft_doc::apply_point(&src.doc.component_transform(part), solidcore_record::Vec3::new(20.0, 12.0, 10.0));
+    let top = solidcraft_doc::apply_point(&src.doc.component_transform(part), cad_values::Vec3::new(20.0, 12.0, 10.0));
     run(&mut src, "file.export", json!({"path": path, "format": "step"}));
 
     // #5679: the same from the top level, where the part is two moved and turned levels down
@@ -1544,7 +1545,7 @@ fn component_delete_removes_joints_to_its_occurrences_and_undo_restores_them() {
 /// opened with its imported root active, and a sketch on the part's top face. Returns the
 /// session, the sketch, the middle of the top face in the root's frame, the face's outward
 /// normal and that middle in the sketch's coordinates.
-fn nested_part_face_sketch() -> (Session, u64, solidcore_record::Vec3, solidcore_record::Vec3, solidcore_record::Vec2) {
+fn nested_part_face_sketch() -> (Session, u64, cad_values::Vec3, cad_values::Vec3, cad_values::Vec2) {
     let dir = std::env::temp_dir().join(format!("solidcraft-nested-scope-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("nested.step");
@@ -1554,7 +1555,7 @@ fn nested_part_face_sketch() -> (Session, u64, solidcore_record::Vec3, solidcore
     run(&mut src, "solid.box", json!({"length": 40, "width": 24, "height": 10, "body_name": "NestedBlock"}));
     run(&mut src, "occurrence.move", json!({"occurrence": carrier, "translate": [12, 7, 5], "axis": [0, 0, 1], "angle": "30 deg"}));
     run(&mut src, "occurrence.move", json!({"occurrence": nested, "translate": [3, 11, 2], "axis": [0, 1, 0], "angle": "20 deg"}));
-    let top = solidcraft_doc::apply_point(&src.doc.component_transform(part), solidcore_record::Vec3::new(20.0, 12.0, 10.0));
+    let top = solidcraft_doc::apply_point(&src.doc.component_transform(part), cad_values::Vec3::new(20.0, 12.0, 10.0));
     run(&mut src, "file.export", json!({"path": path, "format": "step"}));
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path, "up": "y"}));
@@ -2095,7 +2096,7 @@ fn join_extrude_to_a_body_of_another_component_leaves_that_body_alone() {
     run(&mut s, "solid.cylinder", json!({"radius":6,"height":10,"body_name":"Connector"}));
     let sketch = run(&mut s, "sketch.create", json!({"plane":{"face":[0,0,10]},"project_edges":false}))["sketch"].as_u64().unwrap();
     let plane = s.model.state().sketch(sketch).unwrap().plane;
-    let centre = plane.to_local(solidcore_record::Vec3::new(0.0, 0.0, 10.0));
+    let centre = plane.to_local(cad_values::Vec3::new(0.0, 0.0, 10.0));
     run(&mut s, "sketch.circle.center", json!({"center":[centre.x, centre.y],"radius":4}));
     run(&mut s, "sketch.finish", json!({}));
     // The boss runs up to the shell's underside and joins the connector it was sketched on.
@@ -2226,7 +2227,7 @@ fn occurrence_align_supports_snaps_planes_flip_nested_paths_and_pending_capture(
         }),
     );
     let at_origin = s.world_state().unwrap().body("Plate").unwrap().mesh().bounds();
-    assert!(at_origin.min.dist(solidcore_record::Vec3::ZERO) < 1e-5, "{at_origin:?}");
+    assert!(at_origin.min.dist(cad_values::Vec3::ZERO) < 1e-5, "{at_origin:?}");
 
     // Hostile / invalid parameters never panic.
     for bad_params in [
@@ -2251,7 +2252,7 @@ fn occurrence_align_keeps_every_pick_and_reports_shared_definitions() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4, "body_name": "Plate"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     let b = run(&mut s, "occurrence.copy", json!({"component": frame, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
-    let origin = |s: &Session, path: &[u64]| solidcraft_doc::apply_point(&s.occurrence_placement(path).unwrap().world, solidcore_record::Vec3::ZERO);
+    let origin = |s: &Session, path: &[u64]| solidcraft_doc::apply_point(&s.occurrence_placement(path).unwrap().world, cad_values::Vec3::ZERO);
     let (a0, ab0, b0, bb0) = (origin(&s, &[a]), origin(&s, &[a, bracket]), origin(&s, &[b]), origin(&s, &[b, bracket]));
 
     assert!(!s.occurrence_shared(&[a]) && !s.occurrence_shared(&[b]), "top-level placements are their own");
@@ -2261,7 +2262,7 @@ fn occurrence_align_keeps_every_pick_and_reports_shared_definitions() {
     assert_eq!(r["paths"], json!([[a, bracket], [b]]), "{r}");
     assert_eq!(r["shared"], json!([[a, bracket]]), "{r}");
 
-    let shift = solidcore_record::Vec3::new(5.0, 0.0, 0.0);
+    let shift = cad_values::Vec3::new(5.0, 0.0, 0.0);
     assert!(origin(&s, &[a]).dist(a0) < 1e-9, "A itself stays");
     assert!(origin(&s, &[a, bracket]).dist(ab0 + shift) < 1e-9, "the picked Bracket moves");
     assert!(origin(&s, &[b]).dist(b0 + shift) < 1e-9, "B moves");
@@ -2439,7 +2440,7 @@ fn absolute_move_refuses_relative_keys_and_keeps_capture_and_grounding() {
 #[test]
 fn resolver_order_is_feature_first_at_every_site() {
     use crate::origins;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, PlaneRef};
     let mut s = Session::default();
     let (_, child) = created(&mut s, "Child");
@@ -2495,7 +2496,7 @@ fn resolver_order_is_feature_first_at_every_site() {
 /// component origins, not on a construction axis named `x`.
 #[test]
 fn world_axis_names_keep_their_precedence_at_the_axis_resolvers() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, PlaneRef};
     let mut s = Session::default();
     // An older design can hold a construction axis named like a world axis (case included):
@@ -2519,7 +2520,7 @@ fn world_axis_names_keep_their_precedence_at_the_axis_resolvers() {
 #[test]
 fn look_at_keeps_the_world_planes_for_their_names() {
     use crate::origins;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     let (_, occurrence) = created(&mut s, "Part");
     run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,5]}));
@@ -3682,4 +3683,74 @@ fn a_body_look_on_a_mesh_in_a_component_replaces_the_look_on_its_one_face() {
     let block = world.body("Block").unwrap();
     assert_eq!(s.doc.face_colors(block).iter().map(|(_, l)| l.color).collect::<Vec<_>>(), [[0, 255, 0]], "a solid keeps its face look");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Total closed-body volume of the assembly, mm³, as `assembly.mass_properties` counts it.
+fn assembly_volume(s: &mut Session) -> f64 {
+    let r = run(s, "assembly.mass_properties", json!({}));
+    r["occurrences"].as_array().unwrap().iter().flat_map(|o| o["bodies"].as_array().unwrap().iter()).filter_map(|b| b["volume_mm3"].as_f64()).sum()
+}
+
+/// #23999: Disable turns a placement and everything inside it off without taking it out of the
+/// assembly: its bodies are still there (and visible), still counted in mass and the bill of
+/// materials, and selected as before; only the view draws them see-through and lets a click
+/// through their faces. It is saved with the design, undone, and every path is checked first.
+#[test]
+fn disabling_a_placement_keeps_it_in_the_assembly_and_undoes() {
+    let mut s = Session::default();
+    // A 10 mm cube part, a 2 × 3 × 4 mm block inside it as a sub-part, and a 5 mm cube beside.
+    let (_, parent) = created(&mut s, "Parent");
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    let (_, child) = created(&mut s, "Child");
+    run(&mut s, "solid.box", json!({"length":2,"width":3,"height":4}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let (_, other) = created(&mut s, "Other");
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let body = |s: &Session, path: &[u64]| s.occurrence_bodies(path, false).unwrap()[0].clone();
+    let (parent_body, child_body, other_body) = (body(&s, &[parent]), body(&s, &[parent, child]), body(&s, &[other]));
+    let volume = 1000.0 + 24.0 + 125.0;
+    assert!((assembly_volume(&mut s) - volume).abs() < 1e-6);
+    let parts = run(&mut s, "assembly.bom", json!({}))["total_occurrences"].clone();
+    let undo = s.undo.len();
+
+    let r = run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":false}));
+    assert_eq!((r["enabled"].clone(), r["changed"].clone(), r["disabled_occurrences"].clone()), (json!(false), json!(1), json!([[parent]])));
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    assert!(s.occurrence_disabled(&[parent]) && !s.occurrence_disabled(&[parent, child]), "the child's own state is untouched");
+    assert!(!s.occurrence_enabled(&[parent, child]), "but its parent turns it off");
+    assert!(s.body_disabled(&parent_body) && s.body_disabled(&child_body) && !s.body_disabled(&other_body));
+    assert_eq!(s.disabled_bodies().len(), 2);
+    // Still in the assembly: shown, weighed and counted as before.
+    assert!(s.body_visible(&parent_body) && s.body_visible(&child_body));
+    assert!((assembly_volume(&mut s) - volume).abs() < 1e-6, "a disabled part keeps its mass");
+    assert_eq!(run(&mut s, "assembly.bom", json!({}))["total_occurrences"], parts);
+    // Selection is unchanged: the disabled part's body and placement still select.
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":parent_body},{"type":"occurrence","path":[parent]}]}));
+    assert_eq!(s.selection.len(), 2);
+    // The design saves it, and asking again changes nothing.
+    assert_eq!(crate::as_saved(&s.doc, &s.visibility, &Default::default()).visibility.disabled_occurrences, vec![vec![parent]]);
+    run(&mut s, "occurrence.enable", json!({"paths":[[other]],"enabled":false}));
+    let steps = s.undo.len();
+    let again = run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":false}));
+    assert_eq!(again["changed"], 0);
+    assert_eq!(s.visibility.disabled_occurrences, vec![vec![parent], vec![other]], "kept in its place");
+    assert_eq!(s.undo.len(), steps, "no undo step");
+    run(&mut s, "occurrence.enable", json!({"paths":[[other]],"enabled":true}));
+    assert_eq!(s.visibility.disabled_occurrences, vec![vec![parent]]);
+
+    // A bad path is refused before anything changes.
+    assert!(s.execute("occurrence.enable", &json!({"paths":[[other],[987654]],"enabled":false})).is_err());
+    assert!(s.execute("occurrence.enable", &json!({"paths":[],"enabled":false})).is_err());
+    assert!(s.execute("occurrence.enable", &json!({"paths":[[other]]})).is_err());
+    assert!(s.occurrence_enabled(&[other]));
+
+    run(&mut s, "occurrence.enable", json!({"paths":[[parent]],"enabled":true}));
+    assert!(s.visibility.disabled_occurrences.is_empty() && !s.body_disabled(&child_body));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.body_disabled(&child_body), "undo turns it off again");
+    while s.undo.len() > undo {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(s.visibility.disabled_occurrences.is_empty(), "back to before the first Disable");
 }

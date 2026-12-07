@@ -30,6 +30,7 @@
 use std::collections::BTreeMap;
 
 use solidcore::curve::curve::{Curve, CurveKind};
+use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector2d::Point2;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::certificate::{span_bound, Node, RailSpans};
@@ -121,10 +122,16 @@ fn polyline(c: &Curve) -> Vec<(f64, Point2)> {
 /// bound would then be of another path. Its only test, `bound > tol`, is false for every
 /// bound against `f64::INFINITY`. Its remaining cuts, at the surface's patch lines and the
 /// rail's knots, split a segment at a point of the segment (linear in `(u, v)` and `t`), so
-/// the path bounded is the trim's own segments, each with a linear `t`.
+/// the path bounded is the trim's own segments, each with a linear `t`. A piece more than
+/// half the domain long in a direction where the surface closes it takes the short way
+/// across the seam instead (`nurbs::certificate` module docs), and a valid trim can have such
+/// a segment: validity flags a step only from nine tenths of the domain and passes a
+/// two-point trim (`assert_no_periodic_jump`). So each segment is given to it in
+/// [`own_parts`], none more than a quarter of the domain long.
 fn trim_bound(k: &Kernel, b: &Brep, eu: EdgeuseId) -> (f64, f64) {
     let f = eu1::face(b, eu).unwrap().unwrap();
     let surf = face::p2::surface(b, f).unwrap().unwrap();
+    let dom = surf.natural_uv_domain_with_nurb(k).unwrap();
     let e = eu1::edge(b, eu).unwrap().unwrap();
     let tol = edge::tolerance(b, e).unwrap();
     let rail = edge::curve(b, e).unwrap().unwrap();
@@ -160,13 +167,68 @@ fn trim_bound(k: &Kernel, b: &Brep, eu: EdgeuseId) -> (f64, f64) {
                 t: t_at(w[1].0),
                 uv: w[1].1,
             };
-            let d =
-                span_bound(k, surf, rail, &spans, p, a, z, f64::INFINITY).unwrap_or(f64::INFINITY);
-            worst = worst.max(d);
+            for (a, z) in own_parts(a, z, &dom) {
+                let d = span_bound(k, surf, rail, &spans, p, a, z, f64::INFINITY)
+                    .unwrap_or(f64::INFINITY);
+                worst = worst.max(d);
+            }
         }
         best = best.min(worst);
     }
     (best, tol)
+}
+
+/// The segment from `a` to `z` in equal parts, each at most a quarter of `dom` long in `u`
+/// and in `v` (at most 64 parts): points of the segment, linear in `(u, v)` and `t`, its ends
+/// exactly `a` and `z`.
+fn own_parts(a: Node, z: Node, dom: &Extent2d) -> Vec<(Node, Node)> {
+    let quarters = |d: f64, len: f64| (4.0 * d.abs() / len).ceil();
+    let n = quarters(z.uv.x - a.uv.x, dom.x_length())
+        .max(quarters(z.uv.y - a.uv.y, dom.y_length()))
+        .clamp(1.0, 64.0) as usize;
+    let at = |j: usize| match j {
+        0 => a,
+        j if j == n => z,
+        j => {
+            let f = j as f64 / n as f64;
+            Node {
+                t: a.t + (z.t - a.t) * f,
+                uv: Point2::new(
+                    a.uv.x + (z.uv.x - a.uv.x) * f,
+                    a.uv.y + (z.uv.y - a.uv.y) * f,
+                ),
+            }
+        }
+    };
+    (0..n).map(|j| (at(j), at(j + 1))).collect()
+}
+
+#[test]
+fn a_long_segment_is_given_in_parts_along_itself() {
+    let dom = Extent2d::from_points(Point2::new(0.0, -1.0), Point2::new(4.0, 1.0));
+    let node = |t: f64, u: f64, v: f64| Node {
+        t,
+        uv: Point2::new(u, v),
+    };
+    let flat = |ps: Vec<(Node, Node)>| -> Vec<[f64; 6]> {
+        ps.iter()
+            .map(|(a, z)| [a.t, a.uv.x, a.uv.y, z.t, z.uv.x, z.uv.y])
+            .collect()
+    };
+    // 3 of the domain's 4 in u, so more than half of it: three parts of 1 along the line
+    assert_eq!(
+        flat(own_parts(node(0.0, 0.5, 0.0), node(3.0, 3.5, 0.75), &dom)),
+        vec![
+            [0.0, 0.5, 0.0, 1.0, 1.5, 0.25],
+            [1.0, 1.5, 0.25, 2.0, 2.5, 0.5],
+            [2.0, 2.5, 0.5, 3.0, 3.5, 0.75]
+        ]
+    );
+    // within a quarter in both directions: the segment itself
+    assert_eq!(
+        flat(own_parts(node(0.0, 0.5, 0.0), node(1.0, 1.25, 0.5), &dom)),
+        vec![[0.0, 0.5, 0.0, 1.0, 1.25, 0.5]]
+    );
 }
 
 /// The encoding of the edge use's trim, asserted to be a run of the row's values, bit for bit.

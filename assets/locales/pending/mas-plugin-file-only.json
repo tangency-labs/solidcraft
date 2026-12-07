@@ -1,0 +1,26 @@
+{
+  "en": {
+    "plugin_install.file_only": "Install plugins from a file in this version."
+  },
+  "ar": {
+    "plugin_install.file_only": "ثبّت المكونات الإضافية من ملف في هذا الإصدار."
+  },
+  "de": {
+    "plugin_install.file_only": "Installieren Sie Plugins in dieser Version aus einer Datei."
+  },
+  "he": {
+    "plugin_install.file_only": "בגרסה זו יש להתקין תוספים מקובץ."
+  },
+  "ja": {
+    "plugin_install.file_only": "このバージョンでは、プラグインはファイルからインストールしてください。"
+  },
+  "ko": {
+    "plugin_install.file_only": "이 버전에서는 파일에서 플러그인을 설치하세요."
+  },
+  "vi": {
+    "plugin_install.file_only": "Trong phiên bản này, hãy cài đặt plugin từ tệp."
+  },
+  "zh": {
+    "plugin_install.file_only": "在此版本中，请从文件安装插件。"
+  }
+}

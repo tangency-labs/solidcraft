@@ -1,0 +1,275 @@
+//! Surviving a lost graphics device on our own runner (the driver was reset, Windows' TDR among
+//! others, or the GPU went away): the windows stay open and the app keeps everything it holds.
+//!
+//! A lost device can't be used again, and everything made on it goes with it. So the painter
+//! makes a new device for the same windows ([`crate::painter::Painter::reset_device`]), puts
+//! egui's textures back from the copy it keeps of them ([`TextureShadow`]), and the runner hands
+//! the new device to the app ([`crate::runner::App::device_recreated`]), which builds its own GPU
+//! resources again. The app asks for it ([`DeviceReset::request`]) when it sees the loss, and
+//! after [`SOFTWARE_AFTER`] losses in one session asks for the software renderer instead
+//! ([`after_loss`]), which doesn't depend on the graphics driver.
+//!
+//! The old device and everything made on it, the window surfaces first (a window takes one swap
+//! chain at a time), are dropped on a thread of their own: on a lost NVIDIA device dropping a swap
+//! chain busy-waits in the driver and never returns (#9044). They are waited for
+//! [`SURFACE_RELEASE`]; when that runs out, the app closes and starts again as it did before.
+
+use std::sync::{Arc, Mutex};
+
+use egui::TextureId;
+use egui::epaint::textures::TextureOptions;
+use egui::epaint::{ColorImage, ImageData, ImageDelta};
+use egui_wgpu::WgpuConfiguration;
+
+/// Losses in one session after which the next device is the software renderer's.
+pub const SOFTWARE_AFTER: u32 = 3;
+
+/// How long the lost device's window surfaces (and the device, which is polled until it has
+/// finished its work) may take to be released before the new device gives up on them
+/// (`Painter::reset_device`). The software renderer (WARP, llvmpipe) on a busy machine can take
+/// more than 3 s to finish the frames in flight: 3 s made one in-place recovery in a few on CI's
+/// Windows runner fall back to the restart. This only bounds a driver that never returns (#9044).
+pub const SURFACE_RELEASE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the app does about its `losses`-th lost device this session (counting this one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterLoss {
+    /// Make a new device the way the window's first one was made.
+    Recreate,
+    /// Make the new device on the software renderer, for the rest of the session.
+    Software,
+}
+
+/// [`AfterLoss`] for the `losses`-th loss this session; `software` when the session already
+/// draws on the software renderer (nothing further to fall back to: make it again).
+pub fn after_loss(losses: u32, software: bool) -> AfterLoss {
+    if losses >= SOFTWARE_AFTER && !software { AfterLoss::Software } else { AfterLoss::Recreate }
+}
+
+/// A new device asked for: made with `config` (`None`: the painter's own), else, when that makes
+/// none, with `fallback` (the software renderer's).
+pub struct Request {
+    pub config: Option<WgpuConfiguration>,
+    pub fallback: Option<WgpuConfiguration>,
+}
+
+/// The app's way to ask the runner for a new device (any thread); the runner takes the request
+/// between frames.
+#[derive(Clone, Default)]
+pub struct DeviceReset(Arc<Mutex<Option<Request>>>);
+
+impl DeviceReset {
+    /// Ask for a new device, made with `config` (`None`: as before). A later request before the
+    /// runner takes it replaces an earlier one, except that the software renderer once asked for
+    /// stays asked for.
+    pub fn request(&self, config: Option<WgpuConfiguration>, fallback: Option<WgpuConfiguration>) {
+        if let Ok(mut pending) = self.0.lock() {
+            let keep = pending.as_ref().is_some_and(|p| p.config.is_some()) && config.is_none();
+            if !keep {
+                *pending = Some(Request { config, fallback });
+            }
+        }
+    }
+
+    /// The request to act on now, if there is one.
+    pub fn take(&self) -> Option<Request> {
+        self.0.lock().ok().and_then(|mut pending| pending.take())
+    }
+
+    /// A request is waiting.
+    pub fn pending(&self) -> bool {
+        self.0.lock().is_ok_and(|pending| pending.is_some())
+    }
+}
+
+/// egui's textures as the device was last given them: a new device starts empty, and egui only
+/// ever sends changes, so the painter keeps this copy to give a new device everything at once.
+/// Native textures the app registers itself are the app's to register again.
+#[derive(Default)]
+pub struct TextureShadow {
+    textures: std::collections::HashMap<TextureId, (Arc<ColorImage>, TextureOptions)>,
+}
+
+impl TextureShadow {
+    /// `delta` was applied to the device's texture `id`.
+    pub fn set(&mut self, id: TextureId, delta: &ImageDelta) {
+        let ImageData::Color(image) = &delta.image;
+        match delta.pos {
+            None => {
+                self.textures.insert(id, (Arc::clone(image), delta.options));
+            }
+            Some([x, y]) => {
+                // A patch of a texture this copy has; one it lacks (sent before the copy was
+                // kept) can't be completed and is left to the next whole update.
+                let Some((whole, options)) = self.textures.get_mut(&id) else { return };
+                *options = delta.options;
+                let whole = Arc::make_mut(whole);
+                let [width, height] = whole.size;
+                let [patch_width, patch_height] = image.size;
+                for row in 0..patch_height {
+                    let to_y = y + row;
+                    if to_y >= height || x >= width {
+                        break;
+                    }
+                    let count = patch_width.min(width - x);
+                    let from = row * patch_width;
+                    let to = to_y * width + x;
+                    if let (Some(src), Some(dst)) = (image.pixels.get(from..from + count), whole.pixels.get_mut(to..to + count)) {
+                        dst.copy_from_slice(src);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The device's texture `id` was freed.
+    pub fn free(&mut self, id: &TextureId) {
+        self.textures.remove(id);
+    }
+
+    /// Every texture whole, for a new device.
+    pub fn full(&self) -> Vec<(TextureId, ImageDelta)> {
+        self.textures.iter().map(|(id, (image, options))| (*id, ImageDelta::full(Arc::clone(image), *options))).collect()
+    }
+
+    /// How many textures are kept.
+    pub fn len(&self) -> usize {
+        self.textures.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.textures.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Color32;
+
+    fn image(width: usize, height: usize, colour: Color32) -> Arc<ColorImage> {
+        Arc::new(ColorImage::new([width, height], vec![colour; width * height]))
+    }
+
+    #[test]
+    fn three_losses_switch_to_software_and_software_is_made_again() {
+        assert_eq!(after_loss(1, false), AfterLoss::Recreate);
+        assert_eq!(after_loss(2, false), AfterLoss::Recreate);
+        assert_eq!(after_loss(3, false), AfterLoss::Software);
+        assert_eq!(after_loss(7, false), AfterLoss::Software);
+        assert_eq!(after_loss(3, true), AfterLoss::Recreate, "already on software");
+    }
+
+    #[test]
+    fn a_software_request_is_not_replaced_by_a_plain_one() {
+        let reset = DeviceReset::default();
+        assert!(reset.take().is_none() && !reset.pending());
+        reset.request(None, None);
+        assert!(reset.pending());
+        reset.request(Some(WgpuConfiguration::default()), None);
+        reset.request(None, Some(WgpuConfiguration::default()));
+        assert!(reset.take().is_some_and(|r| r.config.is_some()));
+        assert!(reset.take().is_none(), "taken once");
+    }
+
+    #[test]
+    fn the_shadow_holds_whole_textures_their_patches_and_forgets_freed_ones() {
+        let mut shadow = TextureShadow::default();
+        let font = TextureId::Managed(0);
+        let icon = TextureId::Managed(7);
+        shadow.set(font, &ImageDelta::full(image(4, 3, Color32::BLACK), TextureOptions::LINEAR));
+        shadow.set(icon, &ImageDelta::full(image(2, 2, Color32::RED), TextureOptions::NEAREST));
+        // A 2x2 patch at (3, 1): its right column falls outside the 4-wide texture.
+        shadow.set(font, &ImageDelta::partial([3, 1], image(2, 2, Color32::WHITE), TextureOptions::LINEAR));
+        // A patch of a texture it never saw is ignored.
+        shadow.set(TextureId::Managed(9), &ImageDelta::partial([0, 0], image(1, 1, Color32::WHITE), TextureOptions::LINEAR));
+        shadow.free(&icon);
+        let full = shadow.full();
+        let [(id, delta)] = full.as_slice() else { panic!("one whole delta, not {}", full.len()) };
+        assert_eq!(*id, font);
+        assert!(delta.is_whole());
+        let ImageData::Color(got) = &delta.image;
+        let white: Vec<usize> = got.pixels.iter().enumerate().filter(|(_, p)| **p == Color32::WHITE).map(|(i, _)| i).collect();
+        // (3, 1) and (3, 2) in a 4-wide image.
+        assert_eq!(white, vec![7, 11]);
+    }
+
+    #[test]
+    fn surface_configuration_rejects_validation_errors() {
+        use crate::painter::surface_configuration_succeeded;
+
+        assert!(surface_configuration_succeeded(None));
+        let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+        let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
+        assert!(!surface_configuration_succeeded(Some(error)));
+        assert!(surface_configuration_succeeded(None), "a later successful configure can draw again");
+    }
+
+    /// #25281: a refused configure sets the surface's flag and keeps frames from being taken;
+    /// the next successful configure clears it and drawing resumes.
+    #[test]
+    fn a_refused_configure_skips_frames_until_one_succeeds() {
+        use crate::painter::{record_configure, surface_configuration_succeeded};
+
+        let mut config_failed = false;
+        let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+        let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
+        assert!(!record_configure(&mut config_failed, surface_configuration_succeeded(Some(error))), "no frame after a refusal");
+        assert!(config_failed, "the refusal is remembered, so the next frame configures again first");
+        assert!(record_configure(&mut config_failed, surface_configuration_succeeded(None)), "a frame after success");
+        assert!(!config_failed, "success clears the flag");
+    }
+
+    /// #25217: the UI's frame uploaded on a lost device skips the frame instead of ending the app
+    /// with egui-wgpu's "Failed to create staging buffer". Needs a graphics adapter; skipped
+    /// without one.
+    #[test]
+    fn the_ui_frame_uploaded_on_a_lost_device_is_skipped_without_a_panic() {
+        use crate::wgpu;
+        use egui::epaint::{ClippedPrimitive, Mesh, Primitive, Rect, pos2};
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no graphics adapter: skipped");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            eprintln!("no graphics device: skipped");
+            return;
+        };
+        let mut renderer = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
+        let mut mesh = Mesh::default();
+        mesh.add_colored_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)), Color32::RED);
+        let primitives = vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh) }; 4];
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        assert!(
+            crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_some(),
+            "a working device uploads"
+        );
+        device.destroy();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        // egui-wgpu gets no staging buffer on it and panics (renderer.rs, as reported): caught.
+        assert!(crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_none());
+    }
+
+    /// #14544: a driver reset during a frame is met by a texture upload or the present, where
+    /// wgpu-core unwraps the driver's `Lost` (`PendingWrites::activate`), which ended the app. The
+    /// frame is skipped instead; any other panic still carries on. A driver reset can't be made in
+    /// a test (`destroy` loses the device inside wgpu, which then refuses the write without the
+    /// unwrap), so the frame panics as wgpu-core does.
+    #[test]
+    fn a_frame_that_meets_a_driver_reset_is_skipped_and_other_panics_carry_on() {
+        use crate::painter::survive_device_loss;
+        #[derive(Debug)]
+        struct Lost;
+        #[derive(Debug)]
+        struct OutOfMemory;
+        assert_eq!(survive_device_loss(|| 0.5), Some(0.5));
+        let reset = || -> f32 { std::hint::black_box(Err::<f32, _>(Lost)).unwrap() };
+        assert_eq!(survive_device_loss(reset), None, "the driver reset skips the frame");
+        let other = || -> f32 { std::hint::black_box(Err::<f32, _>(OutOfMemory)).unwrap() };
+        assert!(std::panic::catch_unwind(|| survive_device_loss(other)).is_err(), "another panic carries on");
+        let bug = || -> f32 { panic!("a bug: Lost") };
+        assert!(std::panic::catch_unwind(|| survive_device_loss(bug)).is_err(), "only wgpu's unwrap of Lost is the loss");
+    }
+}

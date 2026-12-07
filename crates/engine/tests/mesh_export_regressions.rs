@@ -75,3 +75,33 @@ fn a_rim_cut_by_a_cylinder_exports_closed() {
     let open = open_edges(&triangles);
     assert!(open.is_empty(), "STL: {} edges not used twice, e.g. {:?}", open.len(), open.first());
 }
+
+/// #11172: a Ø16 x 12.4 cylinder extruded from a sketched circle, cut 10 mm deep by a profile of a
+/// Ø4.4 circle and a rectangle whose bottom edge is tangent to it (circle centre z = 6.8, radius
+/// 2.2; rectangle z 4.6 to 9.0). The floor of the cut (z = 4.6) meets the cylinder's wall along
+/// an arc, and the floor and the wall meshed that arc with different vertices: the 3MF had 33
+/// edges used by only one triangle. The exported mesh is closed: every edge is used twice.
+#[test]
+fn a_cut_floor_meeting_an_extruded_cylinder_exports_closed() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        json!([
+            {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "base"}},
+            {"command": "sketch.circle.center", "params": {"center": [0, 0], "diameter": 16}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": "base", "distance": 12.4, "operation": "new_body", "body_name": "T"}},
+            {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "tool"}},
+            {"command": "sketch.circle.center", "params": {"center": [0, 6.8], "diameter": 4.4}},
+            {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 4.6], "p1": [9, 9.0]}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": "tool", "distance": 10, "direction": "negative", "operation": "cut", "targets": ["T"]}}
+        ]),
+    );
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    let (objects, _) = read_3mf(&export(&st, &[], Format::ThreeMf, "tangent-cut").unwrap()).unwrap();
+    assert_eq!(objects.len(), 1);
+    let open = open_edges(&objects[0].triangles);
+    assert!(open.is_empty(), "3MF: {} edges not used twice, e.g. {:?}", open.len(), open.first());
+}

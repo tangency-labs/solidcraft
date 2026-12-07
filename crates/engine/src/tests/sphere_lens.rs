@@ -1,5 +1,6 @@
 //! #2750: a negative extrude of the overlap between a circle and a dome outline.
 use super::*;
+use solidcraft_derive::json;
 
 #[test]
 fn negative_lens_extrude_cuts_a_partial_sphere_and_reopens() {

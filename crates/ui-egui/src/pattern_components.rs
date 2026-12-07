@@ -2,9 +2,10 @@
 //! component pattern places each again (one shared part, moved), where a body pattern copies
 //! every body's geometry, which for a large assembly takes far longer and far more memory.
 
+use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, pick_depth};
 use crate::selection::{BODIES, OCCURRENCES};
-use crate::ui_kit;
+use crate::tool_form::Field;
 use solidcraft_engine::{Sel, Session};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -77,7 +78,7 @@ fn cached_whole(d: &mut Dialog, s: &Session) -> Vec<Vec<u64>> {
 
 /// Under a pattern's Object Type: when its bodies are whole components, say so and offer to
 /// pattern the components.
-pub(crate) fn offer_row(d: &mut Dialog, ui: &mut egui::Ui, s: &Session) {
+pub(crate) fn offer_row(d: &mut Dialog, host: &mut impl ToolBody, s: &Session) {
     if d.inputs.first().is_none_or(|i| i.accept != BODIES || i.items.is_empty()) {
         return;
     }
@@ -86,13 +87,12 @@ pub(crate) fn offer_row(d: &mut Dialog, ui: &mut egui::Ui, s: &Session) {
         return;
     }
     let note = match placements.len() {
-        1 => solidcraft_ui_text::tr("pattern.whole_component").to_string(),
-        n => solidcraft_ui_text::format("pattern.whole_components", &[("count", &n.to_string())]),
+        1 => tr!("pattern.whole_component").to_string(),
+        n => tr!("pattern.whole_components", count = &n.to_string()),
     };
-    ui.add(egui::Label::new(note).wrap());
-    if ui_kit::button(ui, solidcraft_ui_text::tr("pattern.use_components"), ui_kit::Button::Normal).clicked()
-        && let Some(inp) = d.inputs.first_mut()
-    {
+    let mut use_components = false;
+    host.show([Field::hint("component_note", &note), Field::action("use_components", tr!("pattern.use_components"), true, &mut use_components)]);
+    if use_components && let Some(inp) = d.inputs.first_mut() {
         let bodies = std::mem::replace(&mut inp.items, placements.into_iter().map(|path| Sel::Occurrence { path }).collect());
         inp.accept = OCCURRENCES;
         inp.label = "Components";

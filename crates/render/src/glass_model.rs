@@ -10,8 +10,8 @@
 //! Shading-normal measures follow Veach (1997), sections 5.3.3--5.3.4:
 //! https://graphics.stanford.edu/papers/veach_thesis/thesis.pdf.
 use crate::transmission;
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::Vec3Geom;
 use solidcraft_viewport::surface::unit_direction;
 use std::f64::consts::{PI, TAU};

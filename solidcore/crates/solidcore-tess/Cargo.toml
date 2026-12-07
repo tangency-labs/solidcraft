@@ -14,6 +14,7 @@ categories = ["graphics", "mathematics"]
 # Layers §3: tess depends on the kernel and the record only (and their one conversion).
 [dependencies]
 solidcore = { path = "../solidcore" }
+cad-mesh = { path = "../cad-mesh" }
 solidcore-record = { path = "../solidcore-record" }
 solidcore-convert = { path = "../solidcore-convert" }
 serde = { version = "1", features = ["derive"] }

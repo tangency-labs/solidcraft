@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 use solidcraft_engine::geom::Aabb3;
@@ -122,7 +122,8 @@ pub(crate) fn follow(app: &mut SolveApp) {
 /// none without a drag whose frames are shown, on another design, with other uncaptured moves, or
 /// without a GPU.
 fn next(app: &SolveApp, motions: Option<DragMotions>) -> Option<DragMotions> {
-    let (doc, world, pending) = crate::joint_drag::began_on(app)?;
+    let (doc, world, pending) =
+        crate::joint_drag::began_on(app).or_else(|| crate::joint_handles::began_on(app)).or_else(|| crate::dialogs_motion::began_on(app))?;
     if !Arc::ptr_eq(doc, &app.session.doc) || *pending != app.session.pending_moves || app.viewport.gpu.is_none() {
         return None;
     }
@@ -230,7 +231,7 @@ impl DragMotions {
             }
             let Some(body) = self.world.bodies.get(i) else { continue };
             let bounds = boxes.get(i).map_or(Aabb3::EMPTY, |(_, bb)| *bb);
-            if !app.body_visible(&body.name) || bounds.is_empty() {
+            if !app.body_drawn(&body.name) || bounds.is_empty() {
                 continue;
             }
             match carrier {
@@ -239,8 +240,8 @@ impl DragMotions {
                     self.slotless |= slot == UNMOVED_SLOT;
                     // A look of its own on a face may be see-through too; a painted face that is
                     // opaque is drawn as the body is.
-                    self.see_through |=
-                        self.doc.model_body_opacity(body) < 0.999 || self.doc.face_colors(body).iter().any(|(_, l)| l.opacity < 0.999);
+                    self.see_through |= self.doc.model_body_opacity(body) * app.display_opacity(&body.name) < 0.999
+                        || self.doc.face_colors(body).iter().any(|(_, l)| l.opacity < 0.999);
                     self.bodies.push(Moving { carrier, slot, bounds });
                 }
                 None => {
@@ -311,7 +312,8 @@ fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
         && !(l.see_through && sorted_on_the_cpu)
         && app.ui.visual_style != 2
         // A dialog draws what it previews or picks where the world shown has it.
-        && app.dialog.is_none()
+        // The Motion Study dialog shows its steps only as these moves (`dialogs_motion::began_on`).
+        && (app.dialog.is_none() || crate::dialogs_motion::began_on(app).is_some())
         && !crate::print_face_ui::shown(app)
         && app.session.section.is_empty()
         && super::section_planes(app).is_empty()
@@ -319,6 +321,7 @@ fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
         && app.session.analysis.is_none()
         && app.session.continuity.is_empty()
         && app.session.isocurves.is_empty()
+        && app.session.control_nets.is_empty()
         && !app.preview.active
         && app.preview.effective_replaced().is_empty()
         && !crate::open_meshing::active(app)
@@ -346,7 +349,8 @@ fn lit_moves(l: &DragMotions, s: &Sel) -> bool {
 /// began on (a drag that ended, or another design's tab, has none).
 fn drawn(app: &SolveApp) -> Option<&DragMotions> {
     let l = app.viewport.joint_motions.as_ref().filter(|l| l.on)?;
-    let (doc, _, _) = crate::joint_drag::began_on(app)?;
+    let (doc, _, _) =
+        crate::joint_drag::began_on(app).or_else(|| crate::joint_handles::began_on(app)).or_else(|| crate::dialogs_motion::began_on(app))?;
     (Arc::ptr_eq(doc, &app.session.doc) && Arc::ptr_eq(&l.doc, doc)).then_some(l)
 }
 

@@ -1,0 +1,33 @@
+[package]
+name = "solidcore-kernel"
+description = "The solidcore kernel's code; the solidcore crate re-exports it"
+edition.workspace = true
+license.workspace = true
+# Tracks the upstream SMLib release it is ported from and matched against (usd-brep v1.0.1).
+version = "1.0.1"
+rust-version.workspace = true
+
+
+[features]
+# Test helpers the unit tests of the layer crates above use.
+test-support = []
+# The profiler (`solidcore::profile`): scopes and counters recorded in `Kernel::profiler`,
+# written as JSON Lines. Off, every scope compiles to nothing. Results never depend on it.
+profile = []
+
+[dependencies]
+# The plain data of a failure (its kinds and responses), shared with the crates above the kernel.
+solidcore-failure = { version = "0.1.0", path = "../solidcore-failure" }
+# Placement maths on plain numbers (affine maps, points), shared with applications that run no kernel.
+cad-geom = { version = "0.1.0", path = "../cad-geom" }
+# The B-spline basis it shares with the applications (no kernel of its own: plain knots and numbers).
+cad-nurbs = { version = "0.1.0", path = "../cad-nurbs" }
+serde = { version = "1", features = ["derive"] }
+spade = { version = "2.15", default-features = false, features = ["std"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

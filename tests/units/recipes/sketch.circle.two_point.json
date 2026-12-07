@@ -1,0 +1,88 @@
+[
+  {
+    "call": {
+      "command": "sketch.circle.two_point",
+      "params": {
+        "p0": [
+          "$V",
+          0
+        ],
+        "p1": [
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".p0",
+    "read": {
+      "path": "curves.0.radius",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.125,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.circle.two_point): invalid parameters for `sketch.circle.two_point`: `p0` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.circle.two_point",
+      "params": {
+        "p0": [
+          0,
+          0
+        ],
+        "p1": [
+          0,
+          "$V"
+        ]
+      }
+    },
+    "field": ".p1",
+    "read": {
+      "path": "curves.0.radius",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.125,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.circle.two_point): invalid parameters for `sketch.circle.two_point`: `p1` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

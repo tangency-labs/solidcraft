@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
@@ -23,14 +24,14 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PointThreePlanesParams>(), &["a", "b", "c", "name", "participants"]);
     assert_keys(input_schema_for::<PointCenterParams>(), &["name", "of", "participants"]);
     assert_keys(input_schema_for::<PointEdgePlaneParams>(), &["edge", "name", "participants", "plane"]);
-    assert_keys(input_schema_for::<PointAlongPathParams>(), &["name", "participants", "path", "t"]);
+    assert_keys(input_schema_for::<PointAlongPathParams>(), &["chain", "name", "participants", "path", "t"]);
     assert_keys(input_schema_for::<PointAverageParams>(), &["name", "participants", "points"]);
     assert_keys(input_schema_for::<MidplaneParams>(), &["a", "b", "name", "participants"]);
     assert_keys(input_schema_for::<PlaneAxisPointParams>(), &["axis", "name", "participants", "point"]);
     assert_keys(input_schema_for::<PlaneTwoEdgesParams>(), &["a", "b", "name", "participants"]);
     assert_keys(input_schema_for::<PlaneThreePointsParams>(), &["a", "b", "c", "name", "participants"]);
     assert_keys(input_schema_for::<PlaneTangentParams>(), &["angle", "at", "face", "name", "participants", "reference"]);
-    assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["name", "participants", "path", "t"]);
+    assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["chain", "name", "orientation", "participants", "path", "t"]);
     assert_keys(input_schema_for::<PlanePerpendicularParams>(), &["line", "name", "participants", "plane"]);
 }
 
@@ -85,6 +86,7 @@ fn construction_features_reply_with_feature_result() {
         run("construct.point.edge_plane", json!({"edge": {"axis": "Z"}, "plane": {"plane": {"origin": [0, 0, "3 mm"], "normal": [0, 0, 1]}}})),
         run("construct.point.along_path", json!({"path": {"sketch": sketch, "curve": curve}, "t": "1 / 4"})),
         run("construct.point.along_path", json!({"path": {"edge": [5, 0, 0]}})),
+        run("construct.point.along_path", json!({"path": {"edge": [5, 0, 0]}, "chain": false})),
         run("construct.axis.through_cylinder", json!({"face": {"face": [35, 0, 5]}, "name": "Bore"})),
         run("construct.axis.normal_to_face", json!({"face": {"face": [5, 5, 10]}, "point": {"construct_point": "Corner"}})),
         run("construct.axis.two_planes", json!({"a": "XY", "b": {"plane": {"x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}})),
@@ -97,6 +99,8 @@ fn construction_features_reply_with_feature_result() {
         run("construct.plane.tangent", json!({"face": {"face": [35, 0, 5]}})),
         run("construct.plane.tangent", json!({"face": {"face": [30, 5, 5]}, "at": [30, 6, 5], "participants": ["Body1"]})),
         run("construct.plane.along_path", json!({"path": {"edge": [5, 0, 0]}})),
+        run("construct.plane.along_path", json!({"path": {"edge": [5, 0, 0]}, "t": 0.25, "chain": true})),
+        run("construct.plane.along_path", json!({"path": {"edge": [35, 0, 10]}, "orientation": "along"})),
         run("construct.plane.perpendicular", json!({"plane": "XY", "line": {"edge": [5, 0, 0]}})),
         // The offset and at-angle planes' contracts are in schema/features.rs; they run here
         // because they use this design's `Top`, its faces and the `Bore` axis.

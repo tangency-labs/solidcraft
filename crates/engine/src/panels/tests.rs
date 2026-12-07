@@ -85,7 +85,7 @@ fn discovered_plugin_panel_kinds_register_without_changing_existing_placements()
 
 #[test]
 fn fixed_bottom_rows_normalize_placement_but_reject_collapse_and_height_commands_atomically() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut registry = synthetic_registry().unwrap();
     let mut spec = registry.get(&PanelKind::new("fixture.log").unwrap()).unwrap().clone();
     spec.kind = PanelKind::new("fixture.rigid-row").unwrap();
@@ -882,8 +882,8 @@ fn unknown_panels_are_quarantined_losslessly_and_reappear_when_registered() {
     let mut known = fixture_service(false).unwrap();
     open(&mut known, "one", "first");
     let mut envelope = serde_json::to_value(LayoutEnvelope::new(known.layout().clone())).unwrap();
-    envelope["layout"]["instances"][0]["kind"] = serde_json::json!("extension.panel");
-    envelope["layout"]["instances"][0]["future_content"] = serde_json::json!({"keep":"conversation"});
+    envelope["layout"]["instances"][0]["kind"] = solidcraft_derive::json!("extension.panel");
+    envelope["layout"]["instances"][0]["future_content"] = solidcraft_derive::json!({"keep":"conversation"});
     let bytes = serde_json::to_vec(&envelope).unwrap();
     let fallback = Layout::empty(known.layout().workspace.clone());
     let mut loaded = decode(&bytes, known.registry(), &fallback).unwrap().envelope;
@@ -924,7 +924,7 @@ fn collection_byte_and_depth_limits_reject_hostile_wire_values() {
     assert_eq!(decode(&oversized, service.registry(), service.layout()).unwrap().notice.unwrap().rule, Rule::CollectionLimit);
     let mut nested = serde_json::Value::Null;
     for _ in 0..34 {
-        nested = serde_json::json!([nested]);
+        nested = solidcraft_derive::json!([nested]);
     }
     assert_eq!(bounded_json(&nested).unwrap_err().rule, Rule::CollectionLimit);
     let mut layout = service.layout().clone();
@@ -968,7 +968,7 @@ fn deterministic_hostile_action_sequences_preserve_all_invariants() {
 #[test]
 fn layout_work_never_touches_document_dirty_revision_undo_geometry_or_tessellation() {
     let mut session = crate::Session::default();
-    session.execute("solid.box", &serde_json::json!({"length":10,"width":10,"height":10})).unwrap();
+    session.execute("solid.box", &solidcraft_derive::json!({"length":10,"width":10,"height":10})).unwrap();
     session.mark_saved();
     let document = session.doc.clone();
     let model_state = session.model.state();
@@ -1255,11 +1255,11 @@ fn future_group() -> serde_json::Value {
     let mut raw = serde_json::to_value(LayoutEnvelope::new(service.layout().clone())).unwrap();
     for instance in raw["layout"]["instances"].as_array_mut().unwrap() {
         let name = instance["id"].as_str().unwrap().to_owned();
-        instance["kind"] = serde_json::json!(format!("extension.{name}"));
-        instance["future_draft"] = serde_json::json!(format!("draft-{name}"));
+        instance["kind"] = solidcraft_derive::json!(format!("extension.{name}"));
+        instance["future_draft"] = solidcraft_derive::json!(format!("draft-{name}"));
     }
-    raw["layout"]["sections"][0]["tabs"] = serde_json::json!(["c", "b", "a"]);
-    raw["layout"]["sections"][0]["active"] = serde_json::json!("c");
+    raw["layout"]["sections"][0]["tabs"] = solidcraft_derive::json!(["c", "b", "a"]);
+    raw["layout"]["sections"][0]["active"] = solidcraft_derive::json!("c");
     raw
 }
 
@@ -1279,7 +1279,7 @@ fn shared_future_metadata_successfully_decodes_and_reencodes_without_duplication
     let registry = future_registry(&["a"]);
     let fallback = fixture_service(false).unwrap().layout().clone();
     let mut raw = future_group();
-    raw["layout"]["sections"][0]["future_metadata"] = serde_json::json!(vec![serde_json::Value::Null; 5000]);
+    raw["layout"]["sections"][0]["future_metadata"] = solidcraft_derive::json!(vec![serde_json::Value::Null; 5000]);
     let bytes = serde_json::to_vec(&raw).unwrap();
     bounded_json(&raw).unwrap();
     let loaded = decode(&bytes, &registry, &fallback).unwrap();
@@ -1343,9 +1343,9 @@ fn lossless_representation_over_budget_returns_recovery_instead_of_decode_succes
     let registry = future_registry(&[]);
     let fallback = fixture_service(false).unwrap().layout().clone();
     let mut raw = future_group();
-    raw["layout"]["sections"][0]["future_metadata"] = serde_json::json!("");
+    raw["layout"]["sections"][0]["future_metadata"] = solidcraft_derive::json!("");
     let base = serde_json::to_vec(&raw).unwrap().len();
-    raw["layout"]["sections"][0]["future_metadata"] = serde_json::json!("x".repeat(MAX_ENVELOPE_BYTES - base));
+    raw["layout"]["sections"][0]["future_metadata"] = solidcraft_derive::json!("x".repeat(MAX_ENVELOPE_BYTES - base));
     let bytes = serde_json::to_vec(&raw).unwrap();
     assert_eq!(bytes.len(), MAX_ENVELOPE_BYTES);
     let loaded = decode(&bytes, &registry, &fallback).unwrap();
@@ -1426,13 +1426,13 @@ fn future_sections() -> serde_json::Value {
     let instances = raw["layout"]["instances"].as_array_mut().unwrap();
     for instance in instances.iter_mut() {
         let name = instance["id"].as_str().unwrap().to_owned();
-        instance["kind"] = serde_json::json!(format!("extension.{name}"));
-        instance["future_draft"] = serde_json::json!(format!("draft-{name}"));
+        instance["kind"] = solidcraft_derive::json!(format!("extension.{name}"));
+        instance["future_draft"] = solidcraft_derive::json!(format!("draft-{name}"));
     }
     instances.reverse(); // Exact regression: member processing order s2, s1, s0.
     for group in raw["layout"]["sections"].as_array_mut().unwrap() {
         let name = group["id"].as_str().unwrap().to_owned();
-        group["future_surface"] = serde_json::json!({"keep":name});
+        group["future_surface"] = solidcraft_derive::json!({"keep":name});
     }
     raw
 }
@@ -1481,18 +1481,18 @@ fn whole_section_order_restores_from_reverse_instance_order_in_one_or_many_stage
 }
 
 fn command_destination(group: &str, index: usize, zone: &str) -> serde_json::Value {
-    serde_json::json!({"type":"new_section","section":group,"index":index,"location":{"type":"dock","zone":zone},"size":{"width":280,"height":240}})
+    solidcraft_derive::json!({"type":"new_section","section":group,"index":index,"location":{"type":"dock","zone":zone},"size":{"width":280,"height":240}})
 }
 fn command_target(instance: &str) -> serde_json::Value {
-    serde_json::json!({"type":"instance","id":instance})
+    solidcraft_derive::json!({"type":"instance","id":instance})
 }
 fn command_ready_backend() -> commands::InMemoryPanelBackend {
     let mut backend = fixture_command_backend().unwrap();
     backend
-        .execute("panel.open", &serde_json::json!({"kind":"fixture.log","instance":"one","destination":command_destination("s-one",0,"left")}))
+        .execute("panel.open", &solidcraft_derive::json!({"kind":"fixture.log","instance":"one","destination":command_destination("s-one",0,"left")}))
         .unwrap();
     backend
-        .execute("panel.open", &serde_json::json!({"kind":"fixture.log","instance":"two","destination":command_destination("s-two",1,"left")}))
+        .execute("panel.open", &solidcraft_derive::json!({"kind":"fixture.log","instance":"two","destination":command_destination("s-two",1,"left")}))
         .unwrap();
     backend
 }
@@ -1559,7 +1559,10 @@ fn arrangement_comparison_ignores_generated_names_but_keeps_order_geometry_and_t
         assert!(!arrangements_equal(&layout, &different));
     }
     backend
-        .execute("panel.move", &serde_json::json!({"target":command_target("two"),"destination":{"type":"join_tab","section":"s-one","index":1}}))
+        .execute(
+            "panel.move",
+            &solidcraft_derive::json!({"target":command_target("two"),"destination":{"type":"join_tab","section":"s-one","index":1}}),
+        )
         .unwrap();
     let tabs = backend.service.layout().clone();
     let mut reversed = renamed_arrangement(&tabs);
@@ -1578,7 +1581,7 @@ fn moving_a_panel_away_and_back_matches_its_saved_arrangement_with_new_group_ide
     backend
         .execute(
             "panel.move",
-            &serde_json::json!({
+            &solidcraft_derive::json!({
                 "target":command_target("one"),
                 "destination":command_destination("away-generated", 0, "right"),
             }),
@@ -1589,7 +1592,7 @@ fn moving_a_panel_away_and_back_matches_its_saved_arrangement_with_new_group_ide
     backend
         .execute(
             "panel.move",
-            &serde_json::json!({
+            &solidcraft_derive::json!({
                 "target":command_target("one"),
                 "destination":command_destination("returned-generated", 0, "left"),
             }),
@@ -1611,7 +1614,7 @@ fn moving_a_panel_away_and_back_matches_its_saved_arrangement_with_new_group_ide
 #[test]
 fn arrangement_comparison_preserves_closed_placement_and_native_return_relationships() {
     let mut backend = command_ready_backend();
-    backend.execute("panel.close", &serde_json::json!({"target":command_target("two")})).unwrap();
+    backend.execute("panel.close", &solidcraft_derive::json!({"target":command_target("two")})).unwrap();
     let mut layout = backend.service.layout().clone();
     let live_section = layout.sections.first().unwrap().id.clone();
     let column = layout.columns.first().unwrap().id.clone();
@@ -1669,7 +1672,7 @@ fn arrangement_comparison_preserves_closed_placement_and_native_return_relations
 }
 
 fn command_inputs() -> Vec<(&'static str, serde_json::Value)> {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let selected = json!({"target":command_target("one")});
     let mut floating = command_destination("free", 1, "left");
     floating["location"] = json!({"type":"floating","origin":{"x":20,"y":30}});
@@ -1726,11 +1729,13 @@ fn every_panel_command_has_strict_input_output_contracts_and_hostile_field_rejec
         let mut backend = command_ready_backend();
         let before = backend.service.inspect();
         let catalogue = backend.catalogue.state().clone();
-        for junk in [serde_json::json!(false), serde_json::json!([]), serde_json::json!(["bad"]), serde_json::json!("bad"), {
-            let mut value = input.clone();
-            value["unknown"] = serde_json::json!(true);
-            value
-        }] {
+        for junk in
+            [solidcraft_derive::json!(false), solidcraft_derive::json!([]), solidcraft_derive::json!(["bad"]), solidcraft_derive::json!("bad"), {
+                let mut value = input.clone();
+                value["unknown"] = solidcraft_derive::json!(true);
+                value
+            }]
+        {
             assert!(!contract.check(&junk).is_empty(), "{id}: {junk}");
             assert_eq!(commands::parse_command(id, &junk).unwrap_err().rule, Rule::Schema, "{id}");
             assert!(backend.execute(id, &junk).is_err(), "{id}");
@@ -1740,12 +1745,12 @@ fn every_panel_command_has_strict_input_output_contracts_and_hostile_field_rejec
         for field in ["action", "id", "instance", "kind", "first", "second", "workspace"] {
             if input.get(field).is_some() {
                 let mut hostile = input.clone();
-                hostile[field] = serde_json::json!("UPPER/invalid");
+                hostile[field] = solidcraft_derive::json!("UPPER/invalid");
                 assert!(commands::parse_command(id, &hostile).is_err(), "{id}/{field}");
             }
         }
         let mut oversized = input.clone();
-        oversized["unknown"] = serde_json::json!("x".repeat(commands::MAX_COMMAND_BYTES + 1));
+        oversized["unknown"] = solidcraft_derive::json!("x".repeat(commands::MAX_COMMAND_BYTES + 1));
         assert_eq!(commands::parse_command(id, &oversized).unwrap_err().rule, Rule::CollectionLimit, "{id}");
     }
 }
@@ -1755,10 +1760,10 @@ fn panel_command_success_replies_describe_committed_state_for_every_executable_o
     for (id, input) in command_inputs() {
         let mut backend = command_ready_backend();
         if id == "panel.peek" {
-            backend.execute("panel.collapse", &serde_json::json!({"target":command_target("one"),"collapsed":true})).unwrap();
+            backend.execute("panel.collapse", &solidcraft_derive::json!({"target":command_target("one"),"collapsed":true})).unwrap();
         }
         if id == "layout.delete" {
-            backend.execute("layout.save", &serde_json::json!({"name":"Saved"})).unwrap();
+            backend.execute("layout.save", &solidcraft_derive::json!({"name":"Saved"})).unwrap();
         }
         let result = backend.execute(id, &input);
         if ContextualPanelAction::from_command_id(id).is_some() {
@@ -1788,19 +1793,21 @@ fn panel_command_success_replies_describe_committed_state_for_every_executable_o
 fn panel_commands_reject_nested_unknowns_sizes_indices_and_nonfinite_values_before_effects() {
     let mut backend = command_ready_backend();
     for value in [
-        serde_json::json!(0),
-        serde_json::json!(-1),
-        serde_json::json!(32769),
-        serde_json::json!(1e100),
+        solidcraft_derive::json!(0),
+        solidcraft_derive::json!(-1),
+        solidcraft_derive::json!(32769),
+        solidcraft_derive::json!(1e100),
         serde_json::Value::Null,
-        serde_json::json!("NaN"),
+        solidcraft_derive::json!("NaN"),
     ] {
         let before = backend.service.inspect();
-        assert!(backend.execute("panel.resize", &serde_json::json!({"target":command_target("one"),"size":{"width":value,"height":240}})).is_err());
+        assert!(
+            backend.execute("panel.resize", &solidcraft_derive::json!({"target":command_target("one"),"size":{"width":value,"height":240}})).is_err()
+        );
         assert_eq!(backend.service.inspect(), before);
     }
     for path in ["target", "destination", "location", "size"] {
-        let mut input = serde_json::json!({"target":command_target("one"),"destination":command_destination("moved",0,"right")});
+        let mut input = solidcraft_derive::json!({"target":command_target("one"),"destination":command_destination("moved",0,"right")});
         match path {
             "target" => input["target"]["unknown"] = true.into(),
             "destination" => input["destination"]["unknown"] = true.into(),
@@ -1809,10 +1816,10 @@ fn panel_commands_reject_nested_unknowns_sizes_indices_and_nonfinite_values_befo
         }
         assert_eq!(commands::parse_command("panel.move", &input).unwrap_err().rule, Rule::Schema, "{path}");
     }
-    for index in [serde_json::json!(-1), serde_json::json!(65), serde_json::json!(1e100)] {
+    for index in [solidcraft_derive::json!(-1), solidcraft_derive::json!(65), solidcraft_derive::json!(1e100)] {
         let mut dest = command_destination("moved", 0, "left");
         dest["index"] = index;
-        assert!(commands::parse_command("panel.move", &serde_json::json!({"target":command_target("one"),"destination":dest})).is_err());
+        assert!(commands::parse_command("panel.move", &solidcraft_derive::json!({"target":command_target("one"),"destination":dest})).is_err());
     }
     for hostile in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mutation = Mutation::SetSize { section: section("s-one"), size: size(hostile, 240.0) };
@@ -1823,7 +1830,7 @@ fn panel_commands_reject_nested_unknowns_sizes_indices_and_nonfinite_values_befo
 #[test]
 fn thickness_only_bottom_command_matches_pointer_mutation_and_preserves_saved_width_intent() {
     use commands::LayoutCatalogue;
-    use serde_json::json;
+    use solidcraft_derive::json;
     for selector in [json!({"target":{"type":"section","id":"first"}}), json!({"target":command_target("one")}), json!({"id":"one"})] {
         let mut registry = synthetic_registry().unwrap();
         let mut constrained = registry.get(&PanelKind::new("fixture.log").unwrap()).unwrap().clone();
@@ -1885,7 +1892,7 @@ fn thickness_only_bottom_command_matches_pointer_mutation_and_preserves_saved_wi
 
 #[test]
 fn thickness_only_side_command_resolves_columns_sections_instances_and_legacy_selectors() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     for zone in [Zone::Left, Zone::Right] {
         for selector in ["column", "section", "instance", "legacy"] {
             let mut service = fixture_service(false).unwrap();
@@ -1930,7 +1937,7 @@ fn thickness_only_side_command_resolves_columns_sections_instances_and_legacy_se
 
 #[test]
 fn resize_omission_and_false_keep_full_size_behavior_in_dock_and_floating_hosts() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     for zone in [Zone::Left, Zone::Bottom, Zone::Floating] {
         for flag in [None, Some(false)] {
             let mut service = fixture_service(false).unwrap();
@@ -1957,7 +1964,7 @@ fn resize_omission_and_false_keep_full_size_behavior_in_dock_and_floating_hosts(
 #[test]
 fn thickness_only_refuses_free_native_and_nondock_targets_without_layout_or_storage_effects() {
     use commands::LayoutCatalogue;
-    use serde_json::json;
+    use solidcraft_derive::json;
     for native in [false, true] {
         let mut service = fixture_service(native).unwrap();
         if native {
@@ -2017,7 +2024,7 @@ fn thickness_only_refuses_free_native_and_nondock_targets_without_layout_or_stor
 #[test]
 fn thickness_only_schema_unused_dimensions_and_atomic_failures_use_existing_command_boundaries() {
     use commands::LayoutCatalogue;
-    use serde_json::json;
+    use solidcraft_derive::json;
     let spec = crate::find_command("panel.resize").unwrap();
     let contract = spec.contract.unwrap();
     let schema = contract.input_schema();
@@ -2113,25 +2120,26 @@ fn thickness_only_schema_unused_dimensions_and_atomic_failures_use_existing_comm
 #[test]
 fn command_target_resolution_never_guesses_a_multi_instance_or_mismatched_target() {
     let mut backend = command_ready_backend();
-    assert_eq!(backend.execute("panel.focus", &serde_json::json!({"id":"fixture.log"})).unwrap_err().rule, Rule::ExactlyOnce);
-    backend.execute("panel.focus", &serde_json::json!({"id":"one"})).unwrap();
+    assert_eq!(backend.execute("panel.focus", &solidcraft_derive::json!({"id":"fixture.log"})).unwrap_err().rule, Rule::ExactlyOnce);
+    backend.execute("panel.focus", &solidcraft_derive::json!({"id":"one"})).unwrap();
     backend
         .execute(
             "panel.open",
-            &serde_json::json!({"kind":"fixture.application","instance":"app","destination":command_destination("app-section",2,"right")}),
+            &solidcraft_derive::json!({"kind":"fixture.application","instance":"app","destination":command_destination("app-section",2,"right")}),
         )
         .unwrap();
-    backend.execute("panel.focus", &serde_json::json!({"id":"fixture.application"})).unwrap();
-    for target in [serde_json::json!({"type":"workspace","id":"fixture.workspace"}), serde_json::json!({"type":"section","id":"s-one"})] {
-        assert_eq!(backend.execute("panel.focus", &serde_json::json!({"target":target})).unwrap_err().rule, Rule::Schema);
+    backend.execute("panel.focus", &solidcraft_derive::json!({"id":"fixture.application"})).unwrap();
+    for target in [solidcraft_derive::json!({"type":"workspace","id":"fixture.workspace"}), solidcraft_derive::json!({"type":"section","id":"s-one"})]
+    {
+        assert_eq!(backend.execute("panel.focus", &solidcraft_derive::json!({"target":target})).unwrap_err().rule, Rule::Schema);
     }
-    assert!(backend.execute("panel.focus", &serde_json::json!({"target":command_target("one"),"id":"one"})).is_err());
-    backend.execute("panel.close", &serde_json::json!({"target":command_target("one")})).unwrap();
-    assert_eq!(backend.execute("panel.activate", &serde_json::json!({"target":command_target("one")})).unwrap_err().rule, Rule::MissingTarget);
-    backend.execute("panel.focus", &serde_json::json!({"target":command_target("one")})).unwrap();
+    assert!(backend.execute("panel.focus", &solidcraft_derive::json!({"target":command_target("one"),"id":"one"})).is_err());
+    backend.execute("panel.close", &solidcraft_derive::json!({"target":command_target("one")})).unwrap();
+    assert_eq!(backend.execute("panel.activate", &solidcraft_derive::json!({"target":command_target("one")})).unwrap_err().rule, Rule::MissingTarget);
+    backend.execute("panel.focus", &solidcraft_derive::json!({"target":command_target("one")})).unwrap();
     backend.service.set_availability([(id("one"), Availability::Unavailable { reason: "fixture unavailable".into() })].into()).unwrap();
     for command in ["panel.focus", "panel.activate", "panel.peek"] {
-        assert_eq!(backend.execute(command, &serde_json::json!({"target":command_target("one")})).unwrap_err().rule, Rule::Availability);
+        assert_eq!(backend.execute(command, &solidcraft_derive::json!({"target":command_target("one")})).unwrap_err().rule, Rule::Availability);
     }
 }
 
@@ -2142,24 +2150,24 @@ fn command_storage_native_stale_and_lifecycle_failures_preserve_layout_and_catal
     let before = backend.service.inspect();
     let catalogue = backend.catalogue.state().clone();
     backend.catalogue.fail_stage = true;
-    assert_eq!(backend.execute("panel.close", &serde_json::json!({"target":command_target("one")})).unwrap_err().rule, Rule::Capability);
+    assert_eq!(backend.execute("panel.close", &solidcraft_derive::json!({"target":command_target("one")})).unwrap_err().rule, Rule::Capability);
     backend.catalogue.fail_stage = false;
     assert_eq!(
-        backend.execute("panel.close", &serde_json::json!({"target":command_target("one"),"expected_revision":0})).unwrap_err().rule,
+        backend.execute("panel.close", &solidcraft_derive::json!({"target":command_target("one"),"expected_revision":0})).unwrap_err().rule,
         Rule::Revision
     );
     let native = command_inputs().into_iter().find(|(id, _)| *id == "panel.popout").unwrap().1;
     assert_eq!(backend.execute("panel.popout", &native).unwrap_err().rule, Rule::Capability);
     let steps = vec![
-        serde_json::json!({"command":"panel.close","params":{"target":command_target("one")}}),
-        serde_json::json!({"command":"panel.open","params":{"kind":"fixture.log","instance":"one"}}),
+        solidcraft_derive::json!({"command":"panel.close","params":{"target":command_target("one")}}),
+        solidcraft_derive::json!({"command":"panel.open","params":{"kind":"fixture.log","instance":"one"}}),
     ];
     assert_eq!(backend.batch(&steps).unwrap_err().rule, Rule::Lifecycle);
     assert_eq!(backend.service.inspect(), before);
     assert_eq!(backend.catalogue.state(), &catalogue);
     let invalid = vec![
-        serde_json::json!({"command":"panel.collapse","params":{"target":command_target("one"),"collapsed":true}}),
-        serde_json::json!({"command":"panel.resize","params":{"target":command_target("two"),"size":{"width":1,"height":1}}}),
+        solidcraft_derive::json!({"command":"panel.collapse","params":{"target":command_target("one"),"collapsed":true}}),
+        solidcraft_derive::json!({"command":"panel.resize","params":{"target":command_target("two"),"size":{"width":1,"height":1}}}),
     ];
     assert!(backend.batch(&invalid).is_err());
     assert_eq!(backend.service.inspect(), before);
@@ -2170,18 +2178,21 @@ fn command_presets_enforce_unicode_names_overwrite_builtins_and_user_count() {
     use commands::LayoutCatalogue;
     let mut backend = fixture_command_backend().unwrap();
     for invalid in ["".into(), "   ".into(), "x\n".into(), "x\u{0000}".into(), "🦀".repeat(65), " ".repeat(1025)] {
-        assert!(backend.execute("layout.save", &serde_json::json!({"name":invalid})).is_err());
+        assert!(backend.execute("layout.save", &solidcraft_derive::json!({"name":invalid})).is_err());
     }
     let name = "🦀".repeat(64);
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":format!("  {name}  ")})).unwrap()["name"], name);
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":name})).unwrap_err().rule, Rule::DuplicateId);
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":name,"overwrite":true})).unwrap()["overwritten"], true);
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":"Fixture default","overwrite":true})).unwrap_err().rule, Rule::Capability);
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":format!("  {name}  ")})).unwrap()["name"], name);
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":name})).unwrap_err().rule, Rule::DuplicateId);
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":name,"overwrite":true})).unwrap()["overwritten"], true);
+    assert_eq!(
+        backend.execute("layout.save", &solidcraft_derive::json!({"name":"Fixture default","overwrite":true})).unwrap_err().rule,
+        Rule::Capability
+    );
     for i in 1..commands::MAX_USER_PRESETS {
-        backend.execute("layout.save", &serde_json::json!({"name":format!("user-{i}")})).unwrap();
+        backend.execute("layout.save", &solidcraft_derive::json!({"name":format!("user-{i}")})).unwrap();
     }
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":"overflow"})).unwrap_err().rule, Rule::CollectionLimit);
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":"USER-1","replace":true})).unwrap()["name"], "user-1");
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":"overflow"})).unwrap_err().rule, Rule::CollectionLimit);
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":"USER-1","replace":true})).unwrap()["name"], "user-1");
     assert_eq!(backend.catalogue.state().user_count(), commands::MAX_USER_PRESETS, "replacement at the limit does not consume another slot");
 }
 
@@ -2189,39 +2200,42 @@ fn command_presets_enforce_unicode_names_overwrite_builtins_and_user_count() {
 fn saved_layout_names_ignore_case_and_replacement_preserves_the_named_slot() {
     use commands::LayoutCatalogue;
     let mut backend = command_ready_backend();
-    backend.execute("layout.save", &serde_json::json!({"name":"  Bench setup  "})).unwrap();
+    backend.execute("layout.save", &solidcraft_derive::json!({"name":"  Bench setup  "})).unwrap();
     let original = backend.service.layout().clone();
-    backend.execute("panel.collapse", &serde_json::json!({"target":command_target("one"),"collapsed":true})).unwrap();
+    backend.execute("panel.collapse", &solidcraft_derive::json!({"target":command_target("one"),"collapsed":true})).unwrap();
     let changed = backend.service.layout().clone();
     let catalogue = backend.catalogue.state().clone();
     let state = backend.service.inspect();
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":"BENCH SETUP"})).unwrap_err().rule, Rule::DuplicateId);
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":"BENCH SETUP"})).unwrap_err().rule, Rule::DuplicateId);
     assert_eq!(backend.catalogue.state(), &catalogue);
     assert_eq!(backend.service.inspect(), state);
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":"bench setup","replace":true})).unwrap()["name"], "Bench setup");
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":"bench setup","replace":true})).unwrap()["name"], "Bench setup");
     assert_eq!(backend.catalogue.state().user_count(), 1);
     assert_eq!(backend.catalogue.state().preset_kind(" BENCH setup ").unwrap(), Some(commands::PresetKind::User));
-    backend.execute("layout.apply", &serde_json::json!({"name":"bENCH SETUP"})).unwrap();
+    backend.execute("layout.apply", &solidcraft_derive::json!({"name":"bENCH SETUP"})).unwrap();
     assert_eq!(backend.service.layout(), &changed);
     assert_ne!(backend.service.layout(), &original);
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":"fIXTURE DEFAULT","replace":true})).unwrap_err().rule, Rule::Capability);
+    assert_eq!(
+        backend.execute("layout.save", &solidcraft_derive::json!({"name":"fIXTURE DEFAULT","replace":true})).unwrap_err().rule,
+        Rule::Capability
+    );
     assert_eq!(backend.catalogue.state().preset_kind("FIXTURE DEFAULT").unwrap(), Some(commands::PresetKind::BuiltIn));
     let catalogue = backend.catalogue.state().clone();
     assert_eq!(
-        backend.execute("layout.save", &serde_json::json!({"name":"Bench setup","replace":false,"overwrite":true})).unwrap_err().rule,
+        backend.execute("layout.save", &solidcraft_derive::json!({"name":"Bench setup","replace":false,"overwrite":true})).unwrap_err().rule,
         Rule::Schema
     );
     assert_eq!(backend.catalogue.state(), &catalogue);
-    backend.execute("layout.save", &serde_json::json!({"name":"Ärger"})).unwrap();
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":"ärGER"})).unwrap_err().rule, Rule::DuplicateId);
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":"ärGER","overwrite":true})).unwrap()["name"], "Ärger");
-    backend.execute("layout.save", &serde_json::json!({"name":"ΟΣ"})).unwrap();
+    backend.execute("layout.save", &solidcraft_derive::json!({"name":"Ärger"})).unwrap();
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":"ärGER"})).unwrap_err().rule, Rule::DuplicateId);
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":"ärGER","overwrite":true})).unwrap()["name"], "Ärger");
+    backend.execute("layout.save", &solidcraft_derive::json!({"name":"ΟΣ"})).unwrap();
     for same in ["οσ", "ος"] {
-        assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":same})).unwrap_err().rule, Rule::DuplicateId);
+        assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":same})).unwrap_err().rule, Rule::DuplicateId);
         assert_eq!(backend.catalogue.state().preset_kind(same).unwrap(), Some(commands::PresetKind::User));
     }
-    backend.execute("layout.save", &serde_json::json!({"name":"Straße"})).unwrap();
-    assert_eq!(backend.execute("layout.save", &serde_json::json!({"name":"STRASSE"})).unwrap_err().rule, Rule::DuplicateId);
+    backend.execute("layout.save", &solidcraft_derive::json!({"name":"Straße"})).unwrap();
+    assert_eq!(backend.execute("layout.save", &solidcraft_derive::json!({"name":"STRASSE"})).unwrap_err().rule, Rule::DuplicateId);
     let snapshot = backend.catalogue.state().export().unwrap();
     let hydrated = commands::CatalogueState::hydrate(&snapshot, backend.service.registry()).unwrap();
     assert_eq!(hydrated.preset_kind("ος").unwrap(), Some(commands::PresetKind::User));
@@ -2232,18 +2246,18 @@ fn saved_layout_names_ignore_case_and_replacement_preserves_the_named_slot() {
 fn deleting_a_saved_layout_removes_only_that_name_and_leaves_the_panels() {
     use commands::LayoutCatalogue;
     let mut backend = command_ready_backend();
-    backend.execute("layout.save", &serde_json::json!({"name":"Bench setup"})).unwrap();
-    backend.execute("layout.save", &serde_json::json!({"name":"Keep me"})).unwrap();
+    backend.execute("layout.save", &solidcraft_derive::json!({"name":"Bench setup"})).unwrap();
+    backend.execute("layout.save", &solidcraft_derive::json!({"name":"Keep me"})).unwrap();
     // The panels match "Bench setup" exactly, as after applying it.
-    backend.execute("layout.apply", &serde_json::json!({"name":"Bench setup"})).unwrap();
+    backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Bench setup"})).unwrap();
     let layout = backend.service.layout().clone();
-    let reply = backend.execute("layout.delete", &serde_json::json!({"name":"  bench SETUP "})).unwrap();
+    let reply = backend.execute("layout.delete", &solidcraft_derive::json!({"name":"  bench SETUP "})).unwrap();
     assert_eq!(reply["name"], "Bench setup", "the reply names the layout as it was saved");
     assert_eq!(backend.catalogue.state().preset_kind("Bench setup").unwrap(), None);
     assert_eq!(backend.catalogue.state().preset_kind("Keep me").unwrap(), Some(commands::PresetKind::User));
     assert_eq!(backend.catalogue.state().user_count(), 1);
     assert_eq!(backend.service.layout(), &layout, "deleting the applied layout leaves the panels where they are");
-    assert_eq!(backend.execute("layout.apply", &serde_json::json!({"name":"Bench setup"})).unwrap_err().rule, Rule::MissingTarget);
+    assert_eq!(backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Bench setup"})).unwrap_err().rule, Rule::MissingTarget);
     let snapshot = backend.catalogue.state().export().unwrap();
     let hydrated = commands::CatalogueState::hydrate(&snapshot, backend.service.registry()).unwrap();
     assert_eq!(hydrated.preset_kind("Bench setup").unwrap(), None, "the deletion is in the stored library");
@@ -2252,22 +2266,22 @@ fn deleting_a_saved_layout_removes_only_that_name_and_leaves_the_panels() {
     let catalogue = backend.catalogue.state().clone();
     let state = backend.service.inspect();
     for (params, rule) in [
-        (serde_json::json!({"name":"Fixture default"}), Rule::Capability),
-        (serde_json::json!({"name":"fIXTURE DEFAULT"}), Rule::Capability),
-        (serde_json::json!({"name":"Bench setup"}), Rule::MissingTarget),
-        (serde_json::json!({"name":""}), Rule::Schema),
-        (serde_json::json!({"name":"Keep me","replace":true}), Rule::Schema),
-        (serde_json::json!({"name":"Keep me","expected_revision":state.revision + 1}), Rule::Revision),
+        (solidcraft_derive::json!({"name":"Fixture default"}), Rule::Capability),
+        (solidcraft_derive::json!({"name":"fIXTURE DEFAULT"}), Rule::Capability),
+        (solidcraft_derive::json!({"name":"Bench setup"}), Rule::MissingTarget),
+        (solidcraft_derive::json!({"name":""}), Rule::Schema),
+        (solidcraft_derive::json!({"name":"Keep me","replace":true}), Rule::Schema),
+        (solidcraft_derive::json!({"name":"Keep me","expected_revision":state.revision + 1}), Rule::Revision),
     ] {
         assert_eq!(backend.execute("layout.delete", &params).unwrap_err().rule, rule, "{params}");
         assert_eq!(backend.catalogue.state(), &catalogue, "a refused delete keeps the library: {params}");
         assert_eq!(backend.service.inspect(), state);
     }
     backend.catalogue.fail_stage = true;
-    assert_eq!(backend.execute("layout.delete", &serde_json::json!({"name":"Keep me"})).unwrap_err().rule, Rule::Capability);
+    assert_eq!(backend.execute("layout.delete", &solidcraft_derive::json!({"name":"Keep me"})).unwrap_err().rule, Rule::Capability);
     assert_eq!(backend.catalogue.state(), &catalogue, "nothing is deleted when the library can't be stored");
     backend.catalogue.fail_stage = false;
-    let reply = backend.execute("layout.delete", &serde_json::json!({"name":"Keep me","expected_revision":state.revision})).unwrap();
+    let reply = backend.execute("layout.delete", &solidcraft_derive::json!({"name":"Keep me","expected_revision":state.revision})).unwrap();
     assert_eq!(reply["name"], "Keep me");
     assert_eq!(backend.catalogue.state().user_count(), 0);
     assert_eq!(backend.service.layout(), &layout);
@@ -2275,7 +2289,7 @@ fn deleting_a_saved_layout_removes_only_that_name_and_leaves_the_panels() {
 
 #[test]
 fn command_apply_reset_and_workspace_roundtrip_never_select_implicitly() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut backend = command_ready_backend();
     let a = backend.service.layout().clone();
     backend.execute("layout.save", &json!({"name":"Saved"})).unwrap();
@@ -2317,9 +2331,9 @@ fn command_save_apply_reset_preserve_full_unknown_envelopes_and_recovery() {
     let envelope = decode(&serde_json::to_vec(&raw).unwrap(), &registry, &fallback).unwrap().envelope;
     let mut backend = fixture_command_backend().unwrap();
     backend.catalogue.remember(&envelope, Some(b"rejected future envelope"), &registry).unwrap();
-    backend.execute("layout.save", &serde_json::json!({"name":"Unknown"})).unwrap();
-    backend.execute("layout.reset", &serde_json::json!({})).unwrap();
-    backend.execute("layout.apply", &serde_json::json!({"name":"Unknown"})).unwrap();
+    backend.execute("layout.save", &solidcraft_derive::json!({"name":"Unknown"})).unwrap();
+    backend.execute("layout.reset", &solidcraft_derive::json!({})).unwrap();
+    backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Unknown"})).unwrap();
     let stored = backend.catalogue.state().remembered(&fallback.workspace).unwrap();
     assert_eq!(stored.rejected(), Some(b"rejected future envelope".as_slice()));
     let saved = stored.envelope(&registry, &fallback.workspace).unwrap();
@@ -2337,24 +2351,24 @@ fn command_sidecar_collisions_and_aggregate_catalogue_growth_are_rejected_atomic
     use commands::LayoutCatalogue;
     let mut backend = fixture_command_backend().unwrap();
     let mut first = LayoutEnvelope::new(backend.service.layout().clone());
-    first.retained_data.insert(id("future"), serde_json::json!({"draft":"first"}));
+    first.retained_data.insert(id("future"), solidcraft_derive::json!({"draft":"first"}));
     backend.catalogue.remember(&first, None, backend.service.registry()).unwrap();
-    backend.execute("layout.save", &serde_json::json!({"name":"First"})).unwrap();
+    backend.execute("layout.save", &solidcraft_derive::json!({"name":"First"})).unwrap();
     let mut second = first.clone();
-    second.retained_data.insert(id("future"), serde_json::json!({"draft":"second"}));
+    second.retained_data.insert(id("future"), solidcraft_derive::json!({"draft":"second"}));
     backend.catalogue.remember(&second, None, backend.service.registry()).unwrap();
     let before = backend.service.inspect();
     let catalogue = backend.catalogue.state().clone();
-    assert_eq!(backend.execute("layout.apply", &serde_json::json!({"name":"First"})).unwrap_err().rule, Rule::DuplicateId);
+    assert_eq!(backend.execute("layout.apply", &solidcraft_derive::json!({"name":"First"})).unwrap_err().rule, Rule::DuplicateId);
     assert_eq!(backend.service.inspect(), before);
     assert_eq!(backend.catalogue.state(), &catalogue);
     let mut large = first;
-    large.retained_data.insert(id("large"), serde_json::json!({"opaque":"x".repeat(200_000)}));
+    large.retained_data.insert(id("large"), solidcraft_derive::json!({"opaque":"x".repeat(200_000)}));
     backend.catalogue.remember(&large, None, backend.service.registry()).unwrap();
     let mut rejected = false;
     for i in 0..commands::MAX_USER_PRESETS {
         let before = backend.catalogue.state().clone();
-        if let Err(reason) = backend.execute("layout.save", &serde_json::json!({"name":format!("large-{i}")})) {
+        if let Err(reason) = backend.execute("layout.save", &solidcraft_derive::json!({"name":format!("large-{i}")})) {
             assert_eq!(reason.rule, Rule::CollectionLimit);
             assert_eq!(backend.catalogue.state(), &before);
             rejected = true;
@@ -2398,11 +2412,11 @@ fn contextual_panel_commands_resolve_once_and_commit_through_the_registered_sink
     let original_catalogue = catalogue.state().clone();
     let mut context = commands::PanelCommandContext { sink: &mut sink, registry: &registry, catalogue: &mut catalogue, web: false };
     assert_eq!(
-        commands::execute("panel.focus.next", &serde_json::json!({"expected_revision":u64::MAX}), &mut context).unwrap_err().rule,
+        commands::execute("panel.focus.next", &solidcraft_derive::json!({"expected_revision":u64::MAX}), &mut context).unwrap_err().rule,
         Rule::Revision
     );
     assert_eq!(context.sink.inspect(), before);
-    let result = commands::execute("panel.focus.next", &serde_json::json!({"expected_revision":before.revision}), &mut context).unwrap();
+    let result = commands::execute("panel.focus.next", &solidcraft_derive::json!({"expected_revision":before.revision}), &mut context).unwrap();
     let reply: LayoutReply = serde_json::from_value(result).unwrap();
     assert_eq!(reply.layout, context.sink.inspect().layout);
     assert_eq!(reply.revision, context.sink.inspect().revision);
@@ -2419,12 +2433,14 @@ fn contextual_panel_commands_without_live_focus_refuse_without_effects_including
         let mut backend = command_ready_backend();
         let before = backend.service.inspect();
         let catalogue = backend.catalogue.state().clone();
-        let reason = backend.execute(action.command_id(), &serde_json::json!({})).unwrap_err();
+        let reason = backend.execute(action.command_id(), &solidcraft_derive::json!({})).unwrap_err();
         assert_eq!(reason.rule, Rule::Availability);
         assert!(reason.detail.contains("live panel host keyboard context"));
-        let reason = backend.batch(&[serde_json::json!({"command":action.command_id()})]).unwrap_err();
+        let reason = backend.batch(&[solidcraft_derive::json!({"command":action.command_id()})]).unwrap_err();
         assert_eq!(reason.rule, Rule::Availability);
-        let reason = backend.batch(&[serde_json::json!({"command":action.command_id()}), serde_json::json!({"command":"layout.get"})]).unwrap_err();
+        let reason = backend
+            .batch(&[solidcraft_derive::json!({"command":action.command_id()}), solidcraft_derive::json!({"command":"layout.get"})])
+            .unwrap_err();
         assert_eq!(reason.rule, Rule::Capability);
         assert_eq!(backend.service.inspect(), before);
         assert_eq!(backend.catalogue.state(), &catalogue);
@@ -2466,7 +2482,7 @@ fn all_mutating_panel_commands_reject_stale_revisions_before_catalogue_publicati
         let mut backend = command_ready_backend();
         let before = backend.service.inspect();
         let catalogue = backend.catalogue.state().clone();
-        input["expected_revision"] = serde_json::json!(u64::MAX);
+        input["expected_revision"] = solidcraft_derive::json!(u64::MAX);
         assert_eq!(backend.execute(id, &input).unwrap_err().rule, Rule::Revision, "{id}");
         assert_eq!(backend.service.inspect(), before, "{id}");
         assert_eq!(backend.catalogue.state(), &catalogue, "{id}");
@@ -2475,7 +2491,7 @@ fn all_mutating_panel_commands_reject_stale_revisions_before_catalogue_publicati
 
 #[test]
 fn panel_command_pin_tab_intersections_and_paired_sashes_keep_foundation_rules() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut backend = command_ready_backend();
     backend
         .execute("panel.open", &json!({"kind":"fixture.pin","instance":"pin","destination":command_destination("pin-section",0,"right")}))
@@ -2568,10 +2584,10 @@ fn catalogue_batch_stages_all_saves_and_replacements_once_and_rolls_back_failed_
     let before = backend.service.inspect();
     let result = backend
         .batch(&[
-            serde_json::json!({"command":"layout.save","params":{"name":"Batch saved"}}),
-            serde_json::json!({"command":"layout.reset"}),
-            serde_json::json!({"command":"layout.apply","params":{"name":"Batch saved"}}),
-            serde_json::json!({"command":"layout.get"}),
+            solidcraft_derive::json!({"command":"layout.save","params":{"name":"Batch saved"}}),
+            solidcraft_derive::json!({"command":"layout.reset"}),
+            solidcraft_derive::json!({"command":"layout.apply","params":{"name":"Batch saved"}}),
+            solidcraft_derive::json!({"command":"layout.get"}),
         ])
         .unwrap();
     assert_eq!(result["completed"], 4);
@@ -2581,8 +2597,8 @@ fn catalogue_batch_stages_all_saves_and_replacements_once_and_rolls_back_failed_
     assert!(
         backend
             .batch(&[
-                serde_json::json!({"command":"layout.save","params":{"name":"Not saved"}}),
-                serde_json::json!({"command":"layout.workspace.select","params":{"workspace":"missing"}}),
+                solidcraft_derive::json!({"command":"layout.save","params":{"name":"Not saved"}}),
+                solidcraft_derive::json!({"command":"layout.workspace.select","params":{"workspace":"missing"}}),
             ])
             .is_err()
     );
@@ -2590,8 +2606,8 @@ fn catalogue_batch_stages_all_saves_and_replacements_once_and_rolls_back_failed_
     assert_eq!(backend.catalogue.state(), &catalogue);
     let mixed = backend
         .batch(&[
-            serde_json::json!({"command":"panel.close","params":{"target":command_target("one")}}),
-            serde_json::json!({"command":"layout.reset"}),
+            solidcraft_derive::json!({"command":"panel.close","params":{"target":command_target("one")}}),
+            solidcraft_derive::json!({"command":"layout.reset"}),
         ])
         .unwrap_err();
     assert_eq!(mixed.rule, Rule::Capability);
@@ -2631,7 +2647,7 @@ fn saving_an_overflowing_arrangement_only_stages_catalogue_metadata() {
     let before = sink.inspect();
     let saved = commands::execute(
         "layout.save",
-        &serde_json::json!({"name":"Narrow window","expected_revision":before.revision}),
+        &solidcraft_derive::json!({"name":"Narrow window","expected_revision":before.revision}),
         &mut commands::PanelCommandContext { sink: &mut sink, registry: &registry, catalogue: &mut catalogue, web: false },
     )
     .unwrap();
@@ -2643,7 +2659,7 @@ fn saving_an_overflowing_arrangement_only_stages_catalogue_metadata() {
     assert!(
         commands::execute(
             "layout.save",
-            &serde_json::json!({"name":"Failed save"}),
+            &solidcraft_derive::json!({"name":"Failed save"}),
             &mut commands::PanelCommandContext { sink: &mut sink, registry: &registry, catalogue: &mut catalogue, web: false },
         )
         .is_err()
@@ -2689,9 +2705,10 @@ fn catalogue_staging_cannot_publish_a_plan_after_an_external_revision_change() {
             self.catalogue.publish(prepared);
         }
     }
-    for (command, args) in
-        [("panel.close", serde_json::json!({"target":command_target("one")})), ("layout.save", serde_json::json!({"name":"Stale save"}))]
-    {
+    for (command, args) in [
+        ("panel.close", solidcraft_derive::json!({"target":command_target("one")})),
+        ("layout.save", solidcraft_derive::json!({"name":"Stale save"})),
+    ] {
         let backend = command_ready_backend();
         let registry = backend.service.registry().clone();
         let shared = Rc::new(RefCell::new(backend.service));
@@ -2773,11 +2790,11 @@ fn headless_cannot_claim_native_support_even_when_an_injected_service_sets_nativ
     let catalogue = fixture_command_catalogue(service.registry()).unwrap();
     let mut backend = commands::InMemoryPanelBackend::new(service, catalogue);
     backend
-        .execute("panel.open", &serde_json::json!({"kind":"fixture.log","instance":"one","destination":command_destination("s-one",0,"left")}))
+        .execute("panel.open", &solidcraft_derive::json!({"kind":"fixture.log","instance":"one","destination":command_destination("s-one",0,"left")}))
         .unwrap();
-    assert_eq!(backend.execute("panel.list", &serde_json::json!({})).unwrap()["state"]["capabilities"]["native_windows"], false);
+    assert_eq!(backend.execute("panel.list", &solidcraft_derive::json!({})).unwrap()["state"]["capabilities"]["native_windows"], false);
     let mut input = command_inputs().into_iter().find(|(id, _)| *id == "panel.popout").unwrap().1;
-    input["destination"]["index"] = serde_json::json!(0);
+    input["destination"]["index"] = solidcraft_derive::json!(0);
     let before = backend.service.inspect();
     assert_eq!(backend.execute("panel.popout", &input).unwrap_err().rule, Rule::Capability);
     assert_eq!(backend.service.inspect(), before);
@@ -2797,12 +2814,14 @@ fn a_catalogue_snapshot_round_trips_through_plain_json_byte_for_byte() {
     let snapshot = catalogue.state().export().unwrap();
     let value = commands::snapshot_value(&snapshot).unwrap();
     assert!(value["remembered"][0]["record"]["text"].is_string(), "{value}");
-    assert_eq!(value["remembered"][0]["rejected"], serde_json::json!({"bytes": [255, 0, 114, 254]}), "bytes that aren't text, as numbers");
+    assert_eq!(value["remembered"][0]["rejected"], solidcraft_derive::json!({"bytes": [255, 0, 114, 254]}), "bytes that aren't text, as numbers");
     assert_eq!(commands::snapshot_from_value(&value).unwrap(), snapshot);
     let text = value.to_string();
     let reread: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(commands::snapshot_from_value(&reread).unwrap(), snapshot, "through its text too");
-    for broken in [serde_json::json!({}), serde_json::json!({"builtins": [], "users": [], "workspaces": [], "remembered": [{"workspace": "x"}]})] {
+    for broken in
+        [solidcraft_derive::json!({}), solidcraft_derive::json!({"builtins": [], "users": [], "workspaces": [], "remembered": [{"workspace": "x"}]})]
+    {
         assert!(commands::snapshot_from_value(&broken).is_err(), "{broken}");
     }
     assert!(commands::snapshot_value(b"not a snapshot").is_err());
@@ -2824,7 +2843,9 @@ fn live_panels_still_quarantined_in_the_saved_record_can_move() {
     let mut catalogue = fixture_command_catalogue(&grown).unwrap();
     catalogue.remember(&dormant, None, &grown).unwrap();
     let mut backend = commands::InMemoryPanelBackend::new(service, catalogue);
-    backend.execute("panel.move", &serde_json::json!({"target":command_target("c"),"destination":command_destination("moved",1,"right")})).unwrap();
+    backend
+        .execute("panel.move", &solidcraft_derive::json!({"target":command_target("c"),"destination":command_destination("moved",1,"right")}))
+        .unwrap();
     assert_eq!(backend.service.layout().containing(&id("c")).unwrap().id, section("moved"));
 }
 
@@ -2846,19 +2867,19 @@ fn registry_growth_save_and_live_mutation_keep_uncommitted_reappearance_retryabl
     assert_eq!(hydrated.section_order, dormant.section_order);
     assert_eq!(hydrated.section_snapshots, dormant.section_snapshots, "including materialized projected sections");
     let mut backend = commands::InMemoryPanelBackend::new(service, catalogue);
-    backend.execute("layout.save", &serde_json::json!({"name":"Registry grew"})).unwrap();
+    backend.execute("layout.save", &solidcraft_derive::json!({"name":"Registry grew"})).unwrap();
     backend
         .execute(
             "panel.open",
-            &serde_json::json!({"kind":"fixture.application","instance":"app","destination":command_destination("app-section",1,"right")}),
+            &solidcraft_derive::json!({"kind":"fixture.application","instance":"app","destination":command_destination("app-section",1,"right")}),
         )
         .unwrap();
-    backend.execute("panel.resize", &serde_json::json!({"target":command_target("app"),"size":{"width":300,"height":280}})).unwrap();
+    backend.execute("panel.resize", &solidcraft_derive::json!({"target":command_target("app"),"size":{"width":300,"height":280}})).unwrap();
     let remembered = backend.catalogue.state().remembered(&fallback.workspace).unwrap();
     let retained = remembered.envelope(&grown, &fallback.workspace).unwrap();
     assert_eq!(retained.quarantine.len(), 2, "temporary decode is not a committed restore");
     assert_eq!(retained.section_snapshots[&section("group")].data["active"], "c");
-    assert_eq!(retained.section_snapshots[&section("group")].data["tabs"], serde_json::json!(["c", "b", "a"]));
+    assert_eq!(retained.section_snapshots[&section("group")].data["tabs"], solidcraft_derive::json!(["c", "b", "a"]));
     assert_eq!(retained.quarantine.iter().find(|q| q.instance == id("b")).unwrap().instance_data["future_draft"], "draft-b");
     assert_eq!(remembered.rejected(), Some(b"recovery".as_slice()));
     let restored = decode(remembered.bytes(), &grown, &fallback).unwrap().envelope;
@@ -2867,11 +2888,11 @@ fn registry_growth_save_and_live_mutation_keep_uncommitted_reappearance_retryabl
     let before = backend.catalogue.state().clone();
     let live = backend.service.inspect();
     backend.catalogue.fail_stage = true;
-    assert!(backend.execute("layout.apply", &serde_json::json!({"name":"Registry grew"})).is_err());
+    assert!(backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Registry grew"})).is_err());
     assert_eq!(backend.catalogue.state(), &before);
     assert_eq!(backend.service.inspect(), live);
     backend.catalogue.fail_stage = false;
-    backend.execute("layout.apply", &serde_json::json!({"name":"Registry grew"})).unwrap();
+    backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Registry grew"})).unwrap();
     assert_eq!(backend.service.layout().section(&section("group")).unwrap().active, id("c"));
     let committed = backend.catalogue.state().remembered(&fallback.workspace).unwrap().envelope(&grown, &fallback.workspace).unwrap();
     assert!(committed.quarantine.is_empty());
@@ -2898,7 +2919,7 @@ fn disabled_popout_rejects_native_and_web_before_lowering_while_float_remains_al
         let before = service.inspect();
         let stored = catalogue.state().clone();
         let mut popout = command_inputs().into_iter().find(|(id, _)| *id == "panel.popout").unwrap().1;
-        popout["destination"]["index"] = serde_json::json!(0);
+        popout["destination"]["index"] = solidcraft_derive::json!(0);
         let reason = commands::execute(
             "panel.popout",
             &popout,
@@ -2908,7 +2929,7 @@ fn disabled_popout_rejects_native_and_web_before_lowering_while_float_remains_al
         assert_eq!(reason.rule, Rule::FeatureDisabled);
         assert_eq!(service.inspect(), before);
         assert_eq!(catalogue.state(), &stored);
-        popout["destination"]["location"] = serde_json::json!({"type":"floating","origin":{"x":20,"y":30}});
+        popout["destination"]["location"] = solidcraft_derive::json!({"type":"floating","origin":{"x":20,"y":30}});
         commands::execute(
             "panel.float",
             &popout,
@@ -2929,10 +2950,10 @@ mod catalogue_consumer {
 
     fn maximum_record(mut envelope: LayoutEnvelope, registry: &PanelRegistry, bytes: usize) -> LayoutEnvelope {
         let padding = InstanceId::new("padding").unwrap();
-        envelope.retained_data.insert(padding.clone(), serde_json::json!(""));
+        envelope.retained_data.insert(padding.clone(), solidcraft_derive::json!(""));
         let overhead = encode(&envelope, registry).unwrap().len();
         let length = bytes.checked_sub(overhead).expect("test record has room for opaque padding");
-        envelope.retained_data.insert(padding, serde_json::json!("x".repeat(length)));
+        envelope.retained_data.insert(padding, solidcraft_derive::json!("x".repeat(length)));
         assert_eq!(encode(&envelope, registry).unwrap().len(), bytes);
         envelope
     }
@@ -2946,7 +2967,7 @@ mod catalogue_consumer {
         if with_snapshot {
             let section = envelope.layout.sections.first().unwrap();
             let mut data = serde_json::to_value(section).unwrap();
-            data["future_surface"] = serde_json::json!({"opaque":"preserve exactly"});
+            data["future_surface"] = solidcraft_derive::json!({"opaque":"preserve exactly"});
             envelope.section_snapshots.insert(section.id.clone(), SectionSnapshot { data, index: 0, projected: None });
         }
         (registry, envelope)
@@ -2990,10 +3011,12 @@ mod catalogue_consumer {
             ]))
             .unwrap();
         let mut envelope = LayoutEnvelope::new(service.layout().clone());
-        envelope.retained_data.insert(InstanceId::new("extension").unwrap(), serde_json::json!({"future_draft":{"text":"keep draft","cursor":7}}));
+        envelope
+            .retained_data
+            .insert(InstanceId::new("extension").unwrap(), solidcraft_derive::json!({"future_draft":{"text":"keep draft","cursor":7}}));
         for (index, section) in envelope.layout.sections.iter().enumerate() {
             let mut data = serde_json::to_value(section).unwrap();
-            data["future_surface"] = serde_json::json!({"opaque":section.id.0});
+            data["future_surface"] = solidcraft_derive::json!({"opaque":section.id.0});
             envelope.section_snapshots.insert(section.id.clone(), SectionSnapshot { data, index, projected: Some(section.clone()) });
         }
         (registry, envelope)
@@ -3013,12 +3036,12 @@ mod catalogue_consumer {
             })
             .unwrap();
         let mut source = InMemoryPanelBackend::new(fixture_service(false).unwrap(), catalogue);
-        source.execute("layout.save", &serde_json::json!({"name":"Ordinary user"})).unwrap();
+        source.execute("layout.save", &solidcraft_derive::json!({"name":"Ordinary user"})).unwrap();
         // Use the real extended registry/service when creating the saved user.
         source.service = LayoutService::new(registry.clone(), envelope.layout.clone(), HostCapabilities::default()).unwrap();
         let rejected = [0, 255, 128, 0, 17];
         source.catalogue.remember(&envelope, Some(&rejected), &registry).unwrap();
-        source.execute("layout.save", &serde_json::json!({"name":"Extension user"})).unwrap();
+        source.execute("layout.save", &solidcraft_derive::json!({"name":"Extension user"})).unwrap();
         let snapshot = source.catalogue.state().export().unwrap();
         let hydrated = InMemoryCatalogue::from_snapshot(&snapshot, &absent).unwrap();
         assert_eq!(hydrated.state(), source.catalogue.state());
@@ -3050,10 +3073,10 @@ mod catalogue_consumer {
             LayoutService::new(absent.clone(), Layout::empty(envelope.layout.workspace.clone()), HostCapabilities::default()).unwrap(),
             hydrated,
         );
-        absent_backend.execute("layout.apply", &serde_json::json!({"name":"Ordinary user"})).unwrap();
-        absent_backend.execute("layout.workspace.select", &serde_json::json!({"workspace":"fixture.other"})).unwrap();
-        absent_backend.execute("layout.reset", &serde_json::json!({})).unwrap();
-        absent_backend.execute("layout.workspace.select", &serde_json::json!({"workspace":"extension.workspace"})).unwrap();
+        absent_backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Ordinary user"})).unwrap();
+        absent_backend.execute("layout.workspace.select", &solidcraft_derive::json!({"workspace":"fixture.other"})).unwrap();
+        absent_backend.execute("layout.reset", &solidcraft_derive::json!({})).unwrap();
+        absent_backend.execute("layout.workspace.select", &solidcraft_derive::json!({"workspace":"extension.workspace"})).unwrap();
         assert!(absent_backend.service.layout().instances.iter().all(|instance| instance.kind.0 != "extension.a"));
         let remembered = absent_backend
             .catalogue
@@ -3063,7 +3086,7 @@ mod catalogue_consumer {
             .envelope(&absent, &WorkspaceId::new("extension.workspace").unwrap())
             .unwrap();
         assert_eq!(remembered.quarantine.len(), 1, "selecting a missing peer stages quarantine, never an unknown live instance");
-        absent_backend.execute("layout.save", &serde_json::json!({"name":"Still dormant"})).unwrap();
+        absent_backend.execute("layout.save", &solidcraft_derive::json!({"name":"Still dormant"})).unwrap();
         let after_shrink = absent_backend.catalogue.state().export().unwrap();
         let grown = InMemoryCatalogue::from_snapshot(&after_shrink, &registry).unwrap();
         assert_eq!(grown.state().export().unwrap(), after_shrink);
@@ -3073,7 +3096,7 @@ mod catalogue_consumer {
             LayoutService::new(registry.clone(), Layout::empty(WorkspaceId::new("recovery.workspace").unwrap()), HostCapabilities::default())
                 .unwrap();
         let mut grown_backend = InMemoryPanelBackend::new(service, grown);
-        grown_backend.execute("layout.apply", &serde_json::json!({"name":"Still dormant"})).unwrap();
+        grown_backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Still dormant"})).unwrap();
         let mut expected = envelope.layout;
         expected.workspace = WorkspaceId::new("recovery.workspace").unwrap();
         assert_same_placement(grown_backend.service.layout(), &expected);
@@ -3111,20 +3134,20 @@ mod catalogue_consumer {
             }
             let mut backend =
                 InMemoryPanelBackend::new(LayoutService::new(absent.clone(), ordinary.layout, HostCapabilities::default()).unwrap(), hydrated);
-            backend.execute("layout.apply", &serde_json::json!({"name":"Ordinary"})).unwrap();
+            backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Ordinary"})).unwrap();
             let before = backend.catalogue.state().clone();
             let live = backend.service.inspect();
             if with_snapshot {
                 // Existing snapshot storage frees enough space when its absent
                 // live section is quarantined; no cap is raised to permit it.
-                backend.execute("layout.apply", &serde_json::json!({"name":"Maximum"})).unwrap();
+                backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Maximum"})).unwrap();
                 assert!(backend.service.layout().instances.is_empty());
                 let remembered =
                     backend.catalogue.state().remembered(&live.layout.workspace).unwrap().envelope(&absent, &live.layout.workspace).unwrap();
                 assert_eq!(remembered.quarantine.len(), 1);
                 assert_eq!(remembered.retained_data, envelope.retained_data);
             } else {
-                assert_eq!(backend.execute("layout.apply", &serde_json::json!({"name":"Maximum"})).unwrap_err().rule, Rule::CollectionLimit);
+                assert_eq!(backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Maximum"})).unwrap_err().rule, Rule::CollectionLimit);
                 assert_eq!(backend.catalogue.state(), &before);
                 assert_eq!(backend.service.inspect(), live);
             }
@@ -3186,8 +3209,8 @@ mod catalogue_consumer {
         let draft = envelope.retained_data.remove(&InstanceId::new("extension").unwrap()).unwrap();
         envelope.retained_data.insert(InstanceId::new("unrelated-opaque").unwrap(), draft);
         let mut raw = serde_json::to_value(&envelope).unwrap();
-        raw["layout"]["instances"][1]["future_editor"] = serde_json::json!({"draft":"original raw draft","selection":[3,9]});
-        raw["layout"]["sections"][0]["future_surface"] = serde_json::json!({"raw":"keep raw section intent"});
+        raw["layout"]["instances"][1]["future_editor"] = solidcraft_derive::json!({"draft":"original raw draft","selection":[3,9]});
+        raw["layout"]["sections"][0]["future_surface"] = solidcraft_derive::json!({"raw":"keep raw section intent"});
         let bytes = serde_json::to_vec(&raw).unwrap();
         let rejected = [0, 255, 128, 0];
         let saved = snapshot(
@@ -3230,40 +3253,40 @@ mod catalogue_consumer {
         let valid = serde_json::to_value(&envelope).unwrap();
         let mut hostile = Vec::new();
         let mut value = valid.clone();
-        value["layout"]["instances"][1]["memory"]["size"]["width"] = serde_json::json!(0);
+        value["layout"]["instances"][1]["memory"]["size"]["width"] = solidcraft_derive::json!(0);
         hostile.push(value);
         let mut value = valid.clone();
-        value["layout"]["instances"][1]["memory"]["tab_index"] = serde_json::json!(MAX_TABS);
+        value["layout"]["instances"][1]["memory"]["tab_index"] = solidcraft_derive::json!(MAX_TABS);
         hostile.push(value);
         let mut value = valid.clone();
-        value["layout"]["sections"][0]["active"] = serde_json::json!("ghost");
+        value["layout"]["sections"][0]["active"] = solidcraft_derive::json!("ghost");
         hostile.push(value);
         let mut value = valid.clone();
-        value["layout"]["instances"][1]["id"] = serde_json::json!("ordinary");
+        value["layout"]["instances"][1]["id"] = solidcraft_derive::json!("ordinary");
         hostile.push(value);
         let mut value = valid.clone();
-        value["layout"]["instances"][0]["memory"]["size"]["width"] = serde_json::json!(1);
+        value["layout"]["instances"][0]["memory"]["size"]["width"] = solidcraft_derive::json!(1);
         hostile.push(value);
         let mut value = valid.clone();
-        value["layout"]["sections"][0]["size"]["width"] = serde_json::json!(1);
+        value["layout"]["sections"][0]["size"]["width"] = solidcraft_derive::json!(1);
         hostile.push(value);
         let mut value = valid.clone();
-        value["layout"]["instances"][0]["kind"] = serde_json::json!("fixture.application");
+        value["layout"]["instances"][0]["kind"] = solidcraft_derive::json!("fixture.application");
         hostile.push(value); // Repeats known single-instance kind.
         let mut value = valid.clone();
-        value["layout"]["sections"][0]["tabs"] = serde_json::json!(vec!["ordinary"; MAX_TABS + 1]);
+        value["layout"]["sections"][0]["tabs"] = solidcraft_derive::json!(vec!["ordinary"; MAX_TABS + 1]);
         hostile.push(value);
         let mut value = valid.clone();
-        value["layout"]["instances"][0]["requested_open"] = serde_json::json!(false);
-        value["layout"]["sections"][0]["tabs"] = serde_json::json!(["extension"]);
+        value["layout"]["instances"][0]["requested_open"] = solidcraft_derive::json!(false);
+        value["layout"]["sections"][0]["tabs"] = solidcraft_derive::json!(["extension"]);
         for section in value["layout"]["sections"].as_array_mut().unwrap() {
-            section["location"] = serde_json::json!({"type":"window","host":"same-host","origin":{"x":0,"y":0},
+            section["location"] = solidcraft_derive::json!({"type":"window","host":"same-host","origin":{"x":0,"y":0},
                 "return_to":{"zone":"left","index":0,"size":{"width":280,"height":240},"collapsed":false}});
         }
         hostile.push(value); // Duplicate native host, including an entirely absent-kind section.
-        let mut deep = serde_json::json!(null);
+        let mut deep = solidcraft_derive::json!(null);
         for _ in 0..34 {
-            deep = serde_json::json!({"future":deep});
+            deep = solidcraft_derive::json!({"future":deep});
         }
         let mut value = valid.clone();
         value["retained_data"]["future"] = deep;
@@ -3296,10 +3319,10 @@ mod catalogue_consumer {
             .unwrap();
         let mut wire = serde_json::to_value(LayoutEnvelope::new(pin_service.layout().clone())).unwrap();
         wire["layout"]["sections"].as_array_mut().unwrap().reverse();
-        wire["layout"]["sections"][0]["location"] = serde_json::json!({"type":"dock","zone":"left"});
+        wire["layout"]["sections"][0]["location"] = solidcraft_derive::json!({"type":"dock","zone":"left"});
         let column = wire["layout"]["sections"][0]["column"].clone();
         let columns = wire["layout"]["columns"].as_array_mut().unwrap();
-        columns.iter_mut().find(|saved| saved["id"] == column).unwrap()["zone"] = serde_json::json!("left");
+        columns.iter_mut().find(|saved| saved["id"] == column).unwrap()["zone"] = solidcraft_derive::json!("left");
         columns.reverse();
         let bytes = serde_json::to_vec(&wire).unwrap();
         assert_eq!(CatalogueState::hydrate(&snapshot(&[], &[("Pinned", &bytes, None)], &[], &[]), &absent).unwrap_err().rule, Rule::PinOrder);
@@ -3330,7 +3353,7 @@ mod catalogue_consumer {
             let mut oversized = envelope.clone();
             oversized.retained_data.insert(
                 InstanceId::new("padding").unwrap(),
-                serde_json::json!(format!("{}x", envelope.retained_data[&InstanceId::new("padding").unwrap()].as_str().unwrap())),
+                solidcraft_derive::json!(format!("{}x", envelope.retained_data[&InstanceId::new("padding").unwrap()].as_str().unwrap())),
             );
             let before = catalogue.state().clone();
             assert_eq!(catalogue.register_builtin("Oversized", &oversized, &registry).unwrap_err().rule, Rule::CollectionLimit);
@@ -3378,8 +3401,8 @@ mod catalogue_consumer {
         let mut service = fixture_service(false).unwrap();
         service.dispatch(transaction(vec![fixture_open("fixture.log", "future", "future-section", Zone::Left, 0).unwrap()])).unwrap();
         let mut raw = serde_json::to_value(LayoutEnvelope::new(service.layout().clone())).unwrap();
-        raw["layout"]["instances"][0]["kind"] = serde_json::json!("extension.future");
-        raw["layout"]["instances"][0]["future_draft"] = serde_json::json!("pending conversation");
+        raw["layout"]["instances"][0]["kind"] = solidcraft_derive::json!("extension.future");
+        raw["layout"]["instances"][0]["future_draft"] = solidcraft_derive::json!("pending conversation");
         let absent = synthetic_registry().unwrap();
         let fallback = Layout::empty(service.layout().workspace.clone());
         let mut envelope = decode(&serde_json::to_vec(&raw).unwrap(), &absent, &fallback).unwrap().envelope;
@@ -3410,9 +3433,9 @@ mod catalogue_consumer {
         let mut backend = fixture_command_backend().unwrap();
         backend.service.dispatch(transaction(vec![fixture_open("fixture.log", "log", "logs", Zone::Left, 0).unwrap()])).unwrap();
         let mut envelope = LayoutEnvelope::new(backend.service.layout().clone());
-        envelope.retained_data.insert(InstanceId::new("opaque").unwrap(), serde_json::json!({"future":{"draft":"keep"}}));
+        envelope.retained_data.insert(InstanceId::new("opaque").unwrap(), solidcraft_derive::json!({"future":{"draft":"keep"}}));
         backend.catalogue.remember(&envelope, Some(&[0, 255, 1, 0]), backend.service.registry()).unwrap();
-        backend.execute("layout.save", &serde_json::json!({"name":"User saved"})).unwrap();
+        backend.execute("layout.save", &solidcraft_derive::json!({"name":"User saved"})).unwrap();
         let snapshot = backend.catalogue.state().export().unwrap();
         let users: Vec<_> = backend.catalogue.state().user_presets().map(|(name, _)| name).collect();
         assert_eq!(users, vec!["User saved"]);
@@ -3453,11 +3476,11 @@ mod catalogue_consumer {
         let catalogue = InMemoryCatalogue::from_snapshot(&snapshot, &registry).unwrap();
         assert_eq!(catalogue.state().user_count(), 1);
         let mut reloaded = InMemoryPanelBackend::new(fixture_service(false).unwrap(), catalogue);
-        assert_eq!(reloaded.execute("layout.save", &serde_json::json!({"name":"User saved"})).unwrap_err().rule, Rule::DuplicateId);
-        reloaded.execute("layout.save", &serde_json::json!({"name":"User saved","overwrite":true})).unwrap();
+        assert_eq!(reloaded.execute("layout.save", &solidcraft_derive::json!({"name":"User saved"})).unwrap_err().rule, Rule::DuplicateId);
+        reloaded.execute("layout.save", &solidcraft_derive::json!({"name":"User saved","overwrite":true})).unwrap();
         assert_eq!(reloaded.catalogue.state().user_count(), 1);
         assert_eq!(
-            reloaded.execute("layout.save", &serde_json::json!({"name":"Fixture default","overwrite":true})).unwrap_err().rule,
+            reloaded.execute("layout.save", &solidcraft_derive::json!({"name":"Fixture default","overwrite":true})).unwrap_err().rule,
             Rule::Capability
         );
     }
@@ -3519,10 +3542,10 @@ mod catalogue_consumer {
         let absent = without_kind(&registry, "fixture.editor");
         let fallback = Layout::empty(WorkspaceId::new("fixture.workspace").unwrap());
         let mut raw: serde_json::Value = serde_json::from_slice(FIXTURE_LAYOUT_V1).unwrap();
-        raw["future_envelope"] = serde_json::json!({"intent":"keep exact legacy bytes"});
-        raw["retained_data"]["padding"] = serde_json::json!("");
+        raw["future_envelope"] = solidcraft_derive::json!({"intent":"keep exact legacy bytes"});
+        raw["retained_data"]["padding"] = solidcraft_derive::json!("");
         let overhead = serde_json::to_vec(&raw).unwrap().len();
-        raw["retained_data"]["padding"] = serde_json::json!("x".repeat(MAX_ENVELOPE_BYTES - overhead));
+        raw["retained_data"]["padding"] = solidcraft_derive::json!("x".repeat(MAX_ENVELOPE_BYTES - overhead));
         let legacy = serde_json::to_vec(&raw).unwrap();
         assert_eq!(legacy.len(), MAX_ENVELOPE_BYTES);
         bounded_json(&raw).unwrap(); // Original v1 validity, not a padded v2 record.
@@ -3652,11 +3675,12 @@ mod catalogue_consumer {
             Rule::CollectionLimit
         );
         let mut value = serde_json::to_value(&envelope).unwrap();
-        let mut deep = serde_json::json!(null);
+        let mut deep = solidcraft_derive::json!(null);
         for _ in 0..34 {
-            deep = serde_json::json!({"future":deep});
+            deep = solidcraft_derive::json!({"future":deep});
         }
-        for hostile in [deep, serde_json::json!(vec![serde_json::Value::Null; 8193]), serde_json::json!("x".repeat(MAX_ENVELOPE_BYTES))] {
+        for hostile in [deep, solidcraft_derive::json!(vec![serde_json::Value::Null; 8193]), solidcraft_derive::json!("x".repeat(MAX_ENVELOPE_BYTES))]
+        {
             value["retained_data"]["future"] = hostile;
             let hostile = serde_json::to_vec(&value).unwrap();
             assert!(CatalogueState::hydrate(&snapshot(&[], &[("Saved", &hostile, None)], &[], &[]), &registry).is_err());
@@ -3670,7 +3694,7 @@ mod catalogue_consumer {
         let envelope = LayoutEnvelope::new(fixture_service(false).unwrap().layout().clone());
         let raw = encode(&envelope, &registry).unwrap();
         let mut large = envelope.clone();
-        large.retained_data.insert(InstanceId::new("future").unwrap(), serde_json::json!({"opaque":"x".repeat(200_000)}));
+        large.retained_data.insert(InstanceId::new("future").unwrap(), solidcraft_derive::json!({"opaque":"x".repeat(200_000)}));
         let large = encode(&large, &registry).unwrap();
         let names: Vec<_> = (0..21).map(|i| format!("user-{i}")).collect();
         let users: Vec<_> = names.iter().map(|name| (name.as_str(), large.as_slice(), None)).collect();
@@ -3752,9 +3776,9 @@ fn a_new_whole_section_episode_uses_the_latest_saved_complete_section_order() {
 fn future_pair(active: &str) -> serde_json::Value {
     let mut raw = future_group();
     raw["layout"]["instances"].as_array_mut().unwrap().retain(|instance| instance["id"] != "c");
-    raw["layout"]["sections"][0]["tabs"] = serde_json::json!(["a", "b"]);
-    raw["layout"]["sections"][0]["active"] = serde_json::json!(active);
-    raw["layout"]["sections"][0]["future_metadata"] = serde_json::json!({"keep":"opaque section data"});
+    raw["layout"]["sections"][0]["tabs"] = solidcraft_derive::json!(["a", "b"]);
+    raw["layout"]["sections"][0]["active"] = solidcraft_derive::json!(active);
+    raw["layout"]["sections"][0]["future_metadata"] = solidcraft_derive::json!({"keep":"opaque section data"});
     raw
 }
 
@@ -3783,12 +3807,12 @@ fn a_new_quarantine_episode_refreshes_saved_tab_order_activation_and_outer_seman
             .unwrap();
         envelope = with_live_layout(&envelope, service.layout().clone(), &all).unwrap();
         let mut saved: serde_json::Value = serde_json::from_slice(&encode(&envelope, &all).unwrap()).unwrap();
-        saved["layout"]["sections"][0]["new_future_field"] = serde_json::json!("latest opaque intent");
+        saved["layout"]["sections"][0]["new_future_field"] = solidcraft_derive::json!("latest opaque intent");
         let loaded = decode(&serde_json::to_vec(&saved).unwrap(), &a, &fallback).unwrap();
         assert!(loaded.notice.is_none());
         envelope = loaded.envelope;
         let memory = &envelope.section_snapshots[&section("group")];
-        assert_eq!(memory.data["tabs"], serde_json::json!(["b", "a"]));
+        assert_eq!(memory.data["tabs"], solidcraft_derive::json!(["b", "a"]));
         assert_eq!(memory.data["active"], "b");
         assert_eq!(envelope.layout.sections.first().unwrap().active, id("a")); // Generated fallback, not a user edit.
         let loaded = decode(&encode(&envelope, &a).unwrap(), &a, &fallback).unwrap();
@@ -3816,8 +3840,8 @@ fn mixed_partial_episodes_keep_dormant_members_and_latest_visible_user_choices()
     let a_b = future_registry(&["a", "b"]);
     let all = future_registry(&["a", "b", "c"]);
     let mut raw = future_group();
-    raw["layout"]["sections"][0]["tabs"] = serde_json::json!(["a", "b", "c"]);
-    raw["layout"]["sections"][0]["future_metadata"] = serde_json::json!({"opaque":true});
+    raw["layout"]["sections"][0]["tabs"] = solidcraft_derive::json!(["a", "b", "c"]);
+    raw["layout"]["sections"][0]["future_metadata"] = solidcraft_derive::json!({"opaque":true});
     let mut envelope = decode(&serde_json::to_vec(&raw).unwrap(), &a_b, &fallback).unwrap().envelope;
     assert_eq!(envelope.layout.sections.first().unwrap().tabs, vec![id("a"), id("b")]);
     assert_eq!(envelope.layout.sections.first().unwrap().active, id("a"));
@@ -3829,7 +3853,7 @@ fn mixed_partial_episodes_keep_dormant_members_and_latest_visible_user_choices()
     assert!(loaded.notice.is_none());
     envelope = loaded.envelope;
     assert_eq!(envelope.quarantine.len(), 2);
-    assert_eq!(envelope.section_snapshots[&section("group")].data["tabs"], serde_json::json!(["b", "a", "c"]));
+    assert_eq!(envelope.section_snapshots[&section("group")].data["tabs"], solidcraft_derive::json!(["b", "a", "c"]));
     assert_eq!(envelope.section_snapshots[&section("group")].data["active"], "b");
     restore_quarantine(&mut envelope, &a_b).unwrap();
     assert_eq!(envelope.quarantine.len(), 1);
@@ -3856,7 +3880,7 @@ fn unchanged_partial_save_does_not_replace_pending_activation_with_a_fallback() 
     let a_b = future_registry(&["a", "b"]);
     let all = future_registry(&["a", "b", "c"]);
     let mut raw = future_group();
-    raw["layout"]["sections"][0]["tabs"] = serde_json::json!(["a", "b", "c"]);
+    raw["layout"]["sections"][0]["tabs"] = solidcraft_derive::json!(["a", "b", "c"]);
     let mut envelope = decode(&serde_json::to_vec(&raw).unwrap(), &a_b, &fallback).unwrap().envelope;
     for _ in 0..2 {
         let loaded = decode(&encode(&envelope, &a_b).unwrap(), &a_b, &fallback).unwrap();
@@ -4331,14 +4355,17 @@ fn command_drag_activation_is_atomic_and_background_join_keeps_destination_activ
     let mut backend = command_ready_backend();
     let before = backend.service.inspect();
     backend
-        .execute("panel.move", &serde_json::json!({"target":command_target("two"),"destination":{"type":"join_tab","section":"s-one","index":1}}))
+        .execute(
+            "panel.move",
+            &solidcraft_derive::json!({"target":command_target("two"),"destination":{"type":"join_tab","section":"s-one","index":1}}),
+        )
         .unwrap();
     assert_eq!(backend.service.layout().section(&section("s-one")).unwrap().active, id("one"));
     let revision = backend.service.inspect().revision;
     backend
         .execute(
             "panel.move",
-            &serde_json::json!({"target":command_target("two"),"activate":true,"destination":{"type":"join_tab","section":"s-one","index":0}}),
+            &solidcraft_derive::json!({"target":command_target("two"),"activate":true,"destination":{"type":"join_tab","section":"s-one","index":0}}),
         )
         .unwrap();
     assert_eq!(backend.service.inspect().revision, revision + 1);
@@ -4349,7 +4376,7 @@ fn command_drag_activation_is_atomic_and_background_join_keeps_destination_activ
         backend
             .execute(
                 "panel.move",
-                &serde_json::json!({"target":command_target("one"),"activate":true,"destination":{"type":"join_tab","section":"s-one","index":9}})
+                &solidcraft_derive::json!({"target":command_target("one"),"activate":true,"destination":{"type":"join_tab","section":"s-one","index":9}})
             )
             .is_err()
     );
@@ -4434,7 +4461,7 @@ fn header_action_intents_validate_registration_active_state_and_availability() {
     let mut backend = commands::InMemoryPanelBackend::new(service, catalogue);
     let before = backend.service.inspect();
     assert_eq!(
-        backend.execute("panel.action", &serde_json::json!({"target":command_target("action"),"action":"refresh"})).unwrap_err().rule,
+        backend.execute("panel.action", &solidcraft_derive::json!({"target":command_target("action"),"action":"refresh"})).unwrap_err().rule,
         Rule::Capability
     );
     assert_eq!(backend.service.inspect(), before, "missing controller cannot publish an action effect");
@@ -4464,25 +4491,25 @@ fn v1_migration_preserves_unknown_wire_fields_and_explicit_saved_proportions() {
     let registry = synthetic_registry().unwrap();
     let fallback = persistence_fallback();
     let mut raw: serde_json::Value = serde_json::from_slice(FIXTURE_LAYOUT_V1).unwrap();
-    raw["future_envelope"] = serde_json::json!({"version":37,"keep":[1,2,3]});
-    raw["layout"]["future_layout"] = serde_json::json!({"intent":"preserve"});
-    raw["layout"]["sections"][0]["future_section"] = serde_json::json!({"keep":true});
-    raw["layout"]["sections"][0]["weight"] = serde_json::json!(2.5);
-    raw["layout"]["instances"][0]["memory"]["future_memory"] = serde_json::json!({"draft":"saved"});
-    raw["layout"]["instances"][0]["memory"]["weight"] = serde_json::json!(2.5);
+    raw["future_envelope"] = solidcraft_derive::json!({"version":37,"keep":[1,2,3]});
+    raw["layout"]["future_layout"] = solidcraft_derive::json!({"intent":"preserve"});
+    raw["layout"]["sections"][0]["future_section"] = solidcraft_derive::json!({"keep":true});
+    raw["layout"]["sections"][0]["weight"] = solidcraft_derive::json!(2.5);
+    raw["layout"]["instances"][0]["memory"]["future_memory"] = solidcraft_derive::json!({"draft":"saved"});
+    raw["layout"]["instances"][0]["memory"]["weight"] = solidcraft_derive::json!(2.5);
     let mut unknown = raw["layout"]["instances"][0].clone();
-    unknown["id"] = serde_json::json!("unknown");
-    unknown["kind"] = serde_json::json!("extension.panel");
-    unknown["memory"]["section"] = serde_json::json!("unknown-section");
-    unknown["memory"]["section_index"] = serde_json::json!(1);
-    unknown["future_payload"] = serde_json::json!({"draft":"retained"});
+    unknown["id"] = solidcraft_derive::json!("unknown");
+    unknown["kind"] = solidcraft_derive::json!("extension.panel");
+    unknown["memory"]["section"] = solidcraft_derive::json!("unknown-section");
+    unknown["memory"]["section_index"] = solidcraft_derive::json!(1);
+    unknown["future_payload"] = solidcraft_derive::json!({"draft":"retained"});
     raw["layout"]["instances"].as_array_mut().unwrap().push(unknown);
     let mut unknown_section = raw["layout"]["sections"][0].clone();
-    unknown_section["id"] = serde_json::json!("unknown-section");
-    unknown_section["tabs"] = serde_json::json!(["unknown"]);
-    unknown_section["active"] = serde_json::json!("unknown");
+    unknown_section["id"] = solidcraft_derive::json!("unknown-section");
+    unknown_section["tabs"] = solidcraft_derive::json!(["unknown"]);
+    unknown_section["active"] = solidcraft_derive::json!("unknown");
     raw["layout"]["sections"].as_array_mut().unwrap().push(unknown_section);
-    raw["section_order"].as_array_mut().unwrap().push(serde_json::json!("unknown-section"));
+    raw["section_order"].as_array_mut().unwrap().push(solidcraft_derive::json!("unknown-section"));
     let loaded = decode(&serde_json::to_vec(&raw).unwrap(), &registry, &fallback).unwrap();
     assert!(loaded.notice.is_none());
     assert!(loaded.rejected.is_none());
@@ -4499,7 +4526,7 @@ fn v1_migration_preserves_unknown_wire_fields_and_explicit_saved_proportions() {
     unexplained.recovery_wire.as_mut().unwrap()["layout"]["instances"]
         .as_array_mut()
         .unwrap()
-        .push(serde_json::json!({"id":"unexplained","future_payload":true}));
+        .push(solidcraft_derive::json!({"id":"unexplained","future_payload":true}));
     assert_eq!(with_live_layout(&unexplained, service.layout().clone(), &registry).unwrap_err().rule, Rule::MissingTarget);
     let encoded: serde_json::Value = serde_json::from_slice(&encode(&edited, &registry).unwrap()).unwrap();
     assert_eq!(encoded["future_envelope"], raw["future_envelope"]);
@@ -4525,7 +4552,7 @@ fn v1_migration_preserves_unknown_wire_fields_and_explicit_saved_proportions() {
     assert!(restored.notice.is_none());
     assert_eq!(restored.envelope.retained_data[&id("unknown")]["instance"], pending);
     let mut future = encoded;
-    future["layout"]["columns"][0]["future_column"] = serde_json::json!({"keep":"column intent"});
+    future["layout"]["columns"][0]["future_column"] = solidcraft_derive::json!({"keep":"column intent"});
     let loaded = decode(&serde_json::to_vec(&future).unwrap(), &registry, &fallback).unwrap();
     assert!(loaded.notice.is_none());
     let replaced = with_live_layout(&loaded.envelope, Layout::empty(fallback.workspace.clone()), &registry).unwrap();
@@ -4539,13 +4566,13 @@ fn v1_migration_preserves_unknown_wire_fields_and_explicit_saved_proportions() {
 #[test]
 fn quarantined_and_closed_memories_reserve_section_and_column_allocation() {
     let mut raw = future_group();
-    raw["layout"]["sections"][0]["id"] = serde_json::json!("section-1");
-    raw["layout"]["sections"][0]["column"] = serde_json::json!("column-1");
-    raw["layout"]["columns"][0]["id"] = serde_json::json!("column-1");
-    raw["section_order"] = serde_json::json!(["section-1"]);
+    raw["layout"]["sections"][0]["id"] = solidcraft_derive::json!("section-1");
+    raw["layout"]["sections"][0]["column"] = solidcraft_derive::json!("column-1");
+    raw["layout"]["columns"][0]["id"] = solidcraft_derive::json!("column-1");
+    raw["section_order"] = solidcraft_derive::json!(["section-1"]);
     for instance in raw["layout"]["instances"].as_array_mut().unwrap() {
-        instance["memory"]["section"] = serde_json::json!("section-1");
-        instance["memory"]["column"] = serde_json::json!("column-1");
+        instance["memory"]["section"] = solidcraft_derive::json!("section-1");
+        instance["memory"]["column"] = solidcraft_derive::json!("column-1");
     }
     let none = future_registry(&[]);
     let fallback = persistence_fallback();
@@ -4564,7 +4591,7 @@ fn quarantined_and_closed_memories_reserve_section_and_column_allocation() {
 
 #[test]
 fn v1_live_native_closed_and_quarantined_snapshots_migrate_without_losing_weights() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let registry = synthetic_registry().unwrap();
     let fallback = persistence_fallback();
     let mut raw: serde_json::Value = serde_json::from_slice(FIXTURE_LAYOUT_V1).unwrap();
@@ -4626,7 +4653,7 @@ fn v1_live_native_closed_and_quarantined_snapshots_migrate_without_losing_weight
 
 #[test]
 fn v1_distinct_preferred_widths_remain_saved_in_the_original_vertical_stack() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut raw: serde_json::Value = serde_json::from_slice(FIXTURE_LAYOUT_V1).unwrap();
     for (index, width) in [(1, 320), (2, 280)] {
         let name = format!("log-{index}");
@@ -4953,18 +4980,18 @@ fn legacy_instance_wire(
     index: usize,
     requested_open: bool,
 ) -> serde_json::Value {
-    serde_json::json!({"id":instance,"kind":kind,"requested_open":requested_open,"memory":{
+    solidcraft_derive::json!({"id":instance,"kind":kind,"requested_open":requested_open,"memory":{
         "section":group,"location":location,"section_index":index,"tab_index":0,"size":preferred,"collapsed":false
     }})
 }
 
 fn legacy_section_wire(group: &str, instance: &str, location: serde_json::Value, preferred: Size) -> serde_json::Value {
-    serde_json::json!({"id":group,"location":location,"tabs":[instance],"active":instance,"size":preferred,"collapsed":false})
+    solidcraft_derive::json!({"id":group,"location":location,"tabs":[instance],"active":instance,"size":preferred,"collapsed":false})
 }
 
 #[test]
 fn complete_v1_order_splits_compatible_live_peers_around_a_disjoint_dormant_section() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut registry = synthetic_registry().unwrap();
     for (kind, min, preferred, max) in [("fixture.narrow", 160.0, 200.0, 240.0), ("extension.wide", 360.0, 400.0, 440.0)] {
         let mut spec = registry.get(&PanelKind::new("fixture.log").unwrap()).unwrap().clone();
@@ -5019,7 +5046,7 @@ fn complete_v1_order_splits_compatible_live_peers_around_a_disjoint_dormant_sect
 
 #[test]
 fn closed_quarantine_section_and_native_return_reservations_reject_unrelated_commands_then_restore() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     for native_memory in [false, true] {
         let registry = synthetic_registry().unwrap();
         let mut raw: serde_json::Value = serde_json::from_slice(FIXTURE_LAYOUT_V1).unwrap();
@@ -5072,7 +5099,7 @@ fn closed_quarantine_section_and_native_return_reservations_reject_unrelated_com
 
 #[test]
 fn missing_v1_native_return_weights_use_saved_extent_for_live_closed_and_redocked_groups() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let registry = synthetic_registry().unwrap();
     let dock = json!({"type":"dock","zone":"left"});
     let native_location = json!({"type":"window","host":"host","origin":{"x":20,"y":30},"return_to":{
@@ -5106,7 +5133,7 @@ fn missing_v1_native_return_weights_use_saved_extent_for_live_closed_and_redocke
 
 #[test]
 fn unchanged_snapshot_refresh_preserves_nested_opaque_locations_and_current_known_fields() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut service = fixture_service(false).unwrap();
     open(&mut service, "one", "first");
     let registry = service.registry().clone();
@@ -5449,7 +5476,7 @@ fn preferred_extent_defaults_omit_wire_fields_and_reject_hostile_values_in_live_
     assert_eq!(migrated.envelope.layout.sections[0].preferred_extent, None);
     assert_eq!(migrated.envelope.layout.instances[0].memory.preferred_extent, None);
     let mut snapshot = serde_json::to_value(&service.layout().sections[0]).unwrap();
-    snapshot["preferred_extent"] = serde_json::json!(0);
+    snapshot["preferred_extent"] = solidcraft_derive::json!(0);
     let mut envelope = LayoutEnvelope::new(service.layout().clone());
     envelope.section_snapshots.insert(section("first"), SectionSnapshot { data: snapshot, index: 0, projected: None });
     assert_eq!(encode(&envelope, service.registry()).unwrap_err().rule, Rule::Bounds);
@@ -5470,7 +5497,7 @@ fn paired_resize_and_reset_clear_explicit_overrides_without_snapshot_resurrectio
         let mut envelope = LayoutEnvelope::new(service.layout().clone());
         for (index, group) in service.layout().sections.iter().enumerate() {
             let mut data = serde_json::to_value(group).unwrap();
-            data["location"]["future_monitor"] = serde_json::json!({"keep":"monitor intent"});
+            data["location"]["future_monitor"] = solidcraft_derive::json!({"keep":"monitor intent"});
             envelope.section_snapshots.insert(group.id.clone(), SectionSnapshot { data, index, projected: Some(group.clone()) });
         }
         let mutation = match operation {
@@ -5513,7 +5540,7 @@ fn paired_resize_and_reset_clear_explicit_overrides_without_snapshot_resurrectio
 
 #[test]
 fn explicit_extent_survives_native_sizing_closed_quarantine_reopen_and_redock() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut service = fixture_service(true).unwrap();
     open(&mut service, "one", "first");
     open(&mut service, "two", "second");
@@ -5593,7 +5620,7 @@ fn explicit_extent_survives_native_sizing_closed_quarantine_reopen_and_redock() 
 #[test]
 fn nested_quarantined_native_column_reservation_rejects_theft_and_allows_owner_redock() {
     use commands::LayoutCatalogue;
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut service = fixture_service(false).unwrap();
     open(&mut service, "anchor", "anchor");
     let registry = service.registry().clone();
@@ -5854,7 +5881,7 @@ fn allocated_pair_bounds_scale_and_total_without_old_share_equality_and_defaults
             Rule::Bounds,
         );
     }
-    let mutation: Mutation = serde_json::from_value(serde_json::json!({"type":"resize_allocated_pair","first":"first","second":"second",
+    let mutation: Mutation = serde_json::from_value(solidcraft_derive::json!({"type":"resize_allocated_pair","first":"first","second":"second",
         "first_size":{"width":280,"height":120},"second_size":{"width":280,"height":680},"first_weight":0.4,"second_weight":0.4}))
     .unwrap();
     assert!(
@@ -6319,13 +6346,13 @@ fn standalone_header_commands_bypass_catalogue_and_no_space_projection_but_keep_
         "extension",
         "extension.panel",
         "extension-memory",
-        serde_json::json!({"type":"dock","zone":"right"}),
+        solidcraft_derive::json!({"type":"dock","zone":"right"}),
         size(280.0, 240.0),
         1,
         false,
     );
-    extension["memory"]["column"] = serde_json::json!("quarantine-column");
-    raw["quarantine"] = serde_json::json!([{"instance":"extension","kind":"extension.panel","section":null,"instance_data":extension}]);
+    extension["memory"]["column"] = solidcraft_derive::json!("quarantine-column");
+    raw["quarantine"] = solidcraft_derive::json!([{"instance":"extension","kind":"extension.panel","section":null,"instance_data":extension}]);
     let loaded = decode(&serde_json::to_vec(&raw).unwrap(), &registry, &persistence_fallback()).unwrap();
     assert!(loaded.notice.is_none());
     assert_eq!(loaded.envelope.layout, imported);
@@ -6342,14 +6369,14 @@ fn standalone_header_commands_bypass_catalogue_and_no_space_projection_but_keep_
         &mut commands::PanelCommandContext { sink: &mut sink, registry: &registry, catalogue: &mut catalogue, web: false },
     )
     .unwrap();
-    let params = serde_json::json!({"target":{"type":"instance","id":"one"},"action":"refresh"});
+    let params = solidcraft_derive::json!({"target":{"type":"instance","id":"one"},"action":"refresh"});
     commands::execute(
         "panel.action",
         &params,
         &mut commands::PanelCommandContext { sink: &mut sink, registry: &registry, catalogue: &mut catalogue, web: false },
     )
     .unwrap();
-    let batch = [serde_json::json!({"command":"panel.action","params":params})];
+    let batch = [solidcraft_derive::json!({"command":"panel.action","params":params})];
     let result = commands::execute_batch(
         &batch,
         &mut commands::PanelCommandContext { sink: &mut sink, registry: &registry, catalogue: &mut catalogue, web: false },
@@ -6377,8 +6404,8 @@ fn standalone_header_commands_bypass_catalogue_and_no_space_projection_but_keep_
     assert_eq!(
         commands::preflight_batch(
             &[
-                serde_json::json!({"command":"panel.action","params":{"target":{"type":"instance","id":"one"},"action":"refresh"}}),
-                serde_json::json!({"command":"layout.get"}),
+                solidcraft_derive::json!({"command":"panel.action","params":{"target":{"type":"instance","id":"one"},"action":"refresh"}}),
+                solidcraft_derive::json!({"command":"layout.get"}),
             ],
             &before.layout.workspace
         )
@@ -6437,7 +6464,7 @@ fn current_envelope_snapshot_without_remembered_state_returns_live_data_without_
 
 #[test]
 fn persistence_rejects_new_latent_section_and_column_claims_before_native_close_and_preserves_owner_recovery() {
-    use serde_json::json;
+    use solidcraft_derive::json;
     for column_only in [false, true] {
         let registry = synthetic_registry().unwrap();
         let mut raw = serde_json::to_value(LayoutEnvelope::new(Layout::empty(WorkspaceId::new("fixture.workspace").unwrap()))).unwrap();
@@ -6832,7 +6859,13 @@ fn extent_priority_defaults_omit_zero_and_reject_untyped_or_orphaned_ranks() {
         join: None,
     };
     assert!(serde_json::to_value(&native).unwrap().get("extent_priority").is_none());
-    for rank in [serde_json::json!(-1), serde_json::json!(65536), serde_json::json!(1.5), serde_json::json!("future"), serde_json::Value::Null] {
+    for rank in [
+        solidcraft_derive::json!(-1),
+        solidcraft_derive::json!(65536),
+        solidcraft_derive::json!(1.5),
+        solidcraft_derive::json!("future"),
+        serde_json::Value::Null,
+    ] {
         let mut group = wire["sections"][0].clone();
         group["extent_priority"] = rank.clone();
         assert!(serde_json::from_value::<Section>(group).is_err());
@@ -6871,15 +6904,15 @@ fn extent_priority_defaults_omit_zero_and_reject_untyped_or_orphaned_ranks() {
         Rule::Bounds,
     );
     let mut raw = serde_json::to_value(LayoutEnvelope::new(service.layout().clone())).unwrap();
-    raw["layout"]["sections"][0]["extent_priority"] = serde_json::json!(0);
-    raw["layout"]["instances"][0]["memory"]["extent_priority"] = serde_json::json!(0);
+    raw["layout"]["sections"][0]["extent_priority"] = solidcraft_derive::json!(0);
+    raw["layout"]["instances"][0]["memory"]["extent_priority"] = solidcraft_derive::json!(0);
     let loaded = decode(&serde_json::to_vec(&raw).unwrap(), service.registry(), &persistence_fallback()).unwrap();
     assert!(loaded.notice.is_none());
     let encoded: serde_json::Value = serde_json::from_slice(&encode(&loaded.envelope, service.registry()).unwrap()).unwrap();
     assert!(encoded["layout"]["sections"][0].get("extent_priority").is_none());
     assert!(encoded["layout"]["instances"][0]["memory"].get("extent_priority").is_none());
     let mut data = serde_json::to_value(&service.layout().sections[0]).unwrap();
-    data["extent_priority"] = serde_json::json!(1);
+    data["extent_priority"] = solidcraft_derive::json!(1);
     let mut invalid = LayoutEnvelope::new(service.layout().clone());
     invalid.section_snapshots.insert(section("first"), SectionSnapshot { data, index: 0, projected: None });
     assert_eq!(encode(&invalid, service.registry()).unwrap_err().rule, Rule::Bounds);
@@ -7160,7 +7193,7 @@ fn ranked_pair_intent_roundtrips_and_false_clears_rank_without_snapshot_resurrec
     let mut envelope = LayoutEnvelope::new(service.layout().clone());
     for (index, group) in service.layout().sections.iter().enumerate() {
         let mut data = serde_json::to_value(group).unwrap();
-        data["future"] = serde_json::json!({"extent_priority":"opaque payload"});
+        data["future"] = solidcraft_derive::json!({"extent_priority":"opaque payload"});
         envelope.section_snapshots.insert(group.id.clone(), SectionSnapshot { data, index, projected: Some(group.clone()) });
     }
     let loaded = decode(&encode(&envelope, service.registry()).unwrap(), service.registry(), &persistence_fallback()).unwrap();
@@ -7250,7 +7283,7 @@ fn bottom_height_updates_the_common_row_and_preserves_width_intent_rank_and_weig
     reject(&mut service, vec![Mutation::SetBottomHeight { section: section("side"), height: 180.0 }], Rule::Placement);
     reject(&mut service, vec![Mutation::SetBottomHeight { section: section("missing"), height: 180.0 }], Rule::MissingTarget);
     assert_eq!(
-        commands::parse_command("panel.set_bottom_height", &serde_json::json!({"section":"first","height":180})).unwrap_err().rule,
+        commands::parse_command("panel.set_bottom_height", &solidcraft_derive::json!({"section":"first","height":180})).unwrap_err().rule,
         Rule::MissingTarget
     );
 }
@@ -7297,7 +7330,7 @@ fn bottom_height_refuses_disjoint_registered_card_intervals_atomically() {
 #[test]
 fn raw_quarantine_priority_and_nested_opaque_fields_survive_known_compaction_then_native_reappearance() {
     use commands::LayoutCatalogue;
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut service = fixture_service(true).unwrap();
     open(&mut service, "one", "first");
     open(&mut service, "two", "second");
@@ -7417,7 +7450,7 @@ fn raw_quarantine_priority_and_nested_opaque_fields_survive_known_compaction_the
 }
 
 fn priority_recovery_envelope(first_rank: u16, snapshot: bool) -> (PanelRegistry, LayoutEnvelope) {
-    use serde_json::json;
+    use solidcraft_derive::json;
     let mut service = fixture_service(false).unwrap();
     open(&mut service, "a", "a");
     open(&mut service, "b", "b");
@@ -7549,12 +7582,12 @@ fn catalogue_only_recovery_priorities_reach_headless_single_and_atomic_batch_pre
         let mut catalogue = commands::InMemoryCatalogue::default();
         catalogue.remember(&envelope, None, &registry).unwrap();
         let mut backend = commands::InMemoryPanelBackend::new(service, catalogue);
-        let params = serde_json::json!({"target":{"type":"section","id":"a"},"size":{"width":280,"height":350}});
+        let params = solidcraft_derive::json!({"target":{"type":"section","id":"a"},"size":{"width":280,"height":350}});
         if batch {
             backend
                 .batch(&[
-                    serde_json::json!({"command":"panel.resize","params":params}),
-                    serde_json::json!({"command":"panel.resize","params":{"target":{"type":"section","id":"a"},"size":{"width":280,"height":360}}}),
+                    solidcraft_derive::json!({"command":"panel.resize","params":params}),
+                    solidcraft_derive::json!({"command":"panel.resize","params":{"target":{"type":"section","id":"a"},"size":{"width":280,"height":360}}}),
                 ])
                 .unwrap();
         } else {
@@ -7630,7 +7663,7 @@ fn incomplete_priority_proposals_and_hostile_shadow_metadata_cannot_publish_wron
 #[test]
 fn preset_apply_and_reset_retain_opaque_effective_priorities_order_and_rejected_bytes() {
     use commands::LayoutCatalogue;
-    use serde_json::json;
+    use solidcraft_derive::json;
     for initial in [u16::MAX, 10] {
         for snapshot in [false, true] {
             for operation in ["layout.apply", "layout.reset"] {
@@ -7716,10 +7749,10 @@ fn preset_merge_refuses_conflicting_effective_tiers_for_identical_raw_recovery_s
             catalogue.remember(&current, None, &registry).unwrap();
             let service = LayoutService::new(registry.clone(), current.layout.clone(), HostCapabilities::default()).unwrap();
             let mut backend = commands::InMemoryPanelBackend::new(service, catalogue);
-            backend.execute("layout.apply", &serde_json::json!({"name":"Same recovery"})).unwrap();
+            backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Same recovery"})).unwrap();
             let before = backend.service.inspect();
             let catalogue = backend.catalogue.state().export().unwrap();
-            let failure = backend.execute("layout.apply", &serde_json::json!({"name":"Conflicting recovery"})).unwrap_err();
+            let failure = backend.execute("layout.apply", &solidcraft_derive::json!({"name":"Conflicting recovery"})).unwrap_err();
             assert_eq!(failure.rule, Rule::DuplicateId);
             assert_eq!(failure.detail, "retained effective priority collision");
             assert_eq!(backend.service.inspect(), before);

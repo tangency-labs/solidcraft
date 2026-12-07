@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.pencil_navigation_tip": "Use fingers to move the view. Double-tap a flat face with a finger to start a sketch. A single touch while the pen is down is ignored as a palm; two fingers still pan and zoom. Buttons and panels take finger taps as usual. Pen selection works with this setting on or off.",
+    "ui.pen_navigation_offer": "Using a pen? Turn on Pencil mode for finger navigation and palm rejection."
+  },
+  "ar": {
+    "prefs.pencil_navigation_tip": "استخدم الأصابع لتحريك المنظور. انقر مرتين بإصبع على وجه مسطح لبدء رسم تخطيطي. تُتجاهل لمسة واحدة أثناء ملامسة القلم بوصفها راحة يد؛ ويظل إصبعان يحرّكان المنظور ويكبّرانه. تقبل الأزرار واللوحات نقرات الأصابع كالمعتاد. يعمل التحديد بالقلم سواء كان هذا الإعداد مفعّلاً أم لا.",
+    "ui.pen_navigation_offer": "هل تستخدم قلمًا؟ فعّل وضع القلم للتنقل بالأصابع وتجاهل لمس راحة اليد."
+  },
+  "de": {
+    "prefs.pencil_navigation_tip": "Bewege die Ansicht mit den Fingern. Tippe mit einem Finger doppelt auf eine ebene Fläche, um eine Skizze zu beginnen. Eine einzelne Berührung bei aufgesetztem Stift wird als Handballen ignoriert; zwei Finger verschieben und zoomen weiterhin. Schaltflächen und Bereiche reagieren wie gewohnt auf Fingertipps. Die Stiftauswahl funktioniert unabhängig von dieser Einstellung.",
+    "ui.pen_navigation_offer": "Sie verwenden einen Stift? Aktivieren Sie den Stiftmodus für Fingernavigation und Handballenerkennung."
+  },
+  "he": {
+    "prefs.pencil_navigation_tip": "אפשר להזיז את התצוגה באצבעות. הקשה כפולה באצבע על פאה שטוחה מתחילה סקיצה. נגיעה יחידה כשהעט נוגע במסך נחשבת לכף יד ומתעלמים ממנה; שתי אצבעות עדיין מזיזות ומשנות את קנה המידה. כפתורים ולוחות מגיבים להקשות אצבע כרגיל. בחירה בעט פועלת כשהגדרה זו מופעלת או כבויה.",
+    "ui.pen_navigation_offer": "משתמשים בעט? הפעילו מצב עט לניווט באצבעות ולדחיית נגיעות כף יד."
+  },
+  "ja": {
+    "prefs.pencil_navigation_tip": "指でビューを動かします。平面を指でダブルタップするとスケッチを開始します。ペンが接触中の単独のタッチは手のひらとして無視されますが、2本指でのパンとズームは使えます。ボタンやパネルは通常どおり指のタップに反応します。ペンでの選択はこの設定のオン・オフに関係なく使えます。",
+    "ui.pen_navigation_offer": "ペンをお使いですか？指でのビュー操作と手のひらの誤操作防止にはペンモードをオンにしてください。"
+  },
+  "ko": {
+    "prefs.pencil_navigation_tip": "손가락으로 뷰를 움직입니다. 평평한 면을 손가락으로 두 번 탭하면 스케치가 시작됩니다. 펜이 닿아 있는 동안 한 번의 터치는 손바닥으로 간주하여 무시하며, 두 손가락으로는 계속 이동하고 확대·축소할 수 있습니다. 버튼과 패널은 평소처럼 손가락 탭에 반응합니다. 펜 선택은 이 설정과 관계없이 작동합니다.",
+    "ui.pen_navigation_offer": "펜을 사용하시나요? 손가락으로 뷰를 움직이고 손바닥 터치를 무시하려면 펜 모드를 켜세요."
+  },
+  "vi": {
+    "prefs.pencil_navigation_tip": "Dùng ngón tay để di chuyển góc nhìn. Chạm hai lần bằng ngón tay lên mặt phẳng để bắt đầu bản phác thảo. Một điểm chạm khi bút đang chạm màn hình được coi là lòng bàn tay và bị bỏ qua; hai ngón tay vẫn kéo và thu phóng. Nút và bảng vẫn nhận thao tác chạm như thường. Việc chọn bằng bút hoạt động dù bật hay tắt thiết lập này.",
+    "ui.pen_navigation_offer": "Bạn đang dùng bút? Bật chế độ bút để điều hướng bằng ngón tay và bỏ qua thao tác chạm bằng lòng bàn tay."
+  },
+  "zh": {
+    "prefs.pencil_navigation_tip": "用手指移动视图。用手指双击平面可开始草图。笔接触屏幕时的单点触摸会被视为手掌而忽略；双指仍可平移和缩放。按钮和面板照常接受手指点击。无论此设置开启还是关闭，都可用笔选择。",
+    "ui.pen_navigation_offer": "在用笔吗？开启触控笔模式可用手指移动视图并忽略手掌触摸。"
+  }
+}

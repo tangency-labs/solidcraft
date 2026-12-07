@@ -1,0 +1,23 @@
+{
+  "en": {
+    "plugin_error.fuel_fixed_budget": "This plugin's listener or workspace-hook entry used all {allowed} fuel. These entries have a fixed budget that no setting can raise. Ask the plugin author to make the entry do less work."
+  },
+  "es": {
+    "plugin_error.fuel_fixed_budget": "La entrada de escucha o de gancho de espacio de trabajo de este complemento ha usado todo el combustible ({allowed}). Estas entradas tienen un presupuesto fijo que ningún ajuste puede aumentar. Pida al autor del complemento que reduzca el trabajo de la entrada."
+  },
+  "ar": {
+    "plugin_error.fuel_fixed_budget": "استهلك مدخل المستمع أو خطاف مساحة العمل في هذه الإضافة كل الوقود البالغ {allowed}. لهذه المداخل ميزانية ثابتة لا يستطيع أي إعداد رفعها. اطلب من مؤلف الإضافة أن يقلل العمل الذي يؤديه المدخل."
+  },
+  "he": {
+    "plugin_error.fuel_fixed_budget": "הכניסה של מאזין או של וו סביבת עבודה בתוסף הזה השתמשה בכל {allowed} יחידות הדלק. לכניסות כאלה יש תקציב קבוע שאף הגדרה לא יכולה להגדיל. בקשו מכותב התוסף שהכניסה תבצע פחות עבודה."
+  },
+  "ja": {
+    "plugin_error.fuel_fixed_budget": "このプラグインのリスナーまたはワークスペースフックのエントリが、燃料 {allowed} をすべて使い切りました。これらのエントリの予算は固定で、どの設定でも増やせません。エントリの処理を減らすよう、プラグインの作者に依頼してください。"
+  },
+  "vi": {
+    "plugin_error.fuel_fixed_budget": "Mục lắng nghe hoặc móc không gian làm việc của plugin này đã dùng hết {allowed} nhiên liệu. Các mục này có ngân sách cố định mà không cài đặt nào có thể tăng. Hãy nhờ tác giả plugin giảm bớt công việc của mục này."
+  },
+  "zh": {
+    "plugin_error.fuel_fixed_budget": "此插件的监听器或工作区钩子入口已用完全部 {allowed} 燃料。这些入口的预算是固定的，任何设置都无法提高。请让插件作者减少该入口的工作量。"
+  }
+}

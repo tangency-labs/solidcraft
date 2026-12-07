@@ -1,0 +1,42 @@
+{
+  "en": {
+    "nav.arcball_orbit.label": "Rounded Arcball (FreeCAD)",
+    "nav.arcball_orbit.help": "Use FreeCAD's rounded arcball for orbit drags: moving the pointer near a screen corner rolls the model.",
+    "ui.arcball_sensitivity": "Arcball sensitivity"
+  },
+  "ar": {
+    "nav.arcball_orbit.label": "الكرة المقوسة المستديرة (FreeCAD)",
+    "nav.arcball_orbit.help": "استخدام الكرة المقوسة المستديرة في FreeCAD لسحب الدوران: نقل المؤشر قرب زاوية الشاشة يُدحرج النموذج.",
+    "ui.arcball_sensitivity": "حساسية الكرة المقوسة"
+  },
+  "de": {
+    "nav.arcball_orbit.label": "Abgerundeter Arcball (FreeCAD)",
+    "nav.arcball_orbit.help": "FreeCADs abgerundeten Arcball für Dreh-Ziehen verwenden: Wird der Zeiger in eine Bildschirmecke bewegt, rollt das Modell.",
+    "ui.arcball_sensitivity": "Arcball-Empfindlichkeit"
+  },
+  "he": {
+    "nav.arcball_orbit.label": "כדור קשת מעוגל (FreeCAD)",
+    "nav.arcball_orbit.help": "שימוש בכדור הקשת המעוגל של FreeCAD לגרירת סיבוב: הזזת הסמן ליד פינה של המסך מגלגלת את המודל.",
+    "ui.arcball_sensitivity": "רגישות כדור הקשת"
+  },
+  "ja": {
+    "nav.arcball_orbit.label": "角丸アークボール (FreeCAD)",
+    "nav.arcball_orbit.help": "回転ドラッグに FreeCAD の角丸アークボールを使用します。ポインターを画面の隅付近に動かすとモデルが回転します。",
+    "ui.arcball_sensitivity": "アークボールの感度"
+  },
+  "ko": {
+    "nav.arcball_orbit.label": "둥근 아크볼 (FreeCAD)",
+    "nav.arcball_orbit.help": "회전 끌기에 FreeCAD의 둥근 아크볼을 사용합니다. 포인터를 화면 모서리 근처로 움직이면 모델이 굴러갑니다.",
+    "ui.arcball_sensitivity": "아크볼 감도"
+  },
+  "vi": {
+    "nav.arcball_orbit.label": "Cầu vòm bo tròn (FreeCAD)",
+    "nav.arcball_orbit.help": "Dùng cầu vòm bo tròn của FreeCAD khi kéo xoay: di chuyển con trỏ gần góc màn hình sẽ lăn mô hình.",
+    "ui.arcball_sensitivity": "Độ nhạy cầu vòm"
+  },
+  "zh": {
+    "nav.arcball_orbit.label": "圆角弧球（FreeCAD）",
+    "nav.arcball_orbit.help": "环绕拖拽使用 FreeCAD 风格的圆角弧球：指针靠近屏幕角落时会滚转模型。",
+    "ui.arcball_sensitivity": "弧球灵敏度"
+  }
+}

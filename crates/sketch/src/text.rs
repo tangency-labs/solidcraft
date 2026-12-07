@@ -5,19 +5,19 @@
 //!
 //! The default font is embedded (Liberation Sans, SIL OFL 1.1; see `crates/sketch/assets/fonts/liberation-sans/OFL.txt` and
 //! ATTRIBUTION.md); [`crate::fonts`] finds others by file path or installed family name. [`TextMetrics`] measures
-//! text by the rule that draws it. A line with right-to-left characters (Arabic, Hebrew…) is ordered by the
-//! Unicode bidirectional algorithm and shaped with the font's own rules, so letters join and marks sit where the font
-//! puts them; every other line is set glyph by glyph, as it always was. Text on paper is laid out by the same rule
-//! (`paper_text`).
+//! text by the rule that draws it. A line with right-to-left characters (Arabic, Hebrew…) or complex
+//! scripts (Devanagari, Bengali, Tamil, Thai…) is ordered by the Unicode bidirectional algorithm and shaped with
+//! the font's own rules, so letters join, conjuncts form, and marks sit where the font puts them; every other line
+//! is set glyph by glyph, as it always was. Text on paper is laid out by the same rule (`paper_text`).
 
 use std::ops::Range;
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 
-use crate::fonts::{FontData, font_data_saved, font_data_styled};
+use crate::fonts::{FontData, SavedFontNote, font_data_saved, font_data_styled};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 
@@ -396,10 +396,15 @@ impl<'a> TextMetrics<'a> {
         })
     }
 
-    /// One line laid out. A line with right-to-left characters is shaped (see [`Self::shaped`]); any other is laid
-    /// out by [`Self::glyphs`], as one left-to-right run.
+    /// One line laid out. A line with right-to-left characters or complex scripts (Indic, Southeast Asian…) is
+    /// shaped (see [`Self::shaped`]); any other is laid out by [`Self::glyphs`], as one left-to-right run.
     pub(crate) fn laid_out(&self, line: &str, k: f64) -> LaidLine {
-        if let Some(shaped) = self.shaped(line, k) {
+        self.laid_out_with_language(line, k, None)
+    }
+
+    /// [`Self::laid_out`] with an optional BCP-47 `language` tag for OpenType localized forms (`locl`).
+    pub(crate) fn laid_out_with_language(&self, line: &str, k: f64, language: Option<&str>) -> LaidLine {
+        if let Some(shaped) = self.shaped(line, k, language) {
             return shaped;
         }
         let glyphs: Vec<Glyph> = self.glyphs(line, k).collect();
@@ -423,19 +428,19 @@ impl<'a> TextMetrics<'a> {
         ob.loops
     }
 
-    /// A line with right-to-left characters, set the way the script needs it: the Unicode bidirectional algorithm puts
-    /// its runs in display order, each run is shaped by the font's own rules in its own direction (joined letters,
-    /// ligatures, marks attached to their letters), and the glyphs come out left to right. None for a line without
-    /// right-to-left characters, or when the font cannot be shaped. Kerning stays off, as in the other lines, and the
-    /// letter spacing goes after each glyph that has an advance, not after a mark. A character the font lacks is its
-    /// missing-glyph box here. Brackets are not mirrored.
-    fn shaped(&self, line: &str, k: f64) -> Option<LaidLine> {
-        // Nothing below U+0590 is written right to left.
+    /// A line with right-to-left characters or complex scripts, set the way the script needs it: the Unicode
+    /// bidirectional algorithm puts its runs in display order, each run is shaped by the font's own rules in its own
+    /// direction (joined letters, conjuncts, ligatures, marks attached to their letters), and the glyphs come out left
+    /// to right. None for a line without right-to-left or complex-script characters, or when the font cannot be
+    /// shaped. Kerning stays off, as in the other lines, and the letter spacing goes after each glyph that has an
+    /// advance, not after a mark. A character the font lacks is its missing-glyph box here. Brackets are not mirrored.
+    fn shaped(&self, line: &str, k: f64, language: Option<&str>) -> Option<LaidLine> {
+        // Nothing below U+0590 is written right to left or uses complex shaping.
         if line.chars().all(|c| u32::from(c) < 0x0590) {
             return None;
         }
         let info = unicode_bidi::BidiInfo::new(line, None);
-        if !info.has_rtl() {
+        if !info.has_rtl() && !line.chars().any(is_complex_script) {
             return None;
         }
         let mut laying = Laying::default();
@@ -445,7 +450,18 @@ impl<'a> TextMetrics<'a> {
             runs.into_iter().map(move |run| (levels.get(run.start).is_some_and(|l| l.is_rtl()), run))
         });
         for (rtl, run) in runs {
-            self.shape_run(line, run, rtl, None, k, 0, &mut laying)?;
+            if rtl {
+                self.shape_run(line, run, true, language, k, 0, &mut laying)?;
+            } else {
+                for piece in split_script_runs(line.get(run.clone())?, run.start) {
+                    let piece_complex = line.get(piece.clone()).is_some_and(|s| s.chars().any(is_complex_script));
+                    if piece_complex || info.has_rtl() {
+                        self.shape_run(line, piece, false, language, k, 0, &mut laying)?;
+                    } else {
+                        self.plain_run(line, piece, k, 0, &mut laying)?;
+                    }
+                }
+            }
         }
         Some(laying.line())
     }
@@ -552,7 +568,7 @@ pub fn saved_text_geometry(
     angle: f64,
     style: &TextStyle,
     path: Option<&[Vec2]>,
-) -> Result<(Vec<LinkGeom>, Option<String>)> {
+) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
     check_text(text, at, height, angle, style)?;
     let ((data, slant), note) = font_data_saved(font, style.bold, style.italic)?;
     Ok((lay_text(&data, slant, text, at, height, angle, style, path)?, note))
@@ -747,7 +763,7 @@ impl Sketch {
 
     /// [`Sketch::text_source_geometry`] for a text saved in the design: set in what this computer
     /// has when it lacks the text's font, with a note saying so ([`saved_text_geometry`], #19230).
-    pub fn saved_text_source_geometry(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<String>)> {
+    pub fn saved_text_source_geometry(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
         let LinkSource::Text { text, at, height, angle, font, style, .. } = src else {
             return Err(SketchError::Invalid("not a text".into()));
         };
@@ -770,6 +786,127 @@ impl Sketch {
             }
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptGroup {
+    Devanagari,
+    Bengali,
+    Gurmukhi,
+    Gujarati,
+    Oriya,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+    Sinhala,
+    Thai,
+    Lao,
+    Tibetan,
+    Myanmar,
+    Khmer,
+    TaiViet,
+    Limbu,
+    TaiLe,
+    NewTaiLue,
+    Buginese,
+    TaiTham,
+    Balinese,
+    Sundanese,
+    Batak,
+    Lepcha,
+    OlChiki,
+    Saurashtra,
+    Javanese,
+    Cham,
+    MeeteiMayek,
+    Grantha,
+    Modi,
+    Other,
+}
+
+fn complex_script_group(ch: char) -> Option<ScriptGroup> {
+    Some(match u32::from(ch) {
+        0x0900..=0x097F | 0xA8E0..=0xA8FF | 0x11B00..=0x11B5F => ScriptGroup::Devanagari,
+        0x0980..=0x09FF => ScriptGroup::Bengali,
+        0x0A00..=0x0A7F => ScriptGroup::Gurmukhi,
+        0x0A80..=0x0AFF => ScriptGroup::Gujarati,
+        0x0B00..=0x0B7F => ScriptGroup::Oriya,
+        0x0B80..=0x0BFF | 0x11FC0..=0x11FFF => ScriptGroup::Tamil,
+        0x0C00..=0x0C7F => ScriptGroup::Telugu,
+        0x0C80..=0x0CFF => ScriptGroup::Kannada,
+        0x0D00..=0x0D7F => ScriptGroup::Malayalam,
+        0x0D80..=0x0DFF | 0x111E0..=0x111FF => ScriptGroup::Sinhala,
+        0x0E00..=0x0E7F => ScriptGroup::Thai,
+        0x0E80..=0x0EFF => ScriptGroup::Lao,
+        0x0F00..=0x0FFF => ScriptGroup::Tibetan,
+        0x1000..=0x109F | 0xA9E0..=0xA9FF | 0xAA60..=0xAA7F => ScriptGroup::Myanmar,
+        0x1780..=0x17FF | 0x19E0..=0x19FF => ScriptGroup::Khmer,
+        0x1900..=0x194F => ScriptGroup::Limbu,
+        0x1950..=0x197F => ScriptGroup::TaiLe,
+        0x1980..=0x19DF => ScriptGroup::NewTaiLue,
+        0x1A00..=0x1A1F => ScriptGroup::Buginese,
+        0x1A20..=0x1AAF => ScriptGroup::TaiTham,
+        0x1B00..=0x1B7F => ScriptGroup::Balinese,
+        0x1B80..=0x1BBF => ScriptGroup::Sundanese,
+        0x1BC0..=0x1BFF => ScriptGroup::Batak,
+        0x1C00..=0x1C4F => ScriptGroup::Lepcha,
+        0x1C50..=0x1C7F => ScriptGroup::OlChiki,
+        0xA880..=0xA8DF => ScriptGroup::Saurashtra,
+        0xA980..=0xA9DF => ScriptGroup::Javanese,
+        0xAA00..=0xAA5F => ScriptGroup::Cham,
+        0xAA80..=0xAADF => ScriptGroup::TaiViet,
+        0xAAE0..=0xAAFF | 0xABC0..=0xABFF => ScriptGroup::MeeteiMayek,
+        0x11300..=0x1137F => ScriptGroup::Grantha,
+        0x11600..=0x1165F => ScriptGroup::Modi,
+        _ => return None,
+    })
+}
+
+/// Whether `ch` belongs to an Indic or other complex LTR script that requires OpenType shaping
+/// (conjuncts, virama, pre-base/reordered matras, mark attachment) rather than codepoint-by-codepoint placement.
+pub(crate) fn is_complex_script(ch: char) -> bool {
+    complex_script_group(ch).is_some() || matches!(u32::from(ch), 0x1CD0..=0x1CFF)
+}
+
+fn char_script_group(ch: char) -> Option<ScriptGroup> {
+    if matches!(u32::from(ch), 0x0951..=0x0954 | 0x1CD0..=0x1CFF | 0x200C..=0x200D) {
+        return None;
+    }
+    if let Some(group) = complex_script_group(ch) {
+        return Some(group);
+    }
+    if ch.is_ascii_whitespace() || ch.is_ascii_digit() || ch.is_ascii_punctuation() {
+        return None;
+    }
+    ch.is_alphabetic().then_some(ScriptGroup::Other)
+}
+
+/// Splits `text` (located at byte offset `base`) into contiguous script-homogeneous byte ranges so
+/// `harfrust::UnicodeBuffer::guess_segment_properties` assigns each complex-script piece its own script.
+pub(crate) fn split_script_runs(text: &str, base: usize) -> Vec<Range<usize>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    let mut current: Option<ScriptGroup> = None;
+    for (at, ch) in text.char_indices() {
+        let Some(group) = char_script_group(ch) else {
+            continue;
+        };
+        match current {
+            None => current = Some(group),
+            Some(prev) if prev == group => {}
+            Some(_) => {
+                runs.push(base + start..base + at);
+                start = at;
+                current = Some(group);
+            }
+        }
+    }
+    runs.push(base + start..base + text.len());
+    runs
 }
 
 /// The font's capital height in font units: from its OS/2 table, else the top of its `H`, else
@@ -866,5 +1003,25 @@ mod tests {
         ob.close();
         ob.finish();
         assert_eq!(ob.loops[0].len(), 3);
+    }
+
+    #[test]
+    fn complex_scripts_route_through_shaping_while_latin_stays_unshaped() {
+        for ch in ['A', 'z', 'é', '1', ' '] {
+            assert!(!is_complex_script(ch), "{ch:?}");
+        }
+        for ch in ['न', '्', 'ि', 'क', 'ਕ', 'ક', 'କ', 'க', 'క', 'ಕ', 'ക', 'ක', 'ก', 'ກ', 'ཀ', 'က', 'ក'] {
+            assert!(is_complex_script(ch), "{ch:?}");
+        }
+        let font = crate::fonts::font_data(None).unwrap();
+        let m = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+        let k = m.scale(10.0).unwrap();
+        assert!(m.shaped("office AVAV", k, None).is_none(), "Latin must stay unshaped");
+        assert!(m.shaped("नमस्ते दुनिया", k, None).is_some(), "Devanagari must route through harfrust shaping");
+        assert!(m.shaped("\u{AA80}\u{AAB2}", k, None).is_some(), "Tai Viet must route through harfrust shaping");
+        assert_eq!(split_script_runs("\u{0915}\u{1CD0}", 0), vec![0.."\u{0915}\u{1CD0}".len()]);
+        assert_eq!(split_script_runs("\u{0995}\u{0951}", 0), vec![0.."\u{0995}\u{0951}".len()]);
+        assert_eq!(split_script_runs("\u{1B13}\u{A98F}", 0), vec![0..3, 3..6]);
+        assert_eq!(split_script_runs("abc क्षि", 0), vec![0..4, 4.."abc क्षि".len()]);
     }
 }

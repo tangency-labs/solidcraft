@@ -19,19 +19,41 @@ Questions, ideas or want to say what you're working on? Join the [Discord](https
 
 ## Kernel work goes in solidcore/
 
-Kernel and geometry work is welcome: booleans, fillets, chamfers, shell, offsets, sweeps and lofts,
-threads and holes, STEP/IGES import and export, tessellation. It goes in `solidcore/`, the vendored
-solidcore kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
+Kernel work is welcome: booleans, fillets, chamfers, shell, offsets, sweeps and lofts, curves and
+surfaces, STEP/IGES import and export, tessellation. It goes in `solidcore/`, the vendored solidcore
+kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
 `.agents/skills/solidcraft-layers/SKILL.md`. SolidCraft's own `crates/kernel`, `crates/smlib` and
 `crates/geom` only shrink toward the seam (ops, tess, record); please don't grow them.
 
-Since 0.40 the kernel operations still in SolidCraft's own crates are migrating to solidcore. The split:
+solidcore is a general kernel, usable by any CAD application the way OCCT is. Only kernel operations
+go in it. The test: **would any CAD app need this operation, or is it one SolidCraft feature?**
 
-- **SolidCraft** is the application: commands, the timeline, sketches, the UI, file handling. A new
-  feature calls the solidcore API and builds on the operations it offers.
-- **solidcore** holds the geometry: evaluators, intersections, booleans, blends, shells, sweeps,
-  tessellation and the rest of the math. If a feature needs kernel functionality solidcore does not
-  have yet, add it in `solidcore/` first, then use it from the app.
+- **Kernel operations go in solidcore:** B-rep, curves and surfaces, evaluation and measurement,
+  intersections, booleans, blends, shells and offsets, sweeps and lofts, sewing and healing,
+  tessellation, import and export. B-spline and NURBS curves and surfaces are kernel too, including
+  the fitting and evaluation of sketch splines: they stay in solidcore.
+- **Feature and product math goes in SolidCraft crates:** a cam profile, dogbone reliefs, weld
+  symbol marks, shaft spline teeth, a sheet-metal flat pattern, gear and thread tables, and the like.
+  It lives in a SolidCraft crate named for the feature, `crates/feature-<name>` (sheet metal in
+  `crates/feature-sheet-metal`, for example). A feature crate takes its plain values from
+  `cad-values`, its maths from the shared `crates/math` (it keeps no maths module of its own), and
+  reaches the kernel only through `kernel-api`, which `solidcore-ops` implements. It depends on no
+  `solidcore*` crate, so another kernel behind that interface never has to implement a feature or
+  bring our maths. Neither solidcore nor `kernel-api` grows a feature's own operation.
+
+The split:
+
+- **SolidCraft** is the application: commands, the timeline, sketches, the UI, file handling, and the
+  feature crates that hold each feature's math. A new feature builds on the operations the kernel
+  offers through `kernel-api`.
+- **solidcore** holds the kernel: evaluators, intersections, booleans, blends, shells, sweeps,
+  tessellation and the rest of the general geometry. If a feature needs an operation any CAD app
+  would need and solidcore does not have it yet, add it in `solidcore/` first, with its entry in
+  `kernel-api` and its implementation in `solidcore-ops`, then use it from the feature. Tell a
+  maintainer before adding an entry to the interface.
+
+Feature math that landed in `solidcore/` before this rule moves out with `git mv`, one area per
+pull request: a pure-move commit, then a commit with the glue, so every line keeps its history.
 
 Work started before 0.40 was written against the earlier kernel. It is still welcome: port it onto
 today's code, calling solidcore for the geometry, before it can land. Expect a substantial rework
@@ -155,8 +177,10 @@ The [architecture page](docs/architecture.md) has the layer table. The short ver
 Whether a change belongs in SolidCraft or in SolidCore is decided by
 [`solidcore/docs/layers.md`](solidcore/docs/layers.md). Its tests: the **kernel** (`solidcore`)
 computes geometry any client could use; **ops** (`solidcore-ops`) is a recipe of kernel calls for a
-workflow, with no geometric quantity of its own; the **app** (SolidCraft) holds state and maps input
-to commands, with no geometry math.
+workflow any CAD app has, with no geometric quantity of its own; a **feature crate** (SolidCraft)
+holds one feature's math on plain values, uses `crates/math`, and calls the kernel through
+`kernel-api` only; the **app** (SolidCraft's
+document, engine and UI) holds state and maps input to commands, with no geometry math.
 
 ## Rules that aren't negotiable
 
@@ -276,6 +300,9 @@ inherits `RUST_TEST_THREADS` and `ACTION_MATRIX_JOBS` of `max(1, cpus / jobs)` �
 parallelism shared between the binaries in flight — unless you set either one explicitly;
 explicit caller overrides always win. Cargo's build-job setting remains an independent caller
 override; this limit does not change test filters, timeouts or baselines.
+The tests in nextest's `gpu-path` group (`.config/nextest.toml`: the GPU path tracer's) run one
+at a time in a batch of their own, as under nextest, unless you choose tests or threads yourself
+(test arguments after `--`, or `RUST_TEST_THREADS`).
 Tests run beside each other on a busy machine, so a test must not depend on wall-clock timing.
 
 **Ready pull requests test what they touch.** CI maps changed files to workspace packages and
@@ -303,6 +330,22 @@ Check that validation after merging. They are listed in
 - `solidcraft-kernel`: `tests::boolean_identity_on_tangent_primitives`, `tspline::tests::hostile_tsplines_never_panic`, and the `boolean_props` property tests
   (these run only in the nightly "Property tests" job: their inputs are random, so main skips them too)
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
+- the tests that take over a minute on a CI runner (#25666):
+  - `solidcraft-engine`: `cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`,
+    `thread_tests::flat_flank_threads_on_holes_beside_each_other_all_build`,
+    `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
+    `cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused`,
+    `cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why`,
+    `cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes`
+  - `solidcraft-ui-egui`: `icon_audit::requested_menu_icons_have_artwork_and_match_manifest`,
+    `file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws`,
+    `prefs::tests::smed_is_a_driver_choice_where_it_runs`
+  - `solidcraft-doc`: `eval::cost_tests::a_modelled_thread_on_holes_apart_matches_one_thread_per_hole`
+  - `solidcraft-kernel`: `sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union`,
+    `tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole`
+  - `solidcraft-smlib`: `core::blend_tests::a_curvature_round_takes_each_wedges_equal_area_in_one_call`,
+    `ssi_corpus::solidcore_global_intersect_at_1e_6`
+  - `solidcraft-feature-shaft-spline`: `tests::hostile::hostile_numbers_through_every_public_function_never_panic_or_hang`
 
 **The action matrix** tries every ordinary action on every face, edge, vertex and body of a
 corpus of designs against a checked-in ratchet ([docs/action-matrix.md](docs/action-matrix.md)).
@@ -417,7 +460,12 @@ and a fresh CI run:
 2. Branch from `main` and keep the PR to one topic.
 3. Run `cargo xtask ci` before pushing: it runs what your change needs, including the i18n and
    kernel-case coverage checks when your change touches their paths, and prints what it skipped
-   and why (`--all` runs everything). The pull
+   and why (`--all` runs everything). A change that can make geometry slower or worse (the
+   kernel, `solidcore/`, evaluation, feature commands) also runs `cargo xtask perf`: the kernel
+   rig's cases on your build and on main's, side by side. CI runs the same comparison and fails
+   a case made more than 2× and 0.25 s slower, or with a worse output
+   ([tests/kernel-cases/README.md](tests/kernel-cases/README.md), "The speed and quality gate"); a
+   slowdown worth its price is a maintainer's decision, with the `slowdown-accepted` label. The pull
    request runs the tests of the packages your change affects; the wasm build, the doc tests and
    the heavy tests run in the merge queue, so a green pull request run does not show that they pass.
    Heavy CI runs after review: a pull request gets the formatting and repository checks and a

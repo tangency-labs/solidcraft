@@ -1,7 +1,9 @@
 //! Bodies from profiles of curves in space ([`Profiles`]): a profile revolved or extruded, a sheet
-//! of planar faces, a ball, and the pieces a record curve gives a profile. What the weld bodies
-//! (`crates/doc/src/weld_spot.rs`, `weld_seam.rs`) are built from.
+//! of planar faces, a ball, the pieces a record curve gives a profile, and a planar segment's
+//! Bézier spans. What the weld bodies (`crates/feature-weld/src/weld_spot.rs`, `weld_seam.rs`) are built
+//! from.
 
+use cad_values::Seg2;
 use solidcore_record::brep::Curve;
 
 use crate::Backend;
@@ -108,4 +110,9 @@ pub trait Profiles: Backend {
     /// The kernel's refusal: an interval that is not finite and increasing, a curve no profile
     /// takes (an intersection curve).
     fn curve_pieces(&self, curve: &Curve, interval: [f64; 2]) -> Result<Vec<ProfileCurve>, ProfileRefused>;
+    /// A planar segment's homogeneous Bézier spans `(x w, y w, w)`, in the direction it runs: a
+    /// line one span of degree 1, an arc rational quadratics of at most a quarter turn each, the
+    /// others their own control points. `None` for a segment the kernel's profile does not read
+    /// (an arc past two turns, a Bézier of no degree).
+    fn seg_spans(&self, seg: &Seg2) -> Option<Vec<Vec<[f64; 3]>>>;
 }

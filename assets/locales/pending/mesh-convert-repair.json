@@ -1,0 +1,12 @@
+{
+  "ar": { "Repair mesh first": "إصلاح الشبكة أولاً" },
+  "de": { "Repair mesh first": "Netz zuerst reparieren" },
+  "en": { "Repair mesh first": "Repair mesh first" },
+  "es": { "Repair mesh first": "Reparar la malla primero" },
+  "fr": { "Repair mesh first": "Réparer le maillage d'abord" },
+  "he": { "Repair mesh first": "תיקון רשת המשולשים תחילה" },
+  "ja": { "Repair mesh first": "先にメッシュを修復" },
+  "pl": { "Repair mesh first": "Najpierw napraw siatkę" },
+  "vi": { "Repair mesh first": "Sửa lưới trước" },
+  "zh": { "Repair mesh first": "先修复网格" }
+}

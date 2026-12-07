@@ -59,13 +59,13 @@ impl JsonSchema for RenderCamera {
         let coordinate = sized(json!({"type": "number"}), MAX_LENGTH_MM);
         let mut roll = angle("Turn about the viewing direction; 0 keeps the up axis upright. Default: 0.");
         roll["default"] = json!(0.0);
-        let mut distance = json!({"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0});
+        let mut distance = json!({"description": "From the target to the eye, in mm. With fov: 0, the visible height is 0.8 times distance; mm per pixel is that height divided by the image height in pixels.", "type": "number", "exclusiveMinimum": 0});
         if given {
             distance["maximum"] = json!(MAX_LENGTH_MM);
         }
         let bounds = if given { " Lengths are at most 1e9 mm in size, and angles at most 1e6 radians." } else { "" };
         json_schema!({
-            "description": format!("A render camera orbiting a target point. Lengths are in mm and angles in radians, measured in the frame of the up axis.{bounds}"),
+            "description": format!("A render camera orbiting a target point. Lengths are in mm and angles in radians, about the design frame in `frame` when there is one, else about the up axis.{bounds}"),
             "type": "object",
             "properties": {
                 "target": {
@@ -79,8 +79,9 @@ impl JsonSchema for RenderCamera {
                 "pitch": angle("Elevation above the ground plane: π/2 looks straight down."),
                 "roll": roll,
                 "distance": distance,
-                "fov": {"description": "Vertical field of view; 0 is orthographic.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI},
-                "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"}
+                "fov": {"description": "Vertical field of view in radians; 0 is orthographic, with visible height 0.8 times distance.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI},
+                "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"},
+                "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two world axes at right angles. Omitted or null: the up axis. A frame that is not two principal axes at right angles reads as none.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance", "fov"],
             "additionalProperties": false
@@ -123,8 +124,8 @@ fn name_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = camera_required)]
 pub struct SetParams {
-    /// The camera: `target`, `yaw`, `pitch`, `distance` and `fov`, and optionally `roll` and
-    /// `up`.
+    /// The camera: `target`, `yaw`, `pitch`, `distance` and `fov`, and optionally `roll`, `up`
+    /// and `frame`.
     // Optional in the type, required in the schema: left out, the handler refuses the call
     // with its own message.
     #[serde(default, deserialize_with = "render_camera")]

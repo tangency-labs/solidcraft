@@ -1,0 +1,696 @@
+//! Operands read at tolerances far apart, made to agree before a boolean where the coarser one
+//! allows it (not upstream, tangency-labs/solidcore#3292).
+//!
+//! A boolean's result takes its operands' larger tolerance: entities the finer operand keeps
+//! apart that lie closer than that are one in the result (the two vertices of a short edge
+//! merge, its faces' edges run together), and the check refuses the body (`SmFace` test #34,
+//! partially coincident edges). A part read from a file at the file's round tolerance
+//! (0.01 mm) joined by one with edges of a few microns, such as a letter read finer for its
+//! own short edges (`solidcore-step`'s feature tolerance), is the case.
+//!
+//! The same holds at one vertex: a vertex with a tolerance larger than its body's (an imported
+//! corner whose tolerance covers its gap) may hold a whole edge of the other operand, which is
+//! then one point in the result, and is squeezed before the boolean (`squeezed_into_balls`).
+
+use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::from_parameters::zone_tolerance;
+use crate::error::Result;
+use crate::geom::certified::{distance, UNDERFLOW_ROOT};
+use crate::geom::extent3d::Extent3d;
+use crate::geom::tol::{coincidence_tol_3d, size_estimate_to_zone_tol_3d};
+use crate::kernel::Kernel;
+use crate::math::Point3;
+use crate::nurbs::math::gamma;
+use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p3::brep_copy;
+use crate::topology::brep::p5::combine_coincident_vertices;
+use crate::topology::brep::validation::spatial::SpatialIndex;
+use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
+use crate::topology::face::p3::set_tolerance as face_set_tolerance;
+use crate::topology::{edge, vertex, Brep, EdgeId};
+
+/// Two different drops of a corner on the two straight edges of a planar corner are
+/// two places. If both lie in the intersection search bands but past the edges' own
+/// coincidence reach, imprinting the corner on either edge can also join it to the
+/// other drop. Resolve their separation before any face pair is classified.
+fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    // A longer separation already fits the operands' feature resolution.
+    let window = zone / FEATURE_MARGIN;
+    let index = SpatialIndex::new(
+        other
+            .by_x
+            .iter()
+            .map(|(p, _)| Some(Extent3d::from_point(*p))),
+    );
+    for id in body.vertices().ids() {
+        let v = body.vertex(id)?;
+        k.check_cancelled("boolean::operand_tolerances::distinct_corner_feet")?;
+        for candidate in index.near_point(v.point, window) {
+            let Some(&(q, q_zone)) = other.by_x.get(candidate) else {
+                continue;
+            };
+            let apart = distance(v.point, q);
+            let separation = apart.value - apart.bound;
+            // These are two different native corners even at the intersection search width.
+            if !(separation > v.tolerance + q_zone && separation <= window) {
+                continue;
+            }
+            for f in vertex::faces(body, id)? {
+                let Some(SurfaceKind::Plane(plane)) =
+                    body.face(f)?.surface.as_ref().map(Surface::kind)
+                else {
+                    continue;
+                };
+                let position = plane.position();
+                let normal = position.z_axis();
+                let len = normal.length();
+                if !(len.is_finite() && len > 0.0) {
+                    continue;
+                }
+                // A stored vertex can sit off its own face within its tolerance.
+                // Both corners must lie on the actual plane to coordinate rounding.
+                if ![v.point, q].into_iter().all(|p| {
+                    let delta = p - position.origin();
+                    let round = gamma(12) * delta.length() + UNDERFLOW_ROOT;
+                    delta.dot(normal).abs() <= round * len
+                }) {
+                    continue;
+                }
+                let mut feet: Vec<(Point3, f64, f64, f64)> = Vec::new();
+                for e in vertex::edges(body, id, Some(f))? {
+                    let ed = body.edge(e)?;
+                    let Some(CurveKind::Line(support)) = ed.curve.as_ref().map(Curve::kind) else {
+                        continue;
+                    };
+                    // Evaluate both ends about q, retaining the line's native parameterisation.
+                    // Subtraction rounds relative to the local offset; constructing a world
+                    // foot and then subtracting q would introduce a second, world-sized rounding.
+                    let origin = support.line_point() - q;
+                    let direction = support.line_vector();
+                    let scale = support.line_scale();
+                    let endpoint = |t| {
+                        let (step, size) = if let Some(step) = support.exact_step_parameter_at(t) {
+                            (step, step.abs())
+                        } else {
+                            let step = support.convert_t_from_nurbs_to_step(t);
+                            // The interpolated parameter is lo + offset. |lo| + |offset|
+                            // is bounded by 2 |lo| + |step| even if those terms cancel.
+                            (step, 2.0 * support.step_interval().min().abs() + step.abs())
+                        };
+                        (origin + (step * scale) * direction, size)
+                    };
+                    let (start, start_size) = endpoint(ed.interval.min());
+                    let (end, end_size) = endpoint(ed.interval.max());
+                    let line = end - start;
+                    let len = line.length();
+                    let coordinate_error = gamma(32)
+                        * (origin.length()
+                            + scale.abs() * direction.length() * (start_size + end_size))
+                        + UNDERFLOW_ROOT;
+                    if len.partial_cmp(&coordinate_error) != Some(core::cmp::Ordering::Greater) {
+                        continue;
+                    }
+                    let from_start = -start;
+                    let fraction = from_start.dot(line) / line.dot(line);
+                    let rounding =
+                        coordinate_error * (1.0 + from_start.length() / (len - coordinate_error));
+                    if !(fraction * len > rounding && (1.0 - fraction) * len > rounding) {
+                        continue;
+                    }
+                    let foot = start + fraction * line;
+                    let gap = foot.length();
+                    let contact = coincidence_tol_3d(k, q_zone, ed.tolerance);
+                    // The foot is distinctly off this edge, but the wider intersection
+                    // search still includes it (including rounding at the band's end).
+                    if !(gap - rounding > contact && gap - rounding <= q_zone + ed.tolerance) {
+                        continue;
+                    }
+                    for &(other_foot, other_zone, other_gap, other_error) in &feet {
+                        let span = foot.distance(other_foot) - rounding - other_error;
+                        if span > coincidence_tol_3d(k, ed.tolerance, other_zone) {
+                            smallest = smallest.min(span).min(gap - rounding).min(other_gap);
+                        }
+                    }
+                    feet.push((foot, ed.tolerance, gap - rounding, rounding));
+                }
+            }
+        }
+    }
+    Ok(smallest)
+}
+
+/// Both operands must represent their own geometry at the finer resolution. Each
+/// keeps any larger tolerance its actual edge and vertex gaps require.
+fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    let zone = a.tolerance().min(b.tolerance());
+    let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
+    let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
+    let need = zone_tolerance(FEATURE_MARGIN * first.min(second));
+    if need < zone && valid_at_zone(k, a, need)? && valid_at_zone(k, b, need)? {
+        tightened(k, a, need)?;
+        tightened(k, b, need)?;
+    }
+    Ok(())
+}
+
+fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
+    let mut trial = brep_copy(k, body)?;
+    tightened(k, &mut trial, zone)?;
+    match check_brep(k, &mut trial, CheckLevel::Level2) {
+        Ok(c) => Ok(c.is_valid()),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The share of a body's shortest edge its tolerance may reach: solidcore-step reads a part
+/// at this share of its shortest edge where the file's stated tolerance cannot tell its
+/// features apart (`FEATURE_MARGIN` there), and the same holds for a boolean's result.
+const FEATURE_MARGIN: f64 = 0.25;
+
+/// The shortest distance between the two vertices of an edge of `b` (a closed edge aside);
+/// infinite for a body with none.
+fn shortest_edge(b: &Brep) -> Result<f64> {
+    let mut shortest = f64::INFINITY;
+    for e in b.edges().ids().collect::<Vec<_>>() {
+        let (Some(p), Some(q)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            continue;
+        };
+        if p == q {
+            continue;
+        }
+        let d = b.vertex(p)?.point.distance(b.vertex(q)?.point);
+        if d > 0.0 && d < shortest {
+            shortest = d;
+        }
+    }
+    Ok(shortest)
+}
+
+/// `a` and `b`, the operands of a boolean, made to agree on what each one's tolerance resolves:
+/// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), then at
+/// a vertex of one whose tolerance holds a whole edge of the other ([`squeezed_into_balls`]).
+///
+/// # Errors
+/// Those of [`tightened_to_finer`] and [`squeezed_into_balls`].
+pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    tightened_to_finer(k, a, b)?;
+    resolve_distinct_corner_feet(k, a, b)?;
+    squeezed_into_balls(k, b, a)?;
+    squeezed_into_balls(k, a, b)
+}
+
+/// `a` and `b`, the operands of a boolean, made to agree on a tolerance that resolves the finer
+/// one's features, where the coarser one allows it. When the coarser operand's tolerance is
+/// over [`FEATURE_MARGIN`] of the finer operand's shortest edge (or the finer one's own
+/// tolerance, if larger), every tolerance of the coarser one over that is set to it and then
+/// each edge and vertex is grown back to what its own gaps need
+/// ([`update_tolerances_after_boolean`]); a copy so set must pass the full check first. A
+/// coarse operand whose geometry meets the finer tolerance (most of it does: a file states one
+/// round number for everything) keeps its gaps covered where it has them and resolves the
+/// finer operand's features everywhere else, so nothing of either is lost. Otherwise both stay
+/// as they came, as before.
+///
+/// # Errors
+/// Those of the edge walk, the copy and the tolerance updates; a cancellation or an unported
+/// test in the check. A check that fails otherwise leaves the operands as they came.
+fn tightened_to_finer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    let (coarse, fine) = match a.tolerance().partial_cmp(&b.tolerance()) {
+        Some(core::cmp::Ordering::Greater) => (a, b),
+        Some(core::cmp::Ordering::Less) => (b, a),
+        _ => return Ok(()),
+    };
+    // (the kernel holds a zone tolerance, half the intersection tolerance a record and a file
+    // state)
+    let need = zone_tolerance(FEATURE_MARGIN * shortest_edge(fine)?).max(fine.tolerance());
+    if need.partial_cmp(&coarse.tolerance()) != Some(core::cmp::Ordering::Less) {
+        return Ok(());
+    }
+    if valid_at_zone(k, coarse, need)? {
+        tightened(k, coarse, need)?;
+    }
+    Ok(())
+}
+
+/// The edges of `into` that lie wholly within the tolerance of a vertex of `other`, each
+/// squeezed into one vertex (`CombineCoincidentVertices`, as the healer squeezes a short edge),
+/// and then every edge and vertex of `into` grown to what its own gaps need
+/// ([`update_tolerances_after_boolean`]); the squeezed operand is kept only when every squeeze
+/// was made and it passes the full check, else `into` stays as it came
+/// ([`Brep::with_rollback_untouched`]). A vertex's tolerance says its exact point lies anywhere
+/// in its ball, so an edge whose ends and curve all lie in that ball is one point at the
+/// result's tolerance. Left in, the boolean pairs the vertex with both of the edge's ends, and
+/// the grown tolerance of either pair reaches the edge's other end, a vertex it does not bound,
+/// so the imprint refuses. A part read from a file whose corner carries a tolerance that covers
+/// its gap (an imported chamfer corner 0.11 um off its edges, re-centred and covered by
+/// repair), cut with a body whose own corner there has an edge 0.16 um long, is the case.
+///
+/// # Errors
+/// Those of the entity walks and the snapshot; a cancellation or an unported step in the curve
+/// boxes, the squeeze, the tolerance update or the check. Any other failure of those leaves
+/// `into` as it came.
+fn squeezed_into_balls(k: &mut Kernel, into: &mut Brep, other: &Brep) -> Result<()> {
+    let balls = Balls::of(other)?;
+    if edge_in_a_ball(k, into, &balls)?.is_none() {
+        return Ok(());
+    }
+    let outcome = into.with_rollback_untouched(
+        |b| {
+            if !squeeze_edges_in_balls(k, b, &balls)? {
+                return Ok(false);
+            }
+            match check_brep(k, b, CheckLevel::Level2) {
+                Ok(c) => Ok(c.is_valid()),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(false),
+            }
+        },
+        |kept| matches!(kept, Ok(true)),
+    );
+    match outcome {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+/// Squeezes each edge of `b` lying in one of `balls` ([`edge_in_a_ball`]), one at a time, since
+/// a squeeze deletes the edge and one of its vertices, and then grows every edge and vertex of
+/// `b` to what its own gaps need. False, with the squeezes made so far, when a squeeze leaves
+/// its edge in place (the edge is then no piece of one point, and `b` is not taken).
+///
+/// # Errors
+/// Those of [`edge_in_a_ball`], the squeeze and the tolerance update.
+fn squeeze_edges_in_balls(k: &mut Kernel, b: &mut Brep, balls: &Balls) -> Result<bool> {
+    // each squeeze deletes an edge, so there are at most as many as edges
+    let most = b.edges().ids().count();
+    let mut squeezed = 0usize;
+    while let Some(e) = edge_in_a_ball(k, b, balls)? {
+        let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            return Ok(false);
+        };
+        let mut deleted = None;
+        combine_coincident_vertices(k, b, s, t, &mut deleted)?;
+        squeezed += 1;
+        if deleted != Some(e) || squeezed > most {
+            return Ok(false);
+        }
+    }
+    if squeezed > 0 {
+        update_tolerances_after_boolean(k, b)?;
+    }
+    Ok(true)
+}
+
+/// The vertex balls of an operand, each a vertex's point and tolerance, in the order of their
+/// points' x (ties in the vertices' order), with the widest tolerance: an edge's ends are
+/// looked for only among the balls whose x lies within that of an end.
+struct Balls {
+    by_x: Vec<(Point3, f64)>,
+    widest: f64,
+}
+
+impl Balls {
+    /// The balls of every vertex of `b`.
+    ///
+    /// # Errors
+    /// Those of the vertex walk.
+    fn of(b: &Brep) -> Result<Self> {
+        let mut by_x = Vec::new();
+        for v in b.vertices().ids().collect::<Vec<_>>() {
+            let x = b.vertex(v)?;
+            by_x.push((x.point, x.tolerance));
+        }
+        // (a stable sort, so equal x keep the vertices' order; NaN last)
+        by_x.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        let widest = by_x.iter().fold(0.0f64, |w, &(_, tol)| w.max(tol));
+        Ok(Self { by_x, widest })
+    }
+
+    /// The balls whose point's x lies within twice the widest tolerance of `x`: every ball
+    /// that can hold a point at `x`, the window's own rounding far inside the doubling.
+    fn near(&self, x: f64) -> &[(Point3, f64)] {
+        let reach = 2.0 * self.widest;
+        let lo = self.by_x.partition_point(|b| b.0.x < x - reach);
+        let hi = self.by_x.partition_point(|b| b.0.x <= x + reach);
+        self.by_x.get(lo..hi).unwrap_or_default()
+    }
+}
+
+/// Whether `p` lies within `tol` of `at`, the distance enclosed: its computed value plus the
+/// bound on its rounding (three differences, their squares, two sums and a square root).
+fn within(p: Point3, at: Point3, tol: f64) -> bool {
+    p.distance(at) + gamma(8) * (p.length() + at.length()) <= tol
+}
+
+/// The first edge of `b` (an open one, between two vertices) whose two vertices and whose curve
+/// over its interval all lie within the tolerance of one of `balls`; `None` when there is
+/// none. The curve is held by its certified box (`Curve::certified_bounding_box`), whose
+/// farthest point from the ball's centre is one of its corners; an edge whose curve has no
+/// certified box (a curve on a surface, a tangent-field curve) is not proved to lie in a ball.
+/// Every distance is enclosed ([`within`]).
+///
+/// # Errors
+/// Those of the entity walks; a cancellation or an unported step in a curve's box.
+fn edge_in_a_ball(k: &Kernel, b: &Brep, balls: &Balls) -> Result<Option<EdgeId>> {
+    for e in b.edges().ids().collect::<Vec<_>>() {
+        let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            continue;
+        };
+        if s == t {
+            continue;
+        }
+        let (p, q) = (b.vertex(s)?.point, b.vertex(t)?.point);
+        // (no ball holds two points farther apart than its diameter, nor a NaN distance)
+        let short = p.distance(q) <= 2.0 * balls.widest;
+        if !short {
+            continue;
+        }
+        let ends_held = |at: Point3, tol: f64| within(p, at, tol) && within(q, at, tol);
+        if !balls.near(p.x).iter().any(|&(at, tol)| ends_held(at, tol)) {
+            continue;
+        }
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let interval = edge::interval(b, e)?;
+        let curve_box = match curve.certified_bounding_box(k, &interval) {
+            Ok(c) => c,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            // (an edge whose curve has no certified box is not proved to lie in a ball)
+            Err(_) => None,
+        };
+        let Some(curve_box) = curve_box else {
+            continue;
+        };
+        let held = balls.near(p.x).iter().any(|&(at, tol)| {
+            ends_held(at, tol) && curve_box.corners().into_iter().all(|c| within(c, at, tol))
+        });
+        if held {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+
+/// The smallest model size (the diagonal of the operands' joint box) the kernel's default
+/// zone tolerance is meant for: SMLib's size bands (`SmTol::SizeEstimateToZoneTol3d`,
+/// [`size_estimate_to_zone_tol_3d`]) give 1e-5 from 0.5 to 500, a tenth of that from 0.005
+/// to 0.5 and a hundredth from 0.00005 to 0.005.
+const NORMAL_SIZE: f64 = 0.5;
+
+/// The diagonal of the joint box of `a` and `b` when every vertex of both lies within
+/// [`NORMAL_SIZE`] of the others (the box is only computed then: a part of normal size is
+/// told by its vertices alone); `None` for a part of normal size or larger.
+fn small_joint_size(k: &Kernel, a: &Brep, b: &Brep) -> Result<Option<f64>> {
+    let mut corners = Extent3d::new();
+    for body in [a, b] {
+        for v in body.vertices().ids().collect::<Vec<_>>() {
+            corners = corners.union(&Extent3d::from_point(body.vertex(v)?.point));
+        }
+    }
+    if !corners.is_init() && corners.size().length() >= NORMAL_SIZE {
+        return Ok(None);
+    }
+    let opts = BoundingBoxOptions {
+        expand_by_zone_tol_3d: false,
+        ..BoundingBoxOptions::default()
+    };
+    let joint = calculate_bounding_box(k, a, opts)?.union(&calculate_bounding_box(k, b, opts)?);
+    // (`is_init` answers whether the box is still the empty one it starts as)
+    if joint.is_init() {
+        return Ok(None);
+    }
+    let size = joint.size().length();
+    Ok((size.is_finite() && size > 0.0 && size < NORMAL_SIZE).then_some(size))
+}
+
+/// `a` and `b`, the operands of a boolean of a part smaller than [`NORMAL_SIZE`] across, read
+/// at the zone tolerance SMLib gives a model of that size (tangency-labs/solidcore#3528). A
+/// fixed 1e-5 would make one of faces a hundredth of a 0.0015 part apart, and lose the slivers
+/// between them. An operand coarser than that is tightened to it as [`matched_tolerances`]
+/// tightens one, its copy checked first, and keeps the size as its model size estimate. Parts
+/// of normal size or larger are untouched. It is for the operands a caller hands a boolean (the
+/// bodies of a model), not for the pieces an operation booleans together inside itself, which
+/// keep the tolerance of the body they are pieces of; [`matched_tolerances`] follows it.
+///
+/// # Errors
+/// Those of the boxes, the entity walks, the copy and the tolerance updates; a cancellation or
+/// an unported test in the check.
+pub fn sized_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    let Some(size) = small_joint_size(k, a, b)? else {
+        return Ok(());
+    };
+    let need = size_estimate_to_zone_tol_3d(size);
+    for body in [a, b] {
+        if need.partial_cmp(&body.tolerance()) != Some(core::cmp::Ordering::Less) {
+            continue;
+        }
+        let mut trial = brep_copy(k, body)?;
+        trial.set_this_model_size_estimate(size);
+        tightened(k, &mut trial, need)?;
+        let valid = match check_brep(k, &mut trial, CheckLevel::Level2) {
+            Ok(c) => c.is_valid(),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        if valid {
+            body.set_this_model_size_estimate(size);
+            tightened(k, body, need)?;
+        }
+    }
+    Ok(())
+}
+
+/// `b` with its tolerance and every face's, edge's and vertex's larger than `zone` set to
+/// `zone` (a kernel zone tolerance), smaller ones as they are, and then every edge and vertex
+/// grown to cover its own gaps.
+///
+/// # Errors
+/// Those of the entity walks and the tolerance update.
+fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
+    for f in b.faces().ids().collect::<Vec<_>>() {
+        if b.face(f)?.tolerance > zone {
+            face_set_tolerance(b, f, zone, false, false)?;
+        }
+    }
+    for e in b.edges().ids().collect::<Vec<_>>() {
+        if b.edge(e)?.tolerance > zone {
+            edge::set_tolerance(b, e, zone, false, false)?;
+        }
+    }
+    for v in b.vertices().ids().collect::<Vec<_>>() {
+        if b.vertex(v)?.tolerance > zone {
+            vertex::set_tolerance(b, v, zone, false, false)?;
+        }
+    }
+    if b.tolerance() > zone {
+        b.set_tolerance(zone);
+    }
+    // what the body's own gaps need, edge by edge and vertex by vertex
+    update_tolerances_after_boolean(k, b)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the displaced diagonal corner has two distinct interior feet within
+    /// the wide search band. A point on a single edge or its end keeps that contact.
+    #[test]
+    fn separate_drops_at_a_planar_corner_set_its_resolution() {
+        let mut k = Kernel::default();
+        let body =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 70.0, 35.0, 0.3)
+                .unwrap();
+        let zone = 1e-5;
+        let feature = |q| {
+            let other = Balls {
+                by_x: vec![(q, zone)],
+                widest: zone,
+            };
+            distinct_corner_feet(&k, &body, &other, zone).unwrap()
+        };
+        let d = 2e-5;
+        let diagonal = feature(Point3::new(d, d, 0.0));
+        assert!((diagonal - d).abs() < 1e-10);
+        assert!(feature(Point3::new(d, 0.0, 0.0)).is_infinite());
+        assert!(feature(Point3::ZERO).is_infinite());
+    }
+
+    #[test]
+    fn translating_a_planar_corner_keeps_its_distinct_drops() {
+        let mut k = Kernel::default();
+        let zone = 1e-5;
+        // The spacing at 1e9 is 2^-23. This shift is represented exactly both
+        // there and at zero and lies strictly inside the 2e-5 intersection band.
+        let d = 167.0 / 8_388_608.0;
+        for x in [0.0, 1e9] {
+            let corner = Point3::new(x, 0.0, 0.0);
+            let body =
+                crate::primitive::api_primitives::create_box(&mut k, corner, 70.0, 35.0, 0.3)
+                    .unwrap();
+            let feature = |q| {
+                let other = Balls {
+                    by_x: vec![(q, zone)],
+                    widest: zone,
+                };
+                distinct_corner_feet(&k, &body, &other, zone).unwrap()
+            };
+            assert!((feature(corner + Point3::new(d, d, 0.0)) - d).abs() < 1e-10);
+            assert!(feature(corner + Point3::new(d, 0.0, 0.0)).is_infinite());
+            // A corner actually off the plane must stay off it after translation.
+            assert!(feature(corner + Point3::new(d, d, 1e-7)).is_infinite());
+        }
+    }
+
+    #[test]
+    fn displaced_plate_union_has_the_nine_analytic_boundary_faces() {
+        use crate::boolean::api_brep::boolean_union_constrained;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::mass::integrator::properties::brep_volume_default;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+        use crate::topology::brep::{p1, p2::is_manifold_solid, p3::new_brep};
+        use crate::topology::face::p4::vertices;
+        use std::collections::BTreeSet;
+
+        let mut k = Kernel::default();
+        let d = 2e-5;
+        let ring = |shift, z| {
+            [
+                Point3::new(shift, shift, z),
+                Point3::new(70.0, 0.0, z),
+                Point3::new(70.0, 35.0, z),
+                Point3::new(0.0, 35.0, z),
+            ]
+        };
+        let mut plate = |corners: [Point3; 4], height| {
+            let curves = (0..4)
+                .map(|i| {
+                    Curve::from(create_line_segment(corners[i], corners[(i + 1) % 4]).unwrap())
+                })
+                .collect();
+            let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+            PrimitiveCreation::new(b.infinite_region(), 0, true)
+                .create_linear_sweep(&mut k, &mut b, curves, Point3::Z, height, true)
+                .unwrap();
+            b.refresh_cached_topology();
+            b
+        };
+        let mut upper = plate(ring(0.0, 0.0), 0.3);
+        let mut lower = plate(ring(d, -0.6), 0.6);
+        sized_tolerances(&mut k, &mut upper, &mut lower).unwrap();
+        matched_tolerances(&mut k, &mut upper, &mut lower).unwrap();
+        let mut joined = boolean_union_constrained(&mut k, upper, lower).unwrap();
+        update_tolerances_after_boolean(&mut k, &mut joined).unwrap();
+        assert!(is_manifold_solid(&joined).unwrap());
+        assert!(check_brep(&mut k, &mut joined, CheckLevel::Level2)
+            .unwrap()
+            .is_valid());
+
+        // Top and bottom rings supply eight corners. The interface supplies the
+        // two displaced corners and both ends of the exposed ledge. The far back
+        // corner continues straight through the interface and has no vertex there.
+        let upper = ring(0.0, 0.3);
+        let lower = ring(d, -0.6);
+        let ledge = [
+            Point3::ZERO,
+            Point3::new(70.0, 0.0, 0.0),
+            Point3::new(d, d, 0.0),
+            Point3::new(0.0, 35.0, 0.0),
+        ];
+        let points = [upper, lower, ledge].concat();
+        // Faces are top, bottom, ledge, two upper walls, two lower walls,
+        // and the unbroken right and back walls. Euler then gives 19 edges.
+        let borders: [&[usize]; 9] = [
+            &[0, 1, 2, 3],
+            &[4, 5, 6, 7],
+            &[8, 9, 10, 11],
+            &[0, 1, 8, 9],
+            &[0, 3, 8, 11],
+            &[4, 5, 9, 10],
+            &[4, 7, 10, 11],
+            &[1, 2, 5, 6, 9],
+            &[2, 3, 6, 7, 11],
+        ];
+        let mut expected: BTreeSet<Vec<usize>> =
+            borders.into_iter().map(<[usize]>::to_vec).collect();
+        let faces = p1::faces(&joined, None).unwrap();
+        assert_eq!(
+            (
+                faces.len(),
+                p1::edges(&joined, None).unwrap().len(),
+                p1::vertices(&joined, None).unwrap().len()
+            ),
+            (9, 19, 12)
+        );
+        let accuracy = gamma(128) * 70.0;
+        for f in faces {
+            let Some(SurfaceKind::Plane(plane)) =
+                joined.face(f).unwrap().surface.as_ref().map(Surface::kind)
+            else {
+                panic!("each boundary patch has an analytic plane");
+            };
+            let pos = plane.position();
+            let normal = pos.z_axis();
+            let mut boundary = BTreeSet::new();
+            for id in vertices(&joined, f, None, false, None).unwrap() {
+                let p = joined.vertex(id).unwrap().point;
+                let i = points
+                    .iter()
+                    .position(|q| p.distance(*q) <= accuracy)
+                    .expect("vertex on the designed boundary");
+                // The designed vertices enclose the entire trimmed planar patch:
+                // their signed distances test the surface as well as its polygon.
+                assert!((points[i] - pos.origin()).dot(normal).abs() <= accuracy * normal.length());
+                boundary.insert(i);
+            }
+            assert!(expected.remove(&boundary.into_iter().collect::<Vec<_>>()));
+        }
+        assert!(expected.is_empty());
+        let volume = brep_volume_default(&k, &mut joined, 1e-8).unwrap();
+        let want = 70.0 * 35.0 * 0.3 + (70.0 * 35.0 - (70.0 + 35.0) * d / 2.0) * 0.6;
+        assert!((volume - want).abs() < 1e-8);
+    }
+
+    /// The unit ball about the origin does not hold (1, 2^-27, 0) (2^27 = 134 217 728): the point lies
+    /// sqrt(1 + 2^-54) from the centre, but that rounds to 1, so a plain comparison of the
+    /// computed distance takes it in. The enclosed distance keeps it out, and a point a
+    /// rounding's width inside still counts.
+    #[test]
+    fn a_point_a_rounding_past_the_ball_is_not_in_it() {
+        let at = Point3::new(0.0, 0.0, 0.0);
+        let past = Point3::new(1.0, 1.0 / 134_217_728.0, 0.0);
+        assert!(
+            past.distance(at) <= 1.0,
+            "the plain distance rounds into the ball"
+        );
+        assert!(!within(past, at, 1.0));
+        assert!(within(Point3::new(1.0 - 1e-12, 0.0, 0.0), at, 1.0));
+    }
+
+    /// The window of balls near an x holds every ball whose point is within the widest
+    /// tolerance of it, in the order of x, and leaves out the balls farther than twice it.
+    #[test]
+    fn the_balls_near_an_x_hold_every_ball_that_can_reach_it() {
+        let ball = |x: f64, tol: f64| (Point3::new(x, 1.0, 2.0), tol);
+        let balls = Balls {
+            by_x: vec![
+                ball(-1.0, 1e-5),
+                ball(9.9998, 1e-5),
+                ball(10.0, 1e-4),
+                ball(10.0001, 1e-5),
+                ball(10.5, 1e-5),
+            ],
+            widest: 1e-4,
+        };
+        let near: Vec<f64> = balls.near(10.00005).iter().map(|b| b.0.x).collect();
+        assert_eq!(near, vec![10.0, 10.0001]);
+        let near: Vec<f64> = balls.near(9.9999).iter().map(|b| b.0.x).collect();
+        assert_eq!(near, vec![9.9998, 10.0, 10.0001]);
+        assert!(balls.near(5.0).is_empty());
+    }
+}

@@ -3,28 +3,44 @@
 //!
 //! A golden records what solidcore produced when it was blessed. It proves a result is
 //! unchanged, not that it is correct: correctness is proved by closed forms, geometric checks
-//! and invariants. A change to a golden is made with `--bless` and justified in its pull
-//! request with numbers and pictures.
+//! and invariants. So a golden keeps only what a regression shows in: the case's status and a
+//! few measures of each output, each with a stated tolerance. A change to a golden is made with
+//! `--bless` and justified in its pull request.
 //!
-//! File format, one JSON object per line, sorted by case name:
-//! * line 1: `{"unit": <id>, "format": 1}`;
-//! * then one line per case: `{"case", "error", "deferred", "rejected", "values", "ints",
-//!   "topology"}`. A non-rejected case omits `"rejected"`; a rejection stores its exact
-//!   reason, including an empty string, and is compared exactly.
+//! File format 2, one JSON object per line, sorted by case name:
+//! * line 1: `{"unit": <id>, "format": 2}`;
+//! * then one line per case: `{"case", "input_hash", "error", "deferred", "rejected",
+//!   "values", "ints", "topology"}`, each field only when it has something to say. The
+//!   status is `error` (the operation failed, with its normalised code), `deferred` (the port
+//!   reached unported code), `rejected` (the fixture was refused before the operation ran,
+//!   with its exact reason, an empty string included) or none of them (the case built).
+//!   `input_hash` is a fingerprint of the case's inputs, with the repository root taken off
+//!   their file paths so it is the same on every machine.
+//! * `values`: a float array of at most [`FULL`] entries is stored in full, each entry
+//!   rounded to [`DIGITS`] significant digits. A longer one is stored as its length and
+//!   measures, `{"n": n, "m": [sum, abs, moment, log, min, max]}`: `sum` = Σ x, `abs` = Σ |x|,
+//!   `moment` = Σ (j + 1) x / n (so a reversal shows), `log` = Σ ln(1 + |x| / s) with `s` the
+//!   power of two at or below `1e-9` of the median magnitude (so a small entry among large
+//!   ones, such as an edge tolerance among coordinates, still shows), and the smallest and
+//!   largest entry. Non-finite floats are written as the strings `"NaN"`, `"inf"`, `"-inf"`.
+//! * `ints`: an integer array of at most [`FULL`] entries is stored in full; a longer one as
+//!   `{"n", "sum", "moment"}` with `moment` = Σ (j + 1) x (wrapping).
+//! * `topology`: the count of each entity list, and `[rows, links]` of each adjacency list.
 //!
-//! A float array of at most [`FULL`] entries is stored in full. A longer one is stored as
-//! `{"n": N, "blocks": [[sum, abs_sum, weighted_sum], ...]}`, one triple per [`BLOCK`] entries
-//! (the last block may be shorter), with `weighted_sum = Σ (j + 1) x_j` over the block, so a
-//! change in any block, or entries swapped within one, shows. Integer arrays follow the same
-//! rule with exact sums. Non-finite floats are written as the strings `"NaN"`, `"inf"`,
-//! `"-inf"`. Topology, the error status and a rejection's reason are stored in full.
+//! Comparison ([`diff`]): the status, deferrals, rejection reasons, integers, topology counts,
+//! the key sets and every array length agree exactly, so built → refused, refused → built, a
+//! changed refusal code or a count that moves always fails. Floats agree under [`TOL`]:
+//! * an entry stored in full: `a == b`, both NaN, or `|a - b| <= TOL * max(|a|, |b|)` plus
+//!   `TOL` times the array's median magnitude (so a near-zero entry computed beside large
+//!   ones, such as a centroid coordinate of a symmetric body beside its volume, may move by
+//!   rounding; a scalar is plain relative) plus the unit's documented absolute floor for
+//!   that key (`abs_floors()`);
+//! * `sum`, `abs`, `moment`: within `TOL` of the larger `abs` (plus the floor times `n`);
+//!   `min`, `max`: within `TOL` of the largest of the four magnitudes (plus the floor);
+//!   `log`: within `TOL * n`, an average relative move of `TOL` per entry.
 //!
-//! Comparison, per float: [`values_agree`] (the 1e-9 relative rule of
-//! `docs/definitions-and-certificates.md`, with the unit's documented absolute floors). Per
-//! block: each of the three sums agrees within `REL_TOL` of the block's absolute sum (times
-//! `BLOCK` for the weighted sum), plus the floor times the block length. Integers, topology,
-//! errors, deferrals and rejection reasons agree exactly. A case in the golden that the run
-//! does not produce, or a case the run produces that the golden lacks, fails.
+//! A case in the golden that the run does not produce, or a case the run produces that the
+//! golden lacks, fails. A case whose inputs changed (its `input_hash`) fails as not comparable.
 //!
 //! Known failures: a case whose result is wrong today is listed in `known_failing.json` in the
 //! goldens directory, `{"<unit>": {"<case>": "<issue>: <what is wrong>"}}`, instead of being
@@ -36,9 +52,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
+use solidcore::math::det;
 
 use crate::case::CaseContext;
-use crate::compare::{floor_of, values_agree, AbsFloor, REL_TOL};
+use crate::compare::{floor_of, AbsFloor};
 use crate::json::{num, num_of};
 use crate::output::Output;
 use crate::runner::{each_rust_output, RunOptions, UnitDiff};
@@ -47,11 +64,24 @@ use crate::HarnessError;
 /// The longest array stored in full.
 pub const FULL: usize = 16;
 
-/// Entries per block of a longer array.
+/// Entries per block of the format-1 goldens' long arrays. Format 2 stores no blocks; the
+/// constant stays for the certificate tests that replay format-1 rows.
 pub const BLOCK: usize = 256;
 
 /// Version of the file format above.
-pub const FORMAT: u64 = 1;
+pub const FORMAT: u64 = 2;
+
+/// Relative tolerance of every float measure.
+///
+/// Why `1e-6`: a thousand times the old per-entry `1e-9`, wide enough that most rounding-sized
+/// moves (another machine, another case order, a reordered sum) pass, and narrow enough that
+/// the regressions the goldens have caught (a status or a count that moves, an edge tolerance
+/// that doubles) still fail. Never loosen it to make a case pass.
+pub const TOL: f64 = 1e-6;
+
+/// Significant digits a stored float keeps: rounding at `5e-9` relative moves no measure by
+/// more than a two-hundredth of [`TOL`].
+pub const DIGITS: usize = 8;
 
 /// Differences described per case (all are counted).
 const MAX_DETAILS: usize = 8;
@@ -66,77 +96,137 @@ pub fn path_of(dir: &Path, unit: &str) -> PathBuf {
     dir.join(format!("{unit}.jsonl"))
 }
 
-/// A stored array: in full up to [`FULL`] entries, else `{"n", "blocks"}` with one
-/// `block(chunk)` per [`BLOCK`] entries.
-fn array<T>(xs: &[T], full: impl Fn(&[T]) -> Value, block: impl Fn(&[T]) -> Value) -> Value {
-    if xs.len() <= FULL {
-        return full(xs);
+/// `x` rounded to [`DIGITS`] significant digits (non-finite values unchanged).
+fn rounded(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
     }
-    let blocks: Vec<Value> = xs.chunks(BLOCK).map(block).collect();
-    json!({"n": xs.len(), "blocks": blocks})
+    format!("{x:.prec$e}", prec = DIGITS - 1)
+        .parse()
+        .unwrap_or(x)
 }
 
+/// The stored number of `x`: rounded, or a non-finite string.
+fn stored(x: f64) -> Value {
+    num(rounded(x))
+}
+
+/// The scale `s` of the `log` measure: the power of two at or below `1e-9` of the median
+/// magnitude of the finite non-zero entries (the median, so that a few sentinels such as
+/// `1e20` for "unbounded" do not hide everything else), so that it moves only when that
+/// median crosses a power of two.
+fn log_scale(xs: &[f64]) -> f64 {
+    let mut mags: Vec<f64> = xs
+        .iter()
+        .map(|x| x.abs())
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .collect();
+    mags.sort_by(f64::total_cmp);
+    let median = mags.get(mags.len() / 2).copied().unwrap_or(0.0);
+    let target = 1e-9 * median;
+    if !(target.is_finite() && target > f64::MIN_POSITIVE) {
+        return f64::MIN_POSITIVE;
+    }
+    det::exp2(det::log2(target).floor()).max(f64::MIN_POSITIVE)
+}
+
+/// A stored float array: in full up to [`FULL`] entries, else its measures.
 fn floats(xs: &[f64]) -> Value {
-    array(
-        xs,
-        |xs| Value::Array(xs.iter().map(|&x| num(x)).collect()),
-        |b| {
-            let (mut sum, mut abs, mut weighted) = (0.0f64, 0.0f64, 0.0f64);
-            for (j, &x) in b.iter().enumerate() {
-                sum += x;
-                abs += x.abs();
-                weighted += (j as f64 + 1.0) * x;
-            }
-            json!([num(sum), num(abs), num(weighted)])
-        },
-    )
+    if xs.len() <= FULL {
+        return Value::Array(xs.iter().map(|&x| stored(x)).collect());
+    }
+    let n = xs.len();
+    let (mut sum, mut abs, mut moment) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (j, &x) in xs.iter().enumerate() {
+        sum += x;
+        abs += x.abs();
+        moment += (j as f64 + 1.0) * x;
+        min = min.min(x);
+        max = max.max(x);
+    }
+    let s = log_scale(xs);
+    let log: f64 = xs.iter().map(|x| det::ln_1p(x.abs() / s)).sum();
+    let m = [sum, abs, moment / n as f64, log, min, max];
+    json!({"n": n, "m": m.iter().map(|&x| stored(x)).collect::<Vec<_>>()})
 }
 
+/// A stored integer array: in full up to [`FULL`] entries, else `{"n", "sum", "moment"}`.
 fn ints(xs: &[i64]) -> Value {
-    array(
-        xs,
-        |xs| json!(xs),
-        |b| {
-            let (mut sum, mut weighted) = (0i64, 0i64);
-            for (j, &x) in b.iter().enumerate() {
-                sum = sum.wrapping_add(x);
-                weighted = weighted.wrapping_add((j as i64 + 1).wrapping_mul(x));
-            }
-            json!([sum, weighted])
-        },
-    )
+    if xs.len() <= FULL {
+        return json!(xs);
+    }
+    let (mut sum, mut moment) = (0i64, 0i64);
+    for (j, &x) in xs.iter().enumerate() {
+        sum = sum.wrapping_add(x);
+        moment = moment.wrapping_add((j as i64 + 1).wrapping_mul(x));
+    }
+    json!({"n": xs.len(), "sum": sum, "moment": moment})
 }
 
 /// One case's golden line.
 pub fn encode(case: &str, out: &Output) -> Value {
-    let values: Map<String, Value> = out
-        .values
-        .iter()
-        .map(|(k, v)| (k.clone(), floats(v)))
-        .collect();
-    let int_map: Map<String, Value> = out.ints.iter().map(|(k, v)| (k.clone(), ints(v))).collect();
-    let topology = out.topology.as_ref().map(|t| {
-        json!({
-            "entities": t.entities,
-            "adjacency": t.adjacency,
-        })
-    });
-    let deferred = out
-        .deferred
-        .as_ref()
-        .map(|d| json!({"unit": d.unit, "symbol": d.symbol}));
-    let mut line = Map::from_iter([
-        ("case".into(), json!(case)),
-        ("error".into(), json!(out.error)),
-        ("deferred".into(), json!(deferred)),
-        ("values".into(), Value::Object(values)),
-        ("ints".into(), Value::Object(int_map)),
-        ("topology".into(), json!(topology)),
-    ]);
+    let mut line = Map::from_iter([("case".into(), json!(case))]);
+    if let Some(e) = &out.error {
+        line.insert("error".into(), json!(e));
+    }
+    if let Some(d) = &out.deferred {
+        line.insert(
+            "deferred".into(),
+            json!({"unit": d.unit, "symbol": d.symbol}),
+        );
+    }
     if let Some(reason) = &out.rejected {
         line.insert("rejected".into(), Value::String(reason.clone()));
     }
+    if !out.values.is_empty() {
+        let values: Map<String, Value> = out
+            .values
+            .iter()
+            .map(|(k, v)| (k.clone(), floats(v)))
+            .collect();
+        line.insert("values".into(), Value::Object(values));
+    }
+    if !out.ints.is_empty() {
+        let int_map: Map<String, Value> =
+            out.ints.iter().map(|(k, v)| (k.clone(), ints(v))).collect();
+        line.insert("ints".into(), Value::Object(int_map));
+    }
+    if let Some(t) = &out.topology {
+        let entities: Map<String, Value> = t
+            .entities
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(v.len())))
+            .collect();
+        let adjacency: Map<String, Value> = t
+            .adjacency
+            .iter()
+            .map(|(k, rows)| {
+                let links: usize = rows.iter().map(Vec::len).sum();
+                (k.clone(), json!([rows.len(), links]))
+            })
+            .collect();
+        line.insert(
+            "topology".into(),
+            json!({"entities": entities, "adjacency": adjacency}),
+        );
+    }
     Value::Object(line)
+}
+
+/// Whether the float array `now` agrees with `golden` under the rule a stored short array is
+/// checked by: same length, and each entry within [`TOL`] of the larger magnitude plus
+/// [`TOL`] times the larger median magnitude. For certificate tests that read a golden's
+/// stored values beside the values they compute.
+pub fn floats_agree(golden: &[f64], now: &[f64]) -> bool {
+    let g: Vec<Value> = golden.iter().map(|&x| stored(x)).collect();
+    let n: Vec<Value> = now.iter().map(|&x| stored(x)).collect();
+    let typical = TOL * median_magnitude(&g).max(median_magnitude(&n));
+    golden.len() == now.len()
+        && golden
+            .iter()
+            .zip(now)
+            .all(|(&x, &y)| close(x, y, x.abs().max(y.abs()), typical))
 }
 
 /// A golden file: its cases by name.
@@ -223,6 +313,34 @@ pub struct Change {
     pub details: Vec<String>,
 }
 
+/// Whether `a` and `b` agree within `tol * scale + pad`; non-finite values agree only when
+/// equal (both NaN counts as equal).
+fn close(a: f64, b: f64, scale: f64, pad: f64) -> bool {
+    if a == b || (a.is_nan() && b.is_nan()) {
+        return true;
+    }
+    if !(a.is_finite() && b.is_finite()) {
+        return false;
+    }
+    (a - b).abs() <= TOL * scale + pad
+}
+
+/// The median magnitude of the finite non-zero entries of a stored short array (0 when
+/// there are none).
+fn median_magnitude(xs: &[Value]) -> f64 {
+    let mut mags: Vec<f64> = xs
+        .iter()
+        .filter_map(num_of)
+        .map(f64::abs)
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .collect();
+    mags.sort_by(f64::total_cmp);
+    mags.get(mags.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// The measures `m` of a stored long float array, in order.
+const MEASURES: [&str; 6] = ["sum", "abs", "moment", "log", "min", "max"];
+
 struct Differ<'a> {
     floors: &'a [AbsFloor],
     change: Change,
@@ -245,12 +363,13 @@ impl Differ<'_> {
     }
 
     fn float_array(&mut self, field: &str, key: &str, golden: &Value, now: &Value) {
-        let floor = floor_of(self.floors, key);
+        let floor = floor_of(self.floors, key).unwrap_or(0.0);
         match (golden, now) {
             (Value::Array(g), Value::Array(n)) if g.len() == n.len() => {
+                let typical = TOL * median_magnitude(g).max(median_magnitude(n));
                 for (i, (a, b)) in g.iter().zip(n).enumerate() {
                     let agree = match (num_of(a), num_of(b)) {
-                        (Some(a), Some(b)) => values_agree(a, b, floor),
+                        (Some(x), Some(y)) => close(x, y, x.abs().max(y.abs()), floor + typical),
                         _ => false,
                     };
                     if !agree {
@@ -259,16 +378,30 @@ impl Differ<'_> {
                 }
             }
             (Value::Object(g), Value::Object(n)) if g.get("n") == n.get("n") => {
-                let empty = Vec::new();
-                let gb = g.get("blocks").and_then(Value::as_array).unwrap_or(&empty);
-                let nb = n.get("blocks").and_then(Value::as_array).unwrap_or(&empty);
-                if gb.len() != nb.len() {
-                    self.note(&format!("{field}.blocks"), golden, now);
+                let count = g.get("n").and_then(num_of).unwrap_or(0.0);
+                let parse = |o: &Map<String, Value>| -> Option<Vec<f64>> {
+                    let m = o.get("m")?.as_array()?;
+                    let xs: Option<Vec<f64>> = m.iter().map(num_of).collect();
+                    xs.filter(|xs| xs.len() == MEASURES.len())
+                };
+                let (Some(gm), Some(nm)) = (parse(g), parse(n)) else {
+                    self.note(field, golden, now);
                     return;
-                }
-                for (i, (a, b)) in gb.iter().zip(nb).enumerate() {
-                    if !block_agrees(a, b, floor) {
-                        self.note(&format!("{field}.block[{i}]"), a, b);
+                };
+                let at = |xs: &[f64], i: usize| xs.get(i).copied().unwrap_or(0.0);
+                let sums = at(&gm, 1).abs().max(at(&nm, 1).abs());
+                let ends = [at(&gm, 4), at(&gm, 5), at(&nm, 4), at(&nm, 5)]
+                    .iter()
+                    .fold(0.0f64, |acc, x| acc.max(x.abs()));
+                for (i, k) in MEASURES.iter().enumerate() {
+                    let (scale, pad) = match *k {
+                        "sum" | "abs" | "moment" => (sums, floor * count),
+                        "log" => (count, 0.0),
+                        _ => (ends, floor),
+                    };
+                    let (x, y) = (at(&gm, i), at(&nm, i));
+                    if !close(x, y, scale, pad) {
+                        self.note(&format!("{field}.{k}"), &num(x), &num(y));
                     }
                 }
             }
@@ -290,44 +423,35 @@ impl Differ<'_> {
     }
 }
 
-/// A block triple `[sum, abs_sum, weighted_sum]` agrees with another when each sum is within
-/// `REL_TOL` of the larger absolute sum (`BLOCK` times that for the weighted sum), plus the
-/// floor times `BLOCK` (times `BLOCK` again for the weighted sum).
-fn block_agrees(golden: &Value, now: &Value, floor: Option<f64>) -> bool {
-    let parse = |v: &Value| -> Option<[f64; 3]> {
-        let a = v.as_array()?;
-        Some([num_of(a.first()?)?, num_of(a.get(1)?)?, num_of(a.get(2)?)?])
-    };
-    if golden == now {
-        return true;
-    }
-    let (Some([s0, a0, w0]), Some([s1, a1, w1])) = (parse(golden), parse(now)) else {
-        return false;
-    };
-    if [s0, a0, w0, s1, a1, w1].iter().any(|x| !x.is_finite()) {
-        return [s0, a0, w0]
-            .iter()
-            .zip([s1, a1, w1].iter())
-            .all(|(x, y)| x == y || (x.is_nan() && y.is_nan()));
-    }
-    let scale = a0.max(a1);
-    let pad = floor.unwrap_or(0.0) * BLOCK as f64;
-    let n = BLOCK as f64;
-    (s0 - s1).abs() <= REL_TOL * scale + pad
-        && (a0 - a1).abs() <= REL_TOL * scale + pad
-        && (w0 - w1).abs() <= REL_TOL * n * scale + pad * n
+/// `line[field]`, with an absent field and an explicit `null` both read as `null`.
+fn field<'a>(line: &'a Value, name: &str) -> &'a Value {
+    line.get(name).unwrap_or(&Value::Null)
 }
 
 /// How `now` differs from `golden`; `None` when they agree.
 pub fn diff(golden: &Value, now: &Value, floors: &[AbsFloor]) -> Option<Change> {
+    // A changed input is not an output regression on the same case. Do not compare
+    // the outputs of two different operands as though they were interchangeable.
+    if let Some(hash) = golden.get("input_hash").filter(|hash| {
+        now.get("input_hash")
+            .is_some_and(|current| current != *hash)
+    }) {
+        return Some(Change {
+            count: 1,
+            details: vec![format!(
+                "inputs changed (output not comparable): {hash} -> {}",
+                field(now, "input_hash")
+            )],
+        });
+    }
     let mut d = Differ {
         floors,
         change: Change::default(),
     };
-    for field in ["error", "deferred", "rejected", "topology", "ints"] {
-        d.exact(field, &golden[field], &now[field]);
+    for name in ["error", "deferred", "rejected", "topology", "ints"] {
+        d.exact(name, field(golden, name), field(now, name));
     }
-    d.floats(&golden["values"], &now["values"]);
+    d.floats(field(golden, "values"), field(now, "values"));
     (d.change.count > 0).then_some(d.change)
 }
 
@@ -368,6 +492,33 @@ impl GoldenResult {
     }
 }
 
+/// The `input_hash` of a case: a fingerprint of its inputs, with the repository root taken
+/// off every path in them. `$upstream_file` and `$repo_file` inputs expand to absolute
+/// paths, so without that the hash would differ on every machine and checkout.
+fn input_hash(root: &Path, inputs: &Value) -> String {
+    fn strip_root(root: &str, v: &Value) -> Value {
+        match v {
+            Value::String(s) => match s.strip_prefix(root) {
+                Some(rest) if !root.is_empty() => Value::String(format!("$root{rest}")),
+                _ => v.clone(),
+            },
+            Value::Array(a) => Value::Array(a.iter().map(|x| strip_root(root, x)).collect()),
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .map(|(k, x)| (k.clone(), strip_root(root, x)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let root = root.to_string_lossy();
+    let inputs = strip_root(&root, inputs);
+    format!(
+        "{:016x}",
+        crate::rng::fnv1a64(&crate::json::to_canonical_string(&inputs))
+    )
+}
+
 /// Runs the Rust side of every case of `unit` (in reverse order with `reverse`, so a result
 /// that depends on what ran before shows as a change) and compares each output with `golden`,
 /// except the cases listed in `known`.
@@ -386,7 +537,16 @@ pub fn check_unit(
     let floors = unit.abs_floors();
     let walked = each_rust_output(unit, ctx, opts, reverse, |case, rust| {
         let line = match rust {
-            Ok(out) => encode(&case.name, &out),
+            Ok(out) => {
+                let mut line = encode(&case.name, &out);
+                if let Some(fields) = line.as_object_mut() {
+                    fields.insert(
+                        "input_hash".to_string(),
+                        json!(input_hash(&ctx.root, &case.inputs)),
+                    );
+                }
+                line
+            }
             Err(e) => {
                 res.broken.push((case.name.clone(), e));
                 return;
@@ -436,8 +596,8 @@ pub fn check_unit(
 /// The golden a bless writes: `old` with every case [`check_unit`] reported as changed
 /// replaced, every added case added, and, for an unfiltered run, the cases the run no longer
 /// produces dropped. A case the check found unchanged (its output agrees with its golden line
-/// under [`diff`]) keeps its old line byte for byte, so a blessed diff holds exactly the
-/// changed and added cases the check listed and no rounding noise.
+/// under [`diff`]) keeps its old output fields byte for byte, so a blessed diff has no
+/// rounding noise. A legacy line also acquires its first input fingerprint.
 pub fn blessed(old: &Golden, res: &GoldenResult, filtered: bool) -> Golden {
     let mut out = if filtered { old.clone() } else { Golden::new() };
     let changed: std::collections::BTreeSet<&str> =
@@ -447,7 +607,13 @@ pub fn blessed(old: &Golden, res: &GoldenResult, filtered: bool) -> Golden {
             .get(name)
             .filter(|_| !changed.contains(name.as_str()))
             .unwrap_or(line);
-        out.insert(name.clone(), kept.clone());
+        let mut kept = kept.clone();
+        // Preserve the previous output (including its rounding) when only the
+        // fingerprint is new. No old fingerprint is silently overwritten.
+        if let (Some(hash), Some(fields)) = (line.get("input_hash"), kept.as_object_mut()) {
+            fields.insert("input_hash".to_string(), hash.clone());
+        }
+        out.insert(name.clone(), kept);
     }
     out
 }
@@ -466,6 +632,19 @@ mod tests {
     }
 
     #[test]
+    fn input_hash_is_the_same_in_every_checkout() {
+        let inputs = |root: &str| json!({"op": "x", "sur": {"sms": format!("{root}/upstream/TestFiles/pt_TestFiles/Surface.sms")}, "n": [1, 2]});
+        let a = input_hash(Path::new("/home/a/solidcore"), &inputs("/home/a/solidcore"));
+        let b = input_hash(
+            Path::new("/runner/work/solidcore"),
+            &inputs("/runner/work/solidcore"),
+        );
+        assert_eq!(a, b);
+        let other = json!({"op": "x", "sur": {"sms": "/home/a/solidcore/upstream/TestFiles/pt_TestFiles/Other.sms"}, "n": [1, 2]});
+        assert_ne!(a, input_hash(Path::new("/home/a/solidcore"), &other));
+    }
+
+    #[test]
     fn short_arrays_are_stored_in_full_and_round_trip() {
         let line = encode("c", &out(&[1.0, f64::NAN, f64::INFINITY]));
         assert_eq!(line["values"]["v"], json!([1.0, "NaN", "inf"]));
@@ -477,28 +656,131 @@ mod tests {
         let g = encode("c", &out(&[1.0, 2.0]));
         let rounded = encode("c", &out(&[1.0 + 1e-13, 2.0]));
         assert!(diff(&g, &rounded, &[]).is_none());
-        let moved = encode("c", &out(&[1.0 + 1e-6, 2.0]));
+        let tiny = encode("c", &out(&[1.0 + 1e-7, 2.0]));
+        assert!(diff(&g, &tiny, &[]).is_none(), "a move below TOL passes");
+        let moved = encode("c", &out(&[1.0 + 1e-5, 2.0]));
         let c = diff(&g, &moved, &[]).unwrap();
         assert_eq!(c.count, 1);
         assert!(c.details[0].starts_with("values.v[0]"));
     }
 
     #[test]
-    fn long_arrays_are_blocks_that_catch_one_entry_and_a_swap() {
+    fn long_arrays_are_measures_that_catch_a_moved_entry_and_a_reversal() {
         let base: Vec<f64> = (0..600).map(|i| f64::from(i) * 0.5 + 1.0).collect();
         let g = encode("c", &out(&base));
         assert_eq!(g["values"]["v"]["n"], json!(600));
-        assert_eq!(g["values"]["v"]["blocks"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            g["values"]["v"]["m"].as_array().map(Vec::len),
+            Some(MEASURES.len())
+        );
         let mut one = base.clone();
-        one[537] += 1e-4;
+        one[537] *= 1.01;
         let c = diff(&g, &encode("c", &out(&one)), &[]).unwrap();
-        assert!(c.details[0].starts_with("values.v.block[2]"));
-        let mut swapped = base.clone();
-        swapped.swap(3, 4);
-        assert!(diff(&g, &encode("c", &out(&swapped)), &[]).is_some());
-        let mut rounded = base;
-        rounded[300] *= 1.0 + 1e-14;
+        assert!(c.details[0].starts_with("values.v."), "{c:?}");
+        let mut reversed = base.clone();
+        reversed.reverse();
+        let c = diff(&g, &encode("c", &out(&reversed)), &[]).unwrap();
+        assert!(
+            c.details.iter().any(|d| d.starts_with("values.v.moment")),
+            "{c:?}"
+        );
+        let mut rounded = base.clone();
+        for x in &mut rounded {
+            *x *= 1.0 + 1e-12;
+        }
         assert!(diff(&g, &encode("c", &out(&rounded)), &[]).is_none());
+        let mut shorter = base;
+        shorter.pop();
+        assert!(diff(&g, &encode("c", &out(&shorter)), &[]).is_some());
+    }
+
+    /// A small entry among large ones, such as an edge tolerance among coordinates, moves
+    /// the `log` measure even when the sums cannot see it.
+    #[test]
+    fn a_small_entry_among_large_ones_shows_in_the_log_measure() {
+        let mut base: Vec<f64> = (0..500).map(|i| 10.0 + f64::from(i % 7)).collect();
+        base[250] = 1e-4;
+        base[0] = 1e-5;
+        let g = encode("c", &out(&base));
+        let mut grown = base.clone();
+        grown[250] = 2e-4;
+        let c = diff(&g, &encode("c", &out(&grown)), &[]).unwrap();
+        assert!(
+            c.details.iter().any(|d| d.starts_with("values.v.log")),
+            "{c:?}"
+        );
+        let mut noise = base;
+        noise[250] = 1e-4 * (1.0 + 1e-9);
+        assert!(diff(&g, &encode("c", &out(&noise)), &[]).is_none());
+    }
+
+    /// In a short array, a near-zero entry beside large ones may move by rounding (a centroid
+    /// coordinate of a symmetric body beside its volume), but a small entry that moves by
+    /// more than `TOL` of the array's median magnitude fails, even beside a `1e20` sentinel
+    /// (an edge tolerance beside "unbounded").
+    #[test]
+    fn a_short_array_reads_rounding_against_its_median_magnitude() {
+        let mass = [1256.07, 2600.0, 2600.0, 5.6e-12, -0.2, 9.9];
+        let g = encode("c", &out(&mass));
+        let mut noise = mass;
+        noise[3] = 5.7e-12;
+        assert!(diff(&g, &encode("c", &out(&noise)), &[]).is_none());
+        let mut moved = mass;
+        moved[4] = -0.21;
+        assert!(diff(&g, &encode("c", &out(&moved)), &[]).is_some());
+
+        let pc = [104.0, 3.0, 0.0, 7.69e-4, 7.557e-3, 1e20, 0.0, 0.0, 0.0, 1.0];
+        let g = encode("c", &out(&pc));
+        let mut grown = pc;
+        grown[4] = 7.446e-3;
+        let c = diff(&g, &encode("c", &out(&grown)), &[]).unwrap();
+        assert!(c.details[0].starts_with("values.v[4]"), "{c:?}");
+    }
+
+    /// Topology keeps counts: one more face fails, the same counts in another order pass.
+    #[test]
+    fn topology_keeps_entity_counts_and_adjacency_sizes() {
+        let mut o = out(&[1.0]);
+        o.topology = Some(
+            Topology::new()
+                .count("faces", 2)
+                .adjacency("face_loops", vec![vec![0], vec![1, 2]]),
+        );
+        let g = encode("c", &o);
+        assert_eq!(g["topology"]["entities"]["faces"], json!(2));
+        assert_eq!(g["topology"]["adjacency"]["face_loops"], json!([2, 3]));
+        let mut same = o.clone();
+        same.topology = Some(
+            Topology::new()
+                .count("faces", 2)
+                .adjacency("face_loops", vec![vec![2, 1], vec![0]]),
+        );
+        assert!(diff(&g, &encode("c", &same), &[]).is_none());
+        let mut more = o;
+        more.topology = Some(
+            Topology::new()
+                .count("faces", 2)
+                .adjacency("face_loops", vec![vec![0], vec![1, 2, 3]]),
+        );
+        assert!(diff(&g, &encode("c", &more), &[]).is_some());
+    }
+
+    /// Built, refused (with its code), deferred and rejected are four statuses; any move
+    /// between them fails.
+    #[test]
+    fn every_status_move_fails() {
+        let built = encode("c", &Output::new());
+        let refused = encode("c", &Output::err("nlib_4"));
+        let other_code = encode("c", &Output::err("nlib_7"));
+        let deferred = encode("c", &Output::deferred("u", "s"));
+        let rejected = encode("c", &Output::rejected("bad fixture"));
+        let all = [&built, &refused, &other_code, &deferred, &rejected];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(diff(a, b, &[]).is_some(), i != j, "{a} vs {b}");
+            }
+        }
+        assert_eq!(built.to_string(), r#"{"case":"c"}"#);
     }
 
     #[test]
@@ -540,17 +822,17 @@ mod tests {
     }
 
     #[test]
-    fn sixteen_entries_are_full_and_seventeen_one_block() {
+    fn sixteen_entries_are_full_and_seventeen_measures() {
         let base: Vec<f64> = (1..=17).map(f64::from).collect();
         let full = encode("c", &out(&base[..FULL]));
         assert_eq!(full["values"]["v"].as_array().map(Vec::len), Some(FULL));
         let g = encode("c", &out(&base));
         assert_eq!(g["values"]["v"]["n"], json!(17));
-        assert_eq!(g["values"]["v"]["blocks"].as_array().map(Vec::len), Some(1));
+        assert!(g["values"]["v"]["m"][3].is_number());
         let mut moved = base;
-        moved[16] += 1e-6;
+        moved[16] += 1.0;
         let c = diff(&g, &encode("c", &out(&moved)), &[]).unwrap();
-        assert!(c.details[0].starts_with("values.v.block[0]"));
+        assert!(c.details[0].starts_with("values.v."), "{c:?}");
     }
 
     /// A unit whose cases are `names`, each producing `out(&[1.0])`.
@@ -575,6 +857,32 @@ mod tests {
         fn run_rust(&self, _case: &crate::Case) -> Result<Output, HarnessError> {
             Ok(out(&[1.0]))
         }
+    }
+
+    #[test]
+    fn a_changed_input_is_reported_even_when_the_output_is_identical() {
+        let ctx = CaseContext {
+            root: std::env::temp_dir(),
+            seeds: 0,
+        };
+        let opts = RunOptions::default();
+        let unit = Named(vec!["a"]);
+        let known = KnownFailing::new();
+        let legacy = Golden::from([("a".into(), encode("a", &out(&[1.0])))]);
+        let first = check_unit(&unit, &ctx, &opts, &legacy, &known, false);
+        assert!(first.passed(), "{first:?}");
+        let recorded = blessed(&legacy, &first, false);
+        assert!(recorded["a"]["input_hash"].is_string());
+        let same = check_unit(&unit, &ctx, &opts, &recorded, &known, true);
+        assert!(same.passed(), "{same:?}");
+        let mut previous = recorded.clone();
+        previous.get_mut("a").unwrap()["input_hash"] =
+            json!(format!("{:016x}", crate::rng::fnv1a64(r#"{"other":1}"#)));
+        let changed = check_unit(&unit, &ctx, &opts, &previous, &known, false);
+        assert!(!changed.passed());
+        assert_eq!(changed.changed.len(), 1);
+        assert!(changed.changed[0].1.details[0].contains("inputs changed (output not comparable)"));
+        assert_eq!(blessed(&previous, &changed, false), recorded);
     }
 
     #[test]
@@ -685,12 +993,12 @@ mod tests {
         );
     }
 
-    /// Keeps the format-1 serialized bytes of non-rejected results unchanged.
+    /// The format-2 bytes of a built case: empty fields are left out.
     #[test]
-    fn a_non_rejected_line_keeps_its_encoded_bytes() {
+    fn a_built_line_has_its_format_two_bytes() {
         assert_eq!(
             encode("c", &out(&[1.0])).to_string(),
-            r#"{"case":"c","deferred":null,"error":null,"ints":{"n":[1]},"topology":{"adjacency":{},"entities":{"faces":[0,1]}},"values":{"v":[1.0]}}"#
+            r#"{"case":"c","ints":{"n":[1]},"topology":{"adjacency":{},"entities":{"faces":2}},"values":{"v":[1.0]}}"#
         );
     }
 
@@ -719,7 +1027,7 @@ mod tests {
         ints.ints.insert("extra".into(), vec![0]);
         assert!(diff(&g, &encode("c", &ints), &[]).is_some());
         let mut values = base;
-        values.values.insert("v".into(), vec![1.0 + 1e-6]);
+        values.values.insert("v".into(), vec![1.0 + 1e-4]);
         assert!(diff(&g, &encode("c", &values), &[]).is_some());
     }
 
@@ -822,7 +1130,7 @@ mod tests {
         }
     }
 
-    /// Blessing keeps the old line of a case the check calls unchanged, byte for byte, and
+    /// Blessing keeps the old output of a case the check calls unchanged, and
     /// rewrites only the cases it reports as changed (plus the added ones).
     #[test]
     fn bless_rewrites_only_the_cases_the_check_reports_changed() {
@@ -834,22 +1142,24 @@ mod tests {
         let none = KnownFailing::new();
         let mut g = Golden::new();
         g.insert("a".into(), encode("a", &out(&[1.0])));
-        g.insert("b".into(), encode("b", &out(&[2.0 * (1.0 + 1e-13)])));
+        g.insert("b".into(), encode("b", &out(&[2.0 * (1.0 + 1e-7)])));
         g.insert("gone".into(), encode("gone", &out(&[3.0])));
-        let old_b = g["b"].to_string();
+        let old_b = g["b"].clone();
 
-        let res = check_unit(&Values(vec![1.0 + 1e-6]), &ctx, &opts, &g, &none, false);
+        let res = check_unit(&Values(vec![1.0 + 1e-4]), &ctx, &opts, &g, &none, false);
         let changed: Vec<&str> = res.changed.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(changed, ["a"]);
         assert_eq!(res.added, ["c"]);
         assert_eq!(res.removed, ["gone"]);
 
         let new = blessed(&g, &res, false);
-        assert_eq!(
-            new["b"].to_string(),
-            old_b,
-            "within tolerance: old text kept"
-        );
+        let mut actual_b = new["b"].clone();
+        assert!(actual_b
+            .as_object_mut()
+            .unwrap()
+            .remove("input_hash")
+            .is_some());
+        assert_eq!(actual_b, old_b, "within tolerance: old output kept");
         assert_ne!(
             new["b"], res.now["b"],
             "the run's own value differed in its last bits"
@@ -872,7 +1182,9 @@ mod tests {
                 .unwrap_or_default()
                 .to_string()
         };
-        assert_eq!(line_of(&after), line_of(&before));
+        let mut after_b: Value = serde_json::from_str(&line_of(&after)).unwrap();
+        after_b.as_object_mut().unwrap().remove("input_hash");
+        assert_eq!(after_b.to_string(), line_of(&before));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

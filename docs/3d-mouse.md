@@ -64,14 +64,28 @@ section then shows two jobs in each key's row, under **Press** and **Held**; a k
 is **As a short press** does its short job when held, and one that holds Shift, Ctrl or Alt has no
 held job, since the modifier stays held for as long as the key is down. On the devices we have
 measured (SpaceMouse Pro and SpaceMouse Enterprise) each row is named by the key printed on it
-(**T**, its held job **T, held**); others show **Button N**. The SpaceMouse Enterprise starts with
-the jobs printed on its keys, and T, R and F held give the bottom, left and back views; read
-without smed, its keys start with no job, as before. The first time a device is read through smed,
+(**T**, its held job **T, held**), and every key is listed from the start, also one without a job,
+in the order the keys are printed in groups (views, V1–V3, 1–12, keyboard keys, the lock key);
+others show **Button N** once it is pressed. The SpaceMouse Enterprise starts with
+the jobs printed on its keys, and T, R and F held give the bottom, left and back views. Its keys
+1–12 start with SolidCraft's commands: Create Sketch, Line, Rectangle, Circle, Dimension and
+Finish Sketch on 1–6, Extrude, Revolve, Fillet and Hole on 7–10, Undo and Redo on 11 and 12. Read
+without smed, its keys start with no job, as before. Jobs saved before stay as they are; the
+Buttons section's reset gives these. The first time a device is read through smed,
 it takes over the calibration and button jobs saved for it read directly (smed passes its axes on
 unchanged and numbers its keys the same way), where it has none of its own; long jobs start from
 the defaults, and the direct settings stay for when it is read directly again. smed keeps the
 rotation lock: its Lock key or **Rotation lock** in the Buttons section switches it, the key's LED
 shows it, and the view then only pans and zooms.
+
+With smed 0.2 or later, the SpaceMouse Enterprise's display shows what keys 1–12 do on a press,
+with the command's icon where it has one, while SolidCraft's window has the focus; a change in the
+Buttons section shows there straight away. When the window loses the focus, smed shows its own page
+again. The display only shows the jobs: the keys run them as before. While the keys do nothing
+(Preferences, a dialog, a menu or a text field is open), its header reads "Buttons · paused".
+A key with a held job of its own shows that job's icon small in its tile's corner (a dot when the
+job has none), and a command its key would not run now, such as a sketch tool with no sketch open,
+is greyed out; nothing is greyed while the keys are paused.
 
 Older SpaceNavigators use Logitech's vendor id `046d`, so add a rule with their product id (see
 `lsusb`) instead of matching every Logitech device. A homemade device needs a rule with its own
@@ -117,6 +131,7 @@ know, is ignored:
 | `{"t":"hello","server":"MAKMOUSE","device":"MAKMOUSE"}` | The program's name (shown in Preferences) and, optionally, a name in the device's USB manufacturer or product string. A 3D mouse with that name is then left to the program, so its motion doesn't reach the view twice. |
 | `{"t":"axis","x":4.0,"y":-2.5}` | Motion since the last message, in points: it orbits as a drag of that many points would (the model follows), or pans or zooms in the current mode. Where the view can't turn (a sketch being edited and seen square on, unless **Turn sketches with the 3D mouse** is on; a flat page) an orbit pans. |
 | `{"t":"zoom","d":1.0}` | Zoom steps (8 % of the distance each); positive zooms in, as a wheel turned forward. Reverse zoom direction applies. Stops at the model only when **Stop zoom at the model** is on. |
+| `{"t":"roll","d":12.0}` | Turns the view about the line of sight, in points of a drag round the middle of the view; positive turns the model clockwise on the screen. Ignored where the view can't turn, and with **Keep the horizon level with the 3D mouse** on. |
 | `{"t":"mode","mode":"pan","on":true}` | What `axis` drives: `orbit` (the default), `pan` or `zoom` (up zooms in, 8 points a step). `"on":false` goes back to orbit. |
 | `{"t":"view","name":"iso"}` | A standard view: `front`, `back`, `left`, `right`, `top`, `bottom`, `iso`, or `fit` to frame everything. |
 
