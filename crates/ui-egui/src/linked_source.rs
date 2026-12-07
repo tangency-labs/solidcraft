@@ -232,19 +232,6 @@ fn report(app: &mut SolveApp, result: &Value, done: &str) {
 /// not allowed, or the platform keeps no times).
 pub(crate) type Stamp = Option<(std::time::SystemTime, u64)>;
 
-fn stamp(file: &str) -> Stamp {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let meta = std::fs::metadata(file).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = file;
-        None
-    }
-}
-
 /// Run `component.links` once when disk link tracking is active (`on`, non-wasm, and the design
 /// has links).
 fn query_links(session: &mut solidcraft_engine::Session, on: bool) -> Option<Value> {
@@ -254,15 +241,18 @@ fn query_links(session: &mut solidcraft_engine::Session, on: bool) -> Option<Val
     session.execute("component.links", &json!({})).ok()
 }
 
-/// Extract `(component, Stamp)` entries from a `component.links` reply.
-fn stamps_from(links: &Value) -> Vec<(u64, Stamp)> {
+/// Extract `(component, Stamp)` entries from a `component.links` reply using the exact file
+/// stamps captured by the engine in the same pass that decided `changed`.
+fn stamps_from(session: &solidcraft_engine::Session, links: &Value) -> Vec<(u64, Stamp)> {
     links["links"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|l| {
+            let component = l["component"].as_u64()?;
             let found = l["found"].as_bool() == Some(true);
-            Some((l["component"].as_u64()?, if found { stamp(l["file"].as_str()?) } else { None }))
+            let stamp = if found { session.last_link_stamps().get(&component).copied().flatten() } else { None };
+            Some((component, stamp))
         })
         .collect()
 }
@@ -288,7 +278,7 @@ fn disk_stamps(app: &mut SolveApp) -> Vec<(u64, Stamp)> {
 
 /// [`disk_stamps`] for any open design (`on`: the preference `update_changed_links`).
 pub(crate) fn stamps_of(session: &mut solidcraft_engine::Session, on: bool) -> Vec<(u64, Stamp)> {
-    query_links(session, on).as_ref().map(stamps_from).unwrap_or_default()
+    query_links(session, on).as_ref().map(|links| stamps_from(session, links)).unwrap_or_default()
 }
 
 /// Set `component`'s entry in `stamps` (each link's file as the design last read it).
@@ -307,7 +297,7 @@ pub(crate) fn note_unread(app: &mut SolveApp) {
         return;
     }
     let Some(links) = query_links(&mut app.session, app.preferences.update_changed_links) else { return };
-    let now = stamps_from(&links);
+    let now = stamps_from(&app.session, &links);
     let stale = if now.is_empty() { Vec::new() } else { changed_from(&links) };
     for (c, s) in now {
         if !app.docs.link_stamps.iter().any(|(k, _)| *k == c) {
@@ -325,7 +315,7 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
         return;
     }
     let links = query_links(&mut app.session, app.preferences.update_changed_links);
-    let now = links.as_ref().map(stamps_from).unwrap_or_default();
+    let now = links.as_ref().map(|l| stamps_from(&app.session, l)).unwrap_or_default();
     // Links met here for the first time: those whose files changed since the design last read
     // them (#9739) are read again too.
     let first: Vec<u64> = now.iter().map(|(c, _)| *c).filter(|c| !app.docs.link_stamps.iter().any(|(k, _)| k == c)).collect();

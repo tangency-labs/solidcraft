@@ -6762,6 +6762,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
     }
 
     let mut observations = Vec::new();
+    let mut recorded_stamps: std::collections::BTreeMap<u64, Option<(std::time::SystemTime, u64)>> = std::collections::BTreeMap::new();
     // How the link keeps its design: whether it keeps the design's components, and which of its
     // occurrences are flexible.
     let keeping = |c: u64| -> (bool, Vec<u64>) {
@@ -6771,65 +6772,92 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
     let links: Vec<LinkInfo> = entries
         .into_iter()
         .map(|entry| match entry {
-            ListEntry::Empty { c, name, configuration } => LinkInfo::Looked {
-                component: c,
-                configuration,
-                importer: None,
-                name,
-                path: String::new(),
-                file: String::new(),
-                found: None,
-                changed: None,
-                structure: keeping(c).0,
-                flexible: keeping(c).1,
-                state: None,
-                reason: None,
-            },
-            ListEntry::ImporterNotAllowed { c, name, configuration, importer, path, shown, reason } => LinkInfo::Looked {
-                component: c,
-                configuration,
-                importer,
-                name,
-                path,
-                file: shown,
-                found: None,
-                changed: None,
-                structure: keeping(c).0,
-                flexible: keeping(c).1,
-                state: Some(LinkState::NotAllowed),
-                reason: Some(reason),
-            },
-            ListEntry::Network { c, name, configuration, importer, path, shown, host } => LinkInfo::Network {
-                component: c,
-                configuration,
-                importer,
-                name,
-                path,
-                file: shown,
-                found: None,
-                state: LinkState::NotAllowed,
-                reason: format!("on the network location \\\\{host}, which is not allowed"),
-                host,
-            },
-            ListEntry::Device { c, name, configuration, importer, path, shown } => LinkInfo::Device {
-                component: c,
-                configuration,
-                importer,
-                name,
-                path,
-                file: shown,
-                found: None,
-                state: LinkState::Unreadable,
-                reason: "names a device, not a file".into(),
-            },
+            ListEntry::Empty { c, name, configuration } => {
+                recorded_stamps.insert(c, None);
+                let (structure, flexible) = keeping(c);
+                LinkInfo::Looked {
+                    component: c,
+                    configuration,
+                    importer: None,
+                    name,
+                    path: String::new(),
+                    file: String::new(),
+                    found: None,
+                    changed: None,
+                    structure,
+                    flexible,
+                    state: None,
+                    reason: None,
+                }
+            }
+            ListEntry::ImporterNotAllowed { c, name, configuration, importer, path, shown, reason } => {
+                recorded_stamps.insert(c, None);
+                let (structure, flexible) = keeping(c);
+                LinkInfo::Looked {
+                    component: c,
+                    configuration,
+                    importer,
+                    name,
+                    path,
+                    file: shown,
+                    found: None,
+                    changed: None,
+                    structure,
+                    flexible,
+                    state: Some(LinkState::NotAllowed),
+                    reason: Some(reason),
+                }
+            }
+            ListEntry::Network { c, name, configuration, importer, path, shown, host } => {
+                recorded_stamps.insert(c, None);
+                LinkInfo::Network {
+                    component: c,
+                    configuration,
+                    importer,
+                    name,
+                    path,
+                    file: shown,
+                    found: None,
+                    state: LinkState::NotAllowed,
+                    reason: format!("on the network location \\\\{host}, which is not allowed"),
+                    host,
+                }
+            }
+            ListEntry::Device { c, name, configuration, importer, path, shown } => {
+                recorded_stamps.insert(c, None);
+                LinkInfo::Device {
+                    component: c,
+                    configuration,
+                    importer,
+                    name,
+                    path,
+                    file: shown,
+                    found: None,
+                    state: LinkState::Unreadable,
+                    reason: "names a device, not a file".into(),
+                }
+            }
             ListEntry::LookUp { c, name, configuration, importer, path, shown, abs, any, kept_sha256, is_left_out } => {
-                let (found, presence, _) = statuses.get(&shown).cloned().unwrap_or((None, None, None));
+                let (found, presence, stamp) = statuses.get(&shown).cloned().unwrap_or((None, None, None));
+                recorded_stamps.insert(c, if found == Some(true) { stamp } else { None });
                 // Whether the file is no longer what this design last read (#9739): `null`
                 // when it isn't found, or the link keeps no digest (made before they were).
                 // A link opened without its bodies has read nothing of its file yet, so its file
-                // is not read or hashed here; when present it is unconditionally out of date.
+                // is not read or hashed here; when present it is unconditionally out of date, while
+                // still recording an unread observation token for `design.links_changed` listeners.
                 let (current, changed) = if is_left_out {
-                    (None, (found == Some(true)).then_some(true))
+                    let present = found == Some(true);
+                    let token = present.then(|| match stamp {
+                        Some((mtime, len)) => match mtime.duration_since(std::time::UNIX_EPOCH) {
+                            Ok(d) => format!("left-out:{}:{}:{}", d.as_secs(), d.subsec_nanos(), len),
+                            Err(e) => {
+                                let d = e.duration();
+                                format!("left-out:-{}:{}:{}", d.as_secs(), d.subsec_nanos(), len)
+                            }
+                        },
+                        None => "left-out:present".to_string(),
+                    });
+                    (token, present.then_some(true))
                 } else {
                     let current = kept_sha256
                         .as_ref()
@@ -6866,6 +6894,7 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
             }
         })
         .collect();
+    s.last_link_stamps = recorded_stamps;
     for (component, path, digest, read) in observations {
         crate::plugin::record_link_change(s, component, path, digest, read);
     }
@@ -10819,6 +10848,10 @@ mod tests {
             (rows[0]["name"].as_str(), &rows[0]["found"], &rows[0]["changed"], &rows[0]["state"]),
             (Some("LeftA"), &json!(true), &json!(true), &Value::Null)
         );
+        let left_a_comp = rows[0]["component"].as_u64().unwrap();
+        let left_a_change = opened.plugin_state.link_changes.get(&left_a_comp).expect("present left-out link must record unread link_change");
+        assert!(!left_a_change.read);
+        assert!(opened.last_link_stamps().get(&left_a_comp).copied().flatten().is_some(), "engine must capture stat stamp for found link");
         assert_eq!(
             (rows[1]["name"].as_str(), &rows[1]["found"], &rows[1]["changed"], &rows[1]["state"]),
             (Some("LeftGone"), &json!(false), &Value::Null, &json!("missing"))

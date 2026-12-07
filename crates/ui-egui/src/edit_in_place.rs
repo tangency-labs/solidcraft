@@ -772,6 +772,9 @@ pub(crate) fn refresh(app: &mut SolveApp) {
         app.set_localized_status(tr!("ui.edit_in_place_assembly_closed", name = &name), true);
         return;
     };
+    // Unlike inspection-only `browser_links::refresh` (`scratch_for_links`), `component.update_links`
+    // needs the pre-update `Model` feature states for face rebinding and `take_refresh` merges back via
+    // `accept_computed`, so this path keeps `session.scratch()`.
     let mut scratch = session.scratch();
     // Link paths are kept relative to the design's own file.
     scratch.path.clone_from(&session.path);
