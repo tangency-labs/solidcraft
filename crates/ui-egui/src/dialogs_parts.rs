@@ -175,21 +175,19 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel]) -> Result<Value, Str
     if let Some(grade) = f.materials.get(k.grade.unwrap_or(0)) {
         p["grade"] = json!(grade);
     }
-    let at: Vec<Value> = holes
+    let picks: Vec<Value> = holes
         .iter()
         .filter_map(|h| match h {
-            Sel::Face { point, .. } | Sel::Edge { point, .. } => Some(json!([point.x, point.y, point.z])),
+            Sel::Face { body, index, point } => Some(json!({"type": "face", "body": body, "index": index, "point": [point.x, point.y, point.z]})),
+            Sel::Edge { body, index, point } => Some(json!({"type": "edge", "body": body, "index": index, "point": [point.x, point.y, point.z]})),
             _ => None,
         })
         .collect();
-    match at.len() {
-        0 => {
-            p["point"] = json!([0.0, 0.0, 0.0]);
-            p["direction"] = json!([0.0, 0.0, 1.0]);
-        }
-        // One hole keeps the single pick's form.
-        1 => p["at"] = at.into_iter().next().unwrap_or(Value::Null),
-        _ => p["at"] = Value::Array(at),
+    if picks.is_empty() {
+        p["point"] = json!([0.0, 0.0, 0.0]);
+        p["direction"] = json!([0.0, 0.0, 1.0]);
+    } else {
+        p["picks"] = Value::Array(picks);
     }
     // Flipped, the part turns over where it sits: in each hole picked, or at the origin.
     if k.flip {
@@ -504,7 +502,7 @@ fn dimension_label(key: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel::api::record::Vec3;
+    use cad_values::Vec3;
 
     fn lib() -> Vec<Family> {
         families(&json!({"families": [
@@ -772,8 +770,8 @@ mod tests {
         assert_eq!(picked("bearing", 8.0), None);
     }
 
-    /// A hole pick seats the part (`at`), several picks seat it in each hole (#9341); without one
-    /// it goes to the origin along Z.
+    /// A hole pick seats the part (`picks`, preserving the picked face or edge), several picks
+    /// seat it in each hole (#9341, #27268); without one it goes to the origin along Z.
     #[test]
     fn insert_params_for_picks() {
         let l = lib();
@@ -792,10 +790,19 @@ mod tests {
         };
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
-        assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0]}));
+        assert_eq!(
+            p,
+            json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "picks": [{"type": "face", "body": "Body1", "index": 3, "point": [5.0, 0.0, 10.0]}]})
+        );
         let rim = Sel::Edge { body: "Body1".into(), index: 7, point: Vec3::new(25.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, &[hole, rim]).unwrap();
-        assert_eq!(p["at"], json!([[5.0, 0.0, 10.0], [25.0, 0.0, 10.0]]));
+        assert_eq!(
+            p["picks"],
+            json!([
+                {"type": "face", "body": "Body1", "index": 3, "point": [5.0, 0.0, 10.0]},
+                {"type": "edge", "body": "Body1", "index": 7, "point": [25.0, 0.0, 10.0]},
+            ])
+        );
         assert!(p.get("point").is_none());
         let k = Pt {
             family: 1,
@@ -837,7 +844,10 @@ mod tests {
             sized: false,
         };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
-        assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0], "flip": true}));
+        assert_eq!(
+            p,
+            json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "picks": [{"type": "face", "body": "Body1", "index": 3, "point": [5.0, 0.0, 10.0]}], "flip": true})
+        );
         let p = insert_params(&l, &k, &[]).unwrap();
         assert_eq!(p["flip"], true, "{p}");
         let p = insert_params(&l, &Pt { flip: false, ..k }, std::slice::from_ref(&hole)).unwrap();
@@ -917,7 +927,7 @@ mod tests {
         let name = chosen(&h)["size"].clone();
         assert_eq!(name, json!("M2"), "the dialog opens on the family's default: {:?}", chosen(&h));
         // The person picks that same size in the list: the control reports the pick.
-        crate::dialogs_thread::tests::choose(&mut h, "pt_size", "M2");
+        crate::dialogs_thread::tests::choose(&mut h, "Size", "M2");
         h.frames(3);
         // Then a hole that would size the part to M6.
         let body = crate::open_meshing::session_world(&h.app.session).bodies.first().map(|b| b.name.clone()).unwrap();

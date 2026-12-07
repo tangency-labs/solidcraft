@@ -70,14 +70,14 @@ in this order:
 2. the `solidcraft-cli` it downloaded earlier for its own version;
 3. a `solidcraft-cli` on `PATH` (an installed SolidCraft), when it is the same minor version or newer;
 4. otherwise it downloads its own version's `solidcraft-cli` once: this platform's CLI archive from
-   the GitHub release `v<version>` (about 100 MB; about 200 MB for the universal macOS one), checked
+   the GitHub release `v<version>` (about 100 MB), checked
    against that release's `SHA256SUMS.txt` before anything runs (a mismatch is refused and
    deleted). It prints one line to stderr while it does, and keeps the binary in the user cache:
    `~/.cache/solidcraft/cli/<version>/` (or `$XDG_CACHE_HOME`), `~/Library/Caches/solidcraft/cli/<version>/`
    on macOS, `%LOCALAPPDATA%\solidcraft\cli\<version>\` on Windows.
 
-There are archives for Linux x86_64 and aarch64 (glibc), macOS (universal, notarized as released),
-Windows x64, x86 and arm64, and FreeBSD x86_64. `SOLIDCRAFT_NO_DOWNLOAD=1` turns the download off;
+There are archives for Linux x86_64 and aarch64 (glibc), macOS Apple silicon and Intel
+(notarized as released), Windows x64, x86 and arm64, and FreeBSD x86_64. `SOLIDCRAFT_NO_DOWNLOAD=1` turns the download off;
 with nothing else found, the command says what to do instead. `SOLIDCRAFT_DOWNLOAD_URL` names
 another folder holding the release's files (a mirror, or `file://`).
 
@@ -223,7 +223,7 @@ Windows. Its `python` job ([releasing.md](releasing.md#python-packages)) makes:
 - **The CLI archives the client downloads**: each platform's released `solidcraft-cli` alone, taken
   from its package rather than rebuilt (the same, signed bytes), with the licence files:
   `solidcraft-cli-<version>-linux-<arch>.tar.gz`, `-freebsd-x86_64.tar.gz`,
-  `-windows-<arch>.zip`. macOS has its notarized `solidcraft-cli-<version>-macos-universal.zip`
+  `-windows-<arch>.zip`. macOS has its notarized `solidcraft-cli-<version>-macos-<arch>.zip`
   already. They are release assets, so `SHA256SUMS.txt` lists them.
 - **Versions** follow PEP 440: `0.52.0`, `0.52.0rc1`, and `0.52.0.dev<date><run><attempt>` for a
   nightly. The bindings keep the release's own version (`RELEASE` in `_generated`), which names the

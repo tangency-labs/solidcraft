@@ -32,7 +32,7 @@ fn secondary_alignment_script_replays_persistent_axis_and_planar_references() {
     assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);
     let st = s.model.state();
     let a = s.doc.find_component("A").unwrap();
-    let face = solidcraft_doc::joints::face_name_at(&s.doc, &st, a, solidcore_record::Vec3::new(20.0, 10.0, 5.0), false).unwrap();
+    let face = solidcraft_doc::joints::face_name_at(&s.doc, &st, a, cad_values::Vec3::new(20.0, 10.0, 5.0), false).unwrap();
     run(&mut s, "joint.edit", json!({"joint":"Aligned","a_alignment":{"face":face,"reverse":true}}));
     let t = replay(&script(&mut s));
     assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);
@@ -318,7 +318,12 @@ fn a_column_for_a_text_parameter_leaves_the_table_out() {
     let mut s = Session::default();
     plate(&mut s);
     // The script does not create text parameters, so a replay would have no `Label` to configure.
-    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam { name: "Label".into(), text: "Plate".into(), comment: String::new() });
+    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam {
+        name: "Label".into(),
+        text: "Plate".into(),
+        comment: String::new(),
+        built: false,
+    });
     run(&mut s, "config.configure", json!({"params": ["Label"]}));
     left_out(&mut s, "parameter `Label`");
 }

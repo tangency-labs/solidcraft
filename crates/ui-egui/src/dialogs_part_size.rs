@@ -262,7 +262,7 @@ pub fn commands(app: &SolveApp, k: &Resize) -> Result<Vec<(String, Value)>, Stri
 mod tests {
     use super::*;
     use crate::context_menu::{self, Target};
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::MeshGeom;
 

@@ -26,9 +26,9 @@
 //! The Chamfer Type choice is a row of icon buttons rather than a drop-down: the modes differ
 //! in shape, and a picture of each shape names it better than a line of text.
 
+use cad_values::{Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Map, Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -541,6 +541,21 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
     let Some(sk) = state.sketch(sid).map(|s| &s.sketch) else { return false };
     let Some(pattern) = sk.patterns.iter().find(|p| p.id == id) else { return false };
     let input = |key: &str, fallback: String| pattern.expressions.get(key).cloned().unwrap_or(fallback);
+    let spacing_text = |second: bool, key: &str, value: f64| {
+        sk.constraints
+            .iter()
+            .find_map(|c| match &c.kind {
+                solidcraft_engine::sketch::ConstraintKind::PatternSpacing { pattern: p, second: s, .. } if *p == pattern.id && *s == second => Some(
+                    c.param
+                        .as_deref()
+                        .and_then(|p| app.session.doc.param(p))
+                        .map(|p| p.expr.clone())
+                        .unwrap_or_else(|| app.session.doc.design_length(value).1),
+                ),
+                _ => None,
+            })
+            .unwrap_or_else(|| input(key, format!("{value} mm")))
+    };
     let kind = match &pattern.kind {
         SketchPatternKind::Circular { count, angle, alignment, reversed, .. } => Mod::PatternCirc {
             count: pattern.count_expression.clone().unwrap_or_else(|| input("count", count.to_string())),
@@ -559,9 +574,9 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
                 copy_at_end: row.copy_at_end,
                 copy_at_end2: row2.copy_at_end,
                 count: input("count", count.to_string()),
-                spacing: input("spacing", format!("{spacing} mm")),
+                spacing: spacing_text(false, "spacing", *spacing),
                 count2: input("count2", count2.to_string()),
-                spacing2: input("spacing2", format!("{spacing2} mm")),
+                spacing2: spacing_text(true, "spacing2", *spacing2),
                 alignment: if *alignment == PatternAlignment::Left { PatternAlignment::Right } else { *alignment },
                 alignment2: if *alignment2 == PatternAlignment::Left { PatternAlignment::Right } else { *alignment2 },
                 reversed: *reversed ^ (*alignment == PatternAlignment::Left),

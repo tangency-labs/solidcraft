@@ -432,6 +432,7 @@ unisolate	false
 update	false
 warning	false
 web	false
+wedge	false
 weld	false
 weld_face_concave	false
 weld_face_convex	false

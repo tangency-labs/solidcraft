@@ -3197,13 +3197,43 @@ fn kept_straight_edge_corner(
 /// [`OffsetFailure::ReachUncertified`] as above; [`SolidError::InvalidInput`] for a
 /// vanishing plane normal; those of the exact classes' proof ([`implicit::lies_on`]) and
 /// of the Bézier extraction; a cancel; [`SolidError::NotFound`] for a dangling id.
-#[allow(clippy::too_many_lines)] // the edges' and the corners' bounds
 pub fn local_extension_reach(
     k: &Kernel,
     b: &Brep,
     faceuse: FaceuseId,
     moved: &[(FaceId, &Surface)],
     kept: &[(FaceId, &Surface)],
+    tangency_tol_radians: f64,
+    bounds: &mut EdgeBounds,
+) -> Result<Option<LocalReach>> {
+    local_extension_reach_across(
+        k,
+        b,
+        faceuse,
+        moved,
+        kept,
+        &[],
+        tangency_tol_radians,
+        bounds,
+    )
+}
+
+/// [`local_extension_reach`] where the move leaves out the faces `bands` (each with its two
+/// neighbours: a band the move closes, `set_eliminated_bands`): across an edge onto such a
+/// band, the surface met is the band's other neighbour's, which the face's new surface meets
+/// directly once the band is gone (solidcraft#19904).
+///
+/// # Errors
+///
+/// Those of [`local_extension_reach`].
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // the edges' and the corners' bounds
+pub fn local_extension_reach_across(
+    k: &Kernel,
+    b: &Brep,
+    faceuse: FaceuseId,
+    moved: &[(FaceId, &Surface)],
+    kept: &[(FaceId, &Surface)],
+    bands: &[(FaceId, [FaceId; 2])],
     tangency_tol_radians: f64,
     bounds: &mut EdgeBounds,
 ) -> Result<Option<LocalReach>> {
@@ -3303,6 +3333,12 @@ pub fn local_extension_reach(
             let other_face = match radial {
                 Some(r) => eu::face(b, r)?,
                 None => None,
+            };
+            // across a band the move leaves out, the face beyond it
+            let other_face = match bands.iter().find(|(g, _)| Some(*g) == other_face) {
+                Some(&(_, [x, y])) if Some(x) == own_face => Some(y),
+                Some(&(_, [x, _])) => Some(x),
+                None => other_face,
             };
             let other_moved = radial.is_some() && is_moved(other_face);
             // where both surfaces stay they meet at the edge: nothing to reach; (solidcraft#18252)
