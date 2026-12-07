@@ -44,6 +44,7 @@ pub mod exchange;
 pub mod faces;
 pub mod foot_blend;
 pub mod hatch;
+pub mod history;
 pub mod held;
 pub mod lines;
 pub mod modelling;

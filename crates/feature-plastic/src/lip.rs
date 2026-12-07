@@ -7,13 +7,13 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec3};
 use solidcore_record::brep::{Brep, Curve, Frame, Surface};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::affine::loop_crosses_itself;
-pub use solidcraft_kernel::lip_refusal::LipRefusal;
+pub use solidcraft_kernel::api::LipRefusal;
 use solidcraft_math::prelude::*;
 
+use solidcore_record::brep::history::{Change, FaceOrigin, FaceProv};
+use solidcraft_kernel::Body;
 use solidcraft_kernel::affine::{LoopPlacement, loop_placement};
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
-use solidcraft_kernel::body::Body;
-use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel::offset::{Surf, surf_of};
 use solidcraft_kernel::{KernelError, Result, guard};
 
@@ -454,15 +454,15 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
         // rises from (the band's inner wall along the edge it runs beside), and the band's top
         // an offset of the face.
         let loop_edges: Vec<Option<usize>> = along.iter().map(|u| asm.edges.get(u.edge as usize).and_then(|e| e.source)).collect();
-        let mut history: Vec<FaceProv> = solidcraft_kernel::record::kept_except(rec.faces.len(), fi).collect();
-        history.push(solidcraft_kernel::record::from_face(0, fi, Change::Modified));
+        let mut history: Vec<FaceProv> = solidcraft_kernel::api::history::kept_except(rec.faces.len(), fi).collect();
+        history.push(solidcraft_kernel::api::history::from_face(0, fi, Change::Modified));
         for _ in 0..2 {
             for e in &loop_edges {
                 let e = e.ok_or_else(|| fail("a loop edge the body doesn't have"))?;
-                history.push(solidcraft_kernel::record::generated(vec![FaceOrigin::Edge { operand: 0, edge: e }]));
+                history.push(solidcraft_kernel::api::history::generated(vec![FaceOrigin::Edge { operand: 0, edge: e }]));
             }
         }
-        history.push(solidcraft_kernel::record::generated(vec![FaceOrigin::Offset { operand: 0, face: fi }]));
+        history.push(solidcraft_kernel::api::history::generated(vec![FaceOrigin::Offset { operand: 0, face: fi }]));
         asm.face(rest);
         for w in walls {
             asm.face(w);

@@ -11,12 +11,12 @@ use super::flat::Flat;
 use super::strip::{Crossing, Cut, Run, cut_loop, runs_in, trace};
 use super::{Wrap, arr, fail, meets, refusal};
 use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
+use solidcore_record::brep::history::{Change, FaceProv};
 use solidcore_record::brep::{Curve, Curve2, Frame, Surface};
+use solidcraft_kernel::Body;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
-use solidcraft_kernel::body::Body;
-use solidcraft_kernel::history::{Change, FaceProv};
-use solidcraft_kernel::numbered::NumberedRegion;
 use solidcraft_kernel::{KernelError, Result};
+use solidcraft_math::numbered::NumberedRegion;
 use solidcraft_math::prelude::*;
 
 /// A vertex of the profiles' pieces: a loop's corner (region, loop, segment) or a crossing.
@@ -284,7 +284,7 @@ impl<'a> Chain<'a> {
                             (b, t, f, true)
                         }
                     };
-                    added.push((face, solidcraft_kernel::record::profile(nl.numbers(piece.of))));
+                    added.push((face, solidcraft_kernel::api::history::profile(nl.numbers(piece.of))));
                     pieces.push(Built { base, top, seg: *seg, exact });
                 }
                 per_loop.push(pieces);
@@ -333,7 +333,7 @@ impl<'a> Chain<'a> {
                         }
                     };
                     caps.push(added.len());
-                    added.push((face, solidcraft_kernel::record::cap(true)));
+                    added.push((face, solidcraft_kernel::api::history::cap(true)));
                 }
             }
             caps_of.push(caps);
@@ -413,7 +413,7 @@ impl<'a> Chain<'a> {
                     shell,
                     domain: if keeps_box { face.domain } else { None },
                 };
-                kept.push((f, solidcraft_kernel::record::from_face(0, record_face, change)));
+                kept.push((f, solidcraft_kernel::api::history::from_face(0, record_face, change)));
             }
         }
         let mut removed = vec![fi];
