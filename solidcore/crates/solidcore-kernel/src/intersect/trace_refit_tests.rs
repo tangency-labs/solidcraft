@@ -42,6 +42,13 @@ fn path(t: f64) -> ([f64; 2], [f64; 2]) {
 /// the end, each span a cubic Hermite piece (inner knots three times), the 3D curve the path's
 /// image and the UV curve the path, on one knot vector.
 fn trace() -> (Vec<f64>, Curve, Curve) {
+    trace_of(path)
+}
+
+/// [`trace`] along any UV path (a point and its derivative at each parameter).
+type Path = fn(f64) -> ([f64; 2], [f64; 2]);
+
+fn trace_of(path: Path) -> (Vec<f64>, Curve, Curve) {
     let mut ts = vec![0.0, 1e-7, 3e-6, 5e-5, 1e-3];
     ts.extend((1..40).map(|i| f64::from(i) / 40.0));
     ts.extend([1.0 - 4e-5, 1.0 - 1e-6, 1.0]);
@@ -186,4 +193,59 @@ fn a_member_off_any_proved_surface_or_off_the_family_is_left_as_it_is() {
         assert!(refit_trace(&k, &[TraceMember::Space(&c3)], 1e-4, -bad.abs() - 1.0).is_err());
     }
     assert!(refit_trace(&k, &[], 1e-4, 0.0).is_err());
+}
+
+/// The path `(0.6 t, 0.5 + 0.2 sin 3t)`: it starts on the domain's edge `u = 0`.
+fn from_the_edge(t: f64) -> ([f64; 2], [f64; 2]) {
+    (
+        [0.6 * t, 0.5 + 0.2 * det::sin(3.0 * t)],
+        [0.6, 0.6 * det::cos(3.0 * t)],
+    )
+}
+
+/// The path `(0, 0.1 + 0.8 t + 0.05 sin 3t)`: it runs along the domain's edge `u = 0`.
+fn along_the_edge(t: f64) -> ([f64; 2], [f64; 2]) {
+    (
+        [0.0, 0.1 + 0.8 * t + 0.05 * det::sin(3.0 * t)],
+        [0.0, 0.8 + 0.15 * det::cos(3.0 * t)],
+    )
+}
+
+#[test]
+fn a_trace_touching_the_domain_edge_is_refitted_inside_the_domain_or_left_as_it_is() {
+    let k = Kernel::default();
+    let s = saddle();
+    for path in [from_the_edge as Path, along_the_edge] {
+        let (ts, c3, c2) = trace_of(path);
+        let refit = refit_trace(
+            &k,
+            &[TraceMember::Space(&c3), TraceMember::OnSurface(&c2, &s)],
+            1e-4,
+            1e-3,
+        )
+        .unwrap();
+        let Some(fit) = refit else {
+            continue;
+        };
+        let (f2, s2) = (nl(&fit.curves[1]), nl(&c2));
+        // never outside the surface's domain: every control point in the unit square
+        for q in f2.cpts() {
+            assert!(
+                (0.0..=1.0).contains(&q.x) && (0.0..=1.0).contains(&q.y),
+                "{q:?}"
+            );
+        }
+        assert_eq!(f2.cpts().first(), s2.cpts().first());
+        let mut samples: Vec<f64> = (0..=2000).map(|i| f64::from(i) / 2000.0).collect();
+        samples.extend(ts.iter().copied());
+        for t in samples {
+            let (a, b) = (at(&f2, t), at(&s2, t));
+            let gap = (image(a.x, a.y) - image(b.x, b.y)).length();
+            assert!(
+                gap <= fit.bounds[1],
+                "UV image at {t}: {gap} > {}",
+                fit.bounds[1]
+            );
+        }
+    }
 }
