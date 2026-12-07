@@ -212,26 +212,35 @@ impl Page {
         }
     }
 
-    /// An elliptic conic piece as an `A` command to its end, through the exact conversion the
-    /// DXF writer uses for its ELLIPSE arcs (the kernel's). None for anything else.
+    /// An elliptic conic piece as an `A` command to its end. A rational quadratic with weight
+    /// `w < 1` is the arc `centre + U cos t + V sin t`, `t` from `-acos w` to `acos w`, with
+    /// `centre = m - (apex - m) w²/(1 - w²)` (`m` the chord's midpoint), `U = (m - centre)/w` and
+    /// `V = (b - m)/sin(acos w)`; SVG wants that ellipse's semi-axes and the turn of its first
+    /// axis, which come from the conjugate pair `U`, `V`. None for anything else.
     fn elliptic_arc(&self, s: &Seg2) -> Option<String> {
-        if !matches!(s, Seg2::Conic { w, .. } if *w < 1.0) {
+        let Seg2::Conic { a, apex, b, w } = *s else { return None };
+        if !(w > 1e-9 && w < 1.0 - 1e-9) {
             return None;
         }
-        let shapes = crate::path_shapes(crate::DxfPath::Open(std::slice::from_ref(s)), crate::DxfPathStyle::Exact).ok()?;
-        let [crate::DxfShape::Ellipse { c, major, ratio, t0, t1 }] = shapes.as_slice() else { return None };
-        // The end parameter may be given past a turn (or before it): the sweep is t0 to t1 counter-clockwise.
-        let (rx, sweep) = (major.len(), (t1 - t0).rem_euclid(TAU));
-        if !(rx > 0.0 && sweep > 0.0 && sweep < TAU) {
+        let m = (a + b) * 0.5;
+        let centre = m - (apex - m) * (w * w / (1.0 - w * w));
+        let half = w.acos();
+        let (u, v) = ((m - centre) * (1.0 / w), (b - m) * (1.0 / half.sin()));
+        // The semi-axes are the singular values of [U V]: r² = (p ± sqrt(p² - 4q²)) / 2.
+        let (p, q) = (u.len2() + v.len2(), u.cross(v));
+        let root = (p * p - 4.0 * q * q).max(0.0).sqrt();
+        let (rx, ry) = (((p + root) * 0.5).sqrt(), ((p - root) * 0.5).max(0.0).sqrt());
+        // The longest radius `U cos t + V sin t` is at tan 2t = 2 U.V / (|U|² - |V|²).
+        let t = 0.5 * (2.0 * u.dot(v)).atan2(u.len2() - v.len2());
+        let axis = u * t.cos() + v * t.sin();
+        if !(centre.is_finite() && rx.is_finite() && ry > 1e-12 * rx && axis.len2() > 0.0 && q != 0.0) {
             return None;
         }
-        // The parameters run counter-clockwise; the piece itself may run the other way.
-        let at = |t: f64| *c + *major * t.cos() + major.perp() * (ratio * t.sin());
-        let ccw = s.start().dist(at(*t0)) <= s.start().dist(at(*t1));
-        // The page's Y points down, so a counter-clockwise turn here has SVG's sweep flag 0 (as
-        // `arc_to`) and the axis's angle changes sign.
-        let rotation = -major.angle().to_degrees();
-        Some(format!("A{} {} {} {} {} {}", self.len(rx), self.len(rx * ratio), num(rotation), u8::from(sweep > PI), u8::from(!ccw), self.xy(s.end())))
+        // The page's Y points down, so the axis's turn changes sign, and a counter-clockwise arc
+        // here (U x V > 0: t grows counter-clockwise) has SVG's sweep flag 0, as in `arc_to`. The
+        // arc turns 2 acos w < half a turn, so it is never SVG's large arc.
+        let rotation = -axis.angle().to_degrees();
+        Some(format!("A{} {} {} 0 {} {}", self.len(rx), self.len(ry), num(rotation), u8::from(q < 0.0), self.xy(b)))
     }
 }
 
