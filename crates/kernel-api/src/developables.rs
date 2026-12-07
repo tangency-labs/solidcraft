@@ -1,0 +1,104 @@
+//! Developable surfaces laid flat ([`Developables`]): a plane's, a cylinder's or a cone's chart
+//! (the map of its parameters onto the plane that keeps lengths) at a depth along its normal,
+//! curves of its parameters carried through it, and the cubic pieces that follow a curve
+//! carried into the flat, each proved within a tolerance of it. General to any kernel: what a
+//! sheet is made of, and where its neutral surface lies through the thickness, is the
+//! application's.
+
+use cad_values::{Seg2, Vec2, Vec3};
+use solidcore_record::brep::{Curve, Curve2, Surface};
+
+use crate::Backend;
+
+/// A curve of a surface's parameters laid flat ([`Developables::flatten_curves`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlatEdge {
+    /// A line or a circular arc, exact up to the rounding of its ends.
+    Seg(Seg2),
+    /// The curve's control points carried by a linear chart: the same kind of curve, exact up to
+    /// the rounding of its points.
+    Curve(Curve2),
+    /// Cubic spans in order, each proved within the target of the curve laid flat.
+    Spans(Vec<Seg2>),
+}
+
+/// Why a kernel does not lay a surface's parameters flat ([`Developables`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevelopRefused {
+    /// A cylinder's radius, or its radius at the depth, is not above 0.
+    Radius,
+    /// A cone's half angle is not strictly between 0 and a quarter turn.
+    HalfAngle,
+    /// A point on a cone's apex, or past it at the depth, where the chart has no direction.
+    Apex,
+    /// A curve no spans within the kernel's budget are proved to follow within the target.
+    NotCertified,
+    /// A number of the surface, the depth or a point that is not finite.
+    NotFinite,
+    /// A surface or curve the chart does not read: not a plane, a cylinder or a cone, or a curve
+    /// that is not a B-spline of its parameters.
+    Unreadable,
+}
+
+/// A kernel's developable surfaces ([`crate::OpKind::Developables`]).
+pub trait Developables: Backend {
+    /// A piece of a curve's parameter over which the curve is smooth, in the kernel's own form.
+    type Smooth: Clone + std::fmt::Debug + PartialEq + Send + Sync;
+    /// The relative rounding a cubic piece's control points carry ([`Developables::hermite_cubic`]).
+    const HERMITE_ROUNDING: f64;
+
+    /// The flat point of `surface`'s parameters `uv`, the surface laid flat at `depth` along its
+    /// normal (its neutral surface).
+    ///
+    /// # Errors
+    ///
+    /// [`DevelopRefused`]: a chart the surface at that depth does not have, or a number that is
+    /// not finite.
+    fn chart_point(&self, surface: &Surface, depth: f64, uv: [f64; 2]) -> Result<[f64; 2], DevelopRefused>;
+    /// The parameters of the flat point `p`: [`Developables::chart_point`] undone. On a cone the
+    /// angle is in the turn nearest `near_u`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Developables::chart_point`].
+    fn chart_param(&self, surface: &Surface, depth: f64, p: [f64; 2], near_u: f64) -> Result<[f64; 2], DevelopRefused>;
+    /// The chart's partial derivatives at `uv`, `[∂/∂u, ∂/∂v]`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Developables::chart_point`].
+    fn chart_jacobian(&self, surface: &Surface, depth: f64, uv: [f64; 2]) -> Result<[[f64; 2]; 2], DevelopRefused>;
+    /// Each curve of `surface`'s parameters laid flat at `depth`, in order: exactly where the
+    /// chart keeps it a line, an arc or a Bézier of its kind, else by cubic spans each proved
+    /// within `target` of it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Developables::chart_point`]; [`DevelopRefused::NotCertified`] for a curve no spans
+    /// within the kernel's budget are proved to follow within `target`.
+    fn flatten_curves(&self, surface: &Surface, depth: f64, curves: &[Curve2], target: f64) -> Result<Vec<FlatEdge>, DevelopRefused>;
+
+    /// The pieces of `curve` from parameter `span[0]` to `span[1]` over which it is smooth, in
+    /// order, each with bounds on its first four derivatives. `None` for a curve whose pieces
+    /// cannot be had or a range it does not cover.
+    fn smooth_pieces(&self, curve: &Curve, span: [f64; 2]) -> Option<Vec<Self::Smooth>>;
+    /// The piece of the parameter.
+    fn smooth_span(&self, piece: &Self::Smooth) -> [f64; 2];
+    /// At least the length of each of the curve's first four derivatives anywhere on the piece.
+    fn smooth_rates(&self, piece: &Self::Smooth) -> [f64; 4];
+    /// At most how far a point of the piece lies from the curve at the same parameter.
+    fn smooth_slack(&self, piece: &Self::Smooth) -> f64;
+    /// The curve's point and first derivative at `t`.
+    fn smooth_at(&self, piece: &Self::Smooth, t: f64) -> Option<(Vec3, Vec3)>;
+    /// A bound on the length of the fourth derivative of a map of a curve, from bounds on the
+    /// curve's first four derivatives and the map's.
+    fn hermite_fourth(&self, c: [f64; 4], g: [f64; 4]) -> f64;
+    /// How far a cubic piece over a step `h` lies at most from the carried curve it follows.
+    fn hermite_remainder(&self, h: f64, fourth: f64) -> f64;
+    /// The parameters across `span`, in order, between which cubic pieces stand proved within
+    /// `tol` of the curve they follow, `off(t0, t1)` bounding the piece from `t0` to `t1`.
+    fn hermite_nodes(&self, off: &dyn Fn(f64, f64) -> Option<f64>, span: [f64; 2], tol: f64) -> Option<Vec<f64>>;
+    /// The cubic from `p0`, leaving it at the rate `d0`, to `p3`, reaching it at the rate `d3`,
+    /// over a step `h` of the parameter.
+    fn hermite_cubic(&self, p0: Vec2, d0: Vec2, p3: Vec2, d3: Vec2, h: f64) -> Seg2;
+}

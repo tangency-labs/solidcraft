@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use super::profile::{simple_loops_with_data, to_local, Loop2, Region2, Seg2};
-use super::read::{planar_pieces, principal, Run};
+use super::read::{planar_pieces, principal, short_line, Run};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
 use crate::geom::vector3d::Vec3;
@@ -552,6 +552,7 @@ fn planar_face_regions_with_data<T: Clone>(
                 // no closer than the kernel holds the edge
                 let tol = tol.max(edge::tolerance(b, e)?);
                 let read = planar_pieces(k, &run, frame, tol, &mut work, true)
+                    .or_else(|| short_line(k, &run, frame, tol).map(|s| vec![s]))
                     .ok_or_else(|| refused("an edge not read exactly in the plane"))?;
                 // The callback's flag distinguishes one whole-edge segment from
                 // emitted subpieces; merged source sets cannot name each subpiece.

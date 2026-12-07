@@ -504,6 +504,43 @@ fn a_lost_note_is_listed() {
     assert_eq!(of_kind(&checked(&mut s, json!({})), "lost"), [named("note", &note)]);
 }
 
+/// A finish mark: a line, and two texts that prompt for the roughness, one of them also reading the
+/// sheet's number.
+fn finish_mark(s: &mut Session) -> Value {
+    let field = |source: &str, key: &str| json!({"field": {"source": source, "key": key}});
+    let pieces = json!([
+        {"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}},
+        {"text": {"at": [0, 1], "content": [{"text": "Ra "}, field("prompt", "ra")]}},
+        {"text": {"at": [0, 5], "content": [field("prompt", "ra"), {"text": " on "}, field("sheet", "number")]}}
+    ]);
+    run(s, "drawing.symbol.define", json!({"name": "Finish", "pieces": pieces}))["symbol"].clone()
+}
+
+/// A placed symbol on the chamfer's edge is lost with it, as a note is (#13063); one on the sheet
+/// reads no model. A prompt a placement doesn't answer is one empty field, however many of its
+/// texts read it; an answered one, and the sheet's own fields, are none.
+#[test]
+fn a_lost_placement_and_its_unanswered_prompt_are_listed() {
+    let (mut s, chamfer) = plate();
+    let (sheet, view) = drawn(&mut s);
+    let mark = finish_mark(&mut s);
+    let edge = json!({"edge": {"view": ids::encode(view), "edge": [50, 0, 8]}});
+    let on_edge = run(&mut s, "drawing.symbol.place", json!({"symbol": mark, "anchor": edge, "at": [60, 40]}))["placement"].clone();
+    let answered = json!({"symbol": mark, "anchor": {"sheet": ids::encode(sheet)}, "at": [20, 20], "answers": {"ra": "1.6"}});
+    run(&mut s, "drawing.symbol.place", answered);
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "lost").is_empty(), "{reply}");
+    let block = ("title_block".to_string(), ids::encode(sheet));
+    assert_eq!(of_kind(&reply, "empty_field"), [named("symbol", &on_edge), block], "{reply}");
+    let finding = reply["findings"].as_array().unwrap().iter().find(|f| f["object"]["kind"] == "symbol").unwrap();
+    assert_eq!((&finding["field"], &finding["why"]), (&json!("prompt.ra"), &json!("prompt.ra has no value")), "{finding}");
+    assert!(finding.get("cell").is_none(), "{finding}");
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.delete", json!({"feature": chamfer}));
+    });
+    assert_eq!(of_kind(&checked(&mut s, json!({})), "lost"), [named("symbol", &on_edge)]);
+}
+
 /// A component, Bolt, of a 10 x 10 x 40 mm box called Shank, placed once; a drawing of the design,
 /// open, with a front view at 1:1 and a parts list on its sheet. The view, the list and the Bolt's
 /// occurrence.
@@ -661,6 +698,41 @@ fn a_dimension_off_the_paper_is_listed() {
         let table = run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": kind, "set": set}))["table"].clone();
         let reply = checked(&mut s, json!({}));
         assert!(of_kind(&reply, "outside_sheet").contains(&named("table", &table)), "{kind}: {reply}");
+    }
+}
+
+/// A near-border radius and overall width fit with a negative offset. The same measurements
+/// with an explicit positive offset keep their placement, even when it takes them off the paper.
+#[test]
+fn default_radial_and_overall_dimensions_fit_inside_the_sheet_border() {
+    let radius = 12.0;
+    let rim = radius * std::f64::consts::FRAC_1_SQRT_2;
+    let radial = json!({"radial": {"edge": [80.0 - radius + rim, 0.0, 30.0 - radius + rim]}});
+    let overall = json!({"overall": {"body": "Box"}});
+    for (is_radial, x, kind, value) in [(true, 370.0, radial, radius), (false, 200.0, overall, 80.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+        if is_radial {
+            run(&mut s, "solid.fillet", json!({"edges": [[80, 20, 30]], "radius": radius, "body": "Box"}));
+        }
+        let sheet = json!("Sheet 1");
+        run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+        let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [x, 271.0]}));
+        let view = &view["view"];
+        let automatic = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind}));
+        let explicit = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind, "offset_mm": 10.0}));
+        let drawing = Arc::clone(s.drawing("test").unwrap());
+        let sheet_record = &drawing.sheets[0];
+        let space = sheet_record.drawing_space().unwrap();
+        let shown = crate::drawing_scene::as_shown(&mut s, &drawing, sheet_record.id).unwrap();
+        let automatic_id = id(&automatic["dimension"]);
+        let bounds = shown.objects.iter().find(|object| object.object == automatic_id).unwrap().bounds_mm;
+        assert!(space.contains(bounds.min) && space.contains(bounds.max), "{kind} draws at {bounds:?} outside {space:?}");
+        assert!((automatic["value"].as_f64().unwrap() - value).abs() < 1e-9, "{automatic}");
+        assert_eq!(automatic["record"]["offset_mm"], json!(-10.0));
+        assert_eq!(explicit["record"]["offset_mm"], json!(10.0));
+        let reply = checked(&mut s, json!({"sheet": sheet}));
+        assert_eq!(of_kind(&reply, "outside_sheet"), [named("dimension", &explicit["dimension"])], "{kind}: {reply}");
     }
 }
 
