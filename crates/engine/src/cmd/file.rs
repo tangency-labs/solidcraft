@@ -2767,7 +2767,7 @@ fn unreadable_design(path: &str, reason: &str) -> EngineError {
         return error;
     }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
-    if matches!(extension.to_ascii_lowercase().as_str(), "sc" | "solidcraft" | "json") {
+    if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
         return EngineError::Other(format!("{path}: {reason}"));
     }
     let kind = if extension.is_empty() { "this file".to_string() } else { format!(".{extension} files") };
