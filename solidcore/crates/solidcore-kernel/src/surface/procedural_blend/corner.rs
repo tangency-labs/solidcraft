@@ -711,6 +711,36 @@ impl SetbackFill {
         Ok(fill)
     }
 
+    /// Whether the definition holds `faces` and `rounds` number for number as the rule
+    /// ([`fill_hole_counted`]) reads them: the faces as they are, and each round's rails'
+    /// direction, end and side and its NURBS form (`with_nurb`, all the rule takes of its
+    /// surface). The rule is a function of those, so where they are the same numbers the
+    /// refill is the same call and makes the same fill.
+    ///
+    /// # Errors
+    ///
+    /// Those of making a round's NURBS form.
+    pub fn holds(&self, k: &Kernel, faces: &[Face], rounds: &[Round<'_>]) -> Result<bool> {
+        if self.faces.as_slice() != faces || self.rounds.len() != rounds.len() {
+            return Ok(false);
+        }
+        for (own, round) in self.rounds.iter().zip(rounds) {
+            if own.along != round.along
+                || own.end.to_bits() != round.end.to_bits()
+                || own.corner_above != round.corner_above
+            {
+                return Ok(false);
+            }
+            let ours = crate::topology::brep::p3::with_nurb(k, &own.surface)?;
+            let theirs = crate::topology::brep::p3::with_nurb(k, round.surface)?;
+            match (ours, theirs) {
+                (Some(a), Some(b)) if same_form(&a, &b) => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether `fill` is this definition's patches, number for number.
     #[must_use]
     pub fn is_fill(&self, fill: &Fill, patches: &[BSplineSurface]) -> bool {

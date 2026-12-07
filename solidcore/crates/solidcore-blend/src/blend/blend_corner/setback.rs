@@ -3595,9 +3595,10 @@ fn one_weight_polynomial(curve: &mut BSplineCurve) -> Result<()> {
 
 /// Not the fork (#2488): the fill's definition
 /// ([`SetbackFill`]: the faces' planes, the rounds at their end sections, the rule's order
-/// and tolerance, the corner's convexity and its containment), certified at once: the rule
-/// run again from the definition makes this fill, number for number, with its
-/// certificates ([`SetbackFill::refill`]). Beside a curved face (#2343) its faces are the
+/// and tolerance, the corner's convexity and its containment), certified at once: it holds
+/// the very numbers the rule made this fill from ([`SetbackFill::holds`]), or the rule run
+/// again from it makes this fill, number for number, with its certificates
+/// ([`SetbackFill::refill`]). Beside a curved face (#2343) its faces are the
 /// quadrics they are, and after a growth its rounds are where the grown setbacks put them.
 ///
 /// # Errors
@@ -3617,7 +3618,13 @@ fn keep_definition(
     certified: bool,
 ) -> Result<Arc<SetbackFill>> {
     let definition = SetbackFill::create(k, faces, rounds, order, tol, convex, worst, certified)?;
-    if !definition.is_fill(&definition.refill(k, certified)?, &fill.patches) {
+    // `fill` is the rule run on `faces` and `rounds` at `certified` (the caller fills with
+    // the certificate exactly where it keeps the fill as certified), and its containment
+    // `worst` is certified already: where the definition holds those inputs number for
+    // number, its refill is that same call, so it is not run a second time
+    if !definition.holds(k, faces, rounds)?
+        && !definition.is_fill(&definition.refill(k, certified)?, &fill.patches)
+    {
         return Err(defect(
             OP_FILL,
             "the fill's definition, run again, rebuilds the fill's own patches",
