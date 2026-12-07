@@ -20,8 +20,8 @@ use std::collections::BTreeSet;
 
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
@@ -2823,7 +2823,7 @@ mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, trim};
     use solidcore_record::Loop2;
-    use solidcraft_geom::brep::eval::SurfaceEval;
+    use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)

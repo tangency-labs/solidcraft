@@ -3135,8 +3135,8 @@ mod tests {
     /// cleanly refused.
     #[test]
     fn surface_loft_through_3d_sketch_curves_with_guide_rails() {
-        use solidcraft_geom::brep::eval::SurfaceEval;
         use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::services::brep::eval::SurfaceEval;
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Space"}));
