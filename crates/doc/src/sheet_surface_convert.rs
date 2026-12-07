@@ -5099,6 +5099,24 @@ impl SurfaceSheet {
         Ok(fold_onto(&self.sheet, &dev, &self.places)?.places)
     }
 
+    /// Each of [`Self::bend_infos`] where the sheet folds it now (see [`crate::sheet::FoldedBend`]):
+    /// the middle of its line wrapped onto the sheet's own fold, so no folding is worked out
+    /// twice. A bend the fold does not place is left out.
+    pub fn folded_bends(&self) -> crate::Result<Vec<crate::sheet::FoldedBend>> {
+        let dev = self.develop().map_err(|e| crate::DocError::Invalid(e.to_string()))?;
+        let fold = fold_onto(&self.sheet, &dev, &self.places)?;
+        Ok(self
+            .bend_infos()
+            .into_iter()
+            .filter_map(|info| {
+                let joint = self.bends.get(info.index.checked_sub(1)?)?.joint;
+                let bent = fold.bends.get(joint).copied().flatten()?;
+                let at = bent.point(info.start.lerp(info.end, 0.5), 0.0);
+                Some(crate::sheet::FoldedBend { info, at, axis: bent.axis() })
+            })
+            .collect())
+    }
+
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
     /// in the flat: through the panel nearest the plane of those that hold the first region's
     /// inner point (of two as near, the one with more material, then the first by name: never by

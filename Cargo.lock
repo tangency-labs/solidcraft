@@ -6790,6 +6790,7 @@ dependencies = [
  "cad-geom",
  "log",
  "solidcraft-kernel-api",
+ "solidcraft-kernel-probe",
  "solidcraft-kernel-solidcore",
 ]
 

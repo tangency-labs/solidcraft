@@ -131,7 +131,7 @@ fn done(cmd: &str) -> &'static str {
     if cmd.starts_with("sketch.chamfer") { "cut" } else { "rounded" }
 }
 
-/// Chamfer a corner with a conic or a spline as a side: each side is cut back, exactly
+/// Chamfer a corner with an arc, a conic or a spline as a side: each side is cut back, exactly
 /// and in place as a fillet cuts it ([`cut_back`]), to its point at straight distance `da` (side
 /// `a`, the first the corner names) or `db` from the corner, the nearest such point along the
 /// side, and a line joins the two cut ends. The corner goes, as a fillet's does: no line runs
@@ -151,6 +151,7 @@ pub(super) fn chamfer_freeform_corner(sk: &mut Sketch, p: &Value, da: f64, db: f
     }
     refuse_kept_corner(sk, q, [ca, cb], cmd)?;
     refuse_line_relations(sk, [ca, cb], cmd)?;
+    refuse_arc_extent(sk, [ca, cb], cmd)?;
     let Some(pc) = sk.point(q) else { return Ok(None) };
     let side = |c: usize| Side::new(sk, c, q).ok_or_else(|| bad(cmd, format!("`{}` has no shape", id_of(sk, c))));
     let (sa, sb) = (side(ca)?, side(cb)?);
@@ -171,11 +172,15 @@ pub(super) fn chamfer_freeform_corner(sk: &mut Sketch, p: &Value, da: f64, db: f
     sk.curve_index(&chamfer_id).map(Some).ok_or_else(|| bad(cmd, "the chamfer line is gone"))
 }
 
-/// Whether `p` names a corner of two curves with ends, lines, conics or open splines, at least
-/// one of them not a line: the corners [`chamfer_freeform_corner`] cuts.
+/// Whether `p` names a corner of two curves with ends, lines, arcs, conics or open splines, at
+/// least one of them not a line: the corners [`chamfer_freeform_corner`] cuts.
 pub(super) fn curved_corner(sk: &Sketch, p: &Value) -> bool {
     let Some((ca, cb, _)) = sides(sk, p) else { return false };
-    let curved = |c: usize| sk.curves.get(c).is_some_and(|c| matches!(c.kind, CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. }));
+    let curved = |c: usize| {
+        sk.curves
+            .get(c)
+            .is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. }))
+    };
     let line = |c: usize| sk.curves.get(c).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. }));
     (curved(ca) || curved(cb)) && [ca, cb].into_iter().all(|c| curved(c) || line(c))
 }
@@ -297,6 +302,31 @@ fn refuse_side(sk: &Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// An arc side is cut short on its own circle, so what holds its circle (its radius, centre, a
+/// tangency, a point on it) still holds; a dimension or relation of how far it runs (its length,
+/// its sweep, its midpoint, a point a fraction along it, a slot's overall length) would measure the shorter arc.
+fn refuse_arc_extent(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()> {
+    for c in sides {
+        if !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Arc { .. })) {
+            continue;
+        }
+        let measures = |k: &ConstraintKind| match *k {
+            ConstraintKind::ArcLength { c: x, .. } | ConstraintKind::ArcSweep { c: x, .. } | ConstraintKind::PointAlong { c: x, .. } => x == c,
+            ConstraintKind::Length { l, .. } | ConstraintKind::Midpoint { l, .. } => l == c,
+            ConstraintKind::SlotOverallLength { a, b, .. } => a == c || b == c,
+            _ => false,
+        };
+        if let Some(k) = sk.constraints.iter().find(|k| measures(&k.kind)) {
+            let id = id_of(sk, c);
+            return Err(bad(
+                cmd,
+                format!("`{}` measures how far `{id}` runs, and the {} shortens `{id}`, which would change what it measures", k.id, op(cmd)),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A constraint on free-form side `c` itself would change its meaning once the side is cut
 /// short: a point held on it or along it, a tangency that can touch anywhere along it, a length.
 /// Only a tangency or smoothness at the side's far end, which stays, is kept.
@@ -384,7 +414,10 @@ fn refuse_kept_corner(sk: &Sketch, q: usize, own: [usize; 2], cmd: &str) -> Resu
         })
     };
     match why {
-        Some(why) => Err(bad(cmd, format!("a corner of a conic or spline cannot stay as a virtual sharp corner, and this one would have to: {why}"))),
+        Some(why) => Err(bad(
+            cmd,
+            format!("a corner with an arc, conic or spline side cannot stay as a virtual sharp corner, and this one would have to: {why}"),
+        )),
         None => Ok(()),
     }
 }
