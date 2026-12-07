@@ -1003,7 +1003,7 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                 names.extend(["OUTLINE", "CUT"]);
             }
             names.extend(shaped.iter().map(|e| e.layer.as_str()));
-            let layers: Vec<DxfLayer> = names.iter().map(|name| DxfLayer::new(name, if *name == "CUT" { 4 } else { 7 })).collect();
+            let layers: Vec<DxfLayer> = names.iter().map(|name| DxfLayer::new(*name, if *name == "CUT" { 4 } else { 7 })).collect();
             let count = shaped.len();
             (solidcraft_io::write_dxf_drawing_units(&layers, &shaped, insunits)?, count)
         } else {
