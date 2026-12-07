@@ -2686,15 +2686,12 @@ fn kind_name(c: &Curve) -> &'static str {
     }
 }
 
-/// Whether curve `c` can be a side of a corner the command rounds or cuts: fillets take lines,
-/// arcs, conics and open splines (`round_corner` and `round_freeform_corner` take
-/// the curved ones); chamfers lines, conics and open splines (`chamfer_freeform_corner` takes the
-/// curved ones).
-fn takes_side(sk: &Sketch, c: usize, cmd: &str) -> bool {
-    sk.curves.get(c).is_some_and(|c| match c.kind {
-        CurveKind::Line { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. } => true,
-        CurveKind::Arc { .. } => cmd == "sketch.fillet",
-        _ => false,
+/// Whether curve `c` can be a side of a corner the command rounds or cuts: lines, arcs, conics
+/// and open splines (a fillet's curved ones go to `round_corner` and `round_freeform_corner`, a
+/// chamfer's to `chamfer_freeform_corner`).
+fn takes_side(sk: &Sketch, c: usize, _cmd: &str) -> bool {
+    sk.curves.get(c).is_some_and(|c| {
+        matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. })
     })
 }
 
@@ -2707,7 +2704,7 @@ fn wrong_side(sk: &Sketch, c: usize, cmd: &str) -> crate::EngineError {
     if cmd == "sketch.fillet" {
         bad(cmd, format!("fillets work on lines, arcs, conics and open splines: `{id}` is {what}"))
     } else {
-        bad(cmd, format!("chamfers work on lines, conics and open splines: `{id}` is {what}"))
+        bad(cmd, format!("chamfers work on lines, arcs, conics and open splines: `{id}` is {what}"))
     }
 }
 
@@ -3595,7 +3592,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         let mut params: Option<[String; 2]> = None;
         let (mut lines, mut kept) = (Vec::new(), Vec::new());
         for q in &corners {
-            // A corner with a conic or a spline as a side: both sides cut back exactly
+            // A corner with an arc, a conic or a spline as a side: both sides cut back exactly
             // and joined by a line. The corner goes, so no dimension measures from it.
             if corner(sk, q, cmd).is_err() && super::sketch_corner_freeform::curved_corner(sk, q) {
                 let db = match second {
