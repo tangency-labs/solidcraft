@@ -300,7 +300,7 @@ const MIN_SHRINK: f64 = 0.4;
 const MIN_CAP_MM: f64 = 2.5;
 
 /// What stands for the characters a clipped value leaves off.
-const ELLIPSIS: &str = "...";
+pub(crate) const ELLIPSIS: &str = "...";
 
 /// The least cap height a value set at `cap_mm` is shrunk to: [`MIN_CAP_MM`], or `cap_mm` when
 /// that is smaller, and never less than [`MIN_SHRINK`] of `cap_mm`.
