@@ -182,10 +182,10 @@ pub(super) fn outline_centre(body: &solidcraft_kernel::Body, face: usize, centro
         let mut ring = Vec::new();
         for &(e, forward) in edges {
             let edge = body.edge_exact(e as usize)?;
-            let eval = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()).ok()?;
+            let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(edge.parameters()).ok()?;
             let [t0, t1] = edge.interval;
             let n_samples = match &eval {
-                solidcraft_geom::brep::eval::CurveEval::Line { .. } => 1,
+                solidcraft_kernel::services::brep::eval::CurveEval::Line { .. } => 1,
                 _ => 16,
             };
             for k in 0..n_samples {

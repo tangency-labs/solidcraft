@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::project::{resolve, resolve_at};
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch};
+use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("project_surface")
         .enabled(in_sketch)
-        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches), face: [x,y,z] point on the target face, body?: projected along the active sketch's normal onto the face, as linked 3D curves", created_doc!())),
+        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches), face: [x,y,z] point on the target face, body?, direction?: sketch|curve (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in): projected onto the face, as linked 3D curves", created_doc!())),
     CommandSpec::new("sketch.intersection_curve", "Intersection Curve", crate::checked!("sketch.intersection_curve", intersection_curve))
         .at("SKETCH", "REFERENCE")
         .icon("intersection_curve")
@@ -202,6 +202,14 @@ fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
 
 /// Parse one reference.
 pub(super) fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
+    source_into(s, v, cmd, sketch_store::active(s))
+}
+
+/// [`source`] for a link into sketch `target` (the sketch being edited, an annotation plane, or
+/// none): a sketch's geometry can't be brought into that same sketch, or into one before it in the
+/// timeline. An annotation plane is evaluated after the timeline, so any sketch's geometry may go
+/// onto one, even while another sketch is open.
+fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result<LinkSource> {
     match ref_form(v).map_err(|why| bad(cmd, why))? {
         RefForm::Name(name) => match name.to_ascii_lowercase().as_str() {
             "origin" => Ok(LinkSource::Origin),
@@ -217,10 +225,10 @@ pub(super) fn source(s: &Session, v: &Value, cmd: &str) -> Result<LinkSource> {
             if !matches!(f.kind, FeatureKind::Sketch { .. }) {
                 return Err(bad(cmd, format!("`{key}` is not a sketch")));
             }
-            if Some(f.id) == s.active_sketch {
+            if Some(f.id) == target {
                 return Err(bad(cmd, "a sketch cannot project its own geometry"));
             }
-            if let Some(target) = sketch_store::active(s)
+            if let Some(target) = target
                 && let (Some(source_index), Some(target_index)) = (s.doc.feature_index(f.id), s.doc.feature_index(target))
                 && source_index > target_index
             {
@@ -417,7 +425,7 @@ pub(super) fn pick(
     strict: bool,
 ) -> Result<(LinkSource, Option<LinkPlacement>)> {
     let explicit = v.get("path").map(|p| path_param(p, cmd)).transpose()?;
-    let mut src = source(s, v, cmd)?;
+    let mut src = source_into(s, v, cmd, Some(id))?;
     let legacy = src.clone();
     let receiver = doc.sketch_component(id);
     let inside_other = |path: &[u64], author: &[u64]| {
@@ -1325,6 +1333,12 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.project_to_surface";
     let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
+    let direction = match p.get("direction") {
+        None => SurfaceDirection::Sketch,
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("sketch") => SurfaceDirection::Sketch,
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
+        Some(_) => return Err(bad(cmd, "`direction` must be sketch or curve")),
+    };
     let list = p.get("curves").and_then(Value::as_array).cloned().ok_or_else(|| bad(cmd, "`curves` must list {sketch, curve}"))?;
     if list.is_empty() || list.len() > 500 {
         return Err(bad(cmd, "`curves` must list 1…500 curves"));
@@ -1334,7 +1348,7 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         let LinkSource::SketchCurve { sketch, curve } = source(s, &v, cmd)? else {
             return Err(bad(cmd, "each entry must be {sketch, curve}"));
         };
-        out.push(one_link(s, cmd, LinkKind::Project, LinkSource::OnSurface { sketch, curve, body: body.clone(), at })?);
+        out.push(one_link(s, cmd, LinkKind::Project, LinkSource::OnSurface { sketch, curve, body: body.clone(), at, direction })?);
     }
     reply(cmd, ProjectToSurfaceResult { links: out, created: None, param_warnings: Vec::new() })
 }

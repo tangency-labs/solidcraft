@@ -39,16 +39,29 @@ fn evaluation() -> String {
 }
 
 pub(super) fn identity() -> Value {
-    identity_for_kernel(solidcraft_kernel::active_backend())
+    identity_for_route(solidcraft_kernel::active_backend(), &solidcraft_kernel::held_kernel::route().spelling())
 }
 
 /// Keep the normal import identity unchanged and separate caches from other kernels.
+#[cfg(test)]
 pub(super) fn identity_for_kernel(kernel: &str) -> Value {
-    if kernel == "solidcore" {
-        json!([FORMAT, PRODUCER, env!("CARGO_PKG_VERSION"), build()])
-    } else {
-        json!([FORMAT, PRODUCER, env!("CARGO_PKG_VERSION"), build(), kernel])
+    identity_for_route(kernel, &std::collections::BTreeMap::new())
+}
+
+/// [`identity_for_kernel`] on a route that asks registered kernels for some operations (its
+/// spelling, `docs/design/kernel-layer.md` §8: "the route enters the evaluation cache key only
+/// when it isn't all-solidcore"): its bodies are those kernels', so its caches are its own. The
+/// all-solidcore route (empty) keeps the identity every cache has today.
+pub(super) fn identity_for_route(kernel: &str, route: &std::collections::BTreeMap<String, String>) -> Value {
+    let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(env!("CARGO_PKG_VERSION")), json!(build())];
+    if kernel != "solidcore" {
+        identity.push(json!(kernel));
     }
+    if !route.is_empty() {
+        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
+        identity.push(json!(format!("route:{}", spelled.join(","))));
+    }
+    Value::Array(identity)
 }
 
 /// A 4 x 4 matrix as its 16 numbers, in storage order.

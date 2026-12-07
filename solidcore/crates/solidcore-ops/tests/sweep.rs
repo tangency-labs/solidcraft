@@ -35,8 +35,8 @@ use solidcore_ops::sweep::{
     SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_end_frames, loft_leaving, loft_with_ends, screw_sweep_faces_with, screw_sweep_with,
-    LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
+    loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
+    screw_sweep_with, LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -2307,6 +2307,67 @@ fn a_loft_square_end_of_order_two_or_three_keeps_the_straight_loft() {
         volumes.windows(2).all(|w| (w[0] - w[1]).abs() > 1e-6),
         "{volumes:?}"
     );
+}
+
+/// `loft_sheet_with_ends` is `loft_with_ends`'s skin without its caps (#20545): between two
+/// squares of side 10 stacked 7 apart, square ends of any order keep the four straight walls
+/// (area 4 x 10 x 7 = 280, the skin's spline space holds the straight rows), each traced to its
+/// side in both sections; between a small and a large square each order gives a sheet of its
+/// own, the walls of the solid `loft_with_ends` makes. It refuses what `loft_with_ends` refuses.
+#[test]
+fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
+    rig_fixes();
+    let order = |weight: f64, order: usize| LoftEnd::Square { weight, order };
+    let stacked = [square(0.0, 0.0, 10.0, 0.0), square(0.0, 0.0, 10.0, 7.0)];
+    for ends in [
+        [order(1.0, 1), LoftEnd::Free],
+        [order(1.0, 2), order(1.0, 2)],
+        [LoftEnd::Free, order(0.5, 3)],
+    ] {
+        let (b, sources) = loft_sheet_with_ends(&stacked, ends).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
+        assert!(rel(b.area(1e-8).unwrap(), 280.0) < 1e-9, "{ends:?}");
+        let mut sides: Vec<Vec<usize>> = sources.expect("traced");
+        sides.sort();
+        assert_eq!(
+            sides,
+            [vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]],
+            "{ends:?}"
+        );
+    }
+    let centred = |half: f64, z: f64| square(-half, -half, 2.0 * half, z);
+    let flare = [centred(5.0, 0.0), centred(10.0, 12.0)];
+    let mut areas = Vec::new();
+    for o in 1..=3 {
+        let (sheet, _) = loft_sheet_with_ends(&flare, [order(1.0, o); 2]).unwrap();
+        let solid = lofted(&flare, [order(1.0, o); 2]);
+        let caps = 10.0 * 10.0 + 20.0 * 20.0;
+        let area = sheet.area(1e-9).unwrap();
+        assert!(
+            rel(area + caps, solid.area(1e-9).unwrap()) < 1e-7,
+            "order {o}"
+        );
+        areas.push(area);
+    }
+    assert!(
+        areas.windows(2).all(|w| (w[0] - w[1]).abs() > 1e-6),
+        "{areas:?}"
+    );
+    assert!(matches!(
+        loft_sheet_with_ends(&stacked, [LoftEnd::Free; 2]),
+        Err(Error::Argument)
+    ));
+    for bad in [
+        order(0.0, 1),
+        order(f64::NAN, 2),
+        order(1.0, 0),
+        order(1.0, 4),
+    ] {
+        assert!(matches!(
+            loft_sheet_with_ends(&stacked, [bad, LoftEnd::Free]),
+            Err(Error::Argument)
+        ));
+    }
 }
 
 /// What `loft_with_ends` refuses: no square end, a weight that is not a number above 0, and an

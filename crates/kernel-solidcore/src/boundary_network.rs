@@ -16,9 +16,9 @@ use solidcore_ops::network::{
 };
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
@@ -50,7 +50,7 @@ fn net_order(c: &BoundaryCurve) -> Result<ops_net::Continuity> {
         KernelError::Invalid(why) => KernelError::Invalid(format!("{}: {why}", c.label)),
         other => other,
     };
-    match c.continuity.built_by(Construction::Network).map_err(named)? {
+    match c.continuity.built_by(Construction::Network).map_err(|e| named(e.into()))? {
         Continuity::G0 => Ok(ops_net::Continuity::G0),
         Continuity::G1 => Ok(ops_net::Continuity::G1),
         Continuity::G2 => Ok(ops_net::Continuity::G2),
@@ -842,7 +842,7 @@ mod tests {
     use super::*;
     use crate::patch_region;
     use solidcore_record::{Loop2, Region2};
-    use solidcraft_geom::brep::eval::SurfaceEval;
+    use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
     fn sketch(label: &str, plane: Plane, segs: Vec<Seg2>) -> BoundaryCurve<'static> {
         BoundaryCurve { label: label.into(), source: CurveSource::Sketch { plane, segs }, continuity: Continuity::G0, strength: 1.0 }
