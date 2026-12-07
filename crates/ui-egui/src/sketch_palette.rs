@@ -686,29 +686,31 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             let section = crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
                 let options = crate::dim_view::DimensionOrientation::ALL.map(|choice| app.tr_by_id(choice.label_id()));
                 let mut selected = crate::dim_view::DimensionOrientation::ALL.iter().position(|choice| *choice == current_orientation).unwrap_or(0);
+                // The kit's choice row, as the palette's other mode choices (Sketch open view):
+                // the whole names, never clipped segments (#26398).
                 let label = app.tr_by_id("sketch.dimension_orientation");
-                let row = crate::ui_kit::with_row_label_tooltip(ui, app.tr_by_id("sketch.dimension_orientation_tip"), |ui| {
+                let tip = app.tr_by_id("sketch.dimension_orientation_tip");
+                let row = crate::ui_kit::with_row_label_tooltip(ui, tip, |ui| {
                     ui.scope(|ui| {
                         crate::ui_kit::row(ui, label, |ui| {
-                            let segments = crate::ui_kit::Segments {
-                                targets: &[
-                                    "sketch_palette:dim_orientation:auto",
-                                    "sketch_palette:dim_orientation:aligned",
-                                    "sketch_palette:dim_orientation:horizontal",
-                                    "sketch_palette:dim_orientation:vertical",
-                                ],
-                                small: true,
-                                compact: true,
-                                ..Default::default()
-                            };
-                            if crate::ui_kit::segmented(ui, &mut selected, &options, segments) {
+                            let response = crate::ui_kit::dropdown(ui, "dimension_orientation", &mut selected, &options).backing_on_hover_text(tip);
+                            crate::scenario::publish_target("sketch_palette:dim_orientation", response.rect);
+                            if response.changed() {
                                 chosen_dim_orientation = crate::dim_view::DimensionOrientation::ALL.get(selected).copied();
                             }
                         });
                     })
                     .response
                 });
-                crate::dim_view::set_palette_orientation_rect(Some(row.rect));
+                // The open list counts as the row, so picking from it keeps the value box open.
+                let mut area = row.rect;
+                for (option, name) in options.iter().zip(["auto", "aligned", "horizontal", "vertical"]) {
+                    if let Some(rect) = crate::scenario::rect_of(&format!("dialog:{label}:{option}")) {
+                        crate::scenario::publish_target(&format!("sketch_palette:dim_orientation:{name}"), rect);
+                        area = area.union(rect);
+                    }
+                }
+                crate::dim_view::set_palette_orientation_rect(Some(area));
             });
             if section.is_none() {
                 crate::dim_view::set_palette_orientation_rect(None);
