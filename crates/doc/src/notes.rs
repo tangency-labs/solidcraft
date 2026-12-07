@@ -85,7 +85,8 @@ mod tests {
         doc.notes.push(note(1));
         let json = serde_json::to_string(&doc).unwrap();
         assert!(!json.contains("hidden"));
-        assert!(!json.contains("component") && !json.contains("plane"), "a root note on no plane saves as before");
+        let saved = serde_json::to_value(&doc.notes[0]).unwrap();
+        assert!(saved.get("component").is_none() && saved.get("plane").is_none(), "a root note on no plane saves as before");
         assert!(serde_json::from_str::<crate::Document>(&json).unwrap().notes[0].text.starts_with("Check"));
     }
 
