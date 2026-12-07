@@ -239,6 +239,14 @@ impl<'a> SurfaceChart<'a> {
         }
     }
 
+    /// The face's outward unit normal at a chart point, in millimetres: what a curve drawn on
+    /// the face is lifted along, so it does not fight the face for depth.
+    #[must_use]
+    pub fn normal(&self, x: f64, y: f64) -> Option<[f64; 3]> {
+        let uv = self.face_uv(x, y)?;
+        self.on.normal(uv).ok()
+    }
+
     /// The surface's period along u and v, in its own (u, v): `None` where it is not periodic.
     /// Used to choose the chart preimage a click means, so a curve takes the short way round.
     #[must_use]

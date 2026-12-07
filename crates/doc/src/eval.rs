@@ -23505,12 +23505,24 @@ fn eval_feature_kind(
                     };
                     for k in 0..steps {
                         let t = k as f64 / steps as f64;
-                        if let Some(point) = chart.point(a.x + dx * t, a.y + dy * t) {
-                            samples.push(point);
+                        let (x, y) = (a.x + dx * t, a.y + dy * t);
+                        if let Some(point) = chart.point(x, y) {
+                            // Lifted a hair along the face's normal: a curve lying exactly on the
+                            // surface fights it for depth and draws as a dashed flicker.
+                            let offset = chart.normal(x, y).map_or(point, |n| {
+                                [point[0] + n[0] * 0.02, point[1] + n[1] * 0.02, point[2] + n[2] * 0.02]
+                            });
+                            samples.push(offset);
                         }
                     }
                 }
-                if let Some(last) = chart_points.last().and_then(|p| chart.point(p.x, p.y)) {
+                if let Some(last) = chart_points.last().and_then(|p| {
+                    chart.point(p.x, p.y).map(|point| {
+                        chart.normal(p.x, p.y).map_or(point, |n| {
+                            [point[0] + n[0] * 0.02, point[1] + n[1] * 0.02, point[2] + n[2] * 0.02]
+                        })
+                    })
+                }) {
                     samples.push(last);
                 }
                 if samples.len() >= 2 {
