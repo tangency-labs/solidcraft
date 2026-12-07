@@ -3,8 +3,8 @@
 
 use solidcore_ops::cancel::CancelToken;
 use solidcore_ops::{ErrorClass as OpsClass, FailureCode as OpsCode, session};
-use solidcraft_kernel_api::Rigor;
 use solidcraft_kernel_api::runtime::{ErrorClass, FailureCode, Runtime};
+use solidcraft_kernel_api::{ErrorCode, Rigor};
 
 use super::Solidcore;
 
@@ -56,6 +56,26 @@ impl Runtime for Solidcore {
 
     fn take_failure_code(&self) -> Option<FailureCode> {
         session::take_failure_code().map(failure_code)
+    }
+
+    fn clear_failures(&self) {
+        crate::failure::clear();
+    }
+
+    fn last_failure(&self) -> Option<ErrorCode> {
+        crate::failure::last()
+    }
+
+    fn failure_code_in(&self, error: &str) -> Option<ErrorCode> {
+        crate::failure::code_in(error)
+    }
+
+    fn failure_code_for(&self, error: &crate::KernelError) -> Option<ErrorCode> {
+        crate::failure::code_for(error)
+    }
+
+    fn corner_edges_not_computed(&self, code: &ErrorCode) -> bool {
+        crate::failure::corner_edges_not_computed(code)
     }
 
     /// solidcore's "Certify geometry" for this thread's calls (`session::set_thread_certify`).

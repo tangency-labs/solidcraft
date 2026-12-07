@@ -50,6 +50,27 @@ pub trait Runtime: Backend {
     fn set_thread_rigor(&self, _rigor: crate::Rigor) -> crate::Rigor {
         crate::Rigor::Certified
     }
+    /// Forgets the last failed call on this thread, before the work whose failure is asked about.
+    /// A kernel that keeps no failure codes has nothing to forget.
+    fn clear_failures(&self) {}
+    /// The code of the last call of this kernel that failed on this thread since
+    /// [`Runtime::clear_failures`], kept (unlike [`Runtime::take_failure_code`]).
+    fn last_failure(&self) -> Option<crate::ErrorCode> {
+        None
+    }
+    /// The code of the last failed call on this thread, when `error` (an error's text as the
+    /// application words it) carries that call's error.
+    fn failure_code_in(&self, _error: &str) -> Option<crate::ErrorCode> {
+        None
+    }
+    /// The code of the call `error` was made from, an adapter's reworded refusal included.
+    fn failure_code_for(&self, _error: &crate::KernelError) -> Option<crate::ErrorCode> {
+        None
+    }
+    /// Whether `code` is a fillet's or chamfer's corner whose edges the kernel could not compute.
+    fn corner_edges_not_computed(&self, _code: &crate::ErrorCode) -> bool {
+        false
+    }
 }
 
 /// A failed kernel call's stable code: the call, the kernel's number for the kind of failure,

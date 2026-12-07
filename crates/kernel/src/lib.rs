@@ -72,6 +72,7 @@ pub mod datum;
 pub mod developables;
 #[cfg(feature = "solidcore")]
 mod exchange;
+pub mod failure;
 #[cfg(feature = "solidcore")]
 pub use exchange::{decode_native_body, step_brep_with_forms, step_string};
 #[cfg(feature = "solidcore")]
