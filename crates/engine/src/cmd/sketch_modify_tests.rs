@@ -321,6 +321,40 @@ fn break_and_trim_keep_each_interval_one_curve() {
     }
 }
 
+/// A piece of a cubic spline that Break or Trim keeps holds as few control points as its
+/// smoothness allows: a fit point spline and a uniform control point spline are both twice
+/// continuous at their inner knots, so a piece over `s` spans is the cubic B-spline with single
+/// inner knots, `s + 3` control points (it was the Bezier form, `3 s + 1`: 10 points for a piece
+/// over three spans and a bit). It is still the spline exactly (to 1e-9 mm).
+#[test]
+fn a_broken_spline_piece_keeps_no_joint_it_does_not_need() {
+    for (command, params) in [
+        ("sketch.spline.fit_point", json!({"points": [[0,0], [10,5], [20,-3], [30,4], [40,0]], "connect": false})),
+        ("sketch.spline.control_point", json!({"points": [[0,0], [10,5], [20,-3], [30,4], [40,0], [50, 6]], "connect": false})),
+    ] {
+        let mut s = new_sketch();
+        let id = ids(&run(&mut s, command, params)["curves"])[0].clone();
+        let before = sketch(&s);
+        let exact = before.exact_segs(before.curve_index(&id).unwrap()).unwrap();
+        let q = exact[exact.len() / 2].point_at(0.3);
+        let out = run(&mut s, "sketch.break", json!({"curve": id, "points": [q]}));
+        let after = sketch(&s);
+        for piece in ids(&out["curves"]) {
+            let ci = after.curve_index(&piece).unwrap();
+            let CurveKind::Spline { pts, degree: 3, nurbs, .. } = &after.curves[ci].kind else { panic!("{command}: a cubic spline: {out}") };
+            let spans = after.exact_segs(ci).unwrap().len();
+            assert_eq!(pts.len(), spans + 3, "{command}: {} control points over {spans} spans ({nurbs:?})", pts.len());
+            for seg in after.exact_segs(ci).unwrap() {
+                for k in 0..=40 {
+                    let p = seg.point_at(k as f64 / 40.0);
+                    let d = exact.iter().map(|old| old.point_at(old.closest_param(p)).dist(p)).fold(f64::INFINITY, f64::min);
+                    assert!(d < 1e-9, "{command}: the piece is off the spline by {d} at {p:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn explicit_break_rejects_bad_points_atomically_and_merges_duplicates() {
     for freeform in [false, true] {
