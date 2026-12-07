@@ -30,8 +30,8 @@
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::{Body, SurfaceKind};
 use crate::{Continuity, KernelError, Result};
@@ -106,23 +106,8 @@ pub struct Hole {
     pub why: Option<String>,
 }
 
-/// Why a repair that found no gap, hole or face SMLib refuses does nothing
-/// ([`KernelError::Repair`]): SMLib's full check of the part decides which.
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
-pub enum RepairRefusal {
-    /// The check passes: the part needs no repair.
-    #[error("nothing to repair: SMLib takes the part, its check passes and it has no gaps or holes")]
-    NothingToRepair,
-    /// The check fails the part, at the tests it names, for nothing the repair fixes.
-    #[error("SMLib's check fails the part, and none of it is what the repair fixes (faces SMLib refuses, gaps, holes): {0}")]
-    CheckFails(crate::validation::CheckFailure),
-    /// The check fails the part and the bad-gap repair could not cover the bad gaps.
-    #[error(
-        "SMLib's check fails the part ({check}), and the bad-gap repair could not cover it: {}",
-        .refused.join("; ")
-    )]
-    GapRepairRefused { check: crate::validation::CheckFailure, refused: Vec<String> },
-}
+/// Why a repair that found nothing to do does nothing ([`KernelError::Repair`]): the interface's.
+pub use solidcraft_kernel_api::RepairRefusal;
 
 /// What a repair did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -288,15 +273,9 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         return Ok((current, report));
     }
 
-    // 2. and 3. The free edges: pairs within the gap, and loops of the rest.
+    // 2. and 3. The free edges: pairs within the gap, sewn first, then loops of what remains.
     let free = free_edges(current.record())?;
     let pairs = pair_up(current.record(), &free, opts.gap);
-    let paired: std::collections::HashSet<u32> = pairs.iter().flat_map(|p| [p.edges[0], p.edges[1]]).collect();
-    let rest: Vec<u32> = free.iter().copied().filter(|e| !paired.contains(e)).collect();
-    let loops = loops_of(current.record(), &rest);
-    for l in &loops {
-        report.holes.push(hole(current.record(), l));
-    }
     for p in &pairs {
         report.sewn.push(SewnGap { faces: p.faces, gap: p.gap, at: p.at });
     }
@@ -306,6 +285,12 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         // each of them glues and nothing farther apart does.
         let tol = (widest * 1.05).max(current.tolerance() * 2.0);
         current = crate::surfaces::stitch_no_worse(&[&current], tol, &TOLERANCE_BOUND_TESTS)?;
+    }
+    // Compute holes from the post-stitch free edges: stitch_no_worse can close additional
+    // unpaired free edges that lie within its stitch tolerance.
+    let remaining = if pairs.is_empty() { free } else { free_edges(current.record())? };
+    for l in &loops_of(current.record(), &remaining) {
+        report.holes.push(hole(current.record(), l));
     }
     if opts.patch_holes && !report.holes.is_empty() {
         current = patch_holes(current, &mut report.holes)?;
@@ -417,7 +402,7 @@ fn rebuild_refused(record: &mut Brep, report: &mut RepairReport) -> Result<()> {
 
 /// Face `f` of `r` rebuilt on its own surface: a cylinder, cone, sphere or torus face on a
 /// NURBS form of the surface laid on arcs from where the face starts
-/// ([`solidcraft_geom::brep::form::surface_on_own_arcs`]) instead of its frame's quarter grid, the same surface
+/// ([`solidcraft_kernel_services::brep::form::surface_on_own_arcs`]) instead of its frame's quarter grid, the same surface
 /// exactly, with SMLib's own trims of the face's edges on it (`SmlibTrims`, with #18166's proved
 /// raise: a repair keeps it, unlike a file's translation, which samples it). The face's edges and
 /// loops stay as they were. `None` for a face on another surface.
@@ -471,8 +456,9 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
         .iter()
         .map(|&v| r.vertices.get(v as usize).map(|v| v.point).ok_or_else(|| invalid(format!("no vertex {v}"))))
         .collect::<Result<Vec<_>>>()?;
-    let extent = solidcraft_geom::brep::form::extent(&face.surface, &boundary).ok_or_else(|| invalid("its boundary does not lie on its surface"))?;
-    let (form, domain) = solidcraft_geom::brep::form::surface_on_own_arcs(
+    let extent = solidcraft_kernel_services::brep::form::extent(&face.surface, &boundary)
+        .ok_or_else(|| invalid("its boundary does not lie on its surface"))?;
+    let (form, domain) = solidcraft_kernel_services::brep::form::surface_on_own_arcs(
         &face.surface,
         extent,
         local.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max),
@@ -520,6 +506,7 @@ fn free_edges(r: &Brep) -> Result<Vec<u32>> {
 /// Two free edges within the gap of each other.
 #[derive(Clone, Debug, PartialEq)]
 struct Pair {
+    #[cfg(test)]
     edges: [u32; 2],
     faces: [usize; 2],
     gap: f64,
@@ -732,7 +719,13 @@ fn pair_up(r: &Brep, free: &[u32], gap: f64) -> Vec<Pair> {
         taken.insert(a);
         taken.insert(b);
         let at = points(r, a, 2).get(1).copied().unwrap_or(Vec3::ZERO);
-        out.push(Pair { edges: [a, b], faces: [fa, fb], gap: d, at });
+        out.push(Pair {
+            #[cfg(test)]
+            edges: [a, b],
+            faces: [fa, fb],
+            gap: d,
+            at,
+        });
     }
     out
 }
@@ -960,7 +953,7 @@ mod tests {
         assert!(bad.record().edges.iter().all(|e| e.uses.len() == 2), "it is closed");
         assert_eq!((bad.face_count(), bad.edge_count(), bad.vertex_count()), (6, 12, 8), "a box's topology");
         let check = bad.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
-        let failure = crate::validation::CheckFailure::of(&check).expect("the check fails it");
+        let failure = crate::validation::check_failure_of(&check).expect("the check fails it");
         let err = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap_err();
         let refused = match &err {
             KernelError::Repair(RepairRefusal::GapRepairRefused { check, refused }) => {
@@ -1448,6 +1441,29 @@ mod tests {
                 "bench_repair_pair_up_ab F={n}: pairs={} before_ms={before_ms:.3} after_ms={after_ms:.3} speedup={speedup:.2}x",
                 opt_pairs.len()
             );
+        }
+    }
+
+    #[test]
+    fn stitching_that_closes_unpaired_free_edges_clears_holes_from_report() {
+        let faces = box_faces();
+        let open = open_box(&faces);
+        // Lid lifted 0.049 mm at x = 0 and tilted up 0.0015 mm toward x = 10 (~0.0505 mm there).
+        // With gap = 0.05, pair_up pairs only the x = 0 edge, leaving the other 3 edges unpaired,
+        // yet stitch_no_worse uses tol = widest * 1.05 (~0.05145 mm) and closes the whole box.
+        let lifted = transform(&faces[1], Vec3::new(0.0, 0.0, 0.049), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap();
+        let lid = transform(&lifted, Vec3::ZERO, Vec3::new(0.0, 10.0, 30.049), Vec3::new(0.0, 1.0, 0.0), -0.00015).unwrap();
+        let part = stitch(&[&open, &lid], 1e-6).unwrap();
+        assert_eq!(part.record().edges.iter().filter(|e| e.uses.len() == 1).count(), 8);
+
+        for patch_holes in [false, true] {
+            let (fixed, report) = repair(&part, &RepairOptions { gap: 0.05, patch_holes, heal_first: true }).unwrap();
+            assert!(report.closed && report.modelling, "{report:?}");
+            assert!(report.holes.is_empty(), "closed body must not report stale holes: {report:?}");
+            assert_eq!(report.faces, [6, 6]);
+            assert!(!report.sewn.is_empty(), "{report:?}");
+            let volume = measure(&fixed).unwrap().volume;
+            assert!((6000.0..=6015.0).contains(&volume), "{volume}");
         }
     }
 }

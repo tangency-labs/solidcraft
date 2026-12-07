@@ -891,6 +891,8 @@ pub const SECTIONS: &[Section] = &[
         promoted: 4,
         ids: &["inspect.measure", "note.add", "inspect.center_of_mass", "component.properties"],
     },
+    // Datums and frames on the model (RFC 0025): the drawing's GD&T, read on the model's planes.
+    Section { tab: "INSPECT", panel: "ANNOTATE", promoted: 2, ids: &["annotation.datum.add", "annotation.frame.add"] },
     Section { tab: "INSPECT", panel: "SECTION", promoted: 1, ids: &["inspect.section"] },
     Section {
         tab: "INSPECT",
@@ -1150,6 +1152,8 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("render.stage.ground", "Ground"),
     ("render.settings.apply", "Saved Camera"),
     ("render.preflight", "Check"),
+    ("annotation.datum.add", "Datum"),
+    ("annotation.frame.add", "GD&T"),
     ("appearance.assign", "Appearance"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),

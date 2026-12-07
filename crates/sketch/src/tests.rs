@@ -5376,6 +5376,22 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
 }
 
 #[test]
+fn unchanged_sketch_clones_share_point_and_curve_storage() {
+    let mut sketch = Sketch::new();
+    sketch.add_line(Vec2::ZERO, Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let mut copy = sketch.clone();
+    // One unchanged sketch in history must retain one allocation per array,
+    // independent of the number of document snapshots.
+    assert_eq!(sketch.points.as_ptr(), copy.points.as_ptr());
+    assert_eq!(sketch.curves.as_ptr(), copy.curves.as_ptr());
+    copy.points[1].pos.x = 20.0;
+    assert_ne!(sketch.points[1].pos.x, copy.points[1].pos.x);
+    copy.curves[0].construction = true;
+    assert!(!sketch.curves[0].construction);
+    assert_eq!(serde_json::to_value(&sketch).unwrap(), serde_json::to_value(sketch.clone()).unwrap());
+}
+
+#[test]
 fn a_dimension_keeps_its_tolerance_role_and_count_and_an_older_one_reads_with_none() {
     // RFC 0025: one tolerance record for sketch, model and drawing dimensions, saved as drawings
     // always saved it.
@@ -5431,4 +5447,11 @@ fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
     assert!(check_annotation(DimensionRole::Normal, Some(&limits), None, false).unwrap_err().contains("upper limit"));
     assert!(check_annotation(DimensionRole::Normal, None, Some(1), false).is_err());
     assert!(check_annotation(DimensionRole::Normal, None, Some(4), false).is_ok());
+    // Each deviation is written with its own sign; both may lie above (or below) the nominal.
+    let mm = |v: f64| v;
+    assert_eq!(pm(0.05, 0.05).suffix(mm), " ±0.05");
+    assert_eq!(pm(0.1, 0.05).suffix(mm), " +0.1/-0.05");
+    assert_eq!(pm(0.1, -0.05).suffix(mm), " +0.1/+0.05");
+    assert_eq!(pm(-0.05, 0.1).suffix(mm), " -0.05/-0.1");
+    assert_eq!(pm(0.1, 0.0).suffix(mm), " +0.1/0");
 }

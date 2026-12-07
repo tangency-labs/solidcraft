@@ -127,16 +127,11 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
         // Held while integrating so callers on other threads wait for this measurement instead of
         // duplicating SMLib work on clones of the same body.
         let mut slot = b.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = *slot {
+        if let Some(cached) = slot.values {
             cached
         } else {
-            let m = crate::guard("SMLib mass properties", || {
-                b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::KernelError::smlib("SMLib mass properties", e))
-            })?;
-            let [x, y, z] = m.centroid;
-            let computed = (m.volume, m.area, Vec3::new(x, y, z));
-            *slot = Some(computed);
-            computed
+            *slot = integrate(b)?;
+            slot.values.ok_or_else(|| crate::KernelError::Failed("SMLib mass properties gave no values".into()))?
         }
     };
     if let Some(cell) = &b.volume
@@ -146,6 +141,46 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
         *vslot = Some((0, volume));
     }
     Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds()?, measured_by: "smlib", notes: Vec::new() })
+}
+
+/// SMLib's integration of `b`: its `(volume, area, centroid)`, and its inertia about the centroid
+/// for [`measure_inertia`] when the volume is positive and the tensor finite. The caller holds
+/// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
+/// either waits for this one instead of integrating again.
+fn integrate(b: &Body) -> Result<crate::body::MassKept> {
+    let m = crate::guard("SMLib mass properties", || {
+        b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::KernelError::smlib("SMLib mass properties", e))
+    })?;
+    let tensor = m.inertia_tensor();
+    let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
+    let [x, y, z] = m.centroid;
+    Ok(crate::body::MassKept { values: Some((m.volume, m.area, Vec3::new(x, y, z))), inertia })
+}
+
+/// The inertia tensor of `b` about its centre of mass at unit density (mm⁵; world axes, row by
+/// row; the off-diagonal terms are the negated products of inertia), integrated by SMLib on the
+/// exact surfaces in the same pass as [`measure_mass`]'s volume and centre, so a round body's
+/// moments are as accurate as its volume. The integration is about the middle of the body's exact
+/// box, so a body far from the origin keeps its digits. Kept per record with [`measure_mass`]'s
+/// values; a rigid move clears it, as it turns the tensor.
+///
+/// `None` by the body's kind alone: where [`measure_mass`] does not integrate with SMLib (a mesh
+/// body, a body another kernel holds) there is no exact inertia here. A body SMLib integrates
+/// that has no material (a sheet), or whose tensor is not finite, is an error.
+pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
+    let _span = solidcraft_profile::span("kernel", "measure_inertia");
+    if !b.caches_smlib_mass() {
+        return Ok(None);
+    }
+    let mut slot = b.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.inertia.is_some() {
+        return Ok(slot.inertia);
+    }
+    // Not integrated yet, or its values seeded from a saved cache that keeps no inertia.
+    *slot = integrate(b)?;
+    slot.inertia
+        .map(Some)
+        .ok_or_else(|| crate::KernelError::Failed("the body has no inertia: it has no material, or its integration is not finite".into()))
 }
 
 /// Measure every body in `bodies` in parallel on desktop (serially in the browser build or for a
@@ -543,6 +578,26 @@ mod tests {
         assert_eq!(joined_close.lumps().map_or(0, |l| l.len()), 2);
     }
 
+    /// A body's solid id names its record cell, not the record read from it: moving a lazy copy
+    /// when it is first read, making its SMLib form and letting it go keep the id. An evaluation
+    /// counts the solids a state holds by these ids once per state (#27041).
+    #[test]
+    fn a_lazy_copy_keeps_its_solid_id_when_moved_and_through_its_kernel_forms() {
+        let template = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        let copy = crate::transform(&template, Vec3::new(20.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_8).unwrap();
+        assert!(copy.has_pending_lazy_record());
+        let id = copy.solid_id();
+        assert!(!copy.record.arc().faces.is_empty());
+        assert!(!copy.has_pending_lazy_record());
+        assert_eq!(copy.solid_id(), id, "moving the record when it is read keeps the id");
+        copy.smlib().unwrap();
+        assert!(copy.holds_kernel_form());
+        copy.release_kernel_form();
+        assert!(!copy.holds_kernel_form());
+        assert_eq!(copy.solid_id(), id, "letting the forms go keeps the id");
+        assert_eq!(copy.clone().solid_id(), id, "a clone shares the id");
+    }
+
     /// Contact tests reject clearly apart bodies from their exact boxes without meshing either,
     /// while pairs within the contact-mesh chord margin (`gap + 2 * tol`) still run the mesh test.
     #[test]
@@ -876,16 +931,78 @@ mod tests {
     fn mass_properties_are_cached_per_record_and_reset_on_move() {
         let post = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap();
         let clone = post.clone();
-        assert!(post.mass.lock().unwrap().is_none());
+        assert!(post.mass.lock().unwrap().values.is_none());
         let first = measure_mass(&post).unwrap();
-        assert!(clone.mass.lock().unwrap().is_some());
+        assert!(clone.mass.lock().unwrap().values.is_some());
         let second = measure_mass(&clone).unwrap();
         assert_eq!(first.volume.to_bits(), second.volume.to_bits());
         assert_eq!(first.area.to_bits(), second.area.to_bits());
         assert_eq!(first.centroid, second.centroid);
         let moved = transform(&post, Vec3::new(12.0, -4.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
-        assert!(moved.mass.lock().unwrap().is_none(), "moved body must compute its own centroid");
+        assert!(moved.mass.lock().unwrap().values.is_none(), "moved body must compute its own centroid");
         let m = measure_mass(&moved).unwrap();
         assert!((m.centroid - (first.centroid + Vec3::new(12.0, -4.0, 3.0))).len() < 1e-9);
+    }
+
+    /// The exact inertia comes from the integration that measures the volume: asking for it
+    /// fills the mass cache too, clones share it, and a rigid move clears it, as the turn turns
+    /// the tensor. A cylinder of radius 2 and height 10 has its closed-form moments about its
+    /// centre, V (3r² + h²)/12 across its axis and V r²/2 along it, to 1e-7, and a quarter turn
+    /// about X swaps its Y and Z moments. A mesh body has none here (#27197).
+    #[test]
+    fn exact_inertia_is_kept_with_the_mass_and_turned_by_a_move() {
+        let (r, h) = (2.0f64, 10.0f64);
+        let v = std::f64::consts::PI * r * r * h;
+        let (side, axial) = (v * (3.0 * r * r + h * h) / 12.0, v * r * r / 2.0);
+        let near = |t: [[f64; 3]; 3], want: [f64; 3]| {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let w = if i == j { want[i] } else { 0.0 };
+                    assert!((t[i][j] - w).abs() <= 1e-7 * side, "[{i}][{j}] {} vs {w} in {t:?}", t[i][j]);
+                }
+            }
+        };
+        let post = cylinder(Vec3::ZERO, Vec3::Z, r, h).unwrap();
+        let clone = post.clone();
+        let inertia = measure_inertia(&post).unwrap().unwrap();
+        assert!(clone.mass.lock().unwrap().values.is_some(), "one integration fills the mass too");
+        assert_eq!(measure_inertia(&clone).unwrap(), Some(inertia));
+        near(inertia, [side, side, axial]);
+        let moved = transform(&post, Vec3::new(1e5, -2e5, 5e4), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2).unwrap();
+        assert!(moved.mass.lock().unwrap().inertia.is_none(), "a moved body integrates its own");
+        near(measure_inertia(&moved).unwrap().unwrap(), [side, axial, side]);
+        let positions = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = crate::mesh_body(&positions, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        assert_eq!(measure_inertia(&mesh).unwrap(), None);
+    }
+
+    /// A map that is not a rigid move makes a body of its own record, with its own empty mass and
+    /// inertia, so the source's kept tensor never rides along. The cylinder of radius 2 and
+    /// height 10, measured first, then scaled by 2 about the origin: every moment grows by
+    /// 2⁵ = 32 (the volume by 2³, every squared distance by 2²). Mirrored in the plane x = z, its
+    /// axis lies along X: V r²/2 about X and V (3r² + h²)/12 about Y and Z, where the source kept
+    /// the axial moment about Z (#27197).
+    #[test]
+    fn a_scaled_or_mirrored_body_integrates_its_own_inertia() {
+        let (r, h) = (2.0f64, 10.0f64);
+        let v = std::f64::consts::PI * r * r * h;
+        let (side, axial) = (v * (3.0 * r * r + h * h) / 12.0, v * r * r / 2.0);
+        let near = |t: [[f64; 3]; 3], want: [f64; 3]| {
+            let scale = want.iter().fold(0.0f64, |a, b| a.max(*b));
+            for i in 0..3 {
+                for j in 0..3 {
+                    let w = if i == j { want[i] } else { 0.0 };
+                    assert!((t[i][j] - w).abs() <= 1e-7 * scale, "[{i}][{j}] {} vs {w} in {t:?}", t[i][j]);
+                }
+            }
+        };
+        let post = cylinder(Vec3::ZERO, Vec3::Z, r, h).unwrap();
+        near(measure_inertia(&post).unwrap().unwrap(), [side, side, axial]);
+        let scaled =
+            crate::transform_matrix(&post, [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+        near(measure_inertia(&scaled).unwrap().unwrap(), [32.0 * side, 32.0 * side, 32.0 * axial]);
+        let mirrored =
+            crate::transform_matrix(&post, [[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+        near(measure_inertia(&mirrored).unwrap().unwrap(), [axial, side, side]);
     }
 }
