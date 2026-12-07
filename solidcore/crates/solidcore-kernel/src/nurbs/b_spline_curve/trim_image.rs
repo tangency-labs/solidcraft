@@ -83,7 +83,9 @@
 
 use std::collections::VecDeque;
 
-use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
+use crate::blend::fillet_section::certificate::{
+    curve_derivs_over, curve_derivs_over_about, NurbsCurve,
+};
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::{as_b_spline, ders_basis, span, Nurbs};
@@ -359,6 +361,17 @@ pub(crate) fn sliver_within(
     hi: f64,
     length: f64,
 ) -> Result<bool> {
+    sliver_within_impl(k, trim, Some(surface), lo, hi, length)
+}
+
+fn sliver_within_impl(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    surface: Option<&Surface>,
+    lo: f64,
+    hi: f64,
+    length: f64,
+) -> Result<bool> {
     // (written to accept: a NaN fails)
     let ordered = lo <= hi;
     if !ordered || !length.is_finite() {
@@ -390,16 +403,23 @@ pub(crate) fn sliver_within(
     let (Some(d0), mut ru, mut rv) = (d.first().copied(), Ivl::from(0.0), Ivl::from(0.0)) else {
         return Ok(false);
     };
+    let mut rz = Ivl::from(0.0);
     let mut scale = Ivl::from(1.0);
     for (j, dj) in d.iter().enumerate().skip(1) {
         scale = scale * h / Ivl::from(j as f64);
         ru = ru + Ivl::from((dj.x * scale).mag());
         rv = rv + Ivl::from((dj.y * scale).mag());
+        if surface.is_none() {
+            rz = rz + Ivl::from((dj.z * scale).mag());
+        }
     }
-    let diameter = Ivl::from(2.0) * (ru * ru + rv * rv).sqrt();
+    let diameter = Ivl::from(2.0) * (ru * ru + rv * rv + rz * rz).sqrt();
     if !(diameter.hi.is_finite() && diameter.hi <= length) {
         return Ok(false);
     }
+    let Some(surface) = surface else {
+        return Ok(true);
+    };
     // the image: the surface's Jacobian over the piece's UV box
     match surface.kind_with_nurb(k) {
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -738,6 +758,10 @@ fn patch_clears(
             add_into(&mut w, &basis, hab[3]);
         }
     }
+    polynomial_image_clears(q, w, h, bound)
+}
+
+fn polynomial_image_clears(q: [Poly; 3], w: Poly, h: Ivl, bound: ImageBound) -> bool {
     let wd = deriv(&w);
     let n: [Poly; 3] = q.clone().map(|qe| {
         let mut ne = mul(&deriv(&qe), &w);
@@ -860,4 +884,81 @@ fn upper_magnitude(p: &Poly) -> f64 {
     p.iter()
         .fold(Ivl::from(0.0), |s, x| s + Ivl::from(x.mag()))
         .hi
+}
+
+/// Certify a polynomial space curve directly, using the same homogeneous
+/// polynomial radius enclosure as a surface image.
+pub(crate) fn radius_clears_in_space(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    lo: f64,
+    hi: f64,
+    tol: f64,
+) -> Result<bool> {
+    let curve = NurbsCurve::of(trim)?;
+    if !curve.pw.chunks(4).all(|p| p.get(3) == Some(&1.0)) || has_corner_knot(&curve, lo, hi) {
+        return Ok(false);
+    }
+    // Center the enclosure at the nearer endpoint. Its collapsed controls
+    // then subtract to zero before basis derivatives are summed, preserving
+    // the tiny cross product near a zero-speed end far from the origin.
+    let domain = trim.natural_interval();
+    let index = if 0.5 * (lo + hi) <= 0.5 * (domain.min() + domain.max()) {
+        0
+    } else {
+        curve.pw.len().saturating_sub(4)
+    };
+    let Some(p) = curve.pw.get(index..index + 4) else {
+        return Ok(false);
+    };
+    let about = [p[0], p[1], p[2]];
+    let mut cuts = vec![lo];
+    for &u in &curve.u {
+        if u > lo && u < hi && cuts.last().is_some_and(|&v| u > v) {
+            cuts.push(u);
+        }
+    }
+    cuts.push(hi);
+    let mut pieces: VecDeque<_> = cuts.windows(2).map(|w| (w[0], w[1], 0)).collect();
+    let mut count = 0;
+    while let Some((a, b, depth)) = pieces.pop_front() {
+        k.check_cancelled(OP)?;
+        count += 1;
+        if count > MAX_PIECES {
+            return Ok(false);
+        }
+        let m = 0.5 * (a + b);
+        let h = Ivl::from(round_up((b - m).max(m - a)));
+        let span_t = span(&curve.u, curve.p, curve.n, m);
+        let d = curve_derivs_over_about(&curve, Ivl::from(m), curve.p, Some(span_t), about)?;
+        let mut q = [Poly::new(), Poly::new(), Poly::new()];
+        let mut scale = Ivl::from(1.0);
+        for (j, dj) in d.iter().enumerate() {
+            if j > 0 {
+                scale = scale * h / Ivl::from(j as f64);
+            }
+            for (p, coord) in q.iter_mut().zip([dj.x, dj.y, dj.z]) {
+                p.push(coord * scale);
+            }
+        }
+        if polynomial_image_clears(q, vec![Ivl::from(1.0)], h, ImageBound::Radius(tol)) {
+            continue;
+        }
+        if depth >= MAX_HALVINGS || !(a < m && m < b) {
+            return Ok(false);
+        }
+        pieces.push_back((a, m, depth + 1));
+        pieces.push_back((m, b, depth + 1));
+    }
+    Ok(true)
+}
+
+pub(crate) fn sliver_within_space(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    lo: f64,
+    hi: f64,
+    length: f64,
+) -> Result<bool> {
+    sliver_within_impl(k, trim, None, lo, hi, length)
 }

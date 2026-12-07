@@ -615,6 +615,9 @@ mod planar_tests {
                         continue;
                     }
                 };
+                assert!(!body.is_mesh(), "{name}, {how}: mesh body");
+                assert!(body.smlib_refusal().is_none(), "{name}, {how}: refused body: {:?}", body.smlib_refusal());
+                assert!(body.smlib().is_ok(), "{name}, {how}: no exact solid");
                 if let Some(check) = crate::validation::failing_check(&body).unwrap() {
                     failed.push(format!("{name}, {how}: {check}"));
                 }
