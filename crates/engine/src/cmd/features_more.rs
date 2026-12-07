@@ -863,7 +863,9 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, FLIP_NEEDS));
     }
     // A held side stores no way, so a start that faces none takes none from the face (#21331).
-    let face = to_plane.is_none() && p.get("to_face").is_some();
+    // A mesh body's facet has no exact plane: it is mated as a point facing its normal, as before.
+    let on_mesh = p.get("to_face").and_then(vec3).is_some_and(|fp| s.world_state().is_ok_and(|w| face_pick(&w, fp).is_none()));
+    let face = to_plane.is_none() && p.get("to_face").is_some() && !on_mesh;
     let to_plane = face_plane(to_plane, face.then_some(to).zip(to_normal));
     let to_normal = to_normal.filter(|_| !face);
     let st = s.model.state();
