@@ -75,6 +75,8 @@ use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::{ders_basis, knot, span, Nurbs};
 use crate::curve::ellipse::Ellipse;
+use crate::geom::certificates::{self, Certificate, Proof, Rigor};
+use crate::geom::content::{Content, ContentId};
 use crate::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -1104,19 +1106,78 @@ pub(super) fn cone_net_residual(k: &Kernel, cone: &Cone, net: &Nurbs) -> Result<
 /// toward it (halves outside it dropped), each half's bound capped by the piece's own, so
 /// the bound is at most the whole net's. The whole net where `window` is `None`, or where its sweep range
 /// does not meet the net's (a bound over the whole net holds over any part of it).
+///
+/// A bound found is kept in the kernel's certificates ([`Proof::ConeNetResidual`]) under the
+/// cone, the net and the window, with the kernel's tolerances (the seam's reach reads its zone
+/// tolerance), and given back for the same numbers: a face move carries every trim of its body
+/// again, and each trim's bound asks for this residual before it looks for its own kept
+/// answer, so a plate's later holes swept the cylinder nets of every hole before them again
+/// (#21609, #27064). The sweep is a function of those numbers alone, so a kept bound is the
+/// one the sweep gives. `None` and a cancelled sweep are not kept.
 pub(super) fn cone_net_residual_within(
     k: &Kernel,
     cone: &Cone,
     net: &Nurbs,
     window: Option<[[f64; 2]; 2]>,
 ) -> Result<Option<f64>> {
+    let key = residual_key(k, cone, net, window);
+    if let Some(key) = key {
+        if let Some(kept) = certificates::lock(k).get(key, Rigor::Proved) {
+            return Ok(Some(kept));
+        }
+    }
     k.work_counters.add_cone_net_residual();
     let mut cancelled = false;
     let bound = enclose(k, cone, net, window, &mut cancelled);
     if cancelled {
         k.check_cancelled(OP)?;
     }
+    if let (Some(key), Some(value)) = (key, bound) {
+        certificates::lock(k).keep(
+            key,
+            Certificate {
+                value,
+                rigor: Rigor::Proved,
+            },
+        );
+    }
     Ok(bound)
+}
+
+/// The key [`cone_net_residual_within`] keeps its bound under: every number the sweep reads
+/// (the cone's content, the net's degrees, counts, knots and control points, and the window),
+/// with the kernel's tolerances and fixes. `None` for a kernel that keeps no memo or a cone
+/// with no digest.
+fn residual_key(
+    k: &Kernel,
+    cone: &Cone,
+    net: &Nurbs,
+    window: Option<[[f64; 2]; 2]>,
+) -> Option<ContentId> {
+    certificates::key(k, Proof::ConeNetResidual, true, |d| {
+        cone.content(d)?;
+        let Nurbs {
+            p,
+            q,
+            nu,
+            nv,
+            u,
+            v,
+            pw,
+        } = net;
+        for count in [*p, *q, *nu, *nv] {
+            d.usize(count);
+        }
+        for numbers in [u, v, pw] {
+            d.f64s(numbers);
+        }
+        d.bool(window.is_some());
+        for [lo, hi] in window.into_iter().flatten() {
+            d.f64(lo);
+            d.f64(hi);
+        }
+        Some(())
+    })
 }
 
 /// [`cone_net_residual`]'s enclosure; `cancelled` set (and `None`) where the kernel was

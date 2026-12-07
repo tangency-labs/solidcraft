@@ -93,6 +93,11 @@ pub enum Proof {
     /// the same pair. Was its own memo, of move pairs only, holding 4,096 pairs of at most 8,192
     /// numbers each.
     TrimImageGap = 4,
+    /// A cone's (or cylinder's) net enclosed against the cone as it evaluates its points, over
+    /// an optional window of the net's parameters (`query::curve_surface_gap`'s
+    /// `cone_net_residual_within`): the residual every trim-image gap on the face adds, asked
+    /// again for each trim a face move carries, kept or not (#21609).
+    ConeNetResidual = 5,
 }
 
 /// The kernel's store of answers (see the module documentation).
