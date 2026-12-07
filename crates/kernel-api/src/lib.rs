@@ -35,11 +35,13 @@ pub use solidcore_record as record;
 
 pub mod affine;
 pub mod asked;
+pub mod continuity;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
+pub mod face_sources;
 pub mod faces;
 pub mod foot_blend;
 pub mod hatch;
@@ -62,9 +64,11 @@ pub mod sweep;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+pub mod validation;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
-pub use curves::{CurveRefused, CurveSample, Curves};
+pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
+pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};

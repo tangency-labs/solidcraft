@@ -2,14 +2,15 @@
 //! Center Mark): what is under the pointer ([`pick`]), shaded before the click and looked up once
 //! for each place the pointer rests ([`hovered`]), and how the drawing commands name it
 //! ([`Picked::edge`]). One tool is in hand at a time, so they share the one hover.
+use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
     doc::drawing::dimension::EdgePick,
+    drawing_dimension_paper::Turn,
     drawing_scene,
     geom::{Seg2Geom, Vec2Geom},
 };
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
@@ -42,6 +43,8 @@ pub(crate) struct Picked {
     /// Its stroke on paper, as the view drew it when it was picked: the draft ends with the
     /// revision, so it never outlives a moved view.
     pub(super) stroke: Vec<Seg2>,
+    /// How far its view is turned on the sheet, which `shape` and `stroke` are drawn with.
+    pub(super) turn: Turn,
     /// For an outline, the cylinder its face lies on as the view shows it and which of its
     /// silhouettes the stroke is, read once at the click ([`with_outline`]); none for an edge, a
     /// hover, or a face on no cylinder.
@@ -130,6 +133,17 @@ impl Picked {
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
     }
 
+    /// Its shape on the view's own axes, before the view's turn on the sheet: what
+    /// `drawing.dimension.add` reads a dimension's direction on (#27445). [`Picked::shape`] is for
+    /// painting on the sheet.
+    pub(super) fn on_view(&self) -> Shape {
+        match self.shape {
+            Shape::Straight(ends) => Shape::Straight(ends.map(|p| self.turn.back(p))),
+            Shape::Round(centre) => Shape::Round(self.turn.back(centre)),
+            Shape::Other => Shape::Other,
+        }
+    }
+
     pub(crate) fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
     }
@@ -174,7 +188,10 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
     };
-    Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path, outline: None })))
+    Ok(Some((
+        hit.view,
+        Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path, turn: hit.turn, outline: None },
+    )))
 }
 
 /// `picked` with its outline read ([`Picked::outline`]): for an outline, the cylinder its face

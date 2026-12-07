@@ -131,6 +131,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
 ];
 
+/// Whether body `name`, placed through `path`, counts when a corner is named on `drawn`: every
+/// body when the view could not be resolved, otherwise the bodies that view draws (#25952).
+fn body_is_drawn(drawn: Option<&crate::drawing_view::DrawnView>, path: &[u64], name: &str) -> bool {
+    drawn.is_none_or(|view| crate::drawing_view::left_out(view, path, name).is_none())
+}
+
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     if request.dry_run == Some(true) {
@@ -154,9 +160,15 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         _ => None,
     };
     let is_overall = overall.is_some();
+    // Which bodies this view draws, before the picks borrow `s`. A corner two bodies share is the
+    // one the view draws (#25952). A view that can't be resolved keeps today's errors.
+    let drawn = crate::drawing_view::drawn_view(s, &record, view).ok();
     let (doc, model) = (&s.doc, &s.model);
     let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
-    let corner = |c: &CornerParam| doc.corner_reference(model, &c.pick, &c.path).map_err(|why| bad(ADD, why.to_string()));
+    let corner = |c: &CornerParam| {
+        doc.corner_reference_drawn(model, &c.pick, &c.path, |name| body_is_drawn(drawn.as_ref(), &c.path, name))
+            .map_err(|why| bad(ADD, why.to_string()))
+    };
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
     let kind = match request.kind {
@@ -419,8 +431,10 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(REPAIR, e.to_string()))?;
     let now = read.into_iter().next().map(|r| r.status).ok_or_else(unknown)?;
     repair_reference(s, REPAIR, now, |s, copy| {
+        let view = copy.dimension(id).map(|d| d.view).ok_or_else(unknown)?;
+        let drawn = crate::drawing_view::drawn_view(s, copy, view).ok();
         let record = copy.dimension_index(id).and_then(|at| copy.dimensions.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
-        slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick)?;
+        slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick, drawn.as_ref())?;
         // As add has it: two silhouettes of one cylinder are its diameter, a cylinder dimension.
         if let DimensionKind::Silhouettes { a, b, .. } = &record.kind
             && let Ok(DimensionKind::Cylinder { .. }) = s.doc.silhouettes_kind(&s.model, a.clone(), b.clone(), None)
@@ -449,8 +463,9 @@ pub(super) enum Slot<'a> {
 impl Slot<'_> {
     /// `pick` named as `add` names one, on the reference's own occurrence path, and put in its
     /// place. A reference that still finds the one thing it names is kept, and a pick of another
-    /// kind is refused, naming the kind it takes.
-    pub(super) fn take(self, s: &Session, cmd: &str, pick: &PickParam) -> Result<()> {
+    /// kind is refused, naming the kind it takes. `drawn` is the view as it draws, when the caller
+    /// has one: a corner is then the body that view draws (#25952). None counts every body.
+    pub(super) fn take(self, s: &Session, cmd: &str, pick: &PickParam, drawn: Option<&crate::drawing_view::DrawnView>) -> Result<()> {
         let (doc, model) = (&s.doc, &s.model);
         let reference = match &self {
             Slot::Edge(edge) => Reference::Edge(edge),
@@ -463,7 +478,10 @@ impl Slot<'_> {
         let named = |why: solidcraft_doc::DocError| bad(cmd, why.to_string());
         match (self, pick) {
             (Slot::Edge(edge), PickParam::Edge(p)) => *edge = doc.edge_reference(model, p, &edge.path).map_err(named)?,
-            (Slot::Point(point), PickParam::Corner(p)) => *point = doc.corner_reference(model, p, &point.path).map_err(named)?,
+            (Slot::Point(point), PickParam::Corner(p)) => {
+                let path = point.path.clone();
+                *point = doc.corner_reference_drawn(model, p, &path, |name| body_is_drawn(drawn, &path, name)).map_err(named)?;
+            }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
             (Slot::Edge(_), _) => return Err(bad(cmd, "this reference is an edge: give {edge: …}")),
             (Slot::Point(_), _) => return Err(bad(cmd, "this reference is a corner: give {corner: …}")),
@@ -564,17 +582,35 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             // A set's targets change what it measures. Their numbers and their count are checked
             // first, so a refused edit looks nothing up; then the added ones are named as add names
             // them.
-            let record = s.drawing(EDIT)?;
-            let kind = &record.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?.kind;
-            let Some(kind_of_set) = kind.set() else { return Err(bad(EDIT, "`targets` is a set's")) };
-            let kept = kept_by_number(targets_of(kind), &targets.remove, targets.add.len(), |n| check_set_targets(kind_of_set, n)).map_err(
-                |why| match why {
-                    ByNumber::Past { last } => bad(EDIT, format!("`targets.remove` numbers this set's targets, 0 to {}", last.unwrap_or_default())),
-                    ByNumber::Twice => bad(EDIT, "`targets.remove` names each target once"),
-                    ByNumber::Count(why) => bad(EDIT, why.to_string()),
-                },
-            )?;
-            let name = |c: &CornerParam| s.doc.corner_reference(&s.model, &c.pick, &c.path).map_err(|why| bad(EDIT, why.to_string()));
+            let (view, kept) = {
+                let record = s.drawing(EDIT)?;
+                let dimension = record.dimension(id).ok_or_else(|| no_dimension(EDIT, id))?;
+                let kind = &dimension.kind;
+                let Some(kind_of_set) = kind.set() else { return Err(bad(EDIT, "`targets` is a set's")) };
+                let kept =
+                    kept_by_number(targets_of(kind), &targets.remove, targets.add.len(), |n| check_set_targets(kind_of_set, n)).map_err(|why| {
+                        match why {
+                            ByNumber::Past { last } => {
+                                bad(EDIT, format!("`targets.remove` numbers this set's targets, 0 to {}", last.unwrap_or_default()))
+                            }
+                            ByNumber::Twice => bad(EDIT, "`targets.remove` names each target once"),
+                            ByNumber::Count(why) => bad(EDIT, why.to_string()),
+                        }
+                    })?;
+                (dimension.view, kept)
+            };
+            // Named as add names them, among the bodies this view draws (#25952). The drawing
+            // borrow ended above, so the view can be resolved before the picks borrow `s`.
+            let drawn = {
+                let record = s.drawing(EDIT)?;
+                record.resolve_view(view).ok()
+            }
+            .map(|resolved| crate::drawing_view::DrawnView::new(s, resolved));
+            let name = |c: &CornerParam| {
+                s.doc
+                    .corner_reference_drawn(&s.model, &c.pick, &c.path, |body| body_is_drawn(drawn.as_ref(), &c.path, body))
+                    .map_err(|why| bad(EDIT, why.to_string()))
+            };
             let added = targets.add.iter().map(name).collect::<Result<Vec<_>>>()?;
             Some(kept.into_iter().chain(added).collect::<Vec<_>>())
         }

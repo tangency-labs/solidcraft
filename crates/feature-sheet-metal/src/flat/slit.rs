@@ -67,6 +67,16 @@ const IN_LINE: f64 = 1e-6;
 /// 0.1° is slit as if it were that sharp.
 const MIN_HALF_SINE: f64 = 1e-3;
 
+/// How deep [`inside_corner_slit`] cuts into the panel at an inside corner where two flanges
+/// bend `angle` with inside `radius` from a sheet `thickness` thick, their bends starting `offset`
+/// farther out of the material than the edges (#27365): the bends' outside setback
+/// (R + T) tan(θ/2) plus one thickness of relief, less the offset. Never negative: with the bends
+/// wholly outside the panel the slit still parts the flat flanges by its gap-length end.
+#[must_use]
+pub fn inside_corner_depth(radius: f64, thickness: f64, angle: f64, offset: f64) -> f64 {
+    ((radius + thickness) * (angle / 2.0).tan() + thickness - offset).max(0.0)
+}
+
 /// The slit that parts two flanges at an inside corner of a panel (#11903): where two straight
 /// edges of a panel's region (`outer` less `holes`) meet at `corner`, running from it to `a` and to `b`, and the panel's
 /// material does not fill the angle between them (a corner of a hole, or one the outline turns
@@ -81,10 +91,10 @@ const MIN_HALF_SINE: f64 = 1e-3;
 ///
 /// `None` where the edges make no corner (they run on in one line), the material fills the
 /// angle (a corner of the outline, closed another way), whether it does cannot be decided, or a
-/// width or the depth is not a finite positive length.
+/// width is not a finite positive length or the depth is not finite and nonnegative.
 #[must_use]
 pub fn inside_corner_slit(outer: &Loop2, holes: &[Loop2], corner: Vec2, a: Vec2, b: Vec2, gap: f64, spread: f64, depth: f64) -> Option<[Vec2; 4]> {
-    if !(gap > 0.0 && gap.is_finite() && depth > 0.0 && depth.is_finite() && spread.is_finite()) {
+    if !(gap > 0.0 && gap.is_finite() && depth >= 0.0 && depth.is_finite() && spread.is_finite()) {
         return None;
     }
     let (u, w) = ((a - corner).normalized()?, (b - corner).normalized()?);
@@ -102,6 +112,8 @@ pub fn inside_corner_slit(outer: &Loop2, holes: &[Loop2], corner: Vec2, a: Vec2,
     let (sin, cos) = ((u - w).len() / 2.0, (u + w).len() / 2.0);
     let sin = sin.max(MIN_HALF_SINE);
     let wide = gap + 2.0 * spread.max(0.0) * cos;
+    // Zero inward bend depth still needs the gap-length cut: the unfolded flanges
+    // meet at this corner even when their bends lie wholly outside the panel.
     let long = depth / sin + gap;
     let clear = wide / 2.0 * cos / sin + gap;
     let side = into.perp() * (wide / 2.0);
