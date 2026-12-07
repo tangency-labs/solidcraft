@@ -486,18 +486,16 @@ pub fn analytic_on_written_form(
 
 /// Whether every face beside the planar face `face` of `record` is a straight wall square to it:
 /// a plane square to it, a cylinder whose axis runs along its normal, or a B-spline surface that
-/// is a straight extrusion along its normal (along u or v, each row of its net the first row
-/// moved by one vector along the normal, at the same weights). Those are the walls a loft end
-/// square to the face meets with G1, G2 and G3 exactly: the end's prism is the wall itself. A
-/// drafted wall, a cone, a round or any other face is not. Directions count as square or along
-/// within a sine of 1e-9, the net's rows within 1e-9 of its size. `None` when `face` is past the
-/// record's or is not a plane.
+/// is a straight extrusion along its normal. Those are the walls a loft end square to the face
+/// meets with G1, G2 and G3 exactly: the end's prism is the wall itself. A drafted wall, a cone,
+/// a round or any other face is not. The kernel decides (`query::walls_square`); this reads the
+/// faces beside `face` off the record's edge uses. `None` when `face` is past the record's or is
+/// not a plane.
 #[must_use]
 pub fn walls_square_to(record: &Brep, face: usize) -> Option<bool> {
-    let n = unit(plane_normal(&record.faces.get(face)?.surface)?)?;
-    let mut beside: Vec<usize> = record
-        .faces
-        .get(face)?
+    use solidcore::query::walls_square::walls_square;
+    let f = record.faces.get(face)?;
+    let mut beside: Vec<usize> = f
         .loops
         .iter()
         .flat_map(|l| match l {
@@ -506,123 +504,52 @@ pub fn walls_square_to(record: &Brep, face: usize) -> Option<bool> {
         })
         .filter_map(|e| record.edges.get(e))
         .flat_map(|e| e.uses.iter().map(|u| u.face as usize))
-        .filter(|f| *f != face)
+        .filter(|g| *g != face)
         .collect();
     beside.sort_unstable();
     beside.dedup();
-    Some(beside.into_iter().all(|f| {
-        record
-            .faces
-            .get(f)
-            .is_some_and(|w| wall_along(&w.surface, n))
-    }))
+    let walls: Vec<_> = beside
+        .iter()
+        .map(|g| {
+            record
+                .faces
+                .get(*g)
+                .map_or(Wall::Other, |w| wall(&w.surface))
+        })
+        .collect();
+    walls_square(&wall(&f.surface), &walls)
 }
 
-/// The sine of the largest angle a wall may be off square and still count as square.
-const SQUARE_SINE: f64 = 1e-9;
+use solidcore::query::walls_square::Wall;
 
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn length(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
-}
-
-fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
-    let l = length(a);
-    (l > 0.0 && l.is_finite()).then(|| [a[0] / l, a[1] / l, a[2] / l])
-}
-
-/// A plane's normal (not unit), as the record holds the plane.
-fn plane_normal(s: &Surface) -> Option<[f64; 3]> {
+/// A record surface as the kernel's [`walls_square`](solidcore::query::walls_square::walls_square)
+/// takes it.
+fn wall(s: &Surface) -> Wall {
     match s {
-        Surface::Plane { u_axis, v_axis, .. } => Some(cross(*u_axis, *v_axis)),
+        Surface::Plane { u_axis, v_axis, .. } => Wall::Plane {
+            u: *u_axis,
+            v: *v_axis,
+        },
         Surface::PlaneThrough {
             origin,
             u_point,
             v_point,
-        } => Some(cross(sub(*u_point, *origin), sub(*v_point, *origin))),
-        _ => None,
-    }
-}
-
-/// Whether the surface `s` is a straight wall along the unit direction `n`.
-fn wall_along(s: &Surface, n: [f64; 3]) -> bool {
-    match s {
-        Surface::Plane { .. } | Surface::PlaneThrough { .. } => plane_normal(s)
-            .and_then(unit)
-            .is_some_and(|m| dot(m, n).abs() <= SQUARE_SINE),
-        Surface::Cylinder { frame, .. } => unit(cross(frame.x_axis, frame.y_axis))
-            .is_some_and(|z| length(cross(z, n)) <= SQUARE_SINE),
-        Surface::Spline { points, .. } => {
-            let net: Vec<Vec<[f64; 4]>> = points
+        } => Wall::PlaneThrough {
+            origin: *origin,
+            u_point: *u_point,
+            v_point: *v_point,
+        },
+        Surface::Cylinder { frame, .. } => Wall::Cylinder {
+            x: frame.x_axis,
+            y: frame.y_axis,
+        },
+        Surface::Spline { points, .. } => Wall::Net(
+            points
                 .iter()
                 .map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect())
-                .collect();
-            extruded_along(&net, n)
-        }
-        Surface::RationalSpline { homogeneous, .. } => extruded_along(homogeneous, n),
-        _ => false,
+                .collect(),
+        ),
+        Surface::RationalSpline { homogeneous, .. } => Wall::Net(homogeneous.clone()),
+        _ => Wall::Other,
     }
-}
-
-/// Whether the homogeneous net `net` is a straight extrusion along `n`, along u or along v.
-fn extruded_along(net: &[Vec<[f64; 4]>], n: [f64; 3]) -> bool {
-    let columns = net.first().map_or(0, Vec::len);
-    if net.len() < 2 || columns < 2 || net.iter().any(|row| row.len() != columns) {
-        return false;
-    }
-    let flipped: Vec<Vec<[f64; 4]>> = (0..columns)
-        .map(|j| net.iter().filter_map(|row| row.get(j).copied()).collect())
-        .collect();
-    rows_moved_along(net, n) || rows_moved_along(&flipped, n)
-}
-
-/// Whether every row of `net` is its first row moved by one vector along `n`, at the same weights.
-fn rows_moved_along(net: &[Vec<[f64; 4]>], n: [f64; 3]) -> bool {
-    let point = |h: &[f64; 4]| {
-        (h[3] > 0.0 && h[3].is_finite()).then(|| [h[0] / h[3], h[1] / h[3], h[2] / h[3]])
-    };
-    let Some(first) = net.first() else {
-        return false;
-    };
-    let Some(base) = first.iter().map(point).collect::<Option<Vec<[f64; 3]>>>() else {
-        return false;
-    };
-    let size = base
-        .iter()
-        .map(|p| p[0].abs().max(p[1].abs()).max(p[2].abs()))
-        .fold(1.0_f64, f64::max);
-    let tol = 1e-9 * size;
-    net.iter().skip(1).all(|row| {
-        let Some(moved) = row.iter().map(point).collect::<Option<Vec<[f64; 3]>>>() else {
-            return false;
-        };
-        let same_weights = row
-            .iter()
-            .zip(first)
-            .all(|(a, b)| (a[3] - b[3]).abs() <= 1e-12 * b[3].abs().max(1.0));
-        let Some(d) = moved.first().zip(base.first()).map(|(a, b)| sub(*a, *b)) else {
-            return false;
-        };
-        same_weights
-            && length(cross(d, n)) <= tol
-            && moved
-                .iter()
-                .zip(&base)
-                .all(|(a, b)| length(sub(sub(*a, *b), d)) <= tol)
-    })
 }
