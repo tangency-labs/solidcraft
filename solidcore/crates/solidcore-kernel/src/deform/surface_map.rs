@@ -14,7 +14,7 @@ use crate::blend::fillet_section::certificate::nurbs_partials_over_box;
 use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::{as_b_spline, Nurbs};
-use crate::deform::{Box3, Jacobian3, JetEnclosure, SpaceMap};
+use crate::deform::{Box3, Jacobian3, JetEnclosure, SecondJetEnclosure, SpaceMap};
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -146,6 +146,26 @@ struct BaseUvEnclosure {
     gv: V3<Ivl>,
     rho_u: Ivl,
     rho_v: Ivl,
+}
+
+/// 3×3 interval matrix.
+type M3 = [[Ivl; 3]; 3];
+
+/// Base-domain UV projection `g(P) = (u, v)` over a 3D box `X` where it is twice
+/// continuously differentiable (nothing clamped), with its first and second partials.
+struct SmoothBaseUv {
+    u: Ivl,
+    v: Ivl,
+    /// `∇u` over `X`.
+    gu: V3<Ivl>,
+    /// `∇v` over `X`.
+    gv: V3<Ivl>,
+    /// `∂²u / ∂x_j ∂x_k` over `X`.
+    hess_u: M3,
+    /// `∂²v / ∂x_j ∂x_k` over `X`.
+    hess_v: M3,
+    /// The base surface's jet up to order 2 over `(u, v)`.
+    jet: SurfaceJetIvl,
 }
 
 /// Enclosed surface evaluation up to second partial derivatives.
@@ -954,6 +974,96 @@ impl<'a> SurfaceToSurfaceMap<'a> {
     }
 }
 
+impl SurfaceToSurfaceMap<'_> {
+    /// The base projection over `x` with its second partials, where it is smooth: onto a
+    /// plane (either projection) with every raw parameter inside `base_domain`, so the
+    /// projection is affine; or along the direction onto a curved base through the certified
+    /// Newton enclosure, its second partials from the implicit function
+    /// `e_i · (B(g) - P) = 0`: `∂²g/∂x_j∂x_k = -M⁻¹ [e_i · D²B(∂g/∂x_j, ∂g/∂x_k)]`,
+    /// `M = [e_i · B_a]`. `None` for the closest-point projection onto a curved base (its
+    /// second partials need the base's third derivatives).
+    fn enclose_smooth_base_uv(&self, k: &Kernel, x: [Ivl; 3]) -> Result<Option<SmoothBaseUv>> {
+        let plane = if let SurfaceKind::Plane(pl) = self.base.kind() {
+            Some(pl)
+        } else {
+            None
+        };
+        let (u, v, gu, gv) = if let Some(pl) = plane {
+            let Some((u, v, gu, gv)) = self.plane_raw_projection(pl, x) else {
+                return Ok(None);
+            };
+            let d = &self.base_domain;
+            if !(u.lo >= d.u_min() && u.hi <= d.u_max() && v.lo >= d.v_min() && v.hi <= d.v_max()) {
+                return Ok(None);
+            }
+            (u, v, gu, gv)
+        } else {
+            if self.dir_frame.is_none() {
+                return Ok(None);
+            }
+            let Some(proj) = self.enclose_base_uv(k, x)? else {
+                return Ok(None);
+            };
+            if proj.rho_u != IZ || proj.rho_v != IZ {
+                return Ok(None);
+            }
+            (proj.u, proj.v, proj.gu, proj.gv)
+        };
+        let Some(jet) = self.base_jet(k, u, v, 2)? else {
+            return Ok(None);
+        };
+        let (hess_u, hess_v) = match (plane, self.dir_frame) {
+            (None, Some((e1, e2, _))) => {
+                let e1v = v3_vec(e1);
+                let e2v = v3_vec(e2);
+                let Some(inv) = invert_2x2_ivl([
+                    [v3_dot(jet.su, e1v), v3_dot(jet.sv, e1v)],
+                    [v3_dot(jet.su, e2v), v3_dot(jet.sv, e2v)],
+                ]) else {
+                    return Ok(None);
+                };
+                let uu = m3_outer(gu, gu);
+                let uv = m3_add(m3_outer(gu, gv), m3_outer(gv, gu));
+                let vv = m3_outer(gv, gv);
+                // q_i[j][k] = e_i · D²B(∂g/∂x_j, ∂g/∂x_k)
+                let q = |e: V3<Ivl>| {
+                    m3_add(
+                        m3_add(
+                            m3_scale(uu, v3_dot(jet.suu, e)),
+                            m3_scale(uv, v3_dot(jet.suv, e)),
+                        ),
+                        m3_scale(vv, v3_dot(jet.svv, e)),
+                    )
+                };
+                let q1 = q(e1v);
+                let q2 = q(e2v);
+                let minus = Ivl::from(-1.0);
+                (
+                    m3_scale(
+                        m3_add(m3_scale(q1, inv[0][0]), m3_scale(q2, inv[0][1])),
+                        minus,
+                    ),
+                    m3_scale(
+                        m3_add(m3_scale(q1, inv[1][0]), m3_scale(q2, inv[1][1])),
+                        minus,
+                    ),
+                )
+            }
+            (Some(_), _) => ([[IZ; 3]; 3], [[IZ; 3]; 3]),
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(SmoothBaseUv {
+            u,
+            v,
+            gu,
+            gv,
+            hess_u,
+            hess_v,
+            jet,
+        }))
+    }
+}
+
 impl SpaceMap for SurfaceToSurfaceMap<'_> {
     fn map_point(&self, k: &Kernel, p: Point3) -> Result<Point3> {
         if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
@@ -1208,6 +1318,121 @@ impl SpaceMap for SurfaceToSurfaceMap<'_> {
         }
         Ok(Some((jac_out, slack_out)))
     }
+
+    /// For [`MapMode::Translate`], `Φ(P) = P + s ψ(g(P))` with `ψ(g) = C(c(g)) - B(g)`, `c`
+    /// the affine base-to-control UV map `A`: `J = I + s Σ_a ψ_a ⊗ ∇g_a` and
+    /// `H_r = s (Σ_ab ψ_ab,r ∇g_a ⊗ ∇g_b + Σ_a ψ_a,r ∇²g_a)`, where the base projection is
+    /// smooth (`enclose_smooth_base_uv`). `None` for [`MapMode::NormalToNormal`]
+    /// (its second partials need the control's third derivatives).
+    fn enclose_second_jet(&self, k: &Kernel, p_box: Box3) -> Result<Option<SecondJetEnclosure>> {
+        let x = p_box.map(|(lo, hi)| Ivl::new(lo, hi));
+        if !x.iter().all(|i| i.is_finite()) {
+            return Ok(None);
+        }
+        let one = Ivl::from(1.0);
+        let eye = [[one, IZ, IZ], [IZ, one, IZ], [IZ, IZ, one]];
+        if self.options.scale == 0.0 {
+            return Ok(second_jet_pairs(eye, &[[[IZ; 3]; 3]; 3]));
+        }
+        if self.options.map_mode != MapMode::Translate {
+            return Ok(None);
+        }
+        let Some(proj) = self.enclose_smooth_base_uv(k, x)? else {
+            return Ok(None);
+        };
+        let Some((uc, vc, a)) = self.map_uv_ivl(proj.u, proj.v) else {
+            return Ok(None);
+        };
+        let Some(jc) = self.control_jet(k, uc, vc, 2)? else {
+            return Ok(None);
+        };
+        let jb = &proj.jet;
+        let s = Ivl::from(self.options.scale);
+        let two = Ivl::from(2.0);
+        let (a00, a01, a10, a11) = (a[0][0], a[0][1], a[1][0], a[1][1]);
+
+        // ψ's partials in the base parameters (u, v).
+        let pu = v3_sub(v3_add(v3_scale(jc.su, a00), v3_scale(jc.sv, a10)), jb.su);
+        let pv = v3_sub(v3_add(v3_scale(jc.su, a01), v3_scale(jc.sv, a11)), jb.sv);
+        let second = |p: Ivl, q: Ivl, r: Ivl, base: V3<Ivl>| {
+            v3_sub(
+                v3_add(
+                    v3_add(v3_scale(jc.suu, p), v3_scale(jc.suv, q)),
+                    v3_scale(jc.svv, r),
+                ),
+                base,
+            )
+        };
+        let puu = second(a00 * a00, two * a00 * a10, a10 * a10, jb.suu);
+        let puv = second(a00 * a01, a00 * a11 + a10 * a01, a10 * a11, jb.suv);
+        let pvv = second(a01 * a01, two * a01 * a11, a11 * a11, jb.svv);
+
+        let (gu, gv) = (proj.gu, proj.gv);
+        let jac_row = |e: [Ivl; 3], cu: Ivl, cv: Ivl| {
+            [
+                e[0] + s * (cu * gu.x + cv * gv.x),
+                e[1] + s * (cu * gu.y + cv * gv.y),
+                e[2] + s * (cu * gu.z + cv * gv.z),
+            ]
+        };
+        let jac = [
+            jac_row(eye[0], pu.x, pv.x),
+            jac_row(eye[1], pu.y, pv.y),
+            jac_row(eye[2], pu.z, pv.z),
+        ];
+
+        let uu = m3_outer(gu, gu);
+        let uv = m3_add(m3_outer(gu, gv), m3_outer(gv, gu));
+        let vv = m3_outer(gv, gv);
+        let hess_row = |cu: Ivl, cv: Ivl, cuu: Ivl, cuv: Ivl, cvv: Ivl| {
+            let quad = m3_add(
+                m3_add(m3_scale(uu, cuu), m3_scale(uv, cuv)),
+                m3_scale(vv, cvv),
+            );
+            let lin = m3_add(m3_scale(proj.hess_u, cu), m3_scale(proj.hess_v, cv));
+            m3_scale(m3_add(quad, lin), s)
+        };
+        let hess = [
+            hess_row(pu.x, pv.x, puu.x, puv.x, pvv.x),
+            hess_row(pu.y, pv.y, puu.y, puv.y, pvv.y),
+            hess_row(pu.z, pv.z, puu.z, puv.z, pvv.z),
+        ];
+        Ok(second_jet_pairs(jac, &hess))
+    }
+}
+
+/// `a ⊗ b` (`[j][k] = a_j b_k`).
+fn m3_outer(a: V3<Ivl>, b: V3<Ivl>) -> M3 {
+    [a.x, a.y, a.z].map(|ai| [b.x, b.y, b.z].map(|bk| ai * bk))
+}
+
+fn m3_add(mut a: M3, b: M3) -> M3 {
+    for (row_a, row_b) in a.iter_mut().zip(b.iter()) {
+        for (x, &y) in row_a.iter_mut().zip(row_b.iter()) {
+            *x = *x + y;
+        }
+    }
+    a
+}
+
+fn m3_scale(a: M3, s: Ivl) -> M3 {
+    a.map(|row| row.map(|x| x * s))
+}
+
+/// `(J, H)` as `(lo, hi)` pairs, `None` unless every entry is finite.
+fn second_jet_pairs(jac: M3, hess: &[M3; 3]) -> Option<SecondJetEnclosure> {
+    let finite = jac
+        .iter()
+        .flatten()
+        .chain(hess.iter().flatten().flatten())
+        .all(|i| i.is_finite());
+    let pair = |i: Ivl| (i.lo, i.hi);
+    finite.then(|| {
+        (
+            jac.map(|r| r.map(pair)),
+            hess.map(|m| m.map(|r| r.map(pair))),
+        )
+    })
 }
 
 fn same_surface(a: &Surface, b: &Surface) -> bool {
