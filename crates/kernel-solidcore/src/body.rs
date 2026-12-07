@@ -848,6 +848,45 @@ fn span_of(record: &Brep) -> f64 {
     if d.is_finite() && d > 0.0 { d } else { 0.0 }
 }
 
+/// [`span_of`] of a body another kernel holds, from what its kernel gives: its topology's
+/// vertices and three points along each edge's curve. `None` when the kernel gives no topology,
+/// or no point or curve where it is asked (the record's would have to be made); an edge whose
+/// curve it cannot evaluate is passed over, as [`span_of`] passes over one in a record.
+fn held_span(body: &dyn solidcraft_kernel_api::HeldBody) -> Option<f64> {
+    use solidcraft_kernel_api::{HeldLoop, HeldShell};
+    let topology = body.topology()?.ok()?;
+    let mut vertices: std::collections::BTreeSet<u64> = topology.edges.iter().flat_map(|e| e.vertices).collect();
+    for face in &topology.faces {
+        vertices.extend(face.loops.iter().filter_map(|l| match l {
+            HeldLoop::Vertex(v) => Some(*v),
+            HeldLoop::Edges(_) => None,
+        }));
+    }
+    for region in &topology.regions {
+        vertices.extend(region.shells.iter().filter_map(|s| match s {
+            HeldShell::Vertex { vertex } => Some(*vertex),
+            HeldShell::Faces { .. } | HeldShell::Wire { .. } => None,
+        }));
+    }
+    let mut bounds = Aabb3::EMPTY;
+    for v in vertices {
+        bounds.add(v3(body.vertex_point(v)?.ok()?));
+    }
+    for e in &topology.edges {
+        let Ok(c) = body.edge_curve(e.id)? else { continue };
+        let [t0, t1] = c.interval();
+        for i in 1..4 {
+            if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0).map(v3)
+                && p.is_finite()
+            {
+                bounds.add(p);
+            }
+        }
+    }
+    let d = if bounds.is_empty() { 0.0 } else { bounds.diagonal() };
+    Some(if d.is_finite() && d > 0.0 { d } else { 0.0 })
+}
+
 /// Equal shared values: the same allocation (a clone of the body), else equal contents.
 fn same_shared<T: PartialEq>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync::Arc<T>>) -> bool {
     match (a, b) {
@@ -1252,13 +1291,15 @@ impl Body {
 
     /// A body another kernel holds in its own form ([`solidcraft_kernel_api::HeldBody`]): it
     /// stays there, and its record is made only when something reads it ([`Body::record`]).
-    /// Its box is the kernel's when it gives one ([`solidcraft_kernel_api::HeldBody::bounds`]),
-    /// and its size is that box's diagonal (a solidcore body's is its vertices' box's, a little
-    /// smaller when a face bulges past its corners).
+    /// Its box is the kernel's when it gives one ([`solidcraft_kernel_api::HeldBody::bounds`]).
+    /// Its size is measured as a solidcore body's is (the box of its vertices and of three
+    /// points along each edge, [`span_of`]) from what its kernel gives, so the same shape has the
+    /// same size, and so the same tolerances and display mesh, on any kernel; that box's
+    /// diagonal when its kernel gives no topology or curves.
     pub fn held(body: std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>) -> Body {
         let bounds =
             body.bounds().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).filter(|b| b.min.is_finite() && b.max.is_finite() && !b.is_empty());
-        let size = bounds.map_or(0.0, |b| b.diagonal()).max(0.0);
+        let size = held_span(&*body).unwrap_or_else(|| bounds.map_or(0.0, |b| b.diagonal()).max(0.0));
         Body {
             record: RecordCell::Held(std::sync::Arc::new(crate::held::HeldCell::new(body))),
             size: if size.is_finite() { size } else { 0.0 },
