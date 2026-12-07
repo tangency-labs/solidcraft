@@ -1,6 +1,7 @@
 //! A weld symbol's place in the 3D view (T309, #18275, RFC 0025): what the weld record saves about
 //! it ([`Placement`]) and where its weld's joint is now ([`weld_tie`]), for the display that draws
-//! the symbol.
+//! the symbol. The points themselves are worked out in
+//! [`solidcraft_feature_weld::symbol_place`].
 //!
 //! - [`Placement`] is what the user chose, saved on the weld record: where along the joint the
 //!   arrow lands, and the elbow's offset from the arrow in the joint's own frame (along the run,
@@ -16,10 +17,11 @@
 //!   between the two parts ([`joint_of`]), cut to the weld's stretch. None when it is no longer
 //!   found, or a part its picks name is gone.
 //! - Anything else (spot, seam, plug, stud, surfacing, a joint picked another way): the point the
-//!   weld's first pick saved, leader from above. It does not move with its part until picks are
-//!   saved by name (T80).
+//!   weld's point pick saved (a spot's `point`, not the sheet its `area` pick names), else the
+//!   first other pick's, leader from above.
 
 use serde::{Deserialize, Serialize};
+use solidcraft_feature_weld::symbol_place as place;
 use solidcraft_kernel::{Body, Result};
 
 use crate::weld::{WeldPick, WeldSettings};
@@ -30,6 +32,9 @@ pub const MAX_OFFSET_MM: f64 = 1.0e6;
 
 /// The side a symbol at a saved point leans toward: up.
 const UP: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// The pick group whose saved point a weld without a joint is drawn at, before any other.
+const POINT_GROUP: &str = "point";
 
 /// Where a weld symbol's arrow lands and where its elbow sits, as the user left them. Both `None`:
 /// the arrow at the joint's middle and the elbow at the display's default place.
@@ -55,7 +60,7 @@ impl Placement {
     /// Refuses an offset that is not finite or farther than [`MAX_OFFSET_MM`], and an `along`
     /// outside `0..=1`.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        if self.offset.is_some_and(|o| o.iter().any(|v| !v.is_finite()) || norm(o) > MAX_OFFSET_MM) {
+        if self.offset.is_some_and(|o| o.iter().any(|v| !v.is_finite()) || place::length(o) > MAX_OFFSET_MM) {
             return Err(format!("a symbol's offset must be finite and at most {MAX_OFFSET_MM} mm"));
         }
         if self.along.is_some_and(|t| !(0.0..=1.0).contains(&t)) {
@@ -86,41 +91,27 @@ pub struct Resolved {
 }
 
 impl Tie {
-    /// A tie, or None when the run's ends or the side are not finite or the side has no length.
+    /// A tie, or None when the run's ends, the step between them or the side are not finite, or
+    /// the side has no length.
     pub fn new(run: [[f64; 3]; 2], side: [f64; 3]) -> Option<Self> {
-        let n = norm(side);
-        (run.iter().flatten().all(|v| v.is_finite()) && n.is_finite() && n > 1e-12).then(|| Self { run, side: scale(side, 1.0 / n) })
+        let side = place::unit_side(side)?;
+        place::finite_run(run).then_some(Self { run, side })
     }
 
-    /// The joint's frame: along the run, toward the side, across both (right-handed, unit). A
-    /// point, or a run along its side, takes the design axis least along the side as its "along".
+    /// The joint's frame: along the run, toward the side, across both (right-handed, unit).
     pub fn frame(&self) -> [[f64; 3]; 3] {
-        let s = self.side;
-        let d = sub(self.run[1], self.run[0]);
-        let mut u = sub(d, scale(s, dot(d, s)));
-        if norm(u) <= 1e-9 * (1.0 + norm(d)) {
-            let axis = (0..3).min_by(|&a, &b| s[a].abs().total_cmp(&s[b].abs())).unwrap_or(0);
-            let mut e = [0.0; 3];
-            e[axis] = 1.0;
-            u = sub(e, scale(s, dot(e, s)));
-        }
-        let u = scale(u, 1.0 / norm(u));
-        [u, s, cross(u, s)]
+        place::frame(self.run, self.side)
     }
 
-    /// The point `t` (0..=1, clamped) along the run.
+    /// The point `t` (0..=1, clamped) along the run; 0 and 1 are its ends exactly.
     pub fn at(&self, t: f64) -> [f64; 3] {
-        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.5 };
-        add(self.run[0], scale(sub(self.run[1], self.run[0]), t))
+        place::at(self.run, t)
     }
 
-    /// The arrow and elbow `place` puts on this tie.
-    pub fn resolve(&self, place: &Placement) -> Resolved {
-        let arrow = self.at(place.along.unwrap_or(0.5));
-        let elbow = place.offset.map(|o| {
-            let [u, s, w] = self.frame();
-            add(arrow, add(add(scale(u, o[0]), scale(s, o[1])), scale(w, o[2])))
-        });
+    /// The arrow and elbow `placement` puts on this tie.
+    pub fn resolve(&self, placement: &Placement) -> Resolved {
+        let arrow = self.at(placement.along.unwrap_or(0.5));
+        let elbow = placement.offset.map(|o| place::elbow(self.run, self.side, arrow, o));
         Resolved { arrow, elbow, side: self.side }
     }
 }
@@ -132,7 +123,11 @@ impl Tie {
 /// # Errors
 /// The kernel's failure reading a face or an edge while finding the joint.
 pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
-    let saved = || settings.picks.values().flatten().find_map(saved_point).and_then(|p| Tie::new([p, p], UP));
+    let saved = || {
+        let point = settings.picks.get(POINT_GROUP).into_iter().flatten().find_map(saved_point);
+        let other = || settings.picks.iter().filter(|(group, _)| group.as_str() != POINT_GROUP).flat_map(|(_, p)| p).find_map(saved_point);
+        point.or_else(other).and_then(|p| Tie::new([p, p], UP))
+    };
     let Some((group, _)) = joint_group(&settings.weld_type) else {
         return Ok(saved());
     };
@@ -158,30 +153,6 @@ pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Opti
 /// The point a pick saved: a fixed point, or where an edge or face was picked.
 fn saved_point(pick: &WeldPick) -> Option<[f64; 3]> {
     pick.point.or(pick.edge).or(pick.face).filter(|p| p.iter().all(|v| v.is_finite()))
-}
-
-fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
-    [a[0] * k, a[1] * k, a[2] * k]
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn norm(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
 }
 
 #[cfg(test)]

@@ -1,7 +1,8 @@
 //! A weld symbol's place: the arrow along the joint and the elbow in the joint's frame, hostile
 //! placements refused and nothing saved by default; the tie on a fillet's joint, leaning into the
 //! weld's corner or across the joint for the other side, moving and turning with the parts and its
-//! placement with it (T216); none for a joint no longer found; a spot at its saved point.
+//! placement with it (T216); none for a joint no longer found; a spot at its saved point, not at
+//! the sheet its area pick names.
 
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -29,18 +30,16 @@ fn tee() -> (Body, Body) {
     (cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), cuboid([-4.0, -20.0, 0.0], [4.0, 20.0, 40.0]))
 }
 
+fn pick(point: Option<[f64; 3]>, face: Option<[f64; 3]>, body: Option<&str>, index: Option<usize>) -> WeldPick {
+    WeldPick { point, edge: None, face, body: body.map(Into::into), index, name: None, from_edges: None }
+}
+
 /// A fillet in the corner between the base's top and the plate's +x side, on `side`.
 fn fillet(base: &Body, plate: &Body, side: &str) -> WeldSettings {
-    let pick = |body: &str, at: [f64; 3], index: usize| WeldPick {
-        point: None,
-        edge: None,
-        face: Some(at),
-        body: Some(body.into()),
-        index: Some(index),
-        name: None,
-        from_edges: None,
-    };
-    let picks = vec![pick("base", [10.0, 0.0, 0.0], face(base, [0.0, 0.0, 1.0])), pick("plate", [4.0, 0.0, 10.0], face(plate, [1.0, 0.0, 0.0]))];
+    let picks = vec![
+        pick(None, Some([10.0, 0.0, 0.0]), Some("base"), Some(face(base, [0.0, 0.0, 1.0]))),
+        pick(None, Some([4.0, 0.0, 10.0]), Some("plate"), Some(face(plate, [1.0, 0.0, 0.0]))),
+    ];
     WeldSettings { side: side.into(), picks: [("line".to_owned(), picks)].into_iter().collect(), ..Default::default() }
 }
 
@@ -70,6 +69,11 @@ fn the_arrow_lands_along_the_joint_and_the_elbow_sits_in_the_joint_s_frame() {
 fn hostile_ties_and_placements_are_refused_and_a_default_saves_nothing() {
     assert_eq!(Tie::new([[0.0; 3]; 2], [0.0; 3]), None);
     assert_eq!(Tie::new([[f64::NAN, 0.0, 0.0], [0.0; 3]], [0.0, 0.0, 1.0]), None);
+    // Ends so far apart that the step between them overflows: refused, not a NaN arrow later.
+    assert_eq!(Tie::new([[-1e308, 0.0, 0.0], [1e308, 0.0, 0.0]], [0.0, 1.0, 0.0]), None);
+    // Far out but usable: the ends come back exactly.
+    let wide = Tie::new([[-1e307, 0.0, 0.0], [1e307, 0.0, 0.0]], [0.0, 1.0, 0.0]).unwrap();
+    assert_eq!((wide.at(0.0), wide.at(1.0)), ([-1e307, 0.0, 0.0], [1e307, 0.0, 0.0]));
     for bad in [
         Placement { offset: Some([f64::INFINITY, 0.0, 0.0]), along: None },
         Placement { offset: Some([MAX_OFFSET_MM, 1.0, 0.0]), along: None },
@@ -113,11 +117,11 @@ fn a_weld_on_the_other_side_has_its_leader_come_from_across_the_joint() {
 fn the_symbol_and_its_placement_move_and_turn_with_the_parts() {
     let (base, plate) = tee();
     let settings = fillet(&base, &plate, "arrow");
-    let place = Placement { offset: Some([5.0, 30.0, -8.0]), along: Some(0.25) };
-    let before = tie_of(&settings, &base, &plate).unwrap().resolve(&place);
+    let placement = Placement { offset: Some([5.0, 30.0, -8.0]), along: Some(0.25) };
+    let before = tie_of(&settings, &base, &plate).unwrap().resolve(&placement);
     let m = affine::rotation([7.0, -3.0, 11.0], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
     let (base_m, plate_m) = (transform_matrix(&base, m).unwrap(), transform_matrix(&plate, m).unwrap());
-    let after = tie_of(&settings, &base_m, &plate_m).unwrap().resolve(&place);
+    let after = tie_of(&settings, &base_m, &plate_m).unwrap().resolve(&placement);
     assert!(near(after.arrow, affine::apply_point(&m, before.arrow)), "{:?}", after.arrow);
     let (e0, e1) = (before.elbow.unwrap(), after.elbow.unwrap());
     assert!(near(e1, affine::apply_point(&m, e0)), "{e1:?} against {e0:?}");
@@ -134,10 +138,20 @@ fn a_joint_no_longer_found_has_no_tie() {
 }
 
 #[test]
-fn a_spot_s_symbol_sits_at_its_saved_point_and_a_weld_with_no_point_has_none() {
-    let point = WeldPick { point: Some([1.0, 2.0, 3.0]), edge: None, face: None, body: None, index: None, name: None, from_edges: None };
-    let spot = WeldSettings { weld_type: "spot".into(), picks: [("point".to_owned(), vec![point])].into_iter().collect(), ..Default::default() };
-    let tie = weld_tie(&spot, &[]).unwrap().unwrap();
+fn a_spot_s_symbol_sits_at_its_saved_point_not_at_its_sheet_pick() {
+    let spot = |picks: Vec<(&str, WeldPick)>| WeldSettings {
+        weld_type: "spot".into(),
+        picks: picks.into_iter().map(|(group, p)| (group.to_owned(), vec![p])).collect(),
+        ..Default::default()
+    };
+    let point = pick(Some([1.0, 2.0, 3.0]), None, None, None);
+    let tie = weld_tie(&spot(vec![("point", point.clone())]), &[]).unwrap().unwrap();
     assert_eq!((tie.run, tie.side), ([[1.0, 2.0, 3.0]; 2], [0.0, 0.0, 1.0]));
+    // The area pick names the lower sheet at the origin; it sorts first, but the spot is at its point.
+    let sheet = pick(None, Some([0.0, 0.0, 0.0]), Some("lower"), Some(0));
+    let both = weld_tie(&spot(vec![("area", sheet.clone()), ("point", point)]), &[]).unwrap().unwrap();
+    assert_eq!(both.run, [[1.0, 2.0, 3.0]; 2]);
+    // With no point pick, the other picks' saved place is used (a surfacing weld's area).
+    assert_eq!(weld_tie(&spot(vec![("area", sheet)]), &[]).unwrap().unwrap().run, [[0.0; 3]; 2]);
     assert_eq!(weld_tie(&WeldSettings::default(), &[]).unwrap(), None);
 }
