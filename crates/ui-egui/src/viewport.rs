@@ -896,7 +896,23 @@ fn rgba(c: Rgb) -> [u8; 4] {
     [c.0, c.1, c.2, 255]
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread walked the scene for its box in [`scene_bounds`] (tests).
+    static SCENE_BOUNDS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread walked the scene for its box in [`scene_bounds`] (tests).
+#[cfg(test)]
+pub(crate) fn scene_bounds_walks() -> usize {
+    SCENE_BOUNDS_WALKS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
+    #[cfg(test)]
+    {
+        SCENE_BOUNDS_WALKS.with(|walks| walks.set(walks.get() + 1));
+    }
     let mut b = body_scene_bounds(app);
     // The routes the frame draws share the scene's depth range, so the projection's clip
     // planes do not cut a route that reaches past the bodies. Product views draw none.
