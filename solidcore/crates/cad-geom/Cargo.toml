@@ -11,8 +11,10 @@ categories = ["mathematics"]
 
 # Layers §3: a kernel-neutral crate depends on no kernel and no geometry crate. Its functions take
 # points, directions and 4x4 maps as plain arrays; `cad-values` is the only crate it may name.
+# serde for the value types it holds (`UnitVec3`, `Aabb3`), which are stored as `cad-values` are.
 [dependencies]
 cad-values = { version = "0.1.0", path = "../cad-values" }
+serde = { version = "1", features = ["derive"] }
 
 [lints]
 workspace = true
