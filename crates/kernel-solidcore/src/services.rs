@@ -33,7 +33,6 @@ pub use solidcore_record::step::p21;
 
 /// The record's geometry evaluated: curve and surface evaluation, exact NURBS forms, normal sections.
 pub use solidcraft_kernel_services::brep;
-pub use solidcraft_kernel_services::form_cage;
 pub use solidcraft_kernel_services::form_curves;
 pub use solidcraft_kernel_services::form_fill;
 pub use solidcraft_kernel_services::forms_view_queries;

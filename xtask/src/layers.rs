@@ -67,8 +67,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)
     ("feature-sheet-metal", Class::Layer(1)),
     ("feature-cam", Class::Layer(1)),
-    // Forms: editable subdivision cages, their fitting, Match and pipes, on geom alone (its kernel
-    // services through geom), so the kernel adapter's tests can build Form cages
+    // Forms: editable subdivision cages, their fitting, Match and pipes, on geom and the neutral
+    // cad crates, calling no kernel service, so the kernel adapter's tests can build Form cages
     ("feature-forms", Class::Layer(1)),
     ("feature-cell-grid", Class::Layer(1)),
     ("feature-contact", Class::Layer(1)),

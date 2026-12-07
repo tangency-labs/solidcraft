@@ -10,11 +10,6 @@ pub fn continued_control(point: Vec3, ordinary: Vec3, continued: Vec3) -> Vec3 {
     point + (continued - ordinary)
 }
 
-/// Whether two finite chart stations agree at the supplied distance.
-pub fn stations_agree(a: Vec3, b: Vec3, tolerance: f64) -> bool {
-    a.distance(b) <= tolerance
-}
-
 /// Evaluate a chart station in its fitted tensor and place it in the Form frame.
 pub fn fitted_station<C>(
     degree: [usize; 2],

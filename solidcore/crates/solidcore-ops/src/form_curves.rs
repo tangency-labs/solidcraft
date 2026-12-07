@@ -79,11 +79,6 @@ pub fn continued_control(point: Vec3, ordinary: Vec3, continued: Vec3) -> Vec3 {
     ))
 }
 
-/// Compare evaluated chart stations.
-pub fn stations_agree(a: Vec3, b: Vec3, tolerance: f64) -> bool {
-    kernel::stations_agree(vec3(a), vec3(b), tolerance)
-}
-
 /// Evaluate and place a fitted tensor station without allocating another control net.
 pub fn fitted_station<C>(
     degree: [usize; 2],

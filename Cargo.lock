@@ -6575,6 +6575,7 @@ name = "solidcraft-feature-forms"
 version = "0.58.0"
 dependencies = [
  "cad-geom",
+ "cad-nurbs",
  "cad-values",
  "serde",
  "serde_json",

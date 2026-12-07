@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-pub use solidcore_ops::form_cage;
 pub use solidcore_ops::form_curves;
 pub use solidcore_ops::form_fill;
 pub use solidcore_ops::forms_view_queries;

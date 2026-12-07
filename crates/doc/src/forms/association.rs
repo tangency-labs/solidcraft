@@ -3,12 +3,12 @@ use super::{
     Definition,
     support::{BoundaryBinding, BoundaryCoordinate, BoundarySupport},
 };
-use crate::kernel::form_curves::{continued_control, continued_control_within_roundoff, fitted_station, stations_agree};
+use crate::kernel::form_curves::{continued_control, continued_control_within_roundoff, fitted_station};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result};
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{
     Cage, EdgeCrease, VertexCrease,
-    fitting::{Fit, RootBasis},
+    fitting::{Fit, RootBasis, stations_agree},
     hierarchy::{Hierarchy, Layout, LevelSharpness},
     matching::{self, Config, Domain, Report, Tolerances},
 };

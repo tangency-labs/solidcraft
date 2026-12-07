@@ -421,12 +421,26 @@ pub(super) fn sample_grids(
     grids.into_iter().map(|g| g.into_iter().map(|p| p.ok_or_else(|| bad("incomplete patch sample grid"))).collect()).collect()
 }
 
+/// Fit a V-fast square sample grid and return clamped knots and U-fast cubic controls. The
+/// interpolation is `cad_nurbs`'; the grid bounds are Form's.
+pub fn fit_cubic_tensor(samples: &[Vec3], parameters: &[f64]) -> Result<cad_nurbs::interpolation::Interpolated<3>> {
+    if !(4..=65).contains(&parameters.len()) || samples.len() != parameters.len() * parameters.len() {
+        return Err(bad("form cage: invalid input: a cubic tensor fit requires a complete bounded grid"));
+    }
+    cad_nurbs::interpolation::cubic_tensor(samples, parameters, |s| [s.x, s.y, s.z]).map_err(|error| bad(&error.to_string()))
+}
+
+/// Whether two finite chart stations agree at the supplied distance.
+pub fn stations_agree(a: Vec3, b: Vec3, tolerance: f64) -> bool {
+    cad_geom::vector::length([a.x - b.x, a.y - b.y, a.z - b.z]) <= tolerance
+}
+
 fn fit_grid(samples: &[Vec3], n: usize) -> Result<NurbsSurface> {
     let parameters: Vec<_> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
     fit_grid_parameters(samples, &parameters)
 }
 fn fit_grid_parameters(samples: &[Vec3], parameters: &[f64]) -> Result<NurbsSurface> {
-    let fit = solidcraft_geom::form_services::form_cage::fit_cubic_tensor(samples, parameters).map_err(|error| bad(&error.to_string()))?;
+    let fit = fit_cubic_tensor(samples, parameters)?;
     let points = fit.controls.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect::<Vec<_>>();
     NurbsSurface::new([3, 3], [fit.knots.clone(), fit.knots], &points, &vec![1.0; points.len()]).map_err(|e| bad(&e.to_string()))
 }

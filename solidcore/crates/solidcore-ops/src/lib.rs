@@ -81,7 +81,6 @@ pub mod file;
 pub mod fit_projection;
 pub mod foot_blend;
 pub mod footprint;
-pub mod form_cage;
 pub mod form_curves;
 pub mod form_fill;
 pub mod form_guide_curves;

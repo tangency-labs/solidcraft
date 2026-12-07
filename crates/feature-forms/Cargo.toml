@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 solidcraft-geom = { workspace = true }
 cad-geom = { workspace = true }
+cad-nurbs = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
