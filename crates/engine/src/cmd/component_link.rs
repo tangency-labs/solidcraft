@@ -3057,7 +3057,12 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
             .enumerate()
             .filter_map(|(i, c)| matches!(c, solidcraft_doc::config::Column::Material(_)).then_some(i))
             .collect();
+        // Rows another snapshot shares are copied only when one of their material cells is remapped.
         for row in &mut doc.configs.rows {
+            if !material_cols.iter().any(|&ci| row.cells.get(ci).is_some_and(|cell| remap.contains_key(&cell.trim().to_ascii_lowercase()))) {
+                continue;
+            }
+            let row = std::sync::Arc::make_mut(row);
             for &ci in &material_cols {
                 if let Some(cell) = row.cells.get_mut(ci)
                     && let Some((canon, ..)) = remap.get(&cell.trim().to_ascii_lowercase())

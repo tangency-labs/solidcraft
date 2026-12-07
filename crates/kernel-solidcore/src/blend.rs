@@ -39,26 +39,43 @@ pub fn scale_fit_note(scale: f64) -> String {
     format!("the largest that fits is {} times the distances given", trimmed_mm(scale))
 }
 
-/// Whether a refusal already names the largest size that fits ([`largest_fit_note`]).
-pub fn names_largest_fit(why: &str) -> bool {
-    why.contains("that fits is ")
+/// The note on a blend's refusal as too large that names a smaller `size` (radius, distance) the
+/// blend was built at (solidcore's refusal of a blend of one size: it builds the size it names):
+/// "it builds at a radius of 2.5 mm". Not "the largest": building is not monotone in the size, so
+/// a larger size than the one named may build too.
+pub fn built_fit_note(size: &str, built: f64) -> String {
+    format!("{BUILDS_AT}{size} of {} mm", trimmed_mm(built))
 }
 
-/// `why` with the largest size that fits it names ([`largest_fit_note`]) replaced by `largest`:
-/// solidcore names the size less a margin (34.99 where 35 builds), a feature's search the
-/// largest it built. `why` itself where it names none.
+/// The words before the size [`built_fit_note`] names.
+const BUILDS_AT: &str = "it builds at a ";
+
+/// Where the size note of a refusal starts ([`largest_fit_note`], [`scale_fit_note`] or
+/// [`built_fit_note`]).
+fn fit_note_start(why: &str) -> Option<usize> {
+    why.find("the largest ").or_else(|| why.find(BUILDS_AT))
+}
+
+/// Whether a refusal already names a smaller size: the largest that fits
+/// ([`largest_fit_note`]) or one it builds at ([`built_fit_note`]).
+pub fn names_largest_fit(why: &str) -> bool {
+    why.contains("that fits is ") || why.contains(BUILDS_AT)
+}
+
+/// `why` with the size it names ([`largest_fit_note`], [`built_fit_note`]) replaced by
+/// `largest`: a feature's search the largest it built. `why` itself where it names none.
 pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {
-    let Some(start) = why.find("the largest ") else { return why.to_owned() };
+    let Some(start) = fit_note_start(why) else { return why.to_owned() };
     let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
     let (head, tail) = (why.get(..start).unwrap_or_default(), why.get(start + len + 3..).unwrap_or_default());
     format!("{head}{}{tail}", largest_fit_note(size, largest))
 }
 
-/// `why` without the largest size that fits it names ([`largest_fit_note`]): the clause
-/// "the largest … that fits is … mm" and the "; " or ": " before it. `why` itself where it
-/// names none.
+/// `why` without the size it names ([`largest_fit_note`], [`built_fit_note`]): the clause
+/// "the largest … that fits is … mm" or "it builds at a … of … mm" and the "; " or ": " before
+/// it. `why` itself where it names none.
 pub fn without_fit_note(why: &str) -> String {
-    let Some(start) = why.find("the largest ") else { return why.to_owned() };
+    let Some(start) = fit_note_start(why) else { return why.to_owned() };
     let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
     let head = why.get(..start).unwrap_or_default();
     let head = head.strip_suffix("; ").or_else(|| head.strip_suffix(": ")).unwrap_or(head);
@@ -1094,19 +1111,34 @@ impl BlendFit {
     }
 }
 
-/// The largest size in mm a refusal names ([`largest_fit_note`]): 3 for "...; the largest radius
-/// that fits is 3 mm". `None` where it names none, or names a scale ("2 times the distances").
+/// The size in mm a refusal names ([`largest_fit_note`], [`built_fit_note`]): 3 for "...; the
+/// largest radius that fits is 3 mm" or "...; it builds at a radius of 3 mm". `None` where it
+/// names none, or names a scale ("2 times the distances").
 pub fn named_fit(why: &str) -> Option<f64> {
-    let (_, rest) = why.split_once("that fits is ")?;
+    let rest = match why.split_once("that fits is ") {
+        Some((_, rest)) => rest,
+        None => why.split_once(BUILDS_AT)?.1.split_once(" of ")?.1,
+    };
     let (number, _) = rest.split_once(" mm")?;
     number.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
-/// The typed largest fitting size a refusal names ([`largest_fit_note`] or [`scale_fit_note`]).
+/// The typed size a refusal names ([`largest_fit_note`], [`built_fit_note`] or [`scale_fit_note`]).
 /// `None` where the refusal names no usable positive size.
 pub fn named_blend_fit(why: &str) -> Option<BlendFit> {
-    let (_, rest) = why.split_once("the largest ")?;
     let positive = |n: &str| n.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    if let Some((_, built)) = why.split_once(BUILDS_AT) {
+        let (kind, after) = built.split_once(" of ")?;
+        let (number, _) = after.split_once(" mm")?;
+        let size = positive(number)?;
+        return match kind {
+            "radius" => Some(BlendFit::Radius(size)),
+            "chord width" => Some(BlendFit::Chord(size)),
+            "distance" => Some(BlendFit::Distance(size)),
+            _ => None,
+        };
+    }
+    let (_, rest) = why.split_once("the largest ")?;
     if let Some(after) = rest.strip_prefix("radius that fits is ") {
         let (number, _) = after.split_once(" mm")?;
         return positive(number).map(BlendFit::Radius);
@@ -1169,7 +1201,9 @@ pub struct FitSearch {
 /// `fit: reduce` keeps that size in the model. A cancelled evaluation stops the search with an
 /// error, before its next candidate or as the candidate it stopped returns.
 fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
-    largest_that_fits_within(size, hint, blend, FIT_CANDIDATES)
+    // Each candidate's refusal is read only for where to look next: solidcore's estimate, not a
+    // size it builds again for each candidate.
+    solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, hint, blend, FIT_CANDIDATES))
 }
 
 /// The most candidates [`largest_that_fits`] builds: enough to bisect the grid of up to 10,000
@@ -1305,6 +1339,12 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
 /// large is the error.
 pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
+    // A search of sizes: its refusals name solidcore's estimates ([`largest_that_fits`]).
+    solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn))
+}
+
+/// [`fillet_max_each`], under [`solidcore_ops::with_estimated_sizes`].
+fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Vec<f64>, Body)>> {
     const MAX_GROUPS: usize = 8;
     const MAX_SEARCHES: usize = 2;
     let one = || -> Result<Option<(Vec<f64>, Body)>> { Ok(fillet_max(body, edges, radius, turn)?.map(|(r, b)| (vec![r; edges.len()], b))) };
@@ -1734,51 +1774,11 @@ fn smooth_join(rec: &Faces, e: usize) -> Result<bool> {
 fn chain_of(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Result<Vec<usize>> {
     let passed_over: Vec<usize> = hidden.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i).collect();
     let angles = solidcore_ops::ChainAngles { join: solidcraft_geom::TANGENT_CHAIN, smooth: TANGENT, stop_where_creases_close: true };
-    let form = match rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into())) {
-        Ok(form) => form,
-        // A record solidcore-ops' own import refuses (a plane whose axes a shear left skew): the
-        // same walk on the body's SMLib form, whose import reads such a face as its spline.
-        Err(refused) => return chain_on_smlib(&rec.body, seeds, &passed_over, angles).map_err(|_| refused),
-    };
+    let form = rec.body.ops_body_result("tangent chain", || KernelError::Invalid("a mesh body has no tangent chain".into()))?;
     let (ops, order) = &*form;
     let chain = solidcore_ops::tangent_chain_with(ops, Some(order), seeds, &passed_over, angles)
         .map_err(|e| crate::body::ops_failure("following the tangent chain", e))?;
     Ok(chain.members)
-}
-
-/// [`chain_of`] on `body`'s SMLib form ([`solidcraft_smlib::Brep::tangent_chain_with`]): the record's
-/// edges `seeds` and `passed` taken to the form's by its numbering, the chain's back to the
-/// record's, each once, in the order they joined. An error where the form numbers no edge of
-/// the record's.
-fn chain_on_smlib(body: &Body, seeds: &[usize], passed: &[usize], angles: solidcore_ops::ChainAngles) -> Result<Vec<usize>> {
-    let (brep, order) = crate::native::smlib_body_ordered(body)?;
-    let unnumbered = || KernelError::Invalid("the body's SMLib form does not number its record's edges".into());
-    let order = order.ok_or_else(unnumbered)?;
-    let identity = order.edges.is_empty() && order.pieces.is_empty();
-    let native = |e: usize| {
-        if identity {
-            return Some(e);
-        }
-        order.pieces.iter().find(|p| p.canonical == e).map(|p| p.edge).or_else(|| order.edges.iter().position(|&r| r == e))
-    };
-    let record = |m: usize| {
-        if identity {
-            return Some(m);
-        }
-        order.pieces.iter().find(|p| p.edge == m).map(|p| p.canonical).or_else(|| order.edges.get(m).copied())
-    };
-    let seeds: Vec<usize> = seeds.iter().map(|&e| native(e)).collect::<Option<_>>().ok_or_else(unnumbered)?;
-    let passed: Vec<usize> = passed.iter().filter_map(|&e| native(e)).collect();
-    let (members, _) = brep.tangent_chain_with(&seeds, &passed, angles).map_err(|e| KernelError::smlib("tangent chain", e))?;
-    let mut chain = Vec::with_capacity(members.len());
-    let mut seen = BTreeSet::new();
-    for m in members {
-        let e = record(m).ok_or_else(unnumbered)?;
-        if seen.insert(e) {
-            chain.push(e);
-        }
-    }
-    Ok(chain)
 }
 
 /// Whether edges `a` and `b` lie between the same two faces.
@@ -3473,7 +3473,7 @@ mod tests {
             E::WallLeavesNoRoom { wall: 2.0, needs: 2.00005, deepest: Some(1.5), unproved: false },
             E::WallsTouch,
             E::OutlineTouches { at, detail: "the kernel's failure".into() },
-            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None },
+            E::TooLarge { size: 0.5, kind: solidcraft_smlib::FitKind::Scale, at: Some(at), face: Some(at), why: None, builds: false },
             E::SetbackTooShort { least: 1.5, at: Some(at), builds: true },
             E::WallFolds { largest: Some(0.25), at: None },
             E::Unsupported,
@@ -4331,6 +4331,26 @@ mod tests {
                 assert!((volume - expected).abs() < 0.05, "{volume} vs {expected}");
             }
         }
+    }
+
+    /// A sheared L-block's caps are planes parametrised skew: solidcore-ops' record import reads
+    /// them as their bilinear splines, so the body has its solidcore-ops form.
+    #[test]
+    fn a_sheared_body_has_its_solidcore_ops_form() {
+        let region = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::ZERO,
+                Vec2::new(20.0, 0.0),
+                Vec2::new(20.0, 10.0),
+                Vec2::new(10.0, 10.0),
+                Vec2::new(10.0, 20.0),
+                Vec2::new(0.0, 20.0),
+            ]),
+            holes: vec![],
+        };
+        let body = crate::extrude(&Plane::XY, &[region], 0.0, 20.0).unwrap().pop().unwrap();
+        let body = crate::transform_matrix(&body, [[1.0, 0.0, 0.3, 0.0], [0.0, 1.0, 0.4, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
+        body.ops_body_result("test", || KernelError::Invalid("mesh".into())).unwrap();
     }
 
     #[test]
@@ -5228,8 +5248,12 @@ mod tests {
                 assert_eq!(made.faces(0.01).unwrap().len(), faces + 1, "{how} {d}");
             }
         }
+        // Refused naming a distance solidcore built the chamfer at, which builds.
         let too_large = crate::chamfer(&body, &pick, 85.0).map(|_| ()).unwrap_err().to_string();
-        assert!(too_large.contains("that fits"), "{too_large}");
+        assert!(too_large.contains("it builds at a distance of "), "{too_large}");
+        let named = crate::named_fit(&too_large).unwrap_or_else(|| panic!("{too_large}"));
+        assert!(named < 85.0, "{too_large}");
+        crate::chamfer(&body, &pick, named).unwrap_or_else(|e| panic!("{named}: {e}"));
     }
 
     /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) must stay

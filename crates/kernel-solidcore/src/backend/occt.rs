@@ -418,7 +418,14 @@ impl Modelling for Occt {
         body.trim_plane(xyz(plane.origin), xyz(n), side > 0.0).map_err(failed)
     }
 
-    fn sweep(&self, _plane: &Plane, _region: &Region2, _path: &[PathSpan], _options: &SweepOptions) -> Result<Shape, BackendError> {
+    fn sweep(
+        &self,
+        _plane: &Plane,
+        _region: &Region2,
+        _path: &[PathSpan],
+        _options: &SweepOptions,
+        _sides: solidcraft_kernel_api::ExtrudeSides<'_>,
+    ) -> Result<Shape, BackendError> {
         unsupported("a sweep")
     }
 

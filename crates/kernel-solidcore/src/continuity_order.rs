@@ -99,5 +99,10 @@ mod tests {
         assert_eq!(Construction::Patch.offered(), Continuity::ALL.to_vec());
         assert_eq!(Construction::Network.offered(), vec![Continuity::G0, Continuity::G1, Continuity::G2]);
         assert_eq!(Construction::BlendCurve.offered().first(), Some(&Continuity::G1));
+        // A fillet's round and its corners, and a surface extension: tangent or curvature, the
+        // levels their dialogs offered before they asked the kernel.
+        for by in [Construction::Fillet, Construction::FilletCorner, Construction::Extend] {
+            assert_eq!(by.offered(), [Continuity::G1, Continuity::G2], "{by:?}");
+        }
     }
 }

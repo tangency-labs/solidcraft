@@ -30,7 +30,6 @@ pub mod affine;
 #[cfg(feature = "solidcore")]
 pub mod assemble;
 pub mod curves;
-#[cfg(feature = "solidcore")]
 pub mod developables;
 #[cfg(feature = "solidcore")]
 pub mod dxf;
@@ -47,7 +46,6 @@ pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod planar;
-#[cfg(feature = "solidcore")]
 pub mod points;
 #[cfg(feature = "solidcore")]
 pub mod probe;
