@@ -331,7 +331,7 @@ fn wants_passes(s: &WeldSettings) -> bool {
 /// from the weld's settings as they stand: the caller writes the number into the size; nothing is
 /// saved and the size does not follow the pick. The joint is one edge pick or two face picks in
 /// `line`; both its faces flat. The leg lies on the joint face that holds the edge or the point (a
-/// face: parallel to the other one) and reaches as far as the target lies in front of the face the
+/// face: parallel to the other one, touching the leg's face) and reaches as far as the target lies in front of the face the
 /// weld rises against; `a` is the throat of two such legs; `z1` and `z2` each the leg on its own
 /// face, with two face picks.
 ///
@@ -349,10 +349,12 @@ pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, t
         return Err(Picks("a fillet's size up to a pick is z, a, z1 or z2"));
     }
     let line = picked(s, "line", parts)?;
-    // the joint's two faces: its two face picks, or the faces of its one edge pick
+    // the joint's two faces: its two face picks, or the faces of its one edge pick (a pick of a
+    // part and an index alone, no point, is an edge in `line`)
+    let face_pick = |p: &Picked| !p.edge && p.at.is_some();
     let (faces, pairs) = match line.as_slice() {
-        [a, b] if !a.edge && !b.edge => ([(a.part, a.index), (b.part, b.index)], true),
-        [e] if e.edge => {
+        [a, b] if face_pick(a) && face_pick(b) => ([(a.part, a.index), (b.part, b.index)], true),
+        [e] if !face_pick(e) => {
             let list = parts[e.part].1.edge_faces_and_points();
             let (on, _) = list.get(e.index).ok_or(Picks("the joint's edge is not on its part"))?;
             let &[f, g] = on.as_slice() else {
@@ -384,22 +386,30 @@ pub fn size_up_to(settings: &WeldSettings, parts: &[(&str, &Body)], key: &str, t
         let part = parts.iter().position(|(n, _)| *n == name).ok_or_else(|| WeldBuildRefusal::PartMissing(name.to_owned()))?;
         let index = target.index.ok_or(Picks("the pick the size goes up to has no index"))?;
         let body = parts[part].1;
-        if target.edge.is_some() {
-            let list = body.edge_faces_and_points();
-            let (on, _) = list.get(index).ok_or(Picks("the edge the size goes up to is not on its part"))?;
-            let holds = faces.map(|(p, f)| p == part && on.iter().any(|&g| g as usize == f));
-            let lying = one(holds, "the edge the size goes up to is not an edge of one of the joint's faces")?;
-            let (at, along) = solidcraft_kernel::datum::edge_line(body, index).map_err(|_| Picks("the edge the size goes up to is not straight"))?;
-            (lying, up_to::edge_off_plane(&planes[1 - lying], [at.x, at.y, at.z], [along.x, along.y, along.z]))
-        } else if target.face.is_some() {
+        let edges = body.edge_faces_and_points();
+        if target.face.is_some() {
             let face = body.planar_face(index).ok_or(Picks("the face the size goes up to is not flat"))?;
             let face = [face.origin, face.x, face.y].map(|v| [v.x, v.y, v.z]);
             // parallel to the face the weld rises against: the leg lies on the other one
             let off = planes.map(|p| up_to::plane_off_plane(&p, &face));
             let rising = one(off.map(|d| d.is_some()), "the face the size goes up to is not parallel to, and in front of, one of the joint's faces")?;
-            (1 - rising, off[rising])
+            let lying = 1 - rising;
+            // and it reaches that face: one of its edges touches it, else the leg ends nowhere
+            let (lp, lf) = faces[lying];
+            let touches = edges.iter().filter(|(on, _)| on.iter().any(|&f| f as usize == index)).flat_map(|(_, pts)| pts).any(|&q| {
+                parts[lp].1.point_lies_on_face(lf, q, TOUCH).ok().flatten().is_some()
+            });
+            if !touches {
+                return Err(Picks("the face the size goes up to does not reach the face the leg lies on"));
+            }
+            (lying, off[rising])
         } else {
-            return Err(Picks("the size goes up to an edge, a face or a point"));
+            // an edge pick, or a part and an index alone (an edge, as in `line`)
+            let (on, _) = edges.get(index).ok_or(Picks("the edge the size goes up to is not on its part"))?;
+            let holds = faces.map(|(p, f)| p == part && on.iter().any(|&g| g as usize == f));
+            let lying = one(holds, "the edge the size goes up to is not an edge of one of the joint's faces")?;
+            let (at, along) = solidcraft_kernel::datum::edge_line(body, index).map_err(|_| Picks("the edge the size goes up to is not straight"))?;
+            (lying, up_to::edge_off_plane(&planes[1 - lying], [at.x, at.y, at.z], [along.x, along.y, along.z]))
         }
     };
     let offset = offset.ok_or(Picks("the pick does not run along the joint in front of the face the weld rises against"))?;

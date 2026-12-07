@@ -158,6 +158,13 @@ mod tests {
         assert_eq!(s.doc, before, "nothing saved");
         let schema = serde_json::to_value(output_schema_for::<WeldSizeMeasured>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
+        // checked strictly: a size half typed in the panel, and a target of a body and an index
+        // alone (an edge), still measure
+        s.param_check = ParamCheck::Strict;
+        let mut half_typed = weld.clone();
+        half_typed["size"] = json!({"z":""});
+        let reply = s.execute("weld.size_up_to", &json!({"weld":half_typed,"size":"z","target":{"body":"Base","index":edge}})).unwrap();
+        assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - 8.0).abs() < 1e-9), "{reply}");
         let refused = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[50,0,50]}}));
         assert!(matches!(&refused, Err(crate::EngineError::BadParams { .. })), "{refused:?}");
         assert!(refused.is_err_and(|e| e.to_string().contains("not on one of the joint's faces")));
@@ -405,12 +412,26 @@ pub struct WeldDeleted {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct WeldSizeUpToParams {
-    /// The weld as weld.create takes it; its line picks name the joint. Its sizes are not read.
-    pub weld: WeldCreateParams,
+    /// The weld as weld.create takes it; its line picks name the joint. Its sizes and symbol are
+    /// not read.
+    pub weld: WeldToMeasure,
     /// The size measured: z, a, z1 or z2 (fillet welds).
     pub size: String,
     /// The edge, face or fixed point (a vertex) the size goes up to.
     pub target: WeldPickParams,
+}
+/// weld.create's parameters read for a measure: `size` and `symbol` are dropped before they are
+/// checked, so a size half typed in the panel never stops the measure that replaces it.
+#[derive(Debug, JsonSchema)]
+#[schemars(transparent)]
+pub struct WeldToMeasure(pub WeldCreateParams);
+impl<'de> Deserialize<'de> for WeldToMeasure {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut weld = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+        weld.remove("size");
+        weld.remove("symbol");
+        WeldCreateParams::deserialize(serde_json::Value::Object(weld)).map(Self).map_err(serde::de::Error::custom)
+    }
 }
 /// The size measured, for the size field.
 #[derive(Debug, Serialize, JsonSchema)]

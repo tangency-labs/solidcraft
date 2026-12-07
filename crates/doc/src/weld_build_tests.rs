@@ -260,6 +260,27 @@ fn a_fillet_s_size_is_taken_up_to_an_edge_a_face_or_a_vertex() {
     refused("h", &plate_edge, "z, a, z1 or z2");
     let spot = WeldSettings { weld_type: "spot".into(), ..s.clone() };
     assert!(matches!(size_up_to(&spot, &parts, "z", &plate_edge), Err(WeldBuildRefusal::NotBuiltYet(_))));
+
+    // a face reaches the plate (an end block standing on it, its face 6 from the web's) or does
+    // not (the same block 92 above it): only the one that reaches gives a leg
+    for (z0, leg) in [(8.0, Some(6.0)), (100.0, None)] {
+        let end = block([10.0, -20.0, z0], [14.0, 20.0, z0 + 10.0]);
+        let parts = [("web", &web), ("base", &base), ("end", &end)];
+        let p = [10.0, 0.0, z0 + 5.0];
+        let target = face("end", face_at(&end, [1.0, 0.0, 0.0], p), p);
+        let r = size_up_to(&s, &parts, "z", &target);
+        match leg {
+            Some(leg) => assert!(near(r, leg), "on the plate"),
+            None => assert!(matches!(&r, Err(WeldBuildRefusal::Picks(why)) if why.contains("does not reach")), "{r:?}"),
+        }
+    }
+
+    // a part and an index alone are an edge, in `line` and as the target: on one tee, its right
+    // inside edge the joint, the plate's top right edge 8 from the web
+    let tee = solidcraft_kernel::boolean(&web, &base, BoolOp::Union).unwrap().unwrap();
+    let bare = |p: [f64; 3]| WeldPick { edge: None, ..edge("tee", &tee, p, 0) };
+    let s = saved("fillet", &[("z", 1.0)], vec![("line", vec![bare([4.0, 0.0, 8.0])])], |s| s.face = "flat".into());
+    assert!(near(size_up_to(&s, &[("tee", &tee)], "z", &bare([12.0, 0.0, 8.0])), 8.0));
 }
 
 /// A spot-like weld (`weld_type`, `process`) picked at `points` on the upper sheet's top, with
