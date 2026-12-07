@@ -17341,17 +17341,26 @@ fn with_slivers(
     taken.then_some(tools)
 }
 
-/// Whether a loft end on the section drawn in sketch `sketch` meets the faces beside it the way
-/// its end continuity says (#20545): always, for a sketch that is not on a body's face; on a face
-/// (a face section's sketch, attached to it), when every face beside it is a straight wall square
-/// to it (`kernel::walls_square_to`), the walls the square end's prism runs along.
-fn loft_end_meets_its_face_walls(doc: &Document, st: &ModelState, sketch: u64) -> Result<bool> {
+/// The draft a loft end on the section drawn in sketch `sketch` leaves it with to meet the faces
+/// beside it the way its end continuity says (#20545): 0 for a sketch that is not on a body's
+/// face; on a face (a face section's sketch, attached to it), the one draft its walls all have
+/// (`kernel::walls_draft_to`: 0 for straight walls square to it, the angle of planes and cones
+/// drafted alike), and `None` when they have none, which no end above g0 follows exactly.
+fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> Result<Option<f64>> {
     let Some(FeatureKind::Sketch { plane: PlaneRef::Face { anchor: Some(anchor), .. }, .. }) = doc.feature(sketch).map(|f| &f.kind) else {
-        return Ok(true);
+        return Ok(Some(0.0));
     };
-    let Some(body) = doc.anchored_body(st, &anchor.target) else { return Ok(true) };
+    let Some(body) = doc.anchored_body(st, &anchor.target) else { return Ok(Some(0.0)) };
     let (faces, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
-    Ok(faces.iter().all(|face| kernel::walls_square_to(&body.body, *face).unwrap_or(false)))
+    let mut draft = None;
+    for face in &faces {
+        match (kernel::walls_draft_to(&body.body, *face).flatten(), draft) {
+            (None, _) => return Ok(None),
+            (Some(a), Some(b)) if a != b => return Ok(None),
+            (Some(a), _) => draft = Some(a),
+        }
+    }
+    Ok(Some(draft.unwrap_or(0.0)))
 }
 
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
@@ -18738,20 +18747,30 @@ fn feature_tools_with_constructor(
                 secs.push((ss.plane, r.clone()));
                 sketches.push(ss);
             }
-            // An end above g0 meets the straight extrusion of its section square to its plane
-            // (#20545). On a body's face, that is the faces beside it only where they are such
-            // walls; anywhere else it would crease against them, so it is refused (exact, or not
-            // offered).
+            // An end above g0 meets the extrusion of its section square to its plane (#20545). On
+            // a body's face it follows the faces beside it: square walls as they are, planes and
+            // cones drafted at one angle along the section's extrusion drafted alike; anything
+            // else it would crease against, so it is refused (exact, or not offered).
+            let mut draft = [0.0; 2];
             for (end, g) in continuity.iter().enumerate() {
                 let at = if end == 0 { sections.first() } else { sections.last() };
-                if *g != kernel::Continuity::G0
-                    && let Some(sec) = at
-                    && !loft_end_meets_its_face_walls(doc, st, sec.sketch.0)?
-                {
-                    let which = if end == 0 { "first" } else { "last" };
+                if *g == kernel::Continuity::G0 {
+                    continue;
+                }
+                let Some(sec) = at else { continue };
+                let which = if end == 0 { "first" } else { "last" };
+                let Some(a) = loft_end_draft(doc, st, sec.sketch.0)? else {
                     return Err(DocError::Invalid(format!(
-                        "not supported yet: the loft's {which} section is a face whose neighbouring faces are not straight walls square to it, so an end above g0 cannot follow them: set that end to g0"
+                        "not supported yet: the loft's {which} section is a face whose neighbouring faces are not straight or drafted walls, so an end above g0 cannot follow them: set that end to g0"
                     )));
+                };
+                if a != 0.0 && secs.get(if end == 0 { 0 } else { secs.len().saturating_sub(1) }).is_some_and(|(_, r)| !r.holes.is_empty()) {
+                    return Err(DocError::Invalid(format!(
+                        "not supported yet: the loft's {which} section is a face with holes beside drafted walls, so an end above g0 cannot follow them: set that end to g0"
+                    )));
+                }
+                if let Some(slot) = draft.get_mut(end) {
+                    *slot = a;
                 }
             }
             // Its caps are the first and last sections, its sides named by the curves they run
@@ -18782,7 +18801,7 @@ fn feature_tools_with_constructor(
                 let shaped: Vec<loft_shape::ShapeSection> =
                     secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
                 // How smoothly it meets each end section's extrusion (#20545).
-                let shape = kernel::LoftShape { continuity: *continuity, ..loft_shape::kernel_shape(connectors, leave, &shaped)? };
+                let shape = kernel::LoftShape { continuity: *continuity, draft, ..loft_shape::kernel_shape(connectors, leave, &shaped)? };
                 if rails.is_empty() {
                     kernel::loft_regions_shaped(&secs, &joins, &shape)?
                 } else {
