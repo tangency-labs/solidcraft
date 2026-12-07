@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub mod blend;
 mod curve2;
 pub mod envelope;
+mod footprint;
 pub mod history;
 pub mod part;
 pub mod sweep;
