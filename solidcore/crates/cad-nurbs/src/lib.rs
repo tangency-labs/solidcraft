@@ -34,8 +34,12 @@ mod span;
 
 pub use span::{basis_ders, basis_ders_into, basis_funs, span_of};
 
+mod knot_span;
+pub use knot_span::{find_span, DOMAIN_ROUNDING};
+
 pub mod parameter_line;
 pub mod rim_coincidence;
+pub mod tensor;
 
 /// The highest spline degree the evaluator takes.
 pub const MAX_SPLINE_DEGREE: usize = 16;
