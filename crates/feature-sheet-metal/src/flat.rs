@@ -104,7 +104,7 @@ pub use corner_tail::{
     CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_with_history,
 };
 
-pub use fold::{Bent, Fold, fold};
+pub use fold::{Bent, Fold, fold, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
 pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};

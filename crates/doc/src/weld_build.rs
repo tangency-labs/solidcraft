@@ -48,7 +48,7 @@ use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, find_joints};
 use crate::weld_passes::{PassRefusal, weld_passes};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, ProjectionWeld, projection_site, projection_weld};
-use crate::weld_seam::{SeamLook, SeamNotice, SeamPiece, SeamRefusal, SeamWeld, seam_site, seam_weld};
+use crate::weld_seam::{NUGGET_DEPTH, SeamNotice, SeamPiece, SeamRefusal, SeamShows, seam_site, seam_site_curved, seam_weld_on};
 use crate::weld_spot::{SpotLook, SpotRefusal, SpotSide, spot_site, spot_site_curved, spot_weld_on};
 use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
@@ -361,7 +361,9 @@ fn size(s: &WeldSettings, key: &'static str) -> Result<f64> {
     s.size.get(key).copied().ok_or(WeldBuildRefusal::NoSize(key))
 }
 
-/// The weld's quality level (`ISO 5817-B`), C when it names none.
+/// The weld's quality level (`ISO 5817-B`), C when it names none (BS EN 1090-2:2008+A1:2011
+/// 4.1.2: no execution class given is EXC2; 7.6: EXC2 takes level C). The standard it names picks
+/// the rows ([`Family::of_weld`]).
 fn level(s: &WeldSettings) -> Level {
     match s.quality.as_deref().and_then(|q| q.rsplit_once('-')).map(|(_, l)| l) {
         Some("B") => Level::B,
@@ -612,7 +614,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         row,
         start,
         ends: [end; 2],
-        family: Family::of(&s.symbol_standard),
+        family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
         level,
     };
     use crate::weld_fillet::FilletRefusal as R;
@@ -913,6 +915,18 @@ fn spot_look(s: &WeldSettings) -> SpotLook {
     }
 }
 
+/// What a resistance seam shows, from the look saved for spots and seams alike (T353): `ball` the
+/// nugget alone, `marks_ball` the marks and the nugget, anything else the marks; the nugget's depth
+/// is `nugget_depth`, else [`NUGGET_DEPTH`].
+fn seam_shows(s: &WeldSettings) -> SeamShows {
+    let depth = s.nugget_depth.unwrap_or(NUGGET_DEPTH);
+    match s.spot_look.as_str() {
+        "ball" => SeamShows::Nugget { depth },
+        "marks_ball" => SeamShows::MarksAndNugget { depth },
+        _ => SeamShows::Marks,
+    }
+}
+
 /// The sheets a spot or a seam goes through, from its picks in `own` and `area`, and where each
 /// part is among them.
 fn stack<'a>(own: &[Picked], area: &[Picked], parts: &[(&str, &'a Body)]) -> (Vec<usize>, Vec<&'a Body>) {
@@ -1067,17 +1081,14 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let w = size(s, "w")?;
     match heat(s)? {
         Heat::Resistance => {
-            let site = seam_site(&sheets, picked_sheet, first.index, start, &path, w)?;
-            let weld = SeamWeld {
-                start: site.start,
-                path: site.path,
-                normal: site.normal,
-                thicknesses: site.sheets.iter().map(|x| x.thickness).collect(),
-                width: w,
-                look: SeamLook::Band,
-                room: site.room,
+            // on curved sheets (T343) where a face under the seam is not flat or not square
+            let site = match seam_site(&sheets, picked_sheet, first.index, start, &path, w) {
+                Err(SeamRefusal::AtJoint { why: SpotRefusal::FaceNotFlat { .. } | SpotRefusal::FaceNotSquare { .. }, .. }) => {
+                    seam_site_curved(&sheets, picked_sheet, first.index, start, &path, w)?
+                }
+                site => site?,
             };
-            let seam = seam_weld(&weld)?;
+            let seam = seam_weld_on(&sheets, &site, w, seam_shows(s))?;
             Ok(BuiltWeld {
                 bodies: seam.pieces.into_iter().map(|x| x.body).collect(),
                 notices: seam.notices.into_iter().map(WeldNotice::Seam).collect(),

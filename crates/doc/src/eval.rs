@@ -3724,8 +3724,10 @@ fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
 /// Hash [`feature_json`] of `f` into `h`. Every evaluation fingerprints every feature, and in a
 /// design built command by command almost all of them are the same as last time: the text of a
 /// feature is kept (by id) with the feature it was written from, and written again only when the
-/// feature differs. Embedded imports also depend on their content digests, so their small
-/// metadata-and-digest representation is written each time without comparing large arrays.
+/// feature differs. An Import's text also depends on the digests of its STEP text and records:
+/// [`hash_import_json`] keeps it with them, and writes it again only when they or another field
+/// differ. A mesh import's small metadata-and-digest representation is written each time, without
+/// comparing its large arrays.
 ///
 /// The texts are shared by every thread: a command evaluated ahead runs on a new worker thread
 /// each time (the desktop's deferred commands and delete checks, the control channel's ahead
@@ -3736,7 +3738,11 @@ fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
 fn hash_feature_json(f: &Feature, steps: &ImportDigests, h: &mut impl Hasher) -> Option<Arc<(Feature, String, Vec<String>)>> {
     type Written = std::collections::HashMap<u64, Arc<(Feature, String, Vec<String>)>>;
     static WRITTEN: std::sync::LazyLock<std::sync::Mutex<Written>> = std::sync::LazyLock::new(Default::default);
-    if matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
+    if let FeatureKind::Import { step, records, .. } = &f.kind {
+        hash_import_json(f, step, records.as_ref(), steps, h);
+        return None;
+    }
+    if matches!(f.kind, FeatureKind::MeshImport { .. }) {
         feature_json(f, steps).hash(h);
         return None;
     }
@@ -3758,6 +3764,138 @@ fn hash_feature_json(f: &Feature, steps: &ImportDigests, h: &mut impl Hasher) ->
     }
     written.insert(f.id, entry.clone());
     Some(entry)
+}
+
+/// An Import feature as it was written out to be fingerprinted: the feature without its STEP text
+/// and records (held by their digests, as the fingerprint holds them: the text is not kept alive
+/// by this store), those digests, and the text written.
+struct WrittenImport {
+    light: Feature,
+    text_len: usize,
+    digest: u64,
+    of_records: Option<u64>,
+    json: String,
+}
+
+/// Hash the fingerprint text of the Import `f` into `h`, writing it out again only when it can
+/// differ from the one last written for `f.id`. The text is a function of the feature (its
+/// STEP text and records only by their digests and the text's length, its requested body names
+/// not at all) and of those digests, so it is the same exactly while every other field is
+/// [`same_import_but_text`] and the digests and length are: the digests are read as the
+/// evaluation reads them (the same cache, else the text itself), so a changed text, or a file read
+/// again as other text, is another fingerprint. Without this each evaluation copied the
+/// feature, with its linked face names and body names, and wrote them out as JSON, once for
+/// every import of the design.
+fn hash_import_json(f: &Feature, step: &Arc<str>, records: Option<&kernel::SharedRecords>, steps: &ImportDigests, h: &mut impl Hasher) {
+    static WRITTEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Arc<WrittenImport>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let digest = steps.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
+    let of_records = records.map(|r| steps.records_digest(f.id, r).unwrap_or_else(|| records_digest(r)));
+    let seen = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get(&f.id).cloned();
+    if let Some(seen) = seen
+        && seen.digest == digest
+        && seen.text_len == step.len()
+        && seen.of_records == of_records
+        && same_import_but_text(&seen.light, f)
+    {
+        seen.json.hash(h);
+        return;
+    }
+    let (light, json) = import_json(f, step, digest, of_records);
+    json.hash(h);
+    let entry = Arc::new(WrittenImport { light, text_len: step.len(), digest, of_records, json });
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if written.len() >= 1 << 15 {
+        written.clear();
+    }
+    written.insert(f.id, entry);
+}
+
+/// Whether the Imports `a` and `b` are the same in everything their fingerprint text holds besides
+/// their STEP text and records (and the requested body names, which it leaves out). Every field
+/// is named, so a field added to a feature or to an import cannot be forgotten here: this stops
+/// compiling until it is compared.
+fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
+    let Feature {
+        id,
+        name,
+        suppressed,
+        body_names,
+        requested_body_names: _,
+        param_names,
+        component,
+        started_component,
+        edge_refs,
+        edge_names,
+        face_names,
+        plain_face_names,
+        participants,
+        shell_piece_order,
+        kernel_piece_order,
+        least_face_piece_order,
+        section_face_order,
+        pattern_names_in_order,
+        inserted,
+        link_faces,
+        link_threads,
+        touching,
+        profile_frame,
+        plate_face_history,
+        kind,
+    } = a;
+    let (
+        FeatureKind::Import { file, step: _, components, skip, records: _, body_index },
+        FeatureKind::Import { file: file_b, step: _, components: components_b, skip: skip_b, records: _, body_index: body_index_b },
+    ) = (kind, &b.kind)
+    else {
+        return false;
+    };
+    *id == b.id
+        && *name == b.name
+        && *suppressed == b.suppressed
+        && *body_names == b.body_names
+        && *param_names == b.param_names
+        && *component == b.component
+        && *started_component == b.started_component
+        && *edge_refs == b.edge_refs
+        && *edge_names == b.edge_names
+        && *face_names == b.face_names
+        && *plain_face_names == b.plain_face_names
+        && *participants == b.participants
+        && *shell_piece_order == b.shell_piece_order
+        && *kernel_piece_order == b.kernel_piece_order
+        && *least_face_piece_order == b.least_face_piece_order
+        && *section_face_order == b.section_face_order
+        && *pattern_names_in_order == b.pattern_names_in_order
+        && *inserted == b.inserted
+        && *link_faces == b.link_faces
+        && *link_threads == b.link_threads
+        && *touching == b.touching
+        && *profile_frame == b.profile_frame
+        && *plate_face_history == b.plate_face_history
+        && file == file_b
+        && components == components_b
+        && skip == skip_b
+        && body_index == body_index_b
+}
+
+/// The text an Import is fingerprinted by, with the feature it was written from (its STEP text
+/// and records stood in for by their digests). Written for each fingerprint of an import by
+/// [`feature_json`], and by [`hash_import_json`] only when it must be.
+fn import_json(f: &Feature, step: &Arc<str>, digest: u64, of_records: Option<u64>) -> (Feature, String) {
+    #[cfg(test)]
+    import_fingerprint_tests::count_written();
+    let mut g = f.clone();
+    g.requested_body_names.clear();
+    if let FeatureKind::Import { step: text, records: kept, .. } = &mut g.kind {
+        *kept = None;
+        *text = match of_records {
+            Some(r) => Arc::from(format!("{digest:016x}:{}:records:{r:016x}", step.len())),
+            None => Arc::from(format!("{digest:016x}:{}", step.len())),
+        };
+    }
+    let json = serde_json::to_string(&g).unwrap_or_default();
+    (g, json)
 }
 
 fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
@@ -3791,18 +3929,10 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
         return serde_json::to_string(&(g, digests)).unwrap_or_default();
     }
     if let FeatureKind::Import { step, records, .. } = &f.kind {
-        let mut g = f.clone();
-        if let FeatureKind::Import { step: text, records: kept, .. } = &mut g.kind {
-            let digest = steps.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
-            // Records stand in by their digest, as the STEP text does.
-            let of_records = records.as_ref().map(|r| steps.records_digest(f.id, r).unwrap_or_else(|| records_digest(r)));
-            *kept = None;
-            *text = match of_records {
-                Some(r) => Arc::from(format!("{digest:016x}:{}:records:{r:016x}", step.len())),
-                None => Arc::from(format!("{digest:016x}:{}", step.len())),
-            };
-        }
-        return serde_json::to_string(&g).unwrap_or_default();
+        let digest = steps.get(f.id, step).unwrap_or_else(|| step_text_digest(step));
+        // Records stand in by their digest, as the STEP text does.
+        let of_records = records.as_ref().map(|r| steps.records_digest(f.id, r).unwrap_or_else(|| records_digest(r)));
+        return import_json(f, step, digest, of_records).1;
     }
     if let FeatureKind::Sketch { .. } = &f.kind {
         let mut g = f.clone();
@@ -4998,9 +5128,38 @@ impl EvalKey {
         constructions: &[usize],
         components: &ComponentDigests,
     ) -> EvalKey {
+        Self::with_components(doc, vals, f, fp, ctx, shared, st, steps, constructions, components, &FeatureComponents::new(doc))
+    }
+
+    /// [`EvalKey::new`] with the pass's [`FeatureComponents`], built once rather than for each
+    /// feature. A key of another document than the set's (the capture stepper's copy of the
+    /// design) maps that document's timeline itself, as [`EvalKey::new`] does.
+    #[allow(clippy::too_many_arguments)]
+    fn with_components(
+        doc: &Document,
+        vals: &BTreeMap<String, Value>,
+        f: &Feature,
+        fp: u64,
+        ctx: u64,
+        shared: u64,
+        st: &ModelState,
+        steps: &ImportDigests,
+        constructions: &[usize],
+        components: &ComponentDigests,
+        feature_components: &FeatureComponents,
+    ) -> EvalKey {
+        // The set of another document would search this one's timeline for each body read: a
+        // join reading many bodies would cost its timeline for each of them.
+        let own;
+        let feature_components = if std::ptr::eq(doc, feature_components.doc) {
+            feature_components
+        } else {
+            own = FeatureComponents::new(doc);
+            &own
+        };
         // A frame member is built turned by the Rotate steps after it.
         let local = fingerprint(doc, 0, f, vals, false, steps)
-            ^ placement_digest(doc, f, Some(st), &FeatureComponents::new(doc))
+            ^ placement_digest(doc, f, Some(st), feature_components)
             ^ construct_digest(doc, vals, f, Some(st), constructions)
             ^ turns_digest(doc, vals, f).unwrap_or(0)
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
@@ -7892,22 +8051,28 @@ fn now() -> web_time::Instant {
 ///   ([`kernel::failure::corner_edges_not_computed`], told by the failed call's code): no
 ///   certified run built one, and where its words differed it had spent its time proving a
 ///   round only to refuse it for want of work (a report's inner rim: 959 s of the 967 s), so
-///   the fast run's cause, the corner, is the more useful refusal.
+///   the fast run's cause, the corner, is the more useful refusal;
+/// - an external geometry import ([`FeatureKind::Import`]) that failed STEP/record decoding or
+///   coordinate-ceiling input checks (`DocError::Invalid` or `KernelError::Invalid` /
+///   `CoordinateCeiling`): retrying under [`kernel::rigor::Rigor::Certified`] repeats the same
+///   decode refusal without invoking kernel proofs, whereas kernel/build failures still retry;
 ///
 /// Every other failure keeps its certified run: a step that failed (a check of the result, a
 /// blend whose session failed, a trim that leaked) may be one the proofs refine away. The kinds
 /// that skip it gave the same failure every time, run fast and then certified, across the kernel
 /// rig's recipes, the designs from reports and the fillet audit's ticket designs, where a shell
 /// refused by the check of its result came back with other numbers.
-fn proofs_cannot_change(error: &DocError) -> bool {
+fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
     use kernel::KernelError as K;
-    matches!(
-        error,
-        DocError::Kernel(K::Invalid(_) | K::TooLarge(_) | K::WallFolds { .. })
-            | DocError::Unknown(_)
-            | DocError::Reselect { .. }
-            | DocError::LostProjections { .. }
-    )
+    let import_decode = matches!(kind, FeatureKind::Import { .. }) && matches!(error, DocError::Invalid(_) | DocError::Kernel(K::CoordinateCeiling));
+    import_decode
+        || matches!(
+            error,
+            DocError::Kernel(K::Invalid(_) | K::TooLarge(_) | K::WallFolds { .. })
+                | DocError::Unknown(_)
+                | DocError::Reselect { .. }
+                | DocError::LostProjections { .. }
+        )
 }
 
 /// A feature may recover from a kernel call before failing for a different reason. Only
@@ -9078,7 +9243,19 @@ impl Model {
                     continue;
                 }
                 // The same feature on the same inputs: its earlier result.
-                let mut key = EvalKey::new(eval_doc, vals, f, fp, ctx, shared_ctx, &state, &self.import_digests, &constructions, &component_digests);
+                let mut key = EvalKey::with_components(
+                    eval_doc,
+                    vals,
+                    f,
+                    fp,
+                    ctx,
+                    shared_ctx,
+                    &state,
+                    &self.import_digests,
+                    &constructions,
+                    &component_digests,
+                    &components,
+                );
                 // A check that refused this feature's bodies on these inputs after its evaluation
                 // returned: it fails as it would have failed there.
                 if let Some(c) = carried.as_ref().filter(|c| c.id == f.id && c.key == key.whole) {
@@ -9348,7 +9525,19 @@ impl Model {
                         &components,
                     );
                     prev_fp = fp;
-                    key = EvalKey::new(eval_doc, vals, f, fp, ctx, shared_ctx, &state, &self.import_digests, &constructions, &component_digests);
+                    key = EvalKey::with_components(
+                        eval_doc,
+                        vals,
+                        f,
+                        fp,
+                        ctx,
+                        shared_ctx,
+                        &state,
+                        &self.import_digests,
+                        &constructions,
+                        &component_digests,
+                        &components,
+                    );
                 }
                 let reads = key
                     .reads
@@ -9498,7 +9687,7 @@ impl Model {
                                         crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
                                         e => {
                                             kernel_error_code = feature_failure_code(&e);
-                                            settled = proofs_cannot_change(&e)
+                                            settled = proofs_cannot_change(&f.kind, &e)
                                                 || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
                                             if let crate::DocError::LostProjections { links, .. } = &e {
                                                 lost_projections = Some(Arc::new(links.clone()));
@@ -15188,6 +15377,32 @@ fn bends_round_the_material(body: &Body, face: usize, p: Vec3) -> bool {
 /// of a cylinder's or cone's side), as a fraction of the other: far under any real bend.
 const CURVATURE_ROUNDING: f64 = 1e-9;
 
+/// Whether `p` is in the air over a mouth of `b` ([`over_a_mouth`]). A point beyond the body's
+/// exact box grown by [`mouth_reach`] is over none, so it is not classified. A box that is empty
+/// or not finite, or a body whose box is not known, is asked as before.
+fn over_a_mouth_of(b: &ModelBody, p: Vec3) -> bool {
+    if let Ok(bb) = b.body.exact_bounds()
+        && !bb.is_empty()
+        && bb.min.is_finite()
+        && bb.max.is_finite()
+        && !bb.inflated(mouth_reach(b)).contains(p)
+    {
+        return false;
+    }
+    #[cfg(test)]
+    hole_start_tests::count();
+    matches!(b.body.classify_point(p), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p)
+}
+
+/// How far from the exact box of `b` a point over one of its mouths may lie. [`over_a_mouth`]
+/// takes a point within the body's tolerance of its drop onto a flat face, the drop lying inside
+/// the face's outer loop (so in the box) or on that loop, within the loop's own tolerance of an
+/// edge or a vertex (in the box too). Twice the larger of the body's tolerance and its display
+/// tolerance covers both distances.
+fn mouth_reach(b: &ModelBody) -> f64 {
+    2.0 * b.body.tolerance().max(b.display_tol()).max(1e-9)
+}
+
 /// The surface start and whether it was moved to a face ahead of the given point. A correction
 /// from a picked display facet to its exact face does not count as moving the hole.
 fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3, bool) {
@@ -15203,9 +15418,7 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
     }
     // A start in the plane of a flat face, inside its outer loop, is on that face even over an
     // opening in it (a pocket's mouth): it starts there, not on the floor below (#23613).
-    if p.is_finite()
-        && hole_targets(st, f).iter().any(|b| matches!(b.body.classify_point(p), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p))
-    {
+    if p.is_finite() && hole_targets(st, f).iter().any(|b| over_a_mouth_of(b, p)) {
         return (p, false);
     }
     let (anywhere, on_boundary) = hole_on_surface_hit(st, p, dir, &[], true);
@@ -31400,8 +31613,20 @@ mod chain_tests {
 }
 
 #[cfg(test)]
+#[path = "eval_hole_start_tests.rs"]
+mod hole_start_tests;
+
+#[cfg(test)]
 #[path = "eval_cost_tests.rs"]
 pub(crate) mod cost_tests;
+
+#[cfg(test)]
+#[path = "eval_key_components_tests.rs"]
+mod eval_key_components_tests;
+
+#[cfg(test)]
+#[path = "eval_import_fingerprint_tests.rs"]
+mod import_fingerprint_tests;
 
 #[cfg(test)]
 mod body_name_tests {
