@@ -581,7 +581,8 @@ fn explain_as(failing: &[&Finding], recorded: bool, blocking: bool) -> String {
         let _ = write!(
             md,
             "   ```\n\n\
-             2. Nothing is required while this check does not block. If the cause is your change, fix it now: once the gate \
+             2. Nothing is required while this check does not block. If the cause is your change, fix it now, and run step 1's \
+             `cargo xtask perf` on your machine before you push the fix: once the gate \
              blocks (not in its warning-only rollout) and compares with main's results for your base or an equivalent run, \
              the same finding fails the check.\n\n\
              More: tests/kernel-cases/README.md, \"The speed and quality gate\".\n"
@@ -591,8 +592,10 @@ fn explain_as(failing: &[&Finding], recorded: bool, blocking: bool) -> String {
     let _ = write!(
         md,
         "   ```\n\n\
-         2. Look in the functions the message names, fix the cause and push: the check runs again. Re-running CI without a change \
-         gives the same result, as each failure is already confirmed.\n\
+         2. Look in the functions the message names and fix the cause. Before you push the fix, run step 1's `cargo xtask perf` \
+         on your machine: it builds upstream/main and your branch and compares them the way CI does, so you see in minutes whether \
+         the fix works, without waiting for CI. Then push: the check runs again. Re-running CI without a change gives the same \
+         result, as each failure is already confirmed.\n\
          3. If the slowdown is the point of your change (an exact result where an approximate one was, a model that used to be refused), \
          add `<case> <limit> <why>` to `{ACCEPTED}` (the limit is how many times as slow it may get, like `3x`) and say why in the pull request. That line is a request: a maintainer decides, \
          and adds the `slowdown-accepted` label if they agree. Nothing else is needed from you.\n\n\
@@ -932,14 +935,19 @@ fn built_exe(messages: &str) -> Option<String> {
 /// The commands that show a failing case on the author's machine: the gate on its area (or the
 /// ladder), then the case alone with the profiler, on this build and on main's.
 pub(crate) fn reproduce(case: &str) -> String {
-    let scope = match case.split('/').next() {
-        Some("ladder") | None => "--ladder".to_string(),
-        Some(area) => format!("--area {area}"),
-    };
+    let scope = perf_scope(case);
     format!(
         "cargo xtask perf {scope}      # the gate, as CI ran it\n\
          SOLIDCRAFT_PROFILE=1 target/release/solidcraft-cli kernel-cases tests/kernel-cases/{case}      # where its time goes (and target/perf-base/target/release/ for main's)"
     )
+}
+
+/// The `cargo xtask perf` scope that runs `case` as CI ran it: its area, or the ladder.
+fn perf_scope(case: &str) -> String {
+    match case.split('/').next() {
+        Some("ladder") | None => "--ladder".to_string(),
+        Some(area) => format!("--area {area}"),
+    }
 }
 
 /// One GitHub error annotation per failing case not accepted: `::error title=…::message`. The
@@ -982,8 +990,17 @@ pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, S
             // A property (the title) also escapes the colon and the comma that end it.
             let title = escape(&format!("{gate}: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
             // A finding that does not block says why first, so nobody reads it as their failure.
-            let message =
-                if level == "error" { format!("{}. {help}", f.fails.join("; ")) } else { format!("{help} Finding: {}.", f.fails.join("; ")) };
+            // Each says how to check the case on the developer's own machine before the next push.
+            let local = format!(
+                " Before you push again, check it on your machine: `cargo xtask perf {}` builds upstream/main and your branch and \
+                 compares them as CI does.",
+                perf_scope(&f.case)
+            );
+            let message = if level == "error" {
+                format!("{}. {help}{local}", f.fails.join("; "))
+            } else {
+                format!("{help} Finding: {}.{local}", f.fails.join("; "))
+            };
             format!("::{level} title={title}::{}", escape(&message))
         })
         .collect()
@@ -1614,7 +1631,7 @@ echo 'RESULT'
             "the reason comes first: {}",
             older[0]
         );
-        assert!(older[0].ends_with("Finding: slower: 0.38 s vs 0.05 s (7.6×)."), "{}", older[0]);
+        assert!(older[0].contains("Finding: slower: 0.38 s vs 0.05 s (7.6×). Before you push again"), "{}", older[0]);
         assert!(!older[0].contains("This change makes"), "{}", older[0]);
         let warn = annotations_as(&[slow()], &BTreeMap::new(), Some("warn"));
         assert!(warn[0].starts_with("::warning title=Speed and quality gate (not blocking)%3A"), "{}", warn[0]);
@@ -1623,6 +1640,37 @@ echo 'RESULT'
             let blocked = annotations_as(&[slow()], &BTreeMap::new(), mode);
             assert!(blocked[0].starts_with("::error title=Speed and quality gate%3A fillets/2852::"), "{mode:?}: {}", blocked[0]);
             assert!(blocked[0].contains("This change makes the case dramatically slower"), "{}", blocked[0]);
+        }
+    }
+
+    /// Every finding, blocking or not, tells the developer how to check it on their own machine
+    /// before the next push: the annotation (what the pull request's page shows first) names the
+    /// `cargo xtask perf` scope of its case, and the job summary's "What to do" asks for that run
+    /// before a fix is pushed. Before, a developer who pushed again learned only from the next CI
+    /// run, tens of minutes later, whether the fix worked.
+    #[test]
+    fn every_finding_says_how_to_check_it_locally_before_the_next_push() {
+        let slow =
+            |case: &str| Finding {
+                case: case.into(), fails: vec!["slower: 4.03 s vs 0.55 s (7.4×)".into()], ratio: Some(7.4), ..Finding::default()
+            };
+        for mode in [None, Some("older"), Some("warn")] {
+            for (case, scope) in [("sweeps/4683-cut", "--area sweeps"), ("ladder/07-fillets/012-variable", "--ladder")] {
+                let line = annotations_as(&[slow(case)], &BTreeMap::new(), mode);
+                let want = format!("Before you push again, check it on your machine: `cargo xtask perf {scope}`");
+                assert!(line[0].contains(&want), "{mode:?} {case}: {}", line[0]);
+            }
+        }
+        let none = BTreeMap::new();
+        for blocking in [true, false] {
+            let (md, _) = verdict_with("sweeps", &[slow("sweeps/4683-cut")], &none, 1, true, blocking);
+            assert!(md.contains("cargo xtask perf --area sweeps"), "{md}");
+            let asked = if blocking {
+                md.contains("Before you push the fix, run step 1's `cargo xtask perf` on your machine")
+            } else {
+                md.contains("`cargo xtask perf` on your machine before you push the fix")
+            };
+            assert!(asked, "blocking {blocking}: {md}");
         }
     }
 
