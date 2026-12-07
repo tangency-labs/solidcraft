@@ -8488,11 +8488,11 @@ impl crate::geom::content::Content for Surface {
             fitted_net: _,
         } = self;
         // Not upstream (#11615): of the kept definitions, a screw-swept wall's has a digest
-        // (a thread's or a coil's) and a certified offset sheet's (check-once: a shell's or a
-        // thickened body's faces, so a later feature's check meets them as clean instead of
-        // testing them against their exact offsets again), each written before its net with
-        // whether the net is fitted to it; the others (rounds, corners, drafts, section and foot
-        // blends) have none yet, so their faces are never clean
+        // (a thread's or a coil's), a certified offset sheet's and an exact round's (check-once:
+        // a shell's faces and a plane or cylinder fillet's, so a later feature's check meets them
+        // as clean instead of testing them against their exact definitions again), each written
+        // before its net with whether the net is fitted to it; the others (corners, drafts,
+        // section and foot blends) have none yet, so their faces are never clean
         if let Some(definition) = definition {
             match definition.as_ref() {
                 KeptDefinition::Sweep(sweep) => {
@@ -8502,6 +8502,10 @@ impl crate::geom::content::Content for Surface {
                 KeptDefinition::Offset(offset) => {
                     d.tag(0x0FF5);
                     offset.content(d)?;
+                }
+                KeptDefinition::Round(round) => {
+                    d.tag(0xE0D7);
+                    round.content(d)?;
                 }
                 _ => return None,
             }
