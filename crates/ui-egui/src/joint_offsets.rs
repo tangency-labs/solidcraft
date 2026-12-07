@@ -29,8 +29,10 @@ const STUB_PX: f32 = 34.0;
 const ARC_PX: f32 = 58.0;
 /// How far a handle keeps from the joint's symbol (screen points): past a badge's rim.
 const CLEAR_PX: f32 = 26.0;
-/// A dimension's arrowhead length (screen points).
-const ARROW_PX: f32 = 7.0;
+/// The arrowhead at a dimension's fixed start (screen points).
+const ARROW_PX: f32 = 10.0;
+/// The arrowhead at its moving end, which is the handle (screen points).
+const HANDLE_PX: f32 = 18.0;
 
 /// One of a joint's offsets, or its angle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +78,10 @@ struct Handle {
     /// stands off a short offset.
     line: Vec<Pos2>,
     stub: Option<[Pos2; 2]>,
+    /// The tip of the arrow that is the handle, and which way it points on screen (out along the
+    /// offset, or along the arc).
     at: Pos2,
+    toward: egui::Vec2,
     /// Where its value is written.
     label: Pos2,
 }
@@ -222,13 +227,15 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
         };
         // Nor on the joint's symbol, which sits where the offsets X and Y end: it stands off
         // along its own axis, so the symbol and the handle each keep their click.
+        // The handle's arrow points out along the offset, the way the value grows.
+        let toward = (proj.to_screen(base + dir)? - start).normalized() * sign as f32;
         if handle_at.distance(glyph) < CLEAR_PX {
-            let along_screen = (proj.to_screen(base + dir)? - start).normalized() * sign as f32;
-            handle_at = glyph + along_screen * CLEAR_PX;
+            handle_at = glyph + toward * CLEAR_PX;
             stub = Some([end, handle_at]);
         }
         let (u, w) = (dir, dir);
-        out.push(Handle { axis, base, u, w, n: dir, value, line: vec![start, end], stub, at: handle_at, label: label_by(start, handle_at) });
+        let label = label_by(start, handle_at);
+        out.push(Handle { axis, base, u, w, n: dir, value, line: vec![start, end], stub, at: handle_at, toward, label });
     }
     // The angle: an arc on the face about the axis, from the frame's x toward its y.
     if !set(Axis::Angle, angle, &j.exprs.angle) {
@@ -243,16 +250,24 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
         line.push(proj.to_screen(arc_at(angle * k as f64 / steps as f64))?);
     }
     let handle_at = proj.to_screen(arc_at(angle))?;
+    // The arrow points along the arc where it ends, the way the angle grows.
+    let sign = if angle < 0.0 { -1.0 } else { 1.0 };
+    let toward = (handle_at - proj.to_screen(arc_at(angle - sign * 0.05))?).normalized();
     let label = label_by(proj.to_screen(centre)?, handle_at);
-    out.push(Handle { axis: Axis::Angle, base: centre, u: ex, w: ey, n: ez, value: angle, line, stub: None, at: handle_at, label });
+    out.push(Handle { axis: Axis::Angle, base: centre, u: ex, w: ey, n: ez, value: angle, line, stub: None, at: handle_at, toward, label });
     Some((id, out))
+}
+
+/// The middle of a handle's arrow: where it is grabbed.
+fn grip(h: &Handle) -> Pos2 {
+    h.at - h.toward * (HANDLE_PX * 0.5)
 }
 
 fn hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Handle> {
     let (_, hs) = handles(app, proj)?;
     hs.into_iter()
-        .filter(|h| h.at.distance(pos) <= GRAB_PX || h.label.distance(pos) <= GRAB_PX * 2.0)
-        .min_by(|a, b| a.at.distance(pos).total_cmp(&b.at.distance(pos)))
+        .filter(|h| grip(h).distance(pos) <= GRAB_PX || h.at.distance(pos) <= GRAB_PX || h.label.distance(pos) <= GRAB_PX * 2.0)
+        .min_by(|a, b| grip(a).distance(pos).total_cmp(&grip(b).distance(pos)))
 }
 
 /// Where the pointer ray is for handle `h`: along its axis, or round its arc.
@@ -386,36 +401,32 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
     for h in &hs {
         let lit = drag == Some(h.axis) || (drag.is_none() && under == Some(h.axis));
         let colour = if lit { tk.accent } else { tk.text };
-        // The dimension itself, with an arrowhead at each end, as a sketch dimension has: an
-        // offset's from where it starts to where it ends, the angle's on the ends of its arc (the
-        // arc's first point is the axis, which the spoke to the arc starts from).
+        // The dimension: its line out to the handle (an offset's from where it starts, the
+        // angle's arc after the spoke from the axis), a small arrowhead at the fixed start, and
+        // the large arrowhead at the moving end, which is the handle.
+        let stroke = Stroke::new(2.0, colour);
         if h.line.len() >= 2 && h.line.windows(2).any(|w| w[0].distance(w[1]) > 0.5) {
-            painter.add(egui::Shape::line(h.line.clone(), Stroke::new(1.5, colour)));
-            let ends = if h.axis == Axis::Angle { &h.line[1..] } else { &h.line[..] };
-            if let (Some(&first), Some(&last)) = (ends.first(), ends.last())
-                && first.distance(last) > ARROW_PX * 2.5
-            {
-                // Each arrowhead points out along the line, away from the dimension's middle.
-                let towards = |tip: Pos2, from: &mut dyn Iterator<Item = &Pos2>| from.copied().find(|p| p.distance(tip) > 1.0);
-                if let Some(next) = towards(first, &mut ends.iter().skip(1)) {
-                    arrowhead(painter, first, first - next, colour);
-                }
-                if let Some(prev) = towards(last, &mut ends.iter().rev().skip(1)) {
-                    arrowhead(painter, last, last - prev, colour);
-                }
-            }
+            painter.add(egui::Shape::line(h.line.clone(), stroke));
         }
         if let Some([a, b]) = h.stub.filter(|[a, b]| a.distance(*b) > 0.5) {
-            painter.line_segment([a, b], Stroke::new(1.0, colour.gamma_multiply(0.5)));
+            painter.line_segment([a, b], Stroke::new(2.0, colour.gamma_multiply(0.6)));
         }
-        painter.circle(h.at, if lit { 6.0 } else { 5.0 }, if lit { tk.accent } else { tk.panel }, Stroke::new(1.5, tk.accent));
+        let ends = if h.axis == Axis::Angle { &h.line[1..] } else { &h.line[..] };
+        if let Some(&first) = ends.first()
+            && first.distance(h.at) > HANDLE_PX + ARROW_PX * 1.5
+            && let Some(next) = ends.iter().skip(1).copied().find(|p| p.distance(first) > 1.0)
+        {
+            arrowhead(painter, first, first - next, ARROW_PX, colour, Stroke::NONE);
+        }
+        let fill = if lit { tk.accent } else { tk.text };
+        arrowhead(painter, h.at, h.toward, HANDLE_PX, fill, Stroke::new(1.5, tk.panel));
         let value = if h.axis == Axis::Angle { degrees(h.value, app.preferences.angle_decimals) } else { crate::length_input::shown(doc, h.value) };
         // A small value on a light backing, so it hides as little of the model as it can.
         let galley = painter.layout_no_wrap(format!("{} {value}", h.axis.letter()), FontId::proportional(10.5), colour);
         let rect = Align2::LEFT_CENTER.anchor_size(h.label, galley.size()).expand(2.0);
         painter.rect_filled(rect, 2.0, tk.panel.gamma_multiply(if lit { 0.9 } else { 0.6 }));
         painter.galley(rect.min + vec2(2.0, 2.0), galley, Color32::PLACEHOLDER);
-        crate::scenario::publish_handle(&format!("joint_offset_{}", h.axis.key()), h.at);
+        crate::scenario::publish_handle(&format!("joint_offset_{}", h.axis.key()), grip(h));
     }
     if drag.or(under).is_some() {
         ui.ctx().set_cursor_icon(if drag.is_some() { CursorIcon::Grabbing } else { CursorIcon::Grab });
@@ -423,15 +434,16 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
     edit_box(app, ui, joint);
 }
 
-/// A filled arrowhead with its tip at `tip`, pointing along `dir` (screen points).
-fn arrowhead(painter: &Painter, tip: Pos2, dir: egui::Vec2, colour: Color32) {
+/// A filled arrowhead `len` long with its tip at `tip`, pointing along `dir` (screen points),
+/// with `rim` round it.
+fn arrowhead(painter: &Painter, tip: Pos2, dir: egui::Vec2, len: f32, colour: Color32, rim: Stroke) {
     let d = dir.normalized();
     if !d.is_finite() || d.length() < 0.5 {
         return;
     }
-    let back = tip - d * ARROW_PX;
-    let side = vec2(-d.y, d.x) * (ARROW_PX * 0.4);
-    painter.add(egui::Shape::convex_polygon(vec![tip, back + side, back - side], colour, Stroke::NONE));
+    let back = tip - d * len;
+    let side = vec2(-d.y, d.x) * (len * 0.42);
+    painter.add(egui::Shape::convex_polygon(vec![tip, back + side, back - side], colour, rim));
 }
 
 /// The box a click opened: Enter changes the joint, Escape or a click elsewhere closes it.
