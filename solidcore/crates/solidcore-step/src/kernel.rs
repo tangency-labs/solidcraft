@@ -618,7 +618,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
         v_breaks: Vec<f64>,
         loops: Vec<Vec<(k::Curve2, bool, usize)>>,
     }
-    let mut plans = Vec::with_capacity(faces.len());
+    let mut plans = Vec::new();
     let mut evaluations = 0usize;
     for side in faces {
         let face = record.faces.get(side.face as usize)?;
@@ -628,7 +628,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
         let mut loops = Vec::new();
         for lp in &face.loops {
             let Loop::Edges { edges } = lp else { continue };
-            let mut uses = Vec::with_capacity(edges.len());
+            let mut uses = Vec::new();
             for used in edges {
                 let (hull, spans) = pcurve_hull(&used.pcurve)?;
                 let crossed = lines_within(&u_lines, hull[0]) + lines_within(&v_lines, hull[1]);
