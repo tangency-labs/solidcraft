@@ -4099,13 +4099,14 @@ mod cad_geom_pins {
                 "{x}"
             );
         }
-        // NaN stays NaN; past ±1 the clamps answer exactly
+        // NaN stays NaN; past ±1 the clamps answer exactly (a negative's bits grow with its size,
+        // so `up(-1.0)` is one ulp below -1)
         assert!(cad_geom::vector::clamped_acos(f64::NAN).is_nan());
         assert!(cad_geom::vector::clamped_asin(f64::NAN).is_nan());
         assert_eq!(cad_geom::vector::clamped_acos(up(1.0)), 0.0);
-        assert_eq!(cad_geom::vector::clamped_acos(down(-1.0)), PI);
+        assert_eq!(cad_geom::vector::clamped_acos(up(-1.0)), PI);
         assert_eq!(cad_geom::vector::clamped_asin(up(1.0)), PI / 2.0);
-        assert_eq!(cad_geom::vector::clamped_asin(down(-1.0)), -PI / 2.0);
+        assert_eq!(cad_geom::vector::clamped_asin(up(-1.0)), -PI / 2.0);
     }
 
     /// cad-geom's refusal reads as the kernel interface's refusal of the same input did.
