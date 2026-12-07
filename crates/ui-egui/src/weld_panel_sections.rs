@@ -555,24 +555,62 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     });
 }
 
-/// The weld symbol's editor in a window of its own, over the model: the same rows the Symbol
-/// section had, the same record as the bead. Closed by its header's cross.
+/// One column of the symbol editor: `width` wide, its rows top down.
+fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_width(width);
+        add(ui);
+    });
+}
+
+/// The weld symbol's editor in a window of its own, over the model, laid out as the symbol is:
+/// the marks, the two sides of the reference line, the tail, then the symbol and the section
+/// drawn large. The same record as the bead. Closed by its header's cross.
 pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> WeldPanelEvent {
     let t = Tokens::get();
+    use crate::dialogs::tool_body::desktop_fields;
     let host = Container::floating_card(kit::Surface::Panel);
     let screen = ctx.content_rect();
-    let width = card_width(&t);
-    let at = egui::pos2((screen.center().x - width / 2.0).max(screen.left()), screen.top() + t.space_24 * 3.0);
+    let gap = t.space_16;
+    let width = 3.0 * card_width(&t);
+    let at = egui::pos2((screen.center().x - width / 2.0).max(screen.left()), screen.top() + t.space_24 * 2.0);
     let mut event = WeldPanelEvent::None;
     let mut close = false;
     host.area(egui::Id::new("weld_symbol_editor")).order(egui::Order::Foreground).default_pos(at).movable(true).show(ctx, |ui| {
         let frame = host.frame(ctx, t.panel, kit::frame::Side::Left);
         Container::show_backing(ui, frame, |ui| {
-            ui.set_width(width - frame.total_margin().sum().x);
-            kit::panel::header(ui, "weld", "Weld symbol", || close = true);
-            egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height((screen.height() * 0.7).max(160.0)).show(ui, |ui| {
+            // three columns of the panel's own width, narrower on a small window
+            let margin = frame.total_margin().sum().x;
+            let col = (card_width(&t) - margin).min((screen.width() - margin - 2.0 * gap) / 3.0).max(t.control_height * 4.0);
+            ui.set_width(3.0 * col + 2.0 * gap);
+            kit::panel::header(ui, "weld", "Define weld", || close = true);
+            egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height((screen.height() * 0.8).max(160.0)).show(ui, |ui| {
                 crate::tool_form::groups::stack(ui, |ui| {
-                    crate::dialogs::tool_body::desktop_fields(ui, |host| symbol_form::show(host, state, &mut event));
+                    let between = (gap - ui.spacing().item_spacing.x).max(0.0);
+                    desktop_fields(ui, |host| symbol_form::top(host, state));
+                    // the symbol as the form: the marks at the arrow's corner, the two sides of
+                    // the reference line with the line between them, the tail at its end
+                    ui.horizontal_top(|ui| {
+                        column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::marks(host, state, &mut event)));
+                        ui.add_space(between);
+                        column(ui, col, |ui| {
+                            desktop_fields(ui, |host| symbol_form::arrow_side(host, state));
+                            symbol_form::reference_line(ui, state, &t);
+                            desktop_fields(ui, |host| symbol_form::other_side(host, state));
+                        });
+                        ui.add_space(between);
+                        column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::tail_block(host, state)));
+                    });
+                    ui.add_space(t.space_12);
+                    // the symbol as it is drawn, large, and the weld's section beside it
+                    ui.horizontal_top(|ui| {
+                        let size = vec2(2.0 * col + gap, chrome::symbol_band_height(&t) * 1.6);
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        ui.painter().rect_filled(rect, t.radius_sm, t.dialog_footer);
+                        symbol::paint(ui, rect.shrink(t.space_8), state, &t);
+                        ui.add_space(between);
+                        column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::section(host, state)));
+                    });
                 });
             });
         });

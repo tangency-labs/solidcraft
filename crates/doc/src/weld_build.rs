@@ -200,6 +200,7 @@ type Result<T> = std::result::Result<T, WeldBuildRefusal>;
 /// [`WeldBuildRefusal::NoSize`] for a size the type needs, [`WeldBuildRefusal::NotBuiltYet`] for
 /// what no builder takes yet; the builder's refusal otherwise.
 pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "build_weld");
     let s = settings;
     let level = level(s);
     let mut built = match s.weld_type.as_str() {
@@ -390,6 +391,7 @@ fn corner_as_faces(q: [f64; 3], parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2]
 /// part's face as well (a web on a plate, a plate lapped over another). `None` where there is
 /// no such corner.
 fn far_side(pair: [[f64; 3]; 2], parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2]> {
+    let _span = solidcraft_profile::span("weld", "far_side");
     let on = [face_at(parts, pair[0])?, face_at(parts, pair[1])?];
     for wall in [0, 1] {
         let base = 1 - wall;
@@ -428,6 +430,7 @@ fn far_pick(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<FilletPick> {
 }
 
 fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: bool) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "fillet_side");
     if s.spans.is_some() {
         return Err(WeldBuildRefusal::NotBuiltYet("a fillet weld's spans from the saved weld"));
     }
@@ -674,6 +677,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
 /// meet in a corner, in any order; a face left over is the joint it makes with the part beside
 /// it. The same joint named twice counts once.
 fn fillet_joints(line: &[Picked], parts: &[(&str, &Body)]) -> (Vec<FilletPick>, usize) {
+    let _span = solidcraft_profile::span("weld", "fillet_joints");
     let mut joints: Vec<FilletPick> = Vec::new();
     let mut seen: Vec<[(usize, usize); 2]> = Vec::new();
     let mut dropped = 0;
@@ -767,6 +771,7 @@ fn faces_meet(a: (&Picked, [f64; 3]), b: (&Picked, [f64; 3]), parts: &[(&str, &B
 /// must lie on its part all along, and the faces must meet; `None` otherwise (a leg past its
 /// face, a gap, any other joint), which leaves the joint to the general builder.
 fn quick_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize) -> Option<Body> {
+    let _span = solidcraft_profile::span("weld", "quick_fillet");
     let pair = match *pick {
         FilletPick::Faces(pair) => pair,
         FilletPick::Edge(q) => corner_as_faces(q, parts)?,
@@ -942,6 +947,7 @@ fn fused_roots(
     deep: f64,
     shortened: bool,
 ) -> std::result::Result<Vec<Body>, WeldNotice> {
+    let _span = solidcraft_profile::span("weld", "fused_roots");
     const NOT_DRAWN: WeldNotice = WeldNotice::PenetrationNotDrawn;
     let edges: Vec<(Vec<u32>, Vec<Vec3>)> = beads.iter().flat_map(Body::edge_faces_and_points).collect();
     let mut roots = Vec::new();
@@ -1144,6 +1150,7 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 }
 
 fn butt_from(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "butt_from");
     let mut groove = picked(s, "groove", parts)?;
     let area = picked(s, "area", parts)?;
     // one plate picked (its bevel, say): the other is the part nearest across the gap, its face
@@ -1261,6 +1268,7 @@ fn butt_bead(
     groove_notes: &dyn Fn(Vec<WeldNote>) -> Vec<WeldNotice>,
     unmarked: &dyn Fn(Box<NoGroove>) -> Result<BuiltWeld>,
 ) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "butt_bead");
     if oa.len() > 1 || ob.len() > 1 {
         if !backing.is_empty() {
             return Err(WeldBuildRefusal::NotBuiltYet("a bent groove on a backing strip"));
@@ -1340,6 +1348,7 @@ fn butt_bead(
 /// only its top face picked has its groove face found across its edge nearest the other plate
 /// (picking rules, 30 Nov).
 fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: &Body, other_side: bool) -> Result<(Vec<usize>, Vec<usize>)> {
+    let _span = solidcraft_profile::span("weld", "plate");
     let adjacency = body.edge_faces_and_points();
     let mut faces: Vec<usize> = Vec::new();
     for p in groove.iter().filter(|p| p.part == part) {
@@ -1532,6 +1541,7 @@ fn place(order: &[usize], part: usize) -> usize {
 /// nearest first, found by the kernel's exact ray from the place along the face's inward normal
 /// (picking rules: one click on the top sheet is enough).
 fn spot_stack<'a>(top: usize, face: usize, named_sheets: &[usize], at: [f64; 3], parts: &[(&str, &'a Body)]) -> Result<Vec<&'a Body>> {
+    let _span = solidcraft_profile::span("weld", "spot_stack");
     let mut order: Vec<usize> = named_sheets.iter().copied().filter(|&i| i != top).collect();
     if order.is_empty() {
         let out = parts[top].1.face_normal_at(face, at.into())?.ok_or(WeldBuildRefusal::Picks("the spot's place is not on the face picked"))?;
@@ -1553,6 +1563,7 @@ fn spot_stack<'a>(top: usize, face: usize, named_sheets: &[usize], at: [f64; 3],
 }
 
 fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "spot");
     let points = picked(s, "point", parts)?;
     let area = picked(s, "area", parts)?;
     if points.iter().any(|p| p.edge) {
@@ -1708,6 +1719,7 @@ fn spot_mark(body: &Body, face: usize, at: [f64; 3], d: f64) -> Result<Body> {
 /// `inset` from its ends; an edge picked is moved `inset` onto the face. With a part standing
 /// under the sheet (`web`: a stake weld), the path runs along the web's middle instead.
 fn seam_path(body: &Body, face: usize, click: [f64; 3], from_edge: Option<usize>, web: Option<&Body>, inset: f64) -> Option<([f64; 3], [f64; 3])> {
+    let _span = solidcraft_profile::span("weld", "seam_path");
     let n = body.face_normal_at(face, click.into()).ok().flatten()?;
     let n = [n.x, n.y, n.z];
     let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -1780,6 +1792,7 @@ fn seam_path(body: &Body, face: usize, click: [f64; 3], from_edge: Option<usize>
 }
 
 fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "seam");
     let all = picked(s, "line", parts)?;
     let mut area = picked(s, "area", parts)?;
     let w = size(s, "w")?;
@@ -1886,6 +1899,7 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 }
 
 fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "plug");
     let hole = picked(s, "hole", parts)?;
     let area = picked(s, "area", parts)?;
     if hole.iter().any(|p| p.edge) {
@@ -1946,6 +1960,7 @@ fn joints_between<'a>(
     kind: Option<JointKind>,
     what: &'static str,
 ) -> Result<([&'a Body; 2], Vec<FoundJoint>)> {
+    let _span = solidcraft_profile::span("weld", "joints_between");
     let line = picked(s, "line", parts)?;
     let area = picked(s, "area", parts)?;
     let mut order = named(&[&line, &area]);
@@ -1981,6 +1996,7 @@ fn joints_between<'a>(
 }
 
 fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "tack");
     let (pair, joints) = joints_between(s, parts, None, "a tack weld needs an edge or a face at the joint of the two parts")?;
     let length = size(s, "l")?;
     let placement = match s.tack_mode.as_str() {
@@ -2010,6 +2026,7 @@ fn surfacing_layers(s: &WeldSettings) -> usize {
 }
 
 fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "edge");
     let what = "an edge weld joins two plates standing face to face: pick an edge or a face of one at their flush ends";
     let (pair, joints) = joints_between(s, parts, Some(JointKind::Flush), what)?;
     let face = match (s.face.as_str(), s.size.get("h")) {
@@ -2027,6 +2044,7 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
 }
 
 fn surfaced(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "surfaced");
     // (faces only: an edge's point lies on two faces, and the wrong one could be surfaced)
     let area: Vec<Picked> = picked(s, "area", parts)?.into_iter().filter(|p| !p.edge).collect();
     let [part] = named(&[&area])[..] else {
@@ -2040,6 +2058,7 @@ fn surfaced(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<B
 }
 
 fn stud(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "stud");
     let ring = picked(s, "ring", parts)?;
     let base = picked(s, "point", parts)?.into_iter().chain(picked(s, "area", parts)?).find(|p| !p.edge && ring.iter().all(|r| r.part != p.part));
     // a flat face clicked and nothing else: a stud of size `d` placed at the click; a point
@@ -2134,6 +2153,7 @@ const NEIGHBOUR_REACH: f64 = 25.0;
 /// edge, point picked) among `parts`. Picks on one part only: the joint they name with a part
 /// near the first pick, if any.
 pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<&'static str> {
+    let _span = solidcraft_profile::span("weld", "weld_type_for");
     let part_of = |name: &str| parts.iter().position(|(n, _)| *n == name);
     let mut named: Vec<usize> = Vec::new();
     for p in picks {
@@ -2307,6 +2327,7 @@ struct PlateRead {
 /// two large sides and do not reach the plate's far end. `None` where the plate shows no such
 /// face (plates touching, a T joint's through part) or the joint does not run straight.
 fn read_plate(body: &Body, other: &Body) -> Option<PlateRead> {
+    let _span = solidcraft_profile::span("weld", "read_plate");
     let adjacency = body.edge_faces_and_points();
     let count = body.face_count();
     let has = |fs: &[u32], f: usize| fs.iter().any(|&g| g as usize == f);
@@ -2494,6 +2515,7 @@ pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f
 /// [`groove_shape_for`] for a butt weld's settings: the shape of the groove its picks name, as
 /// the two plates are cut. `None` for another weld type, or picks that name no pair of plates.
 pub fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'static str> {
+    let _span = solidcraft_profile::span("weld", "groove_shape_of");
     if settings.weld_type != "butt" {
         return None;
     }

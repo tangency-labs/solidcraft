@@ -10,6 +10,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Weld playground, local only (never a PR): the timing probe `weld_timing_probe`, which reads the
+# app's span profiler and solidcore's own.
+weld-timing = ["solidcraft-profile/enabled", "solidcraft-kernel/solidcore-profile"]
+
 [dependencies]
 solidcraft-feature-cam = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }

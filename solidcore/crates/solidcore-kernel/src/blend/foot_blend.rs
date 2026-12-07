@@ -334,6 +334,7 @@ impl FootBlend {
         edge_id: EdgeId,
         pair: Option<[FaceId; 2]>,
     ) -> Result<Self> {
+        crate::profile::profile_scope!(k, "weld::foot::of_edge");
         let curve = target
             .edge(edge_id)?
             .curve
@@ -485,6 +486,7 @@ impl FootBlend {
         face2: FaceId,
         joint: &Curve,
     ) -> Result<Self> {
+        crate::profile::profile_scope!(k, "weld::foot::of_faces");
         if std::ptr::eq(body1, body2) && face1 == face2 {
             return Err(SolidError::invalid_input(
                 OP,
@@ -1721,6 +1723,7 @@ impl FootBlend {
         within: &[[f64; 2]],
         refused: SolidError,
     ) -> Result<SolidError> {
+        crate::profile::profile_scope!(k, "weld::foot::fit_over");
         use crate::error::blend::NoRoomReason;
         let no_toe = matches!(
             refused.blend_failure(),
@@ -1788,6 +1791,7 @@ impl FootBlend {
         sagitta: f64,
         within: &[[f64; 2]],
     ) -> Result<f64> {
+        crate::profile::profile_scope!(k, "weld::foot::sagitta_that_fits");
         let whole = [[self.interval.min(), self.interval.max()]];
         let spans: &[[f64; 2]] = if within.is_empty() { &whole } else { within };
         let mut fit = f64::INFINITY;
@@ -2203,6 +2207,7 @@ impl FootBlend {
         excused: &dyn Fn(Point3) -> bool,
         prove: bool,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "weld::foot::toes_held");
         check_legs(legs)?;
         let ts = self.check_stations(within)?;
         let laws = self.toe_laws(k, legs, within, ends)?;
@@ -2860,6 +2865,7 @@ impl FootBlend {
         legs: [f64; 2],
         within: &[[f64; 2]],
     ) -> Result<Strip> {
+        crate::profile::profile_scope!(k, "weld::foot::strip_off_face");
         use crate::blend::fillet_section::certificate::{
             curve_derivs_over, curve_derivs_over_about, NurbsCurve,
         };
@@ -3754,6 +3760,7 @@ impl FootBlend {
         b: f64,
         ramp: Option<FootRamp>,
     ) -> Result<Segment> {
+        crate::profile::profile_scope!(k, "weld::foot::segment");
         check_legs(legs)?;
         if let Some(r) = ramp {
             let [lo, hi] = r.piece();
@@ -7413,6 +7420,7 @@ impl FootBlend {
     ///
     /// Those of [`FootBlend::prove_feet`].
     fn prove_law(&self, k: &Kernel, law: LegLaw, segment: [f64; 2]) -> Result<SegmentProof> {
+        crate::profile::profile_scope!(k, "weld::foot::prove_law");
         let legs = law.legs;
         check_legs(legs)?;
         let within = law.proved(segment);
@@ -8144,6 +8152,7 @@ impl FootBlend {
         foot: PiecePath,
         mut cover: Option<&mut StripCover>,
     ) -> Result<Option<crate::blend::fillet_section::series::V3<Ivl>>> {
+        crate::profile::profile_scope!(k, "weld::foot::prove_chain");
         use crate::blend::fillet_section::certificate::curve_derivs_over;
         use crate::blend::fillet_section::series::{v_add, v_scale, v_sub, V3};
         let Some(side) = self.sides.get(i) else {
@@ -8748,6 +8757,7 @@ impl FootBlend {
         solved: &[FootStation],
         tol: f64,
     ) -> Result<Chord> {
+        crate::profile::profile_scope!(k, "weld::foot::chord_net");
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
         use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
         let mut sides: [Vec<Point3>; 2] = [Vec::new(), Vec::new()];
@@ -9008,6 +9018,7 @@ impl FootBlend {
         sagitta: f64,
         tol: f64,
     ) -> Result<Chord> {
+        crate::profile::profile_scope!(k, "weld::foot::arc_net");
         use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
         use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};

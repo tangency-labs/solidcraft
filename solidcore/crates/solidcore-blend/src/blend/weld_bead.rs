@@ -137,6 +137,7 @@ fn toes_on_faces(
     start: Point3,
     run: Vec3,
 ) -> Result<()> {
+    crate::profile::profile_scope!(k, "weld::bead::toes_on_faces");
     for (face, surface, u, d) in sides {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let holds = |target: &mut Brep, leg: f64| -> Result<bool> {
@@ -533,6 +534,7 @@ impl Frame {
     /// The bead swept from `t0` to `t1` along the edge (distances from its start; either may
     /// lie past the edge's ends).
     fn sweep(&self, k: &mut Kernel, t0: f64, t1: f64) -> Result<Brep> {
+        crate::profile::profile_scope!(k, "weld::bead::sweep");
         // swept counter-clockwise about the sweep (the feet's turn about the edge)
         let ccw = self.feet[0].cross(self.feet[1]).dot(self.dir) > 0.0;
         let (base, way) = if ccw { (t0, self.dir) } else { (t1, -self.dir) };
@@ -722,6 +724,7 @@ pub fn beads_apart(
     sagitta: f64,
     pairs: &[Option<[FaceId; 2]>],
 ) -> Result<Vec<Brep>> {
+    crate::profile::profile_scope!(k, "weld::bead::beads_apart");
     if sizes.len() != edges.len() {
         return Err(SolidError::invalid_input(OP, "one size per edge"));
     }
@@ -938,6 +941,7 @@ pub fn bead_body_with_notices(
     ends: [BeadEnd; 2],
     corner: OutsideCorner,
 ) -> Result<(Brep, Vec<BeadNotice>)> {
+    crate::profile::profile_scope!(k, "weld::bead::bead_body_with_notices");
     if edges.is_empty() || sizes.len() != edges.len() {
         return Err(SolidError::invalid_input(
             OP,
@@ -1302,6 +1306,7 @@ pub fn beads_among_with_notices(
     ends: [BeadEnd; 2],
     corner: OutsideCorner,
 ) -> Result<(Brep, Vec<BeadNotice>)> {
+    crate::profile::profile_scope!(k, "weld::bead::beads_among_with_notices");
     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
     if joints.is_empty() || sizes.len() != joints.len() {
         return Err(SolidError::invalid_input(
@@ -1482,6 +1487,7 @@ fn planar_and_foot(
     sagitta: f64,
     pairs: &[Option<[FaceId; 2]>],
 ) -> Result<Brep> {
+    crate::profile::profile_scope!(k, "weld::bead::planar_and_foot");
     use crate::blend::foot_blend::FootBlend;
     use crate::error::Reason;
     let pair_of = |i: usize| pairs.get(i).copied().flatten();
@@ -1605,6 +1611,7 @@ fn beads_together(
     past: &[[f64; 2]],
     square: &[[bool; 2]],
 ) -> Result<Brep> {
+    crate::profile::profile_scope!(k, "weld::bead::beads_together");
     use crate::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
     let spans = if spans.is_empty() {
         vec![BeadSpan::new(0.0, 1.0)?]
@@ -1771,6 +1778,7 @@ fn ends_at_sagitta_fit(
     ends: [BeadEnd; 2],
     refused: SolidError,
 ) -> SolidError {
+    crate::profile::profile_scope!(k, "weld::bead::ends_at_sagitta_fit");
     if ends == [BeadEnd::Square; 2] {
         return refused;
     }
@@ -1829,6 +1837,7 @@ fn smallest_sagitta_fit(
     sagitta: f64,
     refused: SolidError,
 ) -> SolidError {
+    crate::profile::profile_scope!(k, "weld::bead::smallest_sagitta_fit");
     let mut failure = match refused {
         SolidError::Failed(failure) => failure,
         other => return other,
@@ -1980,6 +1989,7 @@ pub fn pair_angle(
 ///
 /// [`FootBlend::of_faces`]: crate::blend::foot_blend::FootBlend::of_faces
 pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> Result<Vec<Curve>> {
+    crate::profile::profile_scope!(k, "weld::bead::joints_between");
     use crate::blend::foot_blend::FootBlend;
     use crate::nurbs::b_spline_curve_n_lib::TrimMode;
     let tol = a.tolerance().max(b.tolerance()).max(1e-9);
@@ -2479,6 +2489,7 @@ fn corner_beads(
     outside: OutsideCorner,
     notices: &mut Vec<BeadNotice>,
 ) -> Result<Brep> {
+    crate::profile::profile_scope!(k, "weld::bead::corner_beads");
     use crate::blend::foot_blend::{normal_at, WELD_FIT_TOLERANCE};
     let mut cuts: Vec<Vec<WallCut>> = vec![Vec::new(); joints.len()];
     // per joint, whether its start, its end, is joined at a corner: square there (Q286)
@@ -3013,6 +3024,7 @@ fn wrap_end(
     floor: usize,
     sagitta: f64,
 ) -> Result<WrapEnd> {
+    crate::profile::profile_scope!(k, "weld::bead::wrap_end");
     let wall = 1 - floor;
     let s = &e.station;
     let (Some(&foot), Some(&top)) = (s.feet.get(floor), s.feet.get(wall)) else {
@@ -3070,6 +3082,7 @@ fn wrap_piece(
     angle: f64,
     tolerance: f64,
 ) -> Result<Option<(Brep, Option<f64>)>> {
+    crate::profile::profile_scope!(k, "weld::bead::wrap_piece");
     let [(ea, legs_a, ja), (eb, legs_b, jb)] = ends;
     let (from, to) = (
         wrap_end(k, ea, legs_a, ja, sagitta)?,
@@ -3126,6 +3139,7 @@ fn wrap_piece(
 ///
 /// Those of the directions (walls parallel) and the sweep.
 fn corner_wedge(k: &mut Kernel, at: Point3, na: Vec3, nb: Vec3, reach: f64) -> Result<Brep> {
+    crate::profile::profile_scope!(k, "weld::bead::corner_wedge");
     let e = na.cross(nb).unitize()?;
     // each wall's direction square to the corner's line, into the part along it
     let mut ta = e.cross(na);
@@ -3155,6 +3169,7 @@ fn corner_wedge(k: &mut Kernel, at: Point3, na: Vec3, nb: Vec3, reach: f64) -> R
 ///
 /// Those of the sweep.
 fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
+    crate::profile::profile_scope!(k, "weld::bead::wall_block");
     let (o, x, y) = (cut.o, cut.x, cut.y);
     if let Some(rod) = cut.rod {
         // the cylinder from `reach` below the corner along the axis to `reach` above it

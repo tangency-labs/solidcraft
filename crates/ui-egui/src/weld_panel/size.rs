@@ -193,6 +193,21 @@ fn surfacing_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     }
 }
 
+/// The section sketch of a weld type.
+pub(super) fn figure(weld_type: WeldType) -> SizeFigure {
+    match weld_type {
+        WeldType::Fillet => SizeFigure::Fillet,
+        WeldType::Butt => SizeFigure::Groove,
+        WeldType::Edge => SizeFigure::Edge,
+        WeldType::Plug => SizeFigure::Plug,
+        WeldType::Spot => SizeFigure::Spot,
+        WeldType::Seam => SizeFigure::Seam,
+        WeldType::Stud => SizeFigure::Stud,
+        WeldType::Surfacing => SizeFigure::Overlay,
+        WeldType::Tack => SizeFigure::Tack,
+    }
+}
+
 pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut crate::weld_panel::WeldPanelEvent) {
     group(host, "size", |sink| {
         match state.weld_type {
@@ -201,17 +216,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             WeldType::Surfacing => surfacing_rows(sink, state),
             WeldType::Edge | WeldType::Plug | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack => {}
         }
-        let figure = match state.weld_type {
-            WeldType::Fillet => SizeFigure::Fillet,
-            WeldType::Butt => SizeFigure::Groove,
-            WeldType::Edge => SizeFigure::Edge,
-            WeldType::Plug => SizeFigure::Plug,
-            WeldType::Spot => SizeFigure::Spot,
-            WeldType::Seam => SizeFigure::Seam,
-            WeldType::Stud => SizeFigure::Stud,
-            WeldType::Surfacing => SizeFigure::Overlay,
-            WeldType::Tack => SizeFigure::Tack,
-        };
+        let figure = figure(state.weld_type);
         // one row for each size the weld takes now, in the order the sketch names them
         let letters = state.size_letters();
         let figure_state = crate::weld_figures::from_panel(state);

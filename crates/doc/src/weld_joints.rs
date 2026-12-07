@@ -254,6 +254,7 @@ fn fractions(run: [[f64; 3]; 2], piece: [[f64; 3]; 2], tol: f64) -> Option<[f64;
 /// # Errors
 /// The kernel's failure reading a face or an edge.
 pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
+    let _span = solidcraft_profile::span("weld", "find_joints");
     let mut found = Vec::new();
     if !(reach.is_finite() && reach >= 0.0) || parts.iter().any(|p| p.is_mesh()) {
         return Ok(found);

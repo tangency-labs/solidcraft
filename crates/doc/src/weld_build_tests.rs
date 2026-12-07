@@ -405,3 +405,295 @@ fn a_plug_weld_from_its_hole_s_wall_alone_builds_from_its_record() {
     };
     same_moved(&build(false), &build(true), "plug from its wall");
 }
+
+/// Where a weld's time goes when it is previewed or placed (weld playground, T249): one weld of
+/// each type on a small fixed model, built twice through [`build_weld`] (what the preview and
+/// `weld.create` call), then the groove read (butt welds) and the display mesh. Printed per
+/// weld: the wall times, the spans of the app's profiler and the scopes of the kernel's own.
+/// Run with `--features weld-timing -- --ignored --nocapture weld_timing_probe`.
+#[cfg(feature = "weld-timing")]
+#[test]
+#[ignore = "a timing probe: run by hand"]
+fn weld_timing_probe() {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+    type Case = (&'static str, WeldSettings, Vec<(&'static str, Body)>);
+    let ms = |ns: u64| ns as f64 / 1e6;
+    let ray = |b: &Body, from: [f64; 3], to: [f64; 3]| {
+        let hit = b.face_hits_by_ray(from, to).unwrap()[0];
+        (hit.face, hit.point)
+    };
+    let ring = |r0: f64, r1: f64, z0: f64, z1: f64, axis: [f64; 3]| {
+        // a tube about `axis` through the origin: its section in the plane of x and the axis
+        // (wound as the other tests of this file wind theirs about each axis)
+        let c = if axis == UP {
+            [[r0, 0.0, z0], [r1, 0.0, z0], [r1, 0.0, z1], [r0, 0.0, z1]]
+        } else {
+            [[z0, r0, 0.0], [z1, r0, 0.0], [z1, r1, 0.0], [z0, r1, 0.0]]
+        };
+        let l = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+        let outline = [l(c[0], c[1]), l(c[1], c[2]), l(c[2], c[3]), l(c[3], c[0])];
+        profiles::revolve_curves(&outline, [0.0; 3], axis, TAU, true, None).unwrap()
+    };
+    let x = [1.0, 0.0, 0.0];
+    let y = [0.0, 1.0, 0.0];
+    let mut cases: Vec<Case> = Vec::new();
+    // a model made here for the probe alone: one that cannot be made is left out, not the end of the run
+    let risky = |name: &'static str, make: &dyn Fn() -> (WeldSettings, Vec<(&'static str, Body)>)| -> Option<Case> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)) {
+            Ok((s, parts)) => Some((name, s, parts)),
+            Err(_) => {
+                println!("WT CASE {name}");
+                println!("WT   the model for this weld could not be made");
+                None
+            }
+        }
+    };
+    // fillets
+    for (name, half) in [("fillet T, two parts, 40 mm, z5, both sides picked", 20.0), ("fillet T, two parts, 400 mm, z5, both sides picked", 200.0)] {
+        let (web, base) = (block([-4.0, -half, 8.0], [4.0, half, 40.0]), block([-30.0, -half, 0.0], [30.0, half, 8.0]));
+        let (w1, w2, b1, b2) = ([-4.0, 0.0, 20.0], [4.0, 0.0, 20.0], [-15.0, 0.0, 8.0], [15.0, 0.0, 8.0]);
+        let top = face_at(&base, UP, b1);
+        let line = vec![face("web", face_at(&web, x, w1), w1), face("base", top, b1), face("web", face_at(&web, x, w2), w2), face("base", top, b2)];
+        let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("convex".into(), true));
+        cases.push((name, s, vec![("web", web), ("base", base)]));
+    }
+    {
+        let (web, base) = (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]));
+        let (w, b) = ([4.0, 0.0, 20.0], [15.0, 0.0, 8.0]);
+        let line = vec![face("web", face_at(&web, x, w), w), face("base", face_at(&base, UP, b), b)];
+        let s = saved("fillet", &[("a", 3.0), ("z", 4.0)], vec![("line", line)], |s| s.face = "flat".into());
+        cases.push(("fillet T, two parts, 40 mm, a3 flat, one side", s, vec![("web", web), ("base", base)]));
+    }
+    {
+        let (web, base) = (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]));
+        let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("web".into()), index: Some(0) };
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
+        cases.push(("fillet T, two parts, one click on the web's foot edge, a3", s, vec![("web", web), ("base", base)]));
+    }
+    cases.extend(risky("fillet in one part's inside corner, 40 mm, a3", &|| {
+        let one = solidcraft_kernel::union_all(&[&block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), &block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])]).unwrap();
+        let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("part".into()), index: Some(0) };
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
+        (s, vec![("part", one)])
+    }));
+    cases.extend(risky("fillet round a tube (d40) standing on a plate, a3", &|| {
+        let (tube, plate) = (ring(16.0, 20.0, 0.0, 40.0, UP), block([-40.0, -40.0, -8.0], [40.0, 40.0, 0.0]));
+        let (wall, at_wall) = ray(&tube, [100.0, 0.0, 20.0], [-1.0, 0.0, 0.0]);
+        let p = [26.0, 0.0, 0.0];
+        let line = vec![face("tube", wall, at_wall), face("plate", face_at(&plate, UP, p), p)];
+        let s = saved("fillet", &[("a", 3.0), ("z", 4.0)], vec![("line", line)], |s| s.face = "flat".into());
+        (s, vec![("tube", tube), ("plate", plate)])
+    }));
+    cases.extend(risky("fillet round a bar (d20) standing on a plate, a3", &|| {
+        let (bar, plate) =
+            (solidcraft_kernel::cylinder([0.0, 0.0, 0.0].into(), UP.into(), 10.0, 40.0).unwrap(), block([-40.0, -40.0, -8.0], [40.0, 40.0, 0.0]));
+        let (wall, at_wall) = ray(&bar, [100.0, 0.0, 20.0], [-1.0, 0.0, 0.0]);
+        let p = [16.0, 0.0, 0.0];
+        let line = vec![face("bar", wall, at_wall), face("plate", face_at(&plate, UP, p), p)];
+        let s = saved("fillet", &[("a", 3.0), ("z", 4.0)], vec![("line", line)], |s| s.face = "flat".into());
+        (s, vec![("bar", bar), ("plate", plate)])
+    }));
+    cases.extend(risky("fillet round a sleeve's end on a tube (d48), a2", &|| {
+        // a sleeve over a tube: the fillet round the sleeve's end, on the tube's curved face
+        let (tube, sleeve) = (ring(20.0, 24.0, -40.0, 40.0, x), ring(24.0, 28.0, -15.0, 15.0, x));
+        let end = [15.0, 26.0, 0.0];
+        let (wall, at_wall) = ray(&tube, [20.0, 100.0, 0.0], [0.0, -1.0, 0.0]);
+        let line = vec![face("sleeve", face_at(&sleeve, x, end), end), face("tube", wall, at_wall)];
+        let s = saved("fillet", &[("a", 2.0), ("z", 3.0)], vec![("line", line)], |s| s.face = "flat".into());
+        (s, vec![("tube", tube), ("sleeve", sleeve)])
+    }));
+    // butt welds
+    {
+        let (left, right) = (block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0]));
+        let (lw, rw, lo, ro) = ([-0.5, -4.0, 60.0], [0.5, -4.0, 60.0], [-20.0, 0.0, 60.0], [20.0, 0.0, 60.0]);
+        let groove = vec![face("left", face_at(&left, x, lw), lw), face("right", face_at(&right, x, rw), rw)];
+        let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| s.face = "flat".into());
+        cases.push(("butt, square, 1 mm gap, 8 mm plates, 120 mm", s, vec![("left", left), ("right", right)]));
+    }
+    {
+        let (left, right) = (block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0]));
+        let (lo, ro) = ([-20.0, 0.0, 60.0], [20.0, 0.0, 60.0]);
+        let groove = vec![face("right", face_at(&right, y, ro), ro), face("left", face_at(&left, y, lo), lo)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| s.face = "flat".into());
+        cases.push(("butt, square, from the plates' top faces alone", s, vec![("left", left), ("right", right)]));
+    }
+    for (name, passes) in [("butt, V groove, 8 mm plates, 120 mm", false), ("butt, V groove, three passes shown", true)] {
+        let (left, right) = vee_plates(false);
+        let (lf, lp) = ray(&left, [0.0, -4.0, 60.0], [-1.0, 0.0, 0.0]);
+        let (rf, rp) = ray(&right, [0.0, -4.0, 60.0], [1.0, 0.0, 0.0]);
+        let (lo, ro) = ([-30.0, 0.0, 60.0], [30.0, 0.0, 60.0]);
+        let groove = vec![face("left", lf, lp), face("right", rf, rp)];
+        let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| {
+            s.face = "flat".into();
+            if passes {
+                (s.passes_shown, s.passes) = (true, vec![1, 2]);
+            }
+        });
+        cases.push((name, s, vec![("left", left), ("right", right)]));
+    }
+    {
+        let (left, right) = (ring(40.0, 48.0, -30.0, -1.0, x), ring(40.0, 48.0, 1.0, 30.0, x));
+        let (lw, rw) = ([-1.0, 44.0, 0.0], [1.0, 44.0, 0.0]);
+        let (lo, lp) = ray(&left, [-15.0, 0.0, 100.0], [0.0, 0.0, -1.0]);
+        let (ro, rp) = ray(&right, [15.0, 0.0, 100.0], [0.0, 0.0, -1.0]);
+        let groove = vec![face("left", face_at(&left, x, lw), lw), face("right", face_at(&right, x, rw), rw)];
+        let area = vec![face("left", lo, lp), face("right", ro, rp)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| s.face = "flat".into());
+        cases.push(("butt round two tubes (d96, 8 mm wall), 2 mm gap", s, vec![("left", left), ("right", right)]));
+    }
+    // spots and seams on two lapped sheets
+    let on_sheets = |weld_type: &str, process: Option<&str>, size: &[(&str, f64)], kind: &str, points: &[[f64; 3]]| {
+        let [lower, upper] = sheets(false);
+        let top = face_at(&upper, UP, points[0]);
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        let under = [0.0, 0.0, 0.0];
+        let area = vec![face("lower", face_at(&lower, UP, under), under)];
+        let s = saved(weld_type, size, vec![(kind, picks), ("area", area)], |s| s.process = process.map(Into::into));
+        (s, vec![("lower", lower), ("upper", upper)])
+    };
+    let seam_at = [[-10.0, 0.0, 2.5], [0.0, 0.0, 2.5], [5.0, 5.0, 2.5]];
+    for (name, weld_type, process, size, kind, points) in [
+        ("spot, resistance, d5, two spots", "spot", None, ("d", 5.0), "point", &[[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]][..]),
+        ("spot, projection (23), d4, two", "spot", Some("23"), ("d", 4.0), "point", &[[-10.0, 0.0, 2.5], [10.0, 0.0, 2.5]][..]),
+        ("spot, laser (521), d3, one", "spot", Some("521"), ("d", 3.0), "point", &[[2.0, 3.0, 2.5]][..]),
+        ("seam, resistance, w5, three corners", "seam", None, ("w", 5.0), "line", &seam_at[..]),
+        ("seam, laser (52), w3, three corners", "seam", Some("52"), ("w", 3.0), "line", &seam_at[..]),
+    ] {
+        let (s, parts) = on_sheets(weld_type, process, &[size], kind, points);
+        cases.push((name, s, parts));
+    }
+    {
+        let (skin, web) = (sheet(0.0, 1.0), block([-0.6, -15.0, -10.0], [0.6, 15.0, 0.0]));
+        let (start, end, bottom) = ([0.0, -10.0, 1.0], [0.0, 10.0, 1.0], [0.0, 0.0, -10.0]);
+        let top = face_at(&skin, UP, start);
+        let area = vec![face("web", face_at(&web, UP, bottom), bottom)];
+        let s = saved("seam", &[("w", 2.4)], vec![("line", vec![face("skin", top, start), face("skin", top, end)]), ("area", area)], |s| {
+            s.process = Some("52".into());
+        });
+        cases.push(("stake weld, skin on a web, w2.4", s, vec![("skin", skin), ("web", web)]));
+    }
+    // plug, tack, edge, surfacing, stud
+    {
+        let hole = ring(0.0, 6.0, -1.0, 9.0, UP);
+        let top = solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]), &hole, BoolOp::Cut).unwrap().unwrap();
+        let below = block([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]);
+        let (wall, at_wall) = ray(&top, [0.0, 0.0, 4.0], x);
+        let s = saved("plug", &[("h", 1.0)], vec![("hole", vec![face("top", wall, at_wall)])], |s| s.face = "convex".into());
+        cases.push(("plug, round hole d12 in an 8 mm plate", s, vec![("top", top), ("below", below)]));
+    }
+    {
+        let (plate, stem) = (block([-50.0, -30.0, -8.0], [50.0, 30.0, 0.0]), block([-50.0, -4.0, 0.0], [50.0, 4.0, 40.0]));
+        let (p, q) = ([0.0, -20.0, 0.0], [0.0, -4.0, 20.0]);
+        let line = vec![face("plate", face_at(&plate, UP, p), p), face("stem", face_at(&stem, y, q), q)];
+        let s = saved("tack", &[("l", 10.0), ("n", 3.0)], vec![("line", line)], |s| s.tack_mode = "count".into());
+        cases.push(("tack, three of 10 mm along 100 mm", s, vec![("plate", plate), ("stem", stem)]));
+    }
+    {
+        let (a, b) = (block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0]));
+        let (p, q) = ([1.5, 15.0, 0.0], [4.5, 15.0, 0.0]);
+        let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+        let s = saved("edge", &[("w", 6.0)], vec![("area", area)], |_| ());
+        cases.push(("edge weld, two 3 mm sheets, 30 mm", s, vec![("a", a), ("b", b)]));
+    }
+    {
+        let plate = block([-20.0, -20.0, -8.0], [20.0, 20.0, 0.0]);
+        let p = [0.0, 0.0, 0.0];
+        let s = saved("surfacing", &[("t", 2.0)], vec![("area", vec![face("plate", face_at(&plate, UP, p), p)])], |_| ());
+        cases.push(("surfacing, 40 x 40, t2", s, vec![("plate", plate)]));
+    }
+    {
+        let (plate, stud) =
+            (block([-15.0, -15.0, -4.0], [15.0, 15.0, 0.0]), solidcraft_kernel::cylinder([0.0, 0.0, 0.0].into(), UP.into(), 5.0, 14.0).unwrap());
+        let (side, at_side) = ray(&stud, [20.0, 0.0, 7.0], [-1.0, 0.0, 0.0]);
+        let p = [10.0, 10.0, 0.0];
+        let picks = vec![("ring", vec![face("stud", side, at_side)]), ("point", vec![face("plate", face_at(&plate, UP, p), p)])];
+        let s = saved("stud", &[("d", 10.0)], picks, |_| ());
+        cases.push(("stud d10 on a plate", s, vec![("plate", plate), ("stud", stud)]));
+    }
+
+    // what the kernel's own profiler holds, by scope name: (calls, total ns, self ns)
+    type Scopes = BTreeMap<String, (u64, u64, u64)>;
+    let pooled = |into: &mut Scopes| {
+        let mut bytes = Vec::new();
+        solidcraft_kernel::write_kernel_profiles(&mut bytes).unwrap();
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if v["type"] == "summary" {
+                let row = into.entry(v["name"].as_str().unwrap_or("?").to_owned()).or_default();
+                row.0 += v["count"].as_u64().unwrap_or(0);
+                row.1 += v["total_ns"].as_u64().unwrap_or(0);
+                row.2 += v["self_ns"].as_u64().unwrap_or(0);
+            }
+        }
+    };
+    let mut table = Vec::new();
+    for (name, s, parts) in &cases {
+        let parts: Vec<(&str, &Body)> = parts.iter().map(|(n, b)| (*n, b)).collect();
+        println!("WT CASE {name}");
+        let mut walls = [0.0; 2];
+        let mut bodies = Vec::new();
+        let mut outcomes: Vec<String> = Vec::new();
+        for run in 0..2 {
+            pooled(&mut Scopes::new());
+            solidcraft_profile::reset();
+            solidcraft_profile::set_enabled(true);
+            let ((built, wall), calls) = solidcraft_kernel::profiled(|| {
+                let start = Instant::now();
+                let built = build_weld(s, &parts);
+                (built, start.elapsed())
+            });
+            solidcraft_profile::set_enabled(false);
+            let report = solidcraft_profile::report();
+            let mut scopes = Scopes::new();
+            pooled(&mut scopes);
+            for call in &calls {
+                for e in &call.profile.summary {
+                    let row = scopes.entry(e.name.to_owned()).or_default();
+                    row.0 += e.count;
+                    row.1 += e.total_ns.unwrap_or(0);
+                    row.2 += e.self_ns.unwrap_or(0);
+                }
+            }
+            walls[run] = wall.as_secs_f64() * 1e3;
+            let outcome = match &built {
+                Ok(b) => format!("{} bodies", b.bodies.len()),
+                Err(e) => format!("REFUSED: {e}"),
+            };
+            println!("WT   build #{} {:10.1} ms   {outcome}", run + 1, walls[run]);
+            outcomes.push(outcome);
+            for r in report.sorted().iter().take(14) {
+                println!(
+                    "WT     span   {:10.1} ms self {:10.1} ms total {:7} x  {}/{}",
+                    r.self_time.as_secs_f64() * 1e3,
+                    r.total.as_secs_f64() * 1e3,
+                    r.count,
+                    r.category,
+                    r.name
+                );
+            }
+            let mut rows: Vec<_> = scopes.into_iter().collect();
+            rows.sort_by(|a, b| b.1.2.cmp(&a.1.2));
+            for (scope, (count, total, own)) in rows.iter().take(16) {
+                println!("WT     kernel {:10.1} ms self {:10.1} ms total {count:7} x  {scope}", ms(*own), ms(*total));
+            }
+            if let Ok(b) = built {
+                bodies = b.bodies;
+            }
+        }
+        let start = Instant::now();
+        let shape = (s.weld_type == "butt").then(|| super::groove_shape_of(s, &parts));
+        let shape_ms = start.elapsed().as_secs_f64() * 1e3;
+        let start = Instant::now();
+        let meshed = bodies.iter().filter(|b| b.mesh(&solidcraft_kernel::MeshTolerance::chord(0.02)).is_ok()).count();
+        let mesh_ms = start.elapsed().as_secs_f64() * 1e3;
+        println!("WT   groove read {shape_ms:8.1} ms {shape:?}   mesh {mesh_ms:8.1} ms ({meshed} bodies at 0.02 mm)");
+        table.push(format!("WT | {name} | {:.1} | {:.1} | {shape_ms:.1} | {mesh_ms:.1} | {} |", walls[0], walls[1], outcomes.join(" / ")));
+    }
+    println!("WT TABLE | weld | first build ms | second build ms | groove read ms | mesh ms | result |");
+    for row in table {
+        println!("{row}");
+    }
+}
