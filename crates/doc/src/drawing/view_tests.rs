@@ -2,8 +2,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, Orientation, PaperSize};
 use solidcraft_geom::drawing_view::NamedView;
@@ -839,7 +839,7 @@ fn complete_rim_uses_angular_union_not_sum() {
 fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::{PI, TAU};
 
     let edge = |name: &str, radius, depth, faces: &[u32], path: &[u64], spans: Vec<(f64, f64)>| CircularEdge {
@@ -886,7 +886,7 @@ fn auto_mark_grouping_requires_complete_rims_and_topological_association() {
 fn a_split_keyway_bore_with_one_piece_left_out_still_gets_a_mark() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::PI;
 
     let edge = |name: &str, spans: Vec<(f64, f64)>, bore: Option<usize>| CircularEdge {
@@ -1783,7 +1783,7 @@ fn hidden_bodies_follow_their_chain_and_keep_their_limits() {
 fn a_keyway_hole_with_partial_rims_is_one_mark_only_when_a_bore_owns_them() {
     use crate::drawing::auto_marks::{CircularEdge, group_candidates};
     use crate::drawing::dimension::ModelEdge;
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
     use std::f64::consts::TAU;
 
     // A hole of radius 3 at (10, 20) with a keyway 0.6 rad wide: each rim (the top at depth 0,
@@ -1811,7 +1811,7 @@ fn a_keyway_hole_with_partial_rims_is_one_mark_only_when_a_bore_owns_them() {
 #[test]
 fn bolt_circles_need_three_or_more_holes_evenly_round_one_circle() {
     use crate::drawing::auto_marks::{BoltCircles, MarkCandidate, ON_NO_CIRCLE, UNEVEN, bolt_circles};
-    use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+    use cad_values::{Plane, Vec2, Vec3};
 
     let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
     let mark = |x: f64, y: f64, radius: f64| MarkCandidate { center: Vec2::new(x, y), radius, sources: Vec::new(), exact: true };
@@ -1859,7 +1859,7 @@ fn bolt_circles_need_three_or_more_holes_evenly_round_one_circle() {
 fn bolt_circles_group_holes_by_body_and_by_circle_not_by_rim_size() {
     use crate::drawing::auto_marks::{MarkCandidate, ON_NO_CIRCLE, UNEVEN, bolt_circles};
     use crate::drawing::dimension::ModelEdge;
-    use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
+    use cad_values::{Plane, Vec2, Vec3};
 
     let top = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
     let edge = |body: &str, name: String| ModelEdge { body: body.into(), origin_feature: 1, name, path: Vec::new() };
