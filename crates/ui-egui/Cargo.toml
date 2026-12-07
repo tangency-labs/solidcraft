@@ -13,7 +13,12 @@ autotests = false
 workspace = true
 
 [features]
-default = ["usage-stats"]
+default = ["usage-stats", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
+bench-allocs = ["bench-support"]
+bench-support = []
 # Anonymous usage statistics (docs/privacy.md, src/usage_stats.rs). Without it none of the
 # counting, the notice, the network code or the endpoint is compiled in.
 usage-stats = ["dep:getrandom", "solidcraft-engine/usage-stats"]
@@ -37,6 +42,7 @@ solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-views = { workspace = true }
 solidcore-record = { workspace = true }
+cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-engine = { workspace = true }
 solidcraft-control = { workspace = true }
@@ -44,6 +50,8 @@ solidcraft-control-egui = { workspace = true }
 # The UI kit and its components (ribbon, app bar, history bar, navigation bar, view compass,
 # preferences window, start page, window chrome, theme files), drawn from SolidCraft's data.
 solidcraft-ui-kit = { workspace = true }
+# Toolkit-free UI descriptions, intents and the module runtime (docs/design/ui-architecture.md).
+solidcraft-ui-intent = { workspace = true }
 # App-neutral panel placement core.
 solidcraft-panel-layout = { workspace = true }
 # SolidCraft's look, installed into the kit: its icon set, glyphs, interface faces and built-in themes.
@@ -97,13 +105,14 @@ winreg = "0.56"
 
 [dev-dependencies]
 craft-plugin-wasm = { workspace = true }
+dhat = "0.3.3"
 solidcraft-io = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }
 # test-support: the harness stops the clock its plugin calls' time limits read (see scenario::Harness::new).
-solidcraft-engine = { workspace = true, features = ["bundled-render-library", "profile", "test-support"] }
+solidcraft-engine = { workspace = true, features = ["bundled-render-library", "cadir", "mesh-convert", "profile", "test-support"] }
 # Parse the source guard structurally, including code after inline test modules.
 syn = { workspace = true, features = ["visit"] }
 # The catalog guard reads every UI source file as Rust tokens; already in the tree through
@@ -153,3 +162,8 @@ path = "tests/broken_view_preview.rs"
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+
+[[bench]]
+name = "ui_modules"
+harness = false
+required-features = ["bench-support"]

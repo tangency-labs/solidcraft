@@ -407,6 +407,47 @@ fn with_vertex_gap(mut rec: Record, corner: [f64; 3], by: [f64; 3]) -> Record {
     rec
 }
 
+/// A 10 mm cube whose top face's UV trim of the edge from (0, 0, 10) to (10, 0, 10) ends
+/// `short` mm before the edge's end (u = 10 - `short` on the top's plane, whose parameters are
+/// millimetres along x and y): the edge's line, its vertices and every other trim are exact, so
+/// at the corner (10, 0, 10) the loop's trims leave a gap of exactly `short` in 3D, and nothing
+/// else in the body is off. This is what a kernel-fitted trim looks like where its fit stops
+/// short of the edge's end inside the edge's tolerance.
+fn cube_with_a_short_trim(short: f64, tols: Tols) -> Record {
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [
+        &[0, 3, 2, 1], // bottom
+        &[4, 5, 6, 7], // top
+        &[0, 1, 5, 4], // front
+        &[2, 3, 7, 6], // back
+        &[1, 2, 6, 5], // right
+        &[0, 4, 7, 3], // left
+    ];
+    let mut rec = polyhedron(&corners, &cycles, tols);
+    let Loop::Edges { edges } = &mut rec.faces[1].loops[0] else {
+        panic!("an edge loop");
+    };
+    assert!(
+        edges[0].forward,
+        "the top's first use runs from (0, 0, 10) to (10, 0, 10)"
+    );
+    let Curve2::Spline { points, .. } = &mut edges[0].pcurve else {
+        panic!("a straight spline pcurve");
+    };
+    assert_eq!(points[1], [10.0, 0.0]);
+    points[1][0] -= short;
+    rec
+}
+
 const TOLS: Tols = Tols {
     body: 1e-5,
     edge: 1e-3,
@@ -735,6 +776,72 @@ fn a_block_notched_twice_the_tolerance_deep_is_valid() {
             );
         }
     }
+}
+
+/// A UV trim that ends short of its edge's end inside the tolerance the file gave the edge keeps
+/// a tolerance that covers it through the read's heal. The loop test (`SmTrimmingTools` test 0)
+/// measures a corner on the face's images of the two trims that meet there, and holds the gap to
+/// the two edges' zone tolerances summed (validity-and-tolerances.md §9, invariant 6). On the cube
+/// of [`cube_with_a_short_trim`] that gap is 4e-4: the read's edges (1e-3 in the record, zones of
+/// 5e-4) hold it, so the body read as built is valid. The heal re-measures every edge from its
+/// gaps (`Fix_TolSizes`, §7.2); it measured a loop's gap on the edges' 3D curves alone, which meet
+/// exactly here, and shrank both edges to the body's zone of 1e-5, so the check refused the healed
+/// body at that corner (4e-4 against 2e-5). The loop gap is now measured as the check measures
+/// it, and each of the two edges takes §5.2's `1.1 · g_ee / 2`, whose sum covers the gap with the
+/// gap gain's margin; every other edge still shrinks.
+#[test]
+fn a_trim_ending_short_of_its_edge_inside_its_tolerance_keeps_a_cover_through_the_heal() {
+    let short = 4e-4;
+    let rec = cube_with_a_short_trim(short, TOLS);
+    let (as_built, _) = Body::from_record(&rec, true).unwrap();
+    let report = as_built.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (healed, _) = Body::from_record(&rec, false).unwrap();
+    let report = healed.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (after, _) = healed.to_record().unwrap();
+    let corner = [10.0, 0.0, 10.0];
+    // §5.2's 1.1 · g_ee / 2 as each edge's zone tolerance, which a record states twice
+    // (`solidcore_record::brep`: the record's tolerance is the zone's double)
+    // the gap as stored: the trim ends at the double nearest 10 - `short`, and 10 less that is
+    // exact (Sterbenz)
+    let gap = 10.0 - (10.0 - short);
+    let cover = 2.0 * (1.1 * gap / 2.0);
+    let ends = |e: &Edge| e.vertices.map(|v| after.vertices[v as usize].point);
+    // what the heal gives an edge with no gap: the bottom's edge along y at x = 0
+    let gapless = after
+        .edges
+        .iter()
+        .find(|e| {
+            ends(e) == [[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]]
+                || ends(e) == [[0.0, 10.0, 0.0], [0.0, 0.0, 0.0]]
+        })
+        .unwrap()
+        .tolerance;
+    assert!(gapless < TOLS.edge && gapless < cover, "{gapless}");
+    let mut covering = 0;
+    for e in &after.edges {
+        let ends = ends(e);
+        let at_corner = ends.contains(&corner);
+        let on_top = ends.iter().all(|p| p[2] == 10.0);
+        if at_corner && on_top {
+            // the two edges whose trims meet at the corner on the top, to the part-scale rounding
+            // floor (no gate below about 1e-10 at tens of millimetres:
+            // definitions-and-certificates.md §5); without the trims' gap the heal leaves them at
+            // the gapless edges' tolerance, 4.2e-4 under the cover
+            assert!(
+                (e.tolerance - cover).abs() <= 1e-10,
+                "{ends:?}: {} against {cover}",
+                e.tolerance
+            );
+            covering += 1;
+        } else if !at_corner {
+            // every other edge shrinks as a gapless one: the same floor of the same formula, so
+            // the same value, not a measured one
+            assert_eq!(e.tolerance, gapless, "{ends:?}");
+        }
+    }
+    assert_eq!(covering, 2);
 }
 
 /// #17689: a U held to 1e-7 (a STEP file's uncertainty) whose base is 1.17e-6 thick, far past
@@ -2651,4 +2758,188 @@ fn repair_bad_gaps_rejects_invalid_face_order() {
         solidcore_ops::heal::repair_bad_gaps(&body, &order, 0.2),
         Err(solidcore_ops::Error::Argument)
     ));
+}
+
+#[test]
+fn heal_tolerance_defects_keeps_good_squeezes_when_another_edge_is_refused() {
+    // 1. Early geometric proof refusal on left riser keeps right riser squeeze.
+    let mut rec = hair_step_box(3e-4, TOLS);
+    for v in &mut rec.vertices {
+        if v.point[0].abs() < 1e-9 && (v.point[1] - 5.0).abs() < 1e-9 {
+            v.tolerance = 1e-5;
+        }
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let v0 = body.volume(1e-12).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("one valid short edge should still be kept");
+    assert!(report.kept, "{report:?}");
+    assert_eq!(report.squeezed_edges, 1, "{report:?}");
+    assert_eq!(report.re_ended_edges, 4, "{report:?}");
+    assert!(!report.refused.is_empty(), "{report:?}");
+    let before = report.before.as_ref().unwrap();
+    let after = report.after.as_ref().unwrap();
+    assert!(after.failures < before.failures, "{report:?}");
+
+    let (before_rec, _) = body.to_record().unwrap();
+    let (after_rec, _) = healed.body.to_record().unwrap();
+    assert!(
+        report.largest_bound > 0.0 && report.largest_bound <= TOLS.edge,
+        "{report:?}"
+    );
+    no_tolerance_grew(&before_rec, &after_rec, report.largest_bound);
+
+    let v1 = healed.body.volume(1e-12).unwrap();
+    assert!((v1 - v0).abs() <= 1.0, "volume drifted: {v0} -> {v1}");
+
+    // 2. Late rollback inside `try_certified_edit`: left riser passes `certified_neighbours`
+    // geometric proofs (same TOLS on all left-riser vertices/neighbours) but fails local check
+    // because the re-ended top edge crosses a valid blind pocket opening on the `x = 0` face.
+    // Right riser squeeze is still kept and the rejected left neighbourhood remains unchanged.
+    let step = 8e-4;
+    let h = 10.0 + step;
+    let tols_late = Tols {
+        body: 1e-5,
+        edge: 2e-3,
+        vertex: 2e-3,
+    };
+    let corners = [
+        [0.0, 0.0, 0.0],   // 0
+        [10.0, 0.0, 0.0],  // 1
+        [10.0, 10.0, 0.0], // 2
+        [0.0, 10.0, 0.0],  // 3
+        [0.0, 0.0, 10.0],  // 4
+        [10.0, 0.0, 10.0], // 5
+        [10.0, 5.0, 10.0], // 6
+        [0.0, 5.0, 10.0],  // 7
+        [0.0, 5.0, h],     // 8
+        [10.0, 5.0, h],    // 9
+        [10.0, 10.0, h],   // 10
+        [0.0, 10.0, h],    // 11
+        // Pocket corners on x = 0 (12..=15) and back wall x = 5 (16..=19):
+        [0.0, 5.5, 10.00045], // 12
+        [0.0, 5.5, 10.00060], // 13
+        [0.0, 7.5, 10.00060], // 14
+        [0.0, 7.5, 10.00045], // 15
+        [5.0, 5.5, 10.00045], // 16
+        [5.0, 5.5, 10.00060], // 17
+        [5.0, 7.5, 10.00060], // 18
+        [5.0, 7.5, 10.00045], // 19
+    ];
+    let cycles13: [&[usize]; 13] = [
+        &[0, 3, 2, 1],        // 0: bottom
+        &[4, 5, 6, 7],        // 1: front top
+        &[7, 6, 9, 8],        // 2: riser
+        &[8, 9, 10, 11],      // 3: back top
+        &[0, 1, 5, 4],        // 4: front
+        &[2, 3, 11, 10],      // 5: back
+        &[1, 2, 10, 9, 6, 5], // 6: right
+        &[16, 17, 18, 19],    // 7: pocket back wall
+        &[12, 13, 17, 16],    // 8: pocket front wall
+        &[13, 14, 18, 17],    // 9: pocket ceiling
+        &[14, 15, 19, 18],    // 10: pocket back side
+        &[15, 12, 16, 19],    // 11: pocket floor (+z)
+        &[0, 4, 7, 8, 11, 3], // 12: left (last so inner pocket edges are already canonical)
+    ];
+    let mut rec_late = polyhedron(&corners, &cycles13, tols_late);
+    // Wire the pocket opening CW cycle (15 -> 14 -> 13 -> 12) as inner loop 1 on left face 12.
+    let left_fi = 12usize;
+    let surface_left = rec_late.faces[left_fi].surface.clone();
+    let Surface::Plane {
+        origin,
+        u_axis,
+        v_axis,
+    } = surface_left
+    else {
+        unreachable!()
+    };
+    let uv_left = |p: [f64; 3]| {
+        let d = sub(p, origin);
+        [dot(d, u_axis), dot(d, v_axis)]
+    };
+    let pocket_open = [15usize, 14, 13, 12];
+    let mut inner_edges = Vec::new();
+    for k in 0..4 {
+        let (a, b) = (corners[pocket_open[k]], corners[pocket_open[(k + 1) % 4]]);
+        let (ei, edge) = rec_late
+            .edges
+            .iter()
+            .enumerate()
+            .find(|(_, e)| {
+                matches!(e.curve, Curve::Line { start, end }
+                    if (start == a && end == b) || (start == b && end == a))
+            })
+            .expect("pocket opening edge");
+        let Curve::Line { start, end } = edge.curve else {
+            unreachable!()
+        };
+        let forward = start == a && end == b;
+        inner_edges.push(OrientedEdge {
+            edge: ei as u32,
+            forward,
+            pcurve: Curve2::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![uv_left(start), uv_left(end)],
+            },
+        });
+    }
+    rec_late.faces[left_fi]
+        .loops
+        .push(Loop::Edges { edges: inner_edges });
+    // Register pocket opening loop 1 edgeuses on each edge and tighten pocket edge tols.
+    for k in 0..4 {
+        let oe = match &rec_late.faces[left_fi].loops[1] {
+            Loop::Edges { edges } => &edges[k],
+            Loop::Vertex { .. } => unreachable!(),
+        };
+        rec_late.edges[oe.edge as usize].uses.push(EdgeUseRef {
+            face: left_fi as u32,
+            r#loop: 1,
+            position: k as u32,
+            upper: !oe.forward,
+        });
+    }
+    for v in &mut rec_late.vertices {
+        if (v.point[1] - 5.5).abs() < 1e-9 || (v.point[1] - 7.5).abs() < 1e-9 {
+            v.tolerance = 1e-5;
+        }
+    }
+    for e in &mut rec_late.edges {
+        let Curve::Line { start, end } = e.curve else {
+            continue;
+        };
+        if (start[1] - 5.5).abs() < 1e-9
+            || (start[1] - 7.5).abs() < 1e-9
+            || (end[1] - 5.5).abs() < 1e-9
+            || (end[1] - 7.5).abs() < 1e-9
+        {
+            e.tolerance = 1e-5;
+        }
+    }
+    let (body_late, order_late) = Body::from_record(&rec_late, true).unwrap();
+    let (healed_late, report_late) =
+        solidcore_ops::heal::heal_tolerance_defects(&body_late, &order_late).unwrap();
+    let healed_late = healed_late.expect("right riser squeeze should still be kept");
+    assert!(report_late.kept, "{report_late:?}");
+    assert_eq!(report_late.squeezed_edges, 1, "{report_late:?}");
+    assert!(
+        report_late
+            .refused
+            .iter()
+            .any(|r| r.contains("the edit would fail an additional check")
+                || r.contains("remaking a trim after the edit")),
+        "expected late CheckRegressed/TrimFailed refusal in report, got: {:?}",
+        report_late.refused
+    );
+    let (after_late_rec, _) = healed_late.body.to_record().unwrap();
+    // Both original left-riser endpoints must still exist untouched after rollback.
+    assert!(after_late_rec
+        .vertices
+        .iter()
+        .any(|v| v.point == [0.0, 5.0, 10.0]));
+    assert!(after_late_rec
+        .vertices
+        .iter()
+        .any(|v| v.point == [0.0, 5.0, h]));
+    no_tolerance_grew(&rec_late, &after_late_rec, report_late.largest_bound);
 }

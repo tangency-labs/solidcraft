@@ -447,6 +447,12 @@ pub struct Tree<O> {
     /// The surface of an owning surface cache (`SmSurfaceCache::GetSurface`), as the
     /// caller's handle.
     owner_surface: Option<O>,
+    /// (not upstream, #26758) Whether every surface box of this tree holds the surface a
+    /// local solve evaluates: set by a B-rep cache's build when no face of the B-rep keeps
+    /// a procedural definition or a fitted net, whose evaluation may leave the box of its
+    /// net. False by default, so a tree nobody vouched for keeps every surface for the
+    /// segment cull.
+    surface_boxes_exact: bool,
 }
 
 /// C `int` expression `1 << count` widened to `ULONG` (sign-extended, as on
@@ -592,6 +598,7 @@ impl<O> Tree<O> {
             curve_data: self.curve_data.clone(),
             owner_curve,
             owner_surface: None,
+            surface_boxes_exact: self.surface_boxes_exact,
         })
     }
 
@@ -659,6 +666,7 @@ impl<O: Copy + PartialEq> Tree<O> {
             curve_data: None,
             owner_curve: None,
             owner_surface: None,
+            surface_boxes_exact: false,
         }
     }
 
@@ -770,6 +778,20 @@ impl<O: Copy + PartialEq> Tree<O> {
         self.owner = owner;
     }
 
+    /// (not upstream, #26758) Whether every surface box of this tree holds the surface a
+    /// local solve evaluates ([`Tree::set_surface_boxes_exact`]); false unless set.
+    #[must_use]
+    pub const fn surface_boxes_exact(&self) -> bool {
+        self.surface_boxes_exact
+    }
+
+    /// (not upstream, #26758) Records that every surface box of this tree holds the
+    /// surface a local solve evaluates: no surface keeps a procedural definition or a
+    /// fitted net.
+    pub fn set_surface_boxes_exact(&mut self, exact: bool) {
+        self.surface_boxes_exact = exact;
+    }
+
     /// The curve or surface the tree was built for, when the owner is a curve
     /// or surface cache (`SmTree::GetOwnerObject`).
     pub fn owner_object(&self) -> Result<Option<O>> {
@@ -864,6 +886,7 @@ impl<O: Copy + PartialEq> Tree<O> {
             curve_data: self.curve_data.clone(),
             owner_curve: self.owner_curve.map(&map).transpose()?,
             owner_surface: self.owner_surface.map(map).transpose()?,
+            surface_boxes_exact: self.surface_boxes_exact,
         })
     }
 
