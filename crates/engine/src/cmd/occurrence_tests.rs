@@ -2245,6 +2245,52 @@ fn a_component_is_mirrored_across_a_picked_face() {
     near(&source_box["max"][0], 70.0);
 }
 
+/// A picked face stays the mirror plane: found in the right place while another component is
+/// active, and followed when its part moves.
+#[test]
+fn a_mirror_across_a_face_finds_it_with_a_component_active_and_follows_it() {
+    let (mut s, plate, _) = mirror_parts();
+    run(&mut s, "component.activate", json!({"component": "Plate"}));
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": {"face": [70, 20, 2.5]}}));
+    let copy = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let (bbox, _) = placed(&mut s, copy);
+    near(&bbox["min"][0], 70.0);
+    near(&bbox["max"][0], 110.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [10, 0, 0]}));
+    let (bbox, _) = placed(&mut s, copy);
+    near(&bbox["min"][0], 80.0);
+    near(&bbox["max"][0], 120.0);
+}
+
+#[test]
+fn a_mirrored_placement_stays_the_mirror_image_when_the_part_changes_size() {
+    let mut s = Session::default();
+    created(&mut s, "Bar");
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "reach", "width": 10, "height": 5, "corner": [10, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "component.mirror", json!({"components": ["Bar"], "plane": "YZ"}));
+    let copy = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    run(&mut s, "parameters.change", json!({"name": "reach", "expression": "50 mm"}));
+    let (bbox, _) = placed(&mut s, copy);
+    near(&bbox["min"][0], -60.0);
+    near(&bbox["max"][0], -10.0);
+}
+
+#[test]
+fn a_part_inside_a_subassembly_placed_twice_is_not_mirrored_by_guesswork() {
+    let mut s = Session::default();
+    let (sub, _) = created(&mut s, "Sub");
+    created(&mut s, "Leaf");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": sub, "translate": [100, 0, 0]}));
+    let doc = s.doc.clone();
+    let refused = s.execute("component.mirror", &json!({"components": ["Leaf"], "plane": "YZ"})).unwrap_err().to_string();
+    assert!(refused.contains("placed more than once"), "{refused}");
+    assert_eq!(s.doc, doc);
+}
+
 #[test]
 fn mirrored_occurrences_survive_saving_and_hostile_mirrors_are_ignored() {
     let (mut s, plate, _) = mirror_parts();

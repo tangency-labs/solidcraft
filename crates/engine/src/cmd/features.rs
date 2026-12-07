@@ -5607,7 +5607,7 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
 /// view shows elsewhere than the design places it: moved and not captured yet, or in an exploded
 /// view. A body copied where a placement shows it and a placement patterned again both go by the
 /// design's placement, so they are refused alike.
-fn shown_as_placed<'a>(s: &Session, picked: impl IntoIterator<Item = (String, &'a [u64])>, cmd: &str) -> Result<()> {
+pub(super) fn shown_as_placed<'a>(s: &Session, picked: impl IntoIterator<Item = (String, &'a [u64])>, cmd: &str) -> Result<()> {
     let uncaptured = s.uncaptured_moves();
     for (what, path) in picked {
         if path.iter().any(|id| uncaptured.contains_key(id)) {

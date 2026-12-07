@@ -1315,7 +1315,11 @@ fn places_components(command: &str, params: &Value) -> bool {
         _ => (command, params),
     };
     matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path" | "solid.mirror")
-        && ["components", "occurrences"].iter().any(|key| params.get(*key).and_then(Value::as_array).is_some_and(|list| !list.is_empty()))
+        && ["components", "occurrences"].iter().any(|key| match params.get(*key) {
+            Some(Value::Array(list)) => !list.is_empty(),
+            Some(Value::String(name)) => !name.is_empty(),
+            _ => false,
+        })
 }
 
 /// Evaluate the commands on the scratch session and build the preview scene.

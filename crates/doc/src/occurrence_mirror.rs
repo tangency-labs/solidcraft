@@ -57,7 +57,10 @@ pub fn is_reflection(m: &Mat) -> bool {
 /// The mirror plane of `m` in world coordinates.
 pub fn world_plane(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64) -> Result<Plane> {
     let (vals, _) = doc.param_values();
-    let pl = doc.resolve_plane_in(&vals, plane, 0, frame, st)?;
+    let pl = match (plane, st) {
+        (PlaneRef::Face { anchor: Some(anchor), plane: saved, .. }, Some(st)) => doc.resolve_face_anchor_saved(anchor, frame, st, Some(saved))?.0,
+        _ => doc.resolve_plane_in(&vals, plane, 0, frame, st)?,
+    };
     let f = doc.component_transform(frame);
     Plane::new(crate::apply_point(&f, pl.origin), crate::apply_vector(&f, pl.x), crate::apply_vector(&f, pl.y))
         .ok_or_else(|| DocError::Invalid("the mirror plane is degenerate".into()))
@@ -76,7 +79,18 @@ pub fn mirrored_transform(doc: &Document, st: Option<&ModelState>, m: &Occurrenc
     }
     let s = reflection(&world_plane(doc, st, &m.plane, m.frame)?);
     let source = crate::joints::occurrence_world(doc, m.source);
-    let world = crate::mat_mul(&crate::mat_mul(&s, &source), &m.local);
+    // Another placement of the same part reflects in the mid-plane the part has now: it moves
+    // when the part changes size. (An opposite hand is its own part, whose Mirror feature holds
+    // the plane it was made in.)
+    let mut own = m.local;
+    if let Some(st) = st
+        && doc.occurrences.iter().any(|o| o.id == m.source && o.component == target.component)
+        && let Some(axis) = (0..3).find(|i| m.local.get(*i).and_then(|column| column.get(*i)).is_some_and(|v| *v < 0.0))
+        && let Some(mid) = mid_plane(&component_shape(doc, st, target.component), axis)
+    {
+        own = reflection(&mid);
+    }
+    let world = crate::mat_mul(&crate::mat_mul(&s, &source), &own);
     let parent = doc.component_transform(target.parent);
     let inverse = crate::mat_inverse(&parent).ok_or_else(|| DocError::Invalid("the mirrored occurrence's parent is singular".into()))?;
     let local = crate::mat_mul(&inverse, &world);
@@ -245,7 +259,7 @@ pub fn component_shape<'a>(doc: &Document, st: &'a ModelState, component: u64) -
             let m = doc.model_body_offset(b).map_or(at, |offset| crate::mat_mul(&at, offset));
             parts.push((&b.body, m));
         }
-        for o in doc.occurrences.iter().filter(|o| o.parent == c && c != 0).take(10_000) {
+        for o in doc.active_occurrences().filter(|o| o.parent == c && c != 0).take(10_000) {
             stack.push((o.component, crate::mat_mul(&at, &o.transform), depth + 1));
         }
     }
