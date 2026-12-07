@@ -3975,13 +3975,8 @@ fn offset_sheet_surface(
         distance,
         bound,
     )?;
-    // the proof just made is the one the sheet's record states (its writer and reader prove the
-    // same numbers): kept, so it is not made again when the body is written or read back
-    if let Some(definition) = sheet.offset_definition() {
-        crate::surface::procedural_blend::convert::remember_offset_sheet_proof(
-            kernel, definition, &net, bound,
-        );
-    }
+    // the proof just made is the one the sheet's record states: the kernel's certificates keep it
+    // by the numbers' content, so the body's writer and its reader read it, not prove it again
     Ok((sheet, bound))
 }
 

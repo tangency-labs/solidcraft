@@ -2261,6 +2261,32 @@ pub(crate) fn offset_net_bound(
     map: [AxisMap; 2],
     d: f64,
 ) -> Result<f64> {
+    use crate::geom::certificates::{key_of_content, proved_once, Proof, Rigor};
+    // check-once: a pure function of these numbers (it reads no tolerance), proved once where the
+    // sheet is built and read back by the record's writer and reader and by every later stage
+    // that meets the same numbers, on any kernel sharing the certificates
+    let [(ua, us), (va, vs)] = map;
+    // A net with a weight of exactly one on every point is keyed as the polynomial net the
+    // proof reads it as (no number changes): a body read back from its record holds its sheets'
+    // nets with unit weights where the builder held them without any (solidcore#3551). A net
+    // with another weight is refused by the proof and keyed as it is (nothing is kept).
+    let held = polynomial_form(g);
+    let keyed = held.as_deref().unwrap_or(g);
+    let key = key_of_content(k, Proof::OffsetNet, &[s, keyed], &[ua, us, va, vs, d]);
+    // (it proves whatever "Certify geometry" says: a fast run's proof serves the certified run)
+    proved_once(k, key, Rigor::Proved, || {
+        prove_offset_net_bound(k, s, g, map, d)
+    })
+}
+
+/// [`offset_net_bound`] proved now.
+fn prove_offset_net_bound(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Result<f64> {
     if !(d.is_finite() && d != 0.0) {
         return Err(invalid("an offset distance is finite and not zero"));
     }
@@ -4702,6 +4728,47 @@ mod tests {
         // a sampled net states its sampled bound: no record bound is taken from it
         let (sampled, was) = sampled_offset(&k, &parabola(false), 2.0, 1e-7).unwrap();
         assert!(!was || sampled.record_bound.is_none());
+    }
+
+    /// solidcore#3551: a sheet's net read back with a weight of exactly one on every point is
+    /// the polynomial net it was built as, so its proof is found, not run again; a net with
+    /// another weight is not that net (the proof refuses it and nothing is kept).
+    #[test]
+    fn a_net_read_back_with_unit_weights_finds_its_proof() {
+        use crate::geom::certificates::lock;
+        let k = Kernel::default();
+        let identity = [(0.0, 1.0), (0.0, 1.0)];
+        let s = parabola(false);
+        let d = 2.0;
+        let g = certified_offset(&k, &s, d, 1e-7).unwrap().surface;
+        let weighted = |w: &dyn Fn(usize) -> f64| {
+            let rows = g
+                .cpts()
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    row.iter()
+                        .map(|c| CPoint::new(c.x, c.y, c.z, w(i)))
+                        .collect()
+                })
+                .collect();
+            Nurb::new(
+                rows,
+                g.p(),
+                g.q(),
+                g.u_knots().to_vec(),
+                g.v_knots().to_vec(),
+            )
+            .unwrap()
+        };
+        let built = offset_net_bound(&k, &s, &g, identity, d).unwrap();
+        let (hits, proofs) = lock(&k).counts();
+        let read_back = offset_net_bound(&k, &s, &weighted(&|_| 1.0), identity, d).unwrap();
+        assert_eq!(read_back.to_bits(), built.to_bits());
+        assert_eq!(lock(&k).counts(), (hits + 1, proofs));
+        let other = weighted(&|i| if i == 0 { 0.5 } else { 1.0 });
+        assert!(offset_net_bound(&k, &s, &other, identity, d).is_err());
+        assert_eq!(lock(&k).counts(), (hits + 1, proofs));
     }
 
     /// A certificate is a maximum of per-patch minima. Once a patch establishes
