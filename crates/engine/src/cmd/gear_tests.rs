@@ -1178,7 +1178,10 @@ fn an_assembled_pair_turns_gear_2_by_the_ratio_and_undoes_in_one_step() {
     assert!((got + 20.0).abs() < 1e-6, "{got}");
     // In the world too: a point on gear 2's pitch circle has gone round its axis by -20°.
     let occ = r["assembly"]["members"][1]["occurrence"].as_u64().unwrap();
-    let p = solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occ), solidcore_record::Vec3::new(52.0 + 32.0, 0.0, 4.0));
+    let p = solidcraft_doc::apply_point(
+        &solidcraft_doc::joints::occurrence_world(&s.doc, occ),
+        solidcraft_kernel::api::record::Vec3::new(52.0 + 32.0, 0.0, 4.0),
+    );
     let t = (-20f64).to_radians();
     assert!((p.x - (52.0 + 32.0 * t.cos())).abs() < 1e-6 && (p.y - 32.0 * t.sin()).abs() < 1e-6, "{p:?}");
     // One undo takes the gears, their components and joints away.
@@ -1545,8 +1548,8 @@ fn turned_about(s: &Session, r: &Value, i: usize) -> f64 {
     let m = &r["assembly"]["members"][i];
     let occ = m["occurrence"].as_u64().unwrap();
     let d: Vec<f64> = m["axis"][1].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-    let d = solidcore_record::Vec3::new(d[0], d[1], d[2]);
-    let x0 = if d.z.abs() < 0.9 { d.cross(solidcore_record::Vec3::Z) } else { d.cross(solidcore_record::Vec3::X) };
+    let d = solidcraft_kernel::api::record::Vec3::new(d[0], d[1], d[2]);
+    let x0 = if d.z.abs() < 0.9 { d.cross(solidcraft_kernel::api::record::Vec3::Z) } else { d.cross(solidcraft_kernel::api::record::Vec3::X) };
     let x0 = x0 * (1.0 / x0.len());
     let x1 = solidcraft_doc::apply_vector(&solidcraft_doc::joints::occurrence_world(&s.doc, occ), x0);
     x0.cross(x1).dot(d).atan2(x0.dot(x1)).to_degrees()
@@ -1991,7 +1994,7 @@ fn a_blocks_shaft_diameter_makes_one_body_per_axis() {
 fn inside(s: &Session, name: &str, p: [f64; 3]) -> bool {
     let st = s.model.state();
     let b = st.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}"));
-    b.body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside
+    b.body.classify_point(solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside
 }
 
 /// The body each gear of `item` is in, by gear.

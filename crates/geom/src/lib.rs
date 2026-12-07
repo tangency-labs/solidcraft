@@ -18,6 +18,7 @@ mod bvh;
 pub mod catmull_rom;
 pub mod cell;
 pub mod compare;
+pub mod dimension_gap;
 pub mod drawing_arrange;
 pub mod drawing_break;
 pub mod drawing_detail;
@@ -29,6 +30,7 @@ pub mod fill_general;
 pub mod fill_iso;
 pub mod fill_matched;
 mod fill_solve;
+pub mod gdt;
 mod grid;
 pub mod ids;
 pub mod inertia;
@@ -54,7 +56,7 @@ pub mod tess {
     pub use solidcore_tess::nurbs_derivs;
     pub use solidcore_tess::{EvalCurve, EvalSurface, FacePlan, TessPlan};
 
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     /// The plan representation of a fitted, nonperiodic spline patch.
     pub fn nurbs_surface(surface: &crate::bspline::NurbsSurface) -> EvalSurface {
@@ -129,7 +131,7 @@ pub mod tess {
     /// The kernel's partial derivatives ([`solidcore_tess::eval::partials`]) in SolidCraft's
     /// vectors.
     pub mod partials {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         pub use solidcore_tess::eval::partials::MAX_PARTIAL_ORDER;
         pub use solidcore_tess::eval::partials::orders;
         pub use solidcore_tess::eval::partials::trig_derivative;
@@ -190,6 +192,7 @@ pub use mesh::MeshGeom;
 pub use mesh::MeshMeasure;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
+pub use mesh::weld_distance;
 pub use solidcraft_math::Aabb2;
 pub use solidcraft_math::ArcMap;
 pub use solidcraft_math::Chain;
@@ -211,8 +214,8 @@ pub use solidcraft_math::Vec3Geom;
 pub use solidcraft_math::bezier;
 pub use solidcraft_math::regions_apart;
 
-/// The geometry traits of the record's plain data ([`solidcore_record::Vec3`],
-/// [`solidcore_record::Plane`], the profile types), in scope with `use solidcraft_geom::prelude::*`.
+/// The geometry traits of the record's plain data ([`cad_values::Vec3`],
+/// [`cad_values::Plane`], the profile types), in scope with `use solidcraft_geom::prelude::*`.
 pub mod prelude {
     pub use crate::Loop2ArcFit as _;
     pub use crate::Loop2Geom as _;

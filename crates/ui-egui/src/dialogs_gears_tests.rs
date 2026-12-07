@@ -27,7 +27,7 @@ fn opened(app: &mut SolveApp) -> (Gear, Vec<SelInput>) {
     app.start("gear.create");
     let d = app.dialog.clone().expect("Gears opens a dialog");
     let Kind::Gears(g) = d.kind else { panic!("the Gears dialog") };
-    (g, d.inputs)
+    (*g, d.inputs)
 }
 
 /// A click in the view while picks go to the gears: the pick lands in the Geometry input, and the

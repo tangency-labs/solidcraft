@@ -116,7 +116,7 @@ use crate::fill_solve::Normal;
 use crate::linkage::MAX_CONTINUITY;
 use crate::prelude::*;
 use crate::spline_space::{Cond, Interpolant, Space};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// Most spans of the fill's space.
 pub const MAX_ISO_SPANS: usize = 64;

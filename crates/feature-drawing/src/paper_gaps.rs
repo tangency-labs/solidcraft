@@ -9,12 +9,12 @@ use cad_values::Vec2;
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
 
-const LIMIT: f64 = 100_000.0;
-const MAX_MARGIN: f64 = 5_000.0;
+pub(super) const LIMIT: f64 = 100_000.0;
+pub(super) const MAX_MARGIN: f64 = 5_000.0;
 const EPS: f64 = 1e-9;
 // Cross products carry two lengths; use a dimensionless angular tolerance.
 const ANGLE_EPS: f64 = 16.0 * f64::EPSILON;
-const MAX_OBSTACLES: usize = 100_000;
+pub(super) const MAX_OBSTACLES: usize = 100_000;
 
 /// One remaining straight segment and its distance from the uncut stroke's start.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +61,37 @@ pub fn centre_cross(centre: [f64; 2], radius: f64, overshoot: f64) -> Option<[[[
     Some([Vec2::new(half, 0.0), Vec2::new(0.0, half)].map(|delta| [(centre - delta).into(), (centre + delta).into()]))
 }
 
+pub(super) fn line_edge(p: [f64; 2], q: [f64; 2]) -> Result<(Vec2, Vec2, Vec2)> {
+    if !valid(p) || !valid(q) {
+        return Err(bad());
+    }
+    let (p, q) = (Vec2::from(p), Vec2::from(q));
+    let edge = q - p;
+    if edge.length() <= EPS {
+        return Err(bad());
+    }
+    Ok((p, q, edge))
+}
+
+pub(super) fn box_edges(corners: [[f64; 2]; 4]) -> Result<([Vec2; 4], [Vec2; 4], f64)> {
+    if !corners.into_iter().all(valid) {
+        return Err(bad());
+    }
+    let points = corners.map(Vec2::from);
+    let [p0, p1, p2, p3] = points;
+    let edges = [p1 - p0, p2 - p1, p3 - p2, p0 - p3];
+    if edges.iter().any(|edge| edge.length() <= EPS) {
+        return Err(bad());
+    }
+    let [e0, e1, e2, e3] = edges;
+    let sign = e0.cross(e1).signum();
+    let turns = [(e0, e1), (e1, e2), (e2, e3), (e3, e0)];
+    if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * first.cross(second) <= ANGLE_EPS * first.length() * second.length()) {
+        return Err(bad());
+    }
+    Ok((points, edges, sign))
+}
+
 /// Cut a line around intersections and ordered convex quadrilaterals, expanding by `margin`.
 /// Inputs are bounded in paper units; output distances are measured along the original line.
 ///
@@ -83,14 +114,7 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
     }
     let mut cuts = Vec::<(f64, f64)>::new();
     for &(p, q) in lines {
-        if !valid(p) || !valid(q) {
-            return Err(bad());
-        }
-        let (p, q) = (Vec2::from(p), Vec2::from(q));
-        let e = q - p;
-        if e.length() <= EPS {
-            return Err(bad());
-        }
+        let (p, q, e) = line_edge(p, q)?;
         let denominator = d.cross(e);
         if denominator.abs() <= ANGLE_EPS * length * e.length() {
             if (p - a).cross(d).abs() <= EPS * length {
@@ -111,21 +135,7 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
         }
     }
     for corners in boxes {
-        if !corners.iter().copied().all(valid) {
-            return Err(bad());
-        }
-        let points = corners.map(Vec2::from);
-        let [p0, p1, p2, p3] = points;
-        let edges = [p1 - p0, p2 - p1, p3 - p2, p0 - p3];
-        if edges.iter().any(|edge| edge.length() <= EPS) {
-            return Err(bad());
-        }
-        let [e0, e1, e2, e3] = edges;
-        let sign = e0.cross(e1).signum();
-        let turns = [(e0, e1), (e1, e2), (e2, e3), (e3, e0)];
-        if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * first.cross(second) <= ANGLE_EPS * first.length() * second.length()) {
-            return Err(bad());
-        }
+        let (points, edges, sign) = box_edges(*corners)?;
         let (mut lo, mut hi): (f64, f64) = (0.0, 1.0);
         for (&p, &edge) in points.iter().zip(edges.iter()) {
             let c = sign * edge.cross(a - p) + margin * edge.length();
@@ -157,6 +167,129 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
     }
     if (1.0 - from) * length > EPS {
         result.push(Piece { start: (a + d * from).into(), end: <[f64; 2]>::from(b), distance: from * length });
+    }
+    Ok(result)
+}
+
+/// One remaining piece of a cut arc: where it starts and how far it turns, in radians as the arc
+/// was given, and its distance along the uncut arc from that arc's start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArcPiece {
+    pub start: f64,
+    pub sweep: f64,
+    pub distance: f64,
+}
+
+/// Cut an arc around line crossings and convex quadrilaterals, expanding each by `margin` as
+/// [`cut`] does for a straight stroke. The arc runs `sweep` radians (negative clockwise, at most
+/// one turn) from the angle `start` on the circle of `radius` about `centre`. Crossings are the
+/// circle's exact intersections with each obstacle line; a box's gap is where the circle lies
+/// inside every one of its edges' offset half-planes, between the roots of those edges. Output
+/// distances are measured along the original arc.
+///
+/// # Errors
+/// Rejects out-of-range, non-finite, degenerate, non-convex or excessive inputs.
+pub fn cut_arc(
+    centre: [f64; 2],
+    radius: f64,
+    start: f64,
+    sweep: f64,
+    lines: &[([f64; 2], [f64; 2])],
+    boxes: &[[[f64; 2]; 4]],
+    margin: f64,
+) -> Result<Vec<ArcPiece>> {
+    use std::f64::consts::TAU;
+    if !valid(centre)
+        || !radius.is_finite()
+        || radius <= EPS
+        || centre.iter().any(|x| x.abs() + radius > LIMIT)
+        || !start.is_finite()
+        || !sweep.is_finite()
+        || sweep.abs() <= EPS
+        || sweep.abs() > TAU
+        || !margin.is_finite()
+        || !(0.0..=MAX_MARGIN).contains(&margin)
+        || lines.len().saturating_add(boxes.len()) > MAX_OBSTACLES
+    {
+        return Err(bad());
+    }
+    let c = Vec2::from(centre);
+    let length = radius * sweep.abs();
+    // Where on the arc, as a fraction of it, the angle `angle` lies: the fraction ahead of the
+    // start, and the same place a turn behind it, so a gap just before the start still trims it.
+    let fractions = |angle: f64| {
+        let ahead = (sweep.signum() * (angle - start)).rem_euclid(TAU) / sweep.abs();
+        [ahead, ahead - TAU / sweep.abs()]
+    };
+    let at = |t: f64| start + sweep * t;
+    let mut cuts = Vec::<(f64, f64)>::new();
+    let half = margin / length;
+    for &(p, q) in lines {
+        let (p, _, e) = line_edge(p, q)?;
+        // |p + u e - c|^2 = r^2 for u in 0..=1.
+        let w = p - c;
+        let (qa, qb, qc) = (e.len2(), 2.0 * w.dot(e), w.len2() - radius * radius);
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc < 0.0 {
+            continue;
+        }
+        let root = disc.sqrt();
+        for u in [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)] {
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let point = w + e * u;
+            for t in fractions(point.y.atan2(point.x)) {
+                let (lo, hi) = ((t - half).max(0.0), (t + half).min(1.0));
+                if lo < hi {
+                    cuts.push((lo, hi));
+                }
+            }
+        }
+    }
+    for corners in boxes {
+        let (points, edges, sign) = box_edges(*corners)?;
+        // Inside edge k's offset half-plane where A cos θ + B sin θ + D >= 0.
+        let terms: Vec<(f64, f64, f64)> = points
+            .iter()
+            .zip(edges.iter())
+            .map(|(&p, &edge)| (-sign * radius * edge.y, sign * radius * edge.x, sign * edge.cross(c - p) + margin * edge.length()))
+            .collect();
+        let mut breaks = vec![0.0, 1.0];
+        for &(a, b, d) in &terms {
+            let r = a.hypot(b);
+            if r <= EPS || d.abs() > r {
+                continue;
+            }
+            let phase = b.atan2(a);
+            let spread = (-d / r).clamp(-1.0, 1.0).acos();
+            for angle in [phase - spread, phase + spread] {
+                breaks.extend(fractions(angle).into_iter().filter(|t| (0.0..=1.0).contains(t)));
+            }
+        }
+        breaks.sort_by(f64::total_cmp);
+        for pair in breaks.windows(2) {
+            let [lo, hi] = [pair[0], pair[1]];
+            if hi - lo <= 0.0 {
+                continue;
+            }
+            let (cos, sin) = (at((lo + hi) / 2.0).cos(), at((lo + hi) / 2.0).sin());
+            if terms.iter().all(|&(a, b, d)| a * cos + b * sin + d >= 0.0) {
+                cuts.push((lo, hi));
+            }
+        }
+    }
+    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut result = Vec::new();
+    let mut from: f64 = 0.0;
+    for (lo, hi) in cuts {
+        if lo > from && (lo - from) * length > EPS {
+            result.push(ArcPiece { start: at(from), sweep: sweep * (lo - from), distance: from * length });
+        }
+        from = from.max(hi);
+    }
+    if (1.0 - from) * length > EPS {
+        result.push(ArcPiece { start: at(from), sweep: sweep * (1.0 - from), distance: from * length });
     }
     Ok(result)
 }

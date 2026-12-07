@@ -27,6 +27,98 @@ fn frame_events(app: &mut SolveApp, ctx: &egui::Context, events: Vec<egui::Event
 }
 
 #[test]
+fn body_rename_reuses_the_published_model_scene() {
+    let ctx = crate::fonts::test_context();
+    let mut app = app();
+    app.run("component.create", json!({"name": "Support"})).unwrap();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]})).unwrap();
+    frame(&mut app, &ctx);
+    let builds = app.viewport.scenes_built;
+    assert!(builds > 0);
+    let slots = app.viewport.palette.lock().unwrap().slots("Body1").unwrap();
+    let mesh = app.session.world_state().unwrap().body("Body1").unwrap().mesh();
+
+    for (command, params, name) in
+        [("body.rename", json!({"body": "Body1", "name": "Panel"}), "Panel"), ("edit.undo", json!({}), "Body1"), ("edit.redo", json!({}), "Panel")]
+    {
+        app.run(command, params).unwrap();
+        frame(&mut app, &ctx);
+        assert_eq!(app.viewport.scenes_built, builds, "{command} rebuilt the model scene");
+        assert_eq!(app.viewport.palette.lock().unwrap().slots(name), Some(slots));
+        assert!(app.viewport.body_lines.lock().unwrap().contains_key(name));
+        assert!(std::sync::Arc::ptr_eq(&app.session.world_state().unwrap().body(name).unwrap().mesh(), &mesh));
+    }
+}
+
+#[test]
+fn rename_keeps_instance_rows_in_each_view() {
+    let mut session = solidcraft_engine::Session::default();
+    let component = session.execute("component.create", &json!({"name": "Support"})).unwrap()["component"].as_u64().unwrap();
+    session.execute("solid.cylinder", &json!({"radius": 10, "height": 20, "body_name": "Sleeve"})).unwrap();
+    session.execute("component.activate", &json!({"component": 0})).unwrap();
+    session.execute("occurrence.copy", &json!({"component": component, "translate": [40, 0, 0]})).unwrap();
+    let mut app = SolveApp::new(session, crate::Services::default());
+    app.home.open = false;
+    app.set_origin_shown(false);
+    app.viewport.suspend_refinement = true;
+    app.viewport.gpu =
+        Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+    let ctx = crate::fonts::test_context();
+    let mut views = [ViewScenes::default(), ViewScenes::default()];
+    let mut original_rows = Vec::new();
+    for view in &mut views {
+        view.swap(&mut app.viewport);
+        frame(&mut app, &ctx);
+        let rows = app.viewport.last_scene.lock().unwrap().as_ref().unwrap().instance_rows.clone();
+        assert_eq!(rows.len(), 2);
+        original_rows.push(rows);
+        view.swap(&mut app.viewport);
+    }
+    let builds = app.viewport.scenes_built;
+    app.run("body.rename", json!({"body": "Sleeve", "name": "Bushing"})).unwrap();
+    for (view, old_rows) in views.iter_mut().zip(original_rows) {
+        view.swap(&mut app.viewport);
+        frame(&mut app, &ctx);
+        let rows = app.viewport.last_scene.lock().unwrap().as_ref().unwrap().instance_rows.clone();
+        assert_eq!(rows.len(), old_rows.len());
+        for (old, row) in old_rows.iter() {
+            let new = format!("Bushing{}", old.strip_prefix("Sleeve").unwrap());
+            assert_eq!(rows.get(&new), Some(row));
+            assert!(!rows.contains_key(old));
+        }
+        assert_eq!(app.viewport.scenes_built, builds);
+        view.swap(&mut app.viewport);
+    }
+}
+
+#[test]
+fn rename_into_a_hidden_group_rebuilds_the_scene() {
+    use solidcraft_engine::doc::{BrowserEntry, BrowserGroup};
+
+    let ctx = crate::fonts::test_context();
+    let mut app = app();
+    // The group kept a body name after that body was removed from the design.
+    std::sync::Arc::make_mut(&mut app.session.doc).browser_groups.push(BrowserGroup {
+        id: 42,
+        name: "Hidden".into(),
+        folder: "bodies".into(),
+        items: vec![BrowserEntry::item("Panel")],
+        ..Default::default()
+    });
+    app.session.visibility.hidden_folders.push("c0/g42".into());
+    frame(&mut app, &ctx);
+    assert!(app.viewport.body_lines.lock().unwrap().contains_key("Body1"));
+    let before = app.viewport.scenes_built;
+
+    app.run("body.rename", json!({"body": "Body1", "name": "Panel"})).unwrap();
+    assert!(app.session.body_name_change().is_some());
+    assert!(!app.session.body_visible("Panel"));
+    frame(&mut app, &ctx);
+    assert_eq!(app.viewport.scenes_built, before + 1);
+    assert!(app.viewport.body_lines.lock().unwrap().is_empty());
+}
+
+#[test]
 fn face_hover_and_clicks_follow_device_rotation_on_each_axis() {
     use crate::space_mouse::{DeviceMotion, Motion};
     for rotation in [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]] {

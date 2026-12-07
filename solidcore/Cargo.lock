@@ -456,11 +456,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-failure"
+version = "0.1.0"
+
+[[package]]
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
+ "solidcore-failure",
  "spade",
  "thiserror",
 ]
@@ -610,6 +615,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "zlib-rs"

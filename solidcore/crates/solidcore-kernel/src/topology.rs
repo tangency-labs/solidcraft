@@ -51,6 +51,7 @@ pub mod edge;
 pub mod edgeuse;
 pub mod face;
 pub mod geometry_write;
+mod ids;
 pub mod integrity;
 pub mod loopuse;
 pub mod part_file;
@@ -63,6 +64,11 @@ pub mod topology_traverser;
 pub mod trimming_tools;
 pub mod vertex;
 pub mod vertexuse;
+
+pub use ids::{
+    ArenaId, BrepId, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopId, LoopuseId, RegionId, ShellId,
+    VertexId, VertexuseId,
+};
 
 use core::marker::PhantomData;
 use stamped::{Origin, Stamp, Stamped};
@@ -84,96 +90,6 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::poly::PolyVertexId;
 use crate::surface::surface::p2::DropCurveFail;
 use crate::surface::surface::Surface;
-
-/// Implemented by every typed id: conversion to and from a dense arena index.
-pub trait ArenaId: Copy + Eq + core::fmt::Debug {
-    /// Builds an id from an arena index.
-    fn from_index(index: u32) -> Self;
-    /// The arena index of this id.
-    fn index(self) -> u32;
-    /// This id as an error-context [`EntityRef`].
-    fn entity(self) -> EntityRef;
-}
-
-macro_rules! typed_id {
-    ($(#[$doc:meta])* $name:ident => $variant:ident) => {
-        $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(u32);
-
-        impl $name {
-            /// Builds an id from a raw index. Ids are only meaningful for the B-rep
-            /// (or collection) that issued them.
-            #[must_use]
-            pub const fn from_index(index: u32) -> Self {
-                Self(index)
-            }
-
-            /// The raw index of this id.
-            #[must_use]
-            pub const fn index(self) -> u32 {
-                self.0
-            }
-        }
-
-        impl ArenaId for $name {
-            fn from_index(index: u32) -> Self {
-                Self(index)
-            }
-            fn index(self) -> u32 {
-                self.0
-            }
-            fn entity(self) -> EntityRef {
-                EntityRef::$variant(self)
-            }
-        }
-    };
-}
-
-typed_id!(
-    /// Identifies a [`Brep`] within a caller-owned collection of B-reps.
-    BrepId => Brep
-);
-typed_id!(
-    /// Identifies a [`Shell`] within its [`Brep`].
-    ShellId => Shell
-);
-typed_id!(
-    /// Identifies a [`Face`] within its [`Brep`].
-    FaceId => Face
-);
-typed_id!(
-    /// Identifies a [`Loop`] within its [`Brep`].
-    LoopId => Loop
-);
-typed_id!(
-    /// Identifies an [`Edge`] within its [`Brep`].
-    EdgeId => Edge
-);
-typed_id!(
-    /// Identifies a [`Vertex`] within its [`Brep`].
-    VertexId => Vertex
-);
-typed_id!(
-    /// Identifies a [`Region`] within its [`Brep`].
-    RegionId => Region
-);
-typed_id!(
-    /// Identifies a [`Faceuse`] within its [`Brep`].
-    FaceuseId => Faceuse
-);
-typed_id!(
-    /// Identifies a [`Loopuse`] within its [`Brep`].
-    LoopuseId => Loopuse
-);
-typed_id!(
-    /// Identifies an [`Edgeuse`] within its [`Brep`].
-    EdgeuseId => Edgeuse
-);
-typed_id!(
-    /// Identifies a [`Vertexuse`] within its [`Brep`].
-    VertexuseId => Vertexuse
-);
 
 /// A copy-on-write handle to a big arena of a [`Brep`]: `Clone` is a deep copy (as for
 /// a plain `Arena`), [`Shared::share`] is a refcount bump, and the first write through

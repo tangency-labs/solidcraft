@@ -1,0 +1,177 @@
+[
+  {
+    "call": {
+      "command": "solid.pipe",
+      "params": {
+        "body_name": "Pipe",
+        "diameter": "$V",
+        "path": [
+          "l1"
+        ],
+        "path_sketch": "Path"
+      }
+    },
+    "field": ".diameter",
+    "read": {
+      "bbox": "y",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "4 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pipe",
+      "params": {
+        "diameter": "0.2 in",
+        "path_body": "Block",
+        "path_edges": [
+          [
+            "$V",
+            0,
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".path_edges<PathEdgePoints>[]",
+    "note": "a pick on the block's top front edge; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 27.94,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.pipe): invalid parameters for `solid.pipe`: each `path_edges` entry must be a point [x,y,z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Block",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.pipe",
+      "params": {
+        "body_name": "Pipe",
+        "diameter": "4 in",
+        "path": [
+          "l1"
+        ],
+        "path_sketch": "Path",
+        "wall": "$V"
+      }
+    },
+    "field": ".wall",
+    "note": "reads the radius of the inner cylinder face (model.faces index 1, 'inner'): radius - wall",
+    "read": {
+      "path": "faces.1.cylinder.radius",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Pipe"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 44.45,
+        "text": 44.45,
+        "unit": 44.45
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "4 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -47,6 +47,10 @@ pub struct PanelSpec {
     /// `false` keeps the panel out of the dock until the plugin calls `show-panel(id, true)`.
     #[serde(default = "shown", skip_serializing_if = "is_shown")]
     pub initially_visible: bool,
+    /// The height in points the panel opens at when it is first docked. The host clamps it to
+    /// its own bounds, and the user's resizing wins afterwards. Without it the host's default holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_height: Option<f32>,
     pub layout: Layout,
 }
 fn shown() -> bool {
@@ -456,6 +460,9 @@ impl Declarations {
             }
             if panel.zones.iter().collect::<BTreeSet<_>>().len() != panel.zones.len() {
                 return Err(invalid("runtime.ui.panels.zones", "distinct dock zones required"));
+            }
+            if panel.default_height.is_some_and(|height| !(height.is_finite() && height > 0.0)) {
+                return Err(invalid("runtime.ui.panels.default_height", "a positive number of points required"));
             }
             panel.layout.validate(runtime)?;
             let controls = panel.layout.nodes.iter().filter(|node| matches!(node.widget, Widget::Controls(_))).count();

@@ -241,8 +241,10 @@ fn bodies_meeting_in_a_corner_of_their_boxes_overlap_exactly() {
 /// coincident faces one took minutes: a design whose gears were made twice over).
 #[test]
 fn a_body_and_its_copy_in_place_share_all_of_it() {
-    let a = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.)).unwrap();
-    let b = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.)).unwrap();
+    let a =
+        solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.)).unwrap();
+    let b =
+        solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.)).unwrap();
     for other in [a.clone(), b] {
         let shared = super::shared_part(&a, &other).unwrap().expect("they share the box");
         assert!((solidcraft_kernel::measure_mass(&shared).unwrap().volume - 6000.0).abs() < 1e-6);

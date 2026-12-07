@@ -16,7 +16,6 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{Document, Expr, FeatureKind, PlaneRef};
 use solidcraft_gear::axes::{self, Axis, Drive, Relation, Solved};
 use solidcraft_gear::clearance::{BearingSize, Clearance, Seat};
@@ -28,6 +27,7 @@ use solidcraft_gear::plan::{Body, Fact, Frame, Kind, Op, Plan, Spec, Step, Unit,
 use solidcraft_gear::sketch_rules;
 use solidcraft_geom::PlaneGeom as _;
 use solidcraft_io::Geom2;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_sketch::Analysis;
 
 use super::CommandSpec;
@@ -1414,7 +1414,7 @@ pub(crate) trait Reads {
     /// A sketch as solved where the set is read.
     fn solved(&self, id: u64) -> Option<solidcraft_doc::SolvedSketch>;
     /// An axis line (`{axis}`), as `features::axis_line`.
-    fn axis_line(&self, p: &Value, cmd: &str) -> Result<(solidcore_record::Vec3, solidcore_record::Vec3)>;
+    fn axis_line(&self, p: &Value, cmd: &str) -> Result<(solidcraft_kernel::api::record::Vec3, solidcraft_kernel::api::record::Vec3)>;
     /// A sketch's points, circles and lines ([`sketch_entities`]).
     fn gear_sketch(&self, id: u64) -> std::result::Result<GearSketch, String> {
         self.solved(id).map(|ss| entities_of(id, &ss)).ok_or_else(|| format!("no sketch {id}"))
@@ -1430,7 +1430,7 @@ impl Reads for Session {
     fn solved(&self, id: u64) -> Option<solidcraft_doc::SolvedSketch> {
         self.world_state().ok()?.sketch(id).cloned()
     }
-    fn axis_line(&self, p: &Value, cmd: &str) -> Result<(solidcore_record::Vec3, solidcore_record::Vec3)> {
+    fn axis_line(&self, p: &Value, cmd: &str) -> Result<(solidcraft_kernel::api::record::Vec3, solidcraft_kernel::api::record::Vec3)> {
         super::features::axis_line(self, p, cmd).map(|(o, d, _, _)| (o, d))
     }
     fn gear_sketch(&self, id: u64) -> std::result::Result<GearSketch, String> {
@@ -1629,12 +1629,12 @@ fn wire_thing(w: &crate::sketch::Wire) -> Option<drivetrain::Thing> {
     }
     if let [one] = w.exact.as_slice() {
         match &one.curve {
-            solidcore_record::brep::Curve::Circle { frame, radius } => {
+            solidcraft_kernel::api::record::brep::Curve::Circle { frame, radius } => {
                 let (x, y) = (frame.x_axis, frame.y_axis);
                 let n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
                 return Some(drivetrain::Thing::Circle(drivetrain::Circle3 { c: frame.origin, n, r: *radius }));
             }
-            solidcore_record::brep::Curve::Line { .. } => {
+            solidcraft_kernel::api::record::brep::Curve::Line { .. } => {
                 let (a, b) = (w.pts.first()?, w.pts.last()?);
                 return Some(drivetrain::Thing::Line(drivetrain::Line3 { a: v(*a), b: v(*b) }));
             }

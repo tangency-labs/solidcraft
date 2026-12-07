@@ -330,6 +330,11 @@ pub struct FilletCorner {
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
     /// a face having one does not make it this corner's end face.
     pub(crate) end_face: Option<FaceId>,
+    /// Not upstream: the ring of the Mitre turn that ends on the end face between its side
+    /// edges ([`crate::blend::blend_corner::end_face_mitre`]), set by its topology on the
+    /// blend corner that is one (two blended edges next to each other round a vertex of
+    /// four). The later steps know the corner by it.
+    pub(crate) end_face_mitre: Option<crate::blend::blend_corner::end_face_mitre::EndFaceMitre>,
 }
 
 /// Not upstream (#10876): an Nx1 End whose rib and cap span the end face and the wall across
@@ -704,6 +709,7 @@ impl FilletCorner {
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,
+            end_face_mitre: None,
         }
     }
 
@@ -2338,6 +2344,12 @@ impl FilletCorner {
         if self.is_closed_turn() {
             return Ok(());
         }
+        // Not the fork's: the Mitre turn that ends on its end face has each rail end at its
+        // own side edge and its crease's end on the end face from its topology on, so no
+        // rail end is split or moved
+        if self.end_face_mitre.is_some() {
+            return Ok(());
+        }
         match self.kind {
             FilletCornerKind::NByTwo => nx2(self, context),
             FilletCornerKind::ConvexNByN | FilletCornerKind::ConcaveNByN => nxn(self, context),
@@ -2711,48 +2723,6 @@ pub const MIXED_CORNER_OF_FOUR_EDGES: &str = "a convex and a concave round meeti
 /// corner (see [`FilletCorner::create`]).
 pub const MIXED_CORNER_RAILS_CROSS: &str =
     "a corner whose edges differ in convexity, where the rails cross, is not supported (#2256)";
-
-/// Refusal comment when two adjacent rounds of one convexity meet at a four-edge vertex
-/// whose side faces meet a step face rather than joining tangentially (no corner patch is
-/// built for adjacent `NByTwo` edges).
-pub(crate) const ADJACENT_FOUR_EDGES_STEP_CORNER: &str = "two rounds side by side round a vertex \
-    of four edges would meet in a step there, a corner that is not built yet; round only one of \
-    the two edges";
-
-impl FilletCorner {
-    /// Whether this corner is a four-edge `NByTwo` `Turn` (not a `Join`, `Mixed`, or `End`)
-    /// whose two blended edge uses are adjacent in the vertex ring (`(found1 + found2) % 2 != 0`),
-    /// which `make_nx2_corner_topology` cannot build (`CornerShape::AdjacentBlendedEdges`).
-    pub(crate) fn is_adjacent_four_edge_step_corner(&self) -> bool {
-        if self.kind != FilletCornerKind::NByTwo {
-            return false;
-        }
-        if !self.blend.is_some_and(|b| {
-            b.event == BlendCornerEvent::Turn
-                && b.turn == crate::blend::blend_corner::BlendTurn::Mitre
-        }) {
-            return false;
-        }
-        let (Some(solver_eus), Some(all_eus)) =
-            (self.solver_eus.as_deref(), self.all_eus.as_deref())
-        else {
-            return false;
-        };
-        if all_eus.len() != 4 {
-            return false;
-        }
-        let (Some(&eu1), Some(&eu2)) = (solver_eus.first(), solver_eus.get(1)) else {
-            return false;
-        };
-        let (Some(found1), Some(found2)) = (
-            all_eus.iter().position(|&eu| eu == eu1),
-            all_eus.iter().position(|&eu| eu == eu2),
-        ) else {
-            return false;
-        };
-        (found1 + found2) % 2 != 0
-    }
-}
 
 /// Not upstream (WR-710): whether the filleted edges `edge1` and `edge2` of a 3x2
 /// mixed-convexity corner leave `vertex` along one tangent, within `ang_tol_deg`

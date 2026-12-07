@@ -2773,7 +2773,7 @@ pub fn tick(app: &mut SolveApp) {
     if let Some((Action::EditSketch(sketch), g)) = asked {
         crate::dialogs::cancel(app);
         app.dialog = None;
-        app.gear_after_sketch = Some(AfterSketch { sketch, opened: false, dialog: g });
+        app.gear_after_sketch = Some(AfterSketch { sketch, opened: false, dialog: *g });
         app.edit_sketch(sketch);
         return;
     }

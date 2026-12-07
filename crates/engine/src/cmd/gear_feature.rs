@@ -13,9 +13,9 @@
 //! as they are, and `gear.update {group, build: "feature"}` turns one into the feature.
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{BodyName, FeatureKind, Operation, SketchId};
 use solidcraft_gear::plan::{Plan, solid};
+use solidcraft_kernel::api::record::Vec3;
 
 use super::{Asked, BodyRecord, RECORD_VERSION, Read, Reads, Record, ask_read, assembly, axis_of, facts, keep, notes, params_of, reply};
 use crate::params::bad;

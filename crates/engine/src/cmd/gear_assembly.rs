@@ -19,11 +19,11 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::Mat;
 use solidcraft_doc::joints::Snap;
 use solidcraft_gear::axes::Axis;
 use solidcraft_gear::plan::{Assembly, AssemblyLink, Kind, Plan};
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::schema::gear::{GearAssembly, GearAssemblyMember};
 use crate::{EngineError, Result, Session};

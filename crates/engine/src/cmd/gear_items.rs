@@ -15,13 +15,13 @@
 //! others' ([`carry_names`]).
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_gear::analysis::{self, MeshKind, StepKind};
 use solidcraft_gear::drivetrain;
 use solidcraft_gear::items::{self as gi, GearRef};
 use solidcraft_gear::plan::system::{SystemPlan, plan_items};
 use solidcraft_gear::plan::{Plan, Spec, solid};
 use solidcraft_geom::Vec3Geom;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::{GearAxis, Reads, axis_of, bad, sketch_items, spec_of};
 use crate::schema::gear::{
