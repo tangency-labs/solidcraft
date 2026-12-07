@@ -674,7 +674,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             for c in sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
                 let links = dimension_links(sketch, c);
                 let gone = now.is_lost(&c.id);
-                let measured = solidcraft_sketch::measure_dimension(&sketch, &c.kind);
+                let measured = solidcraft_sketch::measure_dimension(sketch, &c.kind);
                 let mut attention = Vec::new();
                 if gone {
                     attention.push("what it measures is gone from the model".to_owned());
@@ -735,6 +735,20 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
     let mut sketch = plane.sketch.clone();
     let mut lost = Vec::new();
     let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
+    // Every dimension on a plane is driven: each reads what it measures on the geometry as found
+    // now, whether or not the refresh solved the sketch.
+    let measured: Vec<(usize, f64)> = sketch
+        .constraints
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.driven && c.kind.is_dimension())
+        .filter_map(|(i, c)| solidcraft_sketch::measure_dimension(&sketch, &c.kind).map(|v| (i, v)))
+        .collect();
+    for (i, v) in measured {
+        if let Some(c) = sketch.constraints.get_mut(i) {
+            c.kind.set_value(v);
+        }
+    }
     let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).collect();
     let lost = sketch
         .constraints
