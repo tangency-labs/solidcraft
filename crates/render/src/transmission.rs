@@ -1,6 +1,6 @@
 //! Bounded optical data and original f64 dielectric transport oracles. Units are mm.
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 #[path = "subsurface.rs"]
 pub mod subsurface;
 use subsurface::Subsurface;
