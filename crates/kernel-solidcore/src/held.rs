@@ -46,7 +46,7 @@ impl HeldCell {
             .get_or_init(|| {
                 let given = crate::guard("held body topology", || match self.body.topology() {
                     None => Ok(None),
-                    Some(t) => crate::topology::canonical(&t.map_err(crate::KernelError::from)?).map(Some),
+                    Some(t) => crate::topology::canonical(&t.map_err(crate::KernelError::from)?).map(Some).map_err(crate::KernelError::from),
                 });
                 given.unwrap_or_else(|e| {
                     log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());

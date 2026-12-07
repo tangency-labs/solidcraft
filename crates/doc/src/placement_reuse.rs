@@ -497,6 +497,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             rail_fit: _,
             operation,
             targets,
+            whole_curves: _,
         } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, before, &body.0, f.component),

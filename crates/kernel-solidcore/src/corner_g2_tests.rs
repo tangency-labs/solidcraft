@@ -416,9 +416,9 @@ fn issue_20961_corner() -> Body {
 /// off the face, it bends to under 1 mm, which refused every wall past 0.979. A 1.25 wall now
 /// builds one valid solid whose wall is at most the kept faces' area times its thickness (each
 /// point of the wall is within the thickness of a kept face, none of which curves tighter),
-/// and a 2 wall is refused as folding at once, naming the largest wall that works between the
-/// two (the face's least radius: on the face, near where a round's section ends on the side,
-/// the patch bends to about 1.46); a wall just under it builds.
+/// and a 2 wall is refused as folding at once, naming the bound the wall must be under between
+/// the two (the face's least radius: on the face, near where a round's section ends on the side,
+/// the patch bends to about 1.46, rounded up); a wall just under it builds.
 #[test]
 fn a_shell_under_a_g2_corner_is_sized_by_the_patch_on_its_face() {
     let g2 = issue_20961_corner();
@@ -431,10 +431,10 @@ fn a_shell_under_a_g2_corner_is_sized_by_the_patch_on_its_face() {
     let upper = 1.25 * (solid.area - bottom);
     assert!(m.volume > 0.0 && m.volume <= upper, "wall volume {} (at most {upper})", m.volume);
     let refused = shell(&g2, &open, 2.0).unwrap_err().to_string();
-    // the largest wall the fold test names, and a wall just under it (as a thinner wall was
-    // tried before the refusal named the bound at once) builds
+    // the bound the fold test names, and a wall just under it (as a thinner wall was tried
+    // before the refusal named the bound at once) builds
     let named: f64 = refused
-        .split("the largest wall that works on that side is ")
+        .split("on that side the wall must be thinner than ")
         .nth(1)
         .and_then(|w| w.split(" mm").next())
         .and_then(|w| w.parse().ok())
