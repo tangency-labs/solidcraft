@@ -5251,3 +5251,38 @@ fn include_3d_keeps_off_plane_faces_vertices_and_sketch_points_in_3d_space() {
     assert_eq!(sk.curves.len(), 4, "coplanar face stays 2D planar");
     assert!(sk.wires.is_empty(), "coplanar face needs no 3D wires");
 }
+
+/// Where a spline's extrusion meets a sphere, the intersection curve's pieces come from the kernel
+/// as cubic spans joined at knots held three times. They meet with one derivative there, so each
+/// joint keeps two copies: about two control points a span instead of three (a 21-span piece holds
+/// 44, not 64), the same curve within rounding of the bodies' size.
+#[test]
+fn intersection_curve_pieces_keep_no_joint_they_run_through_smoothly() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 30, "center": [20, 0, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.intersection_curve", json!({"a": {"sketch": 2, "curve": "s1"}, "b": {"body": "Body1"}}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let mut pieces = 0;
+    for w in &sk.wires {
+        for piece in &w.exact {
+            let solidcraft_kernel::api::record::brep::Curve::Spline { knots, points } = &piece.curve else { continue };
+            pieces += 1;
+            let (lo, hi) = (knots[0], knots[knots.len() - 1]);
+            let mut inner: Vec<f64> = knots.iter().copied().filter(|k| *k > lo && *k < hi).collect();
+            inner.dedup();
+            let spans = inner.len() + 1;
+            // A cubic on single or double inner knots holds at most 2 spans + 2 points; the Bezier
+            // form held 3 spans + 1.
+            assert!(points.len() <= 2 * spans + 2, "{} points over {spans} spans", points.len());
+            assert!(
+                knots.windows(3).all(|w| !(w[0] == w[1] && w[1] == w[2] && w[0] > lo && w[2] < hi)),
+                "a joint is still held three times: {knots:?}"
+            );
+        }
+    }
+    assert!(pieces > 0, "the intersection curve has spline pieces");
+}
