@@ -464,6 +464,31 @@ impl Query {
         accept: f64,
         reach: f64,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosures(o, d, accept, reach, true)
+    }
+
+    /// As `ray_known`, but an unreadable surface always leaves the answer incomplete.
+    /// Unsupported named surfaces use only their own enclosure, never the parameter net.
+    /// This supports reports requiring certainty about every surface in the record.
+    #[must_use]
+    pub fn ray_known_conservative(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosures(o, d, accept, reach, false)
+    }
+
+    fn ray_known_with_enclosures(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+        localize: bool,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let Some(d) = d.normalized() else {
             return (Vec::new(), None);
         };
@@ -475,9 +500,10 @@ impl Query {
         let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
             let Some(surface) = face.surface.as_ref() else {
-                if self
-                    .face_box(f)
-                    .is_some_and(|(lo, hi)| !ray_reaches_box(o, d, lo, hi, accept, reach))
+                if localize
+                    && self
+                        .face_box(f)
+                        .is_some_and(|(lo, hi)| !ray_reaches_box(o, d, lo, hi, accept, reach))
                 {
                     continue;
                 }
@@ -487,7 +513,12 @@ impl Query {
             let Some(met) = ray_surface(surface, o, d) else {
                 // Not met exactly: a face whose whole surface lies in a box the ray passes clear
                 // of is not met at all; any other is left untested.
-                match self.face_box(f).or_else(|| enclosing_box(surface)) {
+                let enclosure = if localize {
+                    self.face_box(f).or_else(|| enclosing_box(surface))
+                } else {
+                    enclosing_box(surface)
+                };
+                match enclosure {
                     Some((lo, hi)) if !ray_reaches_box(o, d, lo, hi, accept, reach) => {}
                     _ => untested = untested.or(Some(f)),
                 }
@@ -1206,6 +1237,12 @@ mod tests {
                 loops: Vec::new(),
             }],
         });
+        // Conservative reports cannot certify a miss of an unreadable surface,
+        // even though this segment is disjoint from its parameter net.
+        assert_eq!(
+            q.ray_known_conservative(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), Some(0))
+        );
         assert_eq!(
             q.ray_known(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
             (Vec::new(), None)

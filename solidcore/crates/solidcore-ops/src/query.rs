@@ -217,19 +217,39 @@ impl<'a> Query<'a> {
         accept: f64,
         reach: f64,
     ) -> Result<Vec<(f64, usize, Vec3)>, usize> {
-        self.inner.ray(vec3(o), vec3(d), accept, reach).map(|v| {
-            v.into_iter()
-                .map(|(s, f, q)| (s, f, record_vec3(q)))
-                .collect()
-        })
+        match self.ray_known(o, d, accept, reach) {
+            (_, Some(f)) => Err(f),
+            (hits, None) => Ok(hits),
+        }
     }
 
     /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
     /// exactly or rules out by its box, nearest first, and the first face it can do neither for,
     /// if any ([`k::Query::ray_known`]). A meeting given is certain; the untested face is an
     /// unknown that could come before it.
+    /// An unreadable surface always leaves the answer incomplete, even where its parameter net
+    /// lies clear of the ray.
     #[must_use]
     pub fn ray_known(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        let (hits, untested) = self.inner.ray_known_conservative(vec3(o), vec3(d), accept, reach);
+        (
+            hits.into_iter()
+                .map(|(s, f, q)| (s, f, record_vec3(q)))
+                .collect(),
+            untested,
+        )
+    }
+
+    /// As `ray_known`, localizing unreadable and unsupported faces by their parameter-net
+    /// enclosures. A ray proven to miss that enclosure remains complete.
+    #[must_use]
+    pub fn ray_known_localized(
         &self,
         o: Vec3,
         d: Vec3,

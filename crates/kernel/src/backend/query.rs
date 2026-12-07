@@ -90,4 +90,9 @@ impl Queries for Solidcore {
     fn query_ray_known(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         query.ray_known(o, d, accept, reach)
     }
+
+    /// Query with unknown faces localized by their parameter-net enclosures.
+    fn query_ray_known_localized(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        query.ray_known_localized(o, d, accept, reach)
+    }
 }

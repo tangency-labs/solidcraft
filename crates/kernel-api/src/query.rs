@@ -108,7 +108,11 @@ pub trait Queries: Backend {
     /// As `query_ray`, but answering what it can: the meetings with every face the ray meets
     /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
     /// meeting given is certain; the untested face could come before it.
+    /// An unreadable surface always leaves the answer incomplete, even where its parameter net
+    /// lies clear of the ray.
     fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
+    /// As `query_ray_known`, localizing unknown faces by parameter-net enclosures.
+    fn query_ray_known_localized(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
 
     /// Whether face `face`'s NURBS form turns its natural normal against its surface's: a
     /// shell's `forward` is about the face's surface, so the side the form is used on is

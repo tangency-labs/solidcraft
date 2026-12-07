@@ -152,9 +152,16 @@ impl<'a> Query<'a> {
     /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
     /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
     /// meeting given is certain; the untested face could come before it.
+    /// An unreadable surface always leaves the answer incomplete, even where its parameter net
+    /// lies clear of the ray.
     #[must_use]
     pub fn ray_known(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         kernel().query_ray_known(&self.form, o, d, accept, reach)
+    }
+
+    /// Query with unknown faces localized by their parameter-net enclosures.
+    pub fn ray_known_localized(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        kernel().query_ray_known_localized(&self.form, o, d, accept, reach)
     }
 }
 
