@@ -279,7 +279,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 mod named_selection;
 mod notes;
-mod open_saved_model;
+pub(crate) mod open_saved_model;
 mod parts;
 mod plugin;
 #[cfg(test)]
