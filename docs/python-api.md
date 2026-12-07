@@ -149,6 +149,44 @@ python/
   bench/             the experiment below
 ```
 
+### Export a named face selection to STEP
+
+Select the exterior faces of the air box, save them as a Named Selection called `outer`, and
+save the design. Run this example from the directory containing `airbox.sc`. Replace the
+body names with the placed body names in your design.
+
+```python
+import solidcraft as sc
+
+group = "outer"
+bodies = ["Air", "Magnet", "Steel"]
+
+with sc.headless("airbox.sc") as design:
+    restored = design.call("named_selection.apply", selection=group)
+    if restored["skipped"] or not restored["selected"]:
+        raise ValueError(f"{group!r} has missing faces or is empty. Update the selection.")
+
+    selection = design.call("selection.get", detail=True)
+    if selection.get("detail_limit") is not None:
+        raise ValueError(f"{group!r} exceeds the selection detail limit.")
+
+    face_names = {}
+    for item in selection["items"]:
+        if item["type"] != "face" or not item.get("name"):
+            raise ValueError(f"{group!r} must contain only CAD faces with persistent names.")
+        body = item["body"]
+        if body not in bodies:
+            raise ValueError(f"Add {body!r} to the list of bodies to export.")
+        face_names.setdefault(body, {})[item["name"]] = group
+
+    design.call("file.export_step", path="airbox.step", bodies=bodies, face_names=face_names)
+```
+
+The headless session resolves the saved faces without changing the selection in the desktop app.
+The explicit body list writes a flat STEP file and includes the magnet and steel even though their
+faces are outside the saved selection. Each selected face gets the STEP name `outer`, which
+Netgen can use as a boundary name.
+
 ### Transport
 
 The client is an MCP client of `solidcraft-cli mcp`, the same server agents use, over stdio. There
