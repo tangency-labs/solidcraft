@@ -1210,8 +1210,6 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
 
 // ---- Sheets swept from sketch curves ------------------------------------------------------
 
-/// Most curve chains one surface sweep takes.
-
 /// A sketch segment with its number across all the chains (chain after chain).
 type Numbered = (Seg2, usize);
 
