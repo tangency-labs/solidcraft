@@ -11,8 +11,8 @@
 //! places the mirrored occurrence again whenever the design changes, so it follows its source
 //! and the plane.
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{Body, PointClass};
 
