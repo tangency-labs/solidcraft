@@ -1,9 +1,10 @@
 //! The heap a record holds: what keeping a record costs a cache with a byte budget.
 //!
 //! Every list is counted by its capacity, so the count is the bytes the allocator gave the record,
-//! not only the ones in use. A blend definition is counted by the numbers it holds
-//! ([`blend::BlendDefinition::items`]), each one `f64`: the definitions are many small records,
-//! and their numbers are what grows.
+//! not only the ones in use. A blend definition is counted by its items
+//! ([`blend::BlendDefinition::items`]), each one a 3D point (`[f64; 3]`): `items` counts a control
+//! point once and a knot or a weight once, so a net's points, which are what grows, are charged
+//! what they hold, and its knots and weights a little more.
 
 use std::mem::size_of;
 
@@ -125,7 +126,7 @@ fn surface(s: &Surface) -> usize {
             size_of::<Curve>().saturating_add(curve(profile))
         }
         Surface::Blend { definition } => size_of::<blend::BlendDefinition>()
-            .saturating_add(definition.items().saturating_mul(size_of::<f64>())),
+            .saturating_add(definition.items().saturating_mul(size_of::<[f64; 3]>())),
         Surface::Sweep { definition } => {
             size_of::<SweepDefinition>().saturating_add(sweep(definition))
         }
