@@ -11779,8 +11779,16 @@ fn saved_tapped_holes_without_the_skipped_thread_note_rebuild() {
     assert_ne!(current, legacy);
     let old_chain = model.result(id).unwrap().fingerprint ^ current ^ legacy;
     let features = saved.records["features"].as_array_mut().unwrap();
+    let record = features.last_mut().unwrap();
+    record.as_object_mut().unwrap().remove("warning");
+    assert!(Model::adopt(&doc, &saved).is_ok(), "the missing note alone does not invalidate the saved hash");
+    let features = saved.records["features"].as_array_mut().unwrap();
     features.last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old_chain:016x}"));
     assert!(Model::adopt(&doc, &saved).is_err(), "old fingerprint must reject the saved tapped hole");
+    // The reopen path: reuse what is adopted, then evaluate.
+    let mut reopened = Model::adopt(&doc, &saved).unwrap_or_else(|_| Model::new());
+    reopened.evaluate(&doc);
+    assert!(reopened.result(id).unwrap().warning.as_deref().is_some_and(|w| w.contains(note)), "{:?}", reopened.result(id).unwrap().warning);
     let rebuilt = built(&doc);
     assert!(rebuilt.result(id).unwrap().warning.as_deref().is_some_and(|w| w.contains(note)));
 }
