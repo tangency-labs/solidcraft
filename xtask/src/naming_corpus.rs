@@ -1,5 +1,6 @@
-//! `cargo xtask naming-corpus --kernel NAME [--loopback-operations] [--strict] [--report FILE]`:
-//! the naming corpus on solidcore and again on another kernel, each design compared
+//! `cargo xtask naming-corpus --kernel NAME [--loopback-operations | --route SPEC] [--strict] [--report FILE]`:
+//! the naming corpus on solidcore and again on another kernel (or with only the operations a
+//! route names on it, `--route fillet=loopback`: `NAMING_CORPUS_KERNEL_ROUTE`), each design compared
 //! (`NAMING_CORPUS_KERNEL`, `apps/solidcraft-cli/tests/naming_corpus.rs`;
 //! `docs/design/kernel-layer.md` §8, "One comparison table"). One command for what otherwise takes
 //! environment variables, so a check that takes only a cargo command can run it.
@@ -17,7 +18,7 @@ fn feature(kernel: &str) -> Option<&'static str> {
 }
 
 pub fn run(rest: &[&str]) -> Result<(), String> {
-    let (mut kernel, mut operations, mut strict, mut report) = (None, false, false, None);
+    let (mut kernel, mut operations, mut strict, mut report, mut route) = (None, false, false, None, None);
     let mut args = rest.iter();
     while let Some(&a) = args.next() {
         match a {
@@ -25,15 +26,19 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
             "--loopback-operations" => operations = true,
             "--strict" => strict = true,
             "--report" => report = args.next().map(PathBuf::from),
+            "--route" => route = args.next().copied().filter(|r| !r.trim().is_empty()),
             other => return Err(format!("naming-corpus: unknown argument {other}")),
         }
     }
     let kernel = kernel
         .filter(|k| !k.trim().is_empty())
-        .ok_or("usage: cargo xtask naming-corpus --kernel NAME [--loopback-operations] [--strict] [--report FILE]")?;
+        .ok_or("usage: cargo xtask naming-corpus --kernel NAME [--loopback-operations | --route SPEC] [--strict] [--report FILE]")?;
     let feature = feature(kernel).ok_or_else(|| format!("naming-corpus: no kernel {kernel} (loopback, probe)"))?;
     if operations && kernel != "loopback" {
         return Err("naming-corpus: --loopback-operations is for --kernel loopback".into());
+    }
+    if operations && route.is_some() {
+        return Err("naming-corpus: --route sends single operations to the kernel; --loopback-operations sends all of them".into());
     }
     let report = report.unwrap_or_else(|| crate::root().join(format!("target/naming-corpus-{kernel}.txt")));
     let mut c = crate::cargo();
@@ -47,7 +52,13 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
     if strict {
         c.env("NAMING_CORPUS_KERNEL_STRICT", "1");
     }
-    let what = format!("the naming corpus on solidcore and on {kernel}{}", if operations { " with its operations" } else { "" });
+    if let Some(route) = route {
+        c.env("NAMING_CORPUS_KERNEL_ROUTE", route);
+    }
+    let what = match route {
+        Some(route) => format!("the naming corpus on solidcore and on {kernel} for route {route}"),
+        None => format!("the naming corpus on solidcore and on {kernel}{}", if operations { " with its operations" } else { "" }),
+    };
     let ran = crate::run(c, &what);
     match std::fs::read_to_string(&report) {
         Ok(text) => println!("{text}\n(report: {})", report.display()),
@@ -67,6 +78,7 @@ mod tests {
         assert_eq!(feature("missing"), None);
         assert!(run(&["--kernel", "missing"]).is_err());
         assert!(run(&["--kernel", "probe", "--loopback-operations"]).is_err());
+        assert!(run(&["--kernel", "loopback", "--loopback-operations", "--route", "fillet=loopback"]).is_err());
         assert!(run(&[]).is_err());
     }
 }

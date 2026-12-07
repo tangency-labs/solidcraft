@@ -119,16 +119,15 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
     let kernel = kernel.map(str::to_owned).or_else(|| std::env::var(KERNEL_ENV).ok());
     let route = [std::env::var(ROUTE_ENV).ok(), route.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(",");
     #[cfg_attr(not(feature = "backend-loopback"), expect(unused_mut))]
-    let (route, mut kernels, mut notes) = route_of(kernel.as_deref(), Some(&route), &compiled);
+    let (route, mut kernels, notes) = route_of(kernel.as_deref(), Some(&route), &compiled);
     // The loopback's operations routed one by one (`SOLIDCRAFT_KERNEL_ROUTE=fillet=loopback`):
     // a measurement that puts operations on a registered kernel's path one family at a time.
+    // With `SOLIDCRAFT_KERNEL=loopback` too, every body is the loopback's already; without it,
+    // solidcore makes the bodies and the loopback imports each one a routed operation takes,
+    // from its record, as another kernel would.
     #[cfg(feature = "backend-loopback")]
     if route.kernels().contains(&solidcraft_kernel_solidcore::loopback::NAME) {
-        if solidcraft_kernel_solidcore::loopback::on() {
-            kernels.push(Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel));
-        } else {
-            notes.push(format!("{ROUTE_ENV} names the loopback, whose operations run only with {KERNEL_ENV}=loopback; solidcore runs them"));
-        }
+        kernels.push(Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel));
     }
     for note in &notes {
         log::warn!("{note}");

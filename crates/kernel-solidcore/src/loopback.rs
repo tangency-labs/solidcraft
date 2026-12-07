@@ -175,6 +175,21 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         solidcraft_kernel_api::BackendId(NAME)
     }
 
+    /// A solidcore body, from its record alone, as another kernel imports one: what a route
+    /// that sends single operations here (`SOLIDCRAFT_KERNEL_ROUTE=fillet=loopback`) runs them on.
+    /// Only the record crosses (nothing solidcore keeps beside it: its faces' construction
+    /// sources, its rounds), so the run measures what the exchange format carries. Its ids are
+    /// its record's indices.
+    fn import(&self, exported: &Exported) -> Option<Result<solidcraft_kernel_api::Imported, BackendError>> {
+        let body = match Body::from_record_unheld(exported.record.clone()) {
+            Ok(body) => body,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let ids = |n: usize| (0u64..).take(n).collect::<Vec<u64>>();
+        let (faces, edges) = (ids(body.record().faces.len()), ids(body.record().edges.len()));
+        Some(Ok(solidcraft_kernel_api::Imported { body: Arc::new(Loopback { body }), faces, edges }))
+    }
+
     fn fillet(
         &self,
         body: &dyn HeldBody,
@@ -1249,6 +1264,57 @@ mod tests {
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A body solidcore made and the loopback does not hold (no `SOLIDCRAFT_KERNEL=loopback`), sent
+    /// to the loopback for a fillet, a chamfer and a shell, as a route of single operations does:
+    /// imported once from its record and kept with the body for all three, and each result held
+    /// by the loopback with the history solidcore gives the same operation, renumbered over the
+    /// operand's record through the import's ids.
+    #[test]
+    fn a_routed_kernel_imports_a_solidcore_operand_once_and_its_results_name_as_solidcore() {
+        let edge = [Vec3::new(5.0, 0.0, 0.0)];
+        let top = [Vec3::new(5.0, 10.0, 30.0)];
+        let solid = boxed();
+        assert!(solid.held_body().is_none());
+        let want = [crate::fillet(&solid, &edge, 2.0).unwrap(), crate::chamfer(&solid, &edge, 2.0).unwrap(), crate::shell(&solid, &top, 1.0).unwrap()];
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            let first = crate::fillet(&solid, &edge, 2.0).unwrap();
+            let kept = solid.imports.get(NAME, &solid.record).and_then(Result::ok).flatten().expect("imported");
+            let rest = [crate::chamfer(&solid, &edge, 2.0).unwrap(), crate::shell(&solid.clone(), &top, 1.0).unwrap()];
+            let again = solid.imports.get(NAME, &solid.record).and_then(Result::ok).flatten().expect("kept");
+            assert!(Arc::ptr_eq(&kept, &again), "one import serves every operation on the body and its clones");
+            [first, rest[0].clone(), rest[1].clone()]
+        });
+        for (what, got, want) in [("fillet", &got[0], &want[0]), ("chamfer", &got[1], &want[1]), ("shell", &got[2], &want[2])] {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered through the import");
+        }
+        // A copy whose record was replaced shares the kept imports but finds none for its record.
+        let other = Body { record: crate::body::RecordCell::Ready(Arc::new(solid.record().clone())), ..solid.clone() };
+        assert!(Arc::ptr_eq(&other.imports, &solid.imports) && other.imports.get(NAME, &other.record).is_none());
+    }
+
+    /// An import is taken only when it maps the record one to one: one id per face and edge, none
+    /// twice, each one its body's topology has. Anything else is refused, never matched by guessing.
+    #[test]
+    fn an_import_that_does_not_map_the_record_one_to_one_is_refused() {
+        use solidcraft_kernel_api::HeldKernel;
+        let solid = boxed();
+        let exported = Exported { record: solid.record().clone(), history: None };
+        let good = LoopbackKernel.import(&exported).unwrap().unwrap();
+        assert!(crate::held::Exchanged::of(good.clone(), solid.record()).is_ok());
+        let mut short = good.clone();
+        short.faces.pop();
+        let mut twice = good.clone();
+        twice.faces[1] = twice.faces[0];
+        let mut unknown = good.clone();
+        unknown.edges[0] = 999;
+        for (what, bad) in [("a face left out", short), ("a face id twice", twice), ("an edge id its topology lacks", unknown)] {
+            let e = crate::held::Exchanged::of(bad, solid.record()).expect_err(what);
+            assert!(matches!(e, crate::KernelError::Invalid(_)), "{what}: {e}");
+        }
     }
 
     /// With the loopback registered, face operations on a body it holds (offset, move, draft)

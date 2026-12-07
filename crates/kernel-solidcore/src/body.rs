@@ -160,6 +160,16 @@ impl LazyMove {
 }
 
 impl RecordCell {
+    /// Whether `other` is this very record cell (a clone of it), not merely an equal record.
+    pub(crate) fn same(&self, other: &RecordCell) -> bool {
+        match (self, other) {
+            (RecordCell::Ready(a), RecordCell::Ready(b)) => std::sync::Arc::ptr_eq(a, b),
+            (RecordCell::Moved(a), RecordCell::Moved(b)) => std::sync::Arc::ptr_eq(a, b),
+            (RecordCell::Held(a), RecordCell::Held(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// The record as an `Arc` (moved first, when it is moved lazily; exported first, and the
     /// read counted where it was asked, when another kernel holds the body).
     #[track_caller]
@@ -353,6 +363,10 @@ pub struct Body {
     /// again with it. Anything else that makes a body leaves it out, and so does every new
     /// history: the rounds are over the body its history is over.
     pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::Rounds>>,
+    /// The bodies this body's record was imported as into kernels the route asked for an
+    /// operation on it ([`crate::held::Imports`]): once per kernel, shared by clones, each
+    /// answering only for the record it was made of.
+    pub(crate) imports: std::sync::Arc<crate::held::Imports>,
 }
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
@@ -1202,6 +1216,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            imports: std::sync::Arc::default(),
         }
     }
 
@@ -1341,8 +1356,12 @@ impl Body {
     /// the body and gives a topology to find them by; `None` otherwise, or for a face past the
     /// body's faces.
     pub(crate) fn held_face_ids(&self, faces: &[usize]) -> Option<Vec<u64>> {
-        let RecordCell::Held(cell) = &self.record else { return None };
-        let numbering = cell.numbering()?;
+        let numbering = match &self.record {
+            RecordCell::Held(cell) => cell.numbering()?,
+            // A solidcore body imported into the one kernel asked for an operation on it: that
+            // kernel's ids of its record's faces (none when no kernel, or two, imported it).
+            RecordCell::Ready(_) | RecordCell::Moved(_) => return self.imports.only(&self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect()),
+        };
         faces.iter().map(|&f| numbering.face_id(f)).collect()
     }
 
@@ -1676,6 +1695,18 @@ impl Body {
     /// a held operand gives no topology to number its ids by. Not yet checked against the
     /// operands ([`Body::with_history`] does that).
     pub fn kernel_history(&self, operands: Option<&[&Body]>) -> Option<Result<crate::history::History>> {
+        self.kernel_history_over(operands, &[])
+    }
+
+    /// [`Body::kernel_history`] of an operation the kernel ran on `exchanged`, operand by operand:
+    /// an operand it imported ([`crate::held::Exchanged`]) is numbered through the ids its import
+    /// gave each face and edge of the operand's record, every other one as `kernel_history` numbers
+    /// it. An origin on an id the import did not give is an error, never matched by guessing.
+    pub(crate) fn kernel_history_over(
+        &self,
+        operands: Option<&[&Body]>,
+        exchanged: &[Option<&crate::held::Exchanged>],
+    ) -> Option<Result<crate::history::History>> {
         let RecordCell::Held(cell) = &self.record else { return None };
         let given = cell.body.history()?;
         let no_topology = || KernelError::Invalid("a held body gives a history but no topology to number it by".into());
@@ -1686,9 +1717,11 @@ impl Body {
                 None => vec![None; given.operands],
                 Some(bodies) => bodies
                     .iter()
-                    .map(|b| match &b.record {
-                        RecordCell::Held(h) => h.numbering().map(Some).ok_or_else(no_topology),
-                        RecordCell::Ready(_) | RecordCell::Moved(_) => Ok(None),
+                    .enumerate()
+                    .map(|(i, b)| match (exchanged.get(i).copied().flatten(), &b.record) {
+                        (Some(imported), _) => Ok(Some(&imported.numbering)),
+                        (None, RecordCell::Held(h)) => h.numbering().map(Some).ok_or_else(no_topology),
+                        (None, RecordCell::Ready(_) | RecordCell::Moved(_)) => Ok(None),
                     })
                     .collect::<Result<_>>()?,
             };
@@ -2746,6 +2779,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            imports: std::sync::Arc::default(),
         })
     }
 
@@ -2792,6 +2826,7 @@ impl Body {
             meshes: None,
             unchecked: None,
             rounds: None,
+            imports: std::sync::Arc::default(),
         })
     }
 

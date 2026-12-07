@@ -110,6 +110,89 @@ impl HeldCell {
     }
 }
 
+/// A body brought into a kernel the route asks for an operation on it, a kernel that did not make
+/// it ([`solidcraft_kernel_api::HeldKernel::import`]): the body as that kernel holds it, and the
+/// operand's own index (its record's, as the router numbers it) of each of that kernel's face and
+/// edge ids, so an operation's history renumbers over the operand exactly.
+#[derive(Debug)]
+pub(crate) struct Exchanged {
+    pub(crate) cell: HeldCell,
+    pub(crate) numbering: crate::topology::Numbering,
+}
+
+impl Exchanged {
+    /// `imported` (what the kernel gave for `record`), checked: one id per face and edge of the
+    /// record, none twice, each one the imported body's topology has. An error says what does
+    /// not hold; a face is never matched by guessing.
+    pub(crate) fn of(imported: solidcraft_kernel_api::Imported, record: &Brep) -> crate::Result<Exchanged> {
+        let bad = |why: String| crate::KernelError::Invalid(format!("the kernel {} imported a body {why}", imported.body.backend()));
+        let cell = HeldCell::new(imported.body.clone());
+        let Some(own) = cell.numbering() else { return Err(bad("whose topology it does not give".into())) };
+        let index = |ids: &[u64], count: usize, has: &std::collections::HashMap<u64, u32>, what: &str| {
+            if ids.len() != count {
+                return Err(bad(format!("with {} {what} ids for the record's {count}", ids.len())));
+            }
+            let mut map = std::collections::HashMap::with_capacity(ids.len());
+            for (i, &id) in ids.iter().enumerate() {
+                if !has.contains_key(&id) {
+                    return Err(bad(format!("giving {what} {i} the id {id}, which its topology does not have")));
+                }
+                let i = u32::try_from(i).map_err(|_| bad(format!("with more {what}s than 32 bits number")))?;
+                if map.insert(id, i).is_some() {
+                    return Err(bad(format!("giving two {what}s the id {id}")));
+                }
+            }
+            Ok(map)
+        };
+        let faces = index(&imported.faces, record.faces.len(), &own.faces, "face")?;
+        let edges = index(&imported.edges, record.edges.len(), &own.edges, "edge")?;
+        let numbering = crate::topology::Numbering { faces, edges, face_ids: imported.faces, edge_ids: imported.edges, ..Default::default() };
+        Ok(Exchanged { cell, numbering })
+    }
+}
+
+/// The bodies a body was imported as, by kernel ([`Exchanged`]), shared by its clones: a body is
+/// imported into a kernel once, whatever number of operations then ask that kernel for it. Each
+/// is kept with the record it was made of, and answers only for that record (a copy whose record
+/// was replaced shares this and imports its own). `None` where the kernel imports nothing; an
+/// error where it failed, kept too so it is not asked again.
+#[derive(Debug, Default)]
+pub(crate) struct Imports(Mutex<Vec<(&'static str, crate::body::RecordCell, Imported)>>);
+
+/// What one kernel made of one record ([`Imports`]).
+pub(crate) type Imported = Result<Option<Arc<Exchanged>>, String>;
+
+/// How many imports [`Imports`] keeps for the records of one body and its copies (the oldest goes
+/// first): one per kernel on a route is the usual case.
+const KEPT_IMPORTS: usize = 4;
+
+impl Imports {
+    /// What `kernel` made of `record` before, if it was asked.
+    pub(crate) fn get(&self, kernel: &str, record: &crate::body::RecordCell) -> Option<Imported> {
+        let kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.iter().find(|(k, r, _)| *k == kernel && r.same(record)).map(|(_, _, got)| got.clone())
+    }
+
+    /// Keeps what `kernel` made of `record`.
+    pub(crate) fn keep(&self, kernel: &'static str, record: &crate::body::RecordCell, got: Imported) {
+        let mut kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|(k, r, _)| !(*k == kernel && r.same(record)));
+        if kept.len() >= KEPT_IMPORTS {
+            kept.remove(0);
+        }
+        kept.push((kernel, record.clone(), got));
+    }
+
+    /// The one body `record` was imported as, when one kernel imported it; `None` when none did,
+    /// or several did (then the operation names the kernel: [`Imports::get`]).
+    pub(crate) fn only(&self, record: &crate::body::RecordCell) -> Option<Arc<Exchanged>> {
+        let kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut made = kept.iter().filter(|(_, r, _)| r.same(record)).filter_map(|(_, _, got)| got.as_ref().ok().cloned().flatten());
+        let one = made.next()?;
+        made.next().is_none().then_some(one)
+    }
+}
+
 /// A held body's triangles as the mesh a viewport draws: positions and edges as points, the
 /// seams, tangent joins and kept creases it names (none, where it names none), its faces and
 /// edges numbered into the record's order through `numbering` (the kernel's ids, when it gives

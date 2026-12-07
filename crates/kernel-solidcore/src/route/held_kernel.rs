@@ -84,29 +84,115 @@ fn refused(may_refuse: bool, what: &str, kernel: &str, why: String) -> Option<cr
     (may_refuse && fallback() == Fallback::Refuse).then(|| crate::KernelError::Refused { op: what.to_owned(), kernel: kernel.to_owned(), why })
 }
 
-/// Whether the kernel the route asks for operation `what` holds every body of `bodies`, so it
-/// is asked for the operation on them: `None` when no kernel is asked for it (solidcore runs it,
-/// nothing to count); `Some(Ok(kernel))` when it holds them all; and when one is not its body
-/// (solidcore made it, or another kernel), solidcore runs the operation counted as a fallback
-/// ([`fell_back`], [`solidcraft_kernel_api::asked::Outcome::NotHeld`]): `Some(Err(..))` if the
-/// run refuses solidcore's answer, else `None`.
-pub(crate) fn holds_all(bodies: &[&crate::body::Body], what: &str) -> Option<crate::Result<solidcraft_kernel_api::BackendId>> {
-    let kernel = active_backend_for(what)?;
-    let other = bodies.iter().map(|b| b.held_body().map(|h| h.backend())).find(|held| *held != Some(kernel));
-    let Some(other) = other else { return Some(Ok(kernel)) };
-    let of = match other {
-        Some(j) => format!("{j}'s"),
-        None => "solidcore's".to_owned(),
+/// An operand of an operation the route sends to a kernel, as that kernel holds it: its own
+/// body, or a solidcore body it imported for the operation ([`import`]).
+pub(crate) enum Operand<'a> {
+    Own(&'a dyn solidcraft_kernel_api::HeldBody),
+    Imported(std::sync::Arc<crate::held::Exchanged>),
+}
+
+impl Operand<'_> {
+    /// The body as the kernel holds it, to ask it for the operation.
+    pub(crate) fn held(&self) -> &dyn solidcraft_kernel_api::HeldBody {
+        match self {
+            Operand::Own(held) => *held,
+            Operand::Imported(e) => &*e.cell.body,
+        }
+    }
+
+    /// The import, when the kernel imported the operand: what its history is numbered through.
+    pub(crate) fn exchanged(&self) -> Option<&crate::held::Exchanged> {
+        match self {
+            Operand::Own(_) => None,
+            Operand::Imported(e) => Some(e),
+        }
+    }
+}
+
+/// The imports of `operands`, operand by operand ([`crate::Body::kernel_history_over`]).
+pub(crate) fn exchanged<'a>(operands: &'a [Operand<'_>]) -> Vec<Option<&'a crate::held::Exchanged>> {
+    operands.iter().map(Operand::exchanged).collect()
+}
+
+/// Whether the kernel the route asks for operation `what` holds every body of `bodies`, or
+/// imports the solidcore bodies among them ([`import`]), so it is asked for the operation on
+/// them: `None` when no kernel is asked for it (solidcore runs it, nothing to count);
+/// `Some(Ok(operands))` with each body as the kernel holds it; and when one is not its body and
+/// it does not import it (another kernel's body, or a kernel that imports nothing or failed to),
+/// solidcore runs the operation counted as a fallback ([`fell_back`],
+/// [`solidcraft_kernel_api::asked::Outcome::NotHeld`]): `Some(Err(..))` if the run refuses
+/// solidcore's answer, else `None`.
+pub(crate) fn holds_all<'a>(bodies: &[&'a crate::body::Body], what: &str) -> Option<crate::Result<Vec<Operand<'a>>>> {
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    let name = kernel.backend();
+    let mut operands = Vec::with_capacity(bodies.len());
+    for body in bodies {
+        let why = match body.held_body() {
+            Some(held) if held.backend() == name => {
+                operands.push(Operand::Own(held));
+                continue;
+            }
+            // Another kernel's body is not imported: its record is in that kernel's ids, which
+            // a second kernel's import would have to map too (a route of one kernel never has one).
+            Some(held) => format!("{}'s", held.backend()),
+            None => match import(body, &*kernel, what) {
+                Ok(Some(imported)) => {
+                    operands.push(Operand::Imported(imported));
+                    continue;
+                }
+                Ok(None) => "solidcore's".to_owned(),
+                Err(e) => format!("solidcore's, and importing it failed: {e}"),
+            },
+        };
+        solidcraft_kernel_api::asked::counted(what, name.0, solidcraft_kernel_api::asked::Outcome::NotHeld);
+        fell_back(&format!("{what}: {name} does not hold its operand ({})", why.split(',').next().unwrap_or_default()));
+        return refused(true, what, name.0, format!("does not hold its operand (it is {why})")).map(Err);
+    }
+    Some(Ok(operands))
+}
+
+/// `body` (solidcore's) as `kernel` holds it once imported from its record
+/// ([`solidcraft_kernel_api::HeldKernel::import`]): imported the first time an operation `what`
+/// sends it there, counted ([`solidcraft_kernel_api::asked::Outcome::Imported`]) and timed, and
+/// kept with the body ([`crate::held::Imports`]), so each body is imported into each kernel once.
+/// `Ok(None)` when the kernel imports nothing (or the body has no faces: a mesh); an error when
+/// the import failed, panicked or maps the record's faces and edges other than one to one
+/// ([`crate::held::Exchanged::of`]).
+fn import(body: &crate::body::Body, kernel: &dyn HeldKernel, what: &str) -> Result<Option<std::sync::Arc<crate::held::Exchanged>>, String> {
+    if body.is_mesh() {
+        return Ok(None);
+    }
+    let name = kernel.backend().0;
+    if let Some(kept) = body.imports.get(name, &body.record) {
+        return kept;
+    }
+    let started = std::time::Instant::now();
+    let made = crate::guard("import into a routed kernel", || {
+        let record = body.record.arc();
+        let exported = solidcraft_kernel_api::Exported { record: (**record).clone(), history: None };
+        let Some(imported) = solidcraft_kernel_api::asked::bypassed(|| kernel.import(&exported)) else { return Ok(None) };
+        crate::held::Exchanged::of(imported.map_err(crate::KernelError::from)?, record).map(|e| Some(std::sync::Arc::new(e)))
+    });
+    let made = match made {
+        Ok(None) => Ok(None),
+        Ok(Some(e)) => {
+            solidcraft_kernel_api::asked::counted(what, name, solidcraft_kernel_api::asked::Outcome::Imported);
+            solidcraft_kernel_api::asked::import_took(what, name, started.elapsed());
+            Ok(Some(e))
+        }
+        Err(e) => {
+            log::warn!("{what}: the kernel {name} did not import a solidcore body ({e}); solidcore runs it");
+            Err(e.to_string())
+        }
     };
-    solidcraft_kernel_api::asked::counted(what, kernel.0, solidcraft_kernel_api::asked::Outcome::NotHeld);
-    fell_back(&format!("{what}: {kernel} does not hold its operand ({of})"));
-    refused(true, what, kernel.0, format!("does not hold its operand (it is {of})")).map(Err)
+    body.imports.keep(kernel.backend().0, &body.record, made.clone());
+    made
 }
 
 /// [`holds_all`] of one body, giving the body as the asked kernel holds it.
-pub(crate) fn holds<'a>(body: &'a crate::body::Body, what: &str) -> Option<crate::Result<&'a dyn solidcraft_kernel_api::HeldBody>> {
+pub(crate) fn holds<'a>(body: &'a crate::body::Body, what: &str) -> Option<crate::Result<Operand<'a>>> {
     match holds_all(&[body], what)? {
-        Ok(_) => body.held_body().map(Ok),
+        Ok(mut operands) => operands.pop().map(Ok),
         Err(e) => Some(Err(e)),
     }
 }

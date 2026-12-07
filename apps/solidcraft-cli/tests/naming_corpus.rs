@@ -435,21 +435,34 @@ fn compare(ours: &[String], other: &[String]) -> (Compared, Vec<String>) {
 fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option<(Option<String>, Result<(), String>)> {
     let kernel = std::env::var("NAMING_CORPUS_KERNEL").ok().filter(|k| !k.trim().is_empty())?;
     let kernel = kernel.trim();
+    // `NAMING_CORPUS_KERNEL_ROUTE=fillet=<name>`: only the operations the route names on the
+    // kernel (`SOLIDCRAFT_KERNEL_ROUTE`), every other one on solidcore.
+    let route = std::env::var("NAMING_CORPUS_KERNEL_ROUTE").ok().map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
+    let on = match &route {
+        Some(route) => format!("{kernel} (route {route})"),
+        None => kernel.to_owned(),
+    };
     let mut printed = None;
     let verdict = (|| {
         let dir = std::env::temp_dir().join(format!("naming-corpus-{}-{kernel}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| format!("NAMING_CORPUS_KERNEL: {}: {e}", dir.display()))?;
         let other_dump = dir.join("dump.txt");
         let exe = std::env::current_exe().map_err(|e| format!("NAMING_CORPUS_KERNEL: this test's binary: {e}"))?;
-        let run = Command::new(exe)
+        let mut child = Command::new(exe);
+        child
             .args(["corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone", "--exact", "--nocapture"])
             .env_remove("NAMING_CORPUS_KERNEL")
             .env_remove("NAMING_CORPUS_KERNEL_REPORT")
             .env_remove("NAMING_CORPUS_KERNEL_STRICT")
-            .env("SOLIDCRAFT_KERNEL", kernel)
-            .env("NAMING_CORPUS_DUMP", &other_dump)
-            .output()
-            .map_err(|e| format!("NAMING_CORPUS_KERNEL: the run on {kernel} did not start: {e}"))?;
+            .env_remove("NAMING_CORPUS_KERNEL_ROUTE")
+            .env("NAMING_CORPUS_DUMP", &other_dump);
+        // With a route, solidcore makes every body the route does not send to the kernel, and
+        // the kernel takes only the operations the route names (importing their operands).
+        match &route {
+            Some(route) => child.env_remove("SOLIDCRAFT_KERNEL").env("SOLIDCRAFT_KERNEL_ROUTE", route),
+            None => child.env("SOLIDCRAFT_KERNEL", kernel),
+        };
+        let run = child.output().map_err(|e| format!("NAMING_CORPUS_KERNEL: the run on {kernel} did not start: {e}"))?;
         let text = std::fs::read_to_string(&other_dump).map_err(|e| {
             format!("NAMING_CORPUS_KERNEL: the run on {kernel} wrote no dump ({e}); it said:\n{}", String::from_utf8_lossy(&run.stderr))
         })?;
@@ -478,7 +491,7 @@ fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option
             .take_while(|l| l.starts_with("kernel ") || l.starts_with("  "))
             .collect();
         let fell = if fell.is_empty() { String::new() } else { format!("{}\n", fell.join("\n")) };
-        let report = format!("naming corpus on {kernel} against solidcore, {} designs: {}\n{details}{fell}", results.len(), summary.join(", "));
+        let report = format!("naming corpus on {on} against solidcore, {} designs: {}\n{details}{fell}", results.len(), summary.join(", "));
         match std::env::var_os("NAMING_CORPUS_KERNEL_REPORT") {
             Some(path) => std::fs::write(&path, &report)
                 .map_err(|e| format!("NAMING_CORPUS_KERNEL_REPORT: could not write {}: {e}", Path::new(&path).display()))?,
@@ -650,6 +663,19 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         eprintln!("kernel {kernel}: {} fallback(s) to solidcore", fallbacks.iter().map(|(_, n)| n).sum::<u64>());
         for (what, n) in &fallbacks {
             eprintln!("  {n:>6}  {what}");
+        }
+        // Per operation, what the kernel made of what it was asked, and the operands it imported
+        // (a route of single operations) with the time that took.
+        for ((op, by), c) in solidcraft_kernel::held_kernel::counts() {
+            eprintln!(
+                "  {op} on {by}: {} made, {} declined, {} failed, {} on operands not its own, {} imported in {:.3} s",
+                c.made,
+                c.declined,
+                c.failed,
+                c.not_held,
+                c.imported,
+                std::time::Duration::from_nanos(c.import_nanos).as_secs_f64()
+            );
         }
     }
     let mut problems = Vec::new();

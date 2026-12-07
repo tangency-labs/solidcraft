@@ -293,11 +293,13 @@ fn report_kernel(kernel: &str) {
     }
     for ((op, by), c) in solidcraft_engine::kernel::held_kernel::counts() {
         solidcraft_engine::note!(
-            "  {op} on {by}: {} made, {} declined, {} failed, {} on operands not its own",
+            "  {op} on {by}: {} made, {} declined, {} failed, {} on operands not its own, {} operand(s) imported in {:.3} s",
             c.made,
             c.declined,
             c.failed,
-            c.not_held
+            c.not_held,
+            c.imported,
+            std::time::Duration::from_nanos(c.import_nanos).as_secs_f64()
         );
     }
     let reads = solidcraft_engine::kernel::record_reads();

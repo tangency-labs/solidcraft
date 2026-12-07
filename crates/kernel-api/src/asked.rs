@@ -187,9 +187,12 @@ pub enum Outcome {
     Declined,
     /// It failed or panicked: solidcore ran it.
     Failed,
-    /// It was not asked: an operand is not its body (solidcore's, or another kernel's), so
-    /// solidcore ran it.
+    /// It was not asked: an operand is not its body (solidcore's, or another kernel's) and it
+    /// did not import it, so solidcore ran it.
     NotHeld,
+    /// An operand was not its body, and it imported it ([`crate::HeldKernel::import`]) to be
+    /// asked: once per body and kernel, counted against the operation that first needed it.
+    Imported,
 }
 
 /// Per operation and kernel, how often it was asked and what came of it ([`counts`]).
@@ -200,6 +203,10 @@ pub struct Counts {
     pub failed: u64,
     /// Routed to the kernel, but an operand was not its body.
     pub not_held: u64,
+    /// Operands the kernel imported to be asked for the operation ([`Outcome::Imported`]).
+    pub imported: u64,
+    /// The time those imports took, in nanoseconds ([`import_took`]).
+    pub import_nanos: u64,
 }
 
 static COUNTS: Mutex<BTreeMap<(String, String), Counts>> = Mutex::new(BTreeMap::new());
@@ -213,7 +220,16 @@ pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
         Outcome::Declined => c.declined += 1,
         Outcome::Failed => c.failed += 1,
         Outcome::NotHeld => c.not_held += 1,
+        Outcome::Imported => c.imported += 1,
     }
+}
+
+/// Adds the time one import of an operand of `op` into `kernel` took ([`Counts::import_nanos`]):
+/// what exchanging bodies into a kernel the route asks costs a run.
+pub fn import_took(op: &str, kernel: &str, took: std::time::Duration) {
+    let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let c = all.entry((op.to_owned(), kernel.to_owned())).or_default();
+    c.import_nanos = c.import_nanos.saturating_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
 }
 
 /// Every ask since the program started, by (operation, kernel): what a run on a route reports,
