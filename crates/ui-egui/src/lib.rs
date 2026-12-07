@@ -6177,6 +6177,10 @@ impl SolveApp {
     }
 
     fn request_must_hold(&self, req: &ControlRequest, waits: bool, shot_waits: bool) -> bool {
+        self.request_must_hold_for(req, control_job::JobTarget::App, waits, shot_waits)
+    }
+
+    fn request_must_hold_for(&self, req: &ControlRequest, target: control_job::JobTarget, waits: bool, shot_waits: bool) -> bool {
         shot_waits
             || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
             // An in-place link or point-cloud reload updates the shown design asynchronously (e.g.
@@ -6184,6 +6188,7 @@ impl SolveApp {
             // rather than reading stale geometry.
             || (control_job::reads_design_contents(req)
                 && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
+            || self.copy_read_answering_full(req, target)
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.
@@ -6326,6 +6331,10 @@ impl SolveApp {
                 if control_job::is_read_only_request(&req)
                     && !(control_job::reads_design_contents(&req)
                         && self.docs.slot_for_tab(tab_id).is_some_and(|s| self.file_load.holds_tab(tab_id, s.session.path.as_deref())))
+                    && !(self.apply_off_thread.is_some()
+                        && self.docs.slot_for_tab(tab_id).is_some_and(|s| {
+                            s.jobs.chat_jobs.answering.len() >= control_job::MAX_ANSWERING && control_job::copy_read_for(&s.session, &req).is_some()
+                        }))
                 {
                     self.run_background_control_request(ctx, tab_id, req);
                     continue;
@@ -6373,8 +6382,17 @@ impl SolveApp {
             }
             let waits = self.control_waits();
             let shot_waits = self.control_shot_waits();
-            let control_ready = self.control_held.front().filter(|req| !self.request_must_hold(req, waits, shot_waits)).map(|r| r.serial);
-            let chat_ready = self.chat_jobs.held.front().filter(|req| !self.request_must_hold(req, waits, shot_waits)).map(|r| r.serial);
+            let control_ready = self
+                .control_held
+                .front()
+                .filter(|req| !self.request_must_hold_for(req, control_job::JobTarget::App, waits, shot_waits))
+                .map(|r| r.serial);
+            let chat_ready = self
+                .chat_jobs
+                .held
+                .front()
+                .filter(|req| !self.request_must_hold_for(req, control_job::JobTarget::Chat, waits, shot_waits))
+                .map(|r| r.serial);
             let next = match (control_ready, chat_ready) {
                 (Some(a), Some(b)) => Some(if a <= b { control_job::JobTarget::App } else { control_job::JobTarget::Chat }),
                 (Some(_), None) => Some(control_job::JobTarget::App),
