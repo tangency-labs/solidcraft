@@ -100,7 +100,8 @@
 //!   iso-curve against the solved middle section's envelope steer, and a span they pass
 //!   is kept only on a proved bound over its whole rectangle of the skin against the
 //!   interpolated ball family `R` through the solved sections about it (`skin_bound`,
-//!   Bernstein enclosures with their rounding), not against the round's true balls; a span
+//!   Bernstein enclosures with their rounding; with "Certify geometry" off the samples alone
+//!   keep it), not against the round's true balls; a span
 //!   over the tolerance, or not proved, takes its middle section as a station, and the
 //!   skin is built again. That `R` is the round's true family between its solved sections
 //!   is argued, not bounded, and the kept span is not marked certified: a peak or kink of
@@ -162,7 +163,7 @@ use crate::surface::surface::p2::{drop_vectors, TsectCurveType};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, EdgeId};
-use skin_bound::{Ball, BallFamily};
+use skin_bound::{Ball, BallFamily, SpanProofs};
 
 const OP_VALUES: &str = "blend::fillet_intersector::FilletIntersector::compute_point_values";
 const OP_DELTA: &str = "blend::fillet_intersector::FilletIntersector::compute_point_values_delta";
@@ -2190,6 +2191,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         let mut round = 0;
         // (#15482) each span's middle section, kept across the rounds
         let mut mid_sections = MidSections::new();
+        // and each span's proved bound, for a span the next round builds the same
+        let mut proved = SpanProofs::new();
         let built = loop {
             k.check_cancelled(OP_FLUSH)?;
             out.deviations.truncate(deviations);
@@ -2223,7 +2226,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 splits,
                 worst,
                 not_finite_at,
-            } = self.skin_splits(solver, k, &pnts, &skins, &mut mid_sections)?;
+            } = self.skin_splits(solver, k, &pnts, &skins, &mut mid_sections, &mut proved)?;
             if splits.is_empty() {
                 break built;
             }
@@ -2352,7 +2355,11 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
     /// [`EnvelopeCone`], the envelope of the section's ball family to first order, by its
     /// closed-form distance.
     ///
-    /// The samples only steer (they split a span, never keep one). A span they pass is
+    /// With "Certify geometry" off ([`Kernel::uncertified`]) the samples decide: a span they
+    /// pass is kept, as a round's nets are refined by sampling their definition then
+    /// (`docs/definitions-and-certificates.md` §4.7), and the bound below is not proved.
+    ///
+    /// With it on, the samples only steer (they split a span, never keep one). A span they pass is
     /// kept only where [`skin_bound::span_bound`] proves the skin over the span's whole
     /// rectangle within the tolerance of the interpolated ball family `R` through the solved
     /// balls about it (its stations, its middle and, past a station where the round goes on
@@ -2389,6 +2396,12 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
     /// same span lands within rounding of the first (the solver carries state between
     /// solves), so the kept section is the first solve's.
     ///
+    /// `proved` holds the bounds [`skin_bound::span_bound`] proved in earlier rounds of the
+    /// same curve, by everything a bound is a function of (the family through the span's
+    /// balls, the skin's pieces over the span and the tolerance, by their bits): a span the
+    /// next round builds with the same skin and the same balls takes its bound from there, the
+    /// same bound to the bit, and only the spans the new stations changed are proved again.
+    ///
     /// # Errors
     ///
     /// [`BlendFailure::StationDidNotConverge`] where the middle section's one solve, from
@@ -2405,6 +2418,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         pnts: &[TsectPnt],
         skins: &[&Surface],
         mid_sections: &mut MidSections,
+        proved: &mut SpanProofs,
     ) -> Result<SkinCheck> {
         let tol = self.base.base.this_approx_tol_3d;
         let (Some(first), Some(last)) = (pnts.first(), pnts.last()) else {
@@ -2623,6 +2637,12 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             if let Some(slot) = mid_balls.get_mut(j) {
                 *slot = Some(section_ball(mid.crv_pos(), rails, at));
             }
+            // ("Certify geometry" off, the samples decide: a span they pass is kept, as the
+            // nets of a round are refined by sampling their definition then, §4.7 of
+            // docs/definitions-and-certificates.md; the proof below runs only with it on)
+            if held && k.uncertified() {
+                continue;
+            }
             if held {
                 let mut mid = mid;
                 mid.curve_parameter = at;
@@ -2686,6 +2706,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                             [domain.min().y, domain.max().y],
                             tol,
                             &binomials,
+                            proved,
                         )?,
                         None => f64::INFINITY,
                     }
@@ -4822,7 +4843,14 @@ mod tests {
         pnts: &[TsectPnt],
         skins: &[&Surface],
     ) -> Result<SkinCheck> {
-        fi.skin_splits(mock, k, pnts, skins, &mut MidSections::new())
+        fi.skin_splits(
+            mock,
+            k,
+            pnts,
+            skins,
+            &mut MidSections::new(),
+            &mut SpanProofs::new(),
+        )
     }
 
     /// A span whose skin was kept is not solved again in the next round (#15482): its

@@ -401,7 +401,7 @@ fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
 pub(crate) const IN_DESIGN_USERS: [&str; 6] = ["bodies", "faces", "components", "material_bodies", "imported_bodies", "imported_faces"];
 
 /// "Material, imported": where an In This Design look comes from, in the user's language.
-fn sources_text(app: &SolveApp, sources: &[String]) -> String {
+pub(crate) fn sources_text(app: &SolveApp, sources: &[String]) -> String {
     let words: Vec<&str> = sources
         .iter()
         .filter_map(|s| match s.as_str() {
