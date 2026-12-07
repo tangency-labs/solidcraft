@@ -1004,6 +1004,10 @@ fn uv_budget(
     if !(g.is_finite() && g > 0.0) {
         return Ok(Err(TraceSkip::NoExtent { member }));
     }
+    // (a clamp's move within the boxes' growth: both points the bound reads in one box)
+    if clamped.as_ref().is_some_and(|(_, delta)| *delta > g) {
+        return Ok(Err(TraceSkip::OffDomain { member }));
+    }
     let p = c.degree();
     let knots = c.knots();
     let (mut lu, mut lv) = (0.0_f64, 0.0_f64);
