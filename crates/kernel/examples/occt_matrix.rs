@@ -68,20 +68,33 @@ fn piece(b: Result<Vec<Body>>, i: usize) -> Result<Option<Body>> {
     Ok(b?.into_iter().nth(i))
 }
 
+/// The plane through `origin` square to `normal`, its x axis the world x (or y, for a normal near
+/// x) made square to the normal: `None` for a zero normal.
+fn plane_square_to(origin: Vec3, normal: Vec3) -> Option<Plane> {
+    let dot = |a: Vec3, b: Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
+    let unit = |a: Vec3| {
+        let len = dot(a, a).sqrt();
+        (len > 1e-12).then(|| a * (1.0 / len))
+    };
+    let n = unit(normal)?;
+    let along = if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+    let x = unit(along - n * dot(along, n))?;
+    let y = Vec3::new(n.y * x.z - n.z * x.y, n.z * x.x - n.x * x.z, n.x * x.y - n.y * x.x);
+    Some(Plane { origin, x, y })
+}
+
 /// A split of `body` by the plane through `origin` square to `normal`.
 fn split(body: Result<Body>, origin: Vec3, normal: Vec3) -> Result<Vec<Body>> {
-    use solidcraft_geom::PlaneGeom as _;
-    let plane = Plane::from_normal(origin, normal).ok_or_else(|| solidcraft_kernel::KernelError::Invalid("no plane".into()))?;
+    let plane = plane_square_to(origin, normal).ok_or_else(|| solidcraft_kernel::KernelError::Invalid("no plane".into()))?;
     solidcraft_kernel::split_body(&body?, &solidcraft_kernel::SplitTool::Plane(plane))
 }
 
 /// A 10 square sheet on XY (with a hole of r 2 in its middle when `holed`), trimmed by the plane
 /// x = 3 (or x = 5 with the hole), keeping the side of x = 9.
 fn trimmed(holed: bool) -> Result<Option<Body>> {
-    use solidcraft_geom::PlaneGeom as _;
     let holes = if holed { vec![Loop2::circle(Vec2::new(5.0, 5.0), 2.0)] } else { vec![] };
     let sheet = solidcraft_kernel::patch_region(&Plane::XY, &Region2 { outer: rect(0.0, 0.0, 10.0, 10.0), holes })?;
-    let plane = Plane::from_normal(v(if holed { 5.0 } else { 3.0 }, 0.0, 0.0), v(1.0, 0.0, 0.0))
+    let plane = plane_square_to(v(if holed { 5.0 } else { 3.0 }, 0.0, 0.0), v(1.0, 0.0, 0.0))
         .ok_or_else(|| solidcraft_kernel::KernelError::Invalid("no plane".into()))?;
     some(solidcraft_kernel::trim_keep(&sheet, &solidcraft_kernel::SplitTool::Plane(plane), solidcraft_kernel::TrimKeep::Side(v(9.0, 5.0, 0.0))))
 }
