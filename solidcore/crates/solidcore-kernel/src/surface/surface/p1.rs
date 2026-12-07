@@ -2771,12 +2771,15 @@ impl Surface {
     /// Not upstream (`SmSurface::OffsetCollapses`, WR-464): whether the offset by
     /// `signed_offset_distance` shrinks a cone, cylinder, sphere or torus onto its spine
     /// (radius below `tol`), or a surface of revolution of one circular arc onto the arc's
-    /// centre or past it (`revolution_offset_collapses`, WR-567): the cases where
-    /// [`Self::create_offset_surface`] gives no surface. `false` for every other surface.
+    /// centre or past it (`revolution_offset_collapses`, WR-567), or a round of the ball's
+    /// circle or of an exact class whose radius it moves to zero or past it (whatever its
+    /// kind): the cases where [`Self::create_offset_surface`] gives no surface. `false` for
+    /// every other surface.
     ///
     /// # Errors
     ///
-    /// Those of the NURB conversion of the kind.
+    /// Those of the NURB conversion of the kind; for a round, those of reading which side
+    /// its ball is on.
     pub fn offset_collapses(
         &self,
         k: &Kernel,
@@ -2795,6 +2798,23 @@ impl Surface {
                 tol,
             )? {
                 return Ok(offset);
+            }
+        }
+        // an exact round (#19077), as `create_offset_surface` builds it: its radius moved to
+        // zero or past it, else its kind's offset (a chord offsets as its kind alone)
+        if let Some(crate::surface::procedural_blend::BlendRef::Exact { round, .. }) =
+            self.procedural_blend()
+        {
+            if round.class() != crate::surface::procedural_blend::exact::ExactClass::Chord
+                && crate::surface::procedural_blend::offset::exact_collapses(
+                    k,
+                    self,
+                    round,
+                    signed_offset_distance,
+                    tol,
+                )?
+            {
+                return Ok(true);
             }
         }
         Ok(match self.kind_with_nurb(k)? {
