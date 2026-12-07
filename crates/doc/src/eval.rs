@@ -29414,10 +29414,37 @@ fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Resu
     if comp == 0 && !doc.occurrences.is_empty() {
         // Where the design has each body: what is built on it must not depend on the pose a
         // flexible subassembly stands in (`Document::placements_as_designed`).
-        return Ok(std::borrow::Cow::Owned(world_state_as_designed(doc, st)?));
+        return Ok(std::borrow::Cow::Owned(designed_world_reusing(doc, st)?));
     }
     state_in_frame(doc, st, comp)
 }
+
+/// [`world_state_as_designed`] for [`construction_state`], placing again only the bodies its last
+/// call in this evaluation did not place. Each root construction, Move turn and pattern on an edge
+/// of a design with components built the whole placed model afresh, one B-rep transform per placed
+/// body, though the bodies of the components rarely change between two of them (#28144).
+///
+/// The model is the one placing every body gives: a body is taken from the evaluator's
+/// [`FrameBodies`] only when it is the very same body (its shared mesh and data, colour, paint and
+/// split lines) under the very same matrix, bit for bit ([`PlacedBodies::taken`], as
+/// [`world_state_reusing`] does for the model shown), and placing a body reads nothing else; every
+/// other part of the model (names, frames, sketches, constructions, threads) is worked out again.
+/// A body that fails to be placed is never kept, so it fails again with the same error.
+fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState> {
+    let cache = st.frame_bodies.upgrade();
+    // Not held while the bodies are placed: copies of the evaluator may share the cache, and one
+    // that finds it taken places its bodies afresh.
+    let mut placed = cache.as_ref().map(|c| std::mem::take(&mut c.lock().unwrap_or_else(|e| e.into_inner()).designed)).unwrap_or_default();
+    let world = world_state_placed(doc, st, &mut placed, doc.placements_as_designed(), false);
+    if let Some(c) = &cache {
+        c.lock().unwrap_or_else(|e| e.into_inner()).designed = placed;
+    }
+    world
+}
+
+#[cfg(test)]
+#[path = "eval_construction_state_tests.rs"]
+mod construction_state_tests;
 
 /// The line a Move's turn picked on the edge or round face `about` turns about now: where `about`
 /// is in the model before the move, pointing the way the saved `axis` does, so the turn keeps its
@@ -30177,6 +30204,9 @@ pub(crate) struct FrameBodies {
     pending: bool,
     /// Entries changed since the last superseded-form release sweep.
     dirty: bool,
+    /// The bodies the last [`construction_state`] of this evaluation placed where the design has
+    /// them ([`designed_world_reusing`]). An evaluation starts without them.
+    designed: PlacedBodies,
 }
 
 impl FrameBodies {
@@ -30186,10 +30216,11 @@ impl FrameBodies {
     /// An evaluation begins; its generation starts when it first moves a body.
     pub(crate) fn next_generation(&mut self) {
         self.pending = true;
+        self.designed = PlacedBodies::default();
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.now.by_source.is_empty() && self.before.by_source.is_empty()
+        self.now.by_source.is_empty() && self.before.by_source.is_empty() && self.designed.by_source.is_empty()
     }
 
     pub(crate) fn take_dirty(&mut self) -> bool {
@@ -30200,7 +30231,7 @@ impl FrameBodies {
     /// `keep_ids` (the model's active and rolled-back states).
     pub(crate) fn release_superseded(&self, keep_ids: &std::collections::HashSet<usize>) {
         self.before.release_superseded(keep_ids);
-        for (source, moved) in self.now.by_source.values() {
+        for (source, moved) in self.now.by_source.values().chain(self.designed.by_source.values()) {
             if !keep_ids.contains(&source.body.solid_id()) && !keep_ids.contains(&moved.body.solid_id()) {
                 moved.body.release_kernel_form();
             }
@@ -30211,6 +30242,7 @@ impl FrameBodies {
     pub(crate) fn release_kernel_forms(&self) {
         self.now.release_kernel_forms();
         self.before.release_kernel_forms();
+        self.designed.release_kernel_forms();
     }
 
     fn begin(&mut self) {
@@ -30396,6 +30428,8 @@ fn world_state_placed(
     // command in a design with placed components more than the copies.
     let reused: Vec<_> = jobs.iter().map(|(b, bm, name)| placed_before.taken(b, bm, name)).collect();
     let fresh: Vec<_> = jobs.iter().zip(&reused).filter(|(_, r)| r.is_none()).map(|(job, _)| job).collect();
+    #[cfg(test)]
+    construction_state_tests::count_placed(fresh.len());
     let mut placed_fresh = kernel::map_on_threads(&fresh, 16, |(b, bm, name)| placed_before.placed(b, bm, name.clone())).into_iter();
     let mut moved = reused.into_iter().map(|r| match r {
         Some(placed) => Some(Ok(placed)),
