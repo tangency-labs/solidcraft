@@ -70,9 +70,9 @@
 //! A piece whose rail middle is itself farther than the tolerance from the surface (by its
 //! projection, which only steers here) is not halved: no correspondence brings it within the
 //! tolerance, and its bound stands. Nor is a piece with an end farther than the tolerance from
-//! its rail point: that end (a cut's node, placed on the line, so off the rail by the slide)
-//! stays an end of one half, and `D` there is the first or last coefficient of that half's
-//! bound (#25084: on a loft whose surface has knot lines close together along the rail, each
+//! its rail point (by a point evaluation of each, which also only steers): that end (mostly a
+//! cut's node, placed on the line, so off the rail by the slide) stays an end of one half, and
+//! `D` there is the first or last control point of that half's bound (#25084: on a loft whose surface has knot lines close together along the rail, each
 //! halving crossed them again, and the cuts' new nodes were halved until the pieces ran out).
 //! The largest bound over the pieces is returned: the caller decides (a station there, or a
 //! refusal).
@@ -559,7 +559,8 @@ fn cut(seg: Segment, pieces: &[Piece], rail_knots: &[f64]) -> Option<Vec<Segment
 /// surface's seam where they lie on either side of it); a piece whose bound is above `tol` is
 /// halved at the rail's middle parameter, its new node the rail's point there found on the
 /// surface (by projection, not trusted: the bound holds for any correspondence), at most
-/// [`MAX_HALVINGS`] times (module docs). Returns the largest bound over the pieces.
+/// [`MAX_HALVINGS`] times, unless an end of it or the rail's middle is farther than `tol` from
+/// the other (module docs). Returns the largest bound over the pieces.
 ///
 /// # Errors
 ///
@@ -623,15 +624,20 @@ pub fn span_bound(
             piece, span, *range, rail.err, seg.uv0, seg.uv1, seg.t0, seg.t1, &bi,
         )? + slack;
         if bound > tol && seg.depth < MAX_HALVINGS {
-            // An end farther than the tolerance from its rail point (a cut's node, on the line
-            // where the correspondence slides) stays an end of one half, and `D` there is a
-            // coefficient of that half's bound: no halving brings it within the tolerance, so
-            // the piece's bound stands (the caller adds a station there).
-            let off = |uv: Point2, t: f64| -> Result<bool> {
-                let on_surface = surf.evaluate_point(k, uv)?;
-                Ok(on_surface.distance(rail_curve.evaluate_point(k, t)?) > tol)
+            // An end farther than the tolerance from its rail point (a cut's node on the line
+            // where the correspondence slides, or any other) stays an end of one half, and `D`
+            // there is the first or last control point of that half's bound: no halving brings
+            // it within the tolerance, so the piece's bound stands (the caller adds a station
+            // there). The distance only steers, as the rail middle's below: an end that does not
+            // evaluate is taken as on the rail, and the piece is halved as before.
+            let off = |uv: Point2, t: f64| match (
+                surf.evaluate_point(k, uv),
+                rail_curve.evaluate_point(k, t),
+            ) {
+                (Ok(on_surface), Ok(on_rail)) => on_surface.distance(on_rail) > tol,
+                _ => false,
             };
-            if off(seg.uv0, seg.t0)? || off(seg.uv1, seg.t1)? {
+            if off(seg.uv0, seg.t0) || off(seg.uv1, seg.t1) {
                 worst = worst.max(bound);
                 continue;
             }
@@ -2225,14 +2231,15 @@ mod halving_tests {
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::b_spline_surface::BSplineSurface;
 
-    /// The plane z = 0 as `(100 u, 10 v, 0)`, bilinear, in 64 even spans along u.
-    fn plane() -> Surface {
+    /// The plane z = 0 as `(100 u, 10 v, 0)`, bilinear, in `spans` even spans along u.
+    fn plane(spans: u32) -> Surface {
+        let n = f64::from(spans);
         let mut u = vec![0.0];
-        u.extend((0..=64_u32).map(|i| f64::from(i) / 64.0));
+        u.extend((0..=spans).map(|i| f64::from(i) / n));
         u.push(1.0);
-        let net = (0..=64_u32)
+        let net = (0..=spans)
             .map(|i| {
-                let x = 100.0 * f64::from(i) / 64.0;
+                let x = 100.0 * f64::from(i) / n;
                 vec![
                     CPoint::new(x, 0.0, 0.0, NOW),
                     CPoint::new(x, 10.0, 0.0, NOW),
@@ -2254,20 +2261,10 @@ mod halving_tests {
         NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
     }
 
-    /// Between two nodes on the rail, its ends, the line in (u, v) runs at an even speed and
-    /// the rail's parameter at its own, so the correspondence slides along the rail by
-    /// `100 tau - (50 tau + 50 tau^2) = 50 tau (1 - tau)`, 12.5 at its middle. The piece is cut
-    /// at each of the plane's 63 knot lines, and each cut's node, on the line and at the rail's
-    /// parameter there, is off the rail by that slide: every piece has an end farther than the
-    /// tolerance from the rail. A piece's bound holds the distance at its ends, so no
-    /// halving brings such a piece within the tolerance: the bound is of the pieces as cut, at
-    /// least the 12.5 of the middle node and finite, not the budget of pieces spent on
-    /// halvings that cannot lower it (#25084: a four-rail loft's skin, its knot lines close
-    /// together along its rails, spent the budget on such spans round after round).
-    #[test]
-    fn a_piece_with_an_end_off_the_rail_is_not_halved() {
+    /// The bound of the span between the rail's ends on the plane in `spans` spans.
+    fn bound_on(spans: u32) -> f64 {
         let k = Kernel::default();
-        let surf = plane();
+        let surf = plane(spans);
         let nurb = rail();
         let rail_curve = crate::curve::curve::Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
         let start = Point3::new(0.0, 5.0, 0.0);
@@ -2281,9 +2278,35 @@ mod halving_tests {
             uv: Point2::new(1.0, 0.5),
         };
         let patches = BezierPatches::of(&k, &surf).unwrap();
-        let bound =
-            span_bound(&k, &surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap();
+        span_bound(&k, &surf, &patches, &rail_curve, &spans, start, a, b, 0.01).unwrap()
+    }
+
+    /// Between two nodes on the rail, its ends, the line in (u, v) runs at an even speed and
+    /// the rail's parameter at its own, so the correspondence slides along the rail by
+    /// `100 tau - (50 tau + 50 tau^2) = 50 tau (1 - tau)`, 12.5 at its middle. The piece is cut
+    /// at each of the plane's 63 knot lines, and each cut's node, on the line and at the rail's
+    /// parameter there, is off the rail by that slide: every piece has an end farther than the
+    /// tolerance from the rail. A piece's bound holds the distance at its ends, so no
+    /// halving brings such a piece within the tolerance: the bound is of the pieces as cut, at
+    /// least the 12.5 of the middle node and finite, not the budget of pieces spent on
+    /// halvings that cannot lower it (#25084: a four-rail loft's skin, its knot lines close
+    /// together along its rails, spent the budget on such spans round after round).
+    #[test]
+    fn a_piece_with_an_end_off_the_rail_is_not_halved() {
+        let bound = bound_on(64);
         assert!(bound.is_finite(), "the halvings spent the budget");
         assert!(bound >= 12.5, "below the middle node's distance: {bound}");
+    }
+
+    /// The same span on the plane in one span: no knot line, so every piece's ends are the
+    /// rail's own points (its ends, then each halving's node, the rail's middle projected onto
+    /// the plane, exact here). Each halving quarters the slide, a quadratic in `tau`, so after
+    /// `d` halvings a piece's slide is at most `12.5 / 4^d` and its Bernstein coefficients at
+    /// most twice that: within the tolerance 0.01 from `d = 6`, well inside [`MAX_HALVINGS`].
+    /// The pieces are still halved to the tolerance where their ends lie on the rail.
+    #[test]
+    fn a_piece_with_its_ends_on_the_rail_is_halved_within_the_tolerance() {
+        let bound = bound_on(1);
+        assert!(bound <= 0.01, "not halved within the tolerance: {bound}");
     }
 }
