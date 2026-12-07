@@ -7,146 +7,17 @@ use crate::eval::pcurve::find_span;
 use crate::eval::vec::VecExt as _;
 use crate::Vec3;
 use cad_nurbs::basis::{binomial, local_basis, Side};
+use cad_nurbs::parameter_line::check_knots;
+/// The knot-vector half (moved to the neutral `cad-nurbs`, re-exported here).
+pub use cad_nurbs::parameter_line::{basis_bezier, restrict_row, split_basis, Error};
 
 const MAX_SPLINE_DEGREE: usize = crate::eval::plan::MAX_SPLINE_DEGREE;
-const MAX_KNOTS: usize = 1 << 14;
 const MAX_SURFACE_POINTS: usize = 1 << 20;
 
-/// Failure categories retained by the spline authoring adapter.
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
-pub enum Error {
-    /// Malformed source or extraction parameters.
-    #[error("{0}")]
-    Invalid(String),
-    /// The source cannot be represented by one supported continuous curve.
-    #[error("{0}")]
-    Unsupported(String),
-    /// An explicit storage or shared work budget was exceeded.
-    #[error("{0}")]
-    TooLarge(String),
-}
 type Result<T> = std::result::Result<T, Error>;
 fn invalid<T>(message: &str) -> Result<T> {
     Err(Error::Invalid(message.into()))
 }
-fn check_knots(knots: &[f64]) -> Result<()> {
-    if knots.len() > MAX_KNOTS {
-        return Err(Error::TooLarge(format!(
-            "{} knots (at most {MAX_KNOTS})",
-            knots.len()
-        )));
-    }
-    if knots.iter().any(|value| !value.is_finite()) {
-        return invalid("a knot is not a finite number");
-    }
-    if knots.windows(2).any(|w| matches!(w, [a,b] if b<a)) {
-        return invalid("knots must not decrease");
-    }
-    Ok(())
-}
-
-/// Coefficients when a single local basis is split by one new knot.
-pub fn split_basis(knots: &[f64], knot: f64) -> Option<(f64, f64)> {
-    let degree = knots.len().checked_sub(2)?;
-    let (first, second, before_last, last) = (
-        *knots.first()?,
-        *knots.get(1)?,
-        *knots.get(degree)?,
-        *knots.get(degree + 1)?,
-    );
-    if !(knot >= first && knot <= last) {
-        return None;
-    }
-    Some((
-        if knot >= before_last {
-            1.0
-        } else {
-            (knot - first) / (before_last - first)
-        },
-        if knot <= second {
-            1.0
-        } else {
-            (last - knot) / (last - second)
-        },
-    ))
-}
-
-/// Insert one local knot and retain the first and last original-size vectors.
-fn split_knots<T: Copy + PartialOrd>(knots: &[T], knot: T) -> [Vec<T>; 2] {
-    let at = knots
-        .iter()
-        .position(|value| *value > knot)
-        .unwrap_or(knots.len());
-    let merged: Vec<_> = knots
-        .iter()
-        .take(at)
-        .copied()
-        .chain(std::iter::once(knot))
-        .chain(knots.iter().skip(at).copied())
-        .collect();
-    [
-        merged
-            .get(..knots.len())
-            .map(<[T]>::to_vec)
-            .unwrap_or_default(),
-        merged.get(1..).map(<[T]>::to_vec).unwrap_or_default(),
-    ]
-}
-
-/// Bernstein coefficients of one local B-spline basis on a knot-free interval.
-pub fn basis_bezier(knots: &[f64], a: f64, b: f64) -> Result<Vec<f64>> {
-    let Some(degree) = knots.len().checked_sub(2) else {
-        return invalid("a basis function needs at least two knots");
-    };
-    if degree > MAX_SPLINE_DEGREE {
-        return Err(Error::Unsupported(format!(
-            "degree {degree} (at most {MAX_SPLINE_DEGREE})"
-        )));
-    }
-    check_knots(knots)?;
-    if !(a.is_finite() && b.is_finite() && a < b) {
-        return invalid("a Bézier interval must be finite and non-empty");
-    }
-    if knots.iter().any(|&value| value > a && value < b) {
-        return invalid("a knot lies inside the Bézier interval");
-    }
-    let mut output = vec![0.0; degree + 1];
-    let mut work = vec![(knots.to_vec(), 1.0)];
-    let mut steps = 0usize;
-    while let Some((knots, coefficient)) = work.pop() {
-        steps += 1;
-        if steps > 1 << 12 {
-            return Err(Error::TooLarge("Bézier extraction did not converge".into()));
-        }
-        let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
-            continue;
-        };
-        if hi <= a || lo >= b || coefficient == 0.0 {
-            continue;
-        }
-        let insert = if knots.iter().any(|&value| value < a) {
-            Some(a)
-        } else if knots.iter().any(|&value| value > b) {
-            Some(b)
-        } else {
-            None
-        };
-        if let Some(knot) = insert {
-            let (first, second) = split_basis(&knots, knot)
-                .ok_or_else(|| Error::Invalid("knot insertion outside the support".into()))?;
-            let [left, right] = split_knots(&knots, knot);
-            work.push((left, coefficient * first));
-            work.push((right, coefficient * second));
-        } else {
-            let count = knots.iter().filter(|&&value| value == b).count();
-            if let Some(slot) = count.checked_sub(1).and_then(|index| output.get_mut(index)) {
-                *slot += coefficient;
-            }
-        }
-    }
-    Ok(output)
-}
-
 struct Surface<'a, C, F> {
     degree: [usize; 2],
     knots: &'a [Vec<f64>; 2],
@@ -243,23 +114,6 @@ fn charge(remaining: &mut usize, work: usize) -> Result<()> {
         Error::TooLarge("parameter-line extraction exceeded its shared work budget".into())
     })?;
     Ok(())
-}
-
-/// One homogeneous control row of degree `p` restricted exactly to `[a, b]`, with clamped
-/// knots there: the authored-row restriction of [`crate::eval::pcurve`], for the app's spline
-/// charts.
-///
-/// # Errors
-/// Malformed knots or controls, or `[a, b]` not a nonempty interval inside the domain.
-pub fn restrict_row(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    [a, b]: [f64; 2],
-) -> Result<(Vec<f64>, Vec<[f64; 4]>)> {
-    check_knots(knots)?;
-    crate::eval::pcurve::segment_guide(p, knots, ctrl, a, b)
-        .map_err(|error| Error::Invalid(error.to_string()))
 }
 
 /// Borrow an authoritative tensor and restrict it to one straight UV segment.
@@ -548,6 +402,21 @@ pub fn extract<C>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restricted_row_refuses_with_the_kernel_cut_s_words() {
+        let knots = [0., 0., 1., 1.];
+        let ctrl = [[0., 0., 0., 1.], [1., 0., 0., 1.]];
+        for (ctrl, range) in [(&ctrl[..1], [0., 1.]), (&ctrl[..], [0.5, 2.])] {
+            let kernel = crate::eval::pcurve::segment_guide(1, &knots, ctrl, range[0], range[1])
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                restrict_row(1, &knots, ctrl, range),
+                Err(Error::Invalid(kernel))
+            );
+        }
+    }
 
     #[test]
     fn diagonal_and_isoparametric_lines_have_the_analytic_controls_and_exact_work_debits() {
