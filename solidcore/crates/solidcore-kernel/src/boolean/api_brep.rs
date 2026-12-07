@@ -2041,8 +2041,9 @@ pub fn piecewise_merge(
 ///
 /// # Errors
 ///
-/// Those of the box queries, the proofs and the intersections; `SolidError::InvalidInput`
-/// for an edge with no curve; [`SolidError::Cancelled`] when the call is cancelled.
+/// Those of the box queries, the proofs and the intersections;
+/// `BooleanFailure::EdgeWithoutCurve` (class `invalid_input`) for an edge with no curve;
+/// [`SolidError::Cancelled`] when the call is cancelled.
 pub fn faces_that_meet(
     k: &Kernel,
     b: &Brep,
@@ -2108,9 +2109,9 @@ pub fn faces_that_meet(
                 }
                 let (de, dh) = (b.edge(e)?, b.edge(h)?);
                 let (Some(ce), Some(ch)) = (de.curve.as_ref(), dh.curve.as_ref()) else {
-                    return Err(SolidError::invalid_input(
+                    return Err(SolidError::boolean(
                         OP,
-                        "an edge of a face has no curve",
+                        crate::error::boolean::BooleanFailure::EdgeWithoutCurve,
                     ));
                 };
                 // the proof settles most near pairs cheaply; the rest are intersected
