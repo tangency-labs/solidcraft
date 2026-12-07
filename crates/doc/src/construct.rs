@@ -788,10 +788,10 @@ fn face_edge_middles(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
     let tol = 1e-6 * (1.0 + b.body.size());
     let mut middles = Vec::new();
     for e in kernel::face_edge_indices(&b.body, fi) {
-        let edge = b.body.record().edges.get(e);
-        if edge.is_some_and(|ed| ed.vertices[0] == ed.vertices[1]) {
+        if b.body.topology().edge_vertices(e).is_some_and(|[start, end]| start == end) {
             continue;
         }
+        let edge = b.body.edge_exact(e);
         let mid = kernel::edge_path(&b.body, e).ok().and_then(|segs| kernel::along_path(&segs, 0.5).ok().map(|(p, _)| p)).or_else(|| {
             let ed = edge?;
             let c = solidcraft_kernel::services::brep::eval::CurveEval::new(ed.parameters()).ok()?;
@@ -1320,7 +1320,7 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
     match g {
         GeoRef::Edge { at, name } => {
             let (b, i, pts) = edge_pick(ctx.st, *at, name)?;
-            if b.body.record().edges.get(i).is_some_and(|e| matches!(e.parameters(), Curve::SurfaceIntersection { .. })) {
+            if b.body.edge_exact(i).is_some_and(|e| matches!(e.parameters(), Curve::SurfaceIntersection { .. })) {
                 // An intersection edge has no exact curve: it runs along its drawn points.
                 let last = pts.len().saturating_sub(1) as f64;
                 let points = pts.iter().map(|p| (*p).into()).collect();
@@ -1699,8 +1699,8 @@ fn curve_pieces(ctx: &Ctx, g: &GeoRef) -> Result<Vec<solidcraft_sketch::WireCurv
         }
         GeoRef::Edge { at, name } => {
             let (b, i, _) = edge_pick(ctx.st, *at, name)?;
-            let edge = b.body.record().edges.get(i);
-            edge.map(|e| solidcraft_sketch::WireCurve { curve: e.parameters().clone(), interval: e.interval }).into_iter().collect()
+            let edge = b.body.edge_exact(i);
+            edge.map(|e| solidcraft_sketch::WireCurve { interval: e.interval, curve: e.form.unwrap_or(e.curve) }).into_iter().collect()
         }
         _ => Vec::new(),
     })

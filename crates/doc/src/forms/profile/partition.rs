@@ -113,10 +113,10 @@ pub(super) fn display_mesh(
         if *reverse {
             curve.reverse();
         }
-        let record = native.record().edges.get(*id).ok_or_else(|| invalid("missing native guide interval"))?;
-        let face = record.uses.first().ok_or_else(|| invalid("missing native guide face"))?.face;
+        let interval = native.edge_exact(*id).ok_or_else(|| invalid("missing native guide interval"))?.interval;
+        let face = native.topology().edge_uses(*id).and_then(|mut uses| uses.next()).ok_or_else(|| invalid("missing native guide face"))?.face;
         let native_edge = u32::try_from(*id).map_err(|_| invalid("native guide index overflow"))?;
-        let [a_parameter, b_parameter] = if *reverse { [record.interval[1], record.interval[0]] } else { record.interval };
+        let [a_parameter, b_parameter] = if *reverse { [interval[1], interval[0]] } else { interval };
         routes.push(super::super::NativeGuide {
             edge: [a, b],
             pieces: vec![kernel::DisplayGuide {

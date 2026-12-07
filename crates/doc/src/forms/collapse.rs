@@ -99,14 +99,9 @@ pub(super) fn stitch(source: &mut FittedSource, site: BoundaryCollapse) -> Resul
     let apex_uses = boundary
         .iter()
         .filter(|edge| {
-            body.record().edges.get(edge.edge).is_some_and(|record| {
-                record.vertices.iter().any(|&id| {
-                    body.record().vertices.get(id as usize).is_some_and(|vertex| {
-                        let [x, y, z] = vertex.point;
-                        local.dist(Vec3::new(x, y, z)) <= 1e-7
-                    })
-                })
-            })
+            body.topology()
+                .edge_vertices(edge.edge)
+                .is_some_and(|ends| ends.iter().any(|&id| body.vertex_point(id as usize).is_some_and(|point| local.dist(point) <= 1e-7)))
         })
         .count();
     if apex_uses != 2 {
