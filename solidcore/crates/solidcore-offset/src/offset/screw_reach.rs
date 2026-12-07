@@ -8,7 +8,7 @@ use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::surface::procedural_sweep::screw_offset::ScrewOffsetSection;
 use crate::surface::procedural_sweep::section_order::{
-    cap_axial_motion, cap_disk_parameters, cap_slab, coaxial_cylinder_radius, plane_clears_thread,
+    cap_axial_motion, cap_disk_parameters, cap_slab, parallel_cylinder_band, plane_clears_thread,
     Affine, Band, Flank,
 };
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -173,6 +173,57 @@ pub(crate) fn prepare_offset(
     Ok(Some(replacements))
 }
 
+struct Land {
+    face: FaceId,
+    nominal: [f64; 2],
+    radius: Affine,
+    radius_by_angle: f64,
+}
+
+struct LandGroup {
+    nominal: [f64; 2],
+    common_radius: Ivl,
+    radius: Affine,
+    radius_by_angle: f64,
+}
+
+/// A stationary land may have been reconstructed as several almost identical
+/// cylinders. Group their radial enclosures and prove the thread over the whole
+/// hull. Overlap does not identify their surfaces: the boundary must still
+/// have the four topological chains and the two radial bands must stay disjoint.
+fn group_lands(mut lands: Vec<Land>) -> (Vec<LandGroup>, BTreeMap<FaceId, usize>) {
+    lands.sort_by(|a, b| a.radius.origin.lo.total_cmp(&b.radius.origin.lo));
+    let mut groups: Vec<LandGroup> = Vec::new();
+    let mut labels = BTreeMap::new();
+    for land in lands {
+        let label = groups.len().saturating_sub(1);
+        if let Some(group) = groups.last_mut() {
+            let common = Ivl {
+                lo: group.common_radius.lo.max(land.radius.origin.lo),
+                hi: group.common_radius.hi.min(land.radius.origin.hi),
+            };
+            let stationary =
+                group.nominal[0] == group.nominal[1] && land.nominal[0] == land.nominal[1];
+            if group.nominal == land.nominal || (stationary && common.lo <= common.hi) {
+                group.common_radius = common;
+                group.radius.origin = group.radius.origin.hull(land.radius.origin);
+                group.radius.rate = group.radius.rate.hull(land.radius.rate);
+                group.radius_by_angle = group.radius_by_angle.max(land.radius_by_angle);
+                labels.insert(land.face, label);
+                continue;
+            }
+        }
+        labels.insert(land.face, groups.len());
+        groups.push(LandGroup {
+            nominal: land.nominal,
+            common_radius: land.radius.origin,
+            radius: land.radius,
+            radius_by_angle: land.radius_by_angle,
+        });
+    }
+    (groups, labels)
+}
+
 /// A common periodic thread operation supplies its geometric reach, rather than
 /// interpreting the body's bounding sphere as a displacement. The class consists
 /// of two retained affine screw sections, their coaxial cylindrical lands, and
@@ -237,11 +288,10 @@ pub fn thread_extension_reach(
     for wall in families.iter().flat_map(|family| &family.members) {
         adjoining.extend(face_edges(body, wall.0)?);
     }
-    let mut cylinders: Vec<(f64, f64, Affine)> = Vec::new();
+    let mut lands = Vec::new();
     let mut planes = Vec::new();
     let mut outside_planes = Vec::new();
     let mut cap_ids = Vec::new();
-    let mut cylinder_ids = BTreeMap::new();
     let mut outside = Vec::new();
     for (&id, new) in faces.iter().zip(replacements) {
         if new.kept_sweep().is_some() {
@@ -268,15 +318,30 @@ pub fn thread_extension_reach(
                 {
                     return Ok(None);
                 }
+                // At a fixed azimuth a stationary cylinder has zero radial
+                // motion, even when its reconstructed centre is slightly off
+                // the screw axis. Keep moving lands on the coaxial proof.
+                let stationary = a.radius == b.radius;
+                let centre_budget = if stationary {
+                    body.tolerance() * 1e-3
+                } else {
+                    0.0
+                };
                 let (Some(ra), Some(rb)) = (
-                    coaxial_cylinder_radius(old, origin, axis)?,
-                    coaxial_cylinder_radius(new, origin, axis)?,
+                    parallel_cylinder_band(old, origin, axis, centre_budget)?,
+                    parallel_cylinder_band(new, origin, axis, centre_budget)?,
                 ) else {
                     return Ok(None);
                 };
                 let radius = Affine {
-                    origin: ra,
-                    rate: rb - ra,
+                    origin: ra
+                        .radius
+                        .hull(if stationary { rb.radius } else { ra.radius }),
+                    rate: if stationary {
+                        Ivl::from(0.0)
+                    } else {
+                        rb.radius - ra.radius
+                    },
                 };
                 let Some(polar) = new.rev().polar_curve() else {
                     return Ok(None);
@@ -286,18 +351,12 @@ pub fn thread_extension_reach(
                     return Ok(None);
                 }
                 if adjacent {
-                    cylinder_ids.insert(id, a.radius);
-                    if let Some((_, target, entry)) =
-                        cylinders.iter_mut().find(|(r, _, _)| *r == a.radius)
-                    {
-                        if *target != b.radius {
-                            return Ok(None);
-                        }
-                        entry.origin = entry.origin.hull(radius.origin);
-                        entry.rate = entry.rate.hull(radius.rate);
-                    } else {
-                        cylinders.push((a.radius, b.radius, radius));
-                    }
+                    lands.push(Land {
+                        face: id,
+                        nominal: [a.radius, b.radius],
+                        radius,
+                        radius_by_angle: ra.radius_by_angle.max(rb.radius_by_angle),
+                    });
                 } else {
                     outside.push(radius);
                 }
@@ -316,21 +375,14 @@ pub fn thread_extension_reach(
             _ => return Ok(None),
         }
     }
-    cylinders.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let [(_, _, lower), (_, _, upper)] = cylinders.as_slice() else {
+    let (groups, mut labels) = group_lands(lands);
+    let [inner, outer] = groups.as_slice() else {
         return Ok(None);
     };
+    let (lower, upper) = (inner.radius, outer.radius);
     let [cap_a, cap_b] = planes.as_slice() else {
         return Ok(None);
     };
-    let mut labels = BTreeMap::new();
-    for (id, radius) in cylinder_ids {
-        let label = cylinders
-            .iter()
-            .position(|entry| entry.0 == radius)
-            .ok_or_else(|| bad("thread cylinder has no support group"))?;
-        labels.insert(id, label);
-    }
     for (label, &id) in cap_ids.iter().enumerate() {
         labels.insert(id, label + 2);
     }
@@ -338,15 +390,15 @@ pub fn thread_extension_reach(
         let members: Vec<_> = family.members.iter().map(|wall| wall.0).collect();
         cell::four_chains(body, &members, &labels)?;
     }
-    let radii = [*lower, *upper];
+    let radii = [lower, upper];
     let family = Ivl::new(0.0, 1.0);
-    if !upper.stays_above(*lower, family) {
+    if !upper.stays_above(lower, family) {
         return Err(bad(
             "thread cylindrical lands are not proved radially ordered",
         ));
     }
     for radius in &outside {
-        if !(lower.stays_above(*radius, family) || radius.stays_above(*upper, family)) {
+        if !(lower.stays_above(*radius, family) || radius.stays_above(upper, family)) {
             return Err(bad("another cylindrical wall reaches the thread band"));
         }
     }
@@ -379,8 +431,8 @@ pub fn thread_extension_reach(
     let [a, b] = &band.flanks;
     let x = a.domain(radii, family, pad)?;
     let y = b.domain(radii, family, pad)?;
-    let ga = a.inverse(x, *lower, Ivl::from(0.0))?.height;
-    let gb = b.inverse(y, *lower, Ivl::from(0.0))?.height;
+    let ga = a.inverse(x, lower, Ivl::from(0.0))?.height;
+    let gb = b.inverse(y, lower, Ivl::from(0.0))?.height;
     // This chooses an integer chart only; the complete interval ordering below
     // proves that the chosen translate is the neighboring periodic branch.
     let winding = -((gb - ga).mid() / band.pitch).floor();
@@ -422,18 +474,19 @@ pub fn thread_extension_reach(
     // covers every segmented land's axial continuation, including its cap ends.
     for flank in &band.flanks {
         let domain = flank.domain(radii, family, pad)?;
-        for radius in radii {
-            let height_rate = flank.inverse(domain, radius, family)?.height_rate;
-            reach = reach.max(height_rate.mag());
+        for group in &groups {
+            let radius = group.radius;
+            let root = flank.inverse(domain, radius, family)?;
+            reach = reach.max(root.height_rate.mag());
             for plane in [cap_a, cap_b] {
-                let position = plane.position();
                 reach = reach.max(cap_axial_motion(
-                    position,
+                    plane.position(),
                     axis,
                     rise,
                     Ivl::from(radius_max),
-                    height_rate,
+                    &root,
                     radius.rate,
+                    group.radius_by_angle,
                 )?);
             }
         }
