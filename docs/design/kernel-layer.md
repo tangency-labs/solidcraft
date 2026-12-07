@@ -1660,6 +1660,11 @@ others matter only if someone brings another kernel.
    and use `solidcore-tess` display types: `TessPlan`, `Mesh`, and the display-only plan
    evaluator. Keep them as a listed display-format exception, or route them through a
    display-data crate? Phase 1 keeps them as the listed exception, and changes nothing there.
+   Answered for the mesh and the plan (2026-12): the neutral crate `cad-mesh` holds `Mesh` and the
+   plan as data a viewport reads (`FacePlan`, `PoleNode`, `PoleRule`, the `DisplayPlan` trait with
+   its borrowed `PlanSurface` views); solidcore-tess re-exports them and implements `DisplayPlan`
+   for its `TessPlan`, so viewport and viewport-gpu name no solidcore crate. A registered kernel
+   gives a plan through `HeldBody::display_plan`; one that gives none is drawn from its mesh.
 3. **Licence review for third-party kernels.** Each kernel gets a licence and provenance review
    before its adapter, covering its test kits and generated test suites. SolidCraft takes no
    GPL/LGPL code and doesn't read it, and a test kit derived from an LGPL kernel's suites

@@ -1,10 +1,31 @@
 //! Continuous outward-rounded distance bounds between rational rim restrictions.
 //!
 //! Recursion in de Casteljau qualification is bounded by `MAX_DEPTH` = 12.
-use crate::error::nurbs::NurbsFailure;
-use crate::eval::spline::MAX_SPLINE_DEGREE;
-use crate::geom::certified::{next_down, next_up};
-use crate::{Result, SolidError};
+use crate::{next_down, next_up, MAX_SPLINE_DEGREE};
+
+/// Why a rim proof is refused. In the kernel these were `NurbsFailure::Input` and
+/// `NurbsFailure::Storage` of a `SolidError` for `geom::rim_coincidence`; this crate has no
+/// kernel error, so they are their own two values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The geometry does not meet the proof's input contract.
+    Input,
+    /// The proof exceeded its bounded workspace or the caller's work budget.
+    Storage,
+}
+
+impl Refusal {
+    /// What the refusal says to an application (the words the kernel's operations gave it).
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Input => "rational rim requires finite bounded compatible spline data",
+            Self::Storage => "rational rim proof exceeded its work or span budget",
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Refusal>;
 
 /// A bounded spline viewed without copying its knots or controls.
 #[derive(Clone, Copy)]
@@ -17,14 +38,12 @@ pub struct Curve<'a> {
     pub ctrl: &'a [[f64; 4]],
 }
 
-const OP: &str = "geom::rim_coincidence";
-
 fn invalid<T>() -> Result<T> {
-    Err(SolidError::nurbs(OP, NurbsFailure::Input))
+    Err(Refusal::Input)
 }
 
-fn missing() -> SolidError {
-    SolidError::nurbs(OP, NurbsFailure::Input)
+fn missing() -> Refusal {
+    Refusal::Input
 }
 
 const MAX_PIECES: usize = 512;
@@ -132,9 +151,7 @@ enum Controls<'a> {
 }
 
 fn charge(work: &mut usize, debit: usize) -> Result<()> {
-    *work = work
-        .checked_sub(debit)
-        .ok_or_else(|| SolidError::nurbs(OP, NurbsFailure::Storage))?;
+    *work = work.checked_sub(debit).ok_or(Refusal::Storage)?;
     Ok(())
 }
 
@@ -184,7 +201,7 @@ fn spans<'a>(
         }
         let span_count = (count - 1).checked_div(degree).ok_or_else(missing)?;
         if result.len() + span_count > MAX_PIECES {
-            return Err(SolidError::nurbs(OP, NurbsFailure::Storage));
+            return Err(Refusal::Storage);
         }
         let scale = Interval::at(*b).sub(Interval::at(*a));
         let absolute = |t: f64| {
@@ -280,16 +297,14 @@ fn native_spans(curve: &Curve<'_>, reverse: bool, work: &mut usize) -> Result<Ve
         .collect();
     let mut breaks = vec![0.0];
     for group in interior.chunk_by(|a, b| a == b) {
-        let &u = group
-            .first()
-            .ok_or_else(|| SolidError::nurbs(OP, NurbsFailure::Input))?;
+        let &u = group.first().ok_or(Refusal::Input)?;
         if group.len() > p {
             return invalid();
         }
         breaks.push(u);
         for _ in group.len()..p {
             if controls.len() > MAX_PIECES * p {
-                return Err(SolidError::nurbs(OP, NurbsFailure::Storage));
+                return Err(Refusal::Storage);
             }
             insert_native_knot(p, u, &mut knots, &mut controls, work)?;
         }
@@ -316,9 +331,7 @@ fn native_spans(curve: &Curve<'_>, reverse: bool, work: &mut usize) -> Result<Ve
                 (a, b)
             };
             charge(work, p + 1)?;
-            let row = controls
-                .get(i * p..=(i + 1) * p)
-                .ok_or_else(|| SolidError::nurbs(OP, NurbsFailure::Input))?;
+            let row = controls.get(i * p..=(i + 1) * p).ok_or(Refusal::Input)?;
             Ok(Span {
                 start,
                 end,
@@ -341,8 +354,8 @@ fn insert_native_knot(
     let k = knots
         .partition_point(|&t| t <= u)
         .checked_sub(1)
-        .ok_or_else(|| SolidError::nurbs(OP, NurbsFailure::Input))?;
-    let invalid_row = || SolidError::nurbs(OP, NurbsFailure::Input);
+        .ok_or(Refusal::Input)?;
+    let invalid_row = || Refusal::Input;
     let mut next = Vec::new();
     for i in 0..=controls.len() {
         let point = if i + degree <= k {
@@ -663,11 +676,9 @@ mod tests {
             },
         )];
         let refused = spans(&zero, false, &mut 1_000).err().unwrap();
-        assert_eq!(refused.nurbs_failure(), Some(&NurbsFailure::Input));
-        assert!(!refused.is_defect());
+        assert_eq!(refused, Refusal::Input);
         let limit = charge(&mut 0, 1).unwrap_err();
-        assert_eq!(limit.nurbs_failure(), Some(&NurbsFailure::Storage));
-        assert!(!limit.is_defect());
+        assert_eq!(limit, Refusal::Storage);
         let incomplete = [(
             [0.0, 1.0],
             Curve {
