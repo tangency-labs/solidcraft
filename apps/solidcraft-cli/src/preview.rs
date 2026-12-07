@@ -314,6 +314,27 @@ mod tests {
         assert_eq!(look("A:opacity=0").opacity, Some(0.0));
     }
 
+    /// A body name may hold a colon of its own (`Bracket:2`), so the keys are what says where
+    /// the name ends: the name is everything before the last colon that keys follow.
+    #[test]
+    fn a_body_name_may_hold_a_colon_of_its_own() {
+        let look = |s: &str| parse_body(s).unwrap();
+        assert_eq!(look("Bracket:2:opacity=0.35"), BodyLook { name: "Bracket:2".into(), opacity: Some(0.35), color: None });
+        // The name without a colon keeps reading as it always did.
+        assert_eq!(look("Plain:opacity=0.35"), BodyLook { name: "Plain".into(), opacity: Some(0.35), color: None });
+        assert_eq!(look("Bracket:2:color=#CC3333,opacity=0"), BodyLook { name: "Bracket:2".into(), opacity: Some(0.0), color: Some("#cc3333".into()) });
+        // A name that ends in something shaped like a key is a name when keys follow it.
+        assert_eq!(look("A:opacity=0.5:color=#cc3333"), BodyLook { name: "A:opacity=0.5".into(), opacity: None, color: Some("#cc3333".into()) });
+
+        // A bare `2` after a colon is not a key, so this is still the name `Bracket` and the
+        // key `2`, which is the error it has always been.
+        let e = parse_body("Bracket:2").err().unwrap_or_else(|| panic!("Bracket:2 was accepted"));
+        assert!(e.contains("--body Bracket: `2` must be key=value (opacity, color)"), "{e}");
+        // An unknown key is reported against the body it was asked for.
+        let e = parse_body("Bracket:2:alpha=0.3").err().unwrap_or_else(|| panic!("Bracket:2:alpha=0.3 was accepted"));
+        assert!(e.contains("--body Bracket:2: unknown key `alpha` (opacity, color)"), "{e}");
+    }
+
     /// Every way of getting `--body` wrong is an error that says what it takes, never a panic
     /// and never a silently ignored option.
     #[test]
