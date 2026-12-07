@@ -757,7 +757,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
-    let engaged = super::thread_engagement::ThreadIndex::new(&st.threads);
+    let engaged = super::thread_engagement::ThreadIndex::new(&st);
     let mut thread_engagements = Vec::new();
     let overlaps = engaged.sift(summary.overlaps, |o| (o.a.as_str(), o.b.as_str()), ignore_engaged, &mut thread_engagements);
     let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
