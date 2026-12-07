@@ -323,12 +323,6 @@ pub(crate) const FRAMES: &str = "frames";
 pub(crate) const DATUMS: &str = "datums";
 pub(crate) const NOTES: &str = "notes";
 
-/// Whether the view draws the root component's notes: its Annotations folder and its Notes eye show
-/// or hide them.
-pub(crate) fn notes_shown(app: &SolveApp) -> bool {
-    !app.session.folder_hidden(&folder_key(0)) && !app.session.folder_hidden(&kind_key(0, NOTES))
-}
-
 /// Whether the view draws note `note` (not hidden itself): its component's Annotations folder and
 /// Notes eye show it, and the annotation plane it lies on, when it has one, is shown.
 pub(crate) fn note_shown(app: &SolveApp, note: &solidcraft_engine::doc::Note) -> bool {

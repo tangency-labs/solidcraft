@@ -1081,9 +1081,9 @@ fn notes_sit_in_the_annotations_folder_and_a_hidden_note_comes_back_from_its_row
     h.frames(3);
     click(&mut h, "eye:Deburr all edges…");
     assert!(!h.app.session.doc.notes[0].hidden, "its row's eye shows it again");
-    assert!(crate::model_annotations::notes_shown(&h.app));
+    assert!(crate::model_annotations::note_shown(&h.app, &h.app.session.doc.notes[0]));
     click(&mut h, "eye:Notes");
-    assert!(!crate::model_annotations::notes_shown(&h.app), "the Notes eye hides them all");
+    assert!(!crate::model_annotations::note_shown(&h.app, &h.app.session.doc.notes[0]), "the Notes eye hides them all");
     assert!(!h.app.session.doc.notes[0].hidden, "each note keeps its own");
 }
 
