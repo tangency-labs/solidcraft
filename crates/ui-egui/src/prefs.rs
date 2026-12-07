@@ -1719,6 +1719,39 @@ impl MiddleDoubleClick {
     }
 }
 
+/// What a double-click on a part of a component does in the view (`double_click_part`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoubleClickPart {
+    /// Activate the component, or edit a linked one in place, while `double_click_components`
+    /// is on.
+    Activate,
+    /// Select the component, linked or not.
+    Select,
+    Nothing,
+}
+
+impl DoubleClickPart {
+    pub const ALL: [(DoubleClickPart, &'static str); 3] =
+        [(DoubleClickPart::Activate, "activate"), (DoubleClickPart::Select, "select"), (DoubleClickPart::Nothing, "none")];
+
+    /// The preference's setting (Activate for an unknown one).
+    pub fn of(app: &SolveApp) -> DoubleClickPart {
+        Self::parse(&app.preferences.double_click_part).unwrap_or(DoubleClickPart::Activate)
+    }
+
+    pub fn parse(id: &str) -> Option<DoubleClickPart> {
+        Self::ALL.iter().find(|(_, i)| *i == id).map(|(m, _)| *m)
+    }
+
+    pub fn label(self, app: &SolveApp) -> &'static str {
+        match self {
+            DoubleClickPart::Activate => tr!(app, "prefs.double_click_part.activate"),
+            DoubleClickPart::Select => tr!(app, "prefs.double_click_part.select"),
+            DoubleClickPart::Nothing => tr!(app, "prefs.double_click_part.none"),
+        }
+    }
+}
+
 /// The key that turns a mouse orbit drag into the other orbit style (`free_orbit_key`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreeOrbitKey {
@@ -5145,6 +5178,9 @@ fn prepare_preferences(
     if FreeOrbitKey::parse(&new.roll_key).is_none() {
         return Err("`roll_key` must be none, alt or ctrl".into());
     }
+    if DoubleClickPart::parse(&new.double_click_part).is_none() {
+        return Err("`double_click_part` must be activate, select or none".into());
+    }
     if MiddleDoubleClick::parse(&new.middle_double_click).is_none() {
         return Err("`middle_double_click` must be home, fit or off".into());
     }
@@ -8182,6 +8218,7 @@ mod tests {
             ("hide_origin", json!(true), PAGE_DESIGN),
             ("update_changed_links", json!(false), PAGE_DESIGN),
             ("double_click_components", json!(false), PAGE_DESIGN),
+            ("double_click_part", json!("select"), PAGE_DESIGN),
             ("insert_lists_open_designs", json!(false), PAGE_DESIGN),
             ("theme", json!("light"), PAGE_APPEARANCE),
             ("ui_scale", json!(1.25), PAGE_APPEARANCE),

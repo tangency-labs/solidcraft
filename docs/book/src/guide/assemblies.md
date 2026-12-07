@@ -849,6 +849,13 @@ is not linked activates it. **Double-click a component to activate it, or to edi
 place** (Preferences, Design, `double_click_components`) turns this off: a double-click in the
 Browser then activates every component, and one in the view does nothing.
 
+**Double-click a part in the view** (Preferences, Design, `double_click_part`) changes what the
+view does. **Activate its component** is the default and works as described above. **Select its
+component** selects the component instead; Shift or Ctrl adds it to the selection or toggles it,
+as for any pick. **Do nothing** ignores the double-click. The last two choices apply to linked
+parts too, whatever the checkbox says. A part of the design itself, or of the active component,
+still opens the feature that made the face. The Browser's double-click does not change.
+
 If a source file moves or is renamed, right-click its linked component or occurrence in the
 Browser and choose **Component → Relink Source (All Instances)…**. Choose the saved `.sc` design
 to use. Relinking updates that component's stored path and solid bodies for **all its

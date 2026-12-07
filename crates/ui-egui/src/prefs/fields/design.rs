@@ -31,6 +31,10 @@ macro_rules! design_preferences {
             /// a double-click in the browser activates every component and one in the view does nothing,
             /// as before.
             double_click_components: bool = true, PAGE_DESIGN => check_id("settings.double_click_components");
+            /// What a double-click on a part of a component does in the view: `activate` (as
+            /// `double_click_components` says), `select` the component, or `none`
+            /// (`DoubleClickPart`). The Browser's double-click doesn't read it.
+            double_click_part: String = "activate".into(), PAGE_DESIGN;
             /// Scales true size on the drawing sheet so 100 % measures 1 mm as 1 mm on this screen, against
             /// a ruler held to the 100 mm bar in Preferences.
             drawing_calibration: f32 = 1.0, PAGE_DESIGN, accept(0.5..=2.0) => slider("ui.sheet_page.calibration", 0.5..=2.0, 0.005, |v| format!("{v:.3}×"), "prefs:drawing_calibration");

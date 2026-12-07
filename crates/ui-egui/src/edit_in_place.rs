@@ -13,14 +13,15 @@ use std::sync::mpsc::Receiver;
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::Session;
 use solidcraft_engine::doc::config::RowKey;
 use solidcraft_engine::doc::{Document, Mat, apply_point, mat_inverse, mat_mul};
 use solidcraft_engine::geom::{Aabb3, MeshGeom};
 use solidcraft_engine::io::design_lock::FileStamp;
+use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
 use crate::gpu::{GpuScene, INSTANCE_SIZE, InstanceLook, InstancedMesh, SharedTris};
+use crate::prefs::DoubleClickPart;
 use solidcraft_theme::Tokens;
 
 /// One unique assembly mesh drawn faded at every placement around a part edited in place.
@@ -208,11 +209,15 @@ pub(crate) fn double_click_component(app: &mut SolveApp, params: Value) {
     }
 }
 
-/// A face of the body `body` double-clicked in the view: the component the body belongs to, at
-/// that body's placement, is edited in place when it is linked and activated otherwise. A body of
-/// the design itself or of the active component is left alone, as are features. Whether it acted.
-pub(crate) fn double_click_face(app: &mut SolveApp, body: &str) -> bool {
-    if !app.preferences.double_click_components {
+/// A face of the body `body` double-clicked in the view. By default the component the body
+/// belongs to, at that body's placement, is edited in place when it is linked and activated
+/// otherwise; `double_click_part` can select it or do nothing instead. A body of the design
+/// itself or of the active component is left alone, as are features. `add` and `toggle` are
+/// the selection modifiers held ([`crate::tool_modifiers::selection_click`]), which only
+/// selecting reads. Whether it took the double-click.
+pub(crate) fn double_click_face(app: &mut SolveApp, body: &str, face: usize, add: bool, toggle: bool) -> bool {
+    let does = DoubleClickPart::of(app);
+    if does == DoubleClickPart::Activate && !app.preferences.double_click_components {
         return false;
     }
     let Some(component) = crate::open_meshing::session_world(&app.session).body(body).map(|b| b.component).filter(|c| *c != 0) else { return false };
@@ -224,7 +229,7 @@ pub(crate) fn double_click_face(app: &mut SolveApp, body: &str) -> bool {
         .filter(|(c, _, _)| *c == component)
         .map(|(_, path, _)| path)
         .find(|path| app.session.occurrence_bodies(path, true).is_ok_and(|bodies| bodies.iter().any(|b| b == body)));
-    if edits_on_double_click(app, component) {
+    if does == DoubleClickPart::Activate && edits_on_double_click(app, component) {
         open(app, component, placement);
         return true;
     }
@@ -232,6 +237,27 @@ pub(crate) fn double_click_face(app: &mut SolveApp, body: &str) -> bool {
         && (placement.is_none() || app.session.active_occurrence_path.is_none() || app.session.active_occurrence_path == placement);
     if active {
         return false;
+    }
+    match does {
+        DoubleClickPart::Activate => {}
+        DoubleClickPart::Select => {
+            // With Shift set to add only, the two clicks leave the face selected: take it out,
+            // so the component is what was added.
+            if add && !toggle {
+                let rest: Vec<Sel> = app
+                    .session
+                    .selection
+                    .iter()
+                    .filter(|s| !matches!(s, Sel::Face { body: b, index, .. } if b == body && *index == face))
+                    .cloned()
+                    .collect();
+                let _ = app.run("select.set", json!({ "items": rest }));
+            }
+            let component = crate::viewport::component_selection(app, body);
+            crate::viewport::select(app, Some(component), add, toggle);
+            return true;
+        }
+        DoubleClickPart::Nothing => return true,
     }
     let occurrence = placement.as_ref().and_then(|p| p.last().copied());
     app.run("component.activate", json!({"component": component, "occurrence": occurrence, "path": placement})).is_ok()

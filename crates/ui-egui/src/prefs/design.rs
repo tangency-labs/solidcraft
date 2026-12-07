@@ -340,6 +340,23 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui_kit::help_icon(ui, tr!(app, "prefs.design_tools.double_click_help"));
                 }
             });
+            let label = tr!(app, "prefs.double_click_part");
+            let width = ui_kit::ContentWidth::label(ui, label);
+            ui_kit::settings_form(ui, width, |ui| {
+                ui_kit::settings_row_help(ui, label, tr!(app, "prefs.double_click_part_help"), |ui| {
+                    let current = DoubleClickPart::of(app);
+                    let response = ui_kit::dropdown_menu(ui, "pref_double_click_part", current.label(app), |ui| {
+                        for (mode, id) in DoubleClickPart::ALL {
+                            let row = ui_kit::list_picker(ui, id, mode.label(app), current == mode);
+                            crate::scenario::publish_target(&format!("prefs:double_click_part:{id}"), row.rect);
+                            if row.clicked() {
+                                app.preferences.double_click_part = id.into();
+                            }
+                        }
+                    });
+                    crate::scenario::publish_target("prefs:double_click_part", response.rect);
+                });
+            });
             let response = setting::insert_lists_open_designs(app, ui);
             crate::scenario::publish_target("prefs:insert_lists_open_designs", response.rect);
             crate::scenario::publish_target("dialog:Insert Design lists the designs open in other tabs first", response.rect);

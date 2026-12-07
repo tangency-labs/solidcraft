@@ -11482,16 +11482,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Double-click a face: edit a linked component in place, activate another component, or
         // else open the editor of the feature that made the face (as the Browser's row does).
+        // `double_click_part` can select the component instead, which the selection modifiers
+        // add to or toggle.
         if resp.double_clicked()
             && !pen_select
             && !held
             && !dim_edit
-            && mods.is_none()
+            && (mods.is_none() || (add && !mods.alt && crate::prefs::DoubleClickPart::of(app) == crate::prefs::DoubleClickPart::Select))
             && app.tool.is_none()
             && app.dialog.is_none()
             && crate::sketch_view::active_sketch(app).is_none()
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
-            && !crate::edit_in_place::double_click_face(app, &body)
+            && !crate::edit_in_place::double_click_face(app, &body, index, add, allow_toggle)
+            && mods.is_none()
         {
             app.edit_feature_of_face(&body, index, point);
         }

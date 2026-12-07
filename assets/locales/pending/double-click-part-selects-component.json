@@ -1,0 +1,58 @@
+{
+  "en": {
+    "prefs.double_click_part": "Double-click a part in the view",
+    "prefs.double_click_part.activate": "Activate its component",
+    "prefs.double_click_part.none": "Do nothing",
+    "prefs.double_click_part.select": "Select its component",
+    "prefs.double_click_part_help": "Applies to parts of components. Activate its component follows the checkbox above. The other choices also apply to linked parts. The Browser's double-click does not change."
+  },
+  "ar": {
+    "prefs.double_click_part": "النقر المزدوج على قطعة في العرض",
+    "prefs.double_click_part.activate": "تنشيط مكوّنها",
+    "prefs.double_click_part.none": "عدم فعل شيء",
+    "prefs.double_click_part.select": "تحديد مكوّنها",
+    "prefs.double_click_part_help": "ينطبق على قطع المكوّنات. «تنشيط مكوّنها» يتبع خانة الاختيار أعلاه. تنطبق الخيارات الأخرى أيضًا على القطع المرتبطة. لا يتغير النقر المزدوج في المتصفح."
+  },
+  "de": {
+    "prefs.double_click_part": "Doppelklick auf ein Teil in der Ansicht",
+    "prefs.double_click_part.activate": "Seine Komponente aktivieren",
+    "prefs.double_click_part.none": "Nichts tun",
+    "prefs.double_click_part.select": "Seine Komponente auswählen",
+    "prefs.double_click_part_help": "Gilt für Teile von Komponenten. „Seine Komponente aktivieren“ richtet sich nach dem Kontrollkästchen oben. Die anderen Einstellungen gelten auch für verknüpfte Teile. Der Doppelklick im Browser bleibt unverändert."
+  },
+  "he": {
+    "prefs.double_click_part": "לחיצה כפולה על חלק בתצוגה",
+    "prefs.double_click_part.activate": "הפעלת הרכיב שלו",
+    "prefs.double_click_part.none": "לא לעשות דבר",
+    "prefs.double_click_part.select": "בחירת הרכיב שלו",
+    "prefs.double_click_part_help": "חל על חלקים של רכיבים. „הפעלת הרכיב שלו” פועלת לפי תיבת הסימון שלמעלה. האפשרויות האחרות חלות גם על חלקים מקושרים. הלחיצה הכפולה בדפדפן אינה משתנה."
+  },
+  "ja": {
+    "prefs.double_click_part": "ビューで部品をダブルクリック",
+    "prefs.double_click_part.activate": "そのコンポーネントをアクティブ化",
+    "prefs.double_click_part.none": "何もしない",
+    "prefs.double_click_part.select": "そのコンポーネントを選択",
+    "prefs.double_click_part_help": "コンポーネントの部品に適用されます。「そのコンポーネントをアクティブ化」は上のチェックボックスに従います。他の選択肢はリンクされた部品にも適用されます。ブラウザのダブルクリックは変わりません。"
+  },
+  "ko": {
+    "prefs.double_click_part": "뷰에서 부품 두 번 클릭",
+    "prefs.double_click_part.activate": "해당 구성 요소 활성화",
+    "prefs.double_click_part.none": "아무것도 안 함",
+    "prefs.double_click_part.select": "해당 구성 요소 선택",
+    "prefs.double_click_part_help": "구성 요소의 부품에 적용됩니다. ‘해당 구성 요소 활성화’는 위의 확인란을 따릅니다. 다른 선택 항목은 연결된 부품에도 적용됩니다. 브라우저의 두 번 클릭은 바뀌지 않습니다."
+  },
+  "vi": {
+    "prefs.double_click_part": "Nhấp đúp vào một chi tiết trong khung nhìn",
+    "prefs.double_click_part.activate": "Kích hoạt thành phần của nó",
+    "prefs.double_click_part.none": "Không làm gì",
+    "prefs.double_click_part.select": "Chọn thành phần của nó",
+    "prefs.double_click_part_help": "Áp dụng cho chi tiết của các thành phần. “Kích hoạt thành phần của nó” theo ô đánh dấu ở trên. Các lựa chọn khác cũng áp dụng cho chi tiết liên kết. Nhấp đúp trong Trình duyệt không thay đổi."
+  },
+  "zh": {
+    "prefs.double_click_part": "在视图中双击零件",
+    "prefs.double_click_part.activate": "激活其组件",
+    "prefs.double_click_part.none": "不执行任何操作",
+    "prefs.double_click_part.select": "选择其组件",
+    "prefs.double_click_part_help": "适用于组件中的零件。“激活其组件”遵循上方的复选框。其他选项也适用于链接的零件。浏览器中的双击不受影响。"
+  }
+}

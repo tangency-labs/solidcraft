@@ -48,6 +48,7 @@ profile" tag. Source today: Design page (`prefs/design.rs`).
 |---|---|---|---|---|---|---|
 | Update changed links when a tab comes back | Checkbox | `Prefs.update_changed_links` | `true` | none | none | |
 | Double-click a component to activate it | Checkbox | `Prefs.double_click_components` | `true` | "Or to edit a linked one in place." | none | |
+| Double-click a part in the view | Dropdown: Activate its component / Select its component / Do nothing | `Prefs.double_click_part` | `activate` | "Applies to parts of components." | none | Activate follows the checkbox above; the others also apply to linked parts. |
 | Insert Design lists open designs first | Checkbox | `Prefs.insert_lists_open_designs` | `true` | none | none | |
 
 ## Mismatches

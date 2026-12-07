@@ -1191,7 +1191,7 @@ fn double_clicking_a_linked_part_in_the_view_edits_the_placement_clicked() {
     f.app.run("file.save", json!({})).unwrap();
     let (_, path, world) = f.app.session.doc.placements().into_iter().find(|(c, _, world)| *c == f.plate && world[3][1] > 50.0).unwrap();
     let body = f.app.session.occurrence_bodies(&path, true).unwrap().into_iter().next().unwrap();
-    assert!(double_click_face(&mut f.app, &body));
+    assert!(double_click_face(&mut f.app, &body, 0, false, false));
     settle(&mut f.app);
     assert!(showing(&f.app, &f.plate_file));
     let c = context(&f.app);
@@ -1206,12 +1206,12 @@ fn double_clicking_a_component_modelled_here_activates_it_once() {
     let made = f.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, -200, 0]})).unwrap();
     let body = made["created_bodies"][0].as_str().unwrap().to_string();
     f.app.run("component.activate", json!({"component": "root"})).unwrap();
-    assert!(double_click_face(&mut f.app, &body));
+    assert!(double_click_face(&mut f.app, &body, 0, false, false));
     assert_eq!(f.app.session.active_component, bracket);
     assert_eq!(f.app.docs.count(), 1, "a component modelled here opens nothing");
     assert!(f.app.edit_in_place.active.is_none() && f.app.edit_in_place.pending.is_none());
     // Active already: the double-click is left to whatever the face itself offers
-    assert!(!double_click_face(&mut f.app, &body));
+    assert!(!double_click_face(&mut f.app, &body, 0, false, false));
 }
 
 #[test]
@@ -1219,10 +1219,10 @@ fn double_clicking_a_body_of_this_design_or_with_the_preference_off_does_nothing
     let mut f = assembly("double-off");
     let made = f.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, -200, 0], "operation": "new"})).unwrap();
     let own = made["created_bodies"][0].as_str().unwrap().to_string();
-    assert!(!double_click_face(&mut f.app, &own), "a body modelled here is not a linked design");
+    assert!(!double_click_face(&mut f.app, &own, 0, false, false), "a body modelled here is not a linked design");
     let linked = f.app.session.occurrence_bodies(&f.app.session.doc.first_path(f.plate), true).unwrap().into_iter().next().unwrap();
     f.app.preferences.double_click_components = false;
-    assert!(!double_click_face(&mut f.app, &linked));
+    assert!(!double_click_face(&mut f.app, &linked, 0, false, false));
     settle(&mut f.app);
     assert_eq!(f.app.docs.count(), 1);
     assert!(f.app.edit_in_place.active.is_none() && f.app.edit_in_place.pending.is_none());
@@ -1962,4 +1962,58 @@ fn multi_level_edit_in_place_guards_cycles_and_cross_assembly_conflicts() {
     assert!(err.contains("already being edited in place"), "{err}");
 
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Real double-clicks in the view with `double_click_part` set (#27622): Select takes the
+/// component's placement under the selection modifiers, Do nothing leaves it at the clicks'
+/// own selection, and neither activates the component or opens a feature.
+#[test]
+fn a_double_click_on_a_part_can_select_its_component_or_do_nothing() {
+    use crate::scenario::Harness;
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.ui.show_timeline = false;
+    let mut parts = Vec::new();
+    for (name, x) in [("Left", 0), ("Right", 30)] {
+        let id = h.app.run("component.create", json!({"name": name})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [x, 0, 0], "operation": "new"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        parts.push(Sel::Occurrence { path: h.app.session.doc.first_path(id) });
+    }
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.step(&json!({"call": "ui.camera", "params": {"target": [20, 5, 0], "distance": 120}})).unwrap();
+    h.settle();
+    let (left, right) = (json!({"world": [5, 5, 5]}), json!({"world": [35, 5, 5]}));
+    let double = |h: &mut Harness, at: &Value, key: &str| {
+        h.frames(30);
+        let mut step = json!({"click": at, "double": true});
+        if !key.is_empty() {
+            step[key] = json!(true);
+        }
+        h.step(&step).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.active_component, 0, "nothing is activated");
+        assert!(h.app.dialog.is_none() && h.app.pending_feature_edit.is_none(), "no feature is opened");
+    };
+
+    h.app.preferences.double_click_part = "select".into();
+    double(&mut h, &left, "");
+    assert_eq!(h.app.session.selection, [parts[0].clone()]);
+    double(&mut h, &right, "shift");
+    assert_eq!(h.app.session.selection, parts);
+    double(&mut h, &right, "ctrl");
+    assert_eq!(h.app.session.selection, [parts[0].clone()], "the chord toggles it out again");
+    h.app.preferences.selection_shift_add_only = true;
+    double(&mut h, &right, "shift");
+    assert_eq!(h.app.session.selection, parts, "no face is left behind");
+    // The checkbox is about activating: selecting works with it off too.
+    h.app.preferences.double_click_components = false;
+    double(&mut h, &right, "");
+    assert_eq!(h.app.session.selection, [parts[1].clone()]);
+
+    h.app.preferences.double_click_part = "none".into();
+    h.app.preferences.double_click_components = true;
+    double(&mut h, &left, "");
+    assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { .. }]), "{:?}", h.app.session.selection);
 }
