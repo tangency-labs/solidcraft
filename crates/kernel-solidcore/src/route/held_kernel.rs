@@ -48,7 +48,11 @@ fn asked<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, Ba
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
     use solidcraft_kernel_api::asked::{Outcome, counted};
     let name = kernel.backend().0;
-    let why = match crate::guard(what, || ask(&*kernel).transpose().map_err(crate::KernelError::from)) {
+    // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
+    // loopback) runs them on its own forms of the bodies, which it does not hold as bodies, and
+    // asking it for those would count fallbacks that are its own answer.
+    let answer = || solidcraft_kernel_api::asked::bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from);
+    let why = match crate::guard(what, answer) {
         Ok(Some(made)) => {
             counted(what, name, Outcome::Made);
             return Some(Ok(made));
