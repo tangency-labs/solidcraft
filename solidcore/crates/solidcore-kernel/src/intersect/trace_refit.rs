@@ -510,6 +510,28 @@ impl ParamMap {
         let CurveKind::BSpline(b) = c.kind() else {
             return None;
         };
+        let moved = self.mapped(b)?;
+        Some(Curve::from(BSplineCurve::from_nurb(moved, b.dim(), false)))
+    }
+
+    /// [`ParamMap::apply`] on `c` itself (the curve object kept, its owner and identity with
+    /// it, its B-spline's NURB replaced): `false`, and `c` untouched, where `apply` is `None`.
+    pub fn apply_in_place(&self, c: &mut Curve) -> bool {
+        let moved = match c.kind() {
+            CurveKind::BSpline(b) => self.mapped(b),
+            _ => None,
+        };
+        let Some(moved) = moved else {
+            return false;
+        };
+        match c.kind_mut() {
+            CurveKind::BSpline(b) => b.set_from_gw_nurb(Some(&moved)).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// `b`'s NURB with the joints inserted `p` times and its knots mapped ([`ParamMap::apply`]).
+    fn mapped(&self, b: &BSplineCurve) -> Option<NlCurve> {
         let nurb = b.nurb_ref().ok()?;
         let p = nurb.degree();
         let knots = nurb.knots();
@@ -533,8 +555,7 @@ impl ParamMap {
         if !mapped.windows(2).all(|w| w[0] <= w[1]) {
             return None;
         }
-        let moved = NlCurve::new(refined.cpts().to_vec(), p, mapped).ok()?;
-        Some(Curve::from(BSplineCurve::from_nurb(moved, b.dim(), false)))
+        NlCurve::new(refined.cpts().to_vec(), p, mapped).ok()
     }
 }
 

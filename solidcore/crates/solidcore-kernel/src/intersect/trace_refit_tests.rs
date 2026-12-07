@@ -809,6 +809,10 @@ fn a_curve_on_the_family_parameter_is_mapped_point_for_point() {
     other = other.refine(&[0.123_456]).unwrap();
     let other = Curve::from(BSplineCurve::from_nurb(other, 3, false));
     let mapped = map.apply(&other).expect("mapped");
+    let mut kept = other.clone();
+    assert!(map.apply_in_place(&mut kept));
+    assert_eq!(nl(&kept).knots(), nl(&mapped).knots());
+    assert_eq!(nl(&kept).cpts(), nl(&mapped).cpts());
     let (o, n, m2, s2) = (nl(&other), nl(&mapped), nl(&moved.curves[0]), nl(&c2));
     for j in 0..=2000 {
         let t = f64::from(j) / 2000.0;
