@@ -5340,6 +5340,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                         FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
                     }),
                     at: f.at,
+                    smooth_bound: f.smooth_bound,
                 }
             }),
         )
@@ -5368,6 +5369,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                         FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
                     }),
                     at: f.at,
+                    smooth_bound: f.smooth_bound,
                 }
             }),
         )
@@ -7258,7 +7260,11 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let Some(corner) = self.corners.get(id.0 as usize) else {
             return Ok(None);
         };
-        if corner.corner_type() != FilletCornerType::NByTwo || !corner.is_mitre() {
+        // Couple two-edge mitred corners and TightCorner joins so `overflow_first` never splits
+        // a TightCorner bridge away from its flanking straight rounds on sharp acute noses.
+        let coupled = corner.tight_corner.is_some()
+            || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
+        if !coupled {
             return Ok(None);
         }
         let (first, second) = corner.filleted_edgeuses()?;

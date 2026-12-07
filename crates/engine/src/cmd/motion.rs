@@ -4,8 +4,8 @@ use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::Mat;
 use solidcraft_doc::joints::{self, JointKind};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
@@ -295,6 +295,14 @@ fn free_name<'a>(prefix: &str, taken: impl Iterator<Item = &'a str>) -> String {
 }
 
 fn occurrences(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
+    occurrences_in(s, p, cmd, false)
+}
+
+fn occurrences_with_root(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
+    occurrences_in(s, p, cmd, true)
+}
+
+fn occurrences_in(s: &Session, p: &Value, cmd: &str, allow_root: bool) -> Result<Vec<u64>> {
     let list = p.get("occurrences").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`occurrences` must list occurrences"))?;
     if list.len() > MAX_ITEMS {
         return Err(bad(cmd, "too many occurrences"));
@@ -302,7 +310,7 @@ fn occurrences(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
     let mut out = Vec::new();
     for v in list {
         let id = occurrence_id(s, Some(v), cmd)?;
-        if id == 0 {
+        if id == 0 && !allow_root {
             return Err(bad(cmd, "the root is not an occurrence"));
         }
         if !out.contains(&id) {
@@ -756,9 +764,9 @@ fn drive_with_contact_within(
             (n, n)
         };
         let samples = samples.max(1);
-        let mut intersections = 0;
-        set(s, 0.0);
-        let overlaps = |s: &Session, intersections: &mut usize, all: bool, ran: &mut Option<&'static str>| match cache.overlaps(s, intersections, all)
+        let mut spent = contact_sweep::Spent::default();
+        // `s` still stands at t = 0, where it was placed before the geometry was made.
+        let overlaps = |s: &Session, spent: &mut contact_sweep::Spent, all: bool, ran: &mut Option<&'static str>| match cache.overlaps(s, spent, all)
         {
             Err(e) if stop_at_budget && contact_sweep::ran_out(&e).is_some() => {
                 *ran = contact_sweep::ran_out(&e);
@@ -768,7 +776,7 @@ fn drive_with_contact_within(
         };
         // Keep the existing recovery behaviour: an initially overlapping assembly may move
         // out of its invalid placement. Sweeps constrain motions that start collision-free.
-        if overlaps(s, &mut intersections, false, &mut ran)?.is_some_and(|o| o.is_empty()) {
+        if overlaps(s, &mut spent, false, &mut ran)?.is_some_and(|o| o.is_empty()) {
             let mut lo = 0.0;
             let mut bracket = None;
             for sample in 1..=samples {
@@ -778,7 +786,7 @@ fn drive_with_contact_within(
                     break;
                 }
                 set(s, hi);
-                let Some(hits) = overlaps(s, &mut intersections, true, &mut ran)? else { break };
+                let Some(hits) = overlaps(s, &mut spent, true, &mut ran)? else { break };
                 if !hits.is_empty() {
                     bracket = Some((lo, hi, hits));
                     break;
@@ -788,45 +796,28 @@ fn drive_with_contact_within(
             if ran.is_some() {
                 budget_lo = Some(lo);
             }
-            // Where the bodies found passing into each other first touch, closed in on from the
-            // clear side (conservative advancement): from a clear placement, a move in which no
-            // point of a pair goes further than the pair's gap keeps it clear. Only clear
-            // placements are measured, so no intersection is asked to tell touching bodies from
-            // overlapping ones within its tolerance.
             if let Some((lo, hi, hits)) = bracket {
-                let touch = 1e-9 * cache.scale();
-                let mut t = lo;
-                set(s, t);
-                for _ in 0..MAX_ADVANCES {
-                    let gap = cache.gap(s, &hits)?;
-                    if gap <= touch {
-                        break;
+                // Where `s` stands, and the solve that put it there.
+                let mut last = None;
+                let mut place = |s: &mut Session, t: f64| last = Some((t, set(s, t)));
+                match cache.first_contact(s, &mut place, contact_sweep::Bracket { lo, hi, hits }, &mut spent) {
+                    // A check closing in ran out: the drive stops at the last clear sample, as when one
+                    // of the samples runs out.
+                    Err(e) if stop_at_budget && contact_sweep::ran_out(&e).is_some() => {
+                        ran = contact_sweep::ran_out(&e);
+                        budget_lo = Some(lo);
+                        sol = set(s, lo);
                     }
-                    let from = cache.frames(s)?;
-                    // The furthest step whose move stays within the gap: guessed from the move to
-                    // `hi` (nearly proportional over a sample), then halved until it does.
-                    set(s, hi);
-                    let whole = cache.pair_travel(&from, s, &hits)?;
-                    let mut step = if whole > 0.0 { (hi - t) * (0.5 * gap / whole).min(1.0) } else { hi - t };
-                    let mut next = None;
-                    for _ in 0..64 {
-                        set(s, t + step);
-                        if cache.pair_travel(&from, s, &hits)? < gap {
-                            next = Some(t + step);
-                            break;
-                        }
-                        step *= 0.5;
+                    found => {
+                        let (lo, hits) = found?;
+                        sol = match last {
+                            Some((t, solved)) if t == lo => solved,
+                            _ => set(s, lo),
+                        };
+                        let (a, b) = hits.first().map(|h| (h.a.clone(), h.b.clone())).unwrap_or_default();
+                        stopped = Some(json!({"a": a, "b": b, "fraction": lo}));
                     }
-                    match next {
-                        Some(n) if n > t => t = n,
-                        _ => break,
-                    }
-                    set(s, t);
                 }
-                let lo = t;
-                sol = set(s, lo);
-                let (a, b) = hits.first().map(|h| (h.a.clone(), h.b.clone())).unwrap_or_default();
-                stopped = Some(json!({"a": a, "b": b, "fraction": lo}));
             } else if let Some(lo) = budget_lo {
                 sol = set(s, lo);
             } else {
@@ -873,10 +864,6 @@ fn drive_with_contact_within(
     }
     Ok((out, sol))
 }
-
-/// Most steps a joint drive takes closing in on a contact. Each moves the pair by up to half its
-/// gap; past the last, the drive stops at the last clear placement, short of the touch.
-const MAX_ADVANCES: usize = 200;
 
 /// Drive one joint (joint.drive), honouring contact sets.
 pub fn drive_joint(s: &mut Session, id: u64, q: Vec<f64>, given: usize, stop_at_budget: bool) -> Result<(Value, joints::Solution)> {

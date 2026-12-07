@@ -119,6 +119,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Pulley(_) => Some("pulley.insert"),
         Kind::Generator(_) => Some("generator.insert"),
         Kind::Note(_) => Some(crate::model_notes::ADD),
+        Kind::ModelGdt(k) => k.dialog_command(),
         Kind::Plastic(k) => match k {
             crate::dialogs_plastic::Pl::SnapFit { .. } => Some("plastic.snap_fit"),
             crate::dialogs_plastic::Pl::Assign { .. } => Some("plastic.assign_rule"),
@@ -153,6 +154,33 @@ const FILLET_TYPES: [(&str, &str); 6] = [
     ("ui.fillet_two_distance", "two_distance"),
 ];
 
+/// The index in [`FILLET_TYPES`] of the constant (circular) round and of the curvature continuous
+/// one: the same round at Tangent (G1) and at Curvature (G2) in the Continuity row.
+const FILLET_CONSTANT: usize = 0;
+const FILLET_CURVATURE: usize = 3;
+
+/// The types the Type row lists, as indices into [`FILLET_TYPES`]: every section type but the
+/// curvature continuous round, which is Constant radius at Curvature (G2).
+const FILLET_SHOWN_TYPES: [usize; 5] = [0, 1, 2, 4, 5];
+
+/// The continuity levels of a constant round, as the active kernel builds them
+/// (`Construction::Fillet`): Tangent (G1), the circular round (the default, not sent), and
+/// Curvature (G2), `type: curvature`, in solidcore. `saved` stays shown.
+fn fillet_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+    crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::Fillet, Some(saved))
+}
+
+/// The type `rtype` as the Type row lists it: the curvature continuous round as Constant radius.
+fn shown_type_index(rtype: usize) -> usize {
+    if rtype == FILLET_CURVATURE { FILLET_CONSTANT } else { rtype }
+}
+
+/// The Type row's option for `rtype`.
+fn shown_fillet_type(rtype: usize) -> usize {
+    let shown = shown_type_index(rtype);
+    FILLET_SHOWN_TYPES.iter().position(|k| *k == shown).unwrap_or(0)
+}
+
 /// How a fillet's corners where three or more rounded edges meet continue the rounds, with the
 /// hover line that says what each builds: tangent (a rolling ball, the `corner` default) or
 /// curvature continuous (`corner: g2`, a smooth patch set back along each edge).
@@ -165,10 +193,22 @@ fn setback_factor() -> String {
     solidcraft_engine::doc::kernel::DEFAULT_SETBACK_FACTOR.to_string()
 }
 
-/// The Corners row's hover text: a line for each choice.
-fn fillet_corner_tip() -> String {
+/// The Corners row's levels, as the active kernel builds a fillet's corners
+/// (`Construction::FilletCorner`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays
+/// shown.
+fn fillet_corner_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+    crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::FilletCorner, Some(saved))
+}
+
+/// The Corners row's hover text: a line for each choice `levels` offers.
+fn fillet_corner_tip(levels: solidcraft_panel_layout::continuity::Levels) -> String {
     let factor = setback_factor();
-    FILLET_CORNERS.map(|(_, tip)| solidcraft_ui_text::format(tip, &[("factor", &factor)])).join("\n")
+    let lines: Vec<String> = FILLET_CORNERS
+        .iter()
+        .filter(|(g, _)| levels.contains(g.order()))
+        .map(|(_, tip)| solidcraft_ui_text::format(tip, &[("factor", &factor)]))
+        .collect();
+    lines.join("\n")
 }
 
 /// What `solid.fillet` does with a radius too large for the faces beside an edge (`fit`): stop
@@ -232,11 +272,17 @@ fn fillet_corner_rows(
     }
     let mut enter = false;
     let available = fillet_option_applies(extra, "corner");
-    let mut selected = usize::from(patch);
-    let labels = FILLET_CORNERS.map(|(g, _)| g.label_id());
-    render(host, [Field::choice("fi_corner", "ui.corners", &mut selected, &labels).enabled(available).with_help(&fillet_corner_tip())]);
-    if available && (selected == 1) != patch {
-        if selected == 1 {
+    // The continuity picker over what the active kernel builds at a corner: Tangent (G1), a
+    // rolling ball, and Curvature (G2), a smooth patch.
+    let mut level = if patch { Continuity::G2 } else { Continuity::G1 }.order();
+    let levels = fillet_corner_levels(level);
+    // Its hover text says what each level builds at a corner, naming the codes as the labels do.
+    solidcraft_panel_layout::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(levels), |field| {
+        render(host, [field.enabled(available)])
+    });
+    let smooth = level == Continuity::G2.order();
+    if available && smooth != patch {
+        if smooth {
             extra.insert("corner".into(), json!("g2"));
         } else {
             extra.remove("corner");
@@ -568,6 +614,35 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     }
 }
 
+/// Delete's two modes, side by side at the top of Remove and Delete Face (#22513): Bodies removes
+/// whole bodies, Faces takes faces out and heals the gap. Choosing the other mode turns the dialog
+/// into the other command, its picks starting again, and Repeat then repeats that command. An edit
+/// of either feature keeps its command.
+fn delete_mode_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let faces = match d.kind {
+        Kind::Remove => false,
+        Kind::DeleteFaces { .. } => true,
+        _ => return,
+    };
+    if d.editing.is_some() {
+        return;
+    }
+    let mut selected = usize::from(faces);
+    render(host, [Field::segments("delete_mode", "ui.delete_mode", &mut selected, &["Bodies", "Faces"], &[])]);
+    if selected == usize::from(faces) {
+        return;
+    }
+    let command = if selected == 1 { "face.delete" } else { "solid.remove" };
+    let Some(other) = Dialog::for_command(app, command) else { return };
+    if let Some(spec) = solidcraft_engine::find_command(command) {
+        app.last_command = Some((spec.id.to_string(), spec.label.to_string()));
+    }
+    d.kind = other.kind;
+    d.inputs = other.inputs;
+    d.active = 0;
+    d.error = None;
+}
+
 /// Variable and spline radii have separate field and parameter identities.
 fn variable_fillet_rows(
     host: &mut impl ToolBody,
@@ -734,11 +809,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(key) = manage_hint {
         render(host, [crate::tool_form::Field::hint("manage", tr(key))]);
     }
-    // Plane, Axis or Point: which method its picks chose, and that more picks choose again.
+    // Plane, Axis or Point: which method the window stands in for, and the Type row to change it
+    // here rather than cancelling the window and running another command (#17274).
     if let Some(hint) = d.auto.as_ref().map(super::auto::hint) {
         render(host, [crate::tool_form::Field::hint("auto", &hint)]);
+        super::auto::type_row(app, d, host);
     }
     placement_row(d, host, app);
+    delete_mode_row(app, d, host);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -997,7 +1075,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             } else {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
             }
-            if crate::op_auto::extrude_op_row(host, "ex_op", operation, &mut d.op_auto) {
+            if crate::op_auto::component_op_row(host, "ex_op", operation, &mut d.op_auto) {
                 *auto_op = false;
                 smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
             }
@@ -1110,11 +1188,25 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut rtype = fillet_type(&d.extra);
             if !*chamfer {
                 let previous = rtype;
-                render(
-                    host,
-                    [Field::choice("fi_type", "Type", &mut rtype, &FILLET_TYPES.map(|(label, _)| label))
-                        .with_help(tr!("ui.fillet_type_choices_tip"))],
-                );
+                // The Type row lists the section types; how a constant round meets its faces,
+                // tangent (the circular round) or curvature continuous, is the Continuity row's.
+                let labels = FILLET_SHOWN_TYPES.map(|k| FILLET_TYPES[k].0);
+                let mut shown = shown_fillet_type(rtype);
+                render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip"))]);
+                let picked = FILLET_SHOWN_TYPES.get(shown).copied().unwrap_or(FILLET_CONSTANT);
+                if picked != shown_type_index(rtype) {
+                    rtype = picked;
+                }
+                if matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE) {
+                    let mut level = if rtype == FILLET_CURVATURE { 2 } else { 1 };
+                    let note = tr!("ui.fillet_continuity_curvature_note");
+                    let levels = fillet_levels(level);
+                    let help = crate::dialogs_surface::continuity_help(levels, Some(note));
+                    solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
+                        render(host, [field])
+                    });
+                    rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
+                }
                 if previous != rtype {
                     choose_fillet_type(&mut d.extra, rtype, radius, &fillet_radius_default(app));
                 }
@@ -1593,7 +1685,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     }
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
-        let enter = render(host, fields);
+        let mut enter = render(host, fields);
+        if matches!(d.kind, Kind::Pipe { .. }) {
+            enter |= crate::dialogs_new_component::name_row(d, host);
+        }
         // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
         if matches!(d.kind, Kind::DeleteFaces { .. })
             && let Some(grown) = &app.preview.grown
@@ -1661,7 +1756,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
-            crate::op_auto::op_row(host, "rv_op", operation, &mut d.op_auto);
+            crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough
@@ -1779,8 +1875,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     render(host, [Field::toggle(&format!("cell_{key:?}"), label, on).target(&format!("dialog:Cell {}", i + 1))]);
                 }
             }
-            render(host, [Field::choice("bf_op", "Operation", operation, &OP_LABELS)]);
+            crate::op_auto::component_op_row(host, "bf_op", operation, &mut d.op_auto);
             extra_options(host, "boundary_options", &mut d.extra, &[("Remove Tools", "remove_tools")]);
+            enter |= crate::dialogs_new_component::name_row(d, host);
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
@@ -1833,8 +1930,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc, &mut d.mode_drafts);
         }
         Kind::Loft { operation, .. } => {
-            crate::op_auto::op_row(host, "lf_op", operation, &mut d.op_auto);
-            if let Kind::Loft { rail_fit, rail_type, tip, .. } = &mut d.kind {
+            crate::op_auto::component_op_row(host, "lf_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
+            if let Kind::Loft { rail_fit, rail_type, tip, continuity, .. } = &mut d.kind {
                 // How the loft closes at a sketch point, once one is among the profiles (#12195).
                 if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
                     render(host, [Field::choice("lf_tip", "ui.loft_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"])]);
@@ -1844,11 +1942,14 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 if !crate::dialogs_sweep::is_centerline(*rail_type) {
                     crate::dialogs_sweep::rail_fit_row(host, "lf", rail_fit);
                 }
+                // How smoothly each end meets its section's extrusion (#20545).
+                crate::dialogs_surface::loft_continuity_rows(host, "lf", continuity);
             }
         }
         Kind::Sweep { operation, opts } => {
             crate::dialogs_sweep::orientation_row(host, opts, "sw");
-            crate::op_auto::op_row(host, "sw_op", operation, &mut d.op_auto);
+            crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
             if let Kind::Sweep { opts, .. } = &mut d.kind {
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }
@@ -1955,7 +2056,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
-            crate::op_auto::op_row(host, "pr_op", operation, &mut d.op_auto);
+            if crate::dialogs_new_component::primitive_offers(cmd) {
+                crate::op_auto::component_op_row(host, "pr_op", operation, &mut d.op_auto);
+                enter |= crate::dialogs_new_component::name_row(d, host);
+            } else {
+                crate::op_auto::op_row(host, "pr_op", operation, &mut d.op_auto);
+            }
         }
         Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
             let mut op = operation.saturating_sub(1);
@@ -2019,6 +2125,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             {
                 d.extra.insert("up_to".into(), Value::Null);
             }
+            if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. })) {
+                enter |= crate::dialogs_new_component::name_row(d, host);
+            }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, host, k, &d.inputs),
@@ -2029,6 +2138,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
+        Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),
@@ -2812,7 +2922,7 @@ mod tests {
         sample(&mut h);
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
-        choose(&mut h, "Type", "ui.fillet_type_curvature");
+        choose(&mut h, "Continuity", "Curvature (G2)");
         assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("type"), Some(&json!("curvature")));
         h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
         assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Fillet { chain: false, .. }));
@@ -3029,6 +3139,20 @@ mod tests {
         h.frames(2);
     }
 
+    /// Choose the fillet type labelled `label` as a user does: the curvature continuous round is
+    /// Constant radius at Curvature (G2) in the Continuity row, any other a Type.
+    fn choose_type(h: &mut Harness, label: &str) {
+        if label == FILLET_TYPES[FILLET_CURVATURE].0 {
+            choose(h, "Type", FILLET_TYPES[FILLET_CONSTANT].0);
+            choose(h, "Continuity", "Curvature (G2)");
+        } else {
+            choose(h, "Type", label);
+            if label == FILLET_TYPES[FILLET_CONSTANT].0 {
+                choose(h, "Continuity", "Tangent (G1)");
+            }
+        }
+    }
+
     #[test]
     fn fillet_and_chamfer_name_the_body_of_their_edges() {
         // Named, the feature looks for its edges on that body alone instead of meshing every
@@ -3153,7 +3277,7 @@ mod tests {
             let original = parameters(&h);
             h.frames(3);
             assert_eq!(parameters(&h), original, "merely drawing the default form is lossless");
-            choose(&mut h, "Type", label);
+            choose_type(&mut h, label);
             let p = parameters(&h);
             assert_eq!(p.get("type").and_then(Value::as_str).unwrap_or("constant"), key, "{p}");
             if key == "two_distance" {
@@ -3175,8 +3299,11 @@ mod tests {
                 assert_eq!(p["knots"].as_array().unwrap().len(), 9);
                 assert!(p["start"].is_array());
             }
-            // Type is the one place the section is chosen: no second Continuity control.
-            assert!(scenario::handle_at("dialog:Continuity").is_none());
+            // The round's Continuity row goes with the constant round only (owner's decision of
+            // 2026-12-06): Constant radius at Tangent (G1) is the circular round, at Curvature (G2)
+            // `type: curvature`. Every other type chooses its section in Type alone.
+            let round = matches!(key, "constant" | "curvature");
+            assert_eq!(scenario::handle_at("dialog:Continuity").is_some(), round, "{label}");
         }
     }
 
@@ -3210,10 +3337,10 @@ mod tests {
         assert_eq!(h.app.dialog.as_ref().unwrap().extra["turn"], "swept");
         choose(&mut h, "ui.fillet_fit", "ui.fillet_fit_exact");
         assert_eq!(parameters(&h)["turn"], "swept", "returning to exact restores the authored turn");
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         assert!(parameters(&h).get("turn").is_none());
         assert_eq!(h.app.dialog.as_ref().unwrap().extra["turn"], "swept");
-        choose(&mut h, "ui.corners", Continuity::G1.label_id());
+        choose(&mut h, "ui.corners", "Tangent (G1)");
         assert_eq!(parameters(&h)["turn"], "swept");
         choose(&mut h, "ui.fillet_turn", "ui.fillet_turn_mitre");
         assert_eq!(parameters(&h)["turn"], json!("mitre"), "Mitre is sent: it is not the default");
@@ -3313,7 +3440,7 @@ mod tests {
                     set_edges(&mut h, 3);
                     let what = format!("{label}, {fit}, corner first: {corner_first}");
                     if corner_first {
-                        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+                        choose(&mut h, "ui.corners", "Curvature (G2)");
                         check(&h, &what);
                         choose(&mut h, "ui.fillet_fit", fit);
                         if fit != "ui.fillet_fit_exact" {
@@ -3323,14 +3450,14 @@ mod tests {
                         choose(&mut h, "ui.fillet_fit", fit);
                         check(&h, &what);
                         if fit == "ui.fillet_fit_exact" {
-                            choose(&mut h, "ui.corners", Continuity::G2.label_id());
+                            choose(&mut h, "ui.corners", "Curvature (G2)");
                             assert_eq!(parameters(&h)["corner"], "g2");
                         } else {
                             assert!(parameters(&h).get("corner").is_none(), "{what}: corners are inactive with a fitted radius");
                         }
                     }
                     check(&h, &what);
-                    choose(&mut h, "Type", label);
+                    choose_type(&mut h, label);
                     check(&h, &what);
                 }
             }
@@ -3386,7 +3513,7 @@ mod tests {
         assert!(scenario::handle_at("dialog:ui.corners").is_some(), "three rounded edges meet at (10, 0, 5)");
         assert!(scenario::handle_at("dialog:ui.fillet_setback").is_none(), "Setback goes with a smooth patch");
         assert!(parameters(&h).get("corner").is_none(), "Ball is the default and writes nothing");
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         let p = parameters(&h);
         assert_eq!(p["corner"], json!("g2"));
         assert!(p.get("setbacks").is_none(), "an empty Setback leaves the command's default: {p}");
@@ -3395,12 +3522,12 @@ mod tests {
             *setback = Some("3 mm".into());
         }
         assert_eq!(parameters(&h)["setbacks"], json!([{"vertex": [10.0, 0.0, 5.0], "distance": "3 mm"}]));
-        choose(&mut h, "ui.corners", Continuity::G1.label_id());
+        choose(&mut h, "ui.corners", "Tangent (G1)");
         let p = parameters(&h);
         assert!(p.get("corner").is_none() && p.get("setbacks").is_none(), "{p}");
         assert!(scenario::handle_at("dialog:ui.fillet_setback").is_none());
         // Other types omit the patch from the command and hide its controls.
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         choose(&mut h, "Type", "Chord length");
         let p = parameters(&h);
         assert!(p.get("corner").is_none() && p.get("setbacks").is_none(), "{p}");
@@ -3415,7 +3542,7 @@ mod tests {
     fn setback_shows_its_default_keeps_a_typed_value_and_flags_one_too_small() {
         let mut h = fillet_harness();
         set_edges(&mut h, 3);
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         let radius = |h: &mut Harness, r: &str| {
             if let Some(Dialog { kind: Kind::Fillet { radius, .. }, .. }) = h.app.dialog.as_mut() {
                 *radius = r.into();
@@ -3479,30 +3606,32 @@ mod tests {
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "a 3 mm setback on 2 mm rounds builds");
     }
 
-    /// No visible label of the fillet dialog names a continuity by its code (G0 … G3): the words
-    /// are on the controls, the codes only in hover texts. Every section open, the corner row shown.
+    /// The fillet's continuity choices are the shared continuity picker: the round's Continuity and
+    /// the Corners rows name each level by its word and then its code ("Curvature (G2)", owner's
+    /// decision of 2026-12-06), and the Type row lists the section types only. Every section open,
+    /// the corner row shown.
     #[test]
-    fn fillet_labels_use_words_not_continuity_codes() {
+    fn fillet_continuity_rows_name_the_level_then_its_code() {
         crate::i18n::install();
-        let coded = |text: &str| ["G0", "G1", "G2", "G3"].iter().any(|code| text.contains(code));
-        for label in FILLET_TYPES.map(|(label, _)| label).into_iter().chain(FILLET_CORNERS.map(|(g, _)| g.label_id())) {
-            assert!(!coded(solidcraft_ui_text::tr_label(label)), "{label}: {}", solidcraft_ui_text::tr_label(label));
-        }
+        let shown_types: Vec<&str> = FILLET_SHOWN_TYPES.iter().map(|k| FILLET_TYPES[*k].0).collect();
+        assert!(!shown_types.contains(&FILLET_TYPES[FILLET_CURVATURE].0), "{shown_types:?}");
+        // solidcore's levels (the default kernel): the round's and the corners' alike.
+        assert_eq!(fillet_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)"]);
+        assert_eq!(fillet_corner_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)"]);
         for (g, tip) in FILLET_CORNERS {
-            assert!(solidcraft_ui_text::tr_by_id(tip).contains(g.code()), "the hover text keeps the code for those who know it: {tip}");
+            assert!(solidcraft_ui_text::tr_by_id(tip).contains(g.code()), "the hover text keeps the code: {tip}");
         }
-        let tip = fillet_corner_tip();
+        let tip = fillet_corner_tip(fillet_corner_levels(1));
         assert!(tip.contains("rolling") && tip.contains("1.5") && tip.contains("Setback"), "what each corner builds: {tip}");
         let mut h = fillet_harness();
         set_edges(&mut h, 3);
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         h.frames(3);
         assert!(scenario::handle_at("dialog:ui.fillet_setback").is_some() && scenario::handle_at("dialog:ui.fillet_fit").is_some());
         let tree = h.output.accesskit_update.as_ref().unwrap();
         let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, node)| [node.label(), node.value()]).flatten().map(str::to_string).collect();
-        assert!(labels.iter().any(|l| l == "Curvature"), "{labels:?}");
-        let shown: Vec<&String> = labels.iter().filter(|l| coded(l)).collect();
-        assert!(shown.is_empty(), "labels with a continuity code: {shown:?}");
+        assert!(labels.iter().any(|l| l == "Curvature (G2)"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Tangent (G1)"), "the round's Continuity row: {labels:?}");
     }
 
     /// A smooth-patch fillet reopens with its corner and setback, and OK writes them as saved; a
@@ -3580,7 +3709,8 @@ mod tests {
         }
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
-        assert!(refused.contains("the largest radius that fits is 3 mm"), "{refused}");
+        // the two rounds on each 6 mm end face meet at r = 3 (a full round): solidcore built that size before naming it
+        assert!(refused.contains("it builds at a radius of 3 mm"), "{refused}");
         let mut dialog = h.app.dialog.take().unwrap();
         dialog.refuse(&h.app, refused);
         h.app.dialog = Some(dialog);

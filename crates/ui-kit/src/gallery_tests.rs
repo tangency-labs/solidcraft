@@ -1749,6 +1749,26 @@ pub const ELEMENTS: &[Element] = &[
     element!("mixed_color_field", |ui, _| {
         mixed_color_field(ui, &mut [120, 150, 180], Some(&mut 0.5), Some("Mixed"));
     }),
+    element!("named_icon_button", |ui, _| {
+        crate::actions::named_icon_button(ui, "Inspect", "inspect", Button::Normal);
+        crate::actions::named_icon_button(ui, "Inspect", "inspect", Button::SmallSelected);
+    }),
+    element!("buffered_field", |ui, _| {
+        let mut draft = String::from("width / 2");
+        crate::fields::buffered_field(ui, ui.make_persistent_id("gallery_buffered_field"), &mut draft, true);
+    }),
+    element!("slider_with_clamping", |ui, _| {
+        crate::fields::slider_with_clamping(ui, &mut 0.6, 0.0..=1.0, Default::default(), false);
+    }),
+    element!("tree_row_with_badges", |ui, _| {
+        crate::tree::tree_row_with_badges(
+            ui,
+            ui.scope_id().with("tree_badges"),
+            &Row { label: "Body:1", fold: Some(true), ..Default::default() },
+            |_| None,
+            |_, _| 0.0,
+        );
+    }),
     element!("slider", |ui, _| {
         slider(ui, &mut 0.5, 0.0..=1.0, Default::default());
     }),
@@ -1867,6 +1887,10 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("choice_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         choice_row(ui, "Gallery", "gallery", &mut s.selected, &["One", "Two"]);
+    }),
+    element!("continuity_row_ui", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
+        let mut level = 2;
+        crate::continuity::row_ui(ui, "Gallery", "gallery_continuity", &mut level, crate::continuity::Levels::new(1, 3));
     }),
     element!("multiline_text_field", "dialog:widget:Gallery", Some("dialog:Gallery"), |ui, s| {
         multiline_text_field(ui, "Gallery", ui.scope_id().with("text"), &mut s.value);
