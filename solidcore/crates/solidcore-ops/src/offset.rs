@@ -487,8 +487,8 @@ fn room(k: &mut Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> solidcore::
     Ok(room_answer(shell_wall_room(k, b, open, wall)?, wall))
 }
 
-/// [`room`] for a call whose refusal stays the bare [`Error::NoRoom`] (faces moved in, a closed
-/// sheet thickened inward): its sizes are a shell wall's.
+/// [`room`] for a call whose refusal stays the bare [`Error::NoRoom`] (a closed sheet thickened
+/// inward; see [`bare`]).
 fn bare_room(
     k: &mut Kernel,
     b: &mut Brep,
@@ -498,8 +498,8 @@ fn bare_room(
     Ok(bare(room(k, b, open, wall)?))
 }
 
-/// A room test's answer for a call whose refusal stays the bare [`Error::NoRoom`] (see
-/// [`bare_room`]).
+/// A room test's answer for a call whose refusal stays the bare [`Error::NoRoom`] (faces moved
+/// in, a closed sheet thickened inward): its sizes are a shell wall's.
 fn bare(answer: Result<()>) -> Result<()> {
     answer.map_err(|e| match e {
         Error::WallLeavesNoRoom { .. } => Error::NoRoom,
@@ -681,8 +681,8 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
                 reason = "the asked distance's size: a sign, not geometry"
             )]
             let inward = -distance;
-            // `expect` is a solid's, so `b` was proved a valid solid facing out just above
-            // and is unchanged since: the room test does not prove it again
+            // `expect` is a solid's, so `b` stands proved a valid solid facing out
+            // (`Expect::of_held`) and is unchanged since: the room test does not prove it again
             if let Err(e) = bare(room_of_proved(k, b, &others, inward)?) {
                 return Ok(Err(e));
             }

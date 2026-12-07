@@ -2723,6 +2723,8 @@ fn a_hole_wall_moved_in_proves_the_block_once() {
         .unwrap();
     let o = order(&b);
     let wall = through(&b, &o, [12.5, 10.0, 5.0]);
+    // moving the hole's wall changes its radius only: the same faces, edges and vertices
+    let before = b.counts().unwrap();
     let (moved, decided) = session::counted(WorkCounters::volume_sign_decisions, || {
         offset_faces(&b, &o, &[wall], -0.0175)
     });
@@ -2737,6 +2739,11 @@ fn a_hole_wall_moved_in_proves_the_block_once() {
         (measured - expected).abs() <= slack + 1e-9 * expected,
         "{measured} vs {expected} within {slack}"
     );
+    assert_eq!(b.counts().unwrap(), before);
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
 }
 
 #[test]
