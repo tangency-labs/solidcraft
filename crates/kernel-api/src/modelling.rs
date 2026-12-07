@@ -34,6 +34,9 @@ pub enum FilletTurn {
     /// Each turn swept where it is built, as [`FilletTurn::Swept`], and mitred where it is not:
     /// decided per corner before anything is built, so never refused where a mitre is made.
     Auto,
+    /// Every turn mitred, as [`FilletTurn::Mitre`]; only where that does not build, each turn as
+    /// [`FilletTurn::Auto`] turns it. Where the mitre builds it is the mitre, as fast.
+    MitreFirst,
 }
 
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
@@ -82,6 +85,19 @@ pub enum Primitive {
         major: f64,
         /// The radius of the ring's section.
         minor: f64,
+    },
+    /// The axis-aligned box `size` from `corner`, its face at y = `size.y` spanning x in `top_x`
+    /// and z in `top_z` (each `[low, high]`, from `corner`). A span past the box flares that face
+    /// outward; a collapsed span makes it an edge; both collapsed is a pyramid, refused.
+    Wedge {
+        /// The box's corner at its lowest x, y and z.
+        corner: Vec3,
+        /// The box's lengths along x, y and z.
+        size: Vec3,
+        /// The x span of the face at y = `size.y`.
+        top_x: [f64; 2],
+        /// The z span of the face at y = `size.y`.
+        top_z: [f64; 2],
     },
 }
 

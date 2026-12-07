@@ -40,6 +40,7 @@ fn command_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error
 pub struct DescribeResult {
     pub id: String,
     pub label: String,
+    pub state: crate::cmd::state::CommandState,
     /// The command's parameter documentation, as prose.
     pub params: String,
     /// The parameters' JSON Schema, or `null` when the command has no contract yet.
@@ -363,14 +364,14 @@ pub struct FaceCylinder {
 /// What `model.threads` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelThreads {
-    /// The cosmetic threads, in timeline order.
+    /// The threads, cosmetic and modelled, in timeline order.
     pub threads: Vec<ModelThread>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 
-/// A cosmetic thread: on which cylinder, its size, and the threaded part of the axis.
+/// A thread: on which cylinder, its size, and the threaded part of the axis.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelThread {
     /// The id of the thread feature.
@@ -469,7 +470,7 @@ impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
             },
             starts: t.starts,
             axis_point: t.axis_point.into(),
-            axis: solidcore_record::Vec3::from(t.axis).into(),
+            axis: cad_values::Vec3::from(t.axis).into(),
             start: t.start,
             end: t.end,
         }
@@ -1370,6 +1371,7 @@ pub struct CommandEntry {
     pub params: String,
     /// Whether it can run in the session's state now.
     pub enabled: bool,
+    pub state: crate::cmd::state::CommandState,
     /// Why it can't; `null` when it can.
     pub disabled_reason: Option<String>,
     /// For a command that is planned and not built yet: what is planned.
@@ -1388,6 +1390,7 @@ impl From<crate::cmd::CommandInfo> for CommandEntry {
             shortcut: c.shortcut.map(Into::into),
             params: c.params.into(),
             enabled: c.enabled,
+            state: c.state,
             disabled_reason: c.disabled_reason,
             planned: c.planned.map(Into::into),
         }
@@ -1521,8 +1524,8 @@ pub struct SketchPlaneReply {
     pub y_dir: [f64; 3],
 }
 
-impl From<solidcore_record::Plane> for SketchPlaneReply {
-    fn from(plane: solidcore_record::Plane) -> Self {
+impl From<cad_values::Plane> for SketchPlaneReply {
+    fn from(plane: cad_values::Plane) -> Self {
         Self { origin: plane.origin.into(), x_dir: plane.x.into(), y_dir: plane.y.into() }
     }
 }

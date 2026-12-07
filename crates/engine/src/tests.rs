@@ -363,8 +363,8 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     let first = run(&mut s, "solid.fillet", json!({"edges": [[20, 10, 20], [10, 0, 20]], "radius": 2}))["feature"].as_u64().unwrap();
     // A point halfway along each r2 round, at 45° between its faces.
     let k = 2.0 - 2.0_f64.sqrt();
-    let rounds = [solidcore_record::Vec3::new(20.0 - k, 10.0, 20.0 - k), solidcore_record::Vec3::new(10.0, k, 20.0 - k)];
-    let named = |s: &mut Session, at: solidcore_record::Vec3| {
+    let rounds = [cad_values::Vec3::new(20.0 - k, 10.0, 20.0 - k), cad_values::Vec3::new(10.0, k, 20.0 - k)];
+    let named = |s: &mut Session, at: cad_values::Vec3| {
         let st = s.model.state();
         let (d, index) = solidcraft_doc::appearance::nearest_face(st.body("Box").unwrap(), at).unwrap();
         // Found on the display mesh, whose facets lie within its chord of the faces.
@@ -384,7 +384,7 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     assert_eq!(after, before);
     // The r3 round (halfway up, at 45°) and the corner's patches: the faces the second fillet made.
     let k3 = 3.0 - 4.5_f64.sqrt();
-    assert!(named(&mut s, solidcore_record::Vec3::new(20.0 - k3, k3, 10.0)).starts_with(&format!("F{second}:blend(")));
+    assert!(named(&mut s, cad_values::Vec3::new(20.0 - k3, k3, 10.0)).starts_with(&format!("F{second}:blend(")));
     let made = faces.iter().filter(|f| f["name"].as_str().is_some_and(|n| n.starts_with(&format!("F{second}:")))).count();
     // the r3 round and the corner's six patches
     assert_eq!(made, 7, "{faces:?}");
@@ -434,14 +434,14 @@ fn join_extrude_from_a_chamfered_top_face() {
             assert!((solved.plane.origin.z - height).abs() < 1e-8);
             assert!(solved.sketch.links.iter().all(|link| link.auto_face && !link.lost));
             let body = &state.bodies[0];
-            assert_eq!(body.body.classify_point(solidcore_record::Vec3::new(0., 0., height + 4.)).unwrap(), solidcraft_kernel::PointClass::Inside);
-            assert_eq!(body.body.classify_point(solidcore_record::Vec3::new(0., 0., height + 6.)).unwrap(), solidcraft_kernel::PointClass::Outside);
+            assert_eq!(body.body.classify_point(cad_values::Vec3::new(0., 0., height + 4.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+            assert_eq!(body.body.classify_point(cad_values::Vec3::new(0., 0., height + 6.)).unwrap(), solidcraft_kernel::PointClass::Outside);
             assert_eq!(
-                body.body.classify_point(solidcore_record::Vec3::new(10. - bevel - 0.5, 0., height + 4.)).unwrap(),
+                body.body.classify_point(cad_values::Vec3::new(10. - bevel - 0.5, 0., height + 4.)).unwrap(),
                 solidcraft_kernel::PointClass::Inside
             );
             assert_eq!(
-                body.body.classify_point(solidcore_record::Vec3::new(10. - bevel + 0.5, 0., height + 4.)).unwrap(),
+                body.body.classify_point(cad_values::Vec3::new(10. - bevel + 0.5, 0., height + 4.)).unwrap(),
                 solidcraft_kernel::PointClass::Outside
             );
         }
@@ -500,6 +500,38 @@ fn extrude_a_face_where_another_body_lies_flush_on_it() {
     assert!((v - 20.0 * 20.0 * 2.0).abs() < 1e-6, "{v} {r}");
     let e = s.execute("solid.extrude", &json!({"face": [15, 5, 4], "face_body": "Nope", "distance": "2 mm"})).unwrap_err().to_string();
     assert!(e.contains("Nope"), "{e}");
+}
+
+/// A face is an extrude's whole profile, so a sketch or profiles given beside it are refused
+/// rather than dropped without a word, as Sweep refuses them; the face alone, or the sketch
+/// alone, still extrudes (a 20 × 20 top face by 2: 800; the 10 × 10 square by 3: 300).
+#[test]
+fn extrude_refuses_a_face_with_a_sketch_or_profiles() {
+    let mut s = Session::default();
+    let help = run(&mut s, "engine.describe", json!({"command": "solid.extrude"}));
+    for field in ["sketch", "profiles"] {
+        let description = help["input"]["properties"][field]["description"].as_str().unwrap();
+        assert!(description.contains("Must be omitted when `face` is given"), "{field}: {description}");
+    }
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 4, "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for extra in [json!({"sketch": "S", "profiles": [0]}), json!({"sketch": "S"}), json!({"profiles": [0]})] {
+        let mut p = json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
+        assert!(e.contains("an extrude's profile is either a face or a sketch, not both"), "{extra}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{extra}: nothing is added");
+    }
+    let volume = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "solid.extrude", json!({"face": [10, 10, 4], "face_body": "A", "distance": "2 mm", "operation": "new", "body_name": "F"}));
+    assert!((volume(&mut s, "F") - 800.0).abs() < 1e-6);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [0], "distance": "3 mm", "operation": "new", "body_name": "P"}));
+    assert!((volume(&mut s, "P") - 300.0).abs() < 1e-6);
 }
 
 #[test]
@@ -831,8 +863,8 @@ fn rounds_on_a_bar_running_tangent_into_a_cylinder() {
     // through (32, 8, 15) is a cylinder of radius 8.
     let state = s.model.state();
     let rec = state.bodies[0].body.record();
-    let p0 = solidcore_record::Vec3::new(32.0, 8.0, 15.0);
-    let on: Vec<&solidcore_record::brep::Surface> = rec
+    let p0 = cad_values::Vec3::new(32.0, 8.0, 15.0);
+    let on: Vec<&solidcraft_kernel::api::record::brep::Surface> = rec
         .faces
         .iter()
         .map(|f| &f.surface)
@@ -843,7 +875,8 @@ fn rounds_on_a_bar_running_tangent_into_a_cylinder() {
         .collect();
     let kinds: Vec<String> = on.iter().map(|s| format!("{s:?}").chars().take(48).collect()).collect();
     assert!(
-        !on.is_empty() && on.iter().all(|s| matches!(s, solidcore_record::brep::Surface::Cylinder { radius, .. } if (radius - 8.0).abs() < 1e-9)),
+        !on.is_empty()
+            && on.iter().all(|s| matches!(s, solidcraft_kernel::api::record::brep::Surface::Cylinder { radius, .. } if (radius - 8.0).abs() < 1e-9)),
         "{kinds:?}"
     );
 }
@@ -1394,6 +1427,10 @@ fn script_runs_commands() {
     assert!(s.run_script(&json!([{"command": "Nope"}])).is_err());
 }
 
+/// Keys no command's contract allows, which [`hostile_params_never_panic`] gives every command
+/// with a contract alongside its own keys.
+const UNKNOWN_KEYS: [&str; 2] = ["", "not_a_key_of_any_command"];
+
 pub(crate) fn hostile_values() -> Vec<Value> {
     vec![
         Value::Null,
@@ -1459,8 +1496,11 @@ fn a_copy_with_history_undoes_like_the_session_it_copies() {
     assert!(std::sync::Arc::ptr_eq(&original.doc, &before) && original.active_sketch.is_some(), "the copied session is untouched");
 }
 
-/// Every command, every parameter name it documents, every hostile value: no panic escapes and
-/// no command panics internally.
+/// Every command, every parameter name it takes, every hostile value: no panic escapes and no
+/// command panics internally. A command with a contract gets the keys its contract allows and a
+/// few it doesn't ([`UNKNOWN_KEYS`]); one without gets every key in the list below. A key a
+/// contract doesn't allow reaches the handler as any unknown key does, so trying each of the
+/// others' keys on it (about 170, nearly all unknown to it) checked the same thing 170 times.
 #[test]
 fn hostile_params_never_panic() {
     // `file.slicers` gets every hostile value like every command, but lists made-up slicers (none)
@@ -1470,6 +1510,7 @@ fn hostile_params_never_panic() {
     let _turn = mesh_convert::CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _reset = mesh_convert::MadeUp;
     *crate::slicers::TEST_DETECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    // The keys of a command without a contract: its parameter text doesn't say exactly which it reads.
     let keys = [
         "a",
         "add",
@@ -1533,6 +1574,7 @@ fn hostile_params_never_panic() {
         "filter",
         "fixed",
         "format",
+        "frame",
         "friction",
         "from",
         "gap",
@@ -1588,6 +1630,7 @@ fn hostile_params_never_panic() {
         "position",
         "position_mm",
         "prefix",
+        "preset",
         "pressure_angle",
         "profile",
         "profiles",
@@ -1607,6 +1650,7 @@ fn hostile_params_never_panic() {
         "shaft_face",
         "shape",
         "sheet",
+        "show",
         "shows",
         "side",
         "sides",
@@ -1629,6 +1673,7 @@ fn hostile_params_never_panic() {
         "tip_corner",
         "to",
         "tolerance",
+        "tolerance_mm",
         "tools",
         "top_diameter",
         "top_radius",
@@ -1649,14 +1694,23 @@ fn hostile_params_never_panic() {
         "with",
     ];
     // Commands are independent; worker threads take them one at a time (their costs vary a lot).
-    let ids: Vec<&str> = command_specs()
+    let commands: Vec<(&str, Vec<String>)> = command_specs()
         .iter()
-        .map(|spec| spec.id)
-        .filter(|id| {
-            !matches!(*id, "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg")
+        .filter(|spec| {
+            !matches!(
+                spec.id,
+                "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg"
+            )
         }) // file system side effects are covered by their own tests
+        .map(|spec| {
+            let keys: Vec<String> = match spec.contract {
+                Some(contract) => contract.allowed_keys().iter().cloned().chain(UNKNOWN_KEYS.iter().map(|k| k.to_string())).collect(),
+                None => keys.iter().map(|k| k.to_string()).collect(),
+            };
+            (spec.id, keys)
+        })
         .collect();
-    assert!(ids.contains(&"inspect.classify_points"), "exact point inspection must receive every hostile value");
+    assert!(commands.iter().any(|(id, _)| *id == "inspect.classify_points"), "exact point inspection must receive every hostile value");
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let internal: Vec<String> = std::thread::scope(|scope| {
@@ -1664,7 +1718,8 @@ fn hostile_params_never_panic() {
             .map(|_| {
                 scope.spawn(|| {
                     let mut internal = Vec::new();
-                    while let Some(&id) = ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    while let Some((id, own_keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let id = *id;
                         // A model with a sketch, a body and an active sketch, so most commands get far.
                         // Built once per command and copied for each call: SMLib serialises every
                         // call behind one lock, so building the box for each of the ~3000 calls
@@ -1680,13 +1735,15 @@ fn hostile_params_never_panic() {
                         let _ = start.execute("sketch.create", &json!({"plane": "XY"}));
                         let _ = start.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [5, 5]}));
                         for v in hostile_values() {
-                            for k in keys {
+                            for k in own_keys {
+                                let k = k.as_str();
                                 if k == "path"
                                     && (id.starts_with("parameters.")
                                         || id == "timeline.export_script"
                                         || matches!(
                                             id,
                                             "file.export_3mf"
+                                                | "file.package"
                                                 | "file.export_mjcf"
                                                 | "file.export_obj"
                                                 | "file.export_sdf"
@@ -1694,7 +1751,6 @@ fn hostile_params_never_panic() {
                                                 | "file.export_stl"
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
-                                                | "file.package"
                                         ))
                                 {
                                     continue; // parameter, script, export and package files: covered by their own tests (no stray files)
@@ -1704,10 +1760,11 @@ fn hostile_params_never_panic() {
                                 if let Err(EngineError::Internal(id, msg)) = s.execute(id, &p) {
                                     internal.push(format!("{id} {p}: {msg}"));
                                 }
-                                // Whole-value hostility too.
-                                if let Err(EngineError::Internal(id, msg)) = s.execute(id, &v) {
-                                    internal.push(format!("{id} {v}: {msg}"));
-                                }
+                            }
+                            // Whole-value hostility too, once per value: it names no key.
+                            let mut s = copy_with_history(&start);
+                            if let Err(EngineError::Internal(id, msg)) = s.execute(id, &v) {
+                                internal.push(format!("{id} {v}: {msg}"));
                             }
                         }
                     }
@@ -1954,7 +2011,7 @@ fn sample_edges_chain_and_faces() {
     let chain = m.tangent_chain(e, 2f64.to_radians());
     // The plate's top outline: 4 lines and 4 corner arcs (a boolean may leave an edge twice,
     // once per face; count distinct ones).
-    let mut mids: Vec<solidcore_record::Vec3> = Vec::new();
+    let mut mids: Vec<cad_values::Vec3> = Vec::new();
     for i in &chain {
         let p = &m.edges[*i];
         let mid = p[p.len() / 2];
@@ -2748,7 +2805,7 @@ fn auto_extrude_joins_side_contact_elbow_and_keeps_new_body_explicit() {
             assert!(body.validity().is_empty());
             assert_eq!(body.lumps().unwrap().len(), 1);
             assert_eq!(body.face_count(), 8, "the two flat elbow sides must be single faces");
-            assert_eq!(body.classify_point(solidcore_record::Vec3::new(5.0, 10.0, 25.0)).unwrap(), solidcraft_kernel::PointClass::Inside);
+            assert_eq!(body.classify_point(cad_values::Vec3::new(5.0, 10.0, 25.0)).unwrap(), solidcraft_kernel::PointClass::Inside);
         }
     }
 }
@@ -2771,7 +2828,7 @@ fn auto_extrude_joins_corner_screw_boss() {
     assert_eq!(body.lumps().unwrap().len(), 1);
     assert!(body.validity().is_empty());
     assert_eq!(
-        body.classify_point(solidcore_record::Vec3::new(10.0, 10.0, 32.0)).unwrap(),
+        body.classify_point(cad_values::Vec3::new(10.0, 10.0, 32.0)).unwrap(),
         solidcraft_kernel::PointClass::Outside,
         "the screw hole stays open"
     );
@@ -3408,18 +3465,18 @@ fn saved_sections_far_from_the_origin_are_told_apart() {
 #[test]
 fn saved_section_with_a_bad_plane_is_not_shown() {
     let mut doc = solidcraft_doc::Document::new("Damaged");
-    let plane = |id: u64, normal: solidcore_record::Vec3| solidcraft_doc::SavedSectionPlane {
+    let plane = |id: u64, normal: cad_values::Vec3| solidcraft_doc::SavedSectionPlane {
         id,
-        origin: solidcore_record::Vec3::ZERO,
+        origin: cad_values::Vec3::ZERO,
         normal,
         hidden: false,
         slice: None,
     };
     for (name, planes) in [
-        ("zero normal", vec![plane(1, solidcore_record::Vec3::ZERO)]),
-        ("id zero", vec![plane(0, solidcore_record::Vec3::X)]),
-        ("same id twice", vec![plane(1, solidcore_record::Vec3::X), plane(1, solidcore_record::Vec3::Y)]),
-        ("too many", (1..=9).map(|i| plane(i, solidcore_record::Vec3::X)).collect()),
+        ("zero normal", vec![plane(1, cad_values::Vec3::ZERO)]),
+        ("id zero", vec![plane(0, cad_values::Vec3::X)]),
+        ("same id twice", vec![plane(1, cad_values::Vec3::X), plane(1, cad_values::Vec3::Y)]),
+        ("too many", (1..=9).map(|i| plane(i, cad_values::Vec3::X)).collect()),
     ] {
         doc.saved_sections.push(solidcraft_doc::SavedSection { name: name.into(), planes, hatch: true });
     }
@@ -4072,7 +4129,7 @@ fn booleans_across_the_walls_of_a_non_uniformly_scaled_body() {
     let planes = |s: &Session, name: &str| {
         let st = s.model.state();
         let body = st.bodies.iter().find(|b| b.name == name).unwrap();
-        body.body.record().faces.iter().all(|f| matches!(f.surface, solidcore_record::brep::Surface::Plane { .. }))
+        body.body.record().faces.iter().all(|f| matches!(f.surface, solidcraft_kernel::api::record::brep::Surface::Plane { .. }))
     };
     let measured = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
     // A 20 x 20 x 10 box scaled by [a, b, c], and a cylinder r5 from z = -5 to 35, its axis at
@@ -5031,6 +5088,41 @@ fn split_body_makes_each_piece_that_does_not_touch_a_body() {
     }
 }
 
+/// A variable round of a cone's top rim (r 3 to 0.5), 0.07 at the rim's start, 0.14 halfway
+/// round and 0.07 back at the start, builds at every height: the cone's three faces and the
+/// round as two, its volume between the constant rounds' of 0.07 and 0.14. The law's corner at
+/// the start is on the rim's seam, so the round's ends meet along the rim but not across it.
+/// The rim dropped onto the round started at whichever end the point solve gave; at heights 30
+/// and 1000 that was the end the rim leaves from, the split at the law's corners cut both faces
+/// to one side, and the round was refused ("lies on no free piece", #26782).
+#[test]
+fn a_variable_round_peaking_halfway_round_a_cone_rim_builds_at_every_height() {
+    for height in [30.0, 300.0, 1000.0] {
+        let cone = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.cone", json!({"radius": 3, "top_radius": 0.5, "height": height, "base": [0, 0, 0], "body_name": "C"}));
+            s
+        };
+        let rim = json!([[0.0, -0.5, height]]);
+        let vol = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("C").unwrap().body).unwrap().volume;
+        let constant = |r: f64| {
+            let mut s = cone();
+            run(&mut s, "solid.fillet", json!({"edges": rim, "radius": r}));
+            vol(&s)
+        };
+        let (v07, v14) = (constant(0.07), constant(0.14));
+        let mut s = cone();
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": rim, "radius": 0.07, "type": "variable", "radius2": 0.07, "start": [0.5, 0.0, height], "mid": [[0.5, 0.14]]}),
+        );
+        let v = vol(&s);
+        assert!(v14 < v && v < v07, "height {height}: {v} not between {v14} and {v07}");
+        assert_eq!(s.world_state().unwrap().body("C").unwrap().body.face_count(), 5, "height {height}");
+    }
+}
+
 /// Fillet types: chord length (radius from the face angle) and a radius varying along the
 /// edge; volumes from the removed material.
 #[test]
@@ -5077,6 +5169,25 @@ fn chord_and_variable_fillets() {
         )
         .is_err()
     );
+}
+
+/// Both distance expressions and the side swap survive a design round trip.
+#[test]
+fn two_distance_fillet_reopens_and_rebuilds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":21,"width":13,"height":9,"body_name":"Block"}));
+    run(&mut s, "parameters.add", json!({"name":"side","expression":"2 mm"}));
+    let params = json!({"type":"two_distance","edges":[[21,6.5,9]],"distance":"5 mm","distance2":"side","flip":true,"name":"Round"});
+    run(&mut s, "solid.fillet", params);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let round = reopened.doc.find_feature("Round").unwrap();
+    assert!(matches!(&round.kind, solidcraft_doc::FeatureKind::Fillet {
+        style: solidcraft_doc::FilletStyle::TwoDistance { distance2, flip: true }, ..
+    } if distance2.as_str() == "side"));
+    let expected = |d: f64| 21.0 * 13.0 * 9.0 - 13.0 * 5.0 * d * (1.0 - PI / 4.0);
+    assert!((volume(&mut reopened) - expected(2.0)).abs() < 1e-3);
+    run(&mut reopened, "parameters.change", json!({"name":"side","expression":"3 mm"}));
+    assert!((volume(&mut reopened) - expected(3.0)).abs() < 1e-3);
 }
 
 /// Components export as a STEP assembly: products, occurrences, placements.
@@ -5298,9 +5409,13 @@ fn cached_evaluation_matches_from_scratch() {
         run(&mut s, id, p.clone());
         same(&s, &format!("step {step}: {id} {p}"));
         // Setting the width back solves the sketch again from its current state; the
-        // features after it see the same geometry and reuse their results. So does undo.
-        if step == 1 || step == 3 {
+        // features after it see the same geometry and reuse their results. So does undo, which
+        // takes them from the step it goes back to.
+        if step == 1 {
             assert!(hits(&s) > before, "step {step} reuses the earlier results");
+        }
+        if step == 3 {
+            assert!(s.model.last_restored > 0, "step {step} reuses the earlier results");
         }
     }
 }
@@ -5788,9 +5903,11 @@ fn press_pull_on_curved_faces() {
     let v1 = volume(&mut s);
     assert!(rel(v1 - v0, PI * (25.0 - 16.0) * 20.0) < 1e-3, "{v0} {v1}");
     // A shell's inner wall behind a fillet (`F3:inner(F2:blend(…))`) only names the fillet: it is
-    // offset like any curved face, not taken for the shell's fillet. Pulled 0.5 into the cavity
-    // (radius 3 to 2.5), the wall alone moves, stepping in from its tangent neighbours: the
-    // quarter ring between the radii, 18 high, is added.
+    // an Offset Face, not taken for the shell's fillet. The wall is a round of 3 in the cavity's
+    // corner, tangent to the inner walls x = 38 and y = 38, its normals pointing at its axis (a
+    // fillet in a concave edge of the body): pulled 0.5 into the cavity it goes back at
+    // 3 + 0.5 = 3.5, still tangent to them (solidcraft#23043). The corner's area between the
+    // walls and the round, (1 - pi/4) r², grows from r = 3 to 3.5, 18 high.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 40, 10]], "radius": 5}));
@@ -5799,9 +5916,44 @@ fn press_pull_on_curved_faces() {
     let v0 = volume(&mut s);
     let out = run(&mut s, "solid.press_pull", json!({"face": [on.x, on.y, on.z], "distance": 0.5}));
     assert!(out["name"].as_str().is_some_and(|n| n.starts_with("OffsetFace")) && out.get("edited").is_none(), "{out}");
-    let ring = PI / 4.0 * (3.0 * 3.0 - 2.5 * 2.5) * 18.0;
+    let grown = (1.0 - PI / 4.0) * (3.5 * 3.5 - 3.0 * 3.0) * 18.0;
     // Each volume to the measure's 2e-7.
-    assert!((volume(&mut s) - v0 - ring).abs() < 4e-7 * v0, "{} vs {ring}", volume(&mut s) - v0);
+    assert!((volume(&mut s) - v0 - grown).abs() < 4e-7 * v0, "{} vs {grown}", volume(&mut s) - v0);
+}
+
+/// A Ø1000 sphere cut flat at z = 499.99975 (a flat 1 mm across, its rim at r 0.4999999) with a
+/// Ø0.12 blind hole 0.5 deep whose wall is 0.00002 inside the rim shells closed at 0.06. Since
+/// #24728 the shell's seam clearing skipped the rim pieces' ends, and the shell was refused as
+/// "a corner of a pad or hole touches the edge of its face" (#26778, fixed with #26777).
+/// By hand: the body is the sphere less its cap and the hole. The hollow is the sphere of
+/// 499.94 cut flat at 499.93975, less the hole's wall thickened to r 0.12, from 499.43975 up
+/// to that flat. The thickened wall runs 0.06 past the flat's rim, where the hollow's sphere is
+/// below the flat by at most (0.56² - 0.5²) / 1000 = 6.4e-5 over less than 0.02 mm², so it
+/// counts less than 2e-6 mm³: within 1e-10 of the result.
+#[test]
+fn a_hole_just_inside_the_rim_of_a_small_flat_on_a_large_sphere_shells() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 500, "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 1002, "width": 1002, "height": 500, "corner": [-501, -501, 499.99975], "operation": "cut", "targets": ["Part"]}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 0.06, "height": 0.5, "base": [0.43998, 0, 499.49975], "axis": "Z", "operation": "cut", "targets": ["Part"]}),
+    );
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.06, "body": "Part"}));
+    let cut = |r: f64, z: f64| {
+        let h = r - z;
+        4.0 / 3.0 * PI * r.powi(3) - PI * h * h * (3.0 * r - h) / 3.0
+    };
+    let body = cut(500.0, 499.99975) - PI * 0.06 * 0.06 * 0.5;
+    let hollow = cut(499.94, 499.93975) - PI * 0.12 * 0.12 * 0.5;
+    let v = volume(&mut s);
+    // (the two volumes near 5.2e8 each lose about 1e-7 to rounding when subtracted)
+    assert!(rel(v, body - hollow) < 1e-10, "{v} against {}", body - hollow);
 }
 
 /// #4986: Press Pull on a chamfer's flat face changes the chamfer's distance, as on a fillet's
@@ -6112,7 +6264,7 @@ fn a_hole_leaves_hidden_bodies_alone() {
         }
         // The name of the plate's face that is picked, before the hole takes the point away.
         let picked =
-            solidcraft_doc::naming::face_name_at_body(s.world_state().unwrap().body("Plate").unwrap(), solidcore_record::Vec3::new(20.0, 20.0, 0.0));
+            solidcraft_doc::naming::face_name_at_body(s.world_state().unwrap().body("Plate").unwrap(), cad_values::Vec3::new(20.0, 20.0, 0.0));
         let r = s.execute("solid.hole", &json!({"position": [20, 20, 0], "diameter": 5, "depth": 10, "name": "Hole1"})).unwrap();
         (s, r, picked)
     };
@@ -6948,15 +7100,15 @@ fn the_arrow_and_the_build_agree_where_an_extrude_from_a_slanted_face_starts() {
                     let warn = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
                     let level_build = warn.contains("From Object starts on a plane parallel");
                     let st = s.world_state().unwrap();
-                    let centre = solidcore_record::Vec3::new(3.0, -2.0, 5.0);
-                    let plane = solidcore_record::Plane::from_normal(centre, solidcore_record::Vec3::new(1.0, 0.0, 0.0)).unwrap();
+                    let centre = cad_values::Vec3::new(3.0, -2.0, 5.0);
+                    let plane = cad_values::Plane::from_normal(centre, cad_values::Vec3::new(1.0, 0.0, 0.0)).unwrap();
                     let ends = solidcraft_doc::ExtrudeEnds { to: None, through_all, tapered: taper, two_sided };
                     let arrow = solidcraft_doc::from_slope_height(
                         &st,
                         &plane,
                         centre,
-                        solidcore_record::Vec3::new(wall[0], wall[1], wall[2]),
-                        to.map(|t| solidcore_record::Vec3::new(t[0], t[1], t[2])),
+                        cad_values::Vec3::new(wall[0], wall[1], wall[2]),
+                        to.map(|t| cad_values::Vec3::new(t[0], t[1], t[2])),
                         ends,
                     );
                     let line = format!(
@@ -7151,6 +7303,55 @@ fn shell_invalid_pick_keeps_the_selection_error() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// #25895: shelling a slot-to-circle loft must not fail with a cusp or collapsed control
+/// polygon on the bottom edge of the offset loft faces.
+#[test]
+fn shell_loft_slot_to_circle_builds_across_thicknesses() {
+    let make_loft = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bottom"}));
+        run(&mut s, "sketch.slot.center_to_center", json!({"p0": [-20, 0], "p1": [20, 0], "width": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "TopPlane"}));
+        run(&mut s, "sketch.create", json!({"plane": "TopPlane", "name": "Top"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}]}));
+        s
+    };
+
+    // Independently integrated (Gauss-Legendre divergence theorem over exact NURBS surfaces
+    // and their analytical inward offset S - t n) shell volumes for bottom cap removed.
+    let expected: [(f64, f64); 3] = [(2.0, 4182.252655), (1.0, 2226.593454), (0.5, 1148.229002)];
+    let mut bottom_2mm = 0.0;
+    for (thickness, want) in expected {
+        let mut s = make_loft();
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 0]], "thickness": thickness}));
+        assert_eq!(s.model.state().bodies.len(), 1, "t={thickness}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["closed"], json!(true), "t={thickness}: {m}");
+        let v = body["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-5, "t={thickness}: got {v}, want {want}");
+        if (thickness - 2.0).abs() < 1e-9 {
+            bottom_2mm = v;
+        }
+    }
+
+    // Both end caps removed at 2 mm and 1 mm: removing the top 2 mm disk (~241 mm³) leaves a
+    // closed open-ended duct strictly smaller than the bottom-only shell.
+    for thickness in [2.0, 1.0] {
+        let mut s = make_loft();
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 0], [0, 0, 20]], "thickness": thickness}));
+        assert_eq!(s.model.state().bodies.len(), 1, "both caps t={thickness}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["closed"], json!(true), "both caps t={thickness}: {m}");
+        let v = body["volume_mm3"].as_f64().unwrap();
+        assert!(v > 0.0 && v < bottom_2mm, "both caps t={thickness}: v={v}");
+    }
+}
+
 /// Hole To Object (a face it meets, or a point) and holes at every point of a sketch.
 #[test]
 fn hole_to_object_and_at_sketch_points() {
@@ -7208,18 +7409,12 @@ fn a_deleted_sketch_point_drops_only_its_own_hole() {
     assert_eq!(h.error, None);
     assert_eq!(h.warning.as_deref(), Some("sketch point(s) `b` no longer in the sketch: not drilled there (edit the Hole to drop them)"));
     assert!(
-        s.model.state().bodies.iter().all(|b| b
-            .body
-            .classify_point(solidcore_record::Vec3::new(15.0, 10.0, 5.0))
-            .expect("classify the point at `a`")
+        s.model.state().bodies.iter().all(|b| b.body.classify_point(cad_values::Vec3::new(15.0, 10.0, 5.0)).expect("classify the point at `a`")
             == solidcraft_kernel::PointClass::Outside),
         "the hole at `a` is drilled"
     );
     assert!(
-        s.model.state().bodies.iter().any(|b| b
-            .body
-            .classify_point(solidcore_record::Vec3::new(45.0, 10.0, 5.0))
-            .expect("classify the point at `b`")
+        s.model.state().bodies.iter().any(|b| b.body.classify_point(cad_values::Vec3::new(45.0, 10.0, 5.0)).expect("classify the point at `b`")
             == solidcraft_kernel::PointClass::Inside),
         "`b`'s spot is solid"
     );
@@ -7426,7 +7621,7 @@ fn pin_into_pilot() -> Value {
 /// itself stays where it stands, and the cut follows the pilot hole when `hx` moves it.
 #[test]
 fn combine_placement_puts_the_tool_against_the_target() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_kernel::PointClass;
     let mut s = plate_and_far_pin();
     let p = json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "placement": pin_into_pilot()});
@@ -8288,6 +8483,11 @@ fn a_body_the_cache_keeps_after_its_state_is_gone_lets_go_of_its_forms() {
     // decides: the state goes here, before the edit, and the cache keeps the body in `Change`.
     s.model.cache.lock().unwrap().forget_states();
     run(&mut s, "parameters.change", json!({"name": "w", "expression": "50 mm"}));
+    // The edit's undo step keeps the model's evaluation (`Session::trim_step_evaluations`):
+    // without it, nothing but the cache holds the state.
+    for step in &mut s.undo {
+        step.evaluated = None;
+    }
     assert!(state.upgrade().is_none(), "the state is gone");
     assert!(!block.holds_kernel_form());
     assert!(rel(volume(&mut s), 14_875.0) < 1e-9);
@@ -8413,6 +8613,74 @@ fn commands_evaluated_ahead_are_not_evaluated_again() {
     s.unprime();
     assert_eq!(r["recomputed"], 3, "{r}");
     assert!((s.model.state().body("Block").unwrap().mesh().bounds().max.x - 60.0).abs() < 1e-9);
+}
+
+/// A run of edits that leave the design to the last of them (`Session::set_defer_edit_refreshes`,
+/// as a window's batch runs them) evaluates it once, and takes what evaluating the same run ahead
+/// made; the last edit fails when an earlier one left its feature failing, and names it.
+#[test]
+fn a_run_of_deferred_edits_evaluates_the_design_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}));
+    let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+    let edit = |id: u64, h: &str| ("timeline.edit".to_string(), json!({"feature": id, "set": {"height": h}}));
+    let commands = vec![edit(a, "20"), edit(b, "30")];
+    let evaluated = s.ahead().evaluate(&commands).unwrap();
+    let mut unprimed = s.scratch();
+    s.model.cache = Default::default();
+    s.prime(&evaluated);
+    s.set_defer_edit_refreshes(true);
+    let r = run(&mut s, "timeline.edit", commands[0].1.clone());
+    assert_eq!(r["recomputed"], 0, "left for the last edit: {r}");
+    s.set_defer_edit_refreshes(false);
+    let r = run(&mut s, "timeline.edit", commands[1].1.clone());
+    s.unprime();
+    assert_eq!((&r["recomputed"], &r["restored"]), (&json!(0), &json!(2)), "both boxes from the evaluation ahead: {r}");
+    // One by one, as before: the same bodies.
+    run(&mut unprimed, "timeline.edit", commands[0].1.clone());
+    run(&mut unprimed, "timeline.edit", commands[1].1.clone());
+    for (x, y) in s.model.state().bodies.iter().zip(&unprimed.model.state().bodies) {
+        assert_eq!((&x.name, x.mesh().bounds()), (&y.name, y.mesh().bounds()));
+    }
+    assert!((s.model.state().body("B").unwrap().mesh().bounds().max.z - 30.0).abs() < 1e-9);
+    // A box of no height fails: the edit after it, evaluating the run, fails for it.
+    s.set_defer_edit_refreshes(true);
+    let r = s.execute("timeline.edit", &json!({"feature": a, "set": {"height": "0"}}));
+    assert!(r.is_ok(), "an edit left for later is not evaluated: {r:?}");
+    s.set_defer_edit_refreshes(false);
+    let r = s.execute("timeline.edit", &json!({"feature": b, "set": {"height": "35"}}));
+    let name = s.doc.feature(a).map(|f| f.name.clone()).unwrap_or_default();
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains(&name)), "{r:?}");
+    // Any other command evaluates what an edit left first.
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": a, "set": {"height": "15"}}));
+    s.set_defer_edit_refreshes(false);
+    run(&mut s, "select.clear", json!({}));
+    assert!((s.model.state().body("A").unwrap().mesh().bounds().max.z - 15.0).abs() < 1e-9);
+}
+
+/// A hole's `direction: null` in a run of deferred edits (#26506) looks for the face at its
+/// position in the design with the edits before it, as one by one: a plate raised past the
+/// hole's position leaves no face there, not the face the design had before the run.
+#[test]
+fn a_null_hole_direction_in_a_deferred_run_reads_the_design_after_the_edits_before_it() {
+    for deferred in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+        let plate = s.doc.features[0].id;
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [30, 20, 10], "diameter": 4, "direction": [0.25881904510252074, 0.0, -0.9659258262890683], "name": "Tilted"}),
+        );
+        s.set_defer_edit_refreshes(deferred);
+        run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"height": "20"}}));
+        let r = s.execute("timeline.edit", &json!({"feature": "Tilted", "set": {"direction": null}}));
+        s.set_defer_edit_refreshes(false);
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("no face at the hole's position")), "deferred {deferred}: {r:?}");
+    }
 }
 
 #[test]
@@ -8665,7 +8933,7 @@ fn side_face_pick(s: &Session, body: &str) -> Value {
         .faces(0.01)
         .unwrap()
         .into_iter()
-        .filter(|f| f.plane_normal.is_some_and(|n| n.dot(solidcore_record::Vec3::X) > 0.999))
+        .filter(|f| f.plane_normal.is_some_and(|n| n.dot(cad_values::Vec3::X) > 0.999))
         .max_by(|a, b| a.centroid.x.total_cmp(&b.centroid.x))
         .unwrap();
     json!({"body": b.name, "index": face.index, "face": [face.centroid.x, face.centroid.y, face.centroid.z]})
@@ -8737,7 +9005,7 @@ fn an_exact_pick_of_a_region_cut_by_the_face_outline_takes_only_that_region() {
     let state = s.model.state();
     let ss = state.sketch(id).unwrap();
     assert_eq!(ss.profiles.len(), 3, "the lens, the crescent past the face and the rest of the face");
-    let at = |x: f64| ss.profiles.iter().position(|p| p.region.contains(solidcore_record::Vec2::new(x, 0.0))).unwrap();
+    let at = |x: f64| ss.profiles.iter().position(|p| p.region.contains(cad_values::Vec2::new(x, 0.0))).unwrap();
     let (on_face, past_face) = (at(7.0), at(14.0));
     // The volume of the new body, and how many profiles its extrude is built from.
     let extrude = |extra: Value| -> (f64, usize) {
@@ -10099,7 +10367,7 @@ fn a_side_drawn_in_two_collinear_pieces_extrudes_into_one_face() {
     let st = s.model.state();
     let body = st.body("Body1").unwrap();
     let edge = format!("F2:side:{}|F2:top", pieces[1]);
-    let at = solidcraft_doc::naming::find_edge(body, &edge, solidcore_record::Vec3::new(15.0, 0.0, 5.0)).unwrap();
+    let at = solidcraft_doc::naming::find_edge(body, &edge, cad_values::Vec3::new(15.0, 0.0, 5.0)).unwrap();
     assert!(at.y.abs() < 1e-9 && (at.z - 5.0).abs() < 1e-9, "{edge} at {at:?}");
     // A sketch attaches to the joined side as to any side.
     assert_eq!(run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, 2.5]}}))["attachment"], "exact_face");
@@ -10807,7 +11075,7 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
     // The notch's innermost point on the flat face, 0.95 in from the rim along its centre's ray.
     let a = cy.atan2(cx);
     let notch_in = cx.hypot(cy) - 0.95;
-    let at = |s: f64, a: f64, z: f64| solidcore_record::Vec3::new(s * a.cos(), s * a.sin(), z);
+    let at = |s: f64, a: f64, z: f64| cad_values::Vec3::new(s * a.cos(), s * a.sin(), z);
     let rims = [[-20.6732376573, -7.52444315316, 0.0], [-35.7083195899, -12.9967654464, 0.0]];
     let notch_arc = [notch_in * a.cos(), notch_in * a.sin(), 0.0];
     for (with_notch, want) in [(false, 18885.45), (true, 18885.04)] {
@@ -10843,4 +11111,262 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
         let v = volume(&mut s);
         assert!((v - want).abs() < 0.2, "notch {with_notch}: volume {v}, want {want}");
     }
+}
+
+/// Shared W23 assembly fixture (#11773): run the same command script for BOM,
+/// balloon, drawing-view and table tests. Each `as` name maps to the occurrence
+/// returned by that step, so all four suites use one set of names and results.
+pub(crate) fn w23_assembly_sheet() -> (Session, std::collections::BTreeMap<String, u64>) {
+    let script: Value = serde_json::from_str(include_str!("../../../tests/fixtures/w23-assembly-sheet/assembly.json")).unwrap();
+    let mut session = Session::default();
+    let results = session.run_script(&script).unwrap();
+    let mut occurrences = std::collections::BTreeMap::new();
+    for (command, reply) in script["commands"].as_array().unwrap().iter().zip(results.iter()) {
+        if let Some(name) = command["as"].as_str() {
+            let id = reply["occurrence"].as_u64().unwrap_or_else(|| panic!("assembly step {name} did not return an occurrence"));
+            assert!(occurrences.insert(name.to_owned(), id).is_none(), "duplicate assembly fixture name: {name}");
+        }
+    }
+    (session, occurrences)
+}
+
+/// Regression (#27301): checkpoints clone undo/redo document snapshots without retaining
+/// `KeptEvaluation` geometry, `trim_step_evaluations` and `replace_design` keep checkpoints free
+/// of cached evaluations, and restoring a checkpoint restores document state and history
+/// identically.
+#[test]
+fn checkpoint_strips_step_evaluations_and_restores_identically() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10.0, "width": 10.0, "height": 10.0, "operation": "new", "body_name": "BoxA"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 20.0, "width": 10.0, "height": 10.0, "corner": [20.0, 0.0, 0.0], "operation": "new", "body_name": "BoxB"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 30.0, "width": 10.0, "height": 10.0, "corner": [50.0, 0.0, 0.0], "operation": "new", "body_name": "BoxC"}),
+    );
+    run(&mut s, "edit.undo", json!({}));
+
+    assert!(s.undo.iter().any(|step| step.evaluated.is_some()), "live undo holds a cached evaluation");
+    assert!(s.redo.iter().any(|step| step.evaluated.is_some()), "live redo holds a cached evaluation");
+
+    let expected_doc = s.doc.to_json();
+    let expected_vol = volume(&mut s);
+    let expected_undo_len = s.undo.len();
+    let expected_redo_len = s.redo.len();
+
+    let cp = s.checkpoint();
+    {
+        let stored = s.checkpoints.last().unwrap();
+        assert_eq!(stored.undo.len(), expected_undo_len);
+        assert_eq!(stored.redo.len(), expected_redo_len);
+        assert!(stored.undo.iter().all(|step| step.evaluated.is_none()), "checkpoint undo steps must not retain evaluations");
+        assert!(stored.redo.iter().all(|step| step.evaluated.is_none()), "checkpoint redo steps must not retain evaluations");
+    }
+
+    // Even if a checkpoint step were manually given an evaluation, `trim_step_evaluations` clears it.
+    if let Some(kept) = s.model.kept_evaluation()
+        && let Some(step) = s.checkpoints.last_mut().and_then(|c| c.undo.last_mut())
+    {
+        step.evaluated = Some(kept);
+    }
+    s.trim_step_evaluations();
+    assert!(s.checkpoints.iter().all(|c| c.undo.iter().chain(&c.redo).all(|step| step.evaluated.is_none())));
+
+    // Replacing the design preserves checkpoints for batch rollback while keeping them stripped.
+    run(&mut s, "solid.box", json!({"length": 5.0, "width": 5.0, "height": 5.0, "corner": [90.0, 0.0, 0.0], "body_name": "BoxD"}));
+    s.replace_design(Session::default());
+    assert!(s.checkpoints.iter().all(|c| c.undo.iter().chain(&c.redo).all(|step| step.evaluated.is_none())));
+
+    // Restoring the checkpoint restores document, volume, and undo/redo history identically.
+    s.restore_checkpoint(cp).unwrap();
+    assert_eq!(s.doc.to_json(), expected_doc);
+    assert!((volume(&mut s) - expected_vol).abs() < 1e-6);
+    assert_eq!(s.undo.len(), expected_undo_len);
+    assert_eq!(s.redo.len(), expected_redo_len);
+
+    run(&mut s, "edit.redo", json!({}));
+    assert!((volume(&mut s) - 6000.0).abs() < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - expected_vol).abs() < 1e-6);
+}
+
+/// Regression (#27301): `ForeignCopy` never retains the source session's `EvalCache` or unrelated
+/// bodies/feature results, while body, component, and sketch pastes continue to work identically.
+#[test]
+fn foreign_copy_does_not_retain_source_eval_cache_or_unrelated_bodies() {
+    let mut source = Session::default();
+    source.doc_mut().name = "SourceDesign".into();
+
+    let comp_a = run(&mut source, "component.create", json!({"name": "CompA"}));
+    let occ_a = comp_a["occurrence"].as_u64().unwrap();
+    let feat_a =
+        run(&mut source, "solid.box", json!({"length": 4.0, "width": 5.0, "height": 6.0, "body_name": "Alpha"}))["feature"].as_u64().unwrap();
+
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "component.create", json!({"name": "CompB"}));
+    let feat_b = run(
+        &mut source,
+        "solid.box",
+        json!({"length": 10.0, "width": 10.0, "height": 10.0, "corner": [50.0, 0.0, 0.0], "body_name": "Beta"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "SketchA"}));
+    run(&mut source, "sketch.rectangle.two_point", json!({"p0": [0.0, 0.0], "p1": [10.0, 5.0]}));
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "timeline.copy", json!({"features": ["SketchA"]}));
+
+    let cache_weak = Arc::downgrade(&source.model.cache);
+    let body_copy = ForeignCopy::of(&source, vec!["Alpha".into()], Vec::new()).unwrap();
+    let comp_copy = ForeignCopy::of(&source, Vec::new(), vec![vec![occ_a]]).unwrap();
+    let feat_copy = source.foreign_copy.clone().unwrap();
+
+    // Body copy keeps only the copied body, no model results, and no source features.
+    assert_eq!(body_copy.world.bodies.len(), 1);
+    assert!(body_copy.world.body("Alpha").is_some());
+    assert!(body_copy.world.body("Beta").is_none());
+    assert!(body_copy.model.is_empty());
+    assert!(body_copy.doc.features.is_empty());
+
+    // Component copy keeps no world bodies and only CompA's bodies/results (not CompB's).
+    assert!(comp_copy.world.bodies.is_empty());
+    assert!(comp_copy.model.state().body("Alpha").is_some());
+    assert!(comp_copy.model.state().body("Beta").is_none());
+    assert!(comp_copy.model.results.contains_key(&feat_a));
+    assert!(!comp_copy.model.results.contains_key(&feat_b));
+
+    // Timeline feature copy keeps no world bodies and no model results.
+    assert!(feat_copy.world.bodies.is_empty());
+    assert!(feat_copy.model.is_empty());
+
+    // Dropping the source session must release its `EvalCache` even while all three copies live.
+    drop(source);
+    assert!(cache_weak.upgrade().is_none(), "ForeignCopy must not pin the source tab's EvalCache");
+
+    // 1. Body paste works identically.
+    let mut target_body = Session { foreign_copy: Some(Arc::new(body_copy)), ..Default::default() };
+    let pasted_body = run(&mut target_body, "component.paste_from_design", json!({}));
+    assert_eq!(pasted_body["bodies"], json!(["Alpha"]));
+    assert!((volume(&mut target_body) - 120.0).abs() < 1e-6);
+
+    // 2. Component paste works identically.
+    let mut target_comp = Session { foreign_copy: Some(Arc::new(comp_copy)), ..Default::default() };
+    run(&mut target_comp, "component.paste_from_design", json!({}));
+    assert!(target_comp.doc.components.iter().any(|c| c.name == "CompA"));
+    assert!((volume(&mut target_comp) - 120.0).abs() < 1e-6);
+
+    // 3. Timeline sketch paste works identically.
+    let mut target_feat = Session { foreign_copy: Some(feat_copy), ..Default::default() };
+    let pasted_feat = run(&mut target_feat, "timeline.paste", json!({"from_design": true}));
+    assert_eq!(pasted_feat["pasted"].as_array().unwrap().len(), 1);
+    assert!(target_feat.doc.features.iter().any(|f| f.name == "SketchA"));
+}
+
+/// Regression (#27301): superseded `FeatureKind::Import` payloads (`Arc<str>` STEP text and
+/// `SharedRecords`) retained in `Session::undo` are counted once per distinct `Arc`, excluded when
+/// still shared with `self.doc`, and evicted oldest-first when exceeding the byte budget while
+/// preserving at least `MIN_UNDO_STEPS`.
+#[test]
+fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_steps() {
+    let make_step_doc = |label: &str, step: Arc<str>| -> Arc<Document> {
+        let mut doc = Document::new(label);
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::Import {
+                file: format!("{label}.step"),
+                step,
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            Some(label),
+        )
+        .unwrap();
+        Arc::new(doc)
+    };
+    let make_records_doc = |label: &str, records: solidcraft_kernel::SharedRecords| -> Arc<Document> {
+        let mut doc = Document::new(label);
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::Import {
+                file: format!("{label}.rec"),
+                step: Arc::from(""),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: Some(records),
+                body_index: None,
+            },
+            Some(label),
+        )
+        .unwrap();
+        Arc::new(doc)
+    };
+
+    // 1. Payloads shared with `self.doc` (`Arc::ptr_eq`) count as 0 bytes and are never evicted.
+    let shared_step: Arc<str> = Arc::from("S".repeat(1024));
+    let mut s = Session { doc: make_step_doc("live", shared_step.clone()), ..Default::default() };
+    for i in 0..10 {
+        let mut snap = Snapshot::with_doc(make_step_doc(&format!("shared-{i}"), shared_step.clone()));
+        snap.label = format!("shared-{i}");
+        s.undo.push(snap);
+    }
+    assert_eq!(s.undo_superseded_payload_bytes(), 0);
+    assert_eq!(s.trim_undo_history_with(MAX_UNDO, 512, MIN_UNDO_STEPS), 0);
+    assert_eq!(s.undo.len(), 10);
+
+    // 2. Once superseded (no longer in `self.doc`), the same `Arc<str>` across 10 steps is
+    //    counted only once by pointer identity.
+    s.doc = Arc::new(Document::new("empty"));
+    assert_eq!(s.undo_superseded_payload_bytes(), 1024);
+    assert_eq!(s.trim_undo_history_with(MAX_UNDO, 1024, MIN_UNDO_STEPS), 0);
+    assert_eq!(s.undo.len(), 10);
+
+    // 3. Distinct superseded STEP payloads above the budget evict the oldest steps first.
+    s.undo.clear();
+    for i in 0..8 {
+        let payload: Arc<str> = Arc::from(format!("P{i:03}{}", "A".repeat(1020)));
+        assert_eq!(payload.len(), 1024);
+        let mut snap = Snapshot::with_doc(make_step_doc(&format!("step-{i}"), payload));
+        snap.label = format!("step-{i}");
+        s.undo.push(snap);
+    }
+    assert_eq!(s.undo_superseded_payload_bytes(), 8 * 1024);
+    let evicted = s.trim_undo_history_with(MAX_UNDO, 5 * 1024, 4);
+    assert_eq!(evicted, 3);
+    assert_eq!(s.undo.len(), 5);
+    assert_eq!(s.undo.first().unwrap().label, "step-3");
+    assert_eq!(s.undo.last().unwrap().label, "step-7");
+    assert_eq!(s.undo_superseded_payload_bytes(), 5 * 1024);
+
+    // 4. Even when the cap is smaller than a single payload, `min_steps` newest steps stay.
+    let evicted_more = s.trim_undo_history_with(MAX_UNDO, 512, 4);
+    assert_eq!(evicted_more, 1);
+    assert_eq!(s.undo.len(), 4);
+    assert_eq!(s.undo.first().unwrap().label, "step-4");
+    assert_eq!(s.undo.last().unwrap().label, "step-7");
+
+    // 5. Distinct superseded `SharedRecords` payloads are also counted and evicted oldest-first.
+    s.undo.clear();
+    for i in 0..6 {
+        let rec = solidcraft_kernel::SharedRecords::new(solidcraft_kernel::ImportRecords::new(
+            Vec::new(),
+            Vec::new(),
+            vec![format!("R{i:03}{}", "B".repeat(1024))],
+            "synthetic".into(),
+        ));
+        let mut snap = Snapshot::with_doc(make_records_doc(&format!("rec-{i}"), rec));
+        snap.label = format!("rec-{i}");
+        s.undo.push(snap);
+    }
+    assert!(s.undo_superseded_payload_bytes() >= 6 * 1024);
+    let evicted_rec = s.trim_undo_history_with(MAX_UNDO, 512, 4);
+    assert_eq!(evicted_rec, 2);
+    assert_eq!(s.undo.len(), 4);
+    assert_eq!(s.undo.first().unwrap().label, "rec-2");
+    assert_eq!(s.undo.last().unwrap().label, "rec-5");
 }

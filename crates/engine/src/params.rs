@@ -1,7 +1,7 @@
 //! Helpers to read hostile JSON parameters.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{Expr, FeatureId, PatternAddress, PatternMemberIdentity, PatternMemberKey, PatternStep};
 
 use crate::{EngineError, Result, kernel};
@@ -63,6 +63,23 @@ pub fn vec3(v: &Value) -> Option<Vec3> {
         Value::Array(a) if a.len() == 3 => Some(Vec3::new(finite(a.first()?.as_f64()?)?, finite(a.get(1)?.as_f64()?)?, finite(a.get(2)?.as_f64()?)?)),
         Value::Object(o) => Some(Vec3::new(finite(o.get("x")?.as_f64()?)?, finite(o.get("y")?.as_f64()?)?, finite(o.get("z")?.as_f64()?)?)),
         _ => None,
+    }
+}
+
+/// A place that may be left out (or null), read as [`vec2`]. Anything else that is not two
+/// numbers is refused rather than read as zero.
+pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => vec2(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers (each below 1e9 in size)"))),
+    }
+}
+
+/// [`opt_vec2`] in space.
+pub fn opt_vec3(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => vec3(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z] of numbers (each below 1e9 in size)"))),
     }
 }
 
