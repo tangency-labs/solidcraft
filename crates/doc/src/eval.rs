@@ -29908,8 +29908,16 @@ impl ToolFrames {
             && let Some(component) = tools_component(doc, f)
         {
             let frame = doc.component_transform(component);
-            frames.extend(st.bodies.iter().filter_map(|b| {
-                let world = body_world(doc, b);
+            // Each body's component once, and each component's first occurrence from an index:
+            // looked up body by body, both searched a list as long as the design.
+            let owners = doc.model_body_components(st);
+            let mut first = std::collections::HashMap::new();
+            for o in &doc.occurrences {
+                first.entry(o.component).or_insert(o);
+            }
+            frames.extend(st.bodies.iter().zip(owners).filter_map(|(b, owner)| {
+                let placed = crate::assembly::transform_through(owner, |c| first.get(&c).copied());
+                let world = doc.model_body_offset(b).map(|offset| crate::mat_mul(&placed, offset)).unwrap_or(placed);
                 (world != frame).then(|| crate::mat_inverse(&world).map(|inv| (b.name.clone(), crate::mat_mul(&inv, &frame)))).flatten()
             }));
         }
@@ -31627,6 +31635,10 @@ mod eval_key_components_tests;
 #[cfg(test)]
 #[path = "eval_import_fingerprint_tests.rs"]
 mod import_fingerprint_tests;
+
+#[cfg(test)]
+#[path = "eval_tool_frames_tests.rs"]
+mod tool_frames_tests;
 
 #[cfg(test)]
 mod body_name_tests {
