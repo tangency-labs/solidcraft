@@ -562,7 +562,7 @@ fn handles_of(
 /// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
 pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
     match kind {
-        FeatureKind::Loft { sections, rails, centerline, connectors, leave, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
                 return Err(DocError::Invalid("a loft to a point has no connectors or end arrows".into()));
             }
@@ -599,6 +599,10 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             });
             let refused = if !rails.is_empty() {
                 LeaveRefused::both(RAILS_TAKE_NO_LEAVE)
+            } else if continuity.iter().any(|c| *c != kernel::Continuity::G0) {
+                // An end's continuity (#20545) is measured against its section's extrusion, not
+                // against the loft without it.
+                LeaveRefused::both("an end angle or strength needs both ends of the loft at g0")
             } else if holes {
                 LeaveRefused { angle: Some("a loft through sections with holes takes no end angle yet".into()), strength: None }
             } else {

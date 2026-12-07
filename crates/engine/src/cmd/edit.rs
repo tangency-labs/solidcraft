@@ -3877,6 +3877,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | ("solid.torus", FeatureKind::Torus { .. })
             | ("solid.cone", FeatureKind::Cone { .. })
             | ("solid.wedge", FeatureKind::Wedge { .. })
+            | ("solid.pipe", FeatureKind::Pipe { .. })
+            | ("solid.boundary_fill", FeatureKind::BoundaryFill { .. })
+            | ("surface.thicken", FeatureKind::Thicken { .. })
     ) {
         super::extrude_component::plan(&s.doc, id, &mut params, cmd)?
     } else {
@@ -3938,6 +3941,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("continuity").or_insert_with(|| json!(continuity));
+    }
+    // A surface loft saved with sampled ends (before #20545's square ends) keeps them while its
+    // continuity stays as it was, so its result does not move; one that picks other continuity
+    // gets square ends, as a new one does.
+    if let FeatureKind::SurfaceLoft { continuity, sampled_ends: true, .. } = &old.kind
+        && cid == "surface.loft"
+        && super::features::loft_continuity_param(&params, cid).is_ok_and(|asked| asked == *continuity)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("sampled_ends").or_insert(json!(true));
     }
     // A redefine that names no connectors or end leaves keeps the stored ones (#16528), only
     // where the loft's sections stay as they were, in order: a connector's points name the curves
