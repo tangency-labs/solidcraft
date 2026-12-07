@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
-use solidcore_record::Seg2;
+use cad_values::Seg2;
 
 /// Qualify the portable result, which can differ from the native body checked
 /// before export. A bad edge lift must leave the source and timeline intact.
@@ -488,7 +488,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("a match needs a chain of the target's edges".into()));
             }
             // Picked by a point on the face; without picks, the body's first face.
-            let picked: Vec<solidcore_record::Vec3> = if faces.is_empty() {
+            let picked: Vec<cad_values::Vec3> = if faces.is_empty() {
                 let faces = mb.body.faces(mb.body.size() * 1e-2)?;
                 vec![faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid]
             } else {
@@ -971,7 +971,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
-            let loops: Vec<solidcore_record::Loop2> = secs.iter().map(|(_, c)| solidcore_record::Loop2 { segs: c.clone() }).collect();
+            let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
             let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&loops).map(|(s, lp)| (s, vec![lp])).collect() }.tool(body);
             push_sheet(st, f, traced);
             stays_a_surface(st, *stays_surface);
@@ -1328,7 +1328,7 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
 
 /// A network curve resolved in the feature's frame, owning what it is built from.
 enum NetSource {
-    Sketch(solidcore_record::Plane, Vec<Seg2>),
+    Sketch(cad_values::Plane, Vec<Seg2>),
     Path(kernel::PointPath),
     Edges(kernel::Body, Vec<Vec3>),
     Point(Vec3),
@@ -1428,7 +1428,7 @@ fn boundary_frames(
     use solidcraft_kernel::{Boundary, Frame};
     // The stations along each curve, evenly in its own arclength, so every side carries the same
     // number of frames and the patch's net is square.
-    let mut sides: Vec<Vec<solidcore_record::Vec3>> = Vec::with_capacity(curves.len());
+    let mut sides: Vec<Vec<cad_values::Vec3>> = Vec::with_capacity(curves.len());
     for id in curves {
         let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("sketch curve `{id}`")))?;
         let pieces = ss.sketch.exact_pieces(ci);
@@ -1456,7 +1456,7 @@ fn boundary_frames(
     }
     // The middle of the loop, so every side leaves towards the inside of the patch.
     let count = sides.iter().map(Vec::len).sum::<usize>().max(1) as f64;
-    let centre = sides.iter().flatten().fold(solidcore_record::Vec3::ZERO, |a, p| a + *p) * (1.0 / count);
+    let centre = sides.iter().flatten().fold(cad_values::Vec3::ZERO, |a, p| a + *p) * (1.0 / count);
     let mut out = Vec::with_capacity(sides.len());
     for (side, pts) in sides.iter().enumerate() {
         let mut frames = Vec::with_capacity(pts.len());
@@ -1695,7 +1695,7 @@ fn tapered_sheet_regions(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curve
                 "a taper needs a closed profile: the picked curves do not close into a loop (extrude them without a taper, or close them)".into(),
             ));
         }
-        regions.push(Region2 { outer: solidcore_record::Loop2 { segs: chain }, holes: Vec::new() });
+        regions.push(Region2 { outer: cad_values::Loop2 { segs: chain }, holes: Vec::new() });
     }
     if regions.is_empty() {
         return Err(DocError::Invalid("pick the profiles or curves".into()));
@@ -1823,8 +1823,8 @@ fn loft_blend(
     /// One section: a chain of sketch curves (in its plane, or of a 3D sketch) as its points in
     /// space, or a body's edge chain.
     enum Piece {
-        Points(Vec<solidcore_record::Vec3>),
-        Body(String, Vec<solidcore_record::Vec3>),
+        Points(Vec<cad_values::Vec3>),
+        Body(String, Vec<cad_values::Vec3>),
     }
     let mut pieces = Vec::with_capacity(sections.len());
     let mut centres = Vec::with_capacity(sections.len());
@@ -1834,7 +1834,7 @@ fn loft_blend(
                 return Err(DocError::Invalid("a loft section picked from a body needs a chain of its edges".into()));
             }
             let n = sec.edges.len() as f64;
-            centres.push(sec.edges.iter().fold(solidcore_record::Vec3::ZERO, |a, p| a + **p) * (1.0 / n));
+            centres.push(sec.edges.iter().fold(cad_values::Vec3::ZERO, |a, p| a + **p) * (1.0 / n));
             pieces.push(Piece::Body(name.to_string(), crate::plain(&sec.edges)));
             continue;
         }
@@ -1853,7 +1853,7 @@ fn loft_blend(
             let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
             chain.iter().flat_map(|s| s.polyline(1e-2)).map(|p| ss.plane.to_world(p)).collect()
         };
-        centres.push(pts.iter().fold(solidcore_record::Vec3::ZERO, |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
+        centres.push(pts.iter().fold(cad_values::Vec3::ZERO, |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
         pieces.push(Piece::Points(pts));
     }
     // Each section leaves towards the one after it; the last one leaves back into the blend.
@@ -1864,7 +1864,7 @@ fn loft_blend(
         let (from, to) = if i < last { (i, i + 1) } else { (last, last.saturating_sub(1)) };
         let leave = match (centres.get(from), centres.get(to)) {
             (Some(a), Some(b)) => *b - *a,
-            _ => solidcore_record::Vec3::ZERO,
+            _ => cad_values::Vec3::ZERO,
         };
         match piece {
             Piece::Body(name, edges) => {

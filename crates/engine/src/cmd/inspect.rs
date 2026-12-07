@@ -4,8 +4,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_kernel::{FaceSurface, FaceSurfaceKind};
 use solidcraft_sketch::CurveKind;
 
@@ -460,7 +460,7 @@ fn unmeasured_report(bodies: &[MeasuredBody]) -> (Vec<crate::schema::inspect::Un
 }
 
 /// A 2D position as the replies give it.
-fn at2(p: solidcore_record::Vec2) -> [f64; 2] {
+fn at2(p: cad_values::Vec2) -> [f64; 2] {
     [p.x, p.y]
 }
 
@@ -1212,7 +1212,7 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`bodies` must list existing bodies"));
     }
     // Faces: a point on each, on the named body or the nearest one, or a face's name (#22984).
-    let mut faces: Vec<(String, solidcore_record::Vec3)> = Vec::new();
+    let mut faces: Vec<(String, cad_values::Vec3)> = Vec::new();
     if let Some(list) = p.get("faces") {
         let wrong = || bad(cmd, "`faces` must list points [x, y, z] or face names");
         let list = list.as_array().filter(|a| a.len() <= 10_000).ok_or_else(wrong)?;
@@ -1244,7 +1244,7 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "give `bodies`, `faces` or `components`"));
     }
     // Persistent names of the picked faces.
-    let st_names: Vec<(String, solidcore_record::Vec3, Option<String>)> = faces
+    let st_names: Vec<(String, cad_values::Vec3, Option<String>)> = faces
         .iter()
         .map(|(b, pt)| {
             let n = st.body(b).and_then(|mb| {
@@ -1421,9 +1421,9 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
     Ok(look)
 }
 
-fn dist_to(b: &solidcraft_doc::ModelBody, p: solidcore_record::Vec3) -> f64 {
+fn dist_to(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> f64 {
     let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
-    let c = solidcore_record::Vec3::new(p.x.clamp(bb.min.x, bb.max.x), p.y.clamp(bb.min.y, bb.max.y), p.z.clamp(bb.min.z, bb.max.z));
+    let c = cad_values::Vec3::new(p.x.clamp(bb.min.x, bb.max.x), p.y.clamp(bb.min.y, bb.max.y), p.z.clamp(bb.min.z, bb.max.z));
     c.dist(p)
 }
 
