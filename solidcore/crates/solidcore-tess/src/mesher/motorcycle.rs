@@ -551,7 +551,7 @@ mod tests {
     /// An outer rectangle and holes added by `holes` (centre, radius index, kind).
     fn scene(w: f64, h: f64, holes: &[([f64; 2], f64, usize)]) -> Scene {
         let mut b = vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
-        let mut loops = vec![0..4];
+        let mut loops: Vec<std::ops::Range<usize>> = std::iter::once(0..4).collect();
         for &(c, r, kind) in holes {
             let start = b.len();
             let pts: Vec<[f64; 2]> = match kind {
