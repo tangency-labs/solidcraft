@@ -1005,3 +1005,33 @@ fn an_annotations_folder_lists_the_planes_and_its_eyes_hide_them() {
     assert!(h.app.session.folder_hidden("c0/annotations"));
     assert!(!h.app.session.doc.annotations.planes[0].hidden, "the folder's eye leaves each plane's own");
 }
+
+/// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
+/// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
+/// still marked in the Browser.
+#[test]
+fn a_lost_annotation_plane_keeps_its_annotations_in_place_and_hidden_ones_still_read_lost() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base": {"face": [40, 20, 30]}, "offset": 5, "name": "Above"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"plane": "Above"}, "name": "Top notes"})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 30]}, "at": [0, -10]})).unwrap();
+    h.frames(3);
+    let placed = crate::model_annotations::placed(&h.app);
+    assert_eq!(placed.len(), 1);
+    assert!(!placed[0].lost);
+    h.app.run("timeline.delete", json!({"feature": "Above"})).unwrap();
+    h.frames(3);
+    let placed = crate::model_annotations::placed(&h.app);
+    assert_eq!(placed.len(), 1, "the datum stays where it was last found");
+    assert!(placed[0].lost, "its plane is lost");
+    assert!(crate::scenario::handle_at("status:warning:Top notes").is_some(), "{:?}", crate::scenario::handles("status:"));
+    assert!(crate::scenario::handle_at("status:warning:[A]").is_some(), "{:?}", crate::scenario::handles("status:"));
+    click(&mut h, "eye:Top notes");
+    h.frames(3);
+    assert!(h.app.session.doc.annotations.planes[0].hidden);
+    assert!(crate::model_annotations::placed(&h.app).is_empty(), "a hidden plane draws nothing");
+    assert!(crate::scenario::handle_at("status:warning:[A]").is_some(), "hidden, it still reads lost: {:?}", crate::scenario::handles("status:"));
+}
