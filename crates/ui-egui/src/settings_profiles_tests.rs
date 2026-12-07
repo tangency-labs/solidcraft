@@ -47,11 +47,13 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // along so a profile can deploy the common setup (#25189); 115 -> 117 because
     // ribbon_small_icons and ribbon_help (#6165) are two more portable Layout preferences;
     // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
-    // step) are two more portable Pen & Touch preferences; 119 -> 120 because browser_row_backings
-    // (a see-through backing for each Browser row) is one more portable Layout preference.
+    // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
+    // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
+    // Navigation preferences; 121 -> 122 because browser_row_backings (a see-through backing for
+    // each Browser row) is one more portable Layout preference.
     assert_eq!(
         keys.len(),
-        120,
+        122,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -820,6 +822,8 @@ fn general_profile_row_rename_keeps_validation_and_unchanged_name_noop() {
 #[test]
 fn profile_keys_cover_the_current_portable_preferences() {
     let expected = [
+        "arcball_orbit",
+        "arcball_sensitivity",
         "browser_bodies_folders",
         "browser_eye_left",
         "browser_row_backings",
@@ -953,8 +957,9 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two more portable keys, show_discord_button and show_donate_button (#25189).
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
+    // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
     // Test change: one more portable key, browser_row_backings (a backing for each Browser row).
-    assert_eq!(expected.len(), 120);
+    assert_eq!(expected.len(), 122);
     assert_eq!(actual, expected);
 }
 

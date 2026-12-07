@@ -31,6 +31,7 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 pub use solidcore_record as record;
 
 pub mod affine;
+pub mod asked;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
@@ -67,7 +68,7 @@ pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
     EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
-    HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
+    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
 };
 pub use lines::Lines;
 pub use modelling::{
