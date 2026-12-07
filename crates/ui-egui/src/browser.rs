@@ -2468,7 +2468,7 @@ fn component_level(
     for row in level {
         let group = match row {
             cache::ComponentRow::Placement(child_path) => {
-                occurrence_rows(app, rows, child_path, depth, holder, top, acts, cache);
+                occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, acts, cache);
                 continue;
             }
             cache::ComponentRow::Group(g) => g,
@@ -2600,7 +2600,7 @@ fn component_level(
         } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>()
             && let Some(ids) = placements_of_parent(app, d, parent_comp)
         {
-            let keys: Vec<String> = ids.iter().map(u64::to_string).collect();
+            let keys = displayed_placement_keys(&app.session.doc, parent_comp, &ids, top);
             let dragged: Vec<BrowserEntry> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
             acts.drop_from(
                 source,
@@ -2651,6 +2651,7 @@ pub(crate) fn close_placement(app: &mut SolveApp, path: &[u64]) {
 fn occurrence_rows(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
+    parent_comp: u64,
     path: &[u64],
     depth: usize,
     holder: Option<u64>,
@@ -2660,7 +2661,7 @@ fn occurrence_rows(
 ) {
     // Own this cached row while drawing: children can populate the cache without copying it.
     let Some((path, mut placement)) = cache.take_occurrence(app, path) else { return };
-    occurrence_rows_inner(app, rows, &path, depth, holder, top, acts, cache, &mut placement);
+    occurrence_rows_inner(app, rows, parent_comp, &path, depth, holder, top, acts, cache, &mut placement);
     cache.occurrences.insert(path, placement);
 }
 
@@ -2672,6 +2673,7 @@ fn occurrence_rows(
 fn occurrence_rows_inner(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
+    parent_comp: u64,
     path: &[u64],
     depth: usize,
     holder: Option<u64>,
@@ -2744,7 +2746,6 @@ fn occurrence_rows_inner(
     // any other row, moves the placement into this row's component. Bodies and sketches dropped on
     // it move into its component.
     let (component, occurrence) = (placement.component, placement.occurrence);
-    let parent_comp = app.session.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.parent).unwrap_or(0);
     let holder_level = holder.map_or(0, |h| app.session.doc.group_level(h));
     let accept = |d: &Dragged, zone: Zone| {
         same_document(app, d)
@@ -2905,7 +2906,7 @@ fn occurrence_rows_inner(
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
             (Zone::Before, Some((parent, dragged))) => {
-                let keys: Vec<String> = dragged.iter().map(u64::to_string).collect();
+                let keys = displayed_placement_keys(&app.session.doc, parent, &dragged, top);
                 let before = BrowserEntry::item(&placement.occurrence.to_string());
                 if let Some(h) = holder {
                     acts.drop_from(
@@ -4799,6 +4800,43 @@ fn grouped_children_of(app: &SolveApp, d: &PlacementDrag, parent: u64) -> Option
     any_grouped.then_some(ids)
 }
 
+/// Placement keys in `ids`, ordered as they appear in `parent`'s `"components"` tree (top level
+/// and groups in displayed order, with any remaining ids appended in their given order).
+fn displayed_placement_keys(doc: &solidcraft_engine::doc::Document, parent: u64, ids: &[u64], top: &[BrowserEntry]) -> Vec<String> {
+    fn walk_group(
+        doc: &solidcraft_engine::doc::Document,
+        parent: u64,
+        group: u64,
+        left: usize,
+        wanted: &std::collections::HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        for e in doc.ordered_entries(parent, "components", Some(group)) {
+            match e {
+                BrowserEntry::Item(k) if wanted.contains(&k) && !out.contains(&k) => out.push(k),
+                BrowserEntry::Group(c) if left > 0 => walk_group(doc, parent, c, left - 1, wanted, out),
+                _ => {}
+            }
+        }
+    }
+    let keys: Vec<String> = ids.iter().map(u64::to_string).collect();
+    let wanted: std::collections::HashSet<String> = keys.iter().cloned().collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for e in top {
+        match e {
+            BrowserEntry::Item(k) if wanted.contains(k) && !out.contains(k) => out.push(k.clone()),
+            BrowserEntry::Group(g) => walk_group(doc, parent, *g, solidcraft_engine::doc::MAX_GROUP_NESTING, &wanted, &mut out),
+            _ => {}
+        }
+    }
+    for k in keys {
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
 /// For placements dropped before a sibling, their shared parent and occurrence ids to reorder.
 fn occurrence_sibling(app: &SolveApp, d: &PlacementDrag, target: u64) -> Option<(u64, Vec<u64>)> {
     let occurrences = &app.session.doc.occurrences;
@@ -4845,7 +4883,11 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
             let _ = app.run("browser.move", json!({ "component": comp, "folder": folder, "items": items, "group": group, "before": before }));
         }
         DropAction::Order { comp, folder, keys, groups, order } => {
-            let _ = app.run("browser.move", json!({ "component": comp, "folder": folder, "items": entries_json(&keys, &groups) }));
+            let needs_move = keys.iter().any(|k| app.session.doc.group_of_item(comp, folder, k).is_some())
+                || groups.iter().any(|g| app.session.doc.browser_group(*g).is_some_and(|g| g.parent.is_some()));
+            if needs_move {
+                let _ = app.run("browser.move", json!({ "component": comp, "folder": folder, "items": entries_json(&keys, &groups) }));
+            }
             let order: Vec<Value> = order.iter().map(entry_json).collect();
             let _ = app.run("browser.order", json!({ "component": comp, "folder": folder, "order": order }));
         }

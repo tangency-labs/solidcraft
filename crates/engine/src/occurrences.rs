@@ -235,6 +235,8 @@ pub(crate) struct PlacementIndex {
     state: std::sync::Arc<solidcraft_doc::ModelState>,
     /// The index into `doc.occurrences` of each (parent component, occurrence id).
     by_parent_id: std::collections::HashMap<(u64, u64), usize>,
+    /// The parent component of each occurrence id in `doc.occurrences`.
+    parent_by_id: std::collections::HashMap<u64, u64>,
     /// The occurrence ids of each parent component's children, in document order.
     children: std::collections::HashMap<u64, Vec<u64>>,
     /// The source body names of each component.
@@ -295,9 +297,11 @@ const PLACEMENT_PATHS_CACHED: usize = solidcraft_doc::MAX_PLACEMENTS;
 impl PlacementIndex {
     fn new(doc: &std::sync::Arc<solidcraft_doc::Document>, state: &std::sync::Arc<solidcraft_doc::ModelState>) -> PlacementIndex {
         let mut by_parent_id = std::collections::HashMap::with_capacity(doc.occurrences.len());
+        let mut parent_by_id = std::collections::HashMap::with_capacity(doc.occurrences.len());
         let mut children: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
         let inactive = doc.inactive_pattern_occurrences();
         for (i, o) in doc.occurrences.iter().enumerate() {
+            parent_by_id.entry(o.id).or_insert(o.parent);
             if inactive.contains(&o.id) {
                 continue;
             }
@@ -312,6 +316,7 @@ impl PlacementIndex {
             doc: doc.clone(),
             state: state.clone(),
             by_parent_id,
+            parent_by_id,
             children,
             bodies,
             components: doc.components.iter().map(|c| c.id).collect(),
@@ -1071,8 +1076,21 @@ impl Session {
         if self.visibility.hidden_folders.is_empty() || !self.doc.browser_groups.iter().any(|g| g.folder == "components") {
             return false;
         }
-        for (depth, &occ_id) in path.iter().enumerate() {
-            let Some(parent_comp) = self.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.parent) else { continue };
+        let parents: Vec<(usize, u64, u64)> = {
+            let guard = self.placement_index();
+            let parent_by_id = guard.as_ref().and_then(|g| g.as_ref()).map(|idx| &idx.parent_by_id);
+            path.iter()
+                .enumerate()
+                .filter_map(|(depth, &occ_id)| {
+                    let parent_comp = match parent_by_id {
+                        Some(map) => map.get(&occ_id).copied(),
+                        None => self.doc.occurrences.iter().find(|o| o.id == occ_id).map(|o| o.parent),
+                    }?;
+                    Some((depth, occ_id, parent_comp))
+                })
+                .collect()
+        };
+        for (depth, occ_id, parent_comp) in parents {
             let Some(parent_path) = path.get(..depth) else { continue };
             let scope = Self::folder_scope(parent_path);
             if self.item_folder_hidden(&scope, parent_comp, "components", &occ_id.to_string()) {

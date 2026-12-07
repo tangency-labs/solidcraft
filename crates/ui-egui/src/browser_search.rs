@@ -115,6 +115,8 @@ pub(crate) struct Hits {
     features: HashMap<Vec<u64>, HashSet<u64>>,
     /// Matching browser group ids of each placement, in Bodies, Sketches, Construction and Components.
     groups: HashMap<Vec<u64>, [HashSet<u64>; 4]>,
+    /// Whether Hide others can resolve at least one body to keep shown.
+    shows_bodies: bool,
 }
 
 fn folder_index(folder: &str) -> usize {
@@ -145,6 +147,7 @@ impl Hits {
             canvases: HashSet::new(),
             features: HashMap::new(),
             groups: HashMap::new(),
+            shows_bodies: false,
         };
         for f in &search.found {
             for depth in 1..=f.path.len() {
@@ -196,6 +199,7 @@ impl Hits {
             }
         }
         hits.search = search;
+        hits.shows_bodies = hits.compute_shows_bodies(&app.session);
         hits
     }
 
@@ -269,16 +273,20 @@ impl Hits {
 
     /// Something Hide others can keep shown: a body, a placement (with its bodies), or a bodies
     /// or components group holding at least one body.
-    fn shows_bodies(&self) -> bool {
+    pub(crate) fn shows_bodies(&self) -> bool {
+        self.shows_bodies
+    }
+
+    fn compute_shows_bodies(&self, session: &Session) -> bool {
         self.search.found.iter().any(|f| {
             matches!(f.kind, Kind::Body | Kind::Component)
                 || (f.kind == Kind::Group
                     && f.key.parse::<u64>().ok().is_some_and(|id| {
                         self.doc.browser_groups.iter().any(|g| {
-                            self.doc.group_within(g.id, id)
-                                && ((g.folder == "bodies" && g.item_keys().any(|name| self.state.body(name).is_some()))
-                                    || (g.folder == "components" && g.item_keys().next().is_some()))
-                        })
+                            g.folder == "bodies" && self.doc.group_within(g.id, id) && g.item_keys().any(|name| self.state.body(name).is_some())
+                        }) || component_group_paths(session, id, &f.path)
+                            .iter()
+                            .any(|child| !session.occurrence_bodies(child, true).unwrap_or_default().is_empty())
                     }))
         })
     }

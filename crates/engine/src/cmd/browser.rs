@@ -295,7 +295,8 @@ fn folder_of(p: &Value, cmd: &str) -> Result<String> {
 fn check_component_items(s: &Session, component: u64, items: &[BrowserEntry], cmd: &str) -> Result<()> {
     for e in items {
         if let BrowserEntry::Item(k) = e {
-            let placed = k.parse::<u64>().ok().is_some_and(|o| s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
+            let placed =
+                k.parse::<u64>().ok().is_some_and(|o| o.to_string() == *k && s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
             if !placed {
                 return Err(bad(cmd, "the `components` folder takes the ids of the components placed in it"));
             }
@@ -554,7 +555,10 @@ fn order(s: &mut Session, p: &Value) -> Result<Value> {
         match e {
             // Sub-components, by placement id, all of them placed in this component.
             BrowserEntry::Item(k) if components => {
-                let placed = k.parse::<u64>().ok().is_some_and(|o| s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
+                let placed = k
+                    .parse::<u64>()
+                    .ok()
+                    .is_some_and(|o| o.to_string() == *k && s.doc.occurrences.iter().any(|x| x.id == o && x.parent == component));
                 if !placed {
                     return Err(bad(cmd, "the `components` folder is ordered by the ids of the components placed in it"));
                 }
@@ -6290,8 +6294,12 @@ mod tests {
         let (_rc, r) = make_part(&mut s, "Bracket", 40.0);
         let bom_before = run(&mut s, "assembly.bom", json!({}))["rows"].clone();
 
-        // Refuses unknown or non-child occurrence ids without mutating the document.
+        // Refuses unknown, non-child, or non-canonical occurrence ids without mutating the document.
         refused(&mut s, "browser.group", json!({"folder": "components", "items": ["999999"]}));
+        refused(&mut s, "browser.group", json!({"folder": "components", "items": [format!("0{p}")]}));
+        refused(&mut s, "browser.group", json!({"folder": "components", "items": [format!("+{p}")]}));
+        refused(&mut s, "browser.move", json!({"folder": "components", "items": [format!("0{p}")]}));
+        refused(&mut s, "browser.order", json!({"folder": "components", "order": [format!("0{p}")]}));
 
         let hw = run(&mut s, "browser.group", json!({"folder": "components", "name": "Hardware"}))["group"].as_u64().unwrap();
         let fast = run(&mut s, "browser.group", json!({"parent": hw, "name": "Fasteners", "items": [p.to_string(), q.to_string()]}))["group"]

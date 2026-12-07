@@ -3151,8 +3151,29 @@ fn component_groups_render_drag_hide_and_group_selected() {
     assert!(h.app.session.doc.browser_group(gid).unwrap().has_item(&c.to_string()), "dragged placement moved into component group");
 
     // Context menu on the component group offers Isolate (on its placements) and Show/Hide.
-    let gmenu = crate::browser::group_items(&h.app, gid, "c0");
-    assert!(gmenu.iter().any(|i| i.id == "ui.isolateOccurrence"), "component group menu offers Isolate");
+    let gmenu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Group { id: gid, scope: "c0".into() });
+    let iso = gmenu.iter().find(|i| i.id == "ui.isolateOccurrence").expect("component group menu offers Isolate");
+    // Isolating a multi-placement group replaces Isolate with Exit Isolation alone when reopened.
+    let extra = make(&mut h, "Frame", 60.0);
+    h.settle();
+    crate::context_menu::run_item(&mut h.app, iso, egui::Pos2::ZERO);
+    assert!(!h.app.session.body_visible("Frame_Body") && h.app.session.body_visible("BoltA_Body") && h.app.session.body_visible("Bracket_Body"));
+    let after = crate::context_menu::items(&h.app, &crate::context_menu::Target::Group { id: gid, scope: "c0".into() });
+    assert!(!after.iter().any(|i| i.id == "ui.isolateOccurrence"), "no redundant Isolate after isolating a multi-placement group");
+    let uniso = after.iter().find(|i| i.id == "ui.unisolate").expect("Exit Isolation replaces Isolate");
+    crate::context_menu::run_item(&mut h.app, uniso, egui::Pos2::ZERO);
+    assert!(h.app.session.body_visible("Frame_Body") && h.app.session.occurrence_visible(&[extra]));
+
+    // Searching a component group with only an empty placement keeps Hide others disabled.
+    let empty = h.app.run("component.create", json!({"name": "EmptyComp"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("browser.group", json!({"folder": "components", "name": "EmptyGroup", "items": [empty.to_string()]})).unwrap();
+    h.app.tree.search.show();
+    h.app.tree.search.text = "EmptyGroup".into();
+    h.settle();
+    assert!(!h.app.tree.search.hits().expect("search hits").shows_bodies(), "empty component group disables Hide others");
+    h.app.tree.search.clear();
+    h.settle();
 
     // Hiding the component group hides all three placements' bodies without altering hidden_occurrences.
     crate::browser::toggle_folder(&mut h.app, &format!("c0/g{gid}"));
