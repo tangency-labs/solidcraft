@@ -24,6 +24,7 @@ mod modelling;
 mod nets;
 #[cfg(feature = "backend-occt")]
 mod occt;
+mod picks;
 mod planar;
 mod points;
 mod probe;
