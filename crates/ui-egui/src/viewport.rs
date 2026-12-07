@@ -8466,10 +8466,7 @@ fn construction_plane_capture_style(t: &Tokens, selected: bool, hovered: bool) -
     } else {
         None
     };
-    let fill = highlight.map_or(t.command_hint_plane, |color| {
-        let [r, g, b, _] = color.to_opaque().to_array();
-        Color32::from_rgba_unmultiplied(r, g, b, t.command_hint_plane.a())
-    });
+    let fill = highlight.map_or(t.command_hint_plane, |color| color.to_opaque().linear_multiply(f32::from(t.command_hint_plane.a()) / 255.0));
     let edge = if selected { t.sel_edge } else { t.command_hint_plane_edge };
     (fill, edge.to_opaque())
 }
