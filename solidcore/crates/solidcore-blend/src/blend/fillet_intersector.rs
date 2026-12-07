@@ -4694,9 +4694,10 @@ mod tests {
     }
 
     /// A skin that stays off its balls whatever the stations (the mock builds the same flat
-    /// chord every round) reaches the cap and is refused with the numbers.
+    /// chord every round) is refused with the numbers once a round leaves its worst distance
+    /// where it was (#27335): after round 1, not after `SKIN_ROUNDS` rounds of stations.
     #[test]
-    fn a_skin_still_off_its_balls_at_the_cap_is_refused_with_its_numbers() {
+    fn a_skin_a_round_does_not_bring_closer_is_refused_with_its_numbers() {
         let e = flush_with(SkinMock::new(1.0, 0.0, Some(chord_skin(1.0, 0.0)))).unwrap_err();
         let tol = {
             let k = &Kernel::default();
@@ -4718,7 +4719,7 @@ mod tests {
                     (reached - (1.0 - core::f64::consts::FRAC_1_SQRT_2)).abs() < 1e-9,
                     "{reached}"
                 );
-                assert_eq!(rounds, SKIN_ROUNDS, "{e}");
+                assert_eq!(rounds, 1, "{e}");
                 assert!(stations > 3, "{e}");
             }
             other => panic!("{other:?}"),
@@ -4814,7 +4815,7 @@ mod tests {
     /// middle section depends only on its two stations, which stay, so it is kept with them.
     /// The mock's tube of radius 1 is off its balls (radius `1 + 2 tol t`) by `2 tol t`: the
     /// spans near `t = 0` are kept every round and those past the middle split every round,
-    /// to the cap. Each solve starts from its span's stations' middle (the mock records it):
+    /// until a round leaves the worst distance where it was (#27335). Each solve starts from its span's stations' middle (the mock records it):
     /// a span the check or the equaliser splits is gone, so a start seen twice is a kept
     /// span solved again.
     #[test]
@@ -4825,7 +4826,8 @@ mod tests {
         let e = flush_over_with(&mut mock, &[0.0, 0.25, 0.5, 0.75, 1.0]).unwrap_err();
         match e.blend_failure() {
             Some(&BlendFailure::SkinPastStationCap { rounds, .. }) => {
-                assert!(rounds >= 2, "{e}");
+                // (round 0's kept spans are measured again in round 1)
+                assert!(rounds >= 1, "{e}");
             }
             other => panic!("{other:?}"),
         }
