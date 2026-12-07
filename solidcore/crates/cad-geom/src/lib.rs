@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod affine;
+pub mod det;
 pub mod vector;
 
 /// A computation refused for its input (numbers that are not finite, a map that cannot be
