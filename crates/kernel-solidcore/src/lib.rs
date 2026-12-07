@@ -15,6 +15,8 @@
 mod dome;
 pub mod lip_refusal;
 pub use lip_refusal::LipRefusal;
+/// A body another kernel made, adopted as solidcore names its own (the router hands it here).
+pub mod adopt;
 pub mod assemble;
 pub mod backend;
 pub mod bead;
@@ -30,6 +32,9 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 pub mod build;
+/// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
+/// kernel first.
+pub use build::{box_solid, cylinder, sphere, torus, wedge};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -526,12 +531,10 @@ pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
 pub use route::boolean;
-pub use route::box_solid;
 pub use route::chamfer;
 pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
-pub use route::cylinder;
 pub use route::draft;
 pub use route::extrude;
 pub use route::extrude_planar_regions;
@@ -563,7 +566,6 @@ pub use route::revolve_joining_arcs;
 pub use route::revolve_whole;
 pub use route::revolve_whole_sides;
 pub use route::shell;
-pub use route::sphere;
 pub use route::sweep;
 pub use route::sweep_helix;
 pub use route::sweep_helix_radial;
@@ -572,9 +574,7 @@ pub use route::sweep_whole_sides;
 pub use route::sweep_with;
 pub use route::swept_volume;
 pub use route::thicken;
-pub use route::torus;
 pub use route::transform_face;
-pub use route::wedge;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
