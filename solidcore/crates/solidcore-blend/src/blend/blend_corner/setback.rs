@@ -2196,8 +2196,10 @@ impl Growth<'_> {
         }
     }
 
-    /// The fork's `trial`: the fill at `scale` times the base (`FillHoleProbe`, from the
-    /// least degree up); `None` where its vertices are not placed or it is refused. A failing
+    /// The fork's `trial`: whether the fill at `scale` times the base is certified
+    /// (`FillHoleProbe`); false where its vertices are not placed or it is refused. Between
+    /// planes it stops at the first certified degree (`Probe::certify_only`): the growth
+    /// reads only the verdict and fills the hole once at the setbacks it names. A failing
     /// call within it is that call's error.
     fn trial<S: SetbackSolvers>(
         &self,
@@ -2205,9 +2207,9 @@ impl Growth<'_> {
         corner: &mut FilletCorner,
         solvers: &mut S,
         scale: f64,
-    ) -> Result<Option<Fill>> {
+    ) -> Result<bool> {
         let Some((surfaces, sides)) = self.place(pseudo, corner, solvers, scale)? else {
-            return Ok(None);
+            return Ok(false);
         };
         let rounds = rounds_of(&surfaces, &sides);
         // certified by more than its rounding, so that the setback the growth names builds
@@ -2215,6 +2217,7 @@ impl Growth<'_> {
         let mut probe = Probe {
             fill: true,
             rounding_margin: true,
+            certify_only: true,
             ..Probe::default()
         };
         match fill_hole_probe(
@@ -2225,8 +2228,8 @@ impl Growth<'_> {
             &mut probe,
             &mut FillStats::default(),
         ) {
-            Ok(fill) => Ok(Some(fill)),
-            Err(refusal) if refusal.reason.is_some() => Ok(None),
+            Ok(_) => Ok(true),
+            Err(refusal) if refusal.reason.is_some() => Ok(false),
             Err(refusal) => Err(refusal.error),
         }
     }
@@ -2265,8 +2268,8 @@ fn grow_curved<S: SetbackSolvers>(
     // grid's next thousandth (1, the setbacks themselves, was refused). Certified there, that
     // is the search's answer (the smallest certifying scale whose neighbour below fails), in
     // one trial instead of eleven (the r5 box corner's grew 2.6 s to 5.9409, at 1.001).
-    let next = growth.model_grown && growth.trial(pseudo, corner, solvers, 1.001)?.is_some();
-    if !next && growth.trial(pseudo, corner, solvers, 2.0)?.is_none() {
+    let next = growth.model_grown && growth.trial(pseudo, corner, solvers, 1.001)?;
+    if !next && !growth.trial(pseudo, corner, solvers, 2.0)? {
         if let Some(reach) = growth.rail_bound {
             let why = if let Some(a) = asked {
                 format!(
@@ -2314,8 +2317,7 @@ fn grow_curved<S: SetbackSolvers>(
         1001
     } else {
         bisect_thousandths(1000, top, |i| {
-            let at = growth.trial(pseudo, corner, solvers, f64::from(i) / 1000.0)?;
-            Ok::<bool, SolidError>(at.is_some())
+            growth.trial(pseudo, corner, solvers, f64::from(i) / 1000.0)
         })?
     };
     let hi = f64::from(hi) / 1000.0;

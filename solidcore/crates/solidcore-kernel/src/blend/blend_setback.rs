@@ -2380,6 +2380,11 @@ pub struct Probe {
     /// certificate holds by more than its own rounding bound, so that the same corner built
     /// afresh is certified too (the growth names its setback so).
     pub rounding_margin: bool,
+    /// With `fill`, between planes: only whether some degree is certified. The search
+    /// stops at the first degree that is (9, tried first, where it is) and gives back an
+    /// empty fill: the scale search's attempts read nothing else, and the fill at the
+    /// least degree is built once, where the setbacks are taken.
+    pub certify_only: bool,
 }
 
 /// The fork's `Fill::m_lSolves` and `m_bUncertified` (f1d81f4), kept on refusal too, and the
