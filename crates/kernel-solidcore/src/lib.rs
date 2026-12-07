@@ -572,6 +572,7 @@ pub use route::sweep;
 pub use route::sweep_helix;
 pub use route::sweep_helix_radial;
 pub use route::sweep_point_path_with;
+pub use route::sweep_whole_sides;
 pub use route::sweep_with;
 pub use route::swept_volume;
 pub use route::thicken;
@@ -792,10 +793,12 @@ pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
 pub use sweep_path::sweep_path;
 pub use sweep_path::sweep_path_with;
+pub use tolerance_heal::CurveCuspHeal;
 pub use tolerance_heal::GapRepair;
 pub use tolerance_heal::HealFailure;
 pub use tolerance_heal::HealPreferenceForTests;
 pub use tolerance_heal::ToleranceHeal;
+pub use tolerance_heal::heal_curve_cusps;
 pub use tolerance_heal::heal_preference_for_tests;
 pub use tolerance_heal::heal_tolerance_defects;
 pub use tolerance_heal::heals_tolerance_defects;
@@ -843,6 +846,10 @@ pub(crate) use solidcraft_kernel_api::error::{BREP_COORDINATE_CEILING, wrapper_w
 /// The application's error, kernel-api's ([`solidcraft_kernel_api::error`]): solidcore's causes
 /// turn into it here (`smlib_error`, `call_error`, `tess_error`).
 pub use solidcraft_kernel_api::error::{KernelError, Result};
+
+/// The wall bound an offset's fold names: kernel-api's, where the fold's words are made.
+#[cfg(test)]
+pub(crate) use solidcraft_kernel_api::error::fold_wall_bound;
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
 /// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
