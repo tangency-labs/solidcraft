@@ -1630,7 +1630,9 @@ mod tests {
         ambiguous.edges[outer].origins.push(crate::kernel::history::EdgeOrigin::Edge { operand: 1, edge: 0 });
         assert!(map(&ambiguous).is_err(), "the known operation has exactly one operand");
         let mut rewritten = patch_edge.clone();
-        let solidcore_record::brep::Curve::RationalSpline { knots, .. } = rewritten.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = rewritten.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         for knot in knots {
             *knot *= 2.0;
         }
@@ -1645,19 +1647,27 @@ mod tests {
         }
         assert!(!retained(source_edge, &rewritten), "the identical physical rim with rewritten parameters requires an explicit map");
         let mut changed = patch_edge.clone();
-        let solidcore_record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         homogeneous.reverse();
         assert!(!retained(source_edge, &changed), "reversed intrinsic orientation is refused");
         let mut changed = patch_edge.clone();
-        let solidcore_record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         homogeneous[3][2] += 1e-6;
         assert!(!retained(source_edge, &changed), "a change far below fit tolerance is still not coefficient roundoff");
         let mut changed = patch_edge.clone();
-        let solidcore_record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         homogeneous[3][2] = f64::NAN;
         assert!(!retained(source_edge, &changed));
         let mut changed = patch_edge.clone();
-        let solidcore_record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else { panic!("rational rim") };
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. } = changed.nurbs.as_mut().unwrap() else {
+            panic!("rational rim")
+        };
         homogeneous[3][3] = f64::from_bits(homogeneous[3][3].to_bits() + 1);
         assert!(!retained(source_edge, &changed), "weights and rational basis remain exact");
         changed = patch_edge.clone();
@@ -1934,7 +1944,7 @@ mod tests {
     #[test]
     fn named_match_boundary_keeps_its_seam_through_native_reordering_and_source_changes() {
         use cad_values::Vec3;
-        use solidcore_record::brep::Loop;
+        use solidcraft_kernel::api::record::brep::Loop;
         let old_body = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 6.0, 8.0)).unwrap();
         let top = (0..old_body.face_count()).find(|&i| old_body.planar_face(i).is_some_and(|p| p.normal().dot(Vec3::Z) > 0.99)).unwrap();
         let mut state = crate::ModelState::default();
@@ -1943,7 +1953,7 @@ mod tests {
         let (old, binding) = source.resolve_bound(&state, false, None).unwrap();
         let binding: support::BoundaryBinding = serde_json::from_value(serde_json::to_value(&binding).unwrap()).unwrap();
         let bytes = crate::kernel::encode_native_body(&old_body).unwrap();
-        let mut saved = solidcore_record::native::decode(&bytes).unwrap();
+        let mut saved = solidcraft_kernel::api::record::native::decode(&bytes).unwrap();
         for wire in &mut saved.solid.faces[top].loops {
             if let Loop::Edges { edges } = wire {
                 edges.rotate_left(1);
@@ -1952,7 +1962,7 @@ mod tests {
         // Rebuild canonical edge/vertex numbering after the changed first walk.
         // Native decoding retains all of its ordinary structural/geometric checks.
         saved.solid = saved.solid.canonical().unwrap().brep;
-        let shifted = crate::kernel::decode_native_body(&solidcore_record::native::encode(&saved).unwrap()).unwrap();
+        let shifted = crate::kernel::decode_native_body(&solidcraft_kernel::api::record::native::encode(&saved).unwrap()).unwrap();
         let mut reordered = crate::ModelState::default();
         reordered.bodies.push(crate::ModelBody::new("Support".into(), shifted, 1));
         let raw = source.resolve(&reordered).unwrap();
@@ -1995,13 +2005,13 @@ mod tests {
     #[test]
     fn legacy_match_recovers_only_a_unique_unchanged_physical_boundary() {
         use cad_values::Vec3;
-        use solidcore_record::brep::Loop;
+        use solidcraft_kernel::api::record::brep::Loop;
         let body = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 6.0, 8.0)).unwrap();
         let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().dot(Vec3::Z) > 0.99)).unwrap();
         let mut old = crate::ModelState::default();
         old.bodies.push(crate::ModelBody::new("Support".into(), body.clone(), 1));
         let source = SupportRef::face(&old.bodies[0], top).unwrap();
-        let mut saved = solidcore_record::native::decode(&crate::kernel::encode_native_body(&body).unwrap()).unwrap();
+        let mut saved = solidcraft_kernel::api::record::native::decode(&crate::kernel::encode_native_body(&body).unwrap()).unwrap();
         for wire in &mut saved.solid.faces[top].loops {
             if let Loop::Edges { edges } = wire {
                 edges.rotate_left(1);
@@ -2010,7 +2020,7 @@ mod tests {
         // Rebuild canonical edge/vertex numbering after the changed first walk.
         // Native decoding retains all of its ordinary structural/geometric checks.
         saved.solid = saved.solid.canonical().unwrap().brep;
-        let shifted = crate::kernel::decode_native_body(&solidcore_record::native::encode(&saved).unwrap()).unwrap();
+        let shifted = crate::kernel::decode_native_body(&solidcraft_kernel::api::record::native::encode(&saved).unwrap()).unwrap();
         let mut now = crate::ModelState::default();
         now.bodies.push(crate::ModelBody::new("Support".into(), shifted, 1));
         for order in 0..=2 {
@@ -3386,7 +3396,7 @@ mod tests {
     /// that is still one closed solid. 6x6x1 is 1,104 patches, just over the cap; 8x6x1 is 1,472.
     #[test]
     fn sphere_with_more_patches_than_the_record_shell_cap_finishes() {
-        use solidcore_record::brep::MAX_SHELLS;
+        use solidcraft_kernel::api::record::brep::MAX_SHELLS;
         for segments in [[6, 6, 1], [8, 6, 1]] {
             let parameters = Parameters { kind: "sphere".into(), dimensions: [40.0; 3], segments, ..Default::default() };
             let definition = Definition {
