@@ -1892,6 +1892,62 @@ fn remove_seam_curve(
     Ok(())
 }
 
+/// How many steps [`brute_force`] samples its edge in: it drops `SAMPLES + 1` points.
+const SAMPLES: u32 = 100;
+
+/// Makes room for the edge's last sample `end` in [`brute_force`]'s kept points, when it
+/// lies within `uv_tol` of the last of them (not upstream, tangency-labs/solidcore#3370).
+///
+/// The kept points within `uv_tol` of `end` go (never the first), so the points stay
+/// `uv_tol` apart. The samples skipped between the last point left and `end` dropped onto
+/// one place, a border the edge runs past within its tolerance: on their own they leave
+/// a parameter gap there, after which the interpolating cubic overshoots, out of the face
+/// and to a near stop. So each skipped sample gets the point on the straight UV line from
+/// the last point to `end`, at its own parameter, when those points stay `uv_tol` apart;
+/// `max_dist` takes their distances from the edge.
+#[allow(clippy::too_many_arguments)]
+fn end_on_last_sample(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    edge_domain: &Extent1d,
+    uv_tol: f64,
+    end: Point3,
+    points: &mut Vec<Point3>,
+    params: &mut Vec<f64>,
+    samples: &mut Vec<u32>,
+    max_dist: &mut f64,
+) -> Result<()> {
+    while points.len() > 1 && points.last().is_some_and(|l| end.distance(*l) <= uv_tol) {
+        points.pop();
+        params.pop();
+        samples.pop();
+    }
+    let (Some(&last), Some(&last_ii)) = (points.last(), samples.last()) else {
+        return Ok(());
+    };
+    let gap = SAMPLES.saturating_sub(last_ii);
+    if gap < 2 || end.distance(last) / f64::from(gap) <= uv_tol {
+        return Ok(());
+    }
+    for j in 1..gap {
+        let s = f64::from(j) / f64::from(gap);
+        let pnt = last + (end - last) * s;
+        let ii = last_ii + j;
+        let param = edge_domain.evaluate(f64::from(ii) / f64::from(SAMPLES));
+        let on_edge = *curve
+            .evaluate(k, param, 1, true, true)?
+            .first()
+            .ok_or_else(|| null("brute force: no point"))?;
+        let on_face = surface.evaluate_point(k, Point2::new(pnt.x, pnt.y))?;
+        *max_dist = max_dist.max(on_face.distance(on_edge));
+        points.push(pnt);
+        params.push(param);
+        samples.push(ii);
+    }
+    Ok(())
+}
+
 /// The last attempt of `CreateUVTrimCurve`: drops 101 points of the edge curve to the
 /// surface and interpolates the sample points that are far enough apart.
 #[allow(clippy::too_many_arguments)]
@@ -1953,10 +2009,13 @@ fn brute_force(
     let solve_domain =
         crate::geom::extent2d::Extent2d::from_bounds(solve_u.0, solve_v.0, solve_u.1, solve_v.1);
 
+    // which of the samples each kept point is
+    let mut samples: Vec<u32> = Vec::new();
+
     // for 101 points
-    for ii in 0..=100_u32 {
+    for ii in 0..=SAMPLES {
         // evaluate the curve at evenly spaced parameter points
-        let param = edge_domain.evaluate(f64::from(ii) / 100.0);
+        let param = edge_domain.evaluate(f64::from(ii) / f64::from(SAMPLES));
         let pv = curve.evaluate(k, param, 1, true, true)?;
         let p0 = *pv.first().ok_or_else(|| null("brute force: no point"))?;
 
@@ -1985,19 +2044,32 @@ fn brute_force(
 
             // save the first sample Point and subsequent ones that are far enough apart
             let far = points.last().is_none_or(|l| pnt.distance(*l) > uv_tol);
-            // Not upstream (tangency-labs/solidcore#3370): the edge's last sample is kept, in
-            // place of the sample before it when the two are within `uv_tol`, so the trim
-            // ends where its edge ends (a pcurve shares its edge's interval). Dropped, the
-            // trim stopped a hundredth of the edge short of it: a mitre edge whose last two
-            // samples both drop onto a round's rail, a ten-millionth apart (Edgeuse test 25).
-            let ends_edge = ii == 100 && points.len() > 1;
+            // Not upstream (tangency-labs/solidcore#3370): the edge's last sample is kept even
+            // within `uv_tol` of the sample before it, so the trim ends where its edge ends (a
+            // pcurve shares its edge's interval, Edgeuse test 25). Dropped, the trim stopped
+            // at that earlier sample: a mitre edge whose last two samples both drop onto a
+            // round's rail, a ten-millionth apart; an edge whose last samples, past the face's
+            // border, all drop onto the same border point.
+            let ends_edge =
+                ii == SAMPLES && !far && points.len() > 1 && pnt.x.is_finite() && pnt.y.is_finite();
+            if ends_edge {
+                end_on_last_sample(
+                    k,
+                    surface,
+                    curve,
+                    edge_domain,
+                    uv_tol,
+                    pnt,
+                    &mut points,
+                    &mut params,
+                    &mut samples,
+                    &mut max_dist,
+                )?;
+            }
             if far || ends_edge {
-                if !far {
-                    points.pop();
-                    params.pop();
-                }
                 points.push(pnt);
                 params.push(param);
+                samples.push(ii);
 
                 // (the solution's own first object, as `sm_CalcDistAndDev` reads it:
                 // upstream every solution of `pTmpSurface->GlobalPointSolve` names that
