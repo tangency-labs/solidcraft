@@ -1,6 +1,10 @@
-//! The model's GD&T tools (RFC 0025, S1c): Datum Feature and Feature Control Frame, in the Inspect
-//! tab's Annotate group, place datums and frames on the model as the drawing's tools place them on a
+//! The model's GD&T tools (RFC 0025, S1c): Feature Control Frame and Datum Feature, on the Annotate
+//! tab's GD&T group, place frames and datums on the model as the drawing's tools place them on a
 //! sheet, with the model's own controls.
+//!
+//! - Any tool on the Annotate tab enters Annotate mode (`annotation.begin`) on the plane the view
+//!   looks at, when the design has it; Finish or Cancel on the tab, or Esc twice, leaves it, and
+//!   Finish keeps what was done in it as one undo step, as Finish Sketch does.
 //!
 //! - Feature is a pick box like any other tool's: a face or an edge, picked in the view (or selected
 //!   before the tool started). Esc cancels; Enter or OK adds it.
@@ -115,6 +119,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(DialogKind, Vec<SelInput>)> {
         _ => return None,
     };
     let mut tool = Tool::new(kind);
+    // In Annotate mode it goes on the mode's plane; Plane can still choose another.
+    tool.on = app.session.annotation_plane_active().filter(|id| model_annotations::plane_of(app, *id).is_some()).map(On::Plane);
     if kind == Kind::Datum {
         tool.fields.letters = next_letter(app).unwrap_or_default();
     }
@@ -123,6 +129,33 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(DialogKind, Vec<SelInput>)> {
         Kind::Datum => "ui.model_gdt.feature_datum_tip",
     });
     Some((DialogKind::ModelGdt(Box::new(tool)), vec![feature]))
+}
+
+/// The Annotate tab's tools, which enter Annotate mode: its GD&T tools wherever they are started
+/// from, and any other tool when it is started from the tab.
+pub(crate) fn enters_mode(app: &SolveApp, id: &str) -> bool {
+    matches!(id, DATUM | FRAME)
+        || (app.ui.tab == "ANNOTATE"
+            && crate::workspace::SECTIONS.iter().any(|s| s.tab == "ANNOTATE" && s.panel != "FINISH ANNOTATE" && s.ids.contains(&id)))
+}
+
+/// Starting tool `id`: an Annotate tab tool enters Annotate mode first, on the annotation plane the
+/// view looks at when the design has one (none: the tool's Plane picks it).
+pub(crate) fn enter_mode_for(app: &mut SolveApp, id: &str) {
+    if app.session.annotating() || !enters_mode(app, id) {
+        return;
+    }
+    let offered = planes(app);
+    let plane = match facing(app, &offered) {
+        Some(On::Plane(plane)) => Some(plane),
+        _ => None,
+    };
+    match app.run("annotation.begin", json!({ "plane": plane })) {
+        // The tab shows its Finish and Cancel, as a sketch shows the Sketch tab.
+        Ok(_) if crate::workspace::visible_tabs(app).contains(&"ANNOTATE") => app.ui.tab = "ANNOTATE".into(),
+        Ok(_) => {}
+        Err(why) => app.set_status(why, true),
+    }
 }
 
 /// The datum letters the component's datum features have.
@@ -445,6 +478,18 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
     if result.is_ok() {
         // The first change's step goes back to the design from before them all.
         app.session.undo.extend(pushed.into_iter().take(1));
+        // In Annotate mode, the plane it went on is the active one now.
+        let plane = match (made, on(app, k).map(|(on, _)| on)) {
+            (Some(plane), _) | (None, Some(On::Plane(plane))) => Some(plane),
+            _ => None,
+        };
+        if app.session.annotating()
+            && plane.is_some()
+            && plane != app.session.annotation_plane_active()
+            && let Err(why) = app.run("annotation.begin", json!({ "plane": plane }))
+        {
+            app.set_status(why, true);
+        }
     }
     result
 }

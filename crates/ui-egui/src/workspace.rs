@@ -30,7 +30,7 @@ pub fn tab_name(tab: &str) -> String {
     solidcraft_ui_text::tr_label(&cased).to_string()
 }
 
-pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "MANAGE", "VIEW"];
+pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANAGE", "VIEW"];
 
 pub const DRAWING_TABS: &[&str] = &["DRAWING LAYOUT", "DRAWING ANNOTATE", "DRAWING PARTS", "DRAWING REVIEW"];
 
@@ -377,6 +377,7 @@ pub const TAB_ACCENTS: TabTable = TabTable::new(&[
     tab_style("ASSEMBLE", AccentRamp::Main, None),
     tab_style("INSERT", AccentRamp::Main, None),
     tab_style("INSPECT", AccentRamp::Main, None),
+    tab_style("ANNOTATE", AccentRamp::Main, None),
     tab_style("MANAGE", AccentRamp::Main, None),
     tab_style("VIEW", AccentRamp::Main, None),
     tab_style("RENDER", AccentRamp::Render, None),
@@ -888,8 +889,6 @@ pub const SECTIONS: &[Section] = &[
         promoted: 4,
         ids: &["inspect.measure", "note.add", "inspect.center_of_mass", "component.properties"],
     },
-    // Datums and frames on the model (RFC 0025): the drawing's GD&T, read on the model's planes.
-    Section { tab: "INSPECT", panel: "ANNOTATE", promoted: 2, ids: &["annotation.datum.add", "annotation.frame.add"] },
     Section { tab: "INSPECT", panel: "SECTION", promoted: 1, ids: &["inspect.section"] },
     Section {
         tab: "INSPECT",
@@ -922,6 +921,11 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section { tab: "INSPECT", panel: "HISTORY", promoted: 3, ids: &["timeline.play", "timeline.dependents", "document.inspect"] },
+    // Annotations on the model (RFC 0025): the drawing's Annotate tab, in its order, with the model's
+    // planes. Any tool here enters Annotate mode, which Finish or Cancel leaves, as a sketch does.
+    Section { tab: "ANNOTATE", panel: "GD&T", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
+    Section { tab: "ANNOTATE", panel: "NOTES", promoted: 1, ids: &["note.add"] },
+    Section { tab: "ANNOTATE", panel: "FINISH ANNOTATE", promoted: 2, ids: &["annotation.finish", "annotation.cancel"] },
     Section {
         tab: "MANAGE",
         panel: "PARAMETERS",
@@ -1149,7 +1153,9 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("render.stage.ground", "Ground"),
     ("render.settings.apply", "Saved Camera"),
     ("render.preflight", "Check"),
+    ("annotation.cancel", "Cancel"),
     ("annotation.datum.add", "Datum"),
+    ("annotation.finish", "Finish Annotate"),
     ("annotation.frame.add", "GD&T"),
     ("appearance.assign", "Appearance"),
     ("component.activate.parent", "Parent"),
@@ -1446,6 +1452,7 @@ pub fn tab_icon(tab: &str) -> &'static str {
         "ASSEMBLE" => "joint",
         "INSERT" => "import",
         "INSPECT" => "measure",
+        "ANNOTATE" => "drawing_gdt",
         "MANAGE" => "params",
         "VIEW" => "camera",
         _ => SPECIALTY_TABS.iter().find(|o| o.tab == tab).map_or("", |o| o.icon),
@@ -2203,7 +2210,7 @@ mod tests {
         type Slots = fn(&Tokens) -> [egui::Color32; 3];
         let main: Slots = |t| [t.accent, t.selected_ink, t.accent_soft];
         let render: Slots = |t| [t.render_fill, t.render_ink, t.render_soft];
-        let tabs: [(&str, Slots, Option<&str>); 16] = [
+        let tabs: [(&str, Slots, Option<&str>); 17] = [
             ("MODEL", main, None),
             ("SKETCH", |t| [t.sketch_accent, t.sketch_ink, t.sketch_soft], Some("sketch")),
             ("SURFACE", |t| [t.surface_fill, t.surface_ink, t.surface_soft], Some("surface")),
@@ -2214,6 +2221,7 @@ mod tests {
             ("ASSEMBLE", main, None),
             ("INSERT", main, None),
             ("INSPECT", main, None),
+            ("ANNOTATE", main, None),
             ("MANAGE", main, None),
             ("VIEW", main, None),
             ("RENDER", render, None),
@@ -2304,6 +2312,38 @@ mod tests {
             buttons.iter().map(|command| command.id).collect::<Vec<_>>(),
             ["drawing.view.base.planned", "drawing.view.section.planned", "drawing.view.detail.planned", "drawing.view.flat_pattern"]
         );
+    }
+
+    /// The model's Annotate tab mirrors the drawing's (its GD&T group, then Notes) and ends with
+    /// Finish and Cancel; Inspect has no Annotate group. A tool on the tab enters Annotate mode on
+    /// the plane the view faces, and Finish leaves it with what it did as one undo step.
+    #[test]
+    fn the_annotate_tab_mirrors_the_drawings_and_its_tools_enter_annotate_mode() {
+        assert_eq!(panels("ANNOTATE"), ["GD&T", "NOTES", "FINISH ANNOTATE"]);
+        assert!(!panels("INSPECT").contains(&"ANNOTATE"), "Inspect › Annotate is gone");
+        let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
+        let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
+        assert_eq!(drawing, model, "the same GD&T tools, in the same order");
+        let labels: Vec<_> =
+            ["annotation.frame.add", "annotation.datum.add"].iter().map(|id| RIBBON_LABELS.iter().find(|(c, _)| c == id).map(|(_, l)| *l)).collect();
+        assert_eq!(labels, [Some("GD&T"), Some("Datum")], "the drawing's names");
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64();
+        let steps = h.app.session.undo.len();
+        assert!(visible_tabs(&h.app).contains(&"ANNOTATE"));
+        h.app.ui.tab = "ANNOTATE".into();
+        h.app.start("annotation.datum.add");
+        assert!(h.app.session.annotating(), "a tool on the tab enters the mode");
+        assert_eq!(h.app.session.annotation_plane_active(), plane, "on the plane the front view faces");
+        crate::dialogs::cancel(&mut h.app);
+        h.app.dialog = None;
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [0, -10]})).unwrap();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [0, 20, 15]}, "at": [20, -10]})).unwrap();
+        h.app.start("annotation.finish");
+        assert!(!h.app.session.annotating());
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+        assert_eq!(h.app.ui.tab, "ANNOTATE", "the tab stays");
     }
 
     #[test]

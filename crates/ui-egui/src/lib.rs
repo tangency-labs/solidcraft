@@ -3151,6 +3151,8 @@ impl SolveApp {
         }
         self.viewport.edit_dimensions = None;
         let id = if id == "solid.scale" && brush_3d::has_stroke_selection(self) { brush_3d::SCALE } else { id };
+        // The Annotate tab's tools enter Annotate mode first, as a sketch tool opens its sketch.
+        model_gdt::enter_mode_for(self, id);
         if solidcraft_engine::panels::commands::is_command(id) {
             if let Err(why) = self.run(id, json!({})) {
                 self.set_status(why, true);
