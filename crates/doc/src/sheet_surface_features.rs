@@ -1270,6 +1270,13 @@ impl SurfaceSheet {
         Ok(open)
     }
 
+    /// The bend starts `offset` farther out of the material (see `flanges_on`). Keep
+    /// the same thickness of relief beyond it. Even when no inward depth remains,
+    /// the gap-length end of the slit still parts the flat flanges at the corner.
+    pub(crate) fn inside_corner_depth(radius: f64, thickness: f64, angle: f64, offset: f64) -> f64 {
+        ((radius + thickness) * (angle / 2.0).tan() + thickness - offset).max(0.0)
+    }
+
     /// Slits the inside corners where two of `edges`, straight free edges one feature flanges
     /// together, meet: a corner of a hole, or a corner the outline turns in at (an L's), where
     /// the two flanges, each laid flat beside its edge, would run into each other (#11903). The
@@ -6620,6 +6627,67 @@ mod tests {
         let sum: f64 = parts.iter().map(|r| r.area().abs()).sum();
         let union = solidcraft_kernel::planar_regions_boolean(&parts[..1], &parts[1..], BoolOp::Union, 1e-7).unwrap();
         (union.iter().map(|r| r.area().abs()).sum(), sum)
+    }
+
+    #[test]
+    fn an_inside_corner_relief_follows_the_signed_bend_offset() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let outer = [v(0.0, 0.0), v(200.0, 0.0), v(200.0, 200.0), v(0.0, 200.0)];
+        let hole = [v(50.0, 50.0), v(150.0, 50.0), v(150.0, 150.0), v(50.0, 150.0)];
+        for offset in [0.0, 5.0, -3.0, 8.0] {
+            let (mut sheet, edges) = plate_with_edges(&outer, &[&hole], &[v(100.0, 50.0), v(50.0, 100.0)]);
+            let depth = crate::SurfaceSheet::inside_corner_depth(1.0, 2.0, PI / 2.0, offset);
+            let spread = PI / 2.0 * (1.0 + 0.44 * 2.0) - 2.0;
+            let cut_edges = sheet.slit_inside_corners(&edges, depth, spread).unwrap();
+            // Exact line endpoints of the terminal wall, in the mirrored panel chart.
+            // depth/sin(45) + gap along the bisector: each coordinate retreats
+            // depth + gap/sqrt(2). The bend start retreats 3 - offset.
+            let tip = sheet.sheet.panels[0]
+                .region
+                .holes
+                .iter()
+                .flat_map(|h| &h.segs)
+                .filter_map(|s| match *s {
+                    Seg2::Line { a, b } if (a.x + a.y + b.x + b.y).abs() < 1e-8 => Some(a.lerp(b, 0.5)),
+                    _ => None,
+                })
+                .min_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap();
+            let expected = 50.0 - (5.0_f64 - offset).max(0.0) - 0.5 / 2f64.sqrt();
+            assert!((tip.x - expected).abs() < 1e-8, "offset {offset}: {tip:?}, expected {expected}");
+            if offset <= 5.0 {
+                let bend = 47.0 + offset;
+                assert!((bend - tip.x - (2.0 + 0.5 / 2f64.sqrt())).abs() < 1e-8);
+            }
+            let mut made = Vec::new();
+            let mut square = Vec::new();
+            for edge in cut_edges {
+                let run = [(WHOLE_EDGE.0, WHOLE_EDGE.1, 15.0, PI / 2.0, false)];
+                let (joints, sides) = sheet.flanges_on(edge, &run, 1.0, "inside", offset, FlangeEnds::default(), HeightFrom::Outer).unwrap();
+                for &j in &joints {
+                    let anchor = sheet.sheet.joints[j].a;
+                    // These bends turn away from the picked surface: the cylinder axis
+                    // is one inside radius toward material from the virtual sharp.
+                    let axis = anchor.origin + anchor.dir.perp();
+                    let transverse = if anchor.dir.x.abs() < 0.5 { axis.x } else { -axis.y };
+                    assert!((transverse - (47.0 + offset)).abs() < 1e-8);
+                    if offset <= 5.0 {
+                        assert!((transverse - tip.x - (2.0 + 0.5 / 2f64.sqrt())).abs() < 1e-8);
+                    }
+                }
+                made.push(joints);
+                square.push(sides);
+            }
+            for joints in made {
+                sheet.close_flange_corners(&joints).unwrap();
+            }
+            for sides in square {
+                sheet.slant_open_sides(&sides).unwrap();
+            }
+            sheet.build().unwrap();
+            let (union, sum) = flat_overlap(&sheet);
+            assert!((union - sum).abs() < 1e-6, "offset {offset}: flat overlap {}", sum - union);
+        }
     }
 
     /// Edge flanges on all four edges of a plain 100 x 80 hole, picked together (#11903): laid
