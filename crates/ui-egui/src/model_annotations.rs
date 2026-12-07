@@ -57,6 +57,8 @@ pub(crate) struct Placed {
 }
 
 thread_local! {
+    /// Each shown plane's plane as last worked out, by the same key as [`PLACED`].
+    static PLANES: RefCell<Option<(usize, usize, Arc<Vec<(u64, solidcraft_kernel::api::record::Plane)>>)>> = const { RefCell::new(None) };
     /// The annotations as last worked out, for the design and model state they were worked out
     /// from (by identity).
     static PLACED: RefCell<Option<(usize, usize, Arc<Vec<Placed>>)>> = const { RefCell::new(None) };
@@ -75,8 +77,10 @@ pub(crate) fn placed(app: &SolveApp) -> Arc<Vec<Placed>> {
     }
     let vals = doc.param_values().0;
     let mut out = Vec::new();
+    let mut frames = Vec::new();
     for plane in doc.annotations.planes.iter().filter(|p| !p.hidden) {
         let Ok(frame) = doc.annotation_plane_frame(&vals, &state, plane) else { continue };
+        frames.push((plane.id, frame));
         let plane_lost = !matches!(doc.annotation_plane_status(&app.session.model, plane), Status::Ok);
         let standard = doc.annotations.standard_in_use(plane.component, &doc.units);
         let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls| {
@@ -107,7 +111,16 @@ pub(crate) fn placed(app: &SolveApp) -> Arc<Vec<Placed>> {
     }
     let out = Arc::new(out);
     PLACED.with(|c| *c.borrow_mut() = Some((key.0, key.1, out.clone())));
+    PLANES.with(|c| *c.borrow_mut() = Some((key.0, key.1, Arc::new(frames))));
     out
+}
+
+/// Each shown annotation plane's plane, worked out with [`placed`].
+fn plane_frames(app: &SolveApp) -> Arc<Vec<(u64, solidcraft_kernel::api::record::Plane)>> {
+    let _ = placed(app);
+    let state = app.session.model.state();
+    let key = (Arc::as_ptr(&app.session.doc) as usize, Arc::as_ptr(&state) as usize);
+    PLANES.with(|c| c.borrow().as_ref().filter(|(d, s, _)| (*d, *s) == key).map(|(_, _, p)| p.clone())).unwrap_or_default()
 }
 
 /// Where a leader ends: the face's picked point or the point along the edge.
@@ -281,4 +294,20 @@ fn frame_label(f: &solidcraft_engine::doc::annotations::ModelFrame, standard: gd
     let cells = f.frame(standard).compartments().unwrap_or_default();
     let rest = cells.get(1..).unwrap_or_default().join(" | ").replace('Ⓜ', " (M)").replace('Ⓛ', " (L)").replace('Ⓟ', " (P)");
     format!("{} {rest}", crate::drawing_workspace::gdt::name(f.characteristic))
+}
+
+/// The dimensions of every shown annotation plane (RFC 0025: they are sketch dimensions), drawn as
+/// a finished sketch's shown dimensions are, on the plane where the model has it now. The
+/// component's Annotations folder eye and each plane's own eye hide them.
+pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, drawn: &mut Vec<crate::dim_view::ModelDim>) {
+    if crate::sketch_view::active_sketch(app).is_some() {
+        return;
+    }
+    for (id, plane) in plane_frames(app).iter() {
+        let Some(p) = app.session.doc.annotations.plane(*id) else { continue };
+        if app.session.folder_hidden(&folder_key(p.component)) || p.sketch.constraints.is_empty() {
+            continue;
+        }
+        crate::browser::sketch_dims(app, painter, proj, *id, &p.sketch, plane, &[], true, drawn);
+    }
 }

@@ -440,10 +440,20 @@ fn read_with<'a>(
     let before = *budget;
     let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners)?;
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
+    let shortest = shortest_edge(&first.brep);
+    // If an edge already lies off its faces by at least `stated + shortest`, reading finer than
+    // `stated` cannot shrink its geometric gap below `shortest`, so `fine_read_holds` would fail.
+    let widest = first.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    if widest > stated && widest - stated >= shortest {
+        let mut solid = first;
+        solid.notes.push(format!(
+            "the file states a tolerance of {stated} mm, but the part has edges as short as {shortest:.3e} mm; read at {fine:.3e} mm, edges off their faces keep gaps up to {widest:.3e} mm, at least its shortest edge, so it is read as stated"
+        ));
+        return Ok(solid);
+    }
     // Read again at the tolerance its own features set; the faces count against the budget once.
     let after = *budget;
     *budget = before;
-    let shortest = shortest_edge(&first.brep);
     match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
         Ok(solid) if !fine_read_holds(&solid.brep, shortest) => {

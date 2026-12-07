@@ -57,10 +57,7 @@ pub fn parse_tree(text: &str) -> Graph {
         let Ok(depth) = line[..digits].parse::<usize>() else { continue };
         let rest = &line[digits..];
         let Some(name) = rest.split_whitespace().next() else { continue };
-        let path = rest.find(" (/").or_else(|| rest.find(" (\\")).or_else(|| rest.find(" (C:")).and_then(|i| {
-            let tail = &rest[i + 2..];
-            tail.find(')').map(|j| tail[..j].replace('\\', "/"))
-        });
+        let path = package_path(rest);
         let name = name.to_owned();
         g.packages.entry(name.clone()).or_insert_with(|| Package { name: name.clone(), path });
         stack.truncate(depth);
@@ -72,6 +69,33 @@ pub fn parse_tree(text: &str) -> Graph {
         stack.push(name);
     }
     g
+}
+
+/// The directory of a path package in a `{p}` line (`name v1.0 (/w/crates/x)`, with `(*)` or
+/// `(proc-macro)` after it), `None` for a registry package. The path runs from its opening
+/// parenthesis to the matching closing one, so a folder named with parentheses stays whole; a
+/// Windows path (`D:\\w`) reads with forward slashes.
+fn package_path(rest: &str) -> Option<String> {
+    let bytes = rest.as_bytes();
+    let start = (0..bytes.len().saturating_sub(2)).find(|&i| {
+        bytes[i] == b' '
+            && bytes[i + 1] == b'('
+            && (bytes[i + 2] == b'/' || bytes[i + 2] == b'\\' || (bytes[i + 2].is_ascii_alphabetic() && bytes.get(i + 3) == Some(&b':')))
+    })? + 2;
+    let mut depth = 1usize;
+    for (j, ch) in rest[start..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rest[start..start + j].replace('\\', "/"));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether a package is on solidcore's side of the seam: a crate of the solidcore subtree (but
@@ -244,6 +268,14 @@ mod tests {
         // the neutral crates and anything inside the adapter are not edges a stub build sees
         assert_eq!(got, [("solidcraft-geom", "solidcore-tess"), ("solidcraft-kernel", "solidcraft-kernel-solidcore")]);
         assert_eq!(b[0].chain, ["solidcraft", "solidcraft-engine", "solidcraft-geom", "solidcore-tess"]);
+    }
+
+    #[test]
+    fn paths_with_parentheses_and_any_drive_letter_stay_whole() {
+        assert_eq!(package_path(" v1 (/w/solidcraft (copy)/crates/geom) (*)").as_deref(), Some("/w/solidcraft (copy)/crates/geom"));
+        assert_eq!(package_path(" v1 (D:\\w\\crates\\geom)").as_deref(), Some("D:/w/crates/geom"));
+        assert_eq!(package_path(" v1.0.228"), None);
+        assert_eq!(package_path(" v1 (/w/crates/derive) (proc-macro)").as_deref(), Some("/w/crates/derive"));
     }
 
     #[test]
