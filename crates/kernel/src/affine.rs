@@ -16,7 +16,7 @@ use solidcraft_kernel_api::{Affine, Probes};
 pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea};
 
 #[cfg(not(feature = "solidcore"))]
-use crate::stub::NO_KERNEL;
+use crate::stub::{NO_KERNEL, unanswered};
 use crate::{Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
@@ -125,7 +125,7 @@ pub fn is_rigid(matrix: &Matrix, axis_tol: f64, affine_tol: f64) -> bool {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.is_rigid(matrix, axis_tol, affine_tol),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => false,
+        Which::Stub => unanswered("affine::is_rigid", false),
     }
 }
 
@@ -227,7 +227,7 @@ pub fn zone_tolerance_for_size(size: f64) -> f64 {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Probes::zone_tolerance_for_size(&Solidcore, size),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => f64::NAN,
+        Which::Stub => unanswered("affine::zone_tolerance_for_size", f64::NAN),
     }
 }
 
@@ -351,7 +351,7 @@ pub fn cubic_contains(source: &Seg2, piece: &Seg2) -> bool {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.cubic_contains(source, piece),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => false,
+        Which::Stub => unanswered("affine::cubic_contains", false),
     }
 }
 
@@ -418,7 +418,7 @@ pub fn segment_point(seg: &Seg2, t: f64) -> Vec2 {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.segment_point(seg, t),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => Vec2::new(f64::NAN, f64::NAN),
+        Which::Stub => unanswered("affine::segment_point", Vec2::new(f64::NAN, f64::NAN)),
     }
 }
 
@@ -440,7 +440,7 @@ pub fn points_along_segment(a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.points_along_segment(a, b, points, tol),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => Vec::new(),
+        Which::Stub => unanswered("affine::points_along_segment", Vec::new()),
     }
 }
 
@@ -474,7 +474,7 @@ pub fn segment_crossings(a: &Seg2, b: &Seg2) -> Vec<Vec2> {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.segment_crossings(a, b),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => Vec::new(),
+        Which::Stub => unanswered("affine::segment_crossings", Vec::new()),
     }
 }
 
@@ -497,7 +497,7 @@ pub fn same_circle(a: (Vec2, f64), b: (Vec2, f64), tol: f64) -> bool {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.same_circle(a, b, tol),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => false,
+        Which::Stub => unanswered("affine::same_circle", false),
     }
 }
 
@@ -508,7 +508,7 @@ pub fn note_beside(at: (Vec2, f64), height: f64) -> Vec2 {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.note_beside(at, height),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => Vec2::new(f64::NAN, f64::NAN),
+        Which::Stub => unanswered("affine::note_beside", Vec2::new(f64::NAN, f64::NAN)),
     }
 }
 
