@@ -388,7 +388,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .params(concat!(
             "slicer: id or name from file.slicers, or a program the user added under Custom…; ",
-            "bodies?: [names] (default: the selected bodies); ",
+            "bodies?: [names] (default: the selected bodies; in a 3MF, two or more bodies of one placed component are one object with parts, so the slicer keeps them where they are to each other, laid as one on the print face of its one body that has one); ",
             "wait?: block|return|no (default block: a slicer that drops a file at a cold start is started alone and the call waits up to 10 s for it to be ready, then sends; return: start it and answer {starting}; no: send now); ",
             "single_instance?: bool (default true: PrusaSlicer, SuperSlicer and Cura load the file in the window that is open); ",
             "format?: 3mf|stl|3mf-tagged|step (default 3mf, in millimetres; a 3MF that can't be written goes as STL; step: the bodies as exact B-rep with their colours, which the slicer meshes itself, for slicers that read STEP); ",
@@ -2668,6 +2668,9 @@ fn opened_design(
     }
     // A saved model another build computed: a body the rebuild changed is kept as it was saved.
     let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
+    // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It opens
+    // all the same.
+    let kernel = solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
     // A lock left behind by an app that is gone is cleared before the question of who has the
@@ -2696,7 +2699,7 @@ fn opened_design(
         warnings: opened_warnings(
             checked.link_warning.as_ref(),
             s.doc.newer_file.as_ref().map(|file| file.warnings()),
-            s.doc.load_warnings.iter().cloned().chain(linked).chain(kept).collect(),
+            s.doc.load_warnings.iter().cloned().chain(linked).chain(kept).chain(kernel).collect(),
             stale_lock,
         ),
         link_warning: checked.link_warning,
@@ -2869,12 +2872,19 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
             }
         }
     }
+    let follow = |doc: &mut std::sync::Arc<solidcraft_doc::Document>| match renamed.iter().find(|(old, _)| *old == std::sync::Arc::as_ptr(doc)) {
+        Some((_, new)) => *doc = new.clone(),
+        None if doc.name == from => std::sync::Arc::make_mut(doc).name = to.to_string(),
+        None => {}
+    };
     for entry in s.undo.iter_mut().chain(s.redo.iter_mut()).filter_map(|snap| snap.sketch_entry.as_mut()).chain(s.sketch_entry.as_mut()) {
-        let follow = |doc: &mut std::sync::Arc<solidcraft_doc::Document>| match renamed.iter().find(|(old, _)| *old == std::sync::Arc::as_ptr(doc)) {
-            Some((_, new)) => *doc = new.clone(),
-            None if doc.name == from => std::sync::Arc::make_mut(doc).name = to.to_string(),
-            None => {}
-        };
+        follow(&mut entry.doc);
+        if let Some(top) = entry.undo_top.as_mut() {
+            follow(top);
+        }
+    }
+    // Annotate mode's entry finds its place the same way.
+    if let Some(entry) = s.annotating.as_mut() {
         follow(&mut entry.doc);
         if let Some(top) = entry.undo_top.as_mut() {
             follow(top);
@@ -3684,6 +3694,12 @@ impl Session {
         // save writes the design alone, so the design keeps it there.
         if !host_saving(self) && design.drawings.iter().any(|d| self.drawing_files.contains_key(&d.id)) {
             design.to_mut().drawings.retain(|d| !self.drawing_files.contains_key(&d.id));
+        }
+        // The kernel route it is saved on, when not all solidcore (`kernel_stamp`): what the
+        // design records, never what it was opened with.
+        let kernel = solidcraft_doc::kernel_stamp::stamp(&self.model);
+        if design.kernel != kernel {
+            design.to_mut().kernel = kernel;
         }
         design
     }
@@ -6161,6 +6177,59 @@ Shape { geometry Box { size 2 2 2 } }",
         }
         assert!(!std::path::Path::new(&path("parts.stl")).exists() && !std::path::Path::new(&path("bad.3mf")).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #27495: the bodies sent to a slicer together from one placed component are one 3MF object
+    /// with parts, so the slicer keeps a floating body where it is; each was an object of its own,
+    /// which a slicer drops onto the bed. A print face on one of them lays the whole object. A body
+    /// sent alone, the design's own bodies and an STL are written as before.
+    #[test]
+    fn bodies_sent_to_a_slicer_from_one_component_are_one_object_with_parts() {
+        // Each object's name, with the X and Z it spans.
+        let read = |bytes: &[u8]| -> Vec<(String, [f64; 2], [f64; 2])> {
+            let (objects, _) = solidcraft_io::read_3mf(bytes).unwrap();
+            let span = |v: Vec<f64>| [v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max)];
+            objects
+                .iter()
+                .map(|o| (o.name.clone(), span(o.positions.iter().map(|p| p.x).collect()), span(o.positions.iter().map(|p| p.z).collect())))
+                .collect()
+        };
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [-30, 0, 0], "body_name": "Loose"})).unwrap();
+        s.execute("component.create", &json!({"name": "Bracket"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+        // Bar floats 4 mm above Base and touches nothing.
+        s.execute("solid.box", &json!({"length": 20, "width": 4, "height": 2, "corner": [0, 0, 14], "operation": "new", "body_name": "Bar"}))
+            .unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let [(_, members)] = component_parts(&s).try_into().expect("one component with parts");
+        let [base, bar] = <[String; 2]>::try_from(members).expect("two bodies");
+        let all = ["Loose".to_string(), base.clone(), bar.clone()];
+        let cmd = "file.send_to_slicer";
+
+        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf).unwrap();
+        let objects = read(&sent.bytes);
+        assert_eq!(objects.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
+        // The object reaches from Base's foot to Bar's top: Bar is still where it floats.
+        assert!(near(objects[1].2, [0., 16.]), "{objects:?}");
+        assert!(sent.laid.bodies.is_empty() && sent.laid.warnings.is_empty(), "{:?}", sent.laid);
+
+        // One body of the component alone is an object of its own, as before.
+        let alone = read(&easyprint::export_bodies(&s, cmd, std::slice::from_ref(&bar), Format::ThreeMf).unwrap().bytes);
+        assert_eq!(alone.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), [bar.as_str()]);
+        // An STL has no parts and is still written.
+        let stl = easyprint::export_bodies(&s, cmd, &all, Format::StlBinary).unwrap();
+        assert_eq!((stl.ext, stl.fell_back), ("stl", false));
+
+        // A print face on Base (its +X side) lays the object, Bar with it: Base's 20 mm length
+        // stands up from Z = 0, and the object is as wide as it was high.
+        s.execute("body.print_face", &json!({"body": base, "point": [20, 10, 5]})).unwrap();
+        let sent = easyprint::export_bodies(&s, cmd, &all, Format::ThreeMf).unwrap();
+        assert_eq!(sent.laid.bodies, std::slice::from_ref(&base), "{:?}", sent.laid.warnings);
+        let objects = read(&sent.bytes);
+        assert!(near(objects[1].2, [0., 20.]), "{objects:?}");
+        assert!((objects[1].1[1] - objects[1].1[0] - 16.).abs() < 1e-6, "{objects:?}");
     }
 
     /// The JSON chunk of a GLB file, after checking its header and chunk lengths.

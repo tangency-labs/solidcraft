@@ -9,11 +9,12 @@ use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
 use super::{
-    offset_faces, offset_sheet, offset_solid, shell, thicken, thicken_closed, transform_face,
+    offset_faces, offset_sheet, offset_solid, shell, shell_with, thicken, thicken_closed,
+    transform_face,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
-use crate::{make_box, make_cylinder, make_sphere, Body, Error, Order};
+use crate::{make_box, make_cylinder, make_sphere, Body, Contract, Error, Order};
 use solidcore::math::det;
 
 fn all_fixes() {
@@ -5993,6 +5994,11 @@ fn an_inside_out_body_is_refused() {
     let o = order(&b);
     let before = b.to_smb(false).unwrap();
     assert_eq!(shell(&b, &o, &[], -15.0), Err(Error::Argument));
+    // the proved contract named: still refused (the plain contract takes orientation as given)
+    assert_eq!(
+        shell_with(&b, &o, &[], -15.0, Contract::Proved),
+        Err(Error::Argument)
+    );
     assert_eq!(offset_faces(&b, &o, &[0], -2.0), Err(Error::Argument));
     assert_eq!(b.to_smb(false).unwrap(), before);
 }
@@ -6645,7 +6651,9 @@ mod drafts {
     /// for the draft, a B-spline on the plane's own parameters, and keeps its UV trims: the
     /// boss's rim was fitted again on it, a circle's fit within its tolerance but not within
     /// half of it, and the trim's proved distance bisected to its limit (0.5 s, against 20 ms
-    /// without the boss). The boss now adds no fitted trim's bisection to the draft.
+    /// without the boss). The boss now adds no fitted trim's bisection to the draft: the draft
+    /// beside it bisects no trim beyond those of the plain block's draft, whose proved bounds
+    /// the kernel's certificates keep (check-once), so it bisects none at all.
     #[test]
     fn a_boss_on_the_top_adds_no_trim_bisection_to_a_walls_draft() {
         all_fixes();
@@ -6667,7 +6675,9 @@ mod drafts {
         };
         let (plain, alone) = drafted(false);
         let (b, beside) = drafted(true);
-        assert_eq!(beside, alone);
+        // (the plain draft's bisections are proofs kept in the certificate store: the boss's
+        // draft reads those and bisects only trims the boss adds, of which there are none)
+        assert_eq!(beside, 0, "the plain draft bisected {alone}");
         let wedge = 80.0 * 64.0 * TAN_FIVE / 2.0;
         let v = 80.0 * 50.0 * 8.0 - wedge;
         assert!(rel(volume(&plain), v) < 1e-9, "{} {v}", volume(&plain));
