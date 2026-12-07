@@ -12,11 +12,11 @@
 //! outward normal and the edge, so a tool can keep the point by name and turn a frame to the face.
 
 use serde::Serialize;
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve, Loop};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Loop};
 use solidcraft_kernel::{Body, EdgeCircle};
 
 use crate::cmd::Shape;
@@ -160,7 +160,21 @@ fn edge_points(s: &Session, sel: &Sel) -> Vec<(Vec3, SnapKind)> {
             v.extend(along(&pts, 0.5).map(|p| (p, SnapKind::Middle)));
         }
     }
+    // Where one piece of an edge runs on into the next is no vertex, and no end (#18508).
+    let joins = running_on_points(s, sel);
+    v.retain(|(p, kind)| *kind != SnapKind::End || !joins.iter().any(|q| q.dist(*p) <= SAME_PLACE * (1.0 + p.len())));
     v
+}
+
+/// Where a picked edge's body runs one piece of an edge on into the next
+/// ([`solidcraft_kernel::running_on_vertices`]), as its display edges' ends there.
+fn running_on_points(s: &Session, sel: &Sel) -> Vec<Vec3> {
+    let Sel::Edge { body, .. } = sel else { return Vec::new() };
+    let Ok(st) = s.world_state() else { return Vec::new() };
+    let Some(b) = st.body(body) else { return Vec::new() };
+    let (m, ends) = (b.mesh(), b.running_on());
+    let both = |(i, e): (usize, &Vec<Vec3>)| [(ends.at(i, 0), e.first().copied()), (ends.at(i, 1), e.last().copied())];
+    m.edges.iter().enumerate().flat_map(both).filter_map(|(on, p)| p.filter(|_| on)).collect()
 }
 
 /// The polyline of a picked edge joined with the neighbouring edges that continue it on the

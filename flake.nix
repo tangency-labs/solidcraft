@@ -133,19 +133,30 @@
           # neither.
           doCheck = false;
 
-          nativeBuildInputs = [ pkgs.makeWrapper ];
-          buildInputs = runtimeLibs pkgs;
+          # zstd is used by the native-format import crates; pkg-config lets them link
+          # the system zstd instead of building it.
+          nativeBuildInputs = [
+            pkgs.makeWrapper
+            pkgs.pkg-config
+          ];
+          buildInputs = (runtimeLibs pkgs) ++ [ pkgs.zstd ];
 
           postInstall = ''
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               install -Dm644 assets/platforms/linux/io.tangencylabs.solidcraft.desktop \
                 $out/share/applications/io.tangencylabs.solidcraft.desktop
+              install -Dm644 assets/platforms/linux/io.tangencylabs.solidcraft.workshop-links.desktop \
+                $out/share/applications/io.tangencylabs.solidcraft.workshop-links.desktop
               install -Dm644 assets/platforms/linux/io.tangencylabs.solidcraft.mime.xml \
                 $out/share/mime/packages/io.tangencylabs.solidcraft.xml
               for size in 16 24 32 48 64 128 256 512; do
                 icon=$out/share/icons/hicolor/''${size}x''${size}/apps/io.tangencylabs.solidcraft.png
                 mkdir -p "$(dirname "$icon")"
                 cp assets/icons/app/linux/exports/hicolor/''${size}x''${size}/apps/io.tangencylabs.solidcraft.png "$icon" >/dev/null
+                # The file types' document icons, named in the shared-mime-info file.
+                mkdir -p $out/share/icons/hicolor/''${size}x''${size}/mimetypes
+                cp assets/icons/documents/linux/exports/hicolor/''${size}x''${size}/mimetypes/*.png \
+                  $out/share/icons/hicolor/''${size}x''${size}/mimetypes/
               done
             ''}
           '';

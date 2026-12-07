@@ -1,7 +1,6 @@
 use solidcraft_doc::drawing::note::Anchor;
-use solidcraft_geom::cell::{Content, Part};
+use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::paper::text::TextRun;
-use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{TextMetrics, TextStyle, font_data};
 
 use super::*;
@@ -9,7 +8,16 @@ use super::*;
 const LINE_MM: f64 = 0.25;
 
 fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
-    Note { id: 9, anchor: Anchor::Sheet(1), at, content: Content(vec![Part::Text("ROUND".into())]), cap_mm, branches: Vec::new() }
+    Note {
+        id: 9,
+        anchor: Anchor::Sheet(1),
+        at,
+        content: Content(vec![Part::Text("ROUND".into())]),
+        cap_mm,
+        align: None,
+        branches: Vec::new(),
+        hardware: None,
+    }
 }
 
 /// `note` reading `text`, in the built-in font, in English.
@@ -51,6 +59,93 @@ fn a_notes_text_is_centred_on_its_place() {
         assert_eq!(texts.len(), 1);
         assert!(close(texts[0].origin.x + width("ROUND", cap) / 2.0, at[0]), "{:?}", texts[0].origin);
         assert!(leader_of(&on.group).is_none());
+    }
+}
+
+/// `note` aligned as `align`.
+fn aligned(at: [f64; 2], align: HAlign) -> Note {
+    Note { align: Some(align), ..note(at, None) }
+}
+
+/// A note starts at its place, is centred on it, or ends at it, by its alignment, level with it either
+/// way: the one line's first glyph is at the place for left, its last for right.
+#[test]
+fn a_note_starts_at_is_centred_on_or_ends_at_its_place() {
+    let text = "2 x 8.5mm Holes - Smooth Bore";
+    let w = width(text, TEXT_MM);
+    for (align, start) in [(HAlign::Left, 15.0), (HAlign::Centre, 15.0 - w / 2.0), (HAlign::Right, 15.0 - w)] {
+        let on = drawn(&aligned([15.0, 60.0], align), text, None);
+        let texts = runs(&on.group);
+        assert_eq!(texts.len(), 1, "{align:?}");
+        assert!(close(texts[0].origin.x, start), "{align:?}: {:?} wants {start}", texts[0].origin);
+    }
+}
+
+/// A note saved before alignments (no `align` in its file) has none and draws exactly as it did: its text centred on its place, however long, and what it saves again has no `align`.
+#[test]
+fn a_note_saved_before_alignments_is_still_centred() {
+    let old = solidcraft_derive::json!({"id": "0000000000009", "anchor": {"sheet": "0000000000001"}, "at": [15.0, 60.0], "content": [{"text": "2 x 8.5mm Holes - Smooth Bore"}]});
+    let note: Note = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(note.align, None);
+    assert_eq!(serde_json::to_value(&note).unwrap(), old);
+    let text = "2 x 8.5mm Holes - Smooth Bore";
+    let on = drawn(&note, text, None);
+    let texts = runs(&on.group);
+    assert!(close(texts[0].origin.x + width(text, TEXT_MM) / 2.0, 15.0), "{:?}", texts[0].origin);
+}
+
+/// A multi-line note saved before alignments draws as it did on main: the block of lines centred on its
+/// place, every line starting at the block's left edge. Derived from the old layout, not from this one:
+/// the block is as wide as its longest line, and main set each line from the block's left edge.
+#[test]
+fn a_multi_line_note_saved_before_alignments_draws_as_it_did() {
+    let (long, short) = ("TAPPED M8 THROUGH ALL", "M8");
+    let old = solidcraft_derive::json!({"id": "0000000000009", "anchor": {"sheet": "0000000000001"}, "at": [100.0, 60.0], "content": [{"text": format!("{long}\n{short}")}]});
+    let note: Note = serde_json::from_value(old).unwrap();
+    let on = drawn(&note, &format!("{long}\n{short}"), None);
+    let lines = runs(&on.group);
+    assert_eq!(lines.len(), 2);
+    let left_edge = 100.0 - width(long, TEXT_MM) / 2.0;
+    for line in lines {
+        assert!(close(line.origin.x, left_edge), "{:?} wants x {left_edge}", line.origin);
+    }
+}
+
+/// Each line of a note with several starts at the place for left, is centred on it for centre and ends at it
+/// for right.
+#[test]
+fn each_line_of_a_note_stands_as_the_note_does() {
+    let (long, short) = ("TAPPED M8 THROUGH", "M8");
+    let text = format!("{long}\n{short}");
+    let (wl, ws) = (width(long, TEXT_MM), width(short, TEXT_MM));
+    assert!(ws < wl);
+    let line = |align: HAlign| {
+        let on = drawn(&aligned([100.0, 60.0], align), &text, None);
+        let mut lines: Vec<(f64, f64)> = runs(&on.group).iter().map(|run| (run.origin.y, run.origin.x)).collect();
+        lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+        assert_eq!(lines.len(), 2, "{align:?}");
+        (lines[0].1, lines[1].1)
+    };
+    let (l_long, l_short) = line(HAlign::Left);
+    assert!(close(l_long, 100.0) && close(l_short, 100.0), "{l_long} {l_short}");
+    let (c_long, c_short) = line(HAlign::Centre);
+    assert!(close(c_long, 100.0 - wl / 2.0) && close(c_short, 100.0 - ws / 2.0), "{c_long} {c_short}");
+    let (r_long, r_short) = line(HAlign::Right);
+    assert!(close(r_long + wl, 100.0) && close(r_short + ws, 100.0), "{r_long} {r_short}");
+}
+
+/// A leader meets the text where it is, not where its place is: from the left of a note that starts at its
+/// place it ends beside its first letter.
+#[test]
+fn a_leader_follows_an_aligned_notes_text() {
+    let w = width("ROUND", TEXT_MM);
+    let tip = Vec2::new(-40.0, 0.0);
+    for (align, left_edge) in [(HAlign::Left, 0.0), (HAlign::Right, -w)] {
+        let on = drawn(&aligned([0.0, 0.0], align), "ROUND", Some(tip));
+        let (line, _) = leader_of(&on.group).unwrap();
+        let end = line.last().unwrap();
+        assert!(end.x < left_edge && end.x > tip.x, "{align:?}: {line:?}");
+        assert!(left_edge - end.x < w, "{align:?}: {line:?}");
     }
 }
 
@@ -139,14 +234,44 @@ fn a_leader_too_short_for_its_arrowhead_is_left_out() {
     }
 }
 
+/// A note's layout is its group's. Each leader's points are those it draws, the landing's end
+/// included, from the arrowhead's tip where its line starts at the arrowhead's base; each arrow is at
+/// its leader's tip, pointing there from the next point. Its text's box is as wide as the text
+/// measures and as tall as its lines, a descender included, round its place, and starts where its
+/// text starts. A text that isn't set has no box.
+#[test]
+fn a_notes_layout_is_its_groups() {
+    let tips = [Vec2::new(-40.0, -30.0), Vec2::new(-50.0, 10.0), Vec2::new(60.0, 25.0)];
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, &PaperFonts::new("", "en", true));
+    let (lines, _) = leaders_of(&on.group);
+    assert!(on.layout.lines.len() == 3 && on.layout.lines.iter().all(|(role, _)| *role == LineRole::Leader), "{:?}", on.layout);
+    for (((_, leader), line), tip) in on.layout.lines.iter().zip(&lines).zip(tips) {
+        assert!(leader[0] == tip && leader[1..] == line[1..], "{leader:?} {line:?}");
+    }
+    let arrows: Vec<(Vec2, Vec2)> = on.layout.lines.iter().map(|(_, leader)| (leader[0], (leader[0] - leader[1]).normalized().unwrap())).collect();
+    assert_eq!(on.layout.arrows, arrows);
+
+    let fonts = PaperFonts::new("", "en", true);
+    let two = note_group(&note([20.0, 10.0], None), "ROUND\nedge", &[], LINE_MM, &fonts);
+    let text = Text::set(Some("ROUND\nedge"), TEXT_MM, &fonts, &TextStyle::default());
+    assert!(text.half.y > TEXT_MM, "two lines and a descender: {:?}", text.half);
+    let [[a, b, c, d]] = two.layout.text_boxes[..] else { panic!("one box: {:?}", two.layout) };
+    assert!(close(b.x - a.x, 2.0 * text.half.x) && close(d.y - a.y, 2.0 * text.half.y) && c == Vec2::new(b.x, d.y), "{a:?} {b:?} {c:?} {d:?}");
+    assert!(close((a.x + b.x) / 2.0, 20.0) && close((a.y + d.y) / 2.0, 10.0), "{a:?} {d:?}");
+    assert!(close(runs(&two.group)[0].origin.x, a.x));
+    assert!(drawn(&note([0.0, 0.0], None), "", None).layout.text_boxes.is_empty());
+}
+
 /// Hostile places and tips never panic: each is a group, with or without its leader.
 #[test]
 fn hostile_places_never_panic() {
     let odd = [f64::NAN, f64::INFINITY, -f64::INFINITY, 1e300, -1e300, 0.0, f64::MIN_POSITIVE];
     for x in odd {
         for y in odd {
-            let on = drawn(&note([x, y], Some(x.abs())), "ROUND", Some(Vec2::new(x, y)));
-            assert_eq!(on.group.kind, ObjectKind::Note);
+            for align in [HAlign::Left, HAlign::Centre, HAlign::Right] {
+                let on = drawn(&Note { align: Some(align), ..note([x, y], Some(x.abs())) }, "ROUND\nTWO", Some(Vec2::new(x, y)));
+                assert_eq!(on.group.kind, ObjectKind::Note);
+            }
         }
     }
     let empty = drawn(&note([0.0, 0.0], None), "", Some(Vec2::new(-50.0, 0.0)));
@@ -155,4 +280,50 @@ fn hostile_places_never_panic() {
     assert_eq!(drawn(&note([0.0, 0.0], None), "ROUND", None).group.kind, ObjectKind::Note);
     let all = note_group(&note([0.0, 0.0], None), "ROUND", &many, LINE_MM, &PaperFonts::new("", "en", true));
     assert_eq!(all.group.kind, ObjectKind::Note);
+}
+
+/// A hole table as one note: `lines` lines, each "H<i> X<x> Y<y> DIA 1 THRU".
+fn hole_table(lines: usize) -> String {
+    (0..lines).map(|i| format!("H{} X{} Y{} DIA 1 THRU", i + 1, 2 + 2 * (i % 20), 2 + 2 * (i / 20))).collect::<Vec<_>>().join("\n")
+}
+
+/// A long note is drawn, every line of it (B22): fifty lines, 1,078 characters, past a sketch text's
+/// 1,000, are fifty runs reading the fifty lines, with its leader, and nothing said against it.
+#[test]
+fn a_long_note_is_drawn_every_line() {
+    let text = hole_table(50);
+    assert!(text.chars().count() > solidcraft_sketch::MAX_TEXT_CHARS);
+    let on = drawn(&note([20.0, 260.0], Some(1.0)), &text, Some(Vec2::new(-40.0, 0.0)));
+    assert_eq!(on.why, None);
+    let read: Vec<&str> = runs(&on.group).iter().map(|run| run.text.as_str()).collect();
+    assert_eq!(read, text.split('\n').collect::<Vec<_>>());
+    assert!(leader_of(&on.group).is_some());
+}
+
+/// A note whose text can't be set draws nothing, not even its leader, and says why: the scene leaves
+/// it out rather than drawing a blank note (B22). Past what text on paper holds is one such text.
+#[test]
+fn a_note_whose_text_cant_be_set_draws_nothing_and_says_why() {
+    let text = "A".repeat(solidcraft_sketch::MAX_PAPER_TEXT_CHARS + 1);
+    let on = drawn(&note([20.0, 260.0], None), &text, Some(Vec2::new(-40.0, 0.0)));
+    assert!(on.group.items.is_empty(), "{:?}", on.group.items.len());
+    assert!(on.why.as_deref().is_some_and(|why| why.contains("a text on paper is at most 4096 characters")), "{:?}", on.why);
+}
+
+/// View label capital height follows the drawing standard: 5.0 mm for ISO (ISO 3098-2) and
+/// 6.0 mm for ASME (ASME Y14.2-2014 Table 1).
+#[test]
+fn view_label_cap_height_follows_drafting_standard() {
+    use solidcraft_geom::gdt::Standard;
+    let fonts = PaperFonts::new("", "en", true);
+    for (standard, want) in [(Standard::Iso1101_2017Iso5459_2024, 5.0), (Standard::AsmeY14_5_2018, 6.0)] {
+        let cap = label_cap_mm(standard);
+        assert!(close(cap, want), "{standard:?}: {cap}");
+        let (on, _) = label_group(4, "VIEW A", cap, &fonts);
+        let texts = runs(&on.group);
+        assert_eq!(texts.len(), 1);
+        let font = on.fonts.iter().find(|f| f.id == texts[0].font).unwrap();
+        let measured = f64::from(font.metrics.cap_height) * texts[0].scale;
+        assert!(close(measured, want), "{standard:?}: measured {measured}, want {want}");
+    }
 }

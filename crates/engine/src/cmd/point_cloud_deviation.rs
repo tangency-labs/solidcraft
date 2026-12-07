@@ -7,8 +7,8 @@
 //! how finely the body is drawn. A sign comes from the kernel's exact point classification
 //! ([`solidcraft_kernel::Body::classify_points`]), and only for a body that encloses a volume.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_kernel::{Members, PointClass};
 
 use super::CommandSpec;
@@ -329,7 +329,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         worst: listed,
         failures,
         distances: per_point.then_some(distances),
-        body_tolerance_mm: body.record().tolerance,
+        body_tolerance_mm: body.tolerance(),
         point_precision_mm,
         warnings,
         param_warnings: Vec::new(),

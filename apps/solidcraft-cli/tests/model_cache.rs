@@ -51,7 +51,7 @@ fn state(name: &str, st: &Arc<ModelState>) -> Value {
     json!({
         "bodies": st.bodies.iter().map(|b| body(name, b)).collect::<Vec<_>>(),
         "sketches": st.sketches.iter().map(|s| json!([s.feature, s.name, s.plane, s.sketch, s.report, s.profiles.len()])).collect::<Vec<_>>(),
-        "counter": st.body_counter, "sheets": st.sheets, "threads": st.threads, "construct": format!("{:?}", st.construct),
+        "counter": st.body_counter, "sheets": st.surface_sheets, "threads": st.threads, "construct": format!("{:?}", st.construct),
     })
 }
 
@@ -79,17 +79,50 @@ fn edit(s: &mut Session) {
     }
 }
 
+/// When another kernel holds the bodies (`SOLIDCRAFT_KERNEL=loopback`, say), where saving,
+/// opening and then editing `name` still read a held body's record: the lines read since
+/// `before`, most first.
+/// Printed (run with `--nocapture --test-threads 1`, the counts are the process's), never failed.
+#[allow(clippy::print_stderr)] // the report is for the person running the test
+fn report_reads(name: &str, phase: &str, before: &solidcraft_kernel::RecordReads) -> solidcraft_kernel::RecordReads {
+    let now = solidcraft_kernel::record_reads();
+    if now.reads > before.reads {
+        let earlier =
+            |file: &str, line: u32| before.sites.iter().find(|s| s.file == file && s.line == line).map_or((0, 0), |s| (s.reads, s.conversions));
+        let mut sites: Vec<(u64, u64, String)> = now
+            .sites
+            .iter()
+            .map(|s| {
+                let (reads, made) = earlier(s.file, s.line);
+                (s.conversions - made, s.reads - reads, format!("{}:{}", s.file, s.line))
+            })
+            .filter(|s| s.1 > 0)
+            .collect();
+        sites.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        eprintln!("{name}: {phase} read held records {} times", now.reads - before.reads);
+        for (made, reads, at) in sites.iter().take(20) {
+            eprintln!("  {made:>6} made {reads:>8} reads  {at}");
+        }
+    }
+    now
+}
+
 fn check(name: &str, mut built: Session) {
     let path = temp(name);
+    let reads = solidcraft_kernel::record_reads();
     built.execute("file.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+    let reads = report_reads(name, "saving", &reads);
     let bytes = std::fs::read(&path).unwrap();
     assert!(solidcraft_engine::io::read_design_geometry(&bytes).is_some(), "{name}: the save keeps the model");
     let mut cached = open(&path);
+    report_reads(name, "opening", &reads);
     assert_eq!(cached.model.last_recomputed, 0, "{name}: opened without evaluating");
     let mut rebuilt = Session::new(solidcraft_engine::io::read_design(&bytes).unwrap());
     assert!(rebuilt.model.last_recomputed > 0);
     assert_eq!(model(name, &cached), model(name, &rebuilt), "{name}: opened from the file's model");
+    let reads = solidcraft_kernel::record_reads();
     edit(&mut cached);
+    report_reads(name, "editing after opening", &reads);
     edit(&mut rebuilt);
     assert_eq!(model(name, &cached), model(name, &rebuilt), "{name}: after the same edit");
     cached.execute("edit.undo", &json!({})).unwrap();
@@ -214,6 +247,14 @@ fn imported_assemblies_open_from_their_model_as_evaluated() {
     s.execute("file.insert_step", &json!({"path": step.to_string_lossy()})).unwrap();
     s.execute("file.insert_step", &json!({"path": step.to_string_lossy(), "matrix": [1, 0, 0, 200, 0, 1, 0, 0, 0, 0, 1, 0]})).unwrap();
     let _ = std::fs::remove_file(&step);
+    // A save while an import's parts are still checked keeps no model, without waiting (#20133):
+    // the model is kept, with what the checks found, by a save once they have ended.
+    for r in &s.model.results {
+        if let Some(report) = &r.import_report {
+            let _ = report.checks.wait();
+        }
+    }
+    assert!(!s.model.checking_imports());
     check("imported hinge", s);
 }
 

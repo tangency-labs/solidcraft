@@ -123,6 +123,9 @@
       "inspect.continuity": {
         "illustration": "inspect-continuity"
       },
+      "inspect.control_net": {
+        "text_only": "Explains which spline face or curve displays its control points and knots."
+      },
       "inspect.curvature_comb": {
         "illustration": "inspect-curvature_comb"
       },
@@ -147,11 +150,23 @@
       "inspect.minimum_radius": {
         "illustration": "inspect-minimum_radius"
       },
+      "inspect.overhang": {
+        "text_only": "Explains the print direction and angle that determine the highlighted faces."
+      },
       "inspect.section": {
         "illustration": "inspect-section"
       },
+      "inspect.socket_reach": {
+        "text_only": "The selected fastener and socket dimensions define the clearance check."
+      },
+      "inspect.thickness": {
+        "text_only": "Explains the threshold and colours used to identify thin regions."
+      },
       "inspect.zebra": {
         "illustration": "inspect-zebra"
+      },
+      "note.add": {
+        "text_only": "Adds a written annotation, whose content depends on the note."
       },
       "timeline.dependents": {
         "text_only": "A dependency report rather than a geometric operation."
@@ -161,6 +176,9 @@
       }
     },
     "MODEL": {
+      "component.activate.parent": {
+        "text_only": "Leaves the active component and returns to the parent editing context."
+      },
       "component.finish_edit": {
         "text_only": "Explains leaving the active linked-component editing context."
       },
@@ -209,6 +227,9 @@
       "construct.plane.perpendicular": {
         "illustration": "plane-perpendicular"
       },
+      "construct.plane.square_to_line": {
+        "text_only": "The written hint identifies the line and reference point that locate the plane."
+      },
       "construct.plane.tangent": {
         "illustration": "plane-tangent"
       },
@@ -223,6 +244,9 @@
       },
       "construct.point.along_path": {
         "illustration": "point-along_path"
+      },
+      "construct.point.average": {
+        "text_only": "Explains how the selected points determine the position of the new point."
       },
       "construct.point.center": {
         "illustration": "point-center"
@@ -257,14 +281,29 @@
       "plastic.snap_fit": {
         "illustration": "plastic-snap_fit"
       },
+      "scan.align": {
+        "text_only": "Explains the scan references that define the alignment frame."
+      },
+      "shaft_spline.insert": {
+        "text_only": "The configuration inputs determine the shaft spline dimensions."
+      },
       "sheet.convert": {
         "illustration": "convert-sheet-metal"
       },
       "sketch.arc3d": {
         "illustration": "arc-3d"
       },
+      "sketch.blend_curve3d": {
+        "text_only": "Explains which endpoints and continuity conditions define a spatial blend."
+      },
+      "sketch.brush_3d": {
+        "text_only": "Explains how the brush follows the visible surface as a 3D stroke."
+      },
       "sketch.create": {
         "illustration": "new-sketch"
+      },
+      "sketch.create3d": {
+        "text_only": "Starts a spatial sketch editing context before any curves are drawn."
       },
       "sketch.edit": {
         "text_only": "Opens an existing sketch; text explains selecting and entering that context."
@@ -278,6 +317,9 @@
       "sketch.spline3d": {
         "illustration": "spline-3d"
       },
+      "sketch.spline3d.control_point": {
+        "text_only": "Explains how the control points shape a spline in three dimensions."
+      },
       "solid.align": {
         "illustration": "align"
       },
@@ -289,6 +331,9 @@
       },
       "solid.box": {
         "illustration": "box"
+      },
+      "solid.cell_grid": {
+        "text_only": "Explains the cell shape, spacing and clipping choices that determine the grid."
       },
       "solid.chamfer": {
         "illustration": "chamfer"
@@ -305,6 +350,12 @@
       "solid.cylinder": {
         "illustration": "cylinder"
       },
+      "solid.dogbone": {
+        "text_only": "Explains the inside corner, cutter radius and side used for the relief."
+      },
+      "solid.dome": {
+        "text_only": "Explains the selected face and height used to shape the dome."
+      },
       "solid.draft": {
         "illustration": "draft"
       },
@@ -316,6 +367,9 @@
       },
       "solid.fillet": {
         "illustration": "fillet"
+      },
+      "solid.finger_joint": {
+        "text_only": "Explains which bodies meet and how the finger dimensions set the joint."
       },
       "solid.hole": {
         "illustration": "hole"
@@ -377,11 +431,20 @@
       "solid.sweep": {
         "illustration": "sweep"
       },
+      "solid.tab_slot": {
+        "text_only": "Explains which plates provide the tabs and which receive the matching slots."
+      },
       "solid.thread": {
         "illustration": "thread"
       },
       "solid.torus": {
         "illustration": "torus"
+      },
+      "solid.transform_face": {
+        "text_only": "Explains the selected faces and which translation or rotation is applied."
+      },
+      "solid.vertex_chamfer": {
+        "text_only": "Explains picking the vertex and setting the distances along its incident edges."
       },
       "solid.web": {
         "illustration": "web"
@@ -403,6 +466,9 @@
       "sheet.convert": {
         "illustration": "convert-sheet-metal"
       },
+      "sheet.corner_join": {
+        "text_only": "Explains the two flange edges and the corner join settings."
+      },
       "sheet.export_bend_table": {
         "text_only": "Explains exporting the bend data."
       },
@@ -418,8 +484,14 @@
       "sheet.fold": {
         "illustration": "sheet-fold"
       },
+      "sheet.hardware": {
+        "text_only": "Explains the hardware selection and placement choices."
+      },
       "sheet.hem": {
         "illustration": "sheet-hem"
+      },
+      "sheet.jog": {
+        "text_only": "Explains the line and offset that determine the jog."
       },
       "sheet.manage_rules": {
         "text_only": "A rules editor; thickness and bend settings belong in its written guidance."
@@ -430,8 +502,14 @@
       "sheet.perforate": {
         "illustration": "sheet-perforate"
       },
+      "sheet.recognize": {
+        "text_only": "Explains selecting the solid and identifying its sheet-metal thickness and bends."
+      },
       "sheet.refold": {
         "illustration": "sheet-refold"
+      },
+      "sheet.tab": {
+        "text_only": "Explains the sheet edge and the tab dimensions."
       },
       "sheet.unfold": {
         "illustration": "sheet-unfold"
@@ -473,6 +551,9 @@
       },
       "sketch.break": {
         "illustration": "sketch-break"
+      },
+      "sketch.brush_3d": {
+        "text_only": "Explains how the brush follows the visible surface as a 3D stroke."
       },
       "sketch.cancel": {
         "text_only": "Discarding edits needs explicit text about what is restored."
@@ -528,6 +609,9 @@
       "sketch.constraint.fix": {
         "text_only": "Locks selected geometry without changing its visible shape."
       },
+      "sketch.constraint.horizontal": {
+        "text_only": "The written hint explains which line or points align with the horizontal sketch axis."
+      },
       "sketch.constraint.horizontal_vertical": {
         "illustration": "sketch-constraint-horizontal_vertical"
       },
@@ -548,6 +632,9 @@
       },
       "sketch.constraint.tangent": {
         "illustration": "sketch-constraint-tangent"
+      },
+      "sketch.constraint.vertical": {
+        "text_only": "The written hint explains which line or points align with the vertical sketch axis."
       },
       "sketch.construction": {
         "illustration": "sketch-construction"
@@ -585,6 +672,9 @@
       "sketch.copy": {
         "text_only": "Clipboard selection behavior needs text rather than a geometry change."
       },
+      "sketch.crosshairs": {
+        "text_only": "Explains how to place the coordinate guide and how it relates to the sketch axes."
+      },
       "sketch.cut": {
         "text_only": "Clipboard selection behavior and removal need text."
       },
@@ -611,6 +701,9 @@
       },
       "sketch.fit_curves_to_section": {
         "illustration": "sketch-fit_curves_to_section"
+      },
+      "sketch.group.make": {
+        "text_only": "Groups the selected curves so they can be handled together."
       },
       "sketch.include_3d": {
         "illustration": "sketch-include_3d"
@@ -644,6 +737,9 @@
       },
       "sketch.line.midpoint": {
         "illustration": "sketch-line-midpoint"
+      },
+      "sketch.merge_lines": {
+        "text_only": "Explains when two connected lines can merge into one segment."
       },
       "sketch.mirror": {
         "illustration": "sketch-mirror"
@@ -687,6 +783,9 @@
       "sketch.rectangle.center": {
         "illustration": "sketch-rectangle-center"
       },
+      "sketch.rectangle.edge_center": {
+        "text_only": "The written hint distinguishes the edge midpoint from the centre of the rectangle."
+      },
       "sketch.rectangle.rounded": {
         "illustration": "sketch-rectangle-rounded"
       },
@@ -714,6 +813,9 @@
       "sketch.slot.overall": {
         "illustration": "sketch-slot-overall"
       },
+      "sketch.spline.control_knots": {
+        "text_only": "Explains how the control points and specified knots define the spline."
+      },
       "sketch.spline.control_point": {
         "illustration": "sketch-spline-control_point"
       },
@@ -722,6 +824,9 @@
       },
       "sketch.spline.fit_point": {
         "illustration": "sketch-spline-fit_point"
+      },
+      "sketch.spline.fit_tolerance": {
+        "text_only": "Explains the fit tolerance and the points the curve must approximate."
       },
       "sketch.spun_profile": {
         "illustration": "sketch-spun_profile"
@@ -737,17 +842,53 @@
       }
     },
     "SURFACE": {
+      "file.insert_mesh": {
+        "text_only": "The selected mesh file determines the imported geometry."
+      },
+      "file.save_mesh": {
+        "text_only": "Explains the export format and which geometry is written."
+      },
+      "form.blend.export": {
+        "text_only": "Explains the form file written for use in Blender."
+      },
+      "form.blend.import": {
+        "text_only": "The selected file determines the imported form."
+      },
+      "form.pipe": {
+        "text_only": "Explains the source path and section choices that define a form pipe."
+      },
+      "form.prototype.create": {
+        "text_only": "The choice of starting form is the important part of the workflow."
+      },
+      "form.refined_weld": {
+        "text_only": "Explains the source forms to join and the refinement controls."
+      },
+      "form.surface": {
+        "text_only": "Explains which boundary and controls define the form surface."
+      },
       "mesh.convert": {
         "text_only": "Conversion and body-type choices are better explained in the written hint."
       },
+      "mesh.reduce": {
+        "text_only": "Explains the reduction target and the expected tradeoff in detail."
+      },
+      "mesh.section_stack": {
+        "text_only": "The slicing direction and spacing define the resulting sections."
+      },
       "sketch.create": {
         "illustration": "new-sketch"
+      },
+      "solid.split_body": {
+        "illustration": "split-body"
       },
       "surface.blend": {
         "illustration": "surface-blend"
       },
       "surface.boundary": {
         "illustration": "surface-boundary"
+      },
+      "surface.chamfer": {
+        "text_only": "Explains the adjoining surfaces and distances that determine the chamfer."
       },
       "surface.extend": {
         "illustration": "surface-extend"
@@ -766,6 +907,12 @@
       },
       "surface.match": {
         "text_only": "Continuity at the seam needs a detailed diagnostic view; retain the written selection guidance."
+      },
+      "surface.midsurface": {
+        "text_only": "Explains the source faces and thickness information used to find the middle surface."
+      },
+      "surface.morph": {
+        "text_only": "Explains the source and target references used to reshape the surface."
       },
       "surface.offset": {
         "illustration": "surface-offset"

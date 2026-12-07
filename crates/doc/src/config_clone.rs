@@ -62,9 +62,11 @@ impl ConfigTable {
             let mapped = match column {
                 Column::Param(name) => maps.parameters.get(name).cloned().map(Column::Param),
                 Column::Suppress(id) => maps.features.get(id).copied().map(Column::Suppress),
+                Column::SuppressJoint(_) => None,
                 Column::Material(name) => maps.bodies.get(name).cloned().map(Column::Material),
                 Column::Appearance(name) => maps.bodies.get(name).cloned().map(Column::Appearance),
                 Column::ComponentAppearance(id) => maps.components.get(id).copied().map(Column::ComponentAppearance),
+                Column::SuppressFolder(_) => None,
                 Column::FaceAppearance(target) => {
                     maps.bodies.get(&target.body).zip(maps.features.get(&target.origin_feature)).map(|(body, origin)| {
                         let mut target = target.clone();
@@ -142,7 +144,7 @@ mod tests {
                     body: "Old".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),
-                    point: solidcore_record::Vec3::new(1., 1., 2.),
+                    point: cad_values::Vec3::new(1., 1., 2.),
                     certificate: None,
                 }),
             ],
@@ -157,6 +159,7 @@ mod tests {
                 name: "Rule1".into(),
                 enabled: true,
                 length_unit: Some("mm".into()),
+                enforce_on_edit: false,
                 condition: RuleCondition::Suppression { feature: 3, value: false },
                 effect: RuleEffect::DriveParameter { parameter: "d1".into(), expression: "d2 * 2 + d1".into() },
             }],
@@ -201,7 +204,7 @@ mod tests {
                     body: "Foreign".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),
-                    point: solidcore_record::Vec3::ZERO,
+                    point: cad_values::Vec3::ZERO,
                     certificate: None,
                 }),
             ],

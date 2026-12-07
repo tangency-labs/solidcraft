@@ -13,7 +13,7 @@
 //! with [`GpuMesh::indices`]; nothing comes back to the CPU.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 #[cfg(not(target_arch = "wasm32"))]
 use solidcore_tess::Mesh;
 use solidcore_tess::TessPlan;
@@ -21,6 +21,7 @@ use solidcore_tess::{EvalCurve, EvalSurface};
 
 pub mod capture;
 pub mod concurrent;
+mod device_lost;
 mod environment;
 pub mod pbr;
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,6 +29,8 @@ pub mod select;
 #[cfg(test)]
 mod test_env;
 pub mod view;
+
+pub use device_lost::{DeviceLost, capture_errors};
 
 /// The tessellation compute shader (WGSL).
 pub const SHADER: &str = include_str!("../shaders/tess.wgsl");
@@ -48,6 +51,28 @@ pub fn depth_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 /// viewport draws on is opened with it when its adapter offers it: the window's (desktop and
 /// web) and the offscreen ones ([`depth_features`]).
 pub const INDIRECT_DRAWS: wgpu::Features = wgpu::Features::INDIRECT_FIRST_INSTANCE;
+
+/// The window device's request on `adapter`: egui-wgpu's own (`base`) with targeted changes.
+/// - Limits: only an adapter that can't meet `base`'s limits gets them lowered to what it offers.
+///   Older drivers (Debian 11's Mesa 20.3: 2 colour attachments where wgpu's defaults ask for 8)
+///   were refused a device, so no window opened (#22158). Every other adapter keeps `base`'s
+///   limits exactly.
+/// - Features: `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` where the adapter has it, so the scene
+///   can use the 2x and 8x sample counts the adapter supports (WebGPU only guarantees 1x and 4x),
+///   and [`FLOAT_DEPTH_STENCIL`] (`DEPTH32FLOAT_STENCIL8`) where the adapter has it, so close
+///   perspective views of large assemblies keep 32-bit float reversed-depth precision instead of
+///   falling back to 24-bit standard depth.
+pub fn window_device_request(adapter: &wgpu::Adapter, base: wgpu::DeviceDescriptor<'static>) -> wgpu::DeviceDescriptor<'static> {
+    let offered = adapter.limits();
+    let required_limits = if base.required_limits.check_limits(&offered) {
+        base.required_limits.clone()
+    } else {
+        base.required_limits.clone().or_worse_values_from(&offered)
+    };
+    let required_features =
+        base.required_features | (adapter.features() & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | FLOAT_DEPTH_STENCIL));
+    wgpu::DeviceDescriptor { required_limits, required_features, ..base }
+}
 
 /// The depth format to draw with on `device`: 32-bit float (reversed depth) where it can, with a
 /// stencil when `stencil` (the section cap needs one), else 24 bits with a stencil.
@@ -70,8 +95,29 @@ fn popped(f: impl std::future::Future<Output = Option<wgpu::Error>>) -> Option<w
 }
 
 /// Error scopes catching what GPU work may raise (popped by [`caught`]).
-fn error_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
-    [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f))
+fn error_scopes(device: &wgpu::Device) -> ErrorScopes {
+    ErrorScopes(
+        [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f)).into(),
+    )
+}
+
+/// Error scopes that pop last-pushed first however they end: popped by [`caught`], or dropped by
+/// an early return (`?`). wgpu panics on a scope popped out of order, and an array of guards drops
+/// first-pushed first, so a refused buffer between push and pop failed the whole command, a
+/// save included (#24983).
+struct ErrorScopes(Vec<wgpu::ErrorScopeGuard>);
+
+impl ErrorScopes {
+    /// The scopes, last-pushed first; none are left to pop on drop.
+    fn take(&mut self) -> impl Iterator<Item = wgpu::ErrorScopeGuard> {
+        std::mem::take(&mut self.0).into_iter().rev()
+    }
+}
+
+impl Drop for ErrorScopes {
+    fn drop(&mut self) {
+        self.take().for_each(drop);
+    }
 }
 
 /// The error to report from several that scopes caught: running out of memory when any scope
@@ -98,8 +144,10 @@ pub fn describe_error(error: &wgpu::Error) -> String {
 }
 
 /// The error the scopes caught ([`preferred_error`]), described.
-fn caught(scopes: [wgpu::ErrorScopeGuard; 3]) -> Option<String> {
-    preferred_error(scopes.into_iter().rev().filter_map(|scope| popped(scope.pop()))).as_ref().map(describe_error)
+fn caught(mut scopes: ErrorScopes) -> Option<String> {
+    // All popped before choosing, so none is left to drop out of order.
+    let errors: Vec<_> = scopes.take().filter_map(|scope| popped(scope.pop())).collect();
+    preferred_error(errors).as_ref().map(describe_error)
 }
 
 /// As `create_buffer_init`, without its panic when the device refuses the buffer (out of memory,
@@ -125,12 +173,37 @@ pub fn buffer_init(device: &wgpu::Device, label: &str, contents: &[u8], usage: w
     Ok(buffer)
 }
 
+/// As [`buffer_init`], written through `queue` ahead of its next submit, so the contents are written
+/// to upload memory once. A buffer mapped at creation is first filled with zeros there (wgpu-core's
+/// `create_buffer`) and then written. Upload memory can be slow for the CPU to write (#7663). The
+/// buffer also gets `COPY_DST`; command buffers submitted to `queue` from now on read the contents.
+pub fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer> {
+    let align = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+    let size = (contents.len().div_ceil(align) * align).max(align) as u64;
+    let scopes = error_scopes(device);
+    let usage = usage | wgpu::BufferUsages::COPY_DST;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+    // Whole words; the rest padded with zeros, as `buffer_init` leaves it.
+    let (words, rest) = contents.split_at(contents.len() - contents.len() % align);
+    if !words.is_empty() {
+        queue.write_buffer(&buffer, 0, words);
+    }
+    if !rest.is_empty() {
+        let mut last = [0u8; wgpu::COPY_BUFFER_ALIGNMENT as usize];
+        last.iter_mut().zip(rest).for_each(|(to, from)| *to = *from);
+        queue.write_buffer(&buffer, words.len() as u64, &last);
+    }
+    // A refused buffer makes the writes to it fail too: the scopes tell which came first.
+    caught(scopes).map_or(Ok(buffer), |error| Err(GpuError::Render(error)))
+}
+
 /// The D3D12 shader compiler every wgpu instance starts with (#6756). `WGPU_DX12_COMPILER` names
 /// one as wgpu reads it; unset, `auto` or a value wgpu does not know leave the choice to this
 /// crate: DXC from the `dxcompiler.dll` beside the program, by its full path, else FXC.
 /// wgpu's own `auto` loads `dxcompiler.dll` by name, so Windows takes the first one on `PATH`,
 /// whichever program put it there, and DXC 1.8.2505 from such folders (Obsidian's, NVIDIA SDK
-/// Manager's) crashed every start. `WGPU_DX12_COMPILER=dxc` still loads it that way. Looked up
+/// Manager's) crashed every start. On Windows explicit dynamic DXC choices use the same
+/// bundle check, including its companion `dxil.dll`, rather than searching PATH. Looked up
 /// once: neither the variable nor the program's folder changes while the app runs.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dx12_compiler() -> wgpu::Dx12Compiler {
@@ -142,7 +215,13 @@ pub fn dx12_compiler() -> wgpu::Dx12Compiler {
 /// program, if there is one.
 #[cfg(not(target_arch = "wasm32"))]
 fn dx12_compiler_for(setting: Option<&str>, beside_program: Option<std::path::PathBuf>) -> wgpu::Dx12Compiler {
-    match setting.map(str::parse::<wgpu::Dx12Compiler>) {
+    let parsed = setting.map(str::parse::<wgpu::Dx12Compiler>);
+    // Even an explicit dynamic compiler must not opt Windows back into DLL search by name.
+    #[cfg(target_os = "windows")]
+    if matches!(&parsed, Some(Ok(wgpu::Dx12Compiler::DynamicDxc { .. }))) {
+        return dx12_compiler_for(None, beside_program);
+    }
+    match parsed {
         Some(Ok(wgpu::Dx12Compiler::Auto) | Err(_)) | None => match beside_program.as_deref().and_then(std::path::Path::to_str) {
             Some(dxc_path) => wgpu::Dx12Compiler::DynamicDxc { dxc_path: dxc_path.to_string() },
             None => wgpu::Dx12Compiler::Fxc,
@@ -155,8 +234,18 @@ fn dx12_compiler_for(setting: Option<&str>, beside_program: Option<std::path::Pa
 #[cfg(not(target_arch = "wasm32"))]
 fn dxc_beside_program() -> Option<std::path::PathBuf> {
     let program = std::env::current_exe().ok()?;
-    let dll = program.parent()?.join("dxcompiler.dll");
-    dll.is_file().then_some(dll)
+    bundled_dxc(program.parent()?, std::path::Path::is_file, cfg!(target_os = "windows"))
+}
+
+/// Pure bundle selection: no working directory or PATH lookup, and an incomplete Windows
+/// bundle cannot supply a compiler. The caller provides the file probe for deterministic tests.
+#[cfg(not(target_arch = "wasm32"))]
+fn bundled_dxc(dir: &std::path::Path, is_file: impl Fn(&std::path::Path) -> bool, windows: bool) -> Option<std::path::PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let dll = dir.join("dxcompiler.dll");
+    (is_file(&dll) && (!windows || is_file(&dir.join("dxil.dll")))).then_some(dll)
 }
 
 /// wgpu's instance settings from the environment, with the D3D12 shader compiler chosen here
@@ -168,14 +257,26 @@ pub fn instance_descriptor_from_env() -> wgpu::InstanceDescriptor {
     desc
 }
 
-/// An adapter and device without a window (native only): the adapter [`select::pick`] chooses
-/// under `policy`, which the host passes. wgpu's environment may narrow the backends and pick the
-/// D3D12 shader compiler (`WGPU_BACKEND`, `WGPU_DX12_COMPILER`).
+/// An adapter and device without a window (native only): the first adapter that can open a
+/// device under `policy`, which the host passes. wgpu's environment may narrow the backends and pick the
+/// D3D12 shader compiler (`WGPU_BACKEND`, `WGPU_DX12_COMPILER`). Every call opens a device of its
+/// own, except in this crate's own tests, which share one (`test_env::shared_headless`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_headless(policy: select::Policy) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let (adapter, _) = select::pick(policy).ok_or(GpuError::NoAdapter(policy.name()))?;
-    let (device, queue) = open_device(&adapter)?;
-    Ok((adapter, device, queue))
+    #[cfg(test)]
+    {
+        test_env::shared_headless(test_env::Sharers::Tests, policy)
+    }
+    #[cfg(not(test))]
+    {
+        open_own_headless(policy)
+    }
+}
+
+/// [`open_headless`]'s adapter and device, opened anew at every call.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_own_headless(policy: select::Policy) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    select::open_headless_device(policy)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -183,7 +284,9 @@ fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("headless device"),
         required_features: depth_features(adapter),
-        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        // Never more than the adapter offers: older drivers report fewer colour attachments
+        // (2 on Debian 11's Mesa 20.3) than the downlevel defaults' 8; the viewport uses 2.
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()).or_worse_values_from(&adapter.limits()),
         ..Default::default()
     }))
     .map_err(|e| GpuError::Device(e.to_string()))
@@ -256,8 +359,6 @@ pub struct Part {
 pub struct TessGpu {
     adapter: String,
     device: wgpu::Device,
-    /// For the blocking [`TessGpu::evaluate`] (native only).
-    #[cfg(not(target_arch = "wasm32"))]
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
@@ -288,17 +389,7 @@ impl TessGpu {
         if let Some(e) = failed {
             return Err(GpuError::Pipeline(e));
         }
-        // A viewport records the evaluation into its own frame (see `TessGpu::record`).
-        #[cfg(target_arch = "wasm32")]
-        let _ = queue;
-        Ok(TessGpu {
-            adapter: adapter.into(),
-            device,
-            #[cfg(not(target_arch = "wasm32"))]
-            queue,
-            pipeline,
-            layout,
-        })
+        Ok(TessGpu { adapter: adapter.into(), device, queue, pipeline, layout })
     }
 
     fn build(device: &wgpu::Device, shader: &str) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
@@ -418,14 +509,14 @@ impl TessGpu {
         if packed.count > MAX_BATCH {
             return Err(GpuError::Unsupported(format!("{} vertices in one dispatch", packed.count)));
         }
-        let d = &self.device;
+        let (d, queue) = (&self.device, &self.queue);
         let count = word(packed.count)?;
         let words = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        let params = tess_buffer::<[u32; 4]>(d, "tess params", words(&[count, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)?;
-        let surfaces = tess_buffer::<[u32; SURFACE_WORDS]>(d, "tess surfaces", words(&packed.surfaces), wgpu::BufferUsages::STORAGE)?;
-        let data = tess_buffer::<f32>(d, "tess data", floats(&packed.data), wgpu::BufferUsages::STORAGE)?;
-        let verts = tess_buffer::<[u32; VERTEX_WORDS]>(d, "tess vertices", words(&packed.vertices), wgpu::BufferUsages::STORAGE)?;
+        let params = tess_buffer::<[u32; 4]>(d, queue, "tess params", words(&[count, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)?;
+        let surfaces = tess_buffer::<[u32; SURFACE_WORDS]>(d, queue, "tess surfaces", words(&packed.surfaces), wgpu::BufferUsages::STORAGE)?;
+        let data = tess_buffer::<f32>(d, queue, "tess data", floats(&packed.data), wgpu::BufferUsages::STORAGE)?;
+        let verts = tess_buffer::<[u32; VERTEX_WORDS]>(d, queue, "tess vertices", words(&packed.vertices), wgpu::BufferUsages::STORAGE)?;
         let vertices = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tess mesh vertices"),
             size: (packed.count.max(1) as u64) * VERTEX_STRIDE,
@@ -448,7 +539,7 @@ impl TessGpu {
             }
             parts.push(Part { vertices: v0..offset, indices: i0..word(tri.len())? });
         }
-        let indices = tess_buffer::<u32>(d, "tess mesh indices", words(&tri), wgpu::BufferUsages::INDEX)?;
+        let indices = tess_buffer::<u32>(d, queue, "tess mesh indices", words(&tri), wgpu::BufferUsages::INDEX)?;
         let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tess mesh"),
             layout: &self.layout,
@@ -494,10 +585,11 @@ impl TessGpu {
         let bytes_u32 = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let bytes_f32 = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let count = u32::try_from(n).map_err(|_| GpuError::Failed("batch too large".into()))?;
-        let params = tess_buffer::<[u32; 4]>(d, "tess params", bytes_u32(&[count, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)?;
-        let surfaces = tess_buffer::<[u32; SURFACE_WORDS]>(d, "tess surfaces", bytes_u32(&packed.surfaces), wgpu::BufferUsages::STORAGE)?;
-        let data = tess_buffer::<f32>(d, "tess data", bytes_f32(&packed.data), wgpu::BufferUsages::STORAGE)?;
-        let verts = tess_buffer::<[u32; VERTEX_WORDS]>(d, "tess vertices", bytes_u32(vertices), wgpu::BufferUsages::STORAGE)?;
+        let queue = &self.queue;
+        let params = tess_buffer::<[u32; 4]>(d, queue, "tess params", bytes_u32(&[count, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)?;
+        let surfaces = tess_buffer::<[u32; SURFACE_WORDS]>(d, queue, "tess surfaces", bytes_u32(&packed.surfaces), wgpu::BufferUsages::STORAGE)?;
+        let data = tess_buffer::<f32>(d, queue, "tess data", bytes_f32(&packed.data), wgpu::BufferUsages::STORAGE)?;
+        let verts = tess_buffer::<[u32; VERTEX_WORDS]>(d, queue, "tess vertices", bytes_u32(vertices), wgpu::BufferUsages::STORAGE)?;
         let size = (n as u64) * VERTEX_STRIDE;
         let out = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tess out"),
@@ -552,9 +644,9 @@ pub const VERTEX_WORDS: usize = 8;
 pub const SURFACE_WORDS: usize = 12;
 
 // Each empty binding still needs a whole element of its packed shader representation.
-fn tess_buffer<T>(device: &wgpu::Device, label: &str, mut contents: Vec<u8>, usage: wgpu::BufferUsages) -> Result<wgpu::Buffer> {
+fn tess_buffer<T>(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, mut contents: Vec<u8>, usage: wgpu::BufferUsages) -> Result<wgpu::Buffer> {
     contents.resize(contents.len().max(std::mem::size_of::<T>()), 0);
-    buffer_init(device, label, &contents, usage)
+    buffer_write(device, queue, label, &contents, usage)
 }
 
 /// Plans as the tessellation shader reads them: exactly what [`TessGpu::prepare_many`] uploads

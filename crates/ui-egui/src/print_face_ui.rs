@@ -57,7 +57,7 @@ pub(crate) fn toggle(app: &mut SolveApp) {
         _ => None,
     };
     let Some((face, body, index)) = picked else {
-        app.set_status(solidcraft_ui_text::tr("ui.print_face_pick"), true);
+        app.set_status(tr!("ui.print_face_pick"), true);
         return;
     };
     let clear = is_print_face(app, &body, index);
@@ -82,7 +82,7 @@ mod tests {
     fn select_face(app: &mut crate::SolveApp, point: [f64; 3]) -> usize {
         let world = crate::open_meshing::session_world(&app.session);
         let body = world.body("Block").unwrap();
-        let p = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+        let p = cad_values::Vec3::new(point[0], point[1], point[2]);
         let index = solidcraft_engine::doc::appearance::face_index_at(body, p).unwrap();
         app.session.selection = vec![Sel::Face { body: "Block".into(), index, point: p }];
         index
@@ -135,7 +135,7 @@ mod tests {
         h.app.session.selection.clear();
         h.settle();
         let before = drawn(&h);
-        let top = Sel::Face { body: "Block".into(), index: 0, point: solidcore_record::Vec3::new(10.0, 5.0, 5.0) };
+        let top = Sel::Face { body: "Block".into(), index: 0, point: cad_values::Vec3::new(10.0, 5.0, 5.0) };
         assert!(super::set(&mut h.app, "Block", Some(&top)));
         h.app.session.selection.clear();
         h.settle();
@@ -218,7 +218,7 @@ mod tests {
         app.start("body.print_face");
         // The design's text with its print face, as an older version or a kept save wrote it.
         assert!(app.session.doc.print_faces.contains_key("Block"));
-        let text = String::from_utf8(solidcraft_engine::io::write_design(&app.session.doc)).unwrap();
+        let text = String::from_utf8(solidcraft_engine::io::write_design(&app.session.doc).unwrap()).unwrap();
         crate::documents::import(&mut app, &json!({"text": text})).unwrap();
         assert!(app.session.doc.print_faces.is_empty(), "imported without its print face");
         assert!(!app.session.is_dirty(), "dropping it is not an unsaved change");

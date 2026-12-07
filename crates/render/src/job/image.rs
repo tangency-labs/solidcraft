@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use serde::Serialize;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_color::srgb;
 use solidcraft_geom::pixel_grid::{MAX_SIDE_PX, PixelGrid};
+use solidcraft_kernel_api::record::{Plane, Vec2, Vec3};
 
 use super::{CancelToken, ErrorCode, ImageRequest, JobError, Phase, Progress, Result};
 use crate::{FaceAppearance, ProductScene, RenderFormat, RenderMode, RenderOperation, RenderRequest};
@@ -45,6 +45,10 @@ pub struct Admission {
     /// Supersampled raster work only; absent for ray tracing and registered executors.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_pixel_tests: Option<u64>,
+    /// Rough upper-side CPU ray-tracing work estimate assuming shaded hits;
+    /// absent for raster and registered executors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_work_units: Option<u64>,
     /// Present when the job explicitly refreshes its photon map every pass.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caustic_work: Option<super::caustics::CausticWork>,
@@ -60,6 +64,12 @@ pub struct Admission {
     pub preparation_bytes: u64,
     pub estimated_total_bytes: u64,
     pub encoded_limit: u64,
+}
+
+impl Admission {
+    pub fn triangle_count(&self) -> u64 {
+        self.triangles
+    }
 }
 
 fn limit(message: &str) -> JobError {
@@ -189,6 +199,8 @@ pub(crate) fn admit_raytrace_source(
         dimensions.1,
         request.raytrace.as_ref().map(super::RaytraceOptions::camera_sampling).transpose()?.flatten(),
     )?;
+    let defaults = super::RaytraceOptions::default();
+    budget.validate_camera_samples(dimensions.0, dimensions.1, request.raytrace.as_ref().unwrap_or(&defaults))?;
     validate_request(request)?;
     let limits = budget.limits();
     let source =
@@ -332,6 +344,7 @@ fn admit_source_with_limits(
             triangles,
             face_appearances: faces,
             projected_pixel_tests: None,
+            estimated_work_units: None,
             caustic_work: None,
             cpu_workers: None,
             host_memory: None,

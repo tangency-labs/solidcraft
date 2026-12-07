@@ -7,7 +7,9 @@
 //!   drops classify on the face (`pFace->PointClassify`), the top edges of
 //!   `filleted_box.smb` (`prog_test` `smFilletTest.cpp:1176`, difftest
 //!   `big-rad-filleted_box-r*-top-edges`). Its vertical edges are rounded R1: a round of
-//!   the top loop up to 1 builds, a larger one is refused (#2546, WR-739).
+//!   the top loop up to 1 builds on the rolling-ball torus/sphere, and a larger round
+//!   `1 < R < 5` bridges each tight vertical corner cleanly with an exact `TightCorner`
+//!   rational biquadratic patch (#17346 / solidcore#2546), while `R > 5` is refused.
 //! - `SmFilletEdge::CalcFilletIntSideFace` against the side face's surface:
 //!   `sm_SrfSrfIntersection`'s general intersector makes the face's trimmed cache,
 //!   difftest `stubs4-shell_fillet2-e1-r0.5`.
@@ -16,8 +18,9 @@
 //! (`TrimSrfCache::build_tree_with_face`, `surface.trim_srf_cache`). The expected outcome is
 //! the C++ reference's (difftest compares it exactly). The filleted box's top edges r 2
 //! (`big-rad-filleted_box-r2.0-top-edges`), which the pinned 2x2 corner's big-radius
-//! conversion built, are the blend corner's Join now, which does not build them (#2400:
-//! with every fix it refuses them as the ball not fitting, naming radius 1).
+//! conversion built with self-intersecting spindle-torus corners, previously refused under
+//! `BallIsRegular` (solidcore#2546, WR-739) and now build cleanly as non-self-intersecting exact
+//! `TightCorner` biquadratic patches (#17346).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -25,10 +28,10 @@
     clippy::indexing_slicing
 )] // test helpers
 use solidcore::blend::fillet_executive::api::fillet_edges;
-use solidcore::blend::fillet_executive::NoRoomReason;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_area, brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::brep::{p1, p10::TopologyEnv, p7};
 use solidcore::topology::database_io::FileType;
@@ -147,25 +150,44 @@ fn cross_section_on_the_original_face_drops_points_with_the_face() {
     }
 }
 
-/// #2546 (WR-739): a round of the top loop wider than the R1 rounds puts its rail on the
-/// top face past each round's axis (radius 1 - r < 0): its section turned about the axis
-/// would be a spindle torus through its own axis. Refused, naming 1. Upstream and the
-/// port before built an 18-face body whose corner faces cross themselves (the difftest's
-/// `big-rad-filleted_box-r2.0-top-edges` and `-r3.0-`, parked on WR-739). The ball's
-/// regularity (`BallIsRegular`, WR-696) finds it first: the R1 rounds curve tighter than
-/// the ball, which does not fit them (`BallDoesNotFit`), naming the same 1.
+/// The volume a round of radius `1 < r < 5` takes off the top loop of the 10-cube with R1
+/// vertical corners via the exact `TightCorner` rational biquadratic corner bridge (#17346 /
+/// solidcore#2546): four straight strips of length `10 - 2 r` outside the corner squares plus four
+/// corners removing `(r / 3) (r^2 - (1 - pi/4) * 1^2)` each. Continuous with
+/// [`top_loop_removed`] at `r = 1`.
+fn top_loop_removed_tight(r: f64) -> f64 {
+    use std::f64::consts::PI;
+    let straight = 4.0 * (10.0 - 2.0 * r) * (1.0 - PI / 4.0) * r * r;
+    let corners = 4.0 * (r / 3.0) * (r * r - (1.0 - PI / 4.0));
+    straight + corners
+}
+
+/// solidcore#2546 (WR-739) + #17346: previously a round of the top loop wider than the R1 vertical
+/// rounds was refused (`BallDoesNotFit`, naming 1) because turning the section about each R1
+/// axis would make a self-intersecting spindle torus. With the exact `TightCorner` bridge,
+/// `r in [1.01, 2.0, 3.0]` build valid non-self-intersecting 18-face solids matching the
+/// closed-form volume [`top_loop_removed_tight`], while `r = 5.5` (past half the 10-cube's
+/// width) is still refused.
 #[test]
-fn a_round_wider_than_the_r1_rounds_is_refused_naming_1() {
+fn a_round_wider_than_the_r1_rounds_builds_with_tight_corners() {
     for r in [1.01, 2.0, 3.0] {
-        let Some((result, _, _)) = round_body("Fillet/filleted_box.smb", r, &TOP_LOOP) else {
+        let Some((result, faces, removed)) = round_body("Fillet/filleted_box.smb", r, &TOP_LOOP)
+        else {
             return;
         };
-        let Err(SolidError::FilletRefused { reason, fit, .. }) = result else {
-            panic!("r {r}: {result:?}");
-        };
-        assert_eq!(reason, Some(NoRoomReason::BallDoesNotFit), "r {r}");
-        assert!((fit.size - 1.0).abs() < 1e-12, "r {r}: {}", fit.size);
+        result.unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(faces, 18, "r {r}");
+        let want = top_loop_removed_tight(r);
+        let removed = removed.unwrap();
+        assert!((removed - want).abs() < 1e-6, "r {r}: {removed} vs {want}");
     }
+    let Some((result, _, _)) = round_body("Fillet/filleted_box.smb", 5.5, &TOP_LOOP) else {
+        return;
+    };
+    assert!(
+        matches!(result, Err(SolidError::FilletRefused { .. })),
+        "r 5.5 should be refused: {result:?}"
+    );
 }
 
 #[test]
@@ -271,7 +293,7 @@ fn a_rim_round_past_the_box_face_removes_the_band_inside_the_box() {
         if rho <= c {
             2.0 * PI
         } else {
-            2.0 * PI - 2.0 * (c / rho).acos()
+            2.0 * PI - 2.0 * det::acos(c / rho)
         }
     };
     let n = 2_000_000;
@@ -345,5 +367,57 @@ fn a_sheet_round_wider_than_its_faces_is_refused_naming_their_width() {
         };
         assert!((fit.size - 10.0).abs() < 1e-9, "r {r}: {}", fit.size);
         assert_eq!(p1::faces(&body, None).unwrap().len(), 3, "r {r}");
+    }
+}
+
+/// #19189 (the CAD acid test acid-10, stage 5, cut down): a 50 mm block with a ball r 15
+/// joined to its +X face, dipping `dip` into it, then the block's four vertical edges rounded
+/// r 5. The ball meets the +X face in a small circle (r about 5.4 at a dip of 1, 0.024 at
+/// 2e-5), an inner loop of that face centred 25 from its vertical edges; keeping the rounds'
+/// features asks for an internal point of the ball's face, whose first UV line is the
+/// ball's pole row. Each builds, at
+/// every depth of the dip, removing the four rounds' sections `25 (1 - pi/4)` along the
+/// block's height 50 and nothing of the ball, and the body passes the full check.
+#[test]
+fn rounds_beside_a_ball_joined_to_their_face_build() {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_sphere};
+    use solidcore::query::api_queries::edge_closest_point;
+    for dip in [2e-5, 1.0] {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::new(65.0 - dip, 25.0, 25.0), 15.0).unwrap();
+        let mut b = boolean_union(&mut k, b, ball).unwrap();
+        let store = AttributeStore::new();
+        let key_of = |_| ObjectKey(0);
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &key_of,
+        };
+        let before = brep_volume(&k, &mut b, 1e-9, &attrs).unwrap();
+        let edges: Vec<_> = [[0.0, 0.0], [0.0, 50.0], [50.0, 0.0], [50.0, 50.0]]
+            .iter()
+            .map(|&[x, y]| {
+                let q = Point3::new(x, y, 25.0);
+                *b.edge_list()
+                    .iter()
+                    .find(|&&e| {
+                        edge_closest_point(&k, &b, e, q).is_ok_and(|c| c.closest.distance < 1e-9)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        fillet_edges(&mut k, &mut b, &edges, 5.0, 1, 1, 1.0)
+            .unwrap_or_else(|e| panic!("dip {dip}: {e:?}"));
+        let after = brep_volume(&k, &mut b, 1e-9, &attrs).unwrap();
+        let want = before - 4.0 * 25.0 * (1.0 - std::f64::consts::PI / 4.0) * 50.0;
+        assert!(
+            (after - want).abs() < 1e-6 * want,
+            "dip {dip}: volume {after}, want {want}"
+        );
+        let c = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        let fails: Vec<String> = c.failures().map(|r| format!("{r:?}")).collect();
+        assert!(fails.is_empty(), "dip {dip}: {fails:?}");
     }
 }

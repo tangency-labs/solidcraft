@@ -33,3 +33,73 @@ fn backing_hover_text_describes_the_widget_for_accessibility() {
     assert_eq!(described(egui::accesskit::Role::CheckBox, "Open"), Some(Some("Opens it".into())));
     assert_eq!(described(egui::accesskit::Role::Label, "Note"), Some(Some("A note".into())));
 }
+
+/// A surface that is translucent only to be seen through (or because a host fades it) is not a
+/// glass material: it asks for no blurred backdrop, while an ordinary adaptive card still does.
+/// Needs no GPU: it checks the decision, and the marker count of a blur-less frame stays zero.
+#[test]
+fn a_see_through_container_never_blurs_but_a_glass_card_does() {
+    let glass = Container::for_layout(LayoutMode::Floating, Surface::Panel);
+    assert!(glass.blurs());
+    assert!(!glass.see_through().blurs());
+    assert!(!Container::for_layout(LayoutMode::Floating, Surface::Canvas).blurs(), "only adaptive surfaces are glass");
+    // The decision does not leak: `see_through` is a per-value flag, not a global switch.
+    assert!(glass.blurs());
+
+    let fill = Color32::from_rgba_unmultiplied(40, 80, 100, 180);
+    let frame = Frame::NONE.fill(fill);
+    let ctx = crate::test_support::context();
+    // No active blur scope: no backdrop is requested for either, and nothing is emitted.
+    assert!(glass.background(&ctx, frame).is_none());
+    assert!(glass.see_through().background(&ctx, frame).is_none());
+    // Glass material at full opacity wants the backdrop; faded, opaque or empty fills do not.
+    assert!(crate::blur::wants_backdrop(fill, 1.0, true) || !cfg!(not(target_arch = "wasm32")));
+    assert!(!crate::blur::wants_backdrop(fill, 0.99, true));
+    assert!(!crate::blur::wants_backdrop(fill, 0.0, true));
+    assert!(!crate::blur::wants_backdrop(fill, f32::NAN, true));
+    assert!(!crate::blur::wants_backdrop(fill, 1.0, false));
+    assert!(!crate::blur::wants_backdrop(Color32::from_rgb(40, 80, 100), 1.0, true));
+    assert!(!crate::blur::wants_backdrop(Color32::TRANSPARENT, 1.0, true));
+}
+
+/// Backdrop decoration must not replay the click that gave a sketch field focus.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn blurred_backdrop_keeps_focus_requested_during_a_viewport_click() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("dimension_focus");
+    let mut text = String::new();
+    let pointer = egui::pos2(280.0, 350.0);
+    for pressed in [None, Some(true), Some(false)] {
+        let mut input = raw_input();
+        input.events.push(egui::Event::PointerMoved(pointer));
+        if let Some(pressed) = pressed {
+            input.events.push(egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        crate::test_support::raw_frame(&ctx, input, |ui| {
+            let response = ui.add(egui::TextEdit::singleline(&mut text).id(id));
+            if pressed == Some(false) {
+                assert!(ui.input(|input| input.pointer.any_click()));
+                response.request_focus();
+                assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+                let state = crate::blur::panel_state(ui.painter(), response.rect.expand(5.0));
+                assert_eq!(state[1], 1.0, "the backdrop contains the focused field");
+                assert_eq!(ctx.memory(|memory| memory.focused()), Some(id), "decoration must preserve focus");
+                let outside = egui::Rect::from_min_size(pointer, egui::vec2(10.0, 10.0));
+                assert_eq!(crate::blur::panel_state(ui.painter(), outside)[1], 0.0);
+                assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+            }
+        });
+    }
+    let mut input = raw_input();
+    input.events.push(egui::Event::Text("37".into()));
+    crate::test_support::raw_frame(&ctx, input, |ui| {
+        ui.add(egui::TextEdit::singleline(&mut text).id(id));
+    });
+    assert_eq!(text, "37", "typing after the click reaches the dimension field");
+}

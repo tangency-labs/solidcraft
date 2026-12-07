@@ -15,8 +15,8 @@ const CACHE_SLOTS: usize = 8;
 const REPLAY_PAUSE_SECONDS: f64 = 3.0;
 
 macro_rules! embedded {
-    ($($name:literal),+) => {
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/command-hints/exports/", $($name),+))
+    ($slug:literal, $suffix:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/command-hints/exports/", $slug, $suffix))
     };
 }
 

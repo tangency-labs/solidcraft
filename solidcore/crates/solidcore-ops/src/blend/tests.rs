@@ -151,4 +151,33 @@ fn a_session_failure_says_what_the_session_noted() {
     // an error that is no blend failure is not one for the note
     let other = SolidError::invalid_input("test", "refused");
     assert_eq!(noted_failure(&info, &other), None);
+    // a failure whose error info also names a location reports the failing edge point
+    let mut located = noting(
+        FilletErrorType::BadMerge,
+        "Fillet Error: a blend past its faces does not sew into the body along its creases and rails",
+    );
+    located.location = Some(solidcore::Point3::new(-10.0, 2.5, 4.0));
+    assert_eq!(
+        said(&located),
+        "the blend failed (status 1001): the fillet body is not built: a blend past its faces \
+         does not sew into the body along its creases and rails, at the edge at (-10.000, 2.500, 4.000)"
+    );
+}
+
+/// Where both the mitre and Auto's turns are refused, `Turn::MitreFirst` reports the size
+/// refusal whose largest fit is larger (the larger size one of the two turn rules says fits),
+/// and the mitre's refusal otherwise.
+#[test]
+fn mitre_first_reports_the_larger_fit_of_two_size_refusals() {
+    let too_large = |size: f64| Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why: None,
+    };
+    assert_eq!(larger_fit(too_large(1.5), too_large(2.5)), too_large(2.5));
+    assert_eq!(larger_fit(too_large(2.5), too_large(1.5)), too_large(2.5));
+    assert_eq!(larger_fit(too_large(2.0), Error::NoRoom), too_large(2.0));
+    assert_eq!(larger_fit(Error::NoRoom, too_large(2.0)), Error::NoRoom);
 }

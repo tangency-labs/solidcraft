@@ -1,8 +1,7 @@
 # Model command illustration coverage
 
-The Model tab is covered: **65 illustrated commands** and **ten deliberate text-only hints**.
+The Model tab is covered: **65 illustrated commands** and **27 text-only hints**.
 The contextual Two-point Rectangle illustration is retained separately from this Model inventory.
-Conditional Finish Editing also remains text-only.
 
 Images are original captures from SolidCraft, in both themes. Construction markers and
 input selections come from its viewport; a small editorial ring identifies tiny construction points.
@@ -104,19 +103,33 @@ All solid recipes are checked for closedness, expected dimensions/volumes and cl
 
 | Command | Reason |
 | --- | --- |
-| `config.configure` | Chooses named configuration values; model-only media would obscure the choice. |
+| `component.activate.parent` | Leaves the active component and returns to the parent editing context. |
+| `component.finish_edit` | Explains leaving the active linked-component editing context. |
+| `config.configure` | Chooses named configuration values; an isolated model picture would obscure the choice. |
 | `config.table` | A configuration table workflow, best explained with text. |
 | `construct.axis` | Chooses the axis construction method from the picked references. Each explicit method has its own illustration. |
 | `construct.plane` | Chooses the plane construction method from the picked references. Each explicit method has its own illustration. |
+| `construct.plane.square_to_line` | The written hint identifies the line and reference point that locate the plane. |
 | `construct.point` | Chooses the point construction method from the picked references. Each explicit method has its own illustration. |
-| `parameters.change` | A parameter editor workflow; an isolated model picture would hide the relationship to named expressions. |
-| `sketch.edit` | Opens an existing sketch; the text explains the selection and edit workflow. |
-| `sketch.point3d` | The point icon and text explain placement; a larger picture needs distracting edit controls. |
-| `solid.remove` | A direct removal action; its consequences belong in text and confirmation. |
-| `timeline.delete` | History deletion and its dependants need text, not a generic disappearing body. |
-
-`component.finish_edit` is a conditional Model action for linked-component editing; its
-text explains leaving that editing context. It does not change model geometry.
+| `construct.point.average` | Explains how the selected points determine the position of the new point. |
+| `parameters.change` | A parameter editor workflow; a model-only picture would hide named expressions. |
+| `scan.align` | Explains the scan references that define the alignment frame. |
+| `shaft_spline.insert` | The configuration inputs determine the shaft spline dimensions. |
+| `sketch.blend_curve3d` | Explains which endpoints and continuity conditions define a spatial blend. |
+| `sketch.brush_3d` | Explains how the brush follows the visible surface as a 3D stroke. |
+| `sketch.create3d` | Starts a spatial sketch editing context before any curves are drawn. |
+| `sketch.edit` | Opens an existing sketch; text explains selecting and entering that context. |
+| `sketch.point3d` | The point icon and text explain placement; extra editing controls would add noise. |
+| `sketch.spline3d.control_point` | Explains how the control points shape a spline in three dimensions. |
+| `solid.cell_grid` | Explains the cell shape, spacing and clipping choices that determine the grid. |
+| `solid.dogbone` | Explains the inside corner, cutter radius and side used for the relief. |
+| `solid.dome` | Explains the selected face and height used to shape the dome. |
+| `solid.finger_joint` | Explains which bodies meet and how the finger dimensions set the joint. |
+| `solid.remove` | Direct removal consequences belong in text and confirmation. |
+| `solid.tab_slot` | Explains which plates provide the tabs and which receive the matching slots. |
+| `solid.transform_face` | Explains the selected faces and which translation or rotation is applied. |
+| `solid.vertex_chamfer` | Explains picking the vertex and setting the distances along its incident edges. |
+| `timeline.delete` | Deletion and dependent features need written explanation and confirmation. |
 
 ## Maintenance
 

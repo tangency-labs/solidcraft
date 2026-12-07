@@ -1,0 +1,365 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b14": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b24": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b9": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "make_sphere",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "center": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "radius": 1200.0
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 1200.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                1201.0,
+                -1201.0,
+                720.0
+              ],
+              "start": [
+                -1201.0,
+                -1201.0,
+                720.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                1201.0,
+                1201.0,
+                720.0
+              ],
+              "start": [
+                1201.0,
+                -1201.0,
+                720.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -1201.0,
+                1201.0,
+                720.0
+              ],
+              "start": [
+                1201.0,
+                1201.0,
+                720.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -1201.0,
+                -1201.0,
+                720.0
+              ],
+              "start": [
+                -1201.0,
+                1201.0,
+                720.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b5",
+        "b4"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b8"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 960.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                844.9999,
+                0.0,
+                -240.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 115.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b6",
+        "b9"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 770.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                285.0,
+                0.0,
+                -50.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 95.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b11",
+        "b14"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b16"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b18"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 770.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                285.0,
+                0.0,
+                -50.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 95.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b16",
+        "b24"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b26"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b26"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b30"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b30"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b31"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b31"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b32"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [],
+          "points": [],
+          "tolerance": 3.4667987785870364
+        },
+        "thickness": -120.0
+      }
+    }
+  ],
+  "case": "19692-shell-closed-cut-sphere-hole-by-rim",
+  "expected": {
+    "body_count": 1,
+    "method": "the cut ball (4/3) pi 1200^3 - pi 480^2 (3 1200 - 480) / 3 less the holes, pi 115^2 960 + 6 pi 95^2 770: 6314577671.7705825; less the void, the integral over z in [-1080, 600] of its section: the disc r sqrt(1080^2 - z^2) less, above their floors (z = -360 and -170), the holes' offset discs r 235 at (844.9999, 0) and r 215 at 285 (cos k 60deg, sin k 60deg), the section's area exact by Green's theorem over its boundary arcs, integrated at 30 digits between its kinks (z = -1077.729, -957.288, -891.235, -360, -170, -0.46476, 0.46476): 3934330207.5531203; shell 2380247464.2174622. The big hole's offset stands 1e-4 inside the ball's offset, crossing it at z = +-sqrt(1080^2 - 1079.9999^2) = +-0.46476 on the ball's seam meridian. Two shells (the outer and the void's)",
+    "shells": 2,
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#19692"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "volume_mm3": 2380247464.217462
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "19692-shell-closed-cut-sphere-hole-by-rim.bodies.json.gz",
+  "result": [
+    {
+      "body": "Part",
+      "made": "b32"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#19692"
+  ],
+  "ungraded": [],
+  "what": "the issue's script (stress corpus S7991): a ball r 1200 cut flat at z = 720 (its rim r 960), less a blind hole r 115, 960 deep from z = -240, its axis at x = 844.9999 so its side runs 1e-4 inside the rim, and six holes r 95, 770 deep from z = -50, on a circle r 285, shelled closed with walls of 120. The big hole's offset, r 235, stands 1e-4 inside the ball's, r 1080, on that sphere's seam meridian, which it crosses at z = +-0.46476; the merge of the walls found only the crossing below the equator, and the shell was refused ('a wall of 120 mm does not fit'). The case replays the cuts from the primitive operands, as the cut bodies' pcurves at merged vertices could not be stored as records that read back",
+  "why_not": []
+}

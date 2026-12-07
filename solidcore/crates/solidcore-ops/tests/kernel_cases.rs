@@ -11,8 +11,8 @@
 //! - **unsupported**: the kernel alone does not account for the result (`operation_expressible`
 //!   false), the rig itself rated it unsupported, or the conversion does not carry a record yet;
 //! - **unported**: an operation this crate does not have yet, named, so the case is not run;
-//! - **known-failing**: listed in `known_failing.json` beside the corpus, the one list, each entry
-//!   with its reason and issue. A listed case is steady while it reproduces the rig's result,
+//! - **known-failing**: listed in `kernel_cases_known_failing/` beside the corpus, the one list:
+//!   `<area>/<case>.json` per listed case, with its reason and issue. A listed case is steady while it reproduces the rig's result,
 //!   or, when its entry records `fails` (solidcore fails it differently from the rig), while it
 //!   fails exactly so. A listed case that moves from that (it passes, or fails otherwise) is
 //!   reported, so the list can shrink.
@@ -44,6 +44,13 @@
 //! - `KERNEL_CASES_REPORT_ONLY`: set, the test reports without failing;
 //! - `KERNEL_CASES_SMB`: a directory to write each run case's bodies to as `<case>.smb`, for
 //!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it.
+//!
+//! One entry from outside the corpus (a reported failure's case, `docs/failure-codes-and-reproduction.md`
+//! 3.4) replays with `KERNEL_CASES_ENTRY=<path to its .json>` (its records beside it) through
+//! the test `kernel_case_entry` (which does nothing without it): it prints the outcome as a JSON line, `same failure` when the
+//! call that fails fails with the entry's failure code (the failing call's `code`), `other
+//! failure`, `builds now`, or `unsupported`, and fails unless it is `same failure` (or
+//! `KERNEL_CASES_REPORT_ONLY` is set). `KERNEL_CASES_REPORT` writes the line to a file too.
 
 #![allow(
     clippy::unwrap_used,
@@ -53,6 +60,10 @@
     clippy::print_stdout,
     clippy::cast_precision_loss
 )] // test
+use solidcore::math::det;
+
+#[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
+mod solidcraft_fixes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -75,7 +86,7 @@ use solidcore_ops::sweep::{
     Ends, SweepFrame,
 };
 use solidcore_ops::untrim::{untrim_face, Holes};
-use solidcore_ops::{make_sphere, offset, session, Body, Order};
+use solidcore_ops::{make_sphere, offset, session, Body, FailureCode, Order};
 use solidcore_record::brep::{Brep as Record, Frame, Surface as RecordSurface};
 
 fn corpus() -> PathBuf {
@@ -91,12 +102,14 @@ const PORTED: &[&str] = &[
     "make_sphere",
     "shell",
     "offset_faces",
+    "transform_face",
     "split_faces",
     "extend_sheet",
     "draft",
     "thicken",
     "untrim_face",
     "boolean",
+    "boolean_tagged",
     "union_all",
     "extrude",
     "revolve",
@@ -171,10 +184,13 @@ mod f64_bits {
     }
 }
 
-/// An entry of the known-failing list.
+/// An entry of the known-failing list: `kernel_cases_known_failing/<area>/<case>.json`, the case
+/// named by its path (one file per case, so PRs listing or unlisting different cases never touch
+/// the same file).
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Listed {
+    #[serde(skip)]
     case: String,
     issue: String,
     reason: String,
@@ -186,15 +202,45 @@ struct Listed {
     fails: Option<String>,
 }
 
+fn known_failing_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../solidcore/tests/kernel_cases_known_failing")
+}
+
+/// The known-failing list, by case (`<area>/<case>`): one file per case under
+/// [`known_failing_dir`], each `{"issue", "reason", "fails"?}`.
 fn known_failing() -> BTreeMap<String, Listed> {
-    let text = std::fs::read_to_string(corpus().join("known_failing.json")).unwrap();
-    let list: Vec<Listed> = serde_json::from_str(&text).unwrap();
-    let mut out = BTreeMap::new();
-    for l in list {
-        assert!(!l.reason.is_empty() && !l.issue.is_empty(), "{}", l.case);
-        let case = l.case.clone();
-        assert!(out.insert(case.clone(), l).is_none(), "{case} listed twice");
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Listed>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+                continue;
+            }
+            assert!(
+                p.extension().is_some_and(|x| x == "json") && p.parent() != Some(root),
+                "{}: the known-failing list holds only <area>/<case>.json files",
+                p.display()
+            );
+            let text = std::fs::read_to_string(&p).unwrap();
+            let mut l: Listed =
+                serde_json::from_str(&text).unwrap_or_else(|err| panic!("{}: {err}", p.display()));
+            l.case = p
+                .strip_prefix(root)
+                .unwrap()
+                .with_extension("")
+                .to_string_lossy()
+                .replace('\\', "/");
+            assert!(
+                !l.reason.is_empty() && !l.issue.is_empty(),
+                "{}: issue and reason must not be empty",
+                p.display()
+            );
+            assert!(out.insert(l.case.clone(), l).is_none());
+        }
     }
+    let root = known_failing_dir();
+    let mut out = BTreeMap::new();
+    walk(&root, &root, &mut out);
     out
 }
 
@@ -609,7 +655,7 @@ fn call_with_copy(
                 how => {
                     return Err(Stop::Unsupported(format!(
                         "extend_sheet: continuation {how} not ported"
-                    )))
+                    )));
                 }
             };
             made(extend_sheet(&s.body, order, edge, distance, how))
@@ -651,6 +697,45 @@ fn call_with_copy(
             let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
             let r = offset::offset_faces(&s.body, &order, &picked, d);
             in_place(Slot { order: None, ..s }, r)
+        }
+        "transform_face" => {
+            if ins.len() != 1 {
+                return Err(bad("one input"));
+            }
+            let input = first()?;
+            let mut s = copy_for_edit(&input)?;
+            let translate = f64s(&p["translate"]).ok_or_else(|| bad("translate"))?;
+            let origin = f64s(&p["origin"]).ok_or_else(|| bad("origin"))?;
+            let axis = f64s(&p["axis"]).ok_or_else(|| bad("axis"))?;
+            let angle = p["angle"].as_f64().ok_or_else(|| bad("angle"))?;
+            let selection = &p["face"];
+            let points = selection["points"]
+                .as_array()
+                .ok_or_else(|| bad("face.points"))?;
+            let [point] = points.as_slice() else {
+                return Err(bad("one face point"));
+            };
+            let point = f64s(point).ok_or_else(|| bad("face point"))?;
+            let reach = selection["tolerance"]
+                .as_f64()
+                .filter(|r| *r >= 0.0)
+                .ok_or_else(|| bad("face.tolerance"))?;
+            let order = ensure_order(&mut s, op)?;
+            let face = record_pick(op, selection, "face", order.faces.len())?;
+            // Use the recorded choice (including at a shared rim), but not if its
+            // point no longer lies within the traced reach of that trimmed face.
+            let distance = s
+                .body
+                .face_distances(&order, face, &[point])
+                .map_err(|e| Stop::Fail(format!("{op}: face pick: {e}")))?;
+            if !matches!(distance.as_slice(), [Some(d)] if *d <= reach) {
+                return Err(bad("face outside pick tolerance"));
+            }
+            match offset::transform_face(&s.body, &order, face, translate, origin, axis, angle) {
+                Ok(true) => Ok(Slot { order: None, ..s }),
+                Ok(false) => Ok(input),
+                Err(e) => Err(e.to_string()),
+            }
         }
         "draft" => {
             if ins.len() != 1 {
@@ -740,7 +825,10 @@ fn call_with_copy(
                 in_place,
             ))
         }
-        "boolean" => {
+        // `boolean_tagged` is SolidCraft's boolean of its operands tagged 0 and 1: the same
+        // result as `tagged` on each and then `boolean` (smlib's `Brep::boolean_tagged`), and
+        // tagging changes no geometry.
+        "boolean" | "boolean_tagged" => {
             let operation = match p["op"].as_str() {
                 Some("union") => BooleanOp::Union,
                 Some("subtract") => BooleanOp::Subtract,
@@ -991,6 +1079,7 @@ fn call_with_copy(
             let turn = match p.get("turn").map(Value::as_str) {
                 None | Some(Some("mitre")) => Turn::Mitre,
                 Some(Some("swept")) => Turn::Swept,
+                Some(Some("auto")) => Turn::Auto,
                 Some(_) => return Err(bad("turn")),
             };
             let kind = match p["kind"].as_str() {
@@ -1071,7 +1160,7 @@ fn call_with_copy(
         other => {
             return Err(Stop::Fail(format!(
                 "{other} is listed as ported but not run"
-            )))
+            )));
         }
     })
 }
@@ -1084,17 +1173,64 @@ struct Measured {
     volume: Option<f64>,
 }
 
-fn measure(result: &[Slot]) -> Result<Measured, String> {
+fn measure(
+    result: &[Slot],
+    valid_after_reimport: bool,
+    expected_chamfers: Option<u64>,
+) -> Result<Measured, String> {
     let mut m = Measured {
         bodies: result.len(),
         ..Measured::default()
     };
     let mut volume = Some(0.0);
+    let mut chamfers = 0;
     for s in result {
         // Counted as the record writes the body, the rig's convention (`outcome.raw_counts`): a
         // line where the body touches itself is one edge in the kernel's list and one per pair
         // of faces in the record.
         let (record, _) = s.body.to_record().map_err(|e| format!("record: {e}"))?;
+        if valid_after_reimport || expected_chamfers.is_some() {
+            use solidcore::surface::procedural_blend::BlendRef;
+            use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+            use solidcore_record::brep::{blend::BlendDefinition, Surface};
+
+            // A saved part must also open in a kernel without the writer's cached proofs.
+            let mut kernel = solidcore::Kernel {
+                fixes: solidcraft_fixes::solidcraft_fixes(),
+                ..Default::default()
+            };
+            let (mut body, order) = solidcore_convert::brep::to_kernel(&mut kernel, &record, true)
+                .map_err(|e| format!("reimport: {e:?}"))?;
+            if expected_chamfers.is_some() {
+                for (face, id) in record.faces.iter().zip(order.faces) {
+                    let Surface::Blend { definition } = &face.surface else {
+                        continue;
+                    };
+                    if matches!(definition.as_ref(), BlendDefinition::Procedural(d) if d.chamfer.is_some())
+                    {
+                        let kept = body
+                            .face(id)
+                            .map_err(|e| e.to_string())?
+                            .surface
+                            .as_ref()
+                            .and_then(solidcore::surface::surface::Surface::procedural_blend);
+                        if !matches!(kept, Some(BlendRef::Procedural(pb)) if pb.chamfer().is_some())
+                        {
+                            return Err(format!("reimport lost the procedural chamfer on {id:?}"));
+                        }
+                        chamfers += 1;
+                    }
+                }
+            }
+            let report = check_brep(&mut kernel, &mut body, CheckLevel::Level2)
+                .map_err(|e| format!("reimport validation: {e}"))?;
+            if !report.is_valid() {
+                return Err(format!(
+                    "invalid after reimport: {}",
+                    report.lines().join("\n")
+                ));
+            }
+        }
         let c = [
             record.faces.len(),
             record.edges.len(),
@@ -1107,6 +1243,13 @@ fn measure(result: &[Slot]) -> Result<Measured, String> {
             (Some(v), Ok(x)) => Some(v + x),
             _ => None,
         };
+    }
+    if let Some(expected) = expected_chamfers {
+        if chamfers != expected {
+            return Err(format!(
+                "record has {chamfers} procedural chamfers, expected {expected}"
+            ));
+        }
     }
     m.volume = volume;
     Ok(m)
@@ -1294,6 +1437,22 @@ fn run_case_with_records(
     e: &Value,
     records: impl FnOnce() -> serde_json::Map<String, Value>,
 ) -> Result<Option<f64>, Stop> {
+    let valid_after_reimport = match e["expected"].get("valid_after_reimport") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| Stop::Fail("valid_after_reimport must be a boolean".into()))?,
+        None => false,
+    };
+    let expected_chamfers = e["expected"]
+        .get("procedural_chamfers_after_reimport")
+        .map(|value| {
+            value.as_u64().ok_or_else(|| {
+                Stop::Fail(
+                    "procedural_chamfers_after_reimport must be a nonnegative integer".into(),
+                )
+            })
+        })
+        .transpose()?;
     let calls = e["calls"].as_array().unwrap();
     // Check the entire trace before a terminal refusal or an unsupported import can
     // stop replay. A later malformed marker must not turn into an unchecked pass.
@@ -1343,7 +1502,7 @@ fn run_case_with_records(
                 );
             }
             Err(solidcore_ops::Error::Unsupported(w)) => {
-                return Err(Stop::Unsupported(format!("{name}: the conversion: {w}")))
+                return Err(Stop::Unsupported(format!("{name}: the conversion: {w}")));
             }
             Err(x) => return Err(Stop::Fail(format!("{name}: from_record: {x}"))),
         }
@@ -1380,21 +1539,36 @@ fn run_case_with_records(
                     bodies.insert(name.to_owned(), body);
                 }
             }
-            // A handled refusal is an attempt, not the case's outcome. Keep checking the
-            // later operations and final geometry; an unmarked refusal still ends the case.
-            (Err(_), Some(_)) if continued => {}
-            (Err(_), Some(_)) => {
-                write_smb(e, &ins);
-                return Ok(None);
+            (Err(x), Some(_)) => {
+                // what the call failed with, for a replay that compares failure codes
+                REFUSED.with(|r| r.set(session::take_failure_code()));
+                // An entry may name the refusal it expects (`refused_as`, a part of the
+                // error's text): any other error, such as a blend that fails inside instead of
+                // being refused, does not stand for it, whether the refusal was handled or not.
+                if let Some(kind) = c.get("refused_as").and_then(Value::as_str) {
+                    if !x.contains(kind) {
+                        write_smb(e, &ins);
+                        return Err(Stop::Fail(format!(
+                            "call {i} ({op}) failed where the rig's was refused as \"{kind}\": {x}"
+                        )));
+                    }
+                }
+                // A handled refusal is an attempt, not the case's outcome. Keep checking the
+                // later operations and final geometry; an unmarked refusal still ends the case.
+                if !continued {
+                    write_smb(e, &ins);
+                    return Ok(None);
+                }
             }
             (Err(x), None) => {
+                REFUSED.with(|r| r.set(session::take_failure_code()));
                 write_smb(e, &ins);
                 return Err(Stop::Fail(format!("call {i} ({op}) refused: {x}")));
             }
             (Ok(_), Some(want)) => {
                 return Err(Stop::Fail(format!(
                     "call {i} ({op}) ran where the rig's refused: {want}"
-                )))
+                )));
             }
         }
     }
@@ -1413,7 +1587,7 @@ fn run_case_with_records(
         );
     }
     write_smb(e, &result);
-    let got = measure(&result).map_err(Stop::Fail)?;
+    let got = measure(&result, valid_after_reimport, expected_chamfers).map_err(Stop::Fail)?;
     if let Some(seams) = e["expected"].get("seams") {
         grade_seams(&result, seams)?;
     }
@@ -1424,7 +1598,7 @@ fn run_case_with_records(
             return Err(Stop::Fail(format!(
                 "ran where the rig stopped: {}",
                 r["error"]
-            )))
+            )));
         }
         // a hand-written case: its expected values
         _ => &e["expected"],
@@ -1483,30 +1657,35 @@ fn run_case_with_records(
 }
 
 /// The cases whose volume moved off the rig's when `brep_volume` began closing tolerant
-/// edges' gaps (#16735), with their volume now. The rig's records stay as measured (its
+/// edges' gaps (#16735), with their volume now. The three peg cases a second round runs along
+/// are at their volume since a round is fitted as finely as its edge is known: nearer the
+/// volume they converge to as the fit tightens than before (each listed with the sequence). The rig's records stay as measured (its
 /// integrator leaked through the gaps as this one did); each case is graded on its volume
 /// now, and the move from the rig's is checked within the old leak's bound on the result
 /// ([`moved_from_the_rig`]).
 const CLOSED_GAP_VOLUMES: [(&str, f64); 5] = [
-    // rig 9440.034329164451
+    // rig 9440.034329164451; the fit at 1/4, 1/10 and 3/100 of this one gives .0337164,
+    // .0337117, .0337089 (before: .0336361, farther from where they go)
     (
         "report-peg-concave-round-r3-then-front-round-r1-5",
-        9_440.033_636_074_577,
+        9_440.033_737_473_757,
     ),
     // rig 9404.790032915605
     (
         "report-peg-concave-round-then-front-round-r2",
         9_404.789_833_109_295,
     ),
-    // rig 9432.862095990427
+    // rig 9432.862095990427; the fit at 1/4, 1/10 and 3/100 of this one gives .862192,
+    // .862211, .862224 (before: .861780, farther from where they go)
     (
         "report-peg-front-round-r1-5-then-concave-round-r3",
-        9_432.861_779_882_673,
+        9_432.862_047_183_242,
     ),
-    // rig 9399.383292771683
+    // rig 9399.383292771683; the fit at 1/4, 1/10 and 3/100 of this one gives .383242,
+    // .383255, .383262 (before: .383030, farther from where they go)
     (
         "report-peg-front-round-then-concave-round-r2",
-        9_399.383_029_676_488,
+        9_399.383_180_752_53,
     ),
     // rig 112506.83949124035
     (
@@ -1947,6 +2126,36 @@ fn handled_refusal_case() -> Value {
 }
 
 #[test]
+fn a_named_refusal_kind_must_match_the_replayed_error() {
+    let mut e = handled_refusal_case();
+    let calls = e["calls"].as_array_mut().unwrap();
+    calls.truncate(1);
+    calls[0].as_object_mut().unwrap().remove("continued");
+    e["result"] = serde_json::json!([]);
+    // without a kind, any error stands for the traced refusal
+    assert!(matches!(run_case(Path::new("unused.json"), &e), Ok(None)));
+    e["calls"][0]["refused_as"] = serde_json::json!("no room");
+    assert!(
+        matches!(run_case(Path::new("unused.json"), &e), Err(Stop::Fail(why)) if why.contains("refused as \"no room\""))
+    );
+}
+
+#[test]
+fn a_handled_refusal_checks_its_named_kind() {
+    let mut e = handled_refusal_case();
+    e["calls"][0]["refused_as"] = serde_json::json!("no room");
+    assert!(
+        matches!(run_case(Path::new("unused.json"), &e), Err(Stop::Fail(why)) if why.contains("refused as \"no room\""))
+    );
+    // a kind the replayed error does have lets the case go on to the final geometry
+    e["calls"][0]["refused_as"] = serde_json::json!("invalid argument");
+    assert!(matches!(
+        run_case(Path::new("unused.json"), &e),
+        Ok(Some(_))
+    ));
+}
+
+#[test]
 fn a_handled_refusal_still_grades_the_final_geometry() {
     let e = handled_refusal_case();
     let deviation = run_case(Path::new("unused.json"), &e).unwrap();
@@ -2017,6 +2226,15 @@ fn a_final_handled_refusal_still_grades_the_retained_body() {
 
 #[test]
 fn a_terminal_refusal_cannot_hide_later_invalid_markers() {
+    let mut e = handled_refusal_case();
+    e["calls"][0].as_object_mut().unwrap().remove("continued");
+    for name in ["valid_after_reimport", "procedural_chamfers_after_reimport"] {
+        e["expected"][name] = serde_json::json!("true");
+        assert!(
+            matches!(run_case(Path::new("unused.json"), &e), Err(Stop::Fail(why)) if why.contains(name))
+        );
+        e["expected"].as_object_mut().unwrap().remove(name);
+    }
     for marker in [
         serde_json::json!("true"),
         serde_json::json!(true),
@@ -2131,6 +2349,35 @@ fn a_discarded_face_offset_preserves_the_retained_box() {
         &serde_json::json!({"body_count": 1, "volume_mm3": 30.0 * 20.0 * 12.0}),
         serde_json::json!({"body_count": 1, "volume_mm3": 6000.0}),
     );
+}
+
+#[test]
+fn transform_face_replay_uses_the_recorded_face_order_and_reach() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let body = Arc::new(solidcore_ops::make_box([0.0; 3], [10.0; 3]).unwrap());
+    let (_, mut order) = body.to_record().unwrap();
+    order.faces.rotate_left(1);
+    let pick = body
+        .face_at(&order, [5.0, 5.0, 10.0], 1e-6)
+        .unwrap()
+        .unwrap();
+    let input = Slot {
+        body,
+        order: Some(order),
+    };
+    let mut step = serde_json::json!({"op": "transform_face", "params": {
+        "face": {"kind": "face", "picked": [{"index": pick}], "points": [[5,5,10.25]], "tolerance": 0.5},
+        "translate": [2,0,0], "origin": [5,5,10], "axis": [0,0,1], "angle": 0
+    }});
+    let run = |step: &Value| call(step, &mut [input.clone()]);
+    let no_op = run(&step).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&input.body, &no_op.body));
+    step["params"]["translate"] = serde_json::json!([0, 0, 2]);
+    let raised = run(&step).unwrap().unwrap();
+    assert!((raised.body.volume(VOLUME_ACCURACY).unwrap() - 1200.0).abs() < 1.2e-6);
+    assert!((input.body.volume(VOLUME_ACCURACY).unwrap() - 1000.0).abs() < 1e-6);
+    step["params"]["face"]["tolerance"] = serde_json::json!(0.125);
+    assert!(matches!(run(&step), Err(Stop::Fail(why)) if why.contains("outside pick tolerance")));
 }
 
 #[test]
@@ -3128,10 +3375,7 @@ fn union_all_replays_an_odd_operand_list_without_consuming_inputs() {
 #[test]
 #[ignore = "the 17 captured unions are slow; also covered by the full kernel rig"]
 fn union_all_replays_captured_cases() {
-    let fixes: Vec<String> =
-        serde_json::from_str(&std::fs::read_to_string(corpus().join("fixes.json")).unwrap())
-            .unwrap();
-    session::set_thread_fixes(fixes.iter().map(String::as_str)).unwrap();
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let mut files = Vec::new();
     entries(&corpus(), &mut files);
     files.sort();
@@ -3169,10 +3413,7 @@ fn union_all_replays_captured_cases() {
 #[test]
 #[ignore = "replays corpus cases with the rig's fixes; run with the kernel rig (--ignored)"]
 fn turn_cases_replay_their_traced_turn() {
-    let fixes: Vec<String> =
-        serde_json::from_str(&std::fs::read_to_string(corpus().join("fixes.json")).unwrap())
-            .unwrap();
-    session::set_thread_fixes(fixes.iter().map(String::as_str)).unwrap();
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let listed = known_failing();
     for (case, refused) in [
         ("cov-fillet-turn-mitre-boss-base-r1", false),
@@ -3218,6 +3459,7 @@ fn a_pre_edit_copy_failure_cannot_count_as_the_edits_refusal() {
         "transform",
         "shell",
         "offset_faces",
+        "transform_face",
         "thicken",
         "chamfer_sides",
         "stitch",
@@ -3528,7 +3770,7 @@ fn draft_replay_preserves_faces_order_parameters_and_operand() {
         (false, 0.0, -1.0),
     ] {
         let angle = sign * std::f64::consts::PI / 18.0;
-        let tangent = angle.tan();
+        let tangent = det::tan(angle);
         let volume = 24000.0 - 70.0 * tangent * (200.0 - 20.0 * neutral_z)
             + tangent * tangent * (8000.0 / 3.0 - 400.0 * neutral_z + 20.0 * neutral_z * neutral_z);
         let mut input = input.clone();
@@ -4305,10 +4547,7 @@ fn extend_sheet_metadata_and_refusal_are_distinct() {
 #[test]
 #[ignore = "the whole corpus is slow; run it with --ignored, KERNEL_CASES_AREA shards it"]
 fn kernel_cases() {
-    let fixes: Vec<String> =
-        serde_json::from_str(&std::fs::read_to_string(corpus().join("fixes.json")).unwrap())
-            .unwrap();
-    session::set_thread_fixes(fixes.iter().map(String::as_str)).unwrap();
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let listed = known_failing();
     let areas: Option<Vec<String>> = std::env::var("KERNEL_CASES_AREA").ok().map(|a| {
         a.split(',')
@@ -4372,7 +4611,7 @@ fn kernel_cases() {
     for k in listed.keys() {
         assert!(
             all.contains(k),
-            "known_failing.json lists {k}, which the corpus does not have"
+            "kernel_cases_known_failing/{k}.json lists a case the corpus does not have: delete it"
         );
     }
 
@@ -4410,6 +4649,241 @@ fn kernel_cases() {
             moved.len()
         );
     }
+}
+
+thread_local! {
+    /// The failure code of the last call the replay on this thread saw refused.
+    static REFUSED: std::cell::Cell<Option<FailureCode>> = const { std::cell::Cell::new(None) };
+}
+
+/// A failure code as an entry writes it: `{"call", "kind", "operation"}`.
+fn code_json(c: &FailureCode) -> Value {
+    serde_json::json!({"call": c.call, "kind": c.kind, "operation": c.operation})
+}
+
+/// The outcome of replaying `e`, a single entry at `entry`, against the failure code its failing
+/// call records: `same failure`, `other failure`, `builds now` or `unsupported`, as a JSON object
+/// with the code the replay failed with and the entry's.
+fn replay_entry(entry: &Path, e: &Value) -> Value {
+    let expected = e["calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|c| {
+            c["error"].is_string() && c.get("continued").and_then(Value::as_bool) != Some(true)
+        })
+        .map_or(Value::Null, |c| c["code"].clone());
+    REFUSED.with(|r| r.set(None));
+    let ran = run_case(entry, e);
+    let got = REFUSED.with(std::cell::Cell::take).map(|c| code_json(&c));
+    let (outcome, note) = match &ran {
+        Err(Stop::Unsupported(why)) => ("unsupported", why.clone()),
+        // the replay ended at a refusal where the entry's run did
+        Ok(None) => match &got {
+            Some(g) if !expected.is_null() && *g == expected => ("same failure", String::new()),
+            Some(_) => ("other failure", "refused with another code".to_owned()),
+            None => ("other failure", "refused without a code".to_owned()),
+        },
+        Ok(Some(_)) if expected.is_null() => ("builds now", String::new()),
+        Ok(Some(_)) => ("builds now", "the entry's failing call builds".to_owned()),
+        Err(Stop::Fail(why))
+            if got.is_none()
+                && why.starts_with("call ")
+                && why.contains("ran where the rig's refused") =>
+        {
+            ("builds now", why.clone())
+        }
+        Err(Stop::Fail(why)) => ("other failure", why.clone()),
+    };
+    serde_json::json!({
+        "case": e["case"],
+        "outcome": outcome,
+        "code": got,
+        "expected": expected,
+        "note": note,
+    })
+}
+
+/// Two bands on one torus can have different trims and identical surface charts. A rim's
+/// new chart must stay distinct from the other band's so the shell can restore each seam.
+#[test]
+fn a_notched_torus_band_leaves_another_bands_seam_in_place() {
+    use solidcore::offset::shell_seams::{placement, Leave, Placement};
+    use solidcore::topology::brep::seam_turn::turn_seam;
+
+    let entry = corpus().join("shell/25115-shell-half-torus-notched-at-its-seam.json");
+    let e = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    let record: Record =
+        serde_json::from_value(records(&entry, &e).remove("b12").unwrap()).unwrap();
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (body, order) = Body::from_record(&record, true).unwrap();
+    // The plane clears the top of the notch at 0.25, producing intact bands beside it.
+    let plane = Tool {
+        surface: RecordSurface::Plane {
+            origin: [0.0, 0.0, 0.30],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-502.0, 502.0]; 2],
+    };
+    let (bands, _) = split_faces(&body, &order, &[0], &[plane]).unwrap().unwrap();
+    let (record, _) = bands.to_record().unwrap();
+    let mut k = solidcore::Kernel {
+        fixes: solidcraft_fixes::solidcraft_fixes(),
+        ..Default::default()
+    };
+    let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+    let mut notched = None;
+    let mut intact = None;
+    for f in order.faces {
+        match placement(&k, &mut b, f).unwrap() {
+            Placement::Turn(preferred) => notched = Some((f, preferred)),
+            Placement::Leave(Leave::NoHole)
+                if matches!(
+                    b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    solidcore::surface::surface::SurfaceKind::Torus(_)
+                ) =>
+            {
+                intact = Some(f);
+            }
+            Placement::Leave(_) => {}
+        }
+    }
+    let (f, occupied) = notched.unwrap();
+    turn_seam(&mut k, &mut b, intact.unwrap(), *occupied.clone()).unwrap();
+    let Placement::Turn(clear) = placement(&k, &mut b, f).unwrap() else {
+        panic!("the notched rim still has room for a meridian");
+    };
+    assert!(!clear.approx_eq(&k, &occupied).unwrap());
+    assert!(!clear
+        .approx_eq(&k, b.face(f).unwrap().surface.as_ref().unwrap())
+        .unwrap());
+}
+
+/// #655 / #710: the tangent bore seam's two chamfers (the corpus case
+/// `fillets/14283-chamfer-tangent-bore-edges`, #20026) build and grade. Their rails share the
+/// seam's end vertices, which is what sets them apart from the square-to-circle loft's creases:
+/// a trace start rule that misses the seam refuses the case with "Corner Edge Computation
+/// Failure". The whole corpus is slow and ignored; this one case is not.
+#[test]
+fn the_tangent_bore_seam_chamfers_still_build() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join("fillets/14283-chamfer-tangent-bore-edges.json");
+    let text = std::fs::read_to_string(&entry).unwrap();
+    let e: Value = serde_json::from_str(&text).unwrap();
+    if let Err(stop) = run_case(&entry, &e) {
+        panic!("the bore seam case is refused: {stop:?}");
+    }
+}
+
+/// #25613: rounding across a cylinder's split must keep the rig's existing build.
+#[test]
+fn round_cylinder_wall_edge_across_the_cylinders_split_still_builds() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry =
+        corpus().join("fillets/15934-round-cylinder-wall-edge-across-the-cylinders-split.json");
+    let text = std::fs::read_to_string(&entry).unwrap();
+    let e: Value = serde_json::from_str(&text).unwrap();
+    if let Err(stop) = run_case(&entry, &e) {
+        panic!("the cylinder split case is refused: {stop:?}");
+    }
+}
+
+/// `KERNEL_CASES_ENTRY`: one entry from outside the corpus, replayed against its failure code
+/// ([`replay_entry`]). Without it, nothing runs.
+#[test]
+fn kernel_case_entry() {
+    let Some(path) = std::env::var_os("KERNEL_CASES_ENTRY") else {
+        return;
+    };
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let path = PathBuf::from(path);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|x| panic!("KERNEL_CASES_ENTRY: {}: {x}", path.display()));
+    let e: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|x| panic!("KERNEL_CASES_ENTRY: {}: {x}", path.display()));
+    let line = replay_entry(&path, &e);
+    println!("{line}");
+    if let Ok(p) = std::env::var("KERNEL_CASES_REPORT") {
+        std::fs::write(p, format!("{line}\n")).unwrap();
+    }
+    if std::env::var_os("KERNEL_CASES_REPORT_ONLY").is_none() {
+        assert_eq!(line["outcome"], "same failure", "{line}");
+    }
+}
+
+/// A 30 x 2 x 10 wall's two top edges, by their record indices, and the wall's record.
+fn wall_and_top_edges() -> (Body, Order, solidcore_record::brep::Brep, Vec<usize>) {
+    let wall = solidcore_ops::make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
+    let (record, order) = wall.to_record().unwrap();
+    let at = |v: u32| record.vertices[v as usize].point;
+    let top: Vec<usize> = (0..record.edges.len())
+        .filter(|&i| {
+            let [a, b] = record.edges[i].vertices.map(at);
+            a[2] == 10.0 && b[2] == 10.0 && a[1] == b[1] && a[0] != b[0]
+        })
+        .collect();
+    assert_eq!(top.len(), 2, "the wall has two top edges along x");
+    (wall, order, record, top)
+}
+
+/// A single entry outside the corpus (a reported failure's case) replays to the failure code its
+/// failing call records: the wall's top edges rounded 1.5, past the 1 its 2 wide top allows, are
+/// refused with the code the same call gives run directly; another code is another failure; a
+/// round that fits builds now.
+#[test]
+fn a_single_entry_replays_to_its_failure_code() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (wall, order, record, top) = wall_and_top_edges();
+    let _ = session::take_failure_code();
+    let direct = blend_ordered(
+        &wall,
+        &order,
+        Blend::Round,
+        &top,
+        &[1.5, 1.5],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    );
+    assert!(direct.is_err());
+    let code = session::take_failure_code().unwrap();
+
+    let dir = std::env::temp_dir().join(format!("kernel-case-entry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gz = std::fs::File::create(dir.join("wall.bodies.json.gz")).unwrap();
+    let mut w = flate2::write::GzEncoder::new(gz, flate2::Compression::default());
+    std::io::Write::write_all(
+        &mut w,
+        serde_json::json!({"b1": record}).to_string().as_bytes(),
+    )
+    .unwrap();
+    w.finish().unwrap();
+    let entry = |size: f64, code: Value| {
+        serde_json::json!({
+            "case": "report-wall", "area": "reports", "records": "wall.bodies.json.gz",
+            "bodies": {"b1": {"trusted": true, "keeping_splines": true}},
+            "calls": [{"op": "blend_dropping", "inputs": ["b1"],
+                "params": {"kind": "round", "sizes": [size],
+                    "edges": {"kind": "edge", "picked": top.iter().map(|i| serde_json::json!({"index": i})).collect::<Vec<_>>()}},
+                "error": "too large", "code": code}],
+            "result": [], "operation_expressible": true,
+        })
+    };
+    let path = dir.join("wall.json");
+    let same = replay_entry(&path, &entry(1.5, code_json(&code)));
+    assert_eq!(same["outcome"], "same failure", "{same}");
+    assert_eq!(same["code"], code_json(&code), "{same}");
+    let other = FailureCode {
+        operation: "another::routine",
+        ..code
+    };
+    let differs = replay_entry(&path, &entry(1.5, code_json(&other)));
+    assert_eq!(differs["outcome"], "other failure", "{differs}");
+    let fits = replay_entry(&path, &entry(0.5, code_json(&code)));
+    assert_eq!(fits["outcome"], "builds now", "{fits}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Set, a run of this binary is a case process: the case's path under the corpus.
@@ -4867,4 +5341,151 @@ fn report(graded: &[Graded], listed: &BTreeMap<String, Listed>, not_run: usize) 
         writeln!(s, "- {}/{} [{}]: {}", g.area, g.case, l.issue, g.note).unwrap();
     }
     s
+}
+
+/// solidcraft#2992 (#17896): the disk joined with its 36 twisted lofted blades passes
+/// solidcore's own check. Where a blade's lofted (free-form) face meets the disk, the edge
+/// keeps the intersector's UV curve on that face, the curve its 3D curve was fitted from.
+/// `MakeFace`'s drop of the edge onto the loft, a second fit, gave nine trims whose radii
+/// of curvature were under the check's bound (Test #13, offsets 2.9e-5 to 9.6e-5 against
+/// tolerances 1.0e-4 to 1.2e-4), and the join was refused.
+#[test]
+fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let entry = corpus().join("crashes/2992-join-disk-and-36-twisted-loft-blades.json");
+    let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    let recs = records(&entry, &e);
+    // each union_all input is a tagged copy of a copy of an operand record
+    let mut from: HashMap<String, String> = HashMap::new();
+    let mut inputs = Vec::new();
+    for call in e["calls"].as_array().unwrap() {
+        let input = call["inputs"][0].as_str().unwrap().to_owned();
+        match call["op"].as_str().unwrap() {
+            "union_all" => {
+                inputs = call["inputs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect();
+            }
+            _ => {
+                from.insert(call["outputs"][0].as_str().unwrap().to_owned(), input);
+            }
+        }
+    }
+    let bodies: Vec<Body> = inputs
+        .iter()
+        .map(|name| {
+            let mut name = name.clone();
+            while let Some(up) = from.get(&name) {
+                name.clone_from(up);
+            }
+            let record: Record = serde_json::from_value(recs[&name].clone()).unwrap();
+            let trusted = e["bodies"][&name]["trusted"].as_bool().unwrap_or(true);
+            Body::from_record(&record, trusted).unwrap().0
+        })
+        .collect();
+    assert_eq!(bodies.len(), 37);
+    let joined = union_all(bodies).unwrap();
+    let report = joined.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
+/// A bounded cliff does not excuse a separate material-adding blend on the same plate.
+#[test]
+fn tangent_cliff_still_checks_a_separate_concave_blend() {
+    use solidcore_ops::blend::blend_with;
+    use solidcore_ops::{make_box, make_cylinder, pick};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let plate = make_box([-9.0, -6.0, -9.0], [12.0, 12.0, 9.0]).unwrap();
+    let tangent = make_cylinder([0.0, 0.0, -1.0], 3.0, 18.0).unwrap();
+    let inset = make_cylinder([-6.0, 0.0, -1.0], 1.0, 18.0).unwrap();
+    let plate = boolean(plate, tangent, BooleanOp::Union).unwrap().unwrap();
+    let body = boolean(plate, inset, BooleanOp::Union).unwrap().unwrap();
+    let points = [[0.0, 3.0, 0.0], [-6.0, 1.0, 0.0]];
+    let picks = pick::edges(&body, &points, 1e-4).unwrap().unwrap();
+    let apply = |body: &Body, picks: &[usize]| {
+        blend_with(
+            body,
+            Blend::Chamfer,
+            picks,
+            &[0.75],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+    };
+    for point in points {
+        let copy = body.copy().unwrap();
+        let pick = pick::edges(&copy, &[point], 1e-4).unwrap().unwrap();
+        apply(&copy, &pick).unwrap();
+        copy.check_solid().unwrap();
+    }
+    let error = apply(&body, &picks).unwrap_err();
+    assert_eq!(error, solidcore_ops::Error::NoRoom);
+}
+
+/// The exact cone, the original tangent walls and the upper rail survive clipping.
+#[test]
+fn tangent_cliff_chamfers_keep_the_walls_and_upper_rail() {
+    use solidcore_ops::measure::PointClass;
+    use solidcore_ops::pick;
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for (name, walls) in [
+        (
+            "12060-chamfer-circular-shoulder-between-tangent-walls",
+            &[[0.0, -1.0], [0.0, 1.0]][..],
+        ),
+        (
+            "12060-chamfer-closed-shoulder-at-tangent-seam",
+            &[[1.0, 0.0]][..],
+        ),
+    ] {
+        let entry = corpus().join("fillets").join(format!("{name}.json"));
+        let case: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+        let operand: Record = serde_json::from_value(records(&entry, &case)["b1"].clone()).unwrap();
+        let (body, order) = Body::from_record(&operand, true).unwrap();
+        let mut input = [Slot {
+            body: Arc::new(body),
+            order: Some(order),
+        }];
+        let result = call(&case["calls"][0], &mut input).unwrap().unwrap();
+        let body = result.body;
+        body.check_solid().unwrap();
+        let diagonal = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(pick::edges(&body, &[[diagonal, diagonal, 0.75]], 1e-5)
+            .unwrap()
+            .is_ok());
+        assert_eq!(
+            body.classify_point([-3.375, 0.0, 0.375]).unwrap(),
+            PointClass::OnBoundary,
+            "{name}: conical face at half height"
+        );
+        for &[x, y] in walls {
+            let point = |normal| [normal * x + 0.5 * y, normal * y + 0.5 * x, 0.375];
+            for (distance, class) in [
+                (2.98, PointClass::Inside),
+                (3.0, PointClass::OnBoundary),
+                (3.02, PointClass::Outside),
+            ] {
+                assert_eq!(
+                    body.classify_point(point(distance)).unwrap(),
+                    class,
+                    "{name}: original side wall at {x}, {y}"
+                );
+            }
+        }
+    }
+}
+
+/// #24852's stored body preserves its original geometry, picks and tolerances.
+/// All three formerly refused walls must build; the 1.5 mm result is graded
+/// against the independently derived plate-minus-cavity volume in the entry.
+#[test]
+fn a_round_ended_plate_record_shells_with_an_edge_tube() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join("shell/24852-shell-round-ended-plate-open-past-its-arc.json");
+    let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    run_case(&entry, &e).unwrap();
 }

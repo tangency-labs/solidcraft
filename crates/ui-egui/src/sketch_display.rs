@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::render::{PixelCurveView, SampledPath, SamplingBudget, SamplingQuality, sample_segment, sample_segment_unclipped};
 use solidcraft_engine::sketch::Sketch;
@@ -30,8 +30,8 @@ pub fn pixel_view(proj: &Proj, ppp: f32) -> PixelCurveView {
 /// The pieces a curve is drawn and picked from. An infinite line (#1359) reaches across the whole
 /// view: through the point of its line nearest the view's centre, far past the view each way
 /// (the sampler clips it to the view). Only the display changes: the line keeps its two points.
-fn display_segs(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj) -> Vec<solidcore_record::Seg2> {
-    use solidcore_record::Seg2;
+fn display_segs(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj) -> Vec<cad_values::Seg2> {
+    use cad_values::Seg2;
     let segs = sketch.exact_segs(index).unwrap_or_else(|| sketch.segs(index));
     if !sketch.curves.get(index).is_some_and(|c| c.infinite) {
         return segs;
@@ -54,12 +54,45 @@ fn display_segs(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj) -> Ve
         .collect()
 }
 
+/// The line type and dash phase for one displayed piece. A projected or fixed curve keeps its
+/// own line type even when the viewport colours it by its status.
+pub fn stroke_pattern(sketch: &Sketch, index: usize, plane: &Plane, piece: &[Vec3]) -> (u8, f64) {
+    let mode = sketch.curves.get(index).map_or(0, |curve| if curve.centerline { 2 } else { u8::from(curve.construction) });
+    (mode, dash_phase(sketch, index, plane, piece))
+}
+
+/// Where the dash pattern stands at the first point of `piece`, a drawn piece of curve `index`
+/// ([`solidcraft_engine::render::dash_phase`]): a straight curve cut to the view keeps its dashes
+/// in place on the line while the view pans.
+pub fn dash_phase(sketch: &Sketch, index: usize, plane: &Plane, piece: &[Vec3]) -> f64 {
+    match sketch.exact_segs(index).unwrap_or_else(|| sketch.segs(index)).as_slice() {
+        [segment] => solidcraft_engine::render::dash_phase(segment, plane, piece),
+        _ => 0.0,
+    }
+}
+
 pub fn curve_with_budget(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj, ppp: f32, budget: &mut SamplingBudget) -> SampledPath {
+    curve_with_budget_placed(sketch, index, plane, proj, ppp, budget, None)
+}
+
+/// [`curve_with_budget`], with each piece moved by `placed` first: a drawing preview put down by
+/// the Insert SVG/DXF window's placement without importing the drawing again. Sampling happens
+/// after the move, so the curve is drawn as the import would put it, perspective and all.
+pub fn curve_with_budget_placed(
+    sketch: &Sketch,
+    index: usize,
+    plane: &Plane,
+    proj: &Proj,
+    ppp: f32,
+    budget: &mut SamplingBudget,
+    placed: Option<&dyn Fn(cad_values::Seg2) -> cad_values::Seg2>,
+) -> SampledPath {
     let segments = display_segs(sketch, index, plane, proj);
     let mut local = SamplingBudget::new(budget.remaining_vertices.min(4096), budget.remaining_nodes.min(65_536));
     let initial = local.clone();
     let mut out = SampledPath { parts: Vec::new(), quality: SamplingQuality::Complete, vertex_count: 0 };
     for segment in segments {
+        let segment = placed.map_or(segment, |f| f(segment));
         let sampled = sample_segment(&segment, plane, &pixel_view(proj, ppp), &mut local);
         if sampled.quality != SamplingQuality::Complete {
             out.quality = sampled.quality;

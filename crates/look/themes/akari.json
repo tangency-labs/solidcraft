@@ -2,7 +2,7 @@
   "order": 220,
   "provenance": "Maps the Okibi design system",
   "base": "light",
-  "colors": {
+    "colors": {
     "accent": "#c63a00",
     "accent_soft": "#e8d0c3",
     "agent_busy": "#015ba6",
@@ -171,6 +171,7 @@
     "sheet_soft": "#dee2e3",
     "sketch": "#015ba6",
     "sketch_accent": "#2d713b",
+    "sketch_group": "#5844bc",
     "sketch_centerline": "#403d38",
     "sketch_construction": "#7d6535",
     "sketch_fixed": "#13110e",
