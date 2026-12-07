@@ -20257,10 +20257,11 @@ fn scale_keeps_thread(t: &ThreadInfo, origin: Vec3, eff: [f64; 3]) -> bool {
 }
 
 /// Scaling a body by any factor other than 1 invalidates its thread records (the scaled faces no
-/// longer match the recorded standard diameter, pitch, or axis). Drop them and warn once per
+/// longer match the recorded standard diameter, pitch, or axis), cosmetic and modelled alike: a
+/// scaled groove is no longer that standard thread either (#27481). Drop them and warn once per
 /// scaled body that carried threads.
 fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: Vec3, k: [f64; 3], warning: &mut Option<String>) {
-    if st.threads.is_empty() || bodies.is_empty() || k == [1.0, 1.0, 1.0] {
+    if (st.threads.is_empty() && st.modelled_threads.is_empty()) || bodies.is_empty() || k == [1.0, 1.0, 1.0] {
         return;
     }
     let mut unique: Vec<&str> = Vec::new();
@@ -20292,6 +20293,19 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
         dropped_by_body.entry(key).or_default().push(t.designation.clone());
         false
     });
+    for made in st.modelled_threads.values_mut() {
+        made.retain(|t| {
+            let Some((&key, &count)) = counts.get_key_value(t.body.as_str()) else {
+                return true;
+            };
+            if scale_keeps_thread(t, origin, eff_of(count)) {
+                return true;
+            }
+            dropped_by_body.entry(key).or_default().push(t.designation.clone());
+            false
+        });
+    }
+    st.modelled_threads.retain(|_, made| !made.is_empty());
     for name in unique {
         let Some(dropped) = dropped_by_body.get(name) else { continue };
         match dropped.as_slice() {
@@ -29681,9 +29695,10 @@ fn lost_turn_line(origin: Vec3, axis: Vec3, why: String, warning: &mut Option<St
 /// The thread record is the thread's place on the body. A plain move carries the body and would
 /// leave that place behind, so the record is carried by the same motion and stays the thread
 /// feature's. The body transform runs once per listing, so a name listed more than once takes
-/// the motion once for each; a step the motion cannot place leaves the record as it was.
+/// the motion once for each; a step the motion cannot place leaves the record as it was. A
+/// modelled thread's record is carried as a cosmetic one's is (#27481).
 fn move_threads(st: &mut ModelState, bodies: &[crate::BodyName], m: &Mat) {
-    for t in &mut st.threads {
+    for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()) {
         let n = bodies.iter().filter(|name| **name == t.body).count();
         let mut moved = (n > 0).then(|| t.clone());
         for _ in 0..n {
