@@ -1261,6 +1261,34 @@ mod tests {
         eprintln!("{stats:?}");
         assert_eq!(stats.len(), 8);
     }
+
+    /// Independent input verification for `gen0344`, whose golden changed from
+    /// `[0.0, 0.0, 1e20]` to `[0.0, 1.0, 0.0]` under exact B-spline coincidence.
+    #[test]
+    fn gen0344_coinc_inputs_are_exact_bspline_clones() {
+        let case = crate::case::regression_case(&Runner, "gen0344");
+        let i: Inputs = case.parse().expect("inputs");
+        eprintln!("gen0344 surface: {:?}", i.surface);
+        eprintln!("gen0344 op: {:?}", i.op);
+        let OpIn::Coinc {
+            same,
+            other,
+            tol,
+            whole,
+        } = &i.op
+        else {
+            panic!("gen0344 is not OpIn::Coinc");
+        };
+        let s1_json = serde_json::to_value(&i.surface).unwrap();
+        let s2_json = serde_json::to_value(other).unwrap();
+        eprintln!(
+            "gen0344 same={same} whole={whole} tol={tol:e} inputs_equal={}",
+            s1_json == s2_json
+        );
+        assert_eq!(s1_json, s2_json, "gen0344 surfaces should be identical clones");
+        let row = rust_run(&i).unwrap_or_else(|_| panic!("rust_run gen0344 failed"));
+        assert_eq!(row, [0.0, 1.0, 0.0]);
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BssIn {
