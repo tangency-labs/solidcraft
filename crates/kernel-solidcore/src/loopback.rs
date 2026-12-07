@@ -1557,6 +1557,23 @@ mod tests {
         assert_eq!(given.faces.len(), made.face_count());
     }
 
+    /// A body a registered kernel made measures its size as solidcore measures its own (its
+    /// vertices and points along its edges), not by its box, which is bigger where a face bulges
+    /// past its edges: the same size, so the same tolerances and display mesh as solidcore's.
+    #[test]
+    fn a_held_result_measures_its_size_as_solidcore_does() {
+        let shapes = [
+            boxed(),
+            crate::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 10.0).unwrap(),
+            crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap(),
+            crate::torus(Vec3::new(0.0, 0.0, 0.0), 6.0, 1.5).unwrap(),
+        ];
+        for made in shapes {
+            let held = Body::held(LoopbackKernel::hold_made(made.clone()));
+            assert_eq!(held.size().to_bits(), made.size().to_bits(), "{} faces", made.face_count());
+        }
+    }
+
     #[test]
     fn a_body_held_already_is_held_as_it_is() {
         let held = hold(boxed());
