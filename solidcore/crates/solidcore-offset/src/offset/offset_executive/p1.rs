@@ -1446,6 +1446,14 @@ impl OffsetExecutive {
                 ))?;
                 let domain = new_surface.natural_uv_domain_with_nurb(kernel)?;
                 crate::topology::face::p2::set_uv_domain(brep, f, &domain)?;
+                // Not upstream: the net is the offset surface's own parametrisation (the base's,
+                // `certified_offset`), so the UV trims the face's uses hold on the offset surface
+                // are its trims on the net too; they are kept across the swap, as a record's
+                // blend keeps its trims when its definition is adopted. Dropping the edges' curves
+                // onto the net again (upstream) turned exact trims (an iso line of two points) into
+                // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
+                // (solidcore#3551, T-5010 and T-5017's thinner walls).
+                let kept = held_uv_trims(brep, f)?;
                 // swap the approx surface for the exact offset surface
                 crate::topology::brep::p2::replace_surface(
                     kernel,
@@ -1455,7 +1463,20 @@ impl OffsetExecutive {
                     new_surface,
                     face_ref,
                     crate::topology::brep::p2::OldSurface::AddToDeletedList,
+                    false,
+                )?;
+                for (eu, trim) in kept {
+                    brep.edgeuse_mut(eu)?.uv_trim_curve = Some(trim);
+                }
+                // the uses without a trim get one, and the vertices their gaps (upstream's
+                // `CreateUVTrimCurves` of the swap, which keeps a use's trim where it has one)
+                crate::topology::face::p3::create_uv_trim_curves_notified(
+                    kernel,
+                    brep,
+                    f,
                     true,
+                    None,
+                    Some(env),
                 )?;
                 ignore_status(face3::notify(
                     brep,
@@ -4992,6 +5013,17 @@ fn iso_between_vertices(
         }
     }
     Ok(Some(iso))
+}
+
+/// The UV trims the uses of face `f`'s loops hold, each with its use.
+fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
+    let mut held = Vec::new();
+    for eu in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
+        if let Some(c) = brep.edgeuse(eu)?.uv_trim_curve.as_ref() {
+            held.push((eu, c.clone()));
+        }
+    }
+    Ok(held)
 }
 
 #[cfg(test)]
