@@ -41,7 +41,9 @@
 //!
 //! The faces' and the leader's polynomial pieces are those [`super::certificate::gn_enclose`]
 //! takes (the middle's, continued: the stations hold their knots). A face that is a blend by
-//! its definition is not enclosed here (the caller keeps the interval enclosure).
+//! its definition takes its partials' Taylor expansion at the feet's middle
+//! ([`super::definition_box::definition_partials_tm`]); where that is refused the caller
+//! keeps the interval enclosure.
 //!
 //! | Rust                       | Interval form (`certificate.rs`) |
 //! |----------------------------|-----------------------------------|
@@ -58,6 +60,7 @@
 //! module's own copies had (tangency-labs/solidcraft#15140).
 
 use super::certificate::{inverse4, Enclosure, GnLaw, NurbsCurve, SpanAt};
+use super::definition_box::{definition_partials_tm, GnDefFace};
 use super::form::binom;
 use super::interval::{cmax, round_down, round_up, Ivl};
 use super::series::{Ser, Trunc, VSer, MAX_S, V3};
@@ -521,6 +524,7 @@ pub fn gn_enclose_tm(
     law: Option<&GnLaw<'_>>,
     mid: f64,
     seed: &[Ser<Ivl>; 4],
+    defs: [Option<&mut GnDefFace<'_>>; 2],
 ) -> Result<Option<Enclosure>> {
     crate::profile::profile_scope!(k, "blend::certificate::gn_enclose_tm");
     k.check_cancelled(OP)?;
@@ -539,13 +543,19 @@ pub fn gn_enclose_tm(
     let (leader, tangent) = tm_try!(leader_series_tm(leader_n, mid, delta, tr, at.leader));
     let [ku0, ku1] = at.ku;
     let [kv0, kv1] = at.kv;
-    let partials = |x: &[Ft; 4], lk: usize| -> Result<[Partials<Ft>; 2]> {
+    let [mut d0, mut d1] = defs;
+    let mut partials = |x: &[Ft; 4], lk: usize| -> Result<[Partials<Ft>; 2]> {
         let [n0, n1] = faces_n;
         let [x0, x1, x2, x3] = *x;
-        Ok([
-            nurbs_partials_tm(n0, ku0, kv0, x0, x1, lk)?,
-            nurbs_partials_tm(n1, ku1, kv1, x2, x3, lk)?,
-        ])
+        let p0 = match d0.as_deref_mut() {
+            Some(d) => definition_partials_tm(k, d, n0, ku0, kv0, x0, x1, lk)?,
+            None => nurbs_partials_tm(n0, ku0, kv0, x0, x1, lk)?,
+        };
+        let p1 = match d1.as_deref_mut() {
+            Some(d) => definition_partials_tm(k, d, n1, ku1, kv1, x2, x3, lk)?,
+            None => nurbs_partials_tm(n1, ku1, kv1, x2, x3, lk)?,
+        };
+        Ok([p0, p1])
     };
 
     // the tube's polynomial: the middle's coefficients, x_j(m) (delta t)^j
