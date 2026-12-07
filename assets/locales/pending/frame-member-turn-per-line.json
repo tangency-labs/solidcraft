@@ -1,0 +1,11 @@
+{
+  "en": {
+    "ui.frame.member_turn_more": "Turn another 90°"
+  },
+  "de": {
+    "ui.frame.member_turn_more": "Um weitere 90° drehen"
+  },
+  "fr": {
+    "ui.frame.member_turn_more": "Tourner de 90° de plus"
+  }
+}

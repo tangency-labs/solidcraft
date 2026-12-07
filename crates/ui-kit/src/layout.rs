@@ -1009,6 +1009,41 @@ pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32) ->
     response.union(row)
 }
 
+/// [`list_row_inked`] for an item with its own turn about itself, `turn` degrees: before the remove action, an
+/// angle box (in `accent` when the turn is not 0) and a button that turns it another 90°. Returns the remove action's
+/// Response and the turn when the box or the button changed it.
+/// Tokens: `control_height, space_4, space_8, font_label, accent; icon-button tokens`.
+pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, turn: f64) -> (Response, Option<f64>) {
+    let t = Tokens::get();
+    let h = row_height();
+    let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), h), egui::Sense::hover());
+    let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - h).max(rect.left()), rect.top()), rect.max);
+    let spin = egui::Rect::from_min_max(egui::pos2((remove.left() - h).max(rect.left()), rect.top()), egui::pos2(remove.left(), rect.bottom()));
+    let box_left = (spin.left() - t.space_4 - t.control_height * 2.5).max(rect.left());
+    let field = egui::Rect::from_min_max(egui::pos2(box_left, rect.top()), egui::pos2((spin.left() - t.space_4).max(box_left), rect.bottom()));
+    let label = egui::Rect::from_min_max(rect.min, egui::pos2((field.left() - t.space_8).max(rect.left()), rect.bottom()));
+    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
+    let row = if elided { row.backing_on_hover_text(text) } else { row };
+    let mut value = turn;
+    let typed = ui
+        .push_id((key, "turn"), |ui| {
+            let mut boxed = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            if turn != 0.0 {
+                boxed.visuals_mut().override_text_color = Some(t.accent);
+            }
+            named_control(&mut boxed, "Turn", |ui| super::angle_field(ui, &mut value)).changed()
+        })
+        .inner;
+    let more = ui.push_id((key, "turn_more"), |ui| super::icon_button_at(ui, spin, "spin", "Turn another 90°")).inner;
+    let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
+    solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:turn"), spin.center());
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:turn_box"), field.center());
+    let turned = if more.clicked() { Some((value + 90.0).rem_euclid(360.0)) } else { (typed && value.is_finite()).then_some(value) };
+    (response.union(row), turned)
+}
+
 /// Full-width rule; Tokens: dialog_rule. Use between groups without extra padding.
 /// Full-width rule without extra padding. Tokens: `dialog_rule`.
 pub fn divider(ui: &mut Ui, key: &str) {

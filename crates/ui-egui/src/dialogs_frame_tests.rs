@@ -703,6 +703,54 @@ fn sync(app: &SolveApp, d: &mut Dialog) {
     d.inputs = inputs;
 }
 
+/// Each line's row of the open Path list has the member's own turn: its ↻ button turns the member another 90°, its
+/// box takes a typed turn, and the command takes them as `turns`, by line (none for an unturned line). Edit Feature
+/// brings them back.
+#[test]
+fn a_path_rows_turn_button_and_box_set_the_members_own_turn() {
+    let mut h = crate::scenario::Harness::new();
+    for (id, p) in frame_commands() {
+        h.app.run(id, p).unwrap();
+    }
+    let lines = frame_lines(&h.app);
+    h.app.session.selection = lines[..2].iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.step(&json!({"call": "ui.start", "params": {"command": "frame.member"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().preview_enabled = false;
+    let click = |h: &mut crate::scenario::Harness, handle: &str| {
+        h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+        h.frames(2);
+    };
+    let turns = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("turns").cloned();
+    if crate::scenario::handle_at("dialog:list:Path:1:turn").is_none() {
+        click(&mut h, "dialog:list_toggle:Path");
+    }
+    assert_eq!(turns(&h), None, "no turn: none sent");
+    click(&mut h, "dialog:list:Path:1:turn");
+    assert_eq!(turns(&h), Some(json!({(lines[1].clone()): 90.0})));
+    click(&mut h, "dialog:list:Path:1:turn");
+    assert_eq!(turns(&h), Some(json!({(lines[1].clone()): 180.0})), "another 90°");
+    click(&mut h, "dialog:list:Path:0:turn_box");
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "45"})).unwrap();
+    // Tab leaves the box, which takes what was typed (Enter would be the dialog's OK).
+    h.step(&json!({"key": "Tab"})).unwrap();
+    h.frames(2);
+    assert_eq!(turns(&h), Some(json!({(lines[0].clone()): 45.0, (lines[1].clone()): 180.0})));
+    // Two more quarter turns of the second line make a whole turn: none.
+    for _ in 0..2 {
+        click(&mut h, "dialog:list:Path:1:turn");
+    }
+    assert_eq!(turns(&h), Some(json!({(lines[0].clone()): 45.0})));
+    click(&mut h, "dialog:list:Path:1:turn");
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    run_all(&mut h.app, c);
+    let f = h.app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&h.app, f, None).unwrap();
+    assert_eq!(member(&mut e).turns, [(lines[0].clone(), 45.0), (lines[1].clone(), 90.0)].into());
+    assert_eq!(apply_commands(&h.app, &e).unwrap()[0].1["params"]["turns"], json!({(lines[0].clone()): 45.0, (lines[1].clone()): 90.0}));
+}
+
 /// The dial of an angle-section post: on the post's profile's box centre (off its line: the line
 /// is on a corner), at mid-length, along the line.
 #[test]
