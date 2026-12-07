@@ -113,6 +113,12 @@ impl ImportCache {
         )
     }
 
+    /// A cache of its own in the folder `name` inside this one, with the same budget: entries
+    /// there never evict this cache's, nor these theirs.
+    pub fn within(&self, name: &str) -> Self {
+        Self { directory: self.directory.join(name), budget: self.budget }
+    }
+
     /// The key of the model this build evaluated for the design `document` (its JSON as read from
     /// the file) opened from `file`: what an open that had to rebuild the design keeps, so the next
     /// open of the same design in this build takes it instead of rebuilding again. The file's path

@@ -416,7 +416,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&CLEAR_IMPORT_CACHE_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ImportCacheClearResult>)
-        .params("→ removed: number of local cached imports deleted; leaves open designs and remembered stand-up answers unchanged"),
+        .params("→ removed: number of local cached imports (and models kept for designs opened here) deleted; leaves open designs and remembered stand-up answers unchanged"),
 ];
 
 const CLEAR_IMPORT_CACHE_CONTRACT: crate::schema::TypedContract<crate::schema::file::ImportCacheClearParams> = crate::schema::TypedContract::new();
@@ -457,7 +457,11 @@ pub fn use_step_import_store() {
 }
 
 fn clear_import_cache(_: &mut Session, _: &Value) -> Result<Value> {
-    let removed = import_cache().map(|cache| cache.clear()).transpose().map_err(|e| EngineError::Other(e.to_string()))?.unwrap_or(0);
+    let mut removed = 0;
+    // The models kept for designs opened here go with the imports ([`OpenedEvaluation`]).
+    for cache in import_cache().into_iter().flat_map(|cache| [cache.within(OPENED_DESIGNS), cache]) {
+        removed += cache.clear().map_err(|e| EngineError::Other(e.to_string()))?;
+    }
     Ok(json!({"removed": removed}))
 }
 
@@ -2533,6 +2537,10 @@ pub(super) fn reuse_kept(p: &Value) -> Result<bool> {
     }
 }
 
+/// The folder in the local import cache ([`import_cache`]) that keeps the models of designs
+/// opened here ([`OpenedEvaluation`]), so they never push the imports out, nor these them.
+const OPENED_DESIGNS: &str = "opened-designs";
+
 /// The model this build evaluated for a design whose file keeps none it can take (another
 /// version saved it, or saved it without one): kept in the local import cache ([`import_cache`],
 /// disposable application data) the first time an open rebuilds the design, so every later open
@@ -2554,7 +2562,7 @@ impl OpenedEvaluation {
         if has_model {
             return None;
         }
-        let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?;
+        let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS);
         let file = super::design_link::absolute(std::path::Path::new(path));
         let key = solidcraft_io::ImportCache::design_key(doc.to_json().as_bytes(), &file.to_string_lossy());
         let model = cache.read(&key).map(|(_, model, _)| model);
