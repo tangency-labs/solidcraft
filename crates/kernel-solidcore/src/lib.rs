@@ -1238,6 +1238,25 @@ pub fn kernel_route() -> KernelRoute {
     KernelRoute { route, versions }
 }
 
+/// The route this process runs, as a design records it (`docs/design/kernel-layer.md` §5): each
+/// operation not on solidcore by name, `*` for the kernel asked first for the rest
+/// ([`solidcraft_kernel_api::route::Route::spelling`]). Empty on the all-solidcore route, so a
+/// design built on it records nothing; a backend the router runs itself (the loopback, Open
+/// CASCADE) is `*` then.
+pub fn route_spelling() -> std::collections::BTreeMap<String, String> {
+    let spelling = solidcraft_kernel_api::asked::route().spelling();
+    match active_backend() {
+        backend if spelling.is_empty() && backend != "solidcore" => std::collections::BTreeMap::from([("*".to_owned(), backend.to_owned())]),
+        _ => spelling,
+    }
+}
+
+/// A route a design records ([`route_spelling`]) in words, for what a report says: `all
+/// solidcore` for an empty one.
+pub fn route_spelling_words(spelling: &std::collections::BTreeMap<String, String>) -> String {
+    solidcraft_kernel_api::route::Route::from_spelling(spelling).0.words()
+}
+
 /// The backend whose persistent geometry caches can be trusted. An experimental
 /// process that explicitly changes kernels cannot safely label older geometry.
 pub fn persistent_cache_backend() -> Option<&'static str> {
