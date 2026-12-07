@@ -148,3 +148,42 @@ fn a_complex_conversion_factor_is_read_from_its_measure_record() {
     let got = read(&ex).first().and_then(|s| s.density);
     assert!(got.is_some_and(|d| (d - expected).abs() <= 1e-12 * expected), "{got:?} vs {expected}");
 }
+
+/// An inch given by a complex conversion factor whose first record is an empty
+/// `LENGTH_MEASURE_WITH_UNIT()` (#25169 review, raised by CodeRabbit): its value and unit are its
+/// `MEASURE_WITH_UNIT` record's, 25.4 mm, so 2.0 lb/in³ reads as with a simple factor.
+#[test]
+fn a_complex_length_factor_is_read_from_its_measure_record() {
+    let units = "#60=DERIVED_UNIT((#61,#62));\n#61=DERIVED_UNIT_ELEMENT(#65,1.);\n#62=DERIVED_UNIT_ELEMENT(#68,-3.);\n\
+                 #63=DIMENSIONAL_EXPONENTS(0.E0,1.E0,0.E0,0.E0,0.E0,0.E0,0.E0);\n\
+                 #64=MASS_MEASURE_WITH_UNIT(MASS_MEASURE(4.536E-1),#2);\n\
+                 #65=( CONVERSION_BASED_UNIT('POUND',#64) MASS_UNIT() NAMED_UNIT(#63) );\n\
+                 #66=DIMENSIONAL_EXPONENTS(1.E0,0.E0,0.E0,0.E0,0.E0,0.E0,0.E0);\n\
+                 #67=( LENGTH_MEASURE_WITH_UNIT() MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54E1),#1) );\n\
+                 #68=( CONVERSION_BASED_UNIT('INCH',#67) LENGTH_UNIT() NAMED_UNIT(#66) );\n";
+    let ex = part(&(material(100, "#12", "AMS4928", "Titanium 6-4", "2.0", "#60") + units));
+    let expected = 2.0 * 453.6 / (2.54 * 2.54 * 2.54);
+    let got = read(&ex).first().and_then(|s| s.density);
+    assert!(got.is_some_and(|d| (d - expected).abs() <= 1e-12 * expected), "{got:?} vs {expected}");
+}
+
+/// A density per cubic length unit whose size the file does not state (a context-dependent unit,
+/// or a conversion to one) is not read, rather than taken per cubic millimetre (#25169 review,
+/// raised by CodeRabbit): the material keeps its name and has no density.
+#[test]
+fn a_density_per_a_length_of_unknown_size_is_not_read() {
+    let per = |length: &str| {
+        format!(
+            "#60=DERIVED_UNIT((#61,#62));\n#61=DERIVED_UNIT_ELEMENT(#2,1.);\n#62=DERIVED_UNIT_ELEMENT(#70,-3.);\n\
+             #69=DIMENSIONAL_EXPONENTS(1.E0,0.E0,0.E0,0.E0,0.E0,0.E0,0.E0);\n{length}"
+        )
+    };
+    let context_dependent = per("#70=( CONTEXT_DEPENDENT_UNIT('block') LENGTH_UNIT() NAMED_UNIT(#69) );\n");
+    let converted = per("#71=( CONTEXT_DEPENDENT_UNIT('block') LENGTH_UNIT() NAMED_UNIT(#69) );\n\
+                         #72=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.),#71);\n\
+                         #70=( CONVERSION_BASED_UNIT('two blocks',#72) LENGTH_UNIT() NAMED_UNIT(#69) );\n");
+    for units in [context_dependent, converted] {
+        let ex = part(&(material(100, "#12", "Steel", "Steel", "1.", "#60") + &units));
+        assert_eq!(read(&ex), vec![Stated { target: Target::Definition(12), name: Some("Steel".into()), density: None }], "{units}");
+    }
+}
