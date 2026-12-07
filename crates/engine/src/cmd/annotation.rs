@@ -77,7 +77,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
-        .icon("new").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
+        .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Model Feature Control Frame", crate::checked!("annotation.frame.edit", frame_edit))
         .icon("edit").contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("inspect").noundo().read_only().contract(&FRAME_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("frame: id → the saved record, its text, the faces and edges it references by persistent name, its status (a lost reference reads lost and is kept) and why it needs attention. Read-only."),
     CommandSpec::new(DATUM_ADD, "Add Model Datum Feature", crate::checked!("annotation.datum.add", datum_add))
-        .icon("new").contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
+        .at("SOLID", "INSPECT").icon("drawing_datum").contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls (as annotation.frame.add); at: [x, y] the middle of the box's lower side, mm on the plane; letters?: one or two capitals without I, O and Q, not used in the component (default: the next free letter); dry_run? → the datum feature. One undo step."),
     CommandSpec::new(DATUM_EDIT, "Edit Model Datum Feature", crate::checked!("annotation.datum.edit", datum_edit))
         .icon("edit").contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
@@ -131,6 +131,12 @@ fn view_axes(view: &str) -> Option<(Vec3, Vec3, &'static str)> {
         "left" => (v(0.0, -1.0, 0.0), v(0.0, 0.0, 1.0), "Left"),
         _ => return None,
     })
+}
+
+/// The plane `annotation.plane.add {on: {view}}` makes for standard view `view`: square to it,
+/// through the origin, Z up.
+pub fn view_plane(view: &str) -> Option<Plane> {
+    view_axes(view).map(|(x, y, _)| Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y })
 }
 
 fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
