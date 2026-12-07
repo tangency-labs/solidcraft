@@ -2362,7 +2362,7 @@ mod tests {
         assert_eq!(h.app.ui.tab, "ANNOTATE", "the tab stays");
         // The 3D Brush draws in its own ink sketch, outside the mode, and the Annotate tab stays.
         h.app.start("sketch.brush_3d");
-        sync_context(&mut h.app);
+        h.frames(3);
         assert!(focused_sketch(&h.app).is_some() && !h.app.session.annotating());
         assert_eq!(h.app.ui.tab, "ANNOTATE", "no Sketch tab for the brush");
     }
