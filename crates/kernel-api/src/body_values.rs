@@ -1,7 +1,8 @@
 //! The plain answers of a body's queries, which name no kernel: the closest points between two
 //! bodies ([`BodyDistance`]) and the faces or edges a measurement is on ([`Members`]), where a
 //! point lies against a body ([`PointClass`]), and a face's surface by its kernel's own label
-//! ([`FaceLabel`]). Moved unchanged from solidcore's adapter, which re-exports them, so a build
+//! ([`FaceLabel`]), and the sides of a plane through a point that enter its material
+//! ([`MaterialSides`]). Moved unchanged from solidcore's adapter, which re-exports them, so a build
 //! with no kernel names them too.
 
 use cad_values::Vec3;
@@ -49,4 +50,14 @@ pub enum FaceLabel {
     Spline,
     /// Any other surface, a face of a mesh body, or an index past the body's faces.
     Other,
+}
+
+/// Which sides of the plane through a point with a given normal immediately enter a body's
+/// material (a body's `material_sides_at`): `negative` for `-normal`, `positive` for `+normal`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaterialSides {
+    /// Material lies immediately on the `-normal` side.
+    pub negative: bool,
+    /// Material lies immediately on the `+normal` side.
+    pub positive: bool,
 }

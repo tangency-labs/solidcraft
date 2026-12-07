@@ -12,7 +12,7 @@ use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::{FaceHit, HeldBody, MembersClosest, PlaneDirection, SquareFaceLevel};
 
 pub use solidcraft_kernel_api::BoolOp;
-pub use solidcraft_kernel_api::body_values::{BodyDistance, FaceLabel, Members, PointClass};
+pub use solidcraft_kernel_api::body_values::{BodyDistance, FaceLabel, MaterialSides, Members, PointClass};
 
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
@@ -156,6 +156,21 @@ impl Body {
     /// Always, in the stub build.
     pub fn closest_to_edge_of(&self, _faces: &[usize], _edges: &[usize], _other: &Body, _edge: usize) -> Result<Option<MembersClosest>> {
         refused("closest to an edge")
+    }
+
+    /// Whether the stub answers exact queries of the body: never, it holds no exact form (its
+    /// kernel answers through the probe interface it gives, or not at all).
+    #[must_use]
+    pub fn takes_exact_queries(&self) -> bool {
+        false
+    }
+
+    /// Which sides of the plane through `p` with normal `normal` enter the body's material.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn material_sides_at(&self, _p: Vec3, _normal: Vec3) -> Result<MaterialSides> {
+        refused("material sides")
     }
 
     /// The plane flat face `index` lies on: none, since the stub numbers no faces.
