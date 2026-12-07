@@ -86,6 +86,14 @@ impl Body {
         refused("a body from its record")
     }
 
+    /// The body's record.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it numbers no body's record.
+    pub fn try_record(&self) -> Result<&solidcraft_kernel_api::record::brep::Brep> {
+        refused("the body's record")
+    }
+
     /// Whether solidcore's operation `what` can run on this body: never, in the stub build.
     ///
     /// # Errors
@@ -498,6 +506,7 @@ mod tests {
         assert!(!splitface::has_cap_at(&body, &Plane::XY, 0.0, 1.0));
         assert!(body.tolerance().is_nan());
         assert_eq!(body.validity(), vec![NO_KERNEL.to_owned()]);
+        assert!(body.try_record().is_err());
         assert_eq!(body.require_brep("a lip"), Err(KernelError::Failed(format!("a lip: {NO_KERNEL}"))));
         assert!(brep_record(&body).is_err() && shared_brep_record(&body).is_err());
         assert_eq!(guard("lip", || Ok(3)), Ok(3));
