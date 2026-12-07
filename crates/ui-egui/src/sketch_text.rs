@@ -545,7 +545,6 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
         [ink.r(), ink.g(), ink.b()]
     });
     let mut color_activated = false;
-    let color_enabled = !automatic;
 
     let mut fields = vec![
         Field::control(
@@ -603,13 +602,16 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
             },
         ),
     ];
-
-    fields.push(Field::accessory("color_automatic", Accessory::LabeledToggle { label: "Color", caption: "Automatic", value: &mut automatic }));
-
-    fields.push(
-        Field::accessory("color", Accessory::ColorWheel { label: "sketch.brush_3d.custom_color", rgb: &mut rgb, activated: &mut color_activated })
-            .enabled(color_enabled),
-    );
+    fields.push(Field::accessory(
+        "color",
+        Accessory::ColorWheelToggle {
+            label: "Color",
+            caption: "Automatic",
+            rgb: &mut rgb,
+            automatic: &mut automatic,
+            activated: &mut color_activated,
+        },
+    ));
     let on_path = k.style.path.is_some();
     let (xy, rest) = k.values.split_at_mut(2);
     if let [x, y] = xy {

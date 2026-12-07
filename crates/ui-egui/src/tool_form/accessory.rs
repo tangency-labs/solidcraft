@@ -219,6 +219,19 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             *activated = response.clicked();
             *control_rect = Some(response.rect);
         }
+        Accessory::ColorWheelToggle { label, caption, rgb, automatic, activated } => {
+            let size = egui::Vec2::splat(solidcraft_theme::Tokens::get().control_height);
+
+            kit::row(ui, label, |ui| {
+                ui.add_enabled_ui(!*automatic, |ui| {
+                    let response = kit::color_wheel_field(ui, size, rgb, solidcraft_ui_text::tr_by_id("sketch.brush_3d.custom_color"));
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+                    *activated = response.clicked();
+                });
+
+                kit::checkbox(ui, caption, automatic);
+            });
+        }
         Accessory::Paint { rgb, alpha, label, caption } => {
             kit::row(ui, label, |ui| {
                 if let Some(alpha) = alpha {
