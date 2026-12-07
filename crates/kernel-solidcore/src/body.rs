@@ -631,85 +631,9 @@ pub fn placed_mesh(m: &Mesh, t: &[[f64; 4]; 4]) -> Option<Mesh> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum FaceSource {
-    ExtrudeSide {
-        segment: solidcore_record::Seg2,
-        plane: Option<solidcore_record::Plane>,
-        coalesced: bool,
-    },
-    CertifiedExtrudeSide {
-        producer: u64,
-        sketch: u64,
-        curve: String,
-        plane: Option<solidcore_record::Plane>,
-    },
-    ExtrudeCap {
-        high: bool,
-        region: solidcore_record::Region2,
-        plane: solidcore_record::Plane,
-    },
-    CertifiedExtrudeCap {
-        producer: u64,
-        sketch: u64,
-        high: bool,
-        outer: Vec<String>,
-        holes: Vec<Vec<String>>,
-        plane: solidcore_record::Plane,
-    },
-    Box {
-        producer: Option<u64>,
-        axis: u8,
-        high: bool,
-        plane: solidcore_record::Plane,
-    },
-    /// A cylinder primitive's cap: `high` at the far end (its `top`), else at the base.
-    CylinderCap {
-        producer: u64,
-        high: bool,
-        plane: solidcore_record::Plane,
-    },
-    ShellPlanar {
-        producer: Option<u64>,
-        source: Box<FaceSource>,
-        inner: bool,
-        plane: solidcore_record::Plane,
-    },
-    Imported {
-        item: u64,
-        face: u64,
-        payload_sha256: Option<String>,
-        producer: Option<u64>,
-    },
-}
-
-pub type CapSignature = (Vec<String>, Vec<Vec<String>>);
+/// Where each face of a body came from, for its name: kernel-api's values, the application's words.
+pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
-
-impl FaceSource {
-    /// Whether the source holds a plane, which a move moves.
-    fn has_plane(&self) -> bool {
-        match self {
-            Self::ExtrudeSide { plane, .. } | Self::CertifiedExtrudeSide { plane, .. } => plane.is_some(),
-            Self::ExtrudeCap { .. } | Self::CertifiedExtrudeCap { .. } | Self::Box { .. } | Self::CylinderCap { .. } | Self::ShellPlanar { .. } => {
-                true
-            }
-            Self::Imported { .. } => false,
-        }
-    }
-
-    fn plane_mut(&mut self) -> Option<&mut solidcore_record::Plane> {
-        match self {
-            Self::ExtrudeSide { plane, .. } | Self::CertifiedExtrudeSide { plane, .. } => plane.as_mut(),
-            Self::ExtrudeCap { plane, .. }
-            | Self::CertifiedExtrudeCap { plane, .. }
-            | Self::Box { plane, .. }
-            | Self::CylinderCap { plane, .. }
-            | Self::ShellPlanar { plane, .. } => Some(plane),
-            Self::Imported { .. } => None,
-        }
-    }
-}
 
 /// How a body looks beyond its colour, for export: its opacity and its faces' own colours.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
