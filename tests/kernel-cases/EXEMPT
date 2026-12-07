@@ -9,11 +9,14 @@
 # folder stopped taking cases (tests/kernel-cases/CASES) is listed here too, its reason naming
 # where it is tested: its kernel case in solidcore's corpus, or its test in its area's test file.
 
+annotation.begin                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.finish                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
