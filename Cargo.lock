@@ -6796,6 +6796,7 @@ name = "solidcraft-kernel-services"
 version = "0.57.0"
 dependencies = [
  "solidcore-ops",
+ "solidcore-record",
 ]
 
 [[package]]

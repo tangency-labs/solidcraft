@@ -60,7 +60,7 @@ fn on_section_tolerance(segs: &[Seg2]) -> f64 {
 /// section no longer has.
 pub(crate) fn kernel_shape(connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2], sections: &[ShapeSection]) -> Result<kernel::LoftShape> {
     let connectors = connectors.iter().enumerate().map(|(c, connector)| resolved_connector(c, connector, sections)).collect::<Result<Vec<_>>>()?;
-    Ok(kernel::LoftShape { connectors, leave: kernel_leave(leave) })
+    Ok(kernel::LoftShape { connectors, leave: kernel_leave(leave), ..Default::default() })
 }
 
 /// [`kernel_shape`] for the handles, which show what they can: the connectors that resolve, the
@@ -80,7 +80,7 @@ fn kernel_shape_kept(
             Err(e) => problems.push(e.to_string()),
         }
     }
-    (kernel::LoftShape { connectors: kept, leave: kernel_leave(leave) }, places, problems)
+    (kernel::LoftShape { connectors: kept, leave: kernel_leave(leave), ..Default::default() }, places, problems)
 }
 
 /// The ends as the kernel takes them: none is angle 0 and strength 1.
