@@ -1574,3 +1574,14 @@ weld.create .root_gap LengthExpr
 weld.create .size[] LengthExpr
 weld.create .spans<WeldSpansParams>.length_mm LengthExpr
 weld.create .spans<WeldSpansParams>.pitch_mm LengthExpr
+weld.size_up_to .target<WeldPickParams>.edge Point3
+weld.size_up_to .target<WeldPickParams>.face Point3
+weld.size_up_to .target<WeldPickParams>.point Point3
+weld.size_up_to .weld<WeldToMeasure><WeldCreateParams>.overlap LengthExpr
+weld.size_up_to .weld<WeldToMeasure><WeldCreateParams>.picks[][]<WeldPickParams>.edge Point3
+weld.size_up_to .weld<WeldToMeasure><WeldCreateParams>.picks[][]<WeldPickParams>.face Point3
+weld.size_up_to .weld<WeldToMeasure><WeldCreateParams>.picks[][]<WeldPickParams>.point Point3
+weld.size_up_to .weld<WeldToMeasure><WeldCreateParams>.root_gap LengthExpr
+weld.size_up_to .weld<WeldToMeasure><WeldCreateParams>.size[] LengthExpr
+weld.size_up_to .weld<WeldToMeasure><WeldCreateParams>.spans<WeldSpansParams>.length_mm LengthExpr
+weld.size_up_to .weld<WeldToMeasure><WeldCreateParams>.spans<WeldSpansParams>.pitch_mm LengthExpr
