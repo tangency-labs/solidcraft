@@ -764,7 +764,12 @@ impl<O: ClassObject> CurveClassification<O> {
         // Not upstream: a seam is where the face's parametrisation ends, not a boundary of
         // material, so its tolerance adds nothing; a curve meets a seam edge only within
         // its own reach (docs/booleans.md, "Seams and poles").
-        let summed = xsect_tol_3d_from_zones(k, edge_zone, source_zone);
+        let summed = xsect_tol_3d_from_zones(
+            k,
+            edge_zone,
+            self.source_edge_zone
+                .map_or(source_zone, |z| source_zone.max(z)),
+        );
         let reach = if edge.seam.is_some() {
             self.source_reach_in(k, geometry, working)?
         } else {
