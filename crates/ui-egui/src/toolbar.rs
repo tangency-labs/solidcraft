@@ -3868,6 +3868,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     && app.dialog.is_none()
                     && crate::workspace::focused_sketch(app).is_none()
                     && app.session.assembling()
+                    // A part still being dragged or turned is cancelled first.
+                    && !unfinished(app)
                 {
                     app.last_escape = None;
                     if let Err(why) = app.run("assemble.finish", json!({})) {

@@ -33,9 +33,10 @@ impl Session {
         self.assembling.as_deref() == Some(self.document_id.as_str())
     }
 
-    /// Another mode begins (a sketch, Annotate mode): Assemble mode ends first.
+    /// Another mode begins (a sketch, a sheet sketch, Annotate mode): Assemble mode ends first.
     pub(crate) fn finish_assembling_for(&mut self, command: &str) {
-        if self.assembling.is_some() && (command.starts_with("sketch.") || command == "annotation.begin") {
+        let other_mode = command.starts_with("sketch.") || matches!(command, "drawing.sketch.create" | "drawing.sketch.edit" | "annotation.begin");
+        if self.assembling.is_some() && other_mode {
             self.assembling = None;
             self.revision += 1;
         }

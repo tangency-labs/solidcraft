@@ -122,20 +122,54 @@ fn outside_assemble_mode_a_right_drag_on_a_part_orbits() {
     assert!(world(&h, &[free], Vec3::ZERO).dist(Vec3::ZERO) < 1e-9, "the part stays");
 }
 
-/// Escape mid-turn puts the part back and leaves no undo step.
+/// Move the held right button on from `from` by 12 frames of 5 points to the right.
+fn move_on(h: &mut Harness, from: egui::Pos2) -> egui::Pos2 {
+    h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(from + egui::vec2(5.0 * k as f32, 0.0))));
+    play(h);
+    from + egui::vec2(60.0, 0.0)
+}
+
+/// Escape mid-turn puts the part back and leaves no undo step. The button still held after it
+/// neither turns the part again nor orbits the view.
 #[test]
 fn escape_during_a_turn_puts_the_part_back() {
     let (mut h, _, free) = two_parts();
-    let undo = h.app.session.undo.len();
+    let (cam, undo) = (view(&h), h.app.session.undo.len());
     let corner = Vec3::new(30.0, 0.0, 10.0);
     let a = screen(&mut h, Vec3::new(25.0, 5.0, 10.0));
     press_and_move(&mut h, a, a + egui::vec2(0.0, 60.0));
     assert!(world(&h, &[free], corner).dist(corner) > 1.0, "it turned");
     assert!(crate::toolbar::cancel_unfinished(&mut h.app));
-    right(&mut h, a + egui::vec2(0.0, 60.0), false);
+    let last = move_on(&mut h, a + egui::vec2(0.0, 60.0));
+    right(&mut h, last, false);
     play(&mut h);
     assert!(world(&h, &[free], corner).dist(corner) < 1e-9);
     assert_eq!(h.app.session.undo.len(), undo);
+    assert_eq!(view(&h), cam, "the view did not orbit");
+    assert!(h.app.viewport.occurrence_turn.is_none());
+}
+
+/// Finish while a part turns: the turn stops where it is, its position captured as one undo step,
+/// and the rest of the drag neither turns the part nor orbits the view.
+#[test]
+fn finishing_assemble_mode_mid_turn_stops_the_turn() {
+    let (mut h, _, free) = two_parts();
+    let (cam, undo) = (view(&h), h.app.session.undo.len());
+    let corner = Vec3::new(30.0, 0.0, 10.0);
+    let a = screen(&mut h, Vec3::new(25.0, 5.0, 10.0));
+    press_and_move(&mut h, a, a + egui::vec2(60.0, 0.0));
+    run(&mut h, "assemble.finish", json!({}));
+    let turned = world(&h, &[free], corner);
+    assert!(turned.dist(corner) > 1.0, "it turned");
+    let last = move_on(&mut h, a + egui::vec2(60.0, 0.0));
+    assert!(!crate::occurrence_rotate::active(&h.app));
+    assert!(world(&h, &[free], corner).dist(turned) < 1e-9, "the part stopped");
+    right(&mut h, last, false);
+    play(&mut h);
+    assert!(h.app.viewport.occurrence_turn.is_none());
+    assert_eq!(view(&h), cam, "the view did not orbit");
+    assert!(world(&h, &[free], corner).dist(turned) < 1e-9);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the turn is one undo step");
 }
 
 /// On the grounded part or empty space the right drag orbits as before, and a right click on a
