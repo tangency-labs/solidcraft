@@ -22,7 +22,6 @@
 //! blank's, which is how every bend's end is settled, not a part of this feature. Past the
 //! tangent line the profile may taper, step and hold holes as it likes.
 
-use solidcraft_feature_sheet_metal::prelude::*;
 use solidcraft_feature_sheet_metal::{Joint, JointKind, Rigid3, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};
 use solidcraft_geom::prelude::*;
 
