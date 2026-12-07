@@ -353,3 +353,105 @@ fn a_sketch_dimension_carries_a_tolerance_typed_once() {
     assert_eq!((exact["role"].as_str(), exact["tolerance"].is_null()), (Some("exact"), true));
     assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"dimension": "nope", "tolerance": null})).contains("no dimension"));
 }
+
+#[test]
+fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_its_size() {
+    // RFC 0025's S1a plate: datums A, B and C, a ⌀12 ±0.05 hole dimension on the Front plane, and
+    // a position of the hole ⌀0.1 Ⓜ | A | B | C on that dimension.
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for at in [[40.0, 20.0, 0.0], [0.0, 20.0, 15.0], [40.0, 40.0, 25.0]] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+    }
+    // The plane's id is a sketch id: the sketch Dimension projects the hole's rim and measures it.
+    let made = run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.05, "minus": 0.05}}),
+    );
+    assert_eq!(made["driven"], true, "a plane dimension measures and never drives: {made}");
+    assert!((made["measured"].as_f64().unwrap() - 12.0).abs() < 1e-6, "{made}");
+    assert!(s.doc.params.iter().all(|p| p.name != made["param"].as_str().unwrap_or("-")), "no parameter: {made}");
+    assert!(
+        refused(
+            &mut s,
+            "sketch.dimension",
+            json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "value": 13})
+        )
+        .contains("annotation plane")
+    );
+    let dims = run(&mut s, "annotation.list", json!({"kind": "dimension"}));
+    let dim = &dims["items"][0];
+    assert_eq!((dim["text"].as_str(), dim["status"].as_str()), (Some("Ø12 ±0.05"), Some("ok")), "{dims}");
+    assert_eq!(dim["references"][0]["kind"], "edge", "{dims}");
+    let constraint = dim["id"].as_str().unwrap().to_owned();
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"dimension": constraint}, "at": [60, 40], "characteristic": "position", "tolerance_mm": 0.1,
+               "diameter": true, "material": "maximum", "datums": [{"letters": "A"}, {"letters": "B"}, {"letters": "C"}]}),
+    );
+    assert_eq!(frame["text"], "⌖ | ⌀0.1Ⓜ | A | B | C", "{frame}");
+    assert_eq!(frame["status"], "ok");
+    // Saved and opened again; then the hole goes: the dimension and its frame are kept, lost.
+    let reopened: solidcraft_doc::Document = serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap();
+    assert_eq!(reopened.annotations, s.doc.annotations);
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    let dims = run(&mut s, "annotation.list", json!({"kind": "dimension"}));
+    assert_eq!(dims["items"][0]["status"], "lost", "{dims}");
+    assert_eq!(s.doc.annotations.planes[0].frames.len(), 1);
+    // The frame on that dimension is lost with it (its own record names only the dimension).
+    let inspected = run(&mut s, "annotation.frame.inspect", json!({"frame": frame["id"]}));
+    assert_eq!(inspected["status"], "lost", "{inspected}");
+    assert!(inspected["attention"].to_string().contains("dimension measures is gone"), "{inspected}");
+    // Every step is one undo: the delete, the frame, the dimension, three datums, the plane.
+    for _ in 0..7 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(s.doc.annotations.planes.is_empty());
+}
+
+#[test]
+fn sketch_project_names_an_annotation_plane_and_a_spacing_is_measured_between_centres() {
+    // RFC 0025: `sketch.project {sketch: <plane>}` brings model edges onto a plane that is never
+    // opened for editing; a dimension between the projected circles' centres is the hole spacing.
+    let mut s = model_fixture();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 4, "height": 42, "base": [15, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": "Hole 2"}),
+    );
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let curve = |reply: &Value| reply["links"][0]["curves"][0].as_str().unwrap().to_owned();
+    let a = curve(&run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"edge": [46, 0, 15], "body": "Box"}]})));
+    let b = curve(&run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"edge": [19, 0, 15], "body": "Box"}]})));
+    let spacing = run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [format!("{a}.center"), format!("{b}.center")], "type": "horizontal", "text_at": [27, 30]}),
+    );
+    assert!((spacing["measured"].as_f64().unwrap() - 25.0).abs() < 1e-6, "{spacing}");
+    assert_eq!(spacing["driven"], true);
+    // With a sketch open, its own line can still go onto the plane: the plane is the target, and
+    // planes come after the timeline. The open sketch still can't project its own line.
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"][0].as_str().unwrap_or_default().to_owned();
+    let onto_plane = run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"sketch": sketch, "curve": line}]}));
+    assert!(onto_plane["links"][0]["curves"].as_array().is_some_and(|c| !c.is_empty()), "{onto_plane}");
+    assert!(refused(&mut s, "sketch.project", json!({"refs": [{"sketch": sketch, "curve": line}]})).contains("its own geometry"));
+}
+
+/// RFC 0025 §5.2: the Annotations folder's type filter hides one kind at a time by its own key, one
+/// undo step each; a kind the folder doesn't have, or a deeper key, is refused.
+#[test]
+fn the_annotations_type_filter_hides_one_kind_by_its_key() {
+    let mut s = Session::new(solidcraft_doc::Document::default());
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/frames"], "visible": false}));
+    assert!(s.folder_hidden("c0/annotations/frames"));
+    assert!(!s.folder_hidden("c0/annotations"), "the folder keeps its own state");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.folder_hidden("c0/annotations/frames"));
+    for key in ["c0/annotations/welds", "c0/annotations/frames/x", "o:4/annotations/frames"] {
+        refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
+    }
+}

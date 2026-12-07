@@ -1,7 +1,7 @@
 //! Rib, Web, Emboss, Dome, Replace Face, Align and Remove.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{AlignFrame, FeatureKind};
 use solidcraft_doc::{BodyName, Expr, SketchId};
@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BOUNDARY_FILL_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "tools: [bodies]; cells: [[x,y,z] a point inside each cell to fill (a cell: inside some tools, outside the rest)]; operation?: new|join|cut|intersect; remove_tools?: bool",
+            "tools: [bodies]; cells: [[x,y,z] a point inside each cell to fill (a cell: inside some tools, outside the rest)]; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); remove_tools?: bool",
         ),
     CommandSpec::new("solid.coil", "Coil", crate::checked!("solid.coil", coil)).begins_edit().at("SOLID", "CREATE").icon("coil").contract(&COIL_CONTRACT).output(output_schema_for::<FeatureResult>).params(
         "diameter (optional when axis is a circular edge, a cylinder face or a flat end face with a round outline: it then follows that circle); two of revolutions (or turns), height, pitch; height_measure?: center_line|overall (what height measures: the helix's centre line, the default, or end to end; overall with square ends needs pitch); section_size (a circle's diameter, a square's or an equilateral triangle's side); section?: circular|square|triangle (a triangle points at the axis); section_position?: inside|center|outside; \
@@ -409,13 +409,13 @@ impl EmbossPlacement {
     /// `regions` as the feature will lay them on its face (`solidcraft_doc::emboss_placement`),
     /// with the values the inputs give now. A bare length reads in the design's unit, as it is
     /// saved.
-    fn place(&self, s: &Session, regions: Vec<solidcore_record::Region2>) -> Result<Vec<solidcore_record::Region2>> {
+    fn place(&self, s: &Session, regions: Vec<cad_values::Region2>) -> Result<Vec<cad_values::Region2>> {
         let cmd = "solid.emboss";
         let now = |e: &Option<Expr>, kind: Kind| match e {
             Some(e) => s.doc.eval(&s.doc.with_design_unit(e, kind), kind).map_err(|err| bad(cmd, err.to_string())),
             None => Ok(0.0),
         };
-        let shift = solidcore_record::Vec2::new(now(&self.offset_x, Kind::Length)?, now(&self.offset_y, Kind::Length)?);
+        let shift = cad_values::Vec2::new(now(&self.offset_x, Kind::Length)?, now(&self.offset_y, Kind::Length)?);
         solidcraft_doc::emboss_placement(regions, shift, now(&self.angle, Kind::Angle)?).map_err(|e| bad(cmd, e.to_string()))
     }
 }
@@ -545,7 +545,7 @@ fn infer_emboss_selection(
         let body_frame = face.body_frame(&placed, raw).map_err(|e| bad(cmd, e.to_string()))?;
         let inverse = solidcraft_doc::mat_inverse(&body_frame).ok_or_else(|| bad(cmd, "invalid cylinder body frame"))?;
         let displayed = world.sketch(sketch).ok_or_else(|| bad(cmd, "the profile sketch is not displayed"))?;
-        let plane = solidcore_record::Plane::new(
+        let plane = cad_values::Plane::new(
             solidcraft_doc::apply_point(&inverse, displayed.plane.origin),
             solidcraft_doc::apply_vector(&inverse, displayed.plane.x),
             solidcraft_doc::apply_vector(&inverse, displayed.plane.y),
@@ -584,11 +584,7 @@ const FLAT_FACE_POINTS_MAX: usize = 20_000;
 ///
 /// Only the outlines and holes are sampled, not the area inside them: a profile whose outline
 /// lies on the face while its inside crosses a hole in the face is still taken.
-fn flat_face_holding_profiles(
-    body: &solidcraft_kernel::Body,
-    plane: &solidcore_record::Plane,
-    regions: &[solidcore_record::Region2],
-) -> Option<(usize, Vec3)> {
+fn flat_face_holding_profiles(body: &solidcraft_kernel::Body, plane: &cad_values::Plane, regions: &[cad_values::Region2]) -> Option<(usize, Vec3)> {
     use solidcraft_kernel::points::{ClassifiedPoint, PointNormalFace};
     if body.is_mesh() {
         return None;
@@ -642,7 +638,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     let target = match p.get("target_face").and_then(vec3) {
         Some(tp) => {
             let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
-            let plane = solidcore_record::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;
+            let plane = cad_values::Plane::from_normal(tp, n).ok_or_else(|| bad(cmd, "the target face's plane"))?;
             solidcraft_doc::PlaneRef::Custom { plane }
         }
         None => plane_param(s, p.get("target"), cmd)?,
@@ -942,6 +938,10 @@ pub(crate) fn snap_point(st: &solidcraft_doc::ModelState, kind: &str, at: Vec3) 
 }
 
 fn boundary_fill(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.boundary_fill", boundary_fill_body)
+}
+
+fn boundary_fill_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.boundary_fill";
     let tools = string_list(cmd, p, "tools")?;
     let st = s.model.state();
