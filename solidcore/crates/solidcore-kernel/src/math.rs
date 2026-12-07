@@ -3347,7 +3347,7 @@ mod cad_geom_pins {
     /// Slice 2: lengths, units, cross products, turns and frames, against the kernel's code.
     #[test]
     fn cad_geom_units_turns_and_frames_are_bit_identical_to_the_kernels() {
-        let mut g = Gen(0xF4A3_E5);
+        let mut g = Gen(0x00F4_A3E5);
         let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
         let opt3 = |o: Option<Vec3>| o.map(|p| bits3(p.to_array()));
         for _ in 0..N {
