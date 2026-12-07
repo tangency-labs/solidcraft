@@ -3127,7 +3127,10 @@ fn editing_stages(
             );
         }
     }
-    // An empty result is left to ops, which refutes it where an operand's vertex shows material.
+    // An empty result is left to ops, which refutes it where an operand's vertex shows material
+    // (`Error::EmptyRefuted`). The conflict witness is not carried to ops, so refusing here
+    // would replace that evidence with a less specific error; carrying the witness is a
+    // separate change.
     if let (Some(conflict), false) = (open_loop, primary.face_list().is_empty()) {
         return Err(SolidError::boolean(
             OP,

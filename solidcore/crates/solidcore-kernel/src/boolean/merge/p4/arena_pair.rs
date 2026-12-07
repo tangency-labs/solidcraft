@@ -24,6 +24,7 @@ use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
 use crate::boolean::topology_intersector::p3::IntersectorBrepP3;
 use crate::curve::curve::Curve as SmCurve;
 use crate::error::boolean::BooleanFailure;
+use crate::error::geom::GeomFailure;
 use crate::geom::a_object::BREP_TYPE;
 use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::context::Context;
@@ -32,7 +33,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::{ObjectRef, ShapeMember};
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
-use crate::geom::tol::{update_object_tolerance, TopologyToUpdate};
+use crate::geom::tol::{update_object_tolerance_within, TopologyToUpdate};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p5::ClassGeometryMut;
 use crate::intersect::curve_class::p6::{MergeContext, MergeIntervalBrep};
@@ -1492,6 +1493,7 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
         this_gap: f64,
         this_tol: f64,
         check_gaps: bool,
+        neighbour_tol: f64,
     ) -> crate::Result<()> {
         let target = match topo.kind {
             K_VERTEX => TopologyToUpdate::Vertex(vid(topo)),
@@ -1500,7 +1502,25 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
             _ => return Err(invalid("UpdateObjectTolerance of a non-topology object")),
         };
         let b = self.brep_m(topo)?;
-        update_object_tolerance(k, b, Some(target), this_gap, this_tol, check_gaps)
+        update_object_tolerance_within(
+            k,
+            b,
+            Some(target),
+            this_gap,
+            this_tol,
+            check_gaps,
+            neighbour_tol,
+        )
+        .map_err(|e| match e.geom_failure() {
+            Some(GeomFailure::ToleranceGrowthPastBound { needed, bound }) => SolidError::boolean(
+                e.operation(),
+                BooleanFailure::EdgeMergeOverreaches {
+                    needed: *needed,
+                    limit: *bound,
+                },
+            ),
+            _ => e,
+        })
     }
     fn vertex_is_shell_vertex(&self, vertex: H) -> crate::Result<bool> {
         vx::is_shell_vertex(self.brep_r(vertex)?, vid(vertex))
@@ -2261,13 +2281,6 @@ impl ClassGeometryMut<H> for ArenaPair<'_> {
 /// identities. An edit deletes the B-rep's cache (`SmBrep::Notify` `PRE_EDIT`); the next
 /// use rebuilds it.
 impl MergeIntervalBrep<H> for ArenaPair<'_> {
-    fn boolean_result_tolerance(&self) -> Option<f64> {
-        // the result takes its operands' larger tolerance (`boolean/operand_tolerances.rs`)
-        self.breps
-            .iter()
-            .filter_map(|b| b.as_deref().map(Brep::tolerance))
-            .reduce(f64::max)
-    }
     fn merge_context(&mut self, o: H) -> Option<MergeContext<'_, H>> {
         let target = match o.kind {
             K_VERTEX => EntityRef::Vertex(vid(o)),

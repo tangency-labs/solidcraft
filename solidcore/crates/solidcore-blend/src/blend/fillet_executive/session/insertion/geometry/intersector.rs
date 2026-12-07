@@ -241,8 +241,9 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
         gap: f64,
         tol: f64,
         check: bool,
+        neighbour_tol: f64,
     ) -> Result<()> {
-        use crate::geom::tol::{update_object_tolerance, TopologyToUpdate};
+        use crate::geom::tol::{update_object_tolerance_within, TopologyToUpdate};
         let (role, entity) =
             Self::topology(object).ok_or_else(|| invalid("unknown topology role"))?;
         let target = match entity {
@@ -251,7 +252,15 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             EntityRef::Face(f) => TopologyToUpdate::Face(f),
             _ => return Err(invalid("not actual tolerance topology")),
         };
-        update_object_tolerance(k, self.body_mut(role), Some(target), gap, tol, check)
+        update_object_tolerance_within(
+            k,
+            self.body_mut(role),
+            Some(target),
+            gap,
+            tol,
+            check,
+            neighbour_tol,
+        )
     }
     fn vertex_is_shell_vertex(&self, object: FilletObject) -> Result<bool> {
         let (r, v) = vid(object)?;
