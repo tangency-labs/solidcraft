@@ -250,6 +250,10 @@ pub struct AdvSurfaceIntersector<'s, 't, O> {
     /// Each surface's Bezier patches for [`AdvSurfaceIntersector::patches_apart`], made at
     /// its first use (`None`: the surface has no NURBS form it can measure).
     bezier_forms: [std::cell::OnceCell<Option<BezierPatches>>; 2],
+    /// Not upstream (#27461): whether every leaf pair the last interior solve met has been
+    /// proved apart ([`AdvSurfaceIntersector::patches_apart`]); cleared by the first one that
+    /// is not, after which no pair is tested.
+    all_pairs_apart: bool,
 }
 
 /// Above this dot product two unit singular directions are one: a double root of the
@@ -288,6 +292,12 @@ fn add_sing_dir(sing_vec: Vec3, count: &mut usize, dirs: &mut [Vec3; MAX_SING_DI
 /// prove all 2 212 pairs of a lofted face and its 2 mm offset apart; four and five prove
 /// none more and measure up to 75% more pieces.
 const APART_DEPTH: usize = 3;
+
+/// Not upstream (#27461): how many approximation tolerances apart
+/// [`AdvSurfaceIntersector::patches_apart`] must prove two patches: above every gap the
+/// interior passes accept (Newton's start points `tol / 100`, tangent contacts `1e-7 tol`,
+/// tangent curves' charts `10 tol`), twice the largest.
+const APART_TOLERANCES: f64 = 20.0;
 
 /// Unit directions along `normal` and two across it, for a separating axis test; `None`
 /// where the normal has no direction.
@@ -407,6 +417,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             solve_depth: 0,
             tangent_curve_seeds: Vec::new(),
             bezier_forms: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            all_pairs_apart: true,
         })
     }
 
@@ -647,7 +658,23 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             best_answer_so_far_sq: BIG_DOUBLE,
             opt_vectors: &[],
         };
+        self.all_pairs_apart = true;
         self.solve_it(&request, &mut solutions)?;
+
+        // Not upstream (#27461): where every leaf pair whose boxes meet is proved farther apart
+        // than `APART_TOLERANCES` tolerances, the surfaces have no point within that distance
+        // of each other (the pairs whose boxes do not meet have none either). No start point
+        // can then reach an intersection, and no tangent contact or tangent curve exists to
+        // find (their passes accept gaps below `tol / 100`, `1e-7 tol` and `10 tol`), so the
+        // start points are not solved. Where any pair is not proved apart, every start point
+        // is solved as before, in its order: a start point of a pair proved apart can still
+        // lead Newton to a curve elsewhere, and dropping it alone would trace that curve from
+        // another start.
+        if self.all_pairs_apart && !solutions.is_empty() {
+            k.work_counters
+                .add_ssi_starts_skipped(u64::try_from(solutions.len()).unwrap_or(u64::MAX));
+            solutions = SolutionArray::default();
+        }
 
         // The caches of the drops on `out.curves_3d` (upstream keeps them on the
         // curves): this loop only appends curves, so slot `i` stays curve `i`'s.
@@ -851,8 +878,10 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
     }
 
     /// Not upstream (#27461): whether the patches of the two surfaces over `uv` are proved
-    /// farther apart than the solver's tolerance, so that their leaf pair can hold no
-    /// intersection or contact within it. `size` is the size of each leaf's box.
+    /// farther apart than [`APART_TOLERANCES`] tolerances, so that their leaf pair holds no
+    /// point of either surface within that distance of the other. `size` is the size of each
+    /// leaf's box. [`AdvSurfaceIntersector::find_interior_curves`] skips its start points
+    /// only when every pair is proved apart.
     ///
     /// The pseudo boxes of two leaves can meet where the surfaces do not: a large patch of a
     /// curved face (a lofted side, 75 mm wide and curving 8 mm off its chord) has a box thicker
@@ -874,7 +903,7 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
     ///
     /// [`Piece::extent_along`]: crate::surface::distance_bound::Piece::extent_along
     fn patches_apart(&self, k: &Kernel, uv: [Extent2d; 2], size: [f64; 2]) -> bool {
-        let tolerance = self.solver.tolerance_3d;
+        let tolerance = APART_TOLERANCES * self.solver.tolerance_3d;
         let index = |i: usize| {
             if i == 0 {
                 SrfIndex::First
@@ -1248,16 +1277,18 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for AdvSurfaceIntersector<'_
         if self.solver.operation == SolverOperation::Intersect {
             let mut tmp_pbox0 = *bez_patch1.pseudo_box();
             tmp_pbox0.expand_absolute(self.solver.tolerance_3d);
-            if !tmp_pbox0.are_disjoint(bez_patch2.pseudo_box(), None)
-                && !self.patches_apart(
-                    k,
-                    [uv_domain1, uv_domain2],
-                    [
-                        surface_node1.bbox.size().length(),
-                        surface_node2.bbox.size().length(),
-                    ],
-                )
-            {
+            if !tmp_pbox0.are_disjoint(bez_patch2.pseudo_box(), None) {
+                // (#27461) the pair is still a candidate start point below, as upstream
+                if self.all_pairs_apart {
+                    self.all_pairs_apart = self.patches_apart(
+                        k,
+                        [uv_domain1, uv_domain2],
+                        [
+                            surface_node1.bbox.size().length(),
+                            surface_node2.bbox.size().length(),
+                        ],
+                    );
+                }
                 let size1 = surface_node1.bbox.size();
                 let size2 = surface_node2.bbox.size();
                 let mut uv1 = uv_domain1.evaluate(0.5, 0.5);

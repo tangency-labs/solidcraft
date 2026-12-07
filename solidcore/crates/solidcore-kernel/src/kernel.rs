@@ -250,6 +250,7 @@ pub struct WorkCounters {
     face_pairs: Cell<u64>,
     ssi_leaf_pairs_apart: Cell<u64>,
     ssi_apart_pieces: Cell<u64>,
+    ssi_starts_skipped: Cell<u64>,
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
@@ -325,8 +326,8 @@ impl WorkCounters {
     }
 
     /// Leaf pairs of a surface intersection whose pseudo boxes meet but whose patches the
-    /// hull test proves farther apart than the tolerance, so that they start no local solve
-    /// and seed no tangent search (`AdvSurfaceIntersector::patches_apart`).
+    /// hull test proves farther apart than its margin (`AdvSurfaceIntersector::patches_apart`).
+    /// It stops at the first pair it cannot prove apart.
     #[must_use]
     pub fn ssi_leaf_pairs_apart(&self) -> u64 {
         self.ssi_leaf_pairs_apart.get()
@@ -336,6 +337,13 @@ impl WorkCounters {
     #[must_use]
     pub fn ssi_apart_pieces(&self) -> u64 {
         self.ssi_apart_pieces.get()
+    }
+
+    /// Start points of surface intersections not solved because every leaf pair was proved
+    /// apart (`AdvSurfaceIntersector::find_interior_curves`).
+    #[must_use]
+    pub fn ssi_starts_skipped(&self) -> u64 {
+        self.ssi_starts_skipped.get()
     }
 
     /// Inner loops of a face classified against the new face that a closed loop
@@ -867,6 +875,7 @@ impl WorkCounters {
         self.face_pairs.set(0);
         self.ssi_leaf_pairs_apart.set(0);
         self.ssi_apart_pieces.set(0);
+        self.ssi_starts_skipped.set(0);
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
@@ -1087,6 +1096,12 @@ impl WorkCounters {
     pub(crate) fn add_ssi_apart_pieces(&self, n: u64) {
         self.ssi_apart_pieces
             .set(self.ssi_apart_pieces.get().saturating_add(n));
+    }
+
+    /// Counts `n` start points not solved.
+    pub(crate) fn add_ssi_starts_skipped(&self, n: u64) {
+        self.ssi_starts_skipped
+            .set(self.ssi_starts_skipped.get().saturating_add(n));
     }
 
     /// Counts one inner loop classified against a new face.

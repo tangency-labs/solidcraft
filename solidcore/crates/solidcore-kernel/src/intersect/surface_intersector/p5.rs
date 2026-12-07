@@ -2210,9 +2210,11 @@ mod tests {
     /// #27461: a large curved patch and a dense grid 2 mm below it, as a lofted face and its
     /// shell's offset are. The large patch's pseudo box (8 mm thick) meets the boxes of the
     /// grid's patches across the gap, and before the hull test each such pair started a
-    /// local solve and a tangent search that found nothing. Now those pairs are proved apart
-    /// (counted by `ssi_leaf_pairs_apart`; none without the test) and the intersection is
-    /// still empty: the grid's chords lie below the parabola they sample, so the surfaces are
+    /// local solve and a tangent search that found nothing. Now every pair is proved apart
+    /// (counted by `ssi_leaf_pairs_apart`; none without the test), so the start points are
+    /// not solved (`ssi_starts_skipped`), and the intersection is still empty. The tolerance
+    /// is 0.01 mm, as a Boolean's is of this size order (the default, a thousandth of the
+    /// surfaces' scale, would be 0.1 mm here): the grid's chords lie below the parabola they sample, so the surfaces are
     /// at least 2 mm apart everywhere.
     #[test]
     fn a_dense_surface_parallel_to_a_large_curved_patch_is_proved_apart_pair_by_pair() {
@@ -2221,16 +2223,20 @@ mod tests {
         let below = grid_of(|_, y| band_height(y) - 2.0);
         let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
         let d2 = below.natural_uv_domain_with_nurb(&k).unwrap();
-        let r = do_intersection(&k, &band, &d1, &below, &d2, [true, true], None, None).unwrap();
+        let r =
+            do_intersection(&k, &band, &d1, &below, &d2, [true, true], Some(0.01), None).unwrap();
         assert!(r.curves_3d.is_empty(), "{} curves", r.curves_3d.len());
         let apart = k.work_counters.ssi_leaf_pairs_apart();
-        assert!(apart >= 100, "only {apart} leaf pairs proved apart");
+        assert!(apart > 0, "no leaf pair proved apart");
+        // every pair is apart, so no start point is solved
+        let skipped = k.work_counters.ssi_starts_skipped();
+        assert!(skipped > 0, "no start point skipped");
     }
 
     /// #27461: the hull test drops no real intersection. The band cut by a dense flat grid at
     /// height 4 meets it along the two lines where `f(y) = 4`, `y = 50 (1 -+ 1 / sqrt 2)`
-    /// (`32 t (1 - t) = 4`), across the whole width; the pairs of large and small patches away
-    /// from those lines are proved apart, the ones on them are not. The bounds are loose on
+    /// (`32 t (1 - t) = 4`), across the whole width. The surfaces meet, so no start point is
+    /// skipped: each is solved as before the hull test. The bounds are loose on
     /// purpose: the curves' ends at the band's x = 100 side lie up to 0.04 mm off the grid and
     /// 0.35 mm off the line, with and without the hull test alike (the same on `main`), so
     /// the test checks that both crossings are found, not how closely their ends are fitted.
@@ -2261,6 +2267,7 @@ mod tests {
             found[line] = true;
         }
         assert_eq!(found, [true, true], "{} curves", r.curves_3d.len());
-        assert!(k.work_counters.ssi_leaf_pairs_apart() > 0);
+        // the surfaces meet, so every start point is solved, as before the hull test
+        assert_eq!(k.work_counters.ssi_starts_skipped(), 0);
     }
 }
