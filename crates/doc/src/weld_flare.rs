@@ -40,7 +40,8 @@ use std::f64::consts::TAU;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{
     Body, BoolOp, CylinderFace, EdgeCurveKind, FaceSurface, FillFailure, FillOptions, KernelError, affine, boolean, bridge_walls,
-    cylinder_between_rims, edge_circle, extrude_planar_regions, face_edge_indices, face_surface, fill_channel, points, profiles,
+    cylinder_between_rims, edge_circle, extrude_planar_regions, face_edge_indices, face_surface, fill_channel, levels_along_direction, points,
+    profiles,
 };
 
 use crate::weld_groove::ALLOWANCE;
@@ -179,16 +180,20 @@ pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 
     // the side picked: where the rod's point lies across the line of contact
     let s = side_of(affine::distance_along(origin, x, rod_at), zone)?;
     // the plate under the whole strip from the line of contact to the toe, all along the rod: a
-    // skin under that strip, `SKIN` of the rod's radius deep below the plate's face, lies wholly
-    // in the plate (the skin less the plate is empty, the kernel's exact boolean) only where
-    // nothing is missing; any end, edge or hole under the strip leaves some of the skin
+    // skin under that strip, `SKIN` of the rod's radius deep below the plate's face, less the
+    // plate (the kernel's exact boolean) leaves nothing up at the plate's face only where nothing
+    // is missing; any end, edge or hole under the strip leaves skin reaching up to the face. A
+    // plate thinner than the skin leaves only skin below its far side, which is not missing
     let d = r * SKIN;
     let [lo, hi] = if s > 0.0 { [0.0, r] } else { [-r, 0.0] };
     let corners = [Vec2::new(lo, -d), Vec2::new(hi, -d), Vec2::new(hi, 0.0), Vec2::new(lo, 0.0)];
     let segs = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
     let skin = extrude_planar_regions(&frame, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, length)?;
-    if boolean(&skin, plate, BoolOp::Cut)?.is_some() {
-        return Err(FlareRefusal::PlateShort);
+    if let Some(left) = boolean(&skin, plate, BoolOp::Cut)? {
+        let [_, top] = levels_along_direction(&left, Vec3::from(origin), Vec3::from(n))?;
+        if top > -zone {
+            return Err(FlareRefusal::PlateShort);
+        }
     }
     // in the section the plate's face is y = 0 and the rod the circle about (0, r); the plate's
     // wall from the toe through the line of contact; looking out along `up` the rod is on the
@@ -397,8 +402,9 @@ mod tests {
 
     /// CodeRabbit on #27469: a hole through the plate under the bead's strip between the rod's
     /// ends and middle (at x = 30, y 30.5 to 34.5), a pinhole of radius 0.1 on the toe line, and a
-    /// plate edge slanting under the toe each refuse the +y side, and the −y side, whose plate is whole, still builds. A point on the rod's rim (its side and its end both within
-    /// reach) reads the side. Half a bar (its side trimmed at its axis), and a bar with a pocket in
+    /// plate edge slanting under the toe each refuse the +y side, and the −y side, whose plate is
+    /// whole, still builds; a whole plate thinner than the skin it is read with builds. A point on
+    /// the rod's rim (its side and its end both within reach) reads the side. Half a bar (its side trimmed at its axis), and a bar with a pocket in
     /// its side between whole rims, are not rounds.
     #[test]
     fn a_hole_under_the_bead_half_a_bar_and_a_pick_on_a_rim_are_read_right() {
@@ -422,6 +428,11 @@ mod tests {
         let slanted = boolean(&plate, &cutter, BoolOp::Cut).unwrap().unwrap();
         assert_eq!(rod_on_plate(&rod, PLUS_Y, &slanted, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::PlateShort);
         rod_on_plate(&rod, MINUS_Y, &slanted, ON_PLATE, &FLUSH).unwrap();
+        // a whole plate thinner than the skin (0.03 mm against 0.05): supported, both sides build
+        let thin = box_solid(Vec3::new(0.0, 0.0, 9.97), Vec3::new(100.0, 60.0, 10.0)).unwrap();
+        for at in [PLUS_Y, MINUS_Y] {
+            rod_on_plate(&rod, at, &thin, ON_PLATE, &FLUSH).unwrap_or_else(|e| panic!("thin plate, {at:?}: {e}"));
+        }
         let rim = rod_on_plate(&rod, [10.0, 35.0, 15.0], &plate, ON_PLATE, &FLUSH).unwrap();
         close(rim.body.volume_at(1e-9).unwrap(), 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 80.0, "picked on the rim");
         let top_half = box_solid(Vec3::new(0.0, 0.0, 15.0), Vec3::new(100.0, 60.0, 30.0)).unwrap();
