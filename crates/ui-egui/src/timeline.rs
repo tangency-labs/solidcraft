@@ -1045,6 +1045,22 @@ pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// A design that opened as another build's saved model is the user's at once, while this build
+/// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]). The running
+/// rebuild asks for no frames: it wakes the window once when it ends, and that frame takes it,
+/// saying on the status line which bodies came out differently and how.
+pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
+    if !app.session.rechecking() {
+        return;
+    }
+    let wake = ctx.clone();
+    app.session.on_recheck_end(std::sync::Arc::new(move || wake.request_repaint()));
+    let said = app.session.settle_recheck(false);
+    if !said.is_empty() {
+        app.set_status(said.join(" "), false);
+    }
+}
+
 /// SMLib's check of an import's parts runs on after the design shows (#17697). When it ends,
 /// what it found joins the import's result, so its History chip warns, and a part to repair is
 /// said on the status line, once per import, in history order.

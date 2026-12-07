@@ -1326,6 +1326,10 @@ pub struct Session {
     /// never saved or exported as this build's. Not copied by [`Session::scratch`] into a
     /// session that is not provisional itself.
     pub provisional: bool,
+    /// The rebuild of a design that opened as another build's saved model, running beside the
+    /// window ([`Session::settle_recheck`]). Shared with its copies ([`Session::scratch`]), so a
+    /// save on a copy waits for it.
+    pub(crate) recheck: Option<Arc<cmd::open_saved_model::Recheck>>,
     saved: Arc<Document>,
     /// Messages for the command line / log.
     pub log: Vec<String>,
@@ -2259,6 +2263,7 @@ impl Session {
             user_named: false,
             open_preview: None,
             open_stale: None,
+            recheck: None,
             provisional: false,
             log: Vec::new(),
             revision: 1,
@@ -5422,6 +5427,7 @@ impl Session {
             user_named: self.user_named,
             open_preview: None,
             open_stale: None,
+            recheck: self.recheck.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
             log: Vec::new(),

@@ -45,6 +45,9 @@ pub struct OpenSteps {
     /// The model this build kept when it last rebuilt the design, or where it keeps the one this
     /// open evaluates ([`OpenedEvaluation`]).
     kept: Option<OpenedEvaluation>,
+    /// The model another build saved, taken as the design's: rebuilt beside the window once the
+    /// design is open ([`Session::settle_recheck`]).
+    taken: Option<solidcraft_doc::SavedModel>,
 }
 
 impl OpenSteps {
@@ -74,6 +77,9 @@ impl OpenSteps {
         let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed || !super::reuse_kept(p)?);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
+        // Another build's model where every feature built is taken as saved, as `doc.open` takes it.
+        let taken = !signed && saved.is_none() && file.stale.as_ref().is_some_and(|stale| super::stale_model_taken(stale, &doc));
+        let (saved, file_stale, taken) = if taken { (None, None, file.stale) } else { (saved, file.stale, None) };
         let checked = OpenChecks {
             report: if verify { file.report } else { None },
             chain: chain.clone(),
@@ -85,7 +91,7 @@ impl OpenSteps {
         // A cache another build computed is shown while the design is evaluated, as `doc.open`
         // gives it; never for a signed file, whose signature does not cover a cache.
         let provisional =
-            file.stale.as_ref().filter(|_| !file.signed && !reused).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(
+            file_stale.as_ref().filter(|_| !file.signed && !reused).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(
                 |provisional| {
                     let mut provisional = provisional.located_with(Some(path), chain.clone());
                     provisional.disk = disk;
@@ -93,7 +99,7 @@ impl OpenSteps {
                 },
             );
         // A kept model was kept only where the rebuild matched the stale model: nothing to compare.
-        let stale = file.stale.filter(|_| !file.signed && !reused);
+        let stale = file_stale.filter(|_| !file.signed && !reused);
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
@@ -102,7 +108,11 @@ impl OpenSteps {
         let marker = doc.marker;
         let stop = marker.unwrap_or(usize::MAX).min(doc.features.len());
         // A model saved under another check mode holds that mode's results: evaluated again.
-        let adopted = if signed { None } else { Session::saved_model(&doc, saved.as_ref()).filter(|model| model.validation() == validation) };
+        let adopted = if signed {
+            None
+        } else {
+            Session::saved_model(&doc, saved.as_ref().or(taken.as_ref())).filter(|model| model.validation() == validation)
+        };
         let steps = OpenSteps {
             path: path.to_string(),
             read_only,
@@ -121,6 +131,7 @@ impl OpenSteps {
             stale,
             // Kept again only when this open evaluates the design.
             kept: kept.filter(|_| !reused),
+            taken,
         };
         Ok(Some(steps))
     }
@@ -193,9 +204,13 @@ impl OpenSteps {
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        let rebuild = self.taken.is_some() && !evaluated;
         let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())?;
         if let Some(keep) = keep {
             keep.write(s);
+        }
+        if rebuild {
+            s.recheck = super::super::open_saved_model::Recheck::start(s.doc.clone(), self.taken, s.model.state(), s.validation());
         }
         Ok(reply)
     }
