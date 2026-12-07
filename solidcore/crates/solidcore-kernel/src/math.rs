@@ -205,7 +205,7 @@ impl Transform {
     /// Signed volume scale of the linear part. A reflection reverses its sign.
     #[must_use]
     pub fn linear_determinant(&self) -> f64 {
-        self.x_axis().triple_product(self.y_axis(), self.z_axis())
+        cad_geom::affine::linear_determinant(&self.m)
     }
 
     /// The identity transform.
@@ -231,14 +231,14 @@ impl Transform {
     /// # Errors
     /// Returns an invalid-input error if the displacement has a non-finite component.
     pub fn translation_between(from: Point3, to: Point3) -> Result<Self, crate::SolidError> {
-        let displacement = to - from;
-        if !displacement.to_array().into_iter().all(f64::is_finite) {
-            return Err(crate::SolidError::invalid_input(
-                "math::Transform::translation_between",
-                "non-finite displacement",
-            ));
-        }
-        Ok(Self::translation(displacement))
+        cad_geom::affine::translation_between(from.to_array(), to.to_array())
+            .map(|m| Self { m })
+            .map_err(|_| {
+                crate::SolidError::invalid_input(
+                    "math::Transform::translation_between",
+                    "non-finite displacement",
+                )
+            })
     }
 
     /// Builds a transform from the images of the axes and the origin
@@ -283,34 +283,16 @@ impl Transform {
     /// same summation order).
     #[must_use]
     pub fn concat(&self, next: &Self) -> Self {
-        let mut r = [[0.0; 4]; 4];
-        // Loop order is kk-outer instead of upstream's jj-outer, but each r[ii][jj] still
-        // accumulates 0.0 + a[ii][0]*b[0][jj] + ... + a[ii][3]*b[3][jj] in kk order,
-        // so the result is bit-identical.
-        for (r_row, a_row) in r.iter_mut().zip(self.m.iter()) {
-            for (a_val, b_row) in a_row.iter().zip(next.m.iter()) {
-                for (r_val, b_val) in r_row.iter_mut().zip(b_row.iter()) {
-                    *r_val += a_val * b_val;
-                }
-            }
+        Self {
+            m: cad_geom::affine::concat(&self.m, &next.m),
         }
-        Self { m: r }
     }
 
     /// Maps a point (`SmTransform::TransformPoint`).
     #[must_use]
     pub fn transform_point(&self, p: Point3) -> Point3 {
-        let (tx, ty, tz, td) = (
-            self.x_axis(),
-            self.y_axis(),
-            self.z_axis(),
-            self.translation_part(),
-        );
-        Vec3::new(
-            td.x + p.x * tx.x + p.y * ty.x + p.z * tz.x,
-            td.y + p.x * tx.y + p.y * ty.y + p.z * tz.y,
-            td.z + p.x * tx.z + p.y * ty.z + p.z * tz.z,
-        )
+        let [x, y, z] = cad_geom::affine::apply_point(&self.m, p.to_array());
+        Vec3::new(x, y, z)
     }
 
     /// Maps a list of point coordinates in place, preserving their order.
@@ -3038,5 +3020,244 @@ mod tests {
         let a = Vec2::new(3.0, 4.0);
         assert_eq!(a.length(), 5.0);
         assert_eq!((a - a + a * 2.0).dot(-a), -50.0);
+    }
+}
+
+/// cad-geom's placement maths against the kernel code it came from (kept here verbatim as the
+/// oracle): bit-identical results and the same refusals on random and edge-case inputs.
+#[cfg(test)]
+mod cad_geom_pins {
+    use super::*;
+
+    /// The kernel's code before it called cad-geom, verbatim on its own types.
+    mod before {
+        use super::{Point3, Transform, Vec3};
+
+        pub fn triple_product(a: Vec3, b: Vec3, c: Vec3) -> f64 {
+            a.x * ((b.y * c.z) - (b.z * c.y))
+                + a.y * ((b.z * c.x) - (b.x * c.z))
+                + a.z * ((b.x * c.y) - (b.y * c.x))
+        }
+
+        pub fn linear_determinant(t: &Transform) -> f64 {
+            triple_product(t.x_axis(), t.y_axis(), t.z_axis())
+        }
+
+        pub fn concat(a: &Transform, next: &Transform) -> Transform {
+            let mut r = [[0.0; 4]; 4];
+            for (r_row, a_row) in r.iter_mut().zip(a.m.iter()) {
+                for (a_val, b_row) in a_row.iter().zip(next.m.iter()) {
+                    for (r_val, b_val) in r_row.iter_mut().zip(b_row.iter()) {
+                        *r_val += a_val * b_val;
+                    }
+                }
+            }
+            Transform { m: r }
+        }
+
+        pub fn transform_point(t: &Transform, p: Point3) -> Point3 {
+            let (tx, ty, tz, td) = (t.x_axis(), t.y_axis(), t.z_axis(), t.translation_part());
+            Vec3::new(
+                td.x + p.x * tx.x + p.y * ty.x + p.z * tz.x,
+                td.y + p.x * tx.y + p.y * ty.y + p.z * tz.y,
+                td.z + p.x * tx.z + p.y * ty.z + p.z * tz.z,
+            )
+        }
+
+        pub fn translation_between(from: Point3, to: Point3) -> Option<Transform> {
+            let displacement = to - from;
+            if !displacement.to_array().into_iter().all(f64::is_finite) {
+                return None;
+            }
+            Some(Transform::translation(displacement))
+        }
+
+        pub fn distance_along(p: Vec3, origin: Vec3, direction: Vec3) -> f64 {
+            (p - origin).dot(direction)
+        }
+
+        fn finite(v: &[f64]) -> bool {
+            v.iter().all(|x| x.is_finite())
+        }
+
+        /// solidcore-ops' `then` before it called cad-geom.
+        pub fn then(first: &[[f64; 4]; 4], second: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+            if !finite(first.as_flattened()) || !finite(second.as_flattened()) {
+                return None;
+            }
+            let both = concat(&Transform { m: *first }, &Transform { m: *second }).m;
+            finite(both.as_flattened()).then_some(both)
+        }
+
+        /// solidcore-ops' `translation` before it called cad-geom.
+        pub fn translation(by: [f64; 3]) -> Option<[[f64; 4]; 4]> {
+            finite(&by).then(|| Transform::translation(Vec3::new(by[0], by[1], by[2])).m)
+        }
+
+        /// solidcore-ops' `translated_point` before it called cad-geom.
+        pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
+            (Vec3::new(point[0], point[1], point[2]) + Vec3::new(by[0], by[1], by[2])).to_array()
+        }
+    }
+
+    /// A small deterministic generator (`SplitMix64`).
+    struct Gen(u64);
+
+    impl Gen {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        /// A number: mostly ordinary sizes, often an edge case (zeros of both signs, the
+        /// smallest and largest doubles, subnormals, infinities, NaN, near-equal pairs' parts).
+        fn f(&mut self) -> f64 {
+            const EDGE: [f64; 14] = [
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                1e-300,
+                -1e-300,
+                5e-324,
+                f64::MIN_POSITIVE,
+                1e300,
+                -1e300,
+                f64::MAX,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+            ];
+            let r = self.next();
+            match r % 8 {
+                0 => EDGE[(r >> 8) as usize % EDGE.len()],
+                1 => f64::from_bits(self.next()),
+                2 => 1.0 + ((r >> 11) as f64 / (1u64 << 53) as f64) * 1e-12,
+                _ => {
+                    const SCALE: [f64; 13] = [
+                        1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6,
+                    ];
+                    ((r >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * SCALE[((r >> 3) % 13) as usize]
+                }
+            }
+        }
+
+        fn v(&mut self) -> [f64; 3] {
+            [self.f(), self.f(), self.f()]
+        }
+
+        /// A map: often a near-rigid one (rows nearly parallel when asked), else random numbers.
+        fn m(&mut self) -> [[f64; 4]; 4] {
+            let mut m = [[0.0; 4]; 4];
+            for row in &mut m {
+                *row = [self.f(), self.f(), self.f(), self.f()];
+            }
+            if self.next() % 3 == 0 {
+                // near-parallel axes: the second and third rows a hair off the first
+                m[1] = [m[0][0], m[0][1] * (1.0 + 1e-15), m[0][2], 0.0];
+                m[2] = [m[0][0] * (1.0 - 1e-15), m[0][1], m[0][2], 0.0];
+                m[0][3] = 0.0;
+                m[3][3] = 1.0;
+            }
+            m
+        }
+    }
+
+    fn bits3(v: [f64; 3]) -> [u64; 3] {
+        v.map(f64::to_bits)
+    }
+
+    fn bits16(m: [[f64; 4]; 4]) -> [[u64; 4]; 4] {
+        m.map(|r| r.map(f64::to_bits))
+    }
+
+    const N: usize = 20_000;
+
+    #[test]
+    fn cad_geom_placement_maths_is_bit_identical_to_the_kernels() {
+        let mut g = Gen(0x5EED_CAD6);
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        for _ in 0..N {
+            let (a, b, c) = (g.v(), g.v(), g.v());
+            assert_eq!(
+                cad_geom::vector::triple_product(a, b, c).to_bits(),
+                before::triple_product(v(a), v(b), v(c)).to_bits(),
+                "{a:?} {b:?} {c:?}"
+            );
+            assert_eq!(
+                cad_geom::vector::distance_along(a, b, c).to_bits(),
+                before::distance_along(v(a), v(b), v(c)).to_bits(),
+                "{a:?} {b:?} {c:?}"
+            );
+            assert_eq!(
+                bits3(cad_geom::affine::translated_point(a, b)),
+                bits3(before::translated_point(a, b))
+            );
+            assert_eq!(
+                cad_geom::affine::translation(a).ok().map(bits16),
+                before::translation(a).map(bits16),
+                "{a:?}"
+            );
+            assert_eq!(
+                cad_geom::affine::translation_between(a, b).ok().map(bits16),
+                before::translation_between(v(a), v(b)).map(|t| bits16(t.m)),
+                "{a:?} {b:?}"
+            );
+            let (m, n) = (g.m(), g.m());
+            let (tm, tn) = (Transform { m }, Transform { m: n });
+            assert_eq!(
+                cad_geom::affine::linear_determinant(&m).to_bits(),
+                before::linear_determinant(&tm).to_bits(),
+                "{m:?}"
+            );
+            assert_eq!(
+                bits16(cad_geom::affine::concat(&m, &n)),
+                bits16(before::concat(&tm, &tn).m),
+                "{m:?} {n:?}"
+            );
+            assert_eq!(
+                cad_geom::affine::then(&m, &n).ok().map(bits16),
+                before::then(&m, &n).map(bits16),
+                "{m:?} {n:?}"
+            );
+            assert_eq!(
+                bits3(cad_geom::affine::apply_point(&m, a)),
+                bits3(before::transform_point(&tm, v(a)).to_array()),
+                "{m:?} {a:?}"
+            );
+            // The kernel's own entry points, now over cad-geom, answer as before too.
+            assert_eq!(
+                tm.linear_determinant().to_bits(),
+                before::linear_determinant(&tm).to_bits()
+            );
+            assert_eq!(bits16(tm.concat(&tn).m), bits16(before::concat(&tm, &tn).m));
+            assert_eq!(
+                bits3(tm.transform_point(v(a)).to_array()),
+                bits3(before::transform_point(&tm, v(a)).to_array())
+            );
+            assert_eq!(
+                v(a).triple_product(v(b), v(c)).to_bits(),
+                before::triple_product(v(a), v(b), v(c)).to_bits()
+            );
+            assert_eq!(
+                v(a).distance_along(v(b), v(c)).to_bits(),
+                before::distance_along(v(a), v(b), v(c)).to_bits()
+            );
+            assert_eq!(
+                Transform::translation_between(v(a), v(b))
+                    .ok()
+                    .map(|t| bits16(t.m)),
+                before::translation_between(v(a), v(b)).map(|t| bits16(t.m))
+            );
+        }
+    }
+
+    /// cad-geom's refusal reads as the kernel interface's refusal of the same input did.
+    #[test]
+    fn a_refusal_reads_invalid_argument() {
+        assert_eq!(cad_geom::Refused.to_string(), "invalid argument");
     }
 }
