@@ -4330,7 +4330,7 @@ fn patch_dialog_sets_a_continuity_per_edge() {
     }
     let edges = rim(&h.app);
     assert_eq!(edges.len(), 4, "{edges:?}");
-    let Sel::Edge { index, point, .. } = edges[0].clone() else { unreachable!() };
+    let Sel::Edge { index, point, .. } = edges[0].clone() else { panic!("{:?}", edges[0]) };
     h.call("ui.start", json!({"command": "surface.patch"}));
     h.frames(3);
     h.app.dialog.as_mut().unwrap().inputs[0].items = edges.clone();
