@@ -102,10 +102,11 @@ impl App {
         Some(self.control_dir()?.join("current.port"))
     }
 
-    /// Record `port` as the running app's, readable only by the user like the token files.
+    /// Record `port` as the running app's discovery file. Holds only the port (no secret), so on
+    /// Windows it does not spawn `icacls` to rewrite per-file ACLs.
     pub fn write_current_port(&self, port: u16) -> Result<PathBuf> {
         let path = self.current_port_path().ok_or_else(|| Error::new(ErrorKind::NotFound, "no data folder"))?;
-        self.write_token_file(&path, &port.to_string())?;
+        write_port_file(&path, port)?;
         Ok(path)
     }
 
@@ -349,6 +350,61 @@ fn write_token_file_with(path: &Path, token: &str, restrict: impl FnOnce(&Path) 
     Ok(())
 }
 
+/// Write `port` to the discovery file `path` atomically: create the parent folder (`0700` on
+/// Unix), write to a unique sibling temporary file (`create_new`, `0600` on Unix) and rename it
+/// over `path`, avoiding symlink traversal and skipping Windows `icacls` because the file holds
+/// no secret.
+fn write_port_file(path: &Path, port: u16) -> Result<()> {
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let dir = path.parent().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "no folder"))?;
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("current.port");
+    let pid = std::process::id();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut tmp = None;
+    for _ in 0..64 {
+        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+        match opts.open(&candidate) {
+            Ok(mut f) => {
+                let write_res = (|| -> Result<()> {
+                    writeln!(f, "{port}")?;
+                    f.sync_all()?;
+                    Ok(())
+                })();
+                drop(f);
+                if let Err(e) = write_res {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                tmp = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(tmp) = tmp else {
+        return Err(Error::new(ErrorKind::AlreadyExists, "could not create temporary port file"));
+    };
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Remove a token file this launch wrote, and its process file, while it still holds `token`.
 /// Another launch may have written the same file since (a second window on the same port,
 /// #8794); its file stays. The process id can't tell the two apart, as every Flatpak instance
@@ -403,11 +459,18 @@ fn restriction_result(end: IcaclsEnd, custom_folder: bool, path: &Path) -> Resul
     }
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static RESTRICT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Windows: drop inherited entries and grant only the current user full access. An `icacls`
 /// that doesn't finish in time is ended, and [`restriction_result`] decides what that means.
 #[cfg(windows)]
 fn restrict_to_user(path: &Path, custom_folder: bool) -> Result<()> {
     use std::os::windows::process::CommandExt;
+    #[cfg(test)]
+    RESTRICT_CALLS.with(|c| c.set(c.get() + 1));
     let user = std::env::var("USERNAME").map_err(|_| Error::other("USERNAME is not set"))?;
     let domain = std::env::var("USERDOMAIN").ok().filter(|d| !d.is_empty());
     let who = domain.map_or(user.clone(), |d| format!("{d}\\{user}"));
@@ -546,7 +609,7 @@ mod tests {
         assert_eq!(parse_port("nope"), None);
         let dir = std::env::temp_dir().join(format!("solidcraft-current-port-{}", std::process::id()));
         let path = dir.join("current.port");
-        TEST.write_token_file(&path, "27881").unwrap();
+        write_port_file(&path, 27881).unwrap();
         assert_eq!(parse_port(&std::fs::read_to_string(&path).unwrap()), Some(27881));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -672,6 +735,100 @@ mod tests {
         remove_token_file(&file, &second);
         remove_discovery(&current, &file, 27878, &second);
         assert!(!current.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `write_current_port` / `read_current_port` round-trips (including updates and clearing)
+    /// without invoking `icacls`, while `write_token_file` still applies restricted permissions.
+    #[test]
+    fn write_current_port_round_trip_skips_icacls_while_tokens_remain_restricted() {
+        thread_local! {
+            static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        }
+        let scoped = App {
+            name: "TestCraft",
+            data_dir: || TEST_DIR.with(|d| d.borrow().clone()),
+            env: |_| None,
+            utc: |secs| format!("t{secs}"),
+            default_port: 27878,
+        };
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                TEST_DIR.with(|d| *d.borrow_mut() = None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        assert_eq!(TEST.write_current_port(27878).unwrap_err().kind(), ErrorKind::NotFound);
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-control-port-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let _guard = DirGuard(dir.clone());
+
+        assert_eq!(scoped.read_current_port(), None);
+
+        #[cfg(windows)]
+        RESTRICT_CALLS.with(|c| c.set(0));
+
+        let port_path = scoped.write_current_port(27878).unwrap();
+        assert_eq!(port_path, dir.join("control").join("current.port"));
+        assert_eq!(scoped.read_current_port(), Some(27878));
+        #[cfg(windows)]
+        assert_eq!(RESTRICT_CALLS.with(|c| c.get()), 0, "write_current_port must not invoke icacls");
+
+        // Updating overwrites atomically with no leftover temp files.
+        scoped.write_current_port(27879).unwrap();
+        assert_eq!(scoped.read_current_port(), Some(27879));
+        #[cfg(windows)]
+        assert_eq!(RESTRICT_CALLS.with(|c| c.get()), 0, "updating current.port must not invoke icacls");
+        let entries: Vec<_> = std::fs::read_dir(port_path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("current.port")]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&port_path), 0o600);
+            assert_eq!(mode(port_path.parent().unwrap()), 0o700);
+        }
+
+        // Token files still go through restricted permissions (icacls on Windows, 0600 on Unix).
+        let token = "0123456789abcdef0123456789abcdef";
+        let token_path = scoped.token_path(27879).unwrap();
+        scoped.write_token_file(&token_path, token).unwrap();
+        #[cfg(windows)]
+        assert_eq!(RESTRICT_CALLS.with(|c| c.get()), 1, "write_token_file must still invoke restrict_to_user");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(read_token(&token_path).as_deref(), Some(token));
+
+        // Clearing removes the discovery file after the launch's token file is removed.
+        remove_token_file(&token_path, token);
+        scoped.remove_current_port(27879, token);
+        assert_eq!(scoped.read_current_port(), None);
+        assert!(!port_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_port_file_replaces_symlink_without_following_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-control-port-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("outside.txt");
+        let port_path = dir.join("current.port");
+        std::fs::write(&target, "untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &port_path).unwrap();
+
+        write_port_file(&port_path, 27880).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(!std::fs::symlink_metadata(&port_path).unwrap().file_type().is_symlink());
+        assert_eq!(parse_port(&std::fs::read_to_string(&port_path).unwrap()), Some(27880));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
