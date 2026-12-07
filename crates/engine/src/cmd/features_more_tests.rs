@@ -963,6 +963,12 @@ fn emboss_on_a_tangent_ring_refused_by_the_round_under_the_text_says_why() {
             .to_string();
         assert!(e.contains("crosses a cylinder seam or endcap boundary"), "{face:?}: {e}");
         assert_eq!(e.contains("not on the picked face"), picked_elsewhere, "{face:?}: {e}");
+        // An error of another kind, here a parameter's, is kept as it is.
+        let e = s
+            .execute("solid.emboss", &json!({"sketch": "Back", "depth": "0.2 mm", "targets": ["b"], "face": face, "touching": "invalid"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`touching` must be") && !e.contains("not on the picked face"), "{face:?}: {e}");
         assert_eq!(s.doc.to_json(), saved, "{face:?}");
         assert_eq!(volume(&mut s), before, "{face:?}");
     }
