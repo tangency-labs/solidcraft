@@ -1605,3 +1605,24 @@ fn heap_bytes_counts_a_list_by_its_capacity() {
     let added = b.vertices.capacity() - room;
     assert_eq!(b.heap_bytes() - before, added * size_of::<Vertex>());
 }
+
+/// A blend face is charged at least what its definition's points and knots hold (#19629).
+/// `a_blend(1)` holds 14 points of `[f64; 3]` (two 2 × 2 support nets, a two-point leader and
+/// two two-point seeds), 14 × 24 = 336 bytes, and 28 knots of `f64` (4 + 4 per net, 4 for the
+/// leader and each seed), 28 × 8 = 224 bytes: 560 in all. Charging each item one `f64` gave
+/// 352, short of the points and knots alone.
+#[test]
+fn heap_bytes_charges_a_blend_face_at_least_its_points_and_knots() {
+    let plane = tetra().clone();
+    let mut blended = plane.clone();
+    let Some(face) = blended.faces.get_mut(0) else {
+        panic!("a tetrahedron has faces")
+    };
+    face.surface = blend_label(1);
+    let points_and_knots = 14 * size_of::<[f64; 3]>() + 28 * size_of::<f64>();
+    let charged = blended.heap_bytes() - plane.heap_bytes();
+    assert!(
+        charged >= size_of::<blend::BlendDefinition>() + points_and_knots,
+        "charged {charged}, the points and knots hold {points_and_knots}"
+    );
+}
