@@ -343,6 +343,8 @@ fn linked_designs_bring_their_canvases_and_decals() {
     let mut s = Session::default();
     run(&mut s, "canvas.insert", json!({"path": png(10, 10), "plane": "XY", "width": 5, "name": "Logo"}));
     let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [100,0,0]}));
+    // Each image keeps the shape its picture shows, the Photo turned by its EXIF orientation: none is stretched.
+    assert!(!inserted["warnings"].to_string().contains("stretched"), "{inserted}");
     let component = inserted["component"].as_u64().unwrap();
     let carried: Vec<_> = s.doc.canvases.iter().filter(|c| c.component == component).cloned().collect();
     assert_eq!(carried.len(), 3, "every image comes with the design");
