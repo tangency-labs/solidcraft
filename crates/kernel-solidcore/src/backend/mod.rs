@@ -35,6 +35,8 @@ mod tessellate;
 mod threads;
 mod topology;
 
+pub use query::QueryForm;
+
 use crate::body::Body;
 use crate::{KernelError, Result};
 

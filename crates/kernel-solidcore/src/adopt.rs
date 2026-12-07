@@ -1,0 +1,88 @@
+//! A body another kernel made, adopted as solidcore names its own: the router asks a registered
+//! kernel (`crates/kernel`'s `held_kernel`) for an operation and hands what it made here, so the
+//! body carries the history, construction sources and names solidcore gives the same operation.
+//! Nothing here chooses or names a kernel; each function takes the held body it is given.
+
+use std::sync::Arc;
+
+use solidcore_record::Vec3;
+use solidcraft_kernel_api::{HeldBody, Primitive};
+
+use crate::Result;
+use crate::body::Body;
+
+/// A body the registered kernel made from no operands, held, with its history renumbered and
+/// checked over none.
+pub fn made_from_nothing(made: Arc<dyn HeldBody>) -> Result<Body> {
+    let result = Body::held(made);
+    match result.kernel_history(Some(&[])) {
+        Some(Ok(history)) => result.with_history(history, &[]),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    }
+}
+
+/// Another kernel's primitive `p`, adopted: with the history the kernel gives, renumbered and
+/// checked over no operands as any body it makes from nothing, and named as solidcore names its
+/// own.
+///
+/// # Errors
+/// The history the kernel gives does not check, or the faces do not name as solidcore's do.
+pub fn primitive(p: &Primitive, made: Arc<dyn HeldBody>) -> Result<Body> {
+    let body = made_from_nothing(made)?;
+    match *p {
+        Primitive::Box { a, b } => Ok(with_box_sources(body, a, b)),
+        _ => named_primitive(p, body),
+    }
+}
+
+/// A registered kernel's box from `a` to `b` with the construction sources solidcore gives its
+/// own box's faces, each found by the plane the kernel gives it: square to an axis, at the box's
+/// low or high end of it within the body's tolerance (a kernel puts a face at the end it reaches:
+/// the top of a box from z 2.4 asked 4.0 tall is at 6.3999999999999995, where its corner says
+/// 6.4). A box whose faces are not six such planes, one at each end of each axis, keeps none.
+fn with_box_sources(body: Body, a: Vec3, b: Vec3) -> Body {
+    use solidcraft_geom::prelude::*;
+    let (lo, hi) = (a.min(b), a.max(b));
+    let tolerance = body.tolerance();
+    let along = |v: Vec3| [v.x, v.y, v.z];
+    // A box face lies square to the axis its plane does not run along, at the box's low or high
+    // end of it.
+    let role = |f: usize| {
+        let p = body.planar_face(f)?;
+        let (x, y, at) = (along(p.x), along(p.y), along(p.origin));
+        let axis = (0..3).find(|&k| x[k] == 0.0 && y[k] == 0.0)?;
+        let near = |end: Vec3| (at[axis] - along(end)[axis]).abs() <= tolerance;
+        let high = match (near(hi), near(lo)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => return None,
+        };
+        Some((u8::try_from(axis).ok()?, high))
+    };
+    let roles: Option<Vec<(u8, bool)>> = (0..body.face_count()).map(role).collect();
+    match roles {
+        Some(roles) if roles.len() == 6 && roles.iter().collect::<std::collections::HashSet<_>>().len() == 6 => {
+            let sources = roles.into_iter().map(|(axis, high)| Some(crate::build::box_face_source(axis, high, lo, hi))).collect();
+            body.with_face_sources(Some(std::sync::Arc::new(sources)))
+        }
+        _ => {
+            log::warn!("box: the registered kernel's faces are not a box's six planes; they have no construction sources");
+            body
+        }
+    }
+}
+
+/// Another kernel's primitive with the history and construction sources solidcore gives its own:
+/// a cylinder's wall and caps, a sphere's or torus's faces swept from its one profile segment. A
+/// box or a wedge keeps what came back.
+pub fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
+    match *p {
+        Primitive::Cylinder { base, axis, radius, height } => {
+            let c = crate::build::cylinder_plan(base, axis, radius, height)?;
+            crate::smlib_sweeps::name_cylinder(body, &c.plane, c.lo, c.hi, &c.region)
+        }
+        Primitive::Sphere { .. } | Primitive::Torus { .. } => crate::smlib_sweeps::name_revolved_primitive(body),
+        Primitive::Box { .. } | Primitive::Wedge { .. } => Ok(body),
+    }
+}
