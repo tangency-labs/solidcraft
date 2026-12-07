@@ -2625,6 +2625,29 @@ mod tests {
     /// can give it another key (the old one then does nothing, and the menus show the new one),
     /// another command takes its key only on request, and command search finds and starts it.
     /// Typing Shift+R into a field is text, not Repeat.
+    /// Undo took Create Sketch back, so Repeat's sketch tool has no sketch: it is greyed in the
+    /// menu and says why as guidance, not as a failure of the tool (#28162).
+    #[test]
+    fn repeat_does_not_run_a_sketch_tool_outside_a_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.sketch_tab_always = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.start("sketch.polygon.inscribed");
+        h.frames(2);
+        let repeat = |h: &crate::scenario::Harness| crate::context_menu::radial_items(&h.app).into_iter().find(|i| i.id == "ui.repeat").unwrap();
+        assert!(repeat(&h).enabled, "in the sketch it repeats");
+        h.app.run("sketch.cancel", json!({})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.active_sketch.is_none());
+        assert!(!repeat(&h).enabled, "no sketch: Repeat is greyed");
+        h.app.status = None;
+        assert!(!h.app.repeat_last());
+        let (message, _, error) = h.app.status.clone().expect("Repeat says why");
+        assert!(!error && message.contains("no sketch is being edited"), "{message} {error}");
+        assert!(h.app.tool.is_none() && h.app.dialog.is_none());
+    }
+
     #[test]
     fn repeat_last_command_is_a_command_with_a_key_that_can_change() {
         let mut h = crate::scenario::Harness::new();
