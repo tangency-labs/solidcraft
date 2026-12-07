@@ -1300,6 +1300,17 @@ impl Body {
         self.record.arc()
     }
 
+    /// The body's record ([`Body::record`]), read the same way and counted where it was asked,
+    /// under the name every build has: a build with no record of its own (the stub kernel's)
+    /// refuses here, so a caller that can do without the record says so in one place.
+    ///
+    /// # Errors
+    /// None in this build.
+    #[track_caller]
+    pub fn try_record(&self) -> Result<&Brep> {
+        Ok(self.record())
+    }
+
     /// A body another kernel holds in its own form ([`solidcraft_kernel_api::HeldBody`]): it
     /// stays there, and its record is made only when something reads it ([`Body::record`]).
     /// Its box is the kernel's when it gives one ([`solidcraft_kernel_api::HeldBody::bounds`]).
