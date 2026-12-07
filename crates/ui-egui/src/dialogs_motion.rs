@@ -1443,11 +1443,8 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     }
     let key = {
         use std::hash::{Hash, Hasher};
-        let token = app.session.design_token();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        generation.hash(&mut h);
-        token.document_id.hash(&mut h);
-        token.revision.hash(&mut h);
+        (generation, design_token_hash(app)).hash(&mut h);
         h.finish()
     };
     if *shown != Some((u64::from(now), key)) {
