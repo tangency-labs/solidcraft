@@ -5296,13 +5296,27 @@ impl Session {
 
     /// Also tell the window whether to reattach the Form editor or discard its cached preview.
     pub(crate) fn restore_checkpoint_with_form(&mut self, id: u64) -> Result<bool> {
+        self.restore_checkpoint_keeping(id, false)
+    }
+
+    /// [`Session::restore_checkpoint_with_form`]; with `keep`, checkpoint `id` and the later ones
+    /// stay, so a caller can go to one alternative and then back to another (#27921).
+    pub(crate) fn restore_checkpoint_keeping(&mut self, id: u64, keep: bool) -> Result<bool> {
         let missing = || {
             EngineError::Other(format!(
                 "no checkpoint {id} (used up by restoring it or an earlier one, or by forgetting it, or dropped: only the last {MAX_CHECKPOINTS} are kept)"
             ))
         };
         let i = self.checkpoints.iter().position(|c| c.id == id).ok_or_else(missing)?;
-        let Some(c) = self.checkpoints.drain(i..).next() else { return Err(missing()) };
+        let c = if keep {
+            // A kept checkpoint with no Form of its own yet was taken with the editor as it is
+            // now: it gets that one, before this restore puts another in its place.
+            self.remember_form_at_checkpoints();
+            self.checkpoints.get(i).cloned()
+        } else {
+            self.checkpoints.drain(i..).next()
+        };
+        let Some(c) = c else { return Err(missing()) };
         let before = Snapshot::of(self, "");
         let restored_form = c.form.is_some_and(|form| {
             let restored = form.is_some() || self.forms_prototype.is_some();
