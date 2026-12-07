@@ -6280,6 +6280,65 @@ mod tests {
         );
     }
 
+    /// An edge whose last samples all drop onto the same point of the face's border: a line
+    /// down the side of a cylinder (radius 5) that ends 0.025 below the face's lower border
+    /// `v = 0`, so its last three of the 101 samples solve to that border's point under it.
+    /// The point-drop trim still ends where its edge ends (a trim shares its edge's
+    /// interval, Edgeuse test 25), at that point, instead of a hundredth of the edge short.
+    #[test]
+    fn point_drop_whose_last_samples_meet_on_the_border_ends_where_its_edge_ends() {
+        use crate::curve::line::Line;
+        use crate::primitive::api_primitives::{create_cylinder, create_cylinder_surface};
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Vec3::ZERO, 5.0, 3.0).unwrap();
+        let (eu, e) = b
+            .edgeuses()
+            .iter()
+            .find_map(|(eu, u)| u.edge.map(|e| (eu, e)))
+            .unwrap();
+        let surface = Surface::from(create_cylinder_surface(&k, Vec3::ZERO, 5.0, 3.0).unwrap());
+        let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let face = crate::geom::extent2d::Extent2d::from_bounds(
+            natural.u_min(),
+            0.0,
+            natural.u_max(),
+            3.0,
+        );
+        let curve = Curve::from(
+            Line::create_line_segment(
+                3,
+                Vec3::new(5.0, 0.0, 1.0),
+                Vec3::new(5.0, 0.0, -0.025),
+                None,
+            )
+            .unwrap(),
+        );
+        let interval = curve.natural_interval();
+        let mut fail = DropCurveFail::default();
+        let made = brute_force(
+            &k, &mut b, eu, e, &surface, &face, &curve, &interval, false, true, &mut fail,
+        )
+        .unwrap();
+        let span = made.curve.natural_interval();
+        assert!(
+            (span.min() - interval.min()).abs() < 1e-12
+                && (span.max() - interval.max()).abs() < 1e-12,
+            "the trim runs over [{}, {}], the edge over [{}, {}]",
+            span.min(),
+            span.max(),
+            interval.min(),
+            interval.max()
+        );
+        // and its end is the border's point under the edge's end
+        let uv = made.curve.evaluate_point(&k, interval.max()).unwrap();
+        let end = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+        assert!(
+            end.distance(Vec3::new(5.0, 0.0, 0.0)) < 1e-9,
+            "the trim ends at {end:?}"
+        );
+    }
+
     #[test]
     fn uv_trim_fix_survives_edge_zone_kernel() {
         use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
