@@ -890,6 +890,8 @@ impl PrimitiveCreation {
                 ));
             }
         }
+        // The certificate covers one wall. Leave conditioning rebuilds the checked wall below.
+        let can_certify_wall = layer_count == 1 && leaves.is_none();
         // Each layer's skin at chord-length parameters, as upstream.
         let skin = |k: &crate::kernel::Kernel, curves: &[BSplineCurve], params: Option<&[f64]>| {
             if end_tangents.iter().any(Option::is_some) {
@@ -968,13 +970,14 @@ impl PrimitiveCreation {
                 plane = plane.max(planes.reach(s, (lo, hi))?);
             }
             let closer = plane < chord
-                || planes.certified_closer(
-                    a.kernel(brep)?,
-                    surfaces.iter().map(|(s, _)| s),
-                    again.iter().map(|(s, _)| s),
-                    (lo, hi),
-                    tol,
-                )?;
+                || (can_certify_wall
+                    && planes.certified_closer(
+                        a.kernel(brep)?,
+                        surfaces.iter().map(|(s, _)| s),
+                        again.iter().map(|(s, _)| s),
+                        (lo, hi),
+                        tol,
+                    )?);
             Ok(closer.then(|| (again, planes.params().to_vec())))
         })();
         // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
