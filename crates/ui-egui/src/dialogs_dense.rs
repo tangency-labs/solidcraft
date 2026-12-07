@@ -1468,6 +1468,30 @@ fn extra_segments(host: &mut impl ToolBody, label: &str, extra: &mut serde_json:
     }
 }
 
+/// How Mirror places components (#8400): as another placement of the same part, or as a new
+/// opposite-hand part. Nothing is chosen until the user picks one, and OK asks for it until then.
+/// Which of the part's own mid-planes the copy is turned in is automatic unless picked.
+fn mirror_components_rows(host: &mut impl ToolBody, d: &mut Dialog) {
+    const HOW: [(&str, &str); 2] = [("Same part", "instance"), ("Opposite-hand part", "opposite_hand")];
+    let current = d.extra.get("as").and_then(Value::as_str).and_then(|v| HOW.iter().position(|(_, key)| *key == v));
+    // An index past the options highlights none of them.
+    let mut selected = current.unwrap_or(HOW.len());
+    let mut picked = false;
+    let labels = HOW.map(|(label, _)| label);
+    render(
+        host,
+        [Field::segments_picked("mirror_as", "Mirror as", &mut selected, &labels, &mut picked)
+            .with_help(tr!("ui.mirror_components_as_tip"))],
+    );
+    if picked && let Some((_, key)) = HOW.get(selected) {
+        d.extra.insert("as".into(), json!(key));
+    }
+    if !d.extra.contains_key("as") {
+        render(host, [Field::hint("mirror_as_needed", tr!("ui.mirror_components_choose_how"))]);
+    }
+    extra_segments(host, "Mid-plane", &mut d.extra, "symmetry", &[("Auto", "auto"), ("X", "X"), ("Y", "Y"), ("Z", "Z")]);
+}
+
 /// Only user changes add optional JSON keys, preserving no-op feature edits.
 /// A pattern of bodies or features: Join bodies if possible, which joins the copies with what they
 /// copy where they touch (#21625). A pattern of components places occurrences, which never join.
@@ -1767,8 +1791,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             extra_options(host, "shell_options", &mut d.extra, &[("Tangent Chain", "tangent_chain")]);
         }
         Kind::Mirror => {
+            // Components are placed again as their mirror image, and the window asks how (#8400).
+            if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+                d.extra.remove("combine");
+                mirror_components_rows(host, d);
             // Feature replay retains the source operation; Join is for body copies.
-            if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+            } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);

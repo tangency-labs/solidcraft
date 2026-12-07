@@ -1085,6 +1085,44 @@ fn mirror_object_type_switch_back_restores_preselected_feature() {
     assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 2);
 }
 
+/// Mirror of components (#8400): the window asks how to mirror before OK, then places the
+/// component again as the same part, or makes a new opposite-hand part.
+#[test]
+fn mirror_components_asks_how_then_places_mirror_images() {
+    for (how, component_count) in [("Same part", 1), ("Opposite-hand part", 2)] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Bracket"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 4, "corner": [20, 0, 0], "body_name": "Plate"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let first = h.app.session.doc.occurrences.first().unwrap().id;
+        h.app.start("solid.mirror");
+        h.frames(2);
+        mirror_object_type(&mut h, "Components");
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![Sel::Occurrence { path: vec![first] }];
+            d.inputs[1].items = vec![Sel::Plane { name: "YZ".into() }];
+        }
+        h.frames(2);
+        let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+        assert_eq!(err, tr!("ui.mirror_components_choose_how"), "{how}: OK asks how first");
+        h.step(&json!({"click":{"handle":format!("dialog:Mirror as:{how}")}})).unwrap();
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let [(command, params)] = commands.as_slice() else { panic!("{commands:?}") };
+        assert_eq!(command, "solid.mirror");
+        assert_eq!(params["components"], json!([first.to_string()]), "{params}");
+        h.app.run(command, params.clone()).unwrap();
+        let doc = &h.app.session.doc;
+        assert_eq!(doc.occurrences.len(), 2, "{how}");
+        assert_eq!(doc.components.iter().filter(|c| c.id != 0).count(), component_count, "{how}");
+        // The copy sits across YZ from the original, at x = -30 … -20.
+        let copy = doc.occurrences.iter().find(|o| o.id != first).unwrap();
+        let world = solidcraft_engine::doc::joints::occurrence_world(doc, copy.id);
+        let centre = solidcraft_engine::doc::apply_point(&world, Vec3::new(25.0, 5.0, 2.0));
+        assert!((centre.x + 25.0).abs() < 1e-6 && (centre.y - 5.0).abs() < 1e-6, "{how}: {centre:?}");
+    }
+}
+
 #[test]
 fn mirror_timeline_click_keeps_picked_feature() {
     for dock in ["bottom", "left", "under_browser"] {

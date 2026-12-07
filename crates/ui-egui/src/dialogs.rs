@@ -4490,7 +4490,9 @@ fn is_pattern(k: &Kind) -> bool {
 /// timeline, e.g. a hole), or, for a pattern (not a mirror), components (placed again).
 fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
     // Components creates placements directly, while Edit Feature must redefine a timeline feature.
-    let components = !matches!(d.kind, Kind::Mirror) && d.editing.is_none();
+    // Mirror places them as mirror images (component.mirror, #8400).
+    let components = d.editing.is_none();
+    let mirror = matches!(d.kind, Kind::Mirror);
     let Some(inp) = d.inputs.first_mut() else { return };
     let cur = match inp.accept {
         selection::FEATURES => 1,
@@ -4542,11 +4544,12 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
         d.active = 0;
         d.error = None;
     }
-    if components && ty == 0 {
+    if components && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
     // Placements that are not a component's first one are placed once, with no timeline feature.
     if components
+        && !mirror
         && ty == 2
         && let Some(inp) = d.inputs.first()
         && !inp.items.is_empty()
@@ -9523,7 +9526,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             .ok_or("the mirror plane must be a plane or a planar face")?;
             let mut p = json!({"plane": plane});
-            pattern_objects(s, sels(d, 0), false, &mut p);
+            if sels(d, 0).iter().any(|x| matches!(x, Sel::Occurrence { .. })) {
+                mirror_component_params(d, sels(d, 0), &mut p)?;
+            } else {
+                pattern_objects(s, sels(d, 0), false, &mut p);
+            }
             ("solid.mirror", p)
         }
         Kind::PatternRect { count, spacing, count2, spacing2, extent, extent2, list, list2 } => {
@@ -10829,6 +10836,29 @@ pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &m
     } else {
         p["bodies"] = json!(objects.body_names());
     }
+}
+
+/// Mirror of components (#8400): each picked placement by its id, and how the window's answer says
+/// to mirror them, as the same part or as a new opposite-hand part. The window asks before OK.
+fn mirror_component_params(d: &Dialog, objects: &[Sel], p: &mut Value) -> Result<(), String> {
+    let Some(how) = d.extra.get("as").and_then(Value::as_str) else {
+        return Err(tr!("ui.mirror_components_choose_how").to_string());
+    };
+    let mut ids = Vec::new();
+    for x in objects {
+        let Sel::Occurrence { path } = x else { continue };
+        let Some(id) = path.last() else { continue };
+        let id = id.to_string();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    p["components"] = json!(ids);
+    p["as"] = json!(how);
+    if let Some(axis) = d.extra.get("symmetry").and_then(Value::as_str) {
+        p["symmetry"] = json!(axis);
+    }
+    Ok(())
 }
 
 /// Whether every picked object is the first placement of its component, at the root, with no two
